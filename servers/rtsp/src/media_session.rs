@@ -638,8 +638,8 @@ impl RtspMediaSession {
                                     tracing::debug!("make aac specific config from fmtp: {:#?}", config);
                                     let aac_sequence_header = MediaFrame::AudioConfig {
                                         timestamp_nano: 0,
-                                        sound_info: (&config).try_into().map_err(|e| {
-                                            RtspServerError::CodecParametersError(format!("convert aac specific config to sound info failed: {}", e))
+                                        audio_format: (&config).try_into().map_err(|e| {
+                                            RtspServerError::CodecParametersError(format!("convert aac specific config to audio format failed: {}", e))
                                         })?,
                                         config: Box::new(config.into())
                                     };

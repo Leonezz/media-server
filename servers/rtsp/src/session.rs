@@ -872,6 +872,9 @@ impl RtspRequestHandler for RtspSession {
                     };
                     audio_sdp = audio_sdp.fmtp(fmtp);
                 }
+                AudioConfig::Opus(_) => {
+                    tracing::warn!("opus sdp fmtp generation is not yet implemented for rtsp");
+                }
             }
             sdp_builder = sdp_builder.media_description(audio_sdp.build());
         }

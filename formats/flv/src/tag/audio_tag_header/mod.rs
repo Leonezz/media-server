@@ -3,7 +3,7 @@ pub mod writer;
 
 use codec_common::{
     FrameType,
-    audio::{AudioCodecCommon, AudioFrameInfo, SoundRateCommon, SoundSizeCommon, SoundTypeCommon},
+    audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
 };
 use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
@@ -91,24 +91,24 @@ pub enum SoundRate {
     KHZ44 = 3,
 }
 
-impl From<SoundRateCommon> for SoundRate {
-    fn from(value: SoundRateCommon) -> Self {
-        match value {
-            SoundRateCommon::KHZ11 => Self::KHZ11,
-            SoundRateCommon::KHZ22 => Self::KHZ22,
-            SoundRateCommon::KHZ44 => Self::KHZ44,
-            SoundRateCommon::KHZ5D5 => Self::KHZ5D5,
+impl From<SampleRate> for SoundRate {
+    fn from(value: SampleRate) -> Self {
+        match value.as_hz() {
+            ..8_000 => Self::KHZ5D5,
+            8_000..16_000 => Self::KHZ11,
+            16_000..32_000 => Self::KHZ22,
+            32_000.. => Self::KHZ44,
         }
     }
 }
 
-impl From<SoundRate> for SoundRateCommon {
+impl From<SoundRate> for SampleRate {
     fn from(value: SoundRate) -> Self {
         match value {
-            SoundRate::KHZ11 => Self::KHZ11,
-            SoundRate::KHZ22 => Self::KHZ22,
-            SoundRate::KHZ44 => Self::KHZ44,
-            SoundRate::KHZ5D5 => Self::KHZ5D5,
+            SoundRate::KHZ5D5 => Self::Hz5512,
+            SoundRate::KHZ11 => Self::Hz11025,
+            SoundRate::KHZ22 => Self::Hz22050,
+            SoundRate::KHZ44 => Self::Hz44100,
         }
     }
 }
@@ -146,20 +146,22 @@ pub enum SoundSize {
     Bit16 = 1,
 }
 
-impl From<SoundSize> for SoundSizeCommon {
+impl From<SoundSize> for SampleFormat {
     fn from(value: SoundSize) -> Self {
         match value {
-            SoundSize::Bit16 => Self::Bit16,
-            SoundSize::Bit8 => Self::Bit8,
+            SoundSize::Bit16 => Self::S16,
+            SoundSize::Bit8 => Self::U8,
         }
     }
 }
 
-impl From<SoundSizeCommon> for SoundSize {
-    fn from(value: SoundSizeCommon) -> Self {
+impl From<SampleFormat> for SoundSize {
+    fn from(value: SampleFormat) -> Self {
         match value {
-            SoundSizeCommon::Bit16 => Self::Bit16,
-            SoundSizeCommon::Bit8 => Self::Bit8,
+            SampleFormat::U8 => Self::Bit8,
+            SampleFormat::S16 | SampleFormat::S24 | SampleFormat::S32 | SampleFormat::F32 => {
+                Self::Bit16
+            }
         }
     }
 }
@@ -191,7 +193,7 @@ pub enum SoundType {
     Stereo = 1,
 }
 
-impl From<SoundType> for SoundTypeCommon {
+impl From<SoundType> for ChannelLayout {
     fn from(value: SoundType) -> Self {
         match value {
             SoundType::Mono => Self::Mono,
@@ -200,11 +202,11 @@ impl From<SoundType> for SoundTypeCommon {
     }
 }
 
-impl From<SoundTypeCommon> for SoundType {
-    fn from(value: SoundTypeCommon) -> Self {
+impl From<ChannelLayout> for SoundType {
+    fn from(value: ChannelLayout) -> Self {
         match value {
-            SoundTypeCommon::Mono => Self::Mono,
-            SoundTypeCommon::Stereo => Self::Stereo,
+            ChannelLayout::Mono => Self::Mono,
+            ChannelLayout::Stereo | ChannelLayout::Channels(_) => Self::Stereo,
         }
     }
 }
@@ -274,9 +276,9 @@ impl TryFrom<&AudioFrameInfo> for LegacyAudioTagHeader {
     fn try_from(value: &AudioFrameInfo) -> Result<Self, Self::Error> {
         Ok(Self {
             sound_format: value.codec_id.try_into()?,
-            sound_rate: value.sound_info.sound_rate.into(),
-            sound_size: value.sound_info.sound_size.into(),
-            sound_type: value.sound_info.sound_type.into(),
+            sound_rate: value.format.sample_rate.into(),
+            sound_size: value.format.sample_format.into(),
+            sound_type: value.format.channels.into(),
             aac_packet_type: if value.codec_id != AudioCodecCommon::AAC {
                 None
             } else if value.frame_type == FrameType::SequenceStart {

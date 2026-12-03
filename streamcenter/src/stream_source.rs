@@ -365,7 +365,7 @@ impl StreamSource {
             if !handler.parsed_context.video_only {
                 let res = handler.data_sender.try_send(MediaFrame::AudioConfig {
                     timestamp_nano: 0,
-                    sound_info: audio_sh.1,
+                    audio_format: audio_sh.1,
                     config: Box::new(audio_sh.0.clone()),
                 });
                 if res.is_err() {

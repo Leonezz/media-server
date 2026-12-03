@@ -23,6 +23,10 @@ impl<W: io::Write> WriteTo<W> for AudioConfig {
                 writer.byte_align()?;
                 Ok(())
             }
+            Self::Opus(_) => Err(CodecCommonError::WriteAudioConfigFailed(
+                Box::new(self.clone()),
+                "opus config raw serialization is not supported".to_string(),
+            )),
         }
     }
 }

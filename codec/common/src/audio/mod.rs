@@ -1,4 +1,7 @@
-use crate::{FrameType, errors::CodecCommonError};
+use crate::{
+    FrameType,
+    errors::{CodecCommonError, CodecCommonResult},
+};
 pub mod reader;
 pub mod writer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,31 +49,97 @@ impl AudioCodecCommon {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum SoundRateCommon {
-    KHZ5D5,
-    KHZ11,
-    KHZ22,
-    KHZ44,
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum SampleRate {
+    Hz5512,
+    Hz7350,
+    Hz8000,
+    Hz11025,
+    Hz12000,
+    Hz16000,
+    Hz22050,
+    Hz24000,
+    Hz32000,
+    Hz44100,
+    Hz48000,
+    Hz64000,
+    Hz88200,
+    Hz96000,
+    Custom(u32),
 }
+
+impl SampleRate {
+    pub const fn as_hz(self) -> u32 {
+        match self {
+            Self::Hz5512 => 5_512,
+            Self::Hz7350 => 7_350,
+            Self::Hz8000 => 8_000,
+            Self::Hz11025 => 11_025,
+            Self::Hz12000 => 12_000,
+            Self::Hz16000 => 16_000,
+            Self::Hz22050 => 22_050,
+            Self::Hz24000 => 24_000,
+            Self::Hz32000 => 32_000,
+            Self::Hz44100 => 44_100,
+            Self::Hz48000 => 48_000,
+            Self::Hz64000 => 64_000,
+            Self::Hz88200 => 88_200,
+            Self::Hz96000 => 96_000,
+            Self::Custom(hz) => hz,
+        }
+    }
+
+    pub const fn from_hz(hz: u32) -> Self {
+        match hz {
+            5_512 => Self::Hz5512,
+            7_350 => Self::Hz7350,
+            8_000 => Self::Hz8000,
+            11_025 => Self::Hz11025,
+            12_000 => Self::Hz12000,
+            16_000 => Self::Hz16000,
+            22_050 => Self::Hz22050,
+            24_000 => Self::Hz24000,
+            32_000 => Self::Hz32000,
+            44_100 => Self::Hz44100,
+            48_000 => Self::Hz48000,
+            64_000 => Self::Hz64000,
+            88_200 => Self::Hz88200,
+            96_000 => Self::Hz96000,
+            other => Self::Custom(other),
+        }
+    }
+}
+
+impl From<u32> for SampleRate {
+    fn from(hz: u32) -> Self {
+        Self::from_hz(hz)
+    }
+}
+
+impl From<SampleRate> for u32 {
+    fn from(rate: SampleRate) -> Self {
+        rate.as_hz()
+    }
+}
+
 type AACSamplingFrequencyIndex = codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
-impl TryFrom<AACSamplingFrequencyIndex> for SoundRateCommon {
+impl TryFrom<AACSamplingFrequencyIndex> for SampleRate {
     type Error = CodecCommonError;
     fn try_from(value: AACSamplingFrequencyIndex) -> Result<Self, Self::Error> {
         match value {
-            AACSamplingFrequencyIndex::F96000 => Ok(Self::KHZ44),
-            AACSamplingFrequencyIndex::F88200 => Ok(Self::KHZ44),
-            AACSamplingFrequencyIndex::F64000 => Ok(Self::KHZ44),
-            AACSamplingFrequencyIndex::F48000 => Ok(Self::KHZ44),
-            AACSamplingFrequencyIndex::F44100 => Ok(Self::KHZ44),
-            AACSamplingFrequencyIndex::F32000 => Ok(Self::KHZ22),
-            AACSamplingFrequencyIndex::F24000 => Ok(Self::KHZ22),
-            AACSamplingFrequencyIndex::F22050 => Ok(Self::KHZ22),
-            AACSamplingFrequencyIndex::F16000 => Ok(Self::KHZ11),
-            AACSamplingFrequencyIndex::F12000 => Ok(Self::KHZ11),
-            AACSamplingFrequencyIndex::F11025 => Ok(Self::KHZ11),
-            AACSamplingFrequencyIndex::F8000 => Ok(Self::KHZ5D5),
-            AACSamplingFrequencyIndex::F7350 => Ok(Self::KHZ5D5),
+            AACSamplingFrequencyIndex::F96000 => Ok(Self::Hz96000),
+            AACSamplingFrequencyIndex::F88200 => Ok(Self::Hz88200),
+            AACSamplingFrequencyIndex::F64000 => Ok(Self::Hz64000),
+            AACSamplingFrequencyIndex::F48000 => Ok(Self::Hz48000),
+            AACSamplingFrequencyIndex::F44100 => Ok(Self::Hz44100),
+            AACSamplingFrequencyIndex::F32000 => Ok(Self::Hz32000),
+            AACSamplingFrequencyIndex::F24000 => Ok(Self::Hz24000),
+            AACSamplingFrequencyIndex::F22050 => Ok(Self::Hz22050),
+            AACSamplingFrequencyIndex::F16000 => Ok(Self::Hz16000),
+            AACSamplingFrequencyIndex::F12000 => Ok(Self::Hz12000),
+            AACSamplingFrequencyIndex::F11025 => Ok(Self::Hz11025),
+            AACSamplingFrequencyIndex::F8000 => Ok(Self::Hz8000),
+            AACSamplingFrequencyIndex::F7350 => Ok(Self::Hz7350),
             AACSamplingFrequencyIndex::Reserved(v) => {
                 Err(CodecCommonError::InvalidSamplingFrequencyIndex(v))
             }
@@ -81,45 +150,84 @@ impl TryFrom<AACSamplingFrequencyIndex> for SoundRateCommon {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum SoundSizeCommon {
-    Bit8,
-    Bit16,
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum SampleFormat {
+    U8,
+    S16,
+    S24,
+    S32,
+    F32,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum SoundTypeCommon {
+impl SampleFormat {
+    pub const fn bit_depth(self) -> u8 {
+        match self {
+            Self::U8 => 8,
+            Self::S16 => 16,
+            Self::S24 => 24,
+            Self::S32 | Self::F32 => 32,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum ChannelLayout {
     Mono,
     Stereo,
+    Channels(u8),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct SoundInfoCommon {
-    pub sound_rate: SoundRateCommon,
-    pub sound_size: SoundSizeCommon,
-    pub sound_type: SoundTypeCommon,
+impl ChannelLayout {
+    pub const fn count(self) -> u8 {
+        match self {
+            Self::Mono => 1,
+            Self::Stereo => 2,
+            Self::Channels(n) => n,
+        }
+    }
+
+    pub const fn from_count(channels: u8) -> Self {
+        match channels {
+            1 => Self::Mono,
+            2 => Self::Stereo,
+            n => Self::Channels(n),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub sample_rate: SampleRate,
+    pub sample_format: SampleFormat,
+    pub channels: ChannelLayout,
 }
 
 impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig>
-    for SoundInfoCommon
+    for AudioFormat
 {
     type Error = CodecCommonError;
     fn try_from(
         value: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     ) -> Result<Self, Self::Error> {
-        let sound_rate: SoundRateCommon = value.sampling_frequency_index.try_into()?;
-        let sound_type = if value.channel_configuration == 1 {
-            SoundTypeCommon::Mono
-        } else if value.channel_configuration == 0 {
+        let sample_rate = match value.sampling_frequency_index {
+            AACSamplingFrequencyIndex::Escape => {
+                let hz = value
+                    .sampling_frequency
+                    .ok_or(CodecCommonError::InvalidSamplingFrequencyIndex(0xF))?;
+                SampleRate::from_hz(hz)
+            }
+            idx => idx.try_into()?,
+        };
+        let channels = if value.channel_configuration == 0 {
             tracing::warn!("channel configuration is 0, treat as stereo");
-            SoundTypeCommon::Stereo
+            ChannelLayout::Stereo
         } else {
-            SoundTypeCommon::Stereo
+            ChannelLayout::from_count(value.channel_configuration)
         };
         Ok(Self {
-            sound_rate,
-            sound_size: SoundSizeCommon::Bit16,
-            sound_type,
+            sample_rate,
+            sample_format: SampleFormat::S16,
+            channels,
         })
     }
 }
@@ -128,7 +236,7 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
 pub struct AudioFrameInfo {
     pub codec_id: AudioCodecCommon,
     pub frame_type: FrameType,
-    pub sound_info: SoundInfoCommon,
+    pub format: AudioFormat,
     pub timestamp_nano: u64,
 }
 
@@ -136,20 +244,41 @@ impl AudioFrameInfo {
     pub fn new(
         codec_id: AudioCodecCommon,
         frame_type: FrameType,
-        sound_rate: SoundRateCommon,
-        sound_size: SoundSizeCommon,
-        sound_type: SoundTypeCommon,
+        sample_rate: SampleRate,
+        sample_format: SampleFormat,
+        channels: ChannelLayout,
         timestamp_nano: u64,
     ) -> Self {
         Self {
             codec_id,
             frame_type,
-            sound_info: SoundInfoCommon {
-                sound_rate,
-                sound_size,
-                sound_type,
+            format: AudioFormat {
+                sample_rate,
+                sample_format,
+                channels,
             },
             timestamp_nano,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpusConfig {
+    pub sample_rate: SampleRate,
+    pub channels: ChannelLayout,
+    pub pre_skip: u16,
+    pub inband_fec: bool,
+    pub dtx: bool,
+}
+
+impl Default for OpusConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: SampleRate::Hz48000,
+            channels: ChannelLayout::Stereo,
+            pre_skip: 0,
+            inband_fec: true,
+            dtx: false,
         }
     }
 }
@@ -157,6 +286,20 @@ impl AudioFrameInfo {
 #[derive(Debug, Clone)]
 pub enum AudioConfig {
     AAC(codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig),
+    Opus(OpusConfig),
+}
+
+impl AudioConfig {
+    pub fn audio_format(&self) -> CodecCommonResult<AudioFormat> {
+        match self {
+            Self::AAC(config) => config.try_into(),
+            Self::Opus(config) => Ok(AudioFormat {
+                sample_rate: config.sample_rate,
+                sample_format: SampleFormat::S16,
+                channels: config.channels,
+            }),
+        }
+    }
 }
 
 impl From<codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig>
@@ -169,10 +312,62 @@ impl From<codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificCo
     }
 }
 
+impl From<OpusConfig> for AudioConfig {
+    fn from(value: OpusConfig) -> Self {
+        Self::Opus(value)
+    }
+}
+
 impl From<&AudioConfig> for AudioCodecCommon {
     fn from(value: &AudioConfig) -> Self {
         match value {
             AudioConfig::AAC(_) => Self::AAC,
+            AudioConfig::Opus(_) => Self::OPUS,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sample_rate_roundtrip() {
+        assert_eq!(SampleRate::Hz48000.as_hz(), 48_000);
+        assert_eq!(SampleRate::from_hz(48_000), SampleRate::Hz48000);
+        assert_eq!(SampleRate::from_hz(44_100), SampleRate::Hz44100);
+        assert_eq!(SampleRate::from_hz(192_000), SampleRate::Custom(192_000));
+        assert_eq!(SampleRate::Custom(192_000).as_hz(), 192_000);
+    }
+
+    #[test]
+    fn test_aac_sampling_frequency_preserves_precision() {
+        assert_eq!(
+            SampleRate::try_from(AACSamplingFrequencyIndex::F48000).unwrap(),
+            SampleRate::Hz48000
+        );
+        assert_eq!(
+            SampleRate::try_from(AACSamplingFrequencyIndex::F96000).unwrap(),
+            SampleRate::Hz96000
+        );
+        assert_eq!(
+            SampleRate::try_from(AACSamplingFrequencyIndex::F8000).unwrap(),
+            SampleRate::Hz8000
+        );
+    }
+
+    #[test]
+    fn test_channel_layout_and_opus_config() {
+        assert_eq!(ChannelLayout::from_count(1), ChannelLayout::Mono);
+        assert_eq!(ChannelLayout::from_count(2), ChannelLayout::Stereo);
+        assert_eq!(ChannelLayout::from_count(6), ChannelLayout::Channels(6));
+        assert_eq!(ChannelLayout::Channels(6).count(), 6);
+
+        let opus = AudioConfig::Opus(OpusConfig::default());
+        assert_eq!(AudioCodecCommon::from(&opus), AudioCodecCommon::OPUS);
+        let fmt = opus.audio_format().unwrap();
+        assert_eq!(fmt.sample_rate, SampleRate::Hz48000);
+        assert_eq!(fmt.channels, ChannelLayout::Stereo);
+        assert_eq!(fmt.sample_format.bit_depth(), 16);
     }
 }
