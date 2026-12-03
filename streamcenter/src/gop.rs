@@ -1,7 +1,7 @@
 use crate::errors::StreamCenterResult;
 use codec_common::{
     FrameType,
-    audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo, SoundInfoCommon},
+    audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo},
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
 use flv_formats::tag::on_meta_data::OnMetaData;
@@ -21,7 +21,7 @@ pub enum MediaFrame {
     },
     AudioConfig {
         timestamp_nano: u64,
-        sound_info: SoundInfoCommon,
+        audio_format: AudioFormat,
         config: Box<AudioConfig>,
     },
     Audio {
@@ -338,7 +338,7 @@ impl Default for Gop {
 #[derive(Debug)]
 pub struct GopQueue {
     pub video_config: Option<VideoConfig>, // video config
-    pub audio_config: Option<(AudioConfig, SoundInfoCommon)>, // audio config, sound info
+    pub audio_config: Option<(AudioConfig, AudioFormat)>, // audio config, audio format
     pub script_frame: Option<MediaFrame>,
     pub gops: VecDeque<Gop>,
     total_frame_cnt: u64,
@@ -480,10 +480,10 @@ impl GopQueue {
             }
             MediaFrame::AudioConfig {
                 timestamp_nano: _,
-                sound_info,
+                audio_format,
                 config,
             } => {
-                self.audio_config = Some((*config.clone(), *sound_info));
+                self.audio_config = Some((*config.clone(), *audio_format));
                 is_sequence_header = true;
             }
             MediaFrame::Video {

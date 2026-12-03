@@ -190,14 +190,14 @@ impl MediaFrame {
             }
             Self::AudioConfig {
                 timestamp_nano,
-                sound_info,
+                audio_format,
                 config,
             } => {
                 let frame_info = AudioFrameInfo {
                     codec_id: config.as_ref().into(),
                     frame_type: FrameType::SequenceStart,
                     timestamp_nano: *timestamp_nano,
-                    sound_info: *sound_info,
+                    format: *audio_format,
                 };
                 let span = debug_span!("audio_config", ?frame_info);
                 let _enter = span.enter();
@@ -236,6 +236,7 @@ impl MediaFrame {
                                 },
                         })
                     }
+                    AudioConfig::Opus(_) => unimplemented!("opus audio config in legacy flv tag"),
                 }
             }
         }
@@ -305,7 +306,7 @@ impl MediaFrame {
                     tracing::debug!("got audio config: {:?}", audio_config);
                     return Ok(Self::AudioConfig {
                         timestamp_nano: 0,
-                        sound_info: frame_info.sound_info,
+                        audio_format: frame_info.format,
                         config: Box::new(audio_config),
                     });
                 }

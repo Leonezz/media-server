@@ -1,7 +1,9 @@
 use crate::gop::MediaFrame;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    audio::{AudioCodecCommon, AudioFrameInfo, SoundInfoCommon},
+    audio::{
+        AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+    },
     video::{H264VideoConfig, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
 use rtp_formats::packet::{
@@ -61,7 +63,7 @@ impl MediaFrame {
             },
             MediaFrame::AudioConfig {
                 timestamp_nano: _,
-                sound_info: _,
+                audio_format: _,
                 config: _,
             } => {
                 tracing::debug!("audio config frame, ignore");
@@ -103,10 +105,10 @@ impl MediaFrame {
                         frame_info: AudioFrameInfo {
                             codec_id: AudioCodecCommon::AAC,
                             frame_type: FrameType::CodedFrames,
-                            sound_info: SoundInfoCommon {
-                                sound_rate: codec_common::audio::SoundRateCommon::KHZ44,
-                                sound_size: codec_common::audio::SoundSizeCommon::Bit16,
-                                sound_type: codec_common::audio::SoundTypeCommon::Stereo,
+                            format: AudioFormat {
+                                sample_rate: SampleRate::from_hz(clock_rate as u32),
+                                sample_format: SampleFormat::S16,
+                                channels: ChannelLayout::Stereo,
                             },
                             timestamp_nano: pts_nano,
                         },
