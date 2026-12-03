@@ -11,9 +11,7 @@ crate-type = ["lib"]
 
 [dependencies]
 byteorder = { workspace = true }
-either = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["full"] }
 
 utils = { workspace = true }

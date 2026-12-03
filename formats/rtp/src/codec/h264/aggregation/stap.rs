@@ -7,6 +7,7 @@ use utils::traits::{
 use crate::codec::h264::{errors::RtpH264Error, util};
 
 // @see: RFC 6184 5.7.1. Single-Time Aggregation Packet (STAP) Figure 7
+/// ```text
 ///  0                   1                   2                   3
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -24,6 +25,7 @@ use crate::codec::h264::{errors::RtpH264Error, util};
 /// |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+/// ```
 
 #[derive(Debug)]
 pub struct StapAFormat {
@@ -62,6 +64,7 @@ impl DynamicSizedPacket for StapAFormat {
 }
 
 // @see: Figure 8
+/// ```text
 ///  0                   1                   2                   3
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -80,6 +83,7 @@ impl DynamicSizedPacket for StapAFormat {
 /// |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+/// ```
 #[derive(Debug)]
 pub struct StapBFormat {
     pub decode_order_number: u16,

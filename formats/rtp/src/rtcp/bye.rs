@@ -14,6 +14,7 @@ use crate::{
 use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
 
 // @see: RFC 3550 6.6 BYE: Goodbye RTCP Packet
+/// ```text
 ///        0                   1                   2                   3
 ///        0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 ///       +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -25,7 +26,7 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 ///       +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
 /// (opt) |     length    |             reason for leaving              ...
 ///       +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-///
+/// ```
 
 #[derive(Debug, Default, Clone)]
 pub struct RtcpByePacket {

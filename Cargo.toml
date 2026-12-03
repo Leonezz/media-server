@@ -32,26 +32,33 @@ authors = ["zhuwenq <zhuwenqa@outlook.com>"]
 repository = "https://github.com/leonezz/media-server"
 
 [workspace.dependencies]
-tokio = "1.47.1"
-tokio-util = "0.7.16"
-tracing = "0.1.41"
-clap = "4.5.48"
-thiserror = "2.0.16"
-serde = "1.0.226"
-serde_json = "1.0.145"
-config = "0.15.9"
-byteorder = "1.5.0"
-bitstream-io = "4.7.0"
+tokio = "1.54.1"
+tokio-util = "0.7.20"
+tokio-stream = "0.1.19"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+tracing-appender = "0.2.5"
+clap = "4.6.10"
+thiserror = "2.0.21"
+serde = "1.0.229"
+serde_json = "1.0.154"
+config = "0.15.27"
+byteorder = "1.5.1"
+bitstream-io = "4.10.0"
 num = "0.4.3"
-uuid = "1.18.1"
-either = "1.15.0"
+uuid = "1.29.3"
 hmac = "0.12.1"
 sha2 = "0.10.9"
 itertools = "0.14.0"
-futures = "0.3.31"
+futures = "0.3.34"
 base64 = "0.22.1"
-url = "2.5.7"
-chrono = "0.4.40"
+url = "2.5.9"
+chrono = "0.4.45"
+time = "0.3.55"
+axum = "0.8.9"
+scopeguard = "1.2.0"
+rand = "0.9.5"
+rand_core = "0.9.5"
 
 codec-aac = { path = "codec/aac" }
 codec-bitstream = { path = "codec/bitstream" }
@@ -66,7 +73,6 @@ rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp" }
 rtsp-formats = { path = "formats/rtsp" }
 sdp-formats = { path = "formats/sdp" }
-stun-formats = { path = "formats/stun" }
 webrtc-formats = { path = "formats/webrtc" }
 
 http-server = { path = "servers/http" }
@@ -80,22 +86,23 @@ unified-io = { path = "unifiedio" }
 utils = { path = "utils" }
 
 stream-center = { path = "streamcenter" }
+yam_server = { path = "yam_server" }
 
 [dependencies]
-tracing-subscriber = { version = "0.3.19", features = [
+tracing-subscriber = { workspace = true, features = [
     "time",
     "local-time",
     "fmt",
     "std",
     "env-filter",
 ] }
-thiserror = "2.0.16"
-tokio = "1.47.1"
-tracing = "0.1.41"
-clap = "4.5.48"
-time = { version = "0.3.44", features = ["macros"] }
-tracing-appender = "0.2.3"
-serde = { version = "1.0.226", features = ["derive"] }
-config = "0.15.16"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+time = { workspace = true, features = ["macros"] }
+tracing-appender = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+config = { workspace = true }
 
-yam_server = { path = "yam_server" }
+yam_server = { workspace = true }
