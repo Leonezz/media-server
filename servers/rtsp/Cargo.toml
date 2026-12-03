@@ -32,6 +32,7 @@ codec-h264 = { workspace = true }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
 stream-center = { workspace = true }
+rtp-adapter = { workspace = true }
 
 debug-tools = { workspace = true }
 

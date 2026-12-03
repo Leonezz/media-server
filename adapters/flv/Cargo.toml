@@ -1,0 +1,26 @@
+[package]
+name = "flv-adapter"
+description = "adapter converting between stream-center MediaFrame and FLV tags"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bitstream-io = { workspace = true }
+num = { workspace = true }
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+amf-formats = { workspace = true }
+codec-aac = { workspace = true }
+codec-bitstream = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+flv-formats = { workspace = true }
+stream-center = { workspace = true }
+utils = { workspace = true }

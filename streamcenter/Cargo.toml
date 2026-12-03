@@ -10,20 +10,11 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
-serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-bitstream-io = { workspace = true }
-num = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
-amf-formats = { workspace = true }
-flv-formats = { workspace = true }
-rtp-formats = { workspace = true }
-utils = { workspace = true }
 codec-common = { workspace = true }
-codec-h264 = { workspace = true }
-codec-aac = { workspace = true }
-codec-bitstream = { workspace = true }
+utils = { workspace = true }

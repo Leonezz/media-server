@@ -239,7 +239,10 @@ impl RtmpSession {
                                 }
                             }
                         }
-                        let tag = message.to_flv_tag(self.video_nalu_size_length.unwrap_or(4))?;
+                        let tag = flv_adapter::media_frame_to_flv_tag(
+                            &message,
+                            self.video_nalu_size_length.unwrap_or(4),
+                        )?;
                         self.chunk_stream.write_tag(tag).await?;
                         // message.log_runtime_stat();
                     }
@@ -517,7 +520,7 @@ impl RtmpSession {
                 tag_header,
                 body_with_filter: flv_tag_body,
             };
-            result.push(MediaFrame::from_flv_tag(
+            result.push(flv_adapter::flv_tag_to_media_frame(
                 flv_tag,
                 self.video_nalu_size_length.unwrap_or(4),
             )?);
@@ -773,7 +776,7 @@ impl RtmpSession {
         }
 
         self.stream_properties.stream_name = stream_name.to_string();
-        let media_sender = StreamCenter::publish(
+        let publish_response = StreamCenter::publish(
             &self.stream_center_event_sender,
             PublishProtocol::RTMP,
             &StreamIdentifier {
@@ -784,7 +787,7 @@ impl RtmpSession {
         )
         .await?;
         self.runtime_handle = SessionRuntime::Publish(Arc::new(RwLock::new(PublishHandle {
-            stream_data_producer: media_sender,
+            stream_data_producer: publish_response.frame_sender,
             no_data_since: None,
         })));
         Ok(())

@@ -1,5 +1,6 @@
 use std::{backtrace::Backtrace, io};
 
+use flv_adapter::errors::FlvAdapterError;
 use rtmp_formats::{chunk::errors::ChunkMessageError, handshake::errors::HandshakeError};
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
@@ -14,6 +15,8 @@ pub enum RtmpServerError {
     ChunkMessageReadFailed(#[from] ChunkMessageError),
     #[error("flv tag demux error: {0}")]
     FlvDemuxError(#[from] flv_formats::errors::FLVError),
+    #[error("flv adapter error: {0}")]
+    FlvAdapterError(#[from] FlvAdapterError),
     #[error("stream center operation error")]
     StreamCenterError(#[from] StreamCenterError),
     #[error("channel send data failed, {backtrace}")]

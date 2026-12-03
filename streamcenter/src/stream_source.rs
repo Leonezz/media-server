@@ -1,25 +1,26 @@
 use crate::{
+    control::StreamControl,
     errors::StreamCenterResult,
     gop::{GopQueue, MediaFrame},
-    make_fake_on_meta_data,
+    metadata::StreamMetadata,
     mix_queue::MixQueue,
     signal::StreamSignal,
     stream_center::StreamSourceDynamicInfo,
 };
 use codec_common::video::{H264VideoConfig, VideoCodecCommon};
-use num::ToPrimitive;
 use std::{
     cmp::{max, min},
     collections::HashMap,
     fmt,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{RwLock, mpsc};
-use tokio_util::bytes::Bytes;
 use tracing::trace_span;
 use utils::traits::buffer::GenericSequencer;
 use uuid::Uuid;
+
+const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq, Eq)]
 enum StreamStatus {
@@ -28,17 +29,21 @@ enum StreamStatus {
     Stopped,
 }
 
-#[derive(Debug, Hash, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Hash, Clone, PartialEq, Eq)]
 pub enum PublishProtocol {
     RTMP,
     RTSP,
+    WebRTC,
+    Custom(String),
 }
 
-#[derive(Debug, Hash, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Hash, Clone, PartialEq, Eq)]
 pub enum PlayProtocol {
     RTMP,
     HTTPFLV,
     RTSP,
+    WebRTC,
+    Custom(String),
 }
 
 #[derive(Debug, Hash, Clone, PartialEq, Eq)]
@@ -116,9 +121,11 @@ pub struct StreamSource {
     data_receiver: mpsc::Receiver<MediaFrame>,
     data_distributer: Arc<RwLock<HashMap<Uuid, SubscribeHandler>>>,
     stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
-    // data_consumer: broadcast::Receiver<FrameData>,
     status: StreamStatus,
     signal_receiver: mpsc::Receiver<StreamSignal>,
+    subscriber_control_receiver: mpsc::Receiver<StreamControl>,
+    publisher_control_sender: mpsc::Sender<StreamControl>,
+    last_keyframe_request: Option<Instant>,
     gop_cache: GopQueue,
     mix_queue: MixQueue,
 }
@@ -131,6 +138,8 @@ impl StreamSource {
         publish_protocol: PublishProtocol,
         data_receiver: mpsc::Receiver<MediaFrame>,
         signal_receiver: mpsc::Receiver<StreamSignal>,
+        subscriber_control_receiver: mpsc::Receiver<StreamControl>,
+        publisher_control_sender: mpsc::Sender<StreamControl>,
         data_distributer: Arc<RwLock<HashMap<Uuid, SubscribeHandler>>>,
         stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
     ) -> Self {
@@ -144,10 +153,12 @@ impl StreamSource {
             data_receiver,
             data_distributer,
             stream_dynamic_info,
-            // data_consumer: rx,
             gop_cache: GopQueue::new(6_0000, 8000),
             status: StreamStatus::NotStarted,
             signal_receiver,
+            subscriber_control_receiver,
+            publisher_control_sender,
+            last_keyframe_request: None,
             mix_queue: MixQueue::new(200, 50)
                 .with_drain_timeout(Duration::from_millis(500))
                 .with_av_sync_tolerance(Duration::from_millis(80)),
@@ -161,46 +172,74 @@ impl StreamSource {
         self.status = StreamStatus::Running;
         tracing::info!("stream is running, stream id: {:?}", self.identifier);
         loop {
-            match tokio::time::timeout(
-                tokio::time::Duration::from_millis(10),
-                self.data_receiver.recv(),
-            )
-            .await
-            {
-                Err(_) => {}
-                Ok(None) => {}
-                Ok(Some(frame)) => {
-                    if (frame.is_video() || frame.is_audio()) && !frame.is_sequence_header() {
-                        let _ = self.mix_queue.enqueue(frame).inspect_err(|err| {
-                            tracing::error!("enqueue frame to mix queue failed: {:?}", err);
-                        });
+            tokio::select! {
+                signal = self.signal_receiver.recv() => {
+                    match signal {
+                        Some(StreamSignal::Stop) | None => {
+                            self.status = StreamStatus::Stopped;
+                            return Ok(());
+                        }
+                    }
+                }
+                Some(control) = self.subscriber_control_receiver.recv() => {
+                    self.on_subscriber_control(control);
+                }
+                frame = self.data_receiver.recv() => {
+                    match frame {
+                        None => {
+                            self.status = StreamStatus::Stopped;
+                            return Ok(());
+                        }
+                        Some(frame) => {
+                            if (frame.is_video() || frame.is_audio()) && !frame.is_sequence_header() {
+                                let _ = self.mix_queue.enqueue(frame).inspect_err(|err| {
+                                    tracing::error!("enqueue frame to mix queue failed: {:?}", err);
+                                });
 
-                        for frame in self.mix_queue.try_dump() {
-                            if let Err(err) = self.on_media_frame(frame).await {
+                                for frame in self.mix_queue.try_dump() {
+                                    if let Err(err) = self.on_media_frame(frame).await {
+                                        tracing::error!("on media frame failed: {:?}", err);
+                                        return Err(err);
+                                    }
+                                }
+                            } else if let Err(err) = self.on_media_frame(frame).await {
                                 tracing::error!("on media frame failed: {:?}", err);
                                 return Err(err);
                             }
                         }
-                    } else {
-                        // sequence header or script frame
-                        if let Err(err) = self.on_media_frame(frame).await {
-                            tracing::error!("on media frame failed: {:?}", err);
-                            return Err(err);
-                        }
                     }
                 }
             }
+        }
+    }
 
-            match self.signal_receiver.try_recv() {
-                Err(_) => {}
-                Ok(signal) => match signal {
-                    StreamSignal::Stop => {
-                        self.status = StreamStatus::Stopped;
-                        return Ok(());
-                    }
-                },
+    fn on_subscriber_control(&mut self, control: StreamControl) {
+        match &control {
+            StreamControl::RequestKeyFrame => {
+                let now = Instant::now();
+                if let Some(last) = self.last_keyframe_request
+                    && now.duration_since(last) < KEYFRAME_REQUEST_COOLDOWN
+                {
+                    tracing::trace!(
+                        "throttled duplicate keyframe request for stream {:?}",
+                        self.identifier
+                    );
+                    return;
+                }
+                self.last_keyframe_request = Some(now);
+            }
+            StreamControl::Opaque(opaque) => {
+                tracing::trace!(
+                    "forwarding opaque control (domain={}) to publisher of {:?}",
+                    opaque.domain,
+                    self.identifier
+                );
             }
         }
+
+        // Ignore Closed/Full errors gracefully: publishers that don't support reverse
+        // control (e.g., RTMP) may drop their control_receiver.
+        let _ = self.publisher_control_sender.try_send(control);
     }
 
     async fn on_media_frame(&mut self, frame: MediaFrame) -> StreamCenterResult<()> {
@@ -234,8 +273,13 @@ impl StreamSource {
             }
         };
 
-        if !self.data_distributer.read().await.is_empty() && self.gop_cache.script_frame.is_none() {
-            let audio_codec = self.gop_cache.audio_config.as_ref().map(|(v, _)| v.into());
+        if !self.data_distributer.read().await.is_empty() && self.gop_cache.metadata_frame.is_none()
+        {
+            let audio_info = self
+                .gop_cache
+                .audio_config
+                .as_ref()
+                .map(|(v, fmt)| (v.into(), *fmt));
             if let Some((video_codec, video_height, video_width)) =
                 self.gop_cache.video_config.as_ref().map(|v| match v {
                     codec_common::video::VideoConfig::H264(H264VideoConfig {
@@ -245,24 +289,27 @@ impl StreamSource {
                         avc_decoder_configuration_record: _,
                     }) => (
                         VideoCodecCommon::AVC,
-                        sps.as_ref().map_or(0, |v| v.get_video_height()),
-                        sps.as_ref().map_or(0, |v| v.get_video_width()),
+                        sps.as_ref().map_or(0, |v| v.get_video_height() as u32),
+                        sps.as_ref().map_or(0, |v| v.get_video_width() as u32),
                     ),
                 })
-                && let Some(audio_codec) = audio_codec
+                && let Some((audio_codec, audio_fmt)) = audio_info
             {
-                let fake_meta = Some(make_fake_on_meta_data(
-                    audio_codec,
-                    video_codec,
-                    video_height.to_f64().unwrap(),
-                    video_width.to_f64().unwrap(),
-                ));
-                tracing::info!("make fake meta: {:?}", fake_meta);
-                self.gop_cache.script_frame = Some(MediaFrame::Script {
+                let metadata = StreamMetadata {
+                    video_codec: Some(video_codec),
+                    audio_codec: Some(audio_codec),
+                    width: Some(video_width),
+                    height: Some(video_height),
+                    audio_sample_rate: Some(audio_fmt.sample_rate.as_hz()),
+                    audio_sample_size: Some(audio_fmt.sample_format.bit_depth()),
+                    audio_channels: Some(audio_fmt.channels.count()),
+                    ..Default::default()
+                };
+                tracing::info!("synthesize stream metadata: {:?}", metadata);
+                self.gop_cache.metadata_frame = Some(MediaFrame::Metadata {
                     timestamp_nano: 0,
-                    on_meta_data: Box::new(fake_meta),
-                    payload: Bytes::new(),
-                })
+                    metadata: Box::new(metadata),
+                });
             }
         }
 
@@ -327,13 +374,17 @@ impl StreamSource {
                 self.gop_cache.get_video_frame_cnt() > 0;
         }
 
-        if let Some(script) = &self.gop_cache.script_frame {
-            let res = handler.data_sender.try_send(script.clone());
+        if let Some(metadata) = &self.gop_cache.metadata_frame {
+            let res = handler.data_sender.try_send(metadata.clone());
             if res.is_err() {
-                tracing::error!("distribute script frame data to {} failed: {:?}", key, res);
+                tracing::error!(
+                    "distribute metadata frame data to {} failed: {:?}",
+                    key,
+                    res
+                );
                 handler.stat.script_frame_send_fail_cnt += 1;
             } else {
-                tracing::info!("distribute script frame data to {} succeed", key);
+                tracing::info!("distribute metadata frame data to {} succeed", key);
                 handler.stat.script_frames_sent += 1;
             }
         }

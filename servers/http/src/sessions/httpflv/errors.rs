@@ -1,5 +1,6 @@
 use std::io;
 
+use flv_adapter::errors::FlvAdapterError;
 use flv_formats::errors::FLVError;
 use stream_center::{errors::StreamCenterError, events::StreamCenterEvent};
 use thiserror::Error;
@@ -14,6 +15,8 @@ pub enum HttpFlvSessionError {
     StreamCenterError(#[from] StreamCenterError),
     #[error("process flv tag bytes failed: {0:?}")]
     FlvError(#[from] FLVError),
+    #[error("flv adapter error: {0}")]
+    FlvAdapterError(#[from] FlvAdapterError),
 }
 
 pub type HttpFlvSessionResult<T> = Result<T, HttpFlvSessionError>;

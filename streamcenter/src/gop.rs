@@ -1,11 +1,9 @@
-use crate::errors::StreamCenterResult;
+use crate::{errors::StreamCenterResult, metadata::StreamMetadata};
 use codec_common::{
     FrameType,
     audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo},
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
-use flv_formats::tag::on_meta_data::OnMetaData;
-use num::ToPrimitive;
 use std::collections::VecDeque;
 use tokio_util::bytes::Bytes;
 
@@ -29,12 +27,9 @@ pub enum MediaFrame {
         frame_info: AudioFrameInfo,
         payload: Bytes,
     },
-    Script {
+    Metadata {
         timestamp_nano: u64,
-        // onMetaData should be the content of payload,
-        // note the payload still holds all the bytes
-        on_meta_data: Box<Option<OnMetaData>>,
-        payload: Bytes,
+        metadata: Box<StreamMetadata>,
     },
 }
 
@@ -79,15 +74,8 @@ impl MediaFrame {
     }
 
     #[inline]
-    pub fn is_script(&self) -> bool {
-        matches!(
-            self,
-            MediaFrame::Script {
-                timestamp_nano: _,
-                payload: _,
-                on_meta_data: _,
-            }
-        )
+    pub fn is_metadata(&self) -> bool {
+        matches!(self, MediaFrame::Metadata { .. })
     }
 
     pub fn get_presentation_timestamp_ns(&self) -> u64 {
@@ -98,7 +86,7 @@ impl MediaFrame {
             }
             | Self::AudioConfig { timestamp_nano, .. }
             | Self::VideoConfig { timestamp_nano, .. }
-            | Self::Script { timestamp_nano, .. } => *timestamp_nano,
+            | Self::Metadata { timestamp_nano, .. } => *timestamp_nano,
             Self::Video {
                 frame_info: VideoFrameInfo { timestamp, .. },
                 ..
@@ -120,7 +108,7 @@ impl MediaFrame {
             }
             | Self::AudioConfig { timestamp_nano, .. }
             | Self::VideoConfig { timestamp_nano, .. }
-            | Self::Script { timestamp_nano, .. } => *timestamp_nano,
+            | Self::Metadata { timestamp_nano, .. } => *timestamp_nano,
             Self::Video {
                 frame_info: VideoFrameInfo { timestamp, .. },
                 ..
@@ -142,7 +130,7 @@ impl MediaFrame {
             }
             | Self::AudioConfig { timestamp_nano, .. }
             | Self::VideoConfig { timestamp_nano, .. }
-            | Self::Script { timestamp_nano, .. } => *timestamp_nano = pts_nano,
+            | Self::Metadata { timestamp_nano, .. } => *timestamp_nano = pts_nano,
             Self::Video {
                 frame_info: VideoFrameInfo { timestamp, .. },
                 ..
@@ -165,7 +153,7 @@ impl MediaFrame {
             }
             | Self::AudioConfig { timestamp_nano, .. }
             | Self::VideoConfig { timestamp_nano, .. }
-            | Self::Script { timestamp_nano, .. } => *timestamp_nano = dts_nano,
+            | Self::Metadata { timestamp_nano, .. } => *timestamp_nano = dts_nano,
             Self::Video {
                 frame_info: VideoFrameInfo { timestamp, .. },
                 ..
@@ -322,7 +310,7 @@ impl Gop {
             MediaFrame::AudioConfig { .. } => {
                 self.audio_tag_cnt += 1;
             }
-            MediaFrame::Script { .. } => self.meta_tag_cnt += 1,
+            MediaFrame::Metadata { .. } => self.meta_tag_cnt += 1,
         }
 
         self.media_frames.push_back(frame);
@@ -339,7 +327,7 @@ impl Default for Gop {
 pub struct GopQueue {
     pub video_config: Option<VideoConfig>, // video config
     pub audio_config: Option<(AudioConfig, AudioFormat)>, // audio config, audio format
-    pub script_frame: Option<MediaFrame>,
+    pub metadata_frame: Option<MediaFrame>,
     pub gops: VecDeque<Gop>,
     total_frame_cnt: u64,
     max_duration_ms: u64,
@@ -354,7 +342,7 @@ impl GopQueue {
         Self {
             video_config: None,
             audio_config: None,
-            script_frame: None,
+            metadata_frame: None,
             gops: VecDeque::new(),
             max_duration_ms,
             max_frame_cnt,
@@ -457,9 +445,9 @@ impl GopQueue {
             );
             if let Some(gop) = dropped {
                 self.dropped_gops_cnt += 1;
-                self.dropped_video_cnt += gop.get_video_frame_cnt().to_u64().unwrap();
-                self.dropped_audio_cnt += gop.get_audio_frame_cnt().to_u64().unwrap();
-                self.total_frame_cnt -= gop.media_frames.len().to_u64().unwrap();
+                self.dropped_video_cnt += gop.get_video_frame_cnt() as u64;
+                self.dropped_audio_cnt += gop.get_audio_frame_cnt() as u64;
+                self.total_frame_cnt -= gop.media_frames.len() as u64;
             }
         }
 
@@ -495,18 +483,16 @@ impl GopQueue {
                     self.gops.push_back(Gop::new());
                 }
             }
-            MediaFrame::Script {
+            MediaFrame::Metadata {
                 timestamp_nano: pts,
-                on_meta_data,
-                payload,
+                metadata,
             } => {
-                self.script_frame = Some(MediaFrame::Script {
+                self.metadata_frame = Some(MediaFrame::Metadata {
                     timestamp_nano: *pts,
-                    on_meta_data: on_meta_data.clone(),
-                    payload: payload.clone(),
+                    metadata: metadata.clone(),
                 });
                 is_sequence_header = true;
-                tracing::info!("meta, pts: {}, data: {:?}", pts, on_meta_data);
+                tracing::info!("meta, pts: {}, data: {:?}", pts, metadata);
             }
         }
 
