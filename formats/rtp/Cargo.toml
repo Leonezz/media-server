@@ -24,6 +24,5 @@ codec-common = { workspace = true }
 itertools = { workspace = true }
 bitstream-io = { workspace = true }
 futures = { workspace = true }
-unified-io = { workspace = true }
 base64 = { workspace = true }
 sdp-formats = { workspace = true }

@@ -17,6 +17,7 @@ use utils::traits::{
 };
 
 // @see: RFC 3550 6.5 SDES: Source Description RTCP Packet
+/// ```text
 ///         0                   1                   2                   3
 ///         0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 ///        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -32,7 +33,7 @@ use utils::traits::{
 ///        |                             SDES items                        |
 ///        |                                ...                            |
 ///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
-///
+/// ```
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SDESItemType {

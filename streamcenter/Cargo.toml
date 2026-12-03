@@ -10,8 +10,6 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
-dashmap = "6.1.0"
-lazy_static = "1.5.0"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -29,5 +27,3 @@ codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 codec-aac = { workspace = true }
 codec-bitstream = { workspace = true }
-
-debug-tools = { path = "../debug_tools" }

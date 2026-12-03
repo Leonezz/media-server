@@ -19,7 +19,7 @@ num = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 url = { workspace = true }
 chrono = { workspace = true }
-scopeguard = "1.1"
+scopeguard = { workspace = true }
 
 unified-io = { workspace = true }
 rtsp-formats = { workspace = true }

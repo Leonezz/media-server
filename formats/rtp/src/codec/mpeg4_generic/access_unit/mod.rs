@@ -44,6 +44,7 @@ impl AccessUnitFragment {
     }
 }
 
+/// ```text
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |AU(1)                                                          |
 /// +                                                               |
@@ -57,6 +58,7 @@ impl AccessUnitFragment {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |AU(n) continued|
 /// |-+-+-+-+-+-+-+-+
+/// ```
 #[derive(Debug)]
 pub struct AccessUnitSection {
     pub access_units_or_fragment: Either<Vec<AccessUnit>, AccessUnitFragment>,
