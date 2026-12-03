@@ -391,7 +391,7 @@ impl RtspSession {
         if let Some(res) = self.session_pre_setup(stream_prop, true) {
             return Ok(Some(res));
         }
-        let media_sender = StreamCenter::publish(
+        let publish_response = StreamCenter::publish(
             &self.stream_center_event_sender,
             PublishProtocol::RTSP,
             &StreamIdentifier {
@@ -406,12 +406,12 @@ impl RtspSession {
             &self.stream_properities.as_ref().unwrap().stream_context,
         )
         .await;
-        if let Err(err) = media_sender {
+        if let Err(err) = publish_response {
             tracing::error!("rtsp stream publish to stream center failed: {}", err);
             return Err(err.into());
         }
         self.runtime_handle = SessionRuntime::Publish(Arc::new(RwLock::new(PublishHandle {
-            stream_data_producer: media_sender.unwrap(),
+            stream_data_producer: publish_response.unwrap().frame_sender,
             no_data_since: None,
         })));
         tracing::info!("rtsp stream publish to stream center succeed");

@@ -1,6 +1,9 @@
 use crate::{
+    control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
-    events::{StreamCenterEvent, StreamDescription, SubscribeResponse, SubscriberInfo},
+    events::{
+        PublishResponse, StreamCenterEvent, StreamDescription, SubscribeResponse, SubscriberInfo,
+    },
     gop::MediaFrame,
     signal::StreamSignal,
     stream_source::{
@@ -12,7 +15,7 @@ use codec_common::{audio::AudioConfig, video::VideoConfig};
 use std::{backtrace::Backtrace, collections::HashMap, sync::Arc, time::SystemTime};
 use tokio::sync::{
     RwLock,
-    mpsc::{self, Sender, UnboundedSender},
+    mpsc::{self, UnboundedSender},
     oneshot,
 };
 use uuid::Uuid;
@@ -28,6 +31,7 @@ pub struct StreamSourceDynamicInfo {
 #[derive(Debug)]
 struct StreamSourceHandles {
     signal_sender: mpsc::Sender<StreamSignal>,
+    subscriber_control_sender: mpsc::Sender<StreamControl>,
     _source_sender: mpsc::Sender<MediaFrame>,
 
     _stream_identifier: StreamIdentifier,
@@ -143,7 +147,7 @@ impl StreamCenter {
             .collect();
         let dynamic_info = stream.stream_dynamic_info.read().await;
         let description = StreamDescription {
-            publish_protocol: stream.publish_protocol,
+            publish_protocol: stream.publish_protocol.clone(),
             stream_id: stream._stream_identifier.clone(),
             video_config: dynamic_info.video_config.clone(),
             has_video: dynamic_info.has_video,
@@ -169,7 +173,7 @@ impl StreamCenter {
         protocol: PublishProtocol,
         stream_id: StreamIdentifier,
         context: HashMap<String, String>,
-        result_sender: oneshot::Sender<StreamCenterResult<mpsc::Sender<MediaFrame>>>,
+        result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     ) -> StreamCenterResult<()> {
         if self.streams.contains_key(&stream_id) {
             return result_sender
@@ -184,6 +188,8 @@ impl StreamCenter {
 
         let (frame_sender, frame_receiver) = mpsc::channel(128);
         let (signal_sender, signal_receiver) = mpsc::channel(1);
+        let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
+        let (publisher_control_sender, publisher_control_receiver) = mpsc::channel(64);
         let data_distributer = Arc::new(RwLock::new(HashMap::new()));
         let stream_source_dynamic_info = Arc::new(RwLock::new(StreamSourceDynamicInfo {
             has_video: true,
@@ -195,9 +201,11 @@ impl StreamCenter {
         let mut source = StreamSource::new(
             &stream_id.stream_name,
             &stream_id.app,
-            protocol,
+            protocol.clone(),
             frame_receiver,
             signal_receiver,
+            subscriber_control_receiver,
+            publisher_control_sender,
             Arc::clone(&data_distributer),
             Arc::clone(&stream_source_dynamic_info),
         );
@@ -206,6 +214,7 @@ impl StreamCenter {
             stream_id.clone(),
             StreamSourceHandles {
                 signal_sender,
+                subscriber_control_sender,
                 _source_sender: frame_sender.clone(),
                 _stream_identifier: stream_id.clone(),
                 data_distributer,
@@ -216,12 +225,17 @@ impl StreamCenter {
         );
         tokio::spawn(async move { source.run().await });
 
-        result_sender.send(Ok(frame_sender)).map_err(|err| {
-            tracing::error!("deliver publish success result to caller failed, {:?}", err);
-            StreamCenterError::ChannelSendFailed {
-                backtrace: Backtrace::capture(),
-            }
-        })?;
+        result_sender
+            .send(Ok(PublishResponse {
+                frame_sender,
+                control_receiver: publisher_control_receiver,
+            }))
+            .map_err(|err| {
+                tracing::error!("deliver publish success result to caller failed, {:?}", err);
+                StreamCenterError::ChannelSendFailed {
+                    backtrace: Backtrace::capture(),
+                }
+            })?;
 
         tracing::info!(
             "publish new stream success, stream_name: {}, app: {}, context: {:?}. total stream count: {}",
@@ -307,6 +321,7 @@ impl StreamCenter {
         let uuid = Uuid::now_v7();
         let source_has_video;
         let source_has_audio;
+        let control_sender;
         {
             let parsed_context: ParsedContext = (&context).into();
             let stream = self.streams.get_mut(&stream_id).expect("this must exist");
@@ -324,6 +339,7 @@ impl StreamCenter {
             let info = stream.stream_dynamic_info.read().await;
             source_has_video = info.has_video;
             source_has_audio = info.has_audio;
+            control_sender = stream.subscriber_control_sender.clone();
         }
 
         result_sender
@@ -332,6 +348,7 @@ impl StreamCenter {
                 has_video: source_has_video,
                 has_audio: source_has_audio,
                 media_receiver: rx,
+                control_sender,
             }))
             .map_err(|err| {
                 tracing::error!(
@@ -405,7 +422,7 @@ impl StreamCenter {
         protocol: PublishProtocol,
         stream_id: &StreamIdentifier,
         context: &HashMap<String, String>,
-    ) -> StreamCenterResult<Sender<MediaFrame>> {
+    ) -> StreamCenterResult<PublishResponse> {
         let (tx, rx) = oneshot::channel();
         let span = tracing::trace_span!(
             "publish",
@@ -644,5 +661,81 @@ impl StreamCenter {
 impl Default for StreamCenter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::OpaqueControl;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CustomProtoFeedback(u32);
+
+    #[tokio::test]
+    async fn test_reverse_control_channel_and_throttling() {
+        let mut center = StreamCenter::new();
+        let tx = center.get_event_sender();
+        let handle = tokio::spawn(async move {
+            let _ = center.run().await;
+        });
+
+        let stream_id = StreamIdentifier {
+            app: "live".to_string(),
+            stream_name: "test".to_string(),
+        };
+
+        let mut pub_res =
+            StreamCenter::publish(&tx, PublishProtocol::WebRTC, &stream_id, &HashMap::new())
+                .await
+                .unwrap();
+
+        let sub_res =
+            StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &stream_id, &HashMap::new())
+                .await
+                .unwrap();
+
+        // First RequestKeyFrame should be forwarded; immediate duplicate should be throttled
+        sub_res
+            .control_sender
+            .send(StreamControl::RequestKeyFrame)
+            .await
+            .unwrap();
+        sub_res
+            .control_sender
+            .send(StreamControl::RequestKeyFrame)
+            .await
+            .unwrap();
+
+        // Opaque protocol-specific control should always pass through untouched
+        sub_res
+            .control_sender
+            .send(StreamControl::Opaque(OpaqueControl::new(
+                "webrtc",
+                CustomProtoFeedback(42),
+            )))
+            .await
+            .unwrap();
+
+        let first = pub_res.control_receiver.recv().await.unwrap();
+        assert!(matches!(first, StreamControl::RequestKeyFrame));
+
+        let second = pub_res.control_receiver.recv().await.unwrap();
+        match second {
+            StreamControl::Opaque(ctrl) => {
+                assert_eq!(ctrl.domain, "webrtc");
+                assert_eq!(
+                    ctrl.downcast_ref::<CustomProtoFeedback>(),
+                    Some(&CustomProtoFeedback(42))
+                );
+            }
+            other => panic!(
+                "expected Opaque control (second RequestKeyFrame should be throttled), got {:?}",
+                other
+            ),
+        }
+
+        StreamCenter::unpublish(&tx, &stream_id).await.unwrap();
+        handle.abort();
     }
 }

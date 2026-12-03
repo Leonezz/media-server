@@ -1,0 +1,18 @@
+use std::io;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum FlvAdapterError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("parse flv tag failed: {0}")]
+    Flv(#[from] flv_formats::errors::FLVError),
+    #[error("parse h264 codec elements failed: {0}")]
+    H264Codec(#[from] codec_h264::errors::H264CodecError),
+    #[error("parse aac codec elements failed: {0}")]
+    AacCodec(#[from] codec_aac::errors::AACCodecError),
+    #[error("remux failed: {0}")]
+    RemuxFailed(String),
+}
+
+pub type FlvAdapterResult<T> = Result<T, FlvAdapterError>;

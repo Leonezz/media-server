@@ -1,4 +1,5 @@
 use crate::{
+    control::StreamControl,
     errors::StreamCenterResult,
     gop::MediaFrame,
     stream_source::{
@@ -16,7 +17,7 @@ pub enum StreamCenterEvent {
         protocol: PublishProtocol,
         stream_id: StreamIdentifier,
         context: HashMap<String, String>,
-        result_sender: oneshot::Sender<StreamCenterResult<mpsc::Sender<MediaFrame>>>, // success or not
+        result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     },
     Unpublish {
         stream_id: StreamIdentifier,
@@ -40,6 +41,12 @@ pub enum StreamCenterEvent {
 }
 
 #[derive(Debug)]
+pub struct PublishResponse {
+    pub frame_sender: mpsc::Sender<MediaFrame>,
+    pub control_receiver: mpsc::Receiver<StreamControl>,
+}
+
+#[derive(Debug)]
 pub struct SubscriberInfo {
     pub id: Uuid,
     pub play_protocol: PlayProtocol,
@@ -52,7 +59,7 @@ impl From<&SubscribeHandler> for SubscriberInfo {
     fn from(value: &SubscribeHandler) -> Self {
         Self {
             id: value.id,
-            play_protocol: value.play_protocol,
+            play_protocol: value.play_protocol.clone(),
             context: value.context.clone(),
             parsed_context: value.parsed_context.clone(),
             play_stat: value.stat.clone(),
@@ -78,4 +85,5 @@ pub struct SubscribeResponse {
     pub has_video: bool,
     pub has_audio: bool,
     pub media_receiver: mpsc::Receiver<MediaFrame>,
+    pub control_sender: mpsc::Sender<StreamControl>,
 }

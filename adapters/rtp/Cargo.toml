@@ -1,0 +1,19 @@
+[package]
+name = "rtp-adapter"
+description = "adapter converting between stream-center MediaFrame and RTP packetizer/sequencer items"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+codec-common = { workspace = true }
+rtp-formats = { workspace = true }
+stream-center = { workspace = true }
+utils = { workspace = true }

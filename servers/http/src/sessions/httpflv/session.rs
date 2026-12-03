@@ -100,7 +100,7 @@ impl HttpFlvSession {
 
                     if !has_audio_sequence_header
                         && !has_video_sequence_header
-                        && !frame.is_script()
+                        && !frame.is_metadata()
                     {
                         // we hold until sequence header
                         continue;
@@ -156,7 +156,8 @@ impl HttpFlvSession {
                     .map(|v| v.length_size_minus_one.checked_add(1).unwrap()),
             }
         }
-        let tag = frame.to_flv_tag(self.nalu_length_size.unwrap_or(4))?;
+        let tag =
+            flv_adapter::media_frame_to_flv_tag(&frame, self.nalu_length_size.unwrap_or(4))?;
         tag.write_to(bytes_buffer)?;
         bytes_buffer.write_u32::<BigEndian>(
             tag.tag_header

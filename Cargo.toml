@@ -14,6 +14,7 @@ path = "src/media_server.rs"
 [workspace]
 members = [
     ".",
+    "adapters/*",
     "codec/*",
     "formats/*",
     "servers/*",
@@ -86,6 +87,8 @@ unified-io = { path = "unifiedio" }
 utils = { path = "utils" }
 
 stream-center = { path = "streamcenter" }
+flv-adapter = { path = "adapters/flv" }
+rtp-adapter = { path = "adapters/rtp" }
 yam_server = { path = "yam_server" }
 
 [dependencies]
