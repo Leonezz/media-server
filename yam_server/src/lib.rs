@@ -1,5 +1,6 @@
 use http_server::{config::HttpServerConfig, server::HttpServer};
 use rtsp_server::server::RtspServer;
+use server_utils::service_bus::ServiceBus;
 use stream_center::stream_center;
 use tokio::signal;
 use tracing::{self};
@@ -15,6 +16,7 @@ pub async fn app_run(config: AppConfig) {
         println!("{}", msg);
     }
     let mut stream_center = stream_center::StreamCenter::new();
+    let service_bus = ServiceBus::new();
 
     if config.rtmp_server.enable {
         let mut rtmp_server = rtmp_server::server::RtmpServer::new(
@@ -51,6 +53,7 @@ pub async fn app_run(config: AppConfig) {
                 workers: config.http_server.workers,
             },
             stream_center.get_event_sender(),
+            service_bus.clone(),
         );
         tokio::spawn(async move {
             if let Err(err) = http_server.run().await {

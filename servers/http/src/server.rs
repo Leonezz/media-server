@@ -1,4 +1,5 @@
 use axum::routing::{get, post};
+use server_utils::service_bus::ServiceBus;
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
 
@@ -12,6 +13,7 @@ use crate::{
 pub struct HttpServerContext {
     pub config: HttpServerConfig,
     pub stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    pub service_bus: ServiceBus,
 }
 
 pub struct HttpServer {
@@ -22,11 +24,13 @@ impl HttpServer {
     pub fn new(
         config: HttpServerConfig,
         stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+        service_bus: ServiceBus,
     ) -> Self {
         Self {
             context: HttpServerContext {
                 config,
                 stream_center_event_sender,
+                service_bus,
             },
         }
     }
@@ -39,8 +43,8 @@ impl HttpServer {
                 "/live_stream/v1/{app}/{stream}",
                 get(routes::httpflv::serve),
             )
-            .with_state(self.context.clone())
-            .route("/webrtc/v1/whip", post(routes::whip::serve));
+            .route("/webrtc/v1/whip", post(routes::whip::serve))
+            .with_state(self.context.clone());
         let listener =
             tokio::net::TcpListener::bind((self.context.config.address, self.context.config.port))
                 .await
