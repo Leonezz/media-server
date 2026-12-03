@@ -15,6 +15,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
-flv-formats = { workspace = true }
 codec-common = { workspace = true }
 stream-center = { workspace = true }
