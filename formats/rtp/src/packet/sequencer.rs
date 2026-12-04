@@ -3,6 +3,7 @@ use crate::{
     codec::{
         h264::packet::sequencer::RtpH264BufferItem,
         mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem,
+        opus::RtpOpusBufferItem,
     },
     errors::RtpError,
     sequence_number::SequenceNumber,
@@ -18,6 +19,7 @@ pub enum RtpBufferVideoItem {
 #[derive(Debug)]
 pub enum RtpBufferAudioItem {
     AAC(RtpMpeg4GenericBufferItem),
+    Opus(RtpOpusBufferItem),
 }
 
 #[derive(Debug)]
@@ -31,6 +33,7 @@ impl RtpBufferItem {
         match self {
             Self::Audio(audio) => match audio {
                 RtpBufferAudioItem::AAC(aac) => aac.access_unit.presentation_timestamp_ms,
+                RtpBufferAudioItem::Opus(opus) => opus.rtp_header.timestamp,
             },
             Self::Video(video) => match video {
                 RtpBufferVideoItem::H264(h264) => h264
@@ -45,6 +48,7 @@ impl RtpBufferItem {
         match self {
             Self::Audio(audio) => match audio {
                 RtpBufferAudioItem::AAC(aac) => aac.rtp_header.sequence_number,
+                RtpBufferAudioItem::Opus(opus) => opus.rtp_header.sequence_number,
             },
             Self::Video(video) => match video {
                 RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,

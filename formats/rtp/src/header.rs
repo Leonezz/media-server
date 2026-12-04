@@ -60,11 +60,115 @@ impl Default for RtpHeader {
     }
 }
 
-#[derive(Debug, Clone)]
+pub const ONE_BYTE_EXTENSION_PROFILE: u16 = 0xBEDE;
+pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtpHeaderExtensionEntry {
+    pub id: u8,
+    pub payload: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtpHeaderExtension {
-    profile_defined: u16,
-    length: u16,
-    bytes: Bytes,
+    pub profile_defined: u16,
+    /// Length in 32-bit words (RFC 3550 Section 5.3.1).
+    pub length: u16,
+    pub bytes: Bytes,
+}
+
+impl RtpHeaderExtension {
+    /// Encode entries into an RFC 8285 One-Byte header extension (`0xBEDE`).
+    pub fn from_one_byte_entries(entries: &[RtpHeaderExtensionEntry]) -> RtpResult<Self> {
+        let mut buf = Vec::new();
+        for entry in entries {
+            if entry.id == 0 || entry.id > 14 {
+                return Err(RtpError::InvalidHeaderExtension(format!(
+                    "one-byte extension id must be in 1..=14, got {}",
+                    entry.id
+                )));
+            }
+            if entry.payload.is_empty() || entry.payload.len() > 16 {
+                return Err(RtpError::InvalidHeaderExtension(format!(
+                    "one-byte extension payload len must be in 1..=16, got {}",
+                    entry.payload.len()
+                )));
+            }
+            let len_minus_one = (entry.payload.len() - 1) as u8;
+            buf.push((entry.id << 4) | (len_minus_one & 0x0F));
+            buf.extend_from_slice(&entry.payload);
+        }
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        let words = u16::try_from(buf.len() / 4)
+            .map_err(|_| RtpError::PayloadTooLarge(buf.len()))?;
+        Ok(Self {
+            profile_defined: ONE_BYTE_EXTENSION_PROFILE,
+            length: words,
+            bytes: Bytes::from(buf),
+        })
+    }
+
+    /// Parse RFC 8285 One-Byte (`0xBEDE`) or Two-Byte (`0x1000`) extension entries.
+    pub fn parse_entries(&self) -> RtpResult<Vec<RtpHeaderExtensionEntry>> {
+        let mut entries = Vec::new();
+        let data = self.bytes.as_ref();
+        let mut offset = 0;
+
+        if self.profile_defined == ONE_BYTE_EXTENSION_PROFILE {
+            while offset < data.len() {
+                let first = data[offset];
+                if first == 0 {
+                    offset += 1;
+                    continue;
+                }
+                let id = first >> 4;
+                if id == 15 {
+                    break;
+                }
+                let len = ((first & 0x0F) as usize) + 1;
+                offset += 1;
+                if offset + len > data.len() {
+                    return Err(RtpError::InvalidHeaderExtension(
+                        "truncated one-byte rtp header extension".to_string(),
+                    ));
+                }
+                entries.push(RtpHeaderExtensionEntry {
+                    id,
+                    payload: self.bytes.slice(offset..offset + len),
+                });
+                offset += len;
+            }
+        } else if (self.profile_defined & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE {
+            while offset < data.len() {
+                let id = data[offset];
+                if id == 0 {
+                    offset += 1;
+                    continue;
+                }
+                if offset + 1 >= data.len() {
+                    return Err(RtpError::InvalidHeaderExtension(
+                        "truncated two-byte rtp header extension length".to_string(),
+                    ));
+                }
+                let len = data[offset + 1] as usize;
+                offset += 2;
+                if offset + len > data.len() {
+                    return Err(RtpError::InvalidHeaderExtension(
+                        "truncated two-byte rtp header extension payload".to_string(),
+                    ));
+                }
+                entries.push(RtpHeaderExtensionEntry {
+                    id,
+                    payload: self.bytes.slice(offset..offset + len),
+                });
+                offset += len;
+            }
+        }
+
+        Ok(entries)
+    }
 }
 
 impl DynamicSizedPacket for RtpHeaderExtension {
@@ -100,7 +204,7 @@ impl<R: io::Read> ReadFrom<R> for RtpHeader {
 
         let second_byte = reader.read_u8()?;
         let marker = ((second_byte >> 7) & 0b1) == 0b1;
-        let payload_type = first_byte & 0b0111_1111;
+        let payload_type = second_byte & 0b0111_1111;
 
         let sequence_number = reader.read_u16::<BigEndian>()?;
         let timestamp = reader.read_u32::<BigEndian>()?;
@@ -185,7 +289,7 @@ impl<R: io::Read> ReadFrom<R> for RtpHeaderExtension {
     fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
         let profile_defined = reader.read_u16::<BigEndian>()?;
         let length = reader.read_u16::<BigEndian>()?;
-        let mut bytes = vec![0; length as usize];
+        let mut bytes = vec![0; (length as usize) * 4];
         reader.read_exact(&mut bytes)?;
 
         Ok(Self {
@@ -284,11 +388,58 @@ impl RtpHeaderBuilder {
     }
 
     pub fn extension(&mut self, extension: RtpHeaderExtension) -> &mut Self {
+        self.header.extension = true;
         self.header.header_extension = Some(extension);
         self
     }
 
     pub fn build(&self) -> RtpHeader {
         self.header.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rtp_header_and_one_byte_extension_roundtrip() {
+        let entries = vec![
+            RtpHeaderExtensionEntry {
+                id: 1,
+                payload: Bytes::from_static(b"0"),
+            },
+            RtpHeaderExtensionEntry {
+                id: 3,
+                payload: Bytes::from_static(&[0x12, 0x34]),
+            },
+        ];
+        let ext = RtpHeaderExtension::from_one_byte_entries(&entries).unwrap();
+        assert_eq!(ext.profile_defined, ONE_BYTE_EXTENSION_PROFILE);
+        assert_eq!(ext.bytes.len(), (ext.length as usize) * 4);
+
+        let header = RtpHeaderBuilder::new()
+            .payload_type(96)
+            .marker(true)
+            .sequence_number(1024)
+            .timestamp(90_000)
+            .ssrc(0xDEAD_BEEF)
+            .extension(ext)
+            .build();
+
+        let mut buf = Vec::new();
+        header.write_to(&mut buf).unwrap();
+        assert_eq!(buf.len(), header.get_packet_bytes_count());
+
+        let parsed = RtpHeader::read_from(&mut Cursor::new(&buf)).unwrap();
+        assert_eq!(parsed.payload_type, 96);
+        assert!(parsed.marker);
+        assert!(parsed.extension);
+        assert_eq!(parsed.sequence_number, 1024);
+        assert_eq!(parsed.timestamp, 90_000);
+        assert_eq!(parsed.ssrc, 0xDEAD_BEEF);
+
+        let parsed_entries = parsed.header_extension.unwrap().parse_entries().unwrap();
+        assert_eq!(parsed_entries, entries);
     }
 }

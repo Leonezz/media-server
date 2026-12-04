@@ -184,22 +184,30 @@ impl<R: io::Read> ReadFrom<R> for SDESChunk {
     type Error = RtpError;
     fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
         let ssrc = reader.read_u32::<BigEndian>()?;
-        let bytes_read = 0;
+        let mut bytes_read = 4usize;
         let mut items = Vec::new();
         loop {
-            let item_type = reader.read_u8()?;
-            if item_type != 0 {
-                items.push(SDESItem::read_from(reader)?);
-            } else {
-                if bytes_read % 4 == 0 {
-                    break;
+            let raw_type = reader.read_u8()?;
+            bytes_read += 1;
+            if raw_type == 0 {
+                let rem = bytes_read % 4;
+                if rem != 0 {
+                    for _ in 0..(4 - rem) {
+                        let _ = reader.read_u8()?;
+                    }
                 }
-                let bytes_to_align_word = 4 - (bytes_read % 4);
-                for _ in 0..bytes_to_align_word {
-                    // skip padding bytes
-                    let _ = reader.read_u8()?;
-                }
+                break;
             }
+            let item_type: SDESItemType = raw_type.try_into()?;
+            if item_type == SDESItemType::PRIV {
+                todo!()
+            }
+            let item_body = SDESBody::read_from(reader.by_ref())?;
+            bytes_read += item_body.get_packet_bytes_count();
+            items.push(SDESItem {
+                item_type,
+                item_body,
+            });
         }
 
         Ok(Self { ssrc, items })

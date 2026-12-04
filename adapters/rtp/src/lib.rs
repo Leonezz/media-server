@@ -8,7 +8,7 @@ use codec_common::{
 use rtp_formats::packet::{
     packetizer::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpPacketizerVideoItem,
-        RtpTrivialPacketizerAACItem, RtpTrivialPacketizerH264Item,
+        RtpTrivialPacketizerAACItem, RtpTrivialPacketizerH264Item, RtpTrivialPacketizerOpusItem,
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
@@ -33,6 +33,11 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
             AudioCodecCommon::AAC => Some(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::AAC(
                 RtpTrivialPacketizerAACItem {
                     access_units: vec![payload],
+                },
+            ))),
+            AudioCodecCommon::OPUS => Some(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Opus(
+                RtpTrivialPacketizerOpusItem {
+                    frames: vec![payload],
                 },
             ))),
             _ => unimplemented!("unsupported audio format {:?}", frame_info),
@@ -109,6 +114,19 @@ pub fn rtp_buffer_item_to_media_frame(
                     payload: bytes.freeze(),
                 }
             }
+            RtpBufferAudioItem::Opus(opus) => MediaFrame::Audio {
+                frame_info: AudioFrameInfo {
+                    codec_id: AudioCodecCommon::OPUS,
+                    frame_type: FrameType::CodedFrames,
+                    format: AudioFormat {
+                        sample_rate: SampleRate::from_hz(clock_rate as u32),
+                        sample_format: SampleFormat::S16,
+                        channels: ChannelLayout::Stereo,
+                    },
+                    timestamp_nano: pts_nano,
+                },
+                payload: opus.payload,
+            },
         },
         RtpBufferItem::Video(video) => match video {
             RtpBufferVideoItem::H264(h264) => {

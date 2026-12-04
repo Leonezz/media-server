@@ -42,6 +42,11 @@ pub struct RtpTrivialPacketizerAACItem {
 }
 
 #[derive(Debug)]
+pub struct RtpTrivialPacketizerOpusItem {
+    pub frames: Vec<Bytes>,
+}
+
+#[derive(Debug)]
 pub enum RtpPacketizerVideoItem {
     H264(RtpTrivialPacketizerH264Item),
 }
@@ -49,6 +54,7 @@ pub enum RtpPacketizerVideoItem {
 #[derive(Debug)]
 pub enum RtpPacketizerAudioItem {
     AAC(RtpTrivialPacketizerAACItem),
+    Opus(RtpTrivialPacketizerOpusItem),
 }
 
 #[derive(Debug)]

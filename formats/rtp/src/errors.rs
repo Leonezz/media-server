@@ -48,6 +48,12 @@ pub enum RtpError {
     MTUTooSmall(usize),
     #[error("payload too large, exceeds u16 length: {0}")]
     PayloadTooLarge(usize),
+    #[error("invalid rtp header extension: {0}")]
+    InvalidHeaderExtension(String),
+    #[error("invalid rtcp feedback packet: {0}")]
+    InvalidRtcpFeedback(String),
+    #[error("opus packetization failed: {0}")]
+    OpusPacketizationFailed(String),
 }
 
 pub type RtpResult<T> = Result<T, RtpError>;
