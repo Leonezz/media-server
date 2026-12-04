@@ -13,4 +13,6 @@ pub struct AppCli {
     pub(crate) http_port: Option<u16>,
     #[arg(long, value_name = "RTSP_PORT")]
     pub(crate) rtsp_port: Option<u16>,
+    #[arg(long, value_name = "WEBRTC_PORT")]
+    pub(crate) webrtc_port: Option<u16>,
 }

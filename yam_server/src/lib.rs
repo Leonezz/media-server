@@ -95,6 +95,38 @@ pub async fn app_run(config: AppConfig) {
         }
     }
 
+    if config.webrtc_server.enable {
+        let webrtc_cfg = webrtc_server::config::WebRtcServerConfig {
+            enable: config.webrtc_server.enable,
+            address: config.webrtc_server.address.to_string(),
+            port: config.webrtc_server.port,
+            candidate_ips: config.webrtc_server.parsed_candidate_ips(),
+            ice_timeout_ms: config.webrtc_server.ice_timeout_ms,
+        };
+        match webrtc_server::server::WebRtcServer::new(
+            webrtc_cfg,
+            stream_center.get_event_sender(),
+            service_bus.clone(),
+        ) {
+            Ok(webrtc_server) => {
+                tokio::spawn(async move {
+                    if let Err(err) = webrtc_server.run().await {
+                        tracing::error!("webrtc server thread exit with err: {:?}", err);
+                    }
+                });
+                let msg = format!(
+                    "webrtc server is started with config: {:?}",
+                    config.webrtc_server
+                );
+                tracing::info!(msg);
+                println!("{}", msg);
+            }
+            Err(err) => {
+                tracing::error!("failed to initialize webrtc server: {:?}", err);
+            }
+        }
+    }
+
     tokio::spawn(async move {
         if let Err(err) = stream_center.run().await {
             tracing::error!("stream center thread exit with err: {:?}", err);

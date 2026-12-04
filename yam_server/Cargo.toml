@@ -20,5 +20,6 @@ config = { workspace = true }
 rtmp-server = { workspace = true }
 http-server = { workspace = true }
 rtsp-server = { workspace = true }
+webrtc-server = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true }

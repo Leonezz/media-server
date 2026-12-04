@@ -111,6 +111,7 @@ rtmp-server = { path = "servers/rtmp" }
 rtp-session = { path = "servers/rtp" }
 rtsp-server = { path = "servers/rtsp" }
 stun-server = { path = "servers/stun" }
+webrtc-server = { path = "servers/webrtc" }
 server-utils = { path = "servers/utils" }
 
 connection = { path = "connection" }
