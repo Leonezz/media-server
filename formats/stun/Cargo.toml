@@ -11,5 +11,6 @@ crate-type = ["lib"]
 
 [dependencies]
 thiserror = { workspace = true }
-utils = { workspace = true }
 byteorder = { workspace = true }
+tokio-util = { workspace = true }
+utils = { workspace = true }
