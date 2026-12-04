@@ -11,11 +11,20 @@ repository.workspace = true
 name = "yam_server"
 path = "src/media_server.rs"
 
+[[bin]]
+name = "stun_client"
+path = "src/stun_client.rs"
+
+[[bin]]
+name = "stun_server"
+path = "src/stun_server.rs"
+
 [workspace]
 members = [
     ".",
     "adapters/*",
     "codec/*",
+    "connection",
     "formats/*",
     "servers/*",
     "unifiedio",
@@ -23,6 +32,8 @@ members = [
     "streamcenter",
     "debug_tools",
     "yam_server",
+    "stun_client",
+    "stun_server",
 ]
 
 [workspace.package]
@@ -49,7 +60,10 @@ bitstream-io = "4.10.0"
 num = "0.4.3"
 uuid = "1.29.3"
 hmac = "0.12.1"
+md-5 = "0.10.6"
+sha1 = "0.10.7"
 sha2 = "0.10.9"
+crc32fast = "1.5.6"
 itertools = "0.14.0"
 futures = "0.3.34"
 base64 = "0.22.1"
@@ -74,14 +88,17 @@ rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp" }
 rtsp-formats = { path = "formats/rtsp" }
 sdp-formats = { path = "formats/sdp" }
+stun-formats = { path = "formats/stun" }
 webrtc-formats = { path = "formats/webrtc" }
 
 http-server = { path = "servers/http" }
 rtmp-server = { path = "servers/rtmp" }
 rtp-session = { path = "servers/rtp" }
 rtsp-server = { path = "servers/rtsp" }
+stun-server = { path = "servers/stun" }
 server-utils = { path = "servers/utils" }
 
+connection = { path = "connection" }
 unified-io = { path = "unifiedio" }
 
 utils = { path = "utils" }
@@ -90,6 +107,8 @@ stream-center = { path = "streamcenter" }
 flv-adapter = { path = "adapters/flv" }
 rtp-adapter = { path = "adapters/rtp" }
 yam_server = { path = "yam_server" }
+stun_client = { path = "stun_client" }
+stun_server = { path = "stun_server" }
 
 [dependencies]
 tracing-subscriber = { workspace = true, features = [
@@ -109,3 +128,5 @@ serde = { workspace = true, features = ["derive"] }
 config = { workspace = true }
 
 yam_server = { workspace = true }
+stun_client = { workspace = true }
+stun_server = { workspace = true }
