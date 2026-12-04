@@ -13,3 +13,6 @@ crate-type = ["lib"]
 thiserror = { workspace = true }
 utils = { workspace = true }
 byteorder = { workspace = true }
+hmac = { workspace = true }
+sha1 = { workspace = true }
+crc32fast = { workspace = true }

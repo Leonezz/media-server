@@ -16,13 +16,16 @@ use utils::traits::{fixed_packet::FixedPacket, reader::ReadFrom, writer::WriteTo
 // |                                                               |
 // +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+pub const STUN_METHOD_BINDING: u16 = 0x0001;
+
 //  0                 1
 //  2   3 4 5 6 7 8 9 0 1 2 3 4 5
 // +--+--+-+-+-+-+-+-+-+-+-+-+-+-+
 // |M |M |M|M|M|C|M|M|M|C|M|M|M|M|
 // |11|10|9|8|7|1|6|5|4|0|3|2|1|0|
 // +--+--+-+-+-+-+-+-+-+-+-+-+-+-+
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum STUNMessageClass {
     Request,
     Indication,
@@ -67,12 +70,12 @@ impl STUNMessageClass {
     }
 
     pub fn new(c1: bool, c0: bool) -> Self {
-        let value = ((c1 as u8) << 1) & (c0 as u8);
+        let value = ((c1 as u8) << 1) | (c0 as u8);
         Self::from(value)
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct STUNMessageType {
     pub method: u16, // 12 bits
     pub message_class: STUNMessageClass,
@@ -86,7 +89,7 @@ impl From<u16> for STUNMessageType {
         let m4_6 = (value >> 5) & 0b111;
         let m7_11 = (value >> 9) & 0b11111;
         Self {
-            method: m0_3 & (m4_6 << 4) & (m7_11 << 7),
+            method: m0_3 | (m4_6 << 4) | (m7_11 << 7),
             message_class: STUNMessageClass::new(c1, c0),
         }
     }
@@ -99,11 +102,11 @@ impl From<STUNMessageType> for u16 {
         let m7_11 = (value.method >> 7) & 0b11111;
         let c0 = value.message_class.c0() as u16;
         let c1 = value.message_class.c1() as u16;
-        m0_3 & (c0 << 4) & (m4_6 << 5) & (c1 << 8) & (m7_11 << 9)
+        m0_3 | (c0 << 4) | (m4_6 << 5) | (c1 << 8) | (m7_11 << 9)
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct STUNMessageHeader {
     #[allow(unused)]
     reserved_zero_2_bits: u8, // 2 bits, must be 0
@@ -116,6 +119,22 @@ pub struct STUNMessageHeader {
     /// The Magic Cookie field MUST contain the fixed value 0x2112A442 in network byte order.
     pub magic_cookie: u32,
     pub transaction_id: [u8; 12],
+}
+
+impl STUNMessageHeader {
+    pub fn new(
+        stun_message_type: STUNMessageType,
+        message_length: u16,
+        transaction_id: [u8; 12],
+    ) -> Self {
+        Self {
+            reserved_zero_2_bits: 0,
+            stun_message_type,
+            message_length,
+            magic_cookie: STUN_MAGIC_COOKIE,
+            transaction_id,
+        }
+    }
 }
 
 impl FixedPacket for STUNMessageHeader {
