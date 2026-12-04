@@ -341,6 +341,10 @@ fn build_accepted_media(
     for (i, ip) in candidate_ips.iter().enumerate() {
         attrs.push(Candidate::udp_host((i + 1).to_string(), *ip, udp_port).into_attr());
     }
+    attrs.push(SDPAttribute::Trivial(SDPTrivialAttribute {
+        name: "end-of-candidates".to_string(),
+        value: None,
+    }));
 
     SDPMediaDescription {
         media_line: SDPMediaLine {

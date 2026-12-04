@@ -60,7 +60,7 @@ fn default_webrtc_port() -> u16 {
 }
 
 fn default_webrtc_candidate_ips() -> String {
-    "127.0.0.1".to_string()
+    "auto".to_string()
 }
 
 fn default_webrtc_ice_timeout_ms() -> u64 {
@@ -81,13 +81,16 @@ impl Default for WebRtcServer {
 
 impl WebRtcServer {
     pub(crate) fn parsed_candidate_ips(&self) -> Vec<IpAddr> {
-        let ips: Vec<IpAddr> = self
-            .candidate_ips
+        let trimmed = self.candidate_ips.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return webrtc_server::config::detect_default_candidate_ips();
+        }
+        let ips: Vec<IpAddr> = trimmed
             .split(',')
             .filter_map(|s| s.trim().parse::<IpAddr>().ok())
             .collect();
         if ips.is_empty() {
-            vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]
+            webrtc_server::config::detect_default_candidate_ips()
         } else {
             ips
         }

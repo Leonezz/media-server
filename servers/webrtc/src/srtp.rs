@@ -86,11 +86,14 @@ fn profile_key_salt_lens(profile: SrtpProfile) -> WebRtcServerResult<(usize, usi
     }
 }
 
-/// RFC 3711 §4.3.1 / RFC 7714 §12 key derivation function (key_derivation_rate = 0).
+/// RFC 3711 §4.3.1 / RFC 7714 §11 key derivation function (key_derivation_rate = 0).
+///
+/// The master salt (12 bytes for AES-GCM or 14 bytes for AES-CM) is copied into `iv[..len]`
+/// with trailing zero padding, and the 8-bit label is always XORed at byte index 7.
 fn derive_key(master_key: &[u8], master_salt: &[u8], label: u8, out_len: usize) -> Vec<u8> {
     let mut iv = [0u8; 16];
     iv[..master_salt.len()].copy_from_slice(master_salt);
-    iv[master_salt.len() - 7] ^= label;
+    iv[7] ^= label;
 
     let mut out = vec![0u8; out_len];
     match master_key.len() {

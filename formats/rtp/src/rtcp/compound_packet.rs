@@ -145,30 +145,9 @@ impl RtcpCompoundPacket {
         if self.packets().is_empty() {
             return Err(RtpError::EmptyRtcpCompoundPacket);
         }
-
-        {
-            let payload_type = self.packets()[0].payload_type();
-            if payload_type != RtcpPayloadType::SenderReport
-                && payload_type != RtcpPayloadType::ReceiverReport
-            {
-                return Err(RtpError::BadFirstPacketInRtcpCompound);
-            }
-        }
-
-        for packet in self.packets()[1..].iter() {
-            if packet.payload_type() == RtcpPayloadType::ReceiverReport {
-                continue;
-            }
-            if let RtcpPacket::SourceDescription(pkt) = packet {
-                if pkt.get_cname().is_none() {
-                    return Err(RtpError::MissingCnameInRtcpCompound);
-                } else {
-                    return Ok(());
-                }
-            } else {
-                return Err(RtpError::BadCnamePositionInRtcpCompound);
-            }
-        }
+        // RFC 5506 (Reduced-Size RTCP, negotiated via `a=rtcp-rsize` in WebRTC) allows
+        // standalone feedback packets (PLI, FIR, NACK) and `[RR, Feedback]` compounds
+        // without requiring a leading SR/RR or SDES/CNAME packet.
         Ok(())
     }
 }

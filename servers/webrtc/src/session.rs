@@ -268,7 +268,14 @@ impl WebRtcSession {
                         frame = sub_resp.media_receiver.recv() => {
                             match frame {
                                 Some(media_frame) => {
-                                    if self.srtp.is_some()
+                                    if matches!(media_frame, stream_center::gop::MediaFrame::VideoConfig { .. }) {
+                                        // Always cache SPS/PPS into the H.264 packetizer even before DTLS-SRTP finishes
+                                        if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
+                                            && let Some(ref mut pkt) = self.video_packetizer
+                                        {
+                                            let _ = pkt.packetize(item);
+                                        }
+                                    } else if self.srtp.is_some()
                                         && let Err(err) = self.send_media_frame(media_frame).await
                                     {
                                         tracing::debug!(session_id = %self.session_id, "send_media_frame error: {}", err);

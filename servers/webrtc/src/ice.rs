@@ -4,7 +4,10 @@ use std::net::SocketAddr;
 
 use rand::Rng;
 use stun_formats::{
-    attributes::rfc8489::{ErrorCode, Username, XorMappedAddress},
+    attributes::{
+        rfc8445::UseCandidate,
+        rfc8489::{ErrorCode, Username, XorMappedAddress},
+    },
     builder::MessageBuilder,
     error_codes::ERROR_CODE_UNAUTHENTICATED,
     header::MessageClass,
@@ -76,7 +79,8 @@ impl IceLiteAgent {
         }
 
         // Verify USERNAME matches `<local_ufrag>:<remote_ufrag>` (if remote_ufrag is known)
-        let username_ok = match msg.get_attr::<Username>().transpose()? {
+        let parsed_username = msg.get_attr::<Username>().transpose()?;
+        let username_ok = match &parsed_username {
             Some(u) => {
                 if self.remote_ufrag.is_empty() {
                     u.0.starts_with(&self.local_ufrag)
@@ -90,6 +94,14 @@ impl IceLiteAgent {
         // Verify MESSAGE-INTEGRITY with local_pwd (short-term credential per RFC 8445 §7.3)
         let integrity_ok = StunMessage::verify_integrity(raw, self.local_pwd.as_bytes());
         if !username_ok || !integrity_ok {
+            tracing::warn!(
+                src = %src_addr,
+                expected_username = %self.expected_username(),
+                got_username = ?parsed_username.as_ref().map(|u| &u.0),
+                username_ok,
+                integrity_ok,
+                "ICE-Lite STUN authentication failed"
+            );
             let err_resp = MessageBuilder::new()
                 .binding()
                 .error()
@@ -101,9 +113,11 @@ impl IceLiteAgent {
             return Ok(Some(err_resp));
         }
 
-        // Update bound peer address (handles initial binding and NAT rebinding/drift)
-        if self.peer_addr != Some(src_addr) {
-            tracing::debug!(
+        // Update bound peer address on initial binding or when nominated via USE-CANDIDATE (RFC 8445 §7.3.1.5)
+        let nominated = msg.has_attr::<UseCandidate>();
+        if self.peer_addr.is_none() || (nominated && self.peer_addr != Some(src_addr)) {
+            tracing::info!(
+                nominated,
                 "ICE-Lite peer address updated: {:?} -> {}",
                 self.peer_addr,
                 src_addr

@@ -72,7 +72,11 @@ impl WebRtcServer {
         let bind_addr = format!("{}:{}", self.config.address, self.config.port);
         let socket = Arc::new(UdpSocket::bind(&bind_addr).await?);
         let actual_port = socket.local_addr()?.port();
-        tracing::info!("WebRtcServer listening on udp://{}", socket.local_addr()?);
+        tracing::info!(
+            "WebRtcServer listening on udp://{}, candidate_ips={:?}",
+            socket.local_addr()?,
+            self.config.candidate_ips
+        );
 
         let mut whip_rx: ServiceReceiver<WhipPublishRequest> = self.service_bus.register().await?;
         let mut whep_rx: ServiceReceiver<WhepPlayRequest> = self.service_bus.register().await?;
@@ -135,16 +139,40 @@ impl WebRtcServer {
         }
 
         // Slow path: initial STUN packet -> route via USERNAME `<local_ufrag>:<remote_ufrag>`
-        if demux_packet(data) == DemuxKind::Stun
-            && let Some(ufrag) = extract_local_ufrag(data)
-            && let Some(entry) = self.ufrag_routes.get(&ufrag)
-        {
-            let _ = entry
-                .cmd_tx
-                .try_send(SessionCommand::Packet(IncomingUdpPacket {
-                    src_addr,
-                    data: data.to_vec(),
-                }));
+        let kind = demux_packet(data);
+        if kind == DemuxKind::Stun {
+            match extract_local_ufrag(data) {
+                Some(ufrag) => {
+                    if let Some(entry) = self.ufrag_routes.get(&ufrag) {
+                        let _ = entry
+                            .cmd_tx
+                            .try_send(SessionCommand::Packet(IncomingUdpPacket {
+                                src_addr,
+                                data: data.to_vec(),
+                            }));
+                    } else {
+                        tracing::warn!(
+                            src = %src_addr,
+                            ufrag = %ufrag,
+                            "WebRtcServer STUN packet for unknown ufrag"
+                        );
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        src = %src_addr,
+                        len = data.len(),
+                        "WebRtcServer failed to extract ufrag from STUN packet"
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                src = %src_addr,
+                kind = ?kind,
+                len = data.len(),
+                "WebRtcServer received non-STUN packet from unbound addr"
+            );
         }
     }
 
