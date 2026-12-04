@@ -9,6 +9,10 @@ pub enum RtcpPayloadType {
     SourceDescription = 202,
     Bye = 203,
     App = 204,
+    /// RFC 4585 Transport Layer Feedback (RTPFB)
+    TransportLayerFeedback = 205,
+    /// RFC 4585 Payload-Specific Feedback (PSFB)
+    PayloadSpecificFeedback = 206,
 }
 
 impl TryFrom<u8> for RtcpPayloadType {
@@ -20,6 +24,8 @@ impl TryFrom<u8> for RtcpPayloadType {
             202 => Ok(Self::SourceDescription),
             203 => Ok(Self::Bye),
             204 => Ok(Self::App),
+            205 => Ok(Self::TransportLayerFeedback),
+            206 => Ok(Self::PayloadSpecificFeedback),
             _ => Err(RtpError::UnknownRtcpPayloadType(value)),
         }
     }

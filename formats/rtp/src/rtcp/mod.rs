@@ -3,6 +3,7 @@ use std::io::{self, Cursor, Read};
 use app::RtcpAppPacket;
 use bye::RtcpByePacket;
 use common_header::RtcpCommonHeader;
+use feedback::RtcpFeedbackPacket;
 use payload_types::RtcpPayloadType;
 use receiver_report::RtcpReceiverReport;
 use report_block::ReportBlock;
@@ -21,6 +22,7 @@ pub mod app;
 pub mod bye;
 pub mod common_header;
 pub mod compound_packet;
+pub mod feedback;
 pub mod framed;
 pub mod payload_types;
 pub mod receiver_report;
@@ -50,6 +52,8 @@ pub enum RtcpPacket {
     SourceDescription(RtcpSourceDescriptionPacket),
     Bye(RtcpByePacket),
     App(RtcpAppPacket),
+    TransportFeedback(RtcpFeedbackPacket),
+    PayloadFeedback(RtcpFeedbackPacket),
 }
 
 impl RtcpPacketTrait for RtcpPacket {
@@ -60,6 +64,8 @@ impl RtcpPacketTrait for RtcpPacket {
             RtcpPacket::SourceDescription(_) => RtcpPayloadType::SourceDescription,
             RtcpPacket::Bye(_) => RtcpPayloadType::Bye,
             RtcpPacket::App(_) => RtcpPayloadType::App,
+            RtcpPacket::TransportFeedback(_) => RtcpPayloadType::TransportLayerFeedback,
+            RtcpPacket::PayloadFeedback(_) => RtcpPayloadType::PayloadSpecificFeedback,
         }
     }
 
@@ -70,6 +76,9 @@ impl RtcpPacketTrait for RtcpPacket {
             RtcpPacket::SourceDescription(_) => None,
             RtcpPacket::Bye(_) => None,
             RtcpPacket::App(packet) => Some(packet.ssrc),
+            RtcpPacket::TransportFeedback(packet) | RtcpPacket::PayloadFeedback(packet) => {
+                Some(packet.sender_ssrc())
+            }
         }
     }
 
@@ -86,6 +95,9 @@ impl RtcpPacketTrait for RtcpPacket {
             }
             RtcpPacket::Bye(packet) => packet.ssrc_list.clone(),
             RtcpPacket::App(_) => vec![],
+            RtcpPacket::TransportFeedback(packet) | RtcpPacket::PayloadFeedback(packet) => {
+                vec![packet.media_ssrc()]
+            }
         }
     }
 
@@ -122,6 +134,9 @@ impl RtcpPacketSizeTrait for RtcpPacket {
             }
             RtcpPacket::Bye(packet) => packet.get_packet_bytes_count_without_padding(),
             RtcpPacket::App(packet) => packet.get_packet_bytes_count_without_padding(),
+            RtcpPacket::TransportFeedback(packet) | RtcpPacket::PayloadFeedback(packet) => {
+                packet.get_packet_bytes_count_without_padding()
+            }
         }
     }
     fn get_header(&self) -> RtcpCommonHeader {
@@ -131,6 +146,9 @@ impl RtcpPacketSizeTrait for RtcpPacket {
             RtcpPacket::SourceDescription(packet) => packet.get_header(),
             RtcpPacket::Bye(packet) => packet.get_header(),
             RtcpPacket::App(packet) => packet.get_header(),
+            RtcpPacket::TransportFeedback(packet) | RtcpPacket::PayloadFeedback(packet) => {
+                packet.get_header()
+            }
         }
     }
 }
@@ -158,8 +176,9 @@ impl<R: AsRef<[u8]>> TryReadRemainingFrom<RtcpCommonHeader, R> for RtcpPacket {
 
         // ignore padding bytes
         if header.padding && !remaining_bytes.is_empty() {
-            let padding_bytes = *remaining_bytes.last().unwrap();
-            remaining_bytes.truncate(padding_bytes as usize);
+            let padding_bytes = *remaining_bytes.last().unwrap() as usize;
+            let new_len = remaining_bytes.len().saturating_sub(padding_bytes);
+            remaining_bytes.truncate(new_len);
         }
 
         let mut cursor = Cursor::new(&remaining_bytes);
@@ -183,6 +202,12 @@ impl<R: AsRef<[u8]>> TryReadRemainingFrom<RtcpCommonHeader, R> for RtcpPacket {
                 header,
                 cursor.by_ref(),
             )?))),
+            RtcpPayloadType::TransportLayerFeedback => Ok(Some(Self::TransportFeedback(
+                RtcpFeedbackPacket::read_remaining_from(header, cursor.by_ref())?,
+            ))),
+            RtcpPayloadType::PayloadSpecificFeedback => Ok(Some(Self::PayloadFeedback(
+                RtcpFeedbackPacket::read_remaining_from(header, cursor.by_ref())?,
+            ))),
         }
     }
 }
@@ -196,6 +221,9 @@ impl<W: io::Write> WriteTo<W> for RtcpPacket {
             RtcpPacket::SourceDescription(packet) => packet.write_to(writer),
             RtcpPacket::Bye(packet) => packet.write_to(writer),
             RtcpPacket::App(packet) => packet.write_to(writer),
+            RtcpPacket::TransportFeedback(packet) | RtcpPacket::PayloadFeedback(packet) => {
+                packet.write_to(writer)
+            }
         }
     }
 }

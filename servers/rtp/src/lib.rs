@@ -1,5 +1,8 @@
 pub mod channel;
 pub mod errors;
+pub mod loss_detector;
+pub mod mux;
+pub mod packet_history;
 pub mod participant;
 pub mod rtcp_context;
 pub mod rtcp_observer;

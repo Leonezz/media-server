@@ -251,6 +251,11 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
                     self.access_units.extend(mpeg4_item.access_units);
                     Ok(())
                 }
+                crate::packet::packetizer::RtpPacketizerAudioItem::Opus(_) => Err(
+                    RtpError::Mpeg4PacketizationFailed(
+                        "opus audio item is not supported by mpeg4-generic packetizer".to_string(),
+                    ),
+                ),
             },
             _ => {
                 debug_assert!(false, "only mpeg4 audio item is supported");
