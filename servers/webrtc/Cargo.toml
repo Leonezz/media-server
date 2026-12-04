@@ -1,0 +1,39 @@
+[package]
+name = "webrtc-server"
+description = "WebRTC WHIP/WHEP media server (single UDP port ICE-Lite, DTLS-SRTP, SRTP/SRTCP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true, features = ["v4"] }
+rand = { workspace = true }
+byteorder = { workspace = true }
+time = { workspace = true }
+
+dimpl = { workspace = true }
+rcgen = { workspace = true }
+p256 = { workspace = true }
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+ctr = { workspace = true }
+
+utils = { workspace = true }
+codec-common = { workspace = true }
+sdp-formats = { workspace = true }
+stun-formats = { workspace = true }
+rtp-formats = { workspace = true }
+webrtc-formats = { workspace = true }
+rtp-session = { workspace = true }
+rtp-adapter = { workspace = true }
+stream-center = { workspace = true }
+server-utils = { workspace = true }
