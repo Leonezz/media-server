@@ -86,6 +86,7 @@ pub struct RtspMediaSession {
     session_handler: RuntimeHandler,
 
     first_rtp_packet_timestamp: Option<u32>,
+    last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
     rtp_clockrate: u64,
     ssrc: u32,
 }
@@ -172,6 +173,7 @@ impl RtspMediaSession {
             },
 
             first_rtp_packet_timestamp: None,
+            last_sps_pps: None,
             rtp_clockrate,
             ssrc,
         })
@@ -273,6 +275,7 @@ impl RtspMediaSession {
             },
 
             first_rtp_packet_timestamp: None,
+            last_sps_pps: None,
             ssrc,
         })
     }
@@ -525,6 +528,7 @@ impl RtspMediaSession {
                             rtp_unpacker,
                             media_frame_sender,
                             &mut self.first_rtp_packet_timestamp,
+                            &mut self.last_sps_pps,
                             fmtp,
                             rtpmap,
                             self.rtp_clockrate)
@@ -590,6 +594,7 @@ impl RtspMediaSession {
         rtp_unpacker: &mut Box<dyn RtpBufferedSequencer + Send>,
         media_frame_sender: &mut tokio::sync::mpsc::Sender<MediaFrame>,
         first_rtp_timestamp: &mut Option<u32>,
+        last_sps_pps: &mut Option<(Vec<u8>, Vec<u8>)>,
         fmtp: &Option<FormatParameters>,
         rtpmap: &RtpMap,
         rtp_clockrate: u64,
@@ -656,6 +661,18 @@ impl RtspMediaSession {
                         }
                     }
                     for packet in ready_packets {
+                        if let Some((sps_bytes, pps_bytes, config_frame)) =
+                            rtp_adapter::extract_h264_video_config(&packet)
+                        {
+                            let changed = last_sps_pps.as_ref().is_none_or(|(s, p)| {
+                                s.as_slice() != sps_bytes.as_slice()
+                                    || p.as_slice() != pps_bytes.as_slice()
+                            });
+                            if changed {
+                                *last_sps_pps = Some((sps_bytes, pps_bytes));
+                                let _ = media_frame_sender.send(config_frame).await;
+                            }
+                        }
                         match media_frame_sender.send(
                             rtp_adapter::rtp_buffer_item_to_media_frame(packet, first_rtp_timestamp.unwrap(), rtp_clockrate)
                         ).await {
