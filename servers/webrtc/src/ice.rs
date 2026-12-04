@@ -1,0 +1,187 @@
+//! ICE-Lite agent (RFC 8445) built directly on `formats/stun`.
+
+use std::net::SocketAddr;
+
+use rand::Rng;
+use stun_formats::{
+    attributes::rfc8489::{ErrorCode, Username, XorMappedAddress},
+    builder::MessageBuilder,
+    error_codes::ERROR_CODE_UNAUTHENTICATED,
+    header::MessageClass,
+    message::Message as StunMessage,
+    methods::StunMethod,
+};
+
+use crate::errors::{WebRtcServerError, WebRtcServerResult};
+
+/// Generate a random alphanumeric ICE credential string (ufrag or pwd).
+pub fn random_ice_token(len: usize) -> String {
+    const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut rng = rand::rng();
+    (0..len)
+        .map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char)
+        .collect()
+}
+
+/// Extract the `<local_ufrag>` prefix from a STUN `USERNAME` attribute (`<local>:<remote>`).
+pub fn extract_local_ufrag(raw_stun: &[u8]) -> Option<String> {
+    let msg = StunMessage::decode(raw_stun).ok()?;
+    let username = msg.get_attr::<Username>()?.ok()?;
+    let local = username.0.split(':').next()?;
+    if local.is_empty() {
+        None
+    } else {
+        Some(local.to_string())
+    }
+}
+
+/// Per-session ICE-Lite state.
+#[derive(Debug, Clone)]
+pub struct IceLiteAgent {
+    pub local_ufrag: String,
+    pub local_pwd: String,
+    pub remote_ufrag: String,
+    pub remote_pwd: String,
+    pub peer_addr: Option<SocketAddr>,
+}
+
+impl IceLiteAgent {
+    pub fn new(remote_ufrag: String, remote_pwd: String) -> Self {
+        Self {
+            local_ufrag: random_ice_token(8),
+            local_pwd: random_ice_token(24),
+            remote_ufrag,
+            remote_pwd,
+            peer_addr: None,
+        }
+    }
+
+    /// Expected `USERNAME` attribute value in incoming client Binding Requests (`local:remote`).
+    pub fn expected_username(&self) -> String {
+        format!("{}:{}", self.local_ufrag, self.remote_ufrag)
+    }
+
+    /// Handle an incoming STUN datagram from `src_addr` and return an optional STUN response.
+    pub fn handle_stun_packet(
+        &mut self,
+        raw: &[u8],
+        src_addr: SocketAddr,
+    ) -> WebRtcServerResult<Option<Vec<u8>>> {
+        let msg = StunMessage::decode(raw)?;
+        if msg.message_method() != StunMethod::BINDING {
+            return Ok(None);
+        }
+        if msg.message_class() != MessageClass::Request {
+            return Ok(None);
+        }
+
+        // Verify USERNAME matches `<local_ufrag>:<remote_ufrag>` (if remote_ufrag is known)
+        let username_ok = match msg.get_attr::<Username>().transpose()? {
+            Some(u) => {
+                if self.remote_ufrag.is_empty() {
+                    u.0.starts_with(&self.local_ufrag)
+                } else {
+                    u.0 == self.expected_username()
+                }
+            }
+            None => false,
+        };
+
+        // Verify MESSAGE-INTEGRITY with local_pwd (short-term credential per RFC 8445 §7.3)
+        let integrity_ok = StunMessage::verify_integrity(raw, self.local_pwd.as_bytes());
+        if !username_ok || !integrity_ok {
+            let err_resp = MessageBuilder::new()
+                .binding()
+                .error()
+                .transaction_id(*msg.transaction_id())
+                .attr(&ErrorCode::new(ERROR_CODE_UNAUTHENTICATED))?
+                .with_fingerprint()
+                .build()?
+                .encode()?;
+            return Ok(Some(err_resp));
+        }
+
+        // Update bound peer address (handles initial binding and NAT rebinding/drift)
+        if self.peer_addr != Some(src_addr) {
+            tracing::debug!(
+                "ICE-Lite peer address updated: {:?} -> {}",
+                self.peer_addr,
+                src_addr
+            );
+            self.peer_addr = Some(src_addr);
+        }
+
+        let resp = MessageBuilder::new()
+            .binding()
+            .success()
+            .transaction_id(*msg.transaction_id())
+            .attr(&XorMappedAddress(src_addr))?
+            .with_short_term_integrity(&self.local_pwd)
+            .with_fingerprint()
+            .build()?
+            .encode()
+            .map_err(WebRtcServerError::Stun)?;
+
+        Ok(Some(resp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stun_formats::{
+        attributes::rfc8445::{IceControlling, Priority, UseCandidate},
+        header::TransactionId,
+    };
+
+    #[test]
+    fn test_ice_lite_binding_request_and_response() {
+        let mut agent = IceLiteAgent::new("remUfrag".into(), "remPwd123456789012345678".into());
+        let tx_id = TransactionId::new_random();
+        let client_addr: SocketAddr = "192.168.1.42:51234".parse().unwrap();
+
+        let req = MessageBuilder::new()
+            .binding()
+            .request()
+            .transaction_id(tx_id)
+            .attr(&Username(agent.expected_username()))
+            .unwrap()
+            .attr(&Priority(0x6e00_1eff))
+            .unwrap()
+            .attr(&IceControlling(0x1122_3344_5566_7788))
+            .unwrap()
+            .attr(&UseCandidate)
+            .unwrap()
+            .with_short_term_integrity(&agent.local_pwd)
+            .with_fingerprint()
+            .build()
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        assert_eq!(
+            extract_local_ufrag(&req).as_deref(),
+            Some(agent.local_ufrag.as_str())
+        );
+
+        let resp_bytes = agent
+            .handle_stun_packet(&req, client_addr)
+            .unwrap()
+            .expect("expected binding success response");
+        assert_eq!(agent.peer_addr, Some(client_addr));
+
+        assert!(StunMessage::verify_fingerprint(&resp_bytes));
+        assert!(StunMessage::verify_integrity(
+            &resp_bytes,
+            agent.local_pwd.as_bytes()
+        ));
+
+        let resp = StunMessage::decode(&resp_bytes).unwrap();
+        assert_eq!(resp.message_class(), MessageClass::SuccessResponse);
+        assert_eq!(resp.transaction_id(), &tx_id);
+        assert_eq!(
+            resp.get_attr::<XorMappedAddress>().unwrap().unwrap().0,
+            client_addr
+        );
+    }
+}
