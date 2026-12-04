@@ -1,0 +1,19 @@
+[package]
+name = "turn-formats"
+description = "encoder and decoder for TURN protocol formats (RFC 8656)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+thiserror = { workspace = true }
+byteorder = { workspace = true }
+tokio-util = { workspace = true }
+
+utils = { workspace = true }
+stun-formats = { workspace = true }
+iana-formats = { workspace = true }

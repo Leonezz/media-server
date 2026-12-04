@@ -35,7 +35,7 @@ where
         tracing::debug!("trying server address: {}", remote);
         let endpoint = match config.protocol {
             Protocol::Tcp => connection::endpoint::ClientEndpoint::new_tcp(local_addr),
-            Protocol::Udp => connection::endpoint::ClientEndpoint::new_udp(local_addr),
+            Protocol::Udp => connection::endpoint::ClientEndpoint::new_udp(local_addr).await,
         }
         .inspect_err(|err| {
             eprintln!("error creating client endpoint: {}", err);

@@ -19,6 +19,10 @@ path = "src/stun_client.rs"
 name = "stun_server"
 path = "src/stun_server.rs"
 
+[[bin]]
+name = "turn_server"
+path = "src/turn_server.rs"
+
 [workspace]
 members = [
     ".",
@@ -34,6 +38,7 @@ members = [
     "yam_server",
     "stun_client",
     "stun_server",
+    "turn_server",
 ]
 
 [workspace.package]
@@ -74,6 +79,8 @@ axum = "0.8.9"
 scopeguard = "1.2.0"
 rand = "0.9.5"
 rand_core = "0.9.5"
+socket2 = "0.6.1"
+pnet = "0.35.0"
 
 codec-aac = { path = "codec/aac" }
 codec-bitstream = { path = "codec/bitstream" }
@@ -84,11 +91,13 @@ debug-tools = { path = "debug_tools" }
 
 amf-formats = { path = "formats/amf" }
 flv-formats = { path = "formats/flv" }
+iana-formats = { path = "formats/iana" }
 rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp" }
 rtsp-formats = { path = "formats/rtsp" }
 sdp-formats = { path = "formats/sdp" }
 stun-formats = { path = "formats/stun" }
+turn-formats = { path = "formats/turn" }
 webrtc-formats = { path = "formats/webrtc" }
 
 http-server = { path = "servers/http" }
@@ -109,6 +118,7 @@ rtp-adapter = { path = "adapters/rtp" }
 yam_server = { path = "yam_server" }
 stun_client = { path = "stun_client" }
 stun_server = { path = "stun_server" }
+turn_server = { path = "turn_server" }
 
 [dependencies]
 tracing-subscriber = { workspace = true, features = [
@@ -130,3 +140,4 @@ config = { workspace = true }
 yam_server = { workspace = true }
 stun_client = { workspace = true }
 stun_server = { workspace = true }
+turn_server = { workspace = true }
