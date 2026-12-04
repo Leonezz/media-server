@@ -264,8 +264,12 @@ impl WebRtcServer {
             .map_err(|_| WebRtcServerError::Ice("stream center subscribe dropped".into()))??;
 
         let mut ice = IceLiteAgent::new(String::new(), String::new());
-        let has_video = desc.has_video || !desc.has_audio;
-        let has_audio = desc.has_audio;
+        let (has_video, has_audio) = if !desc.has_video && !desc.has_audio {
+            // Stream just started publishing and hasn't emitted config/media frames yet
+            (true, true)
+        } else {
+            (desc.has_video, desc.has_audio)
+        };
         let negotiated = negotiate_sdp(NegotiateParams {
             role: SessionRole::WhepPlay,
             offer_sdp: &req.offer_sdp,

@@ -23,3 +23,6 @@ rtsp-server = { workspace = true }
 webrtc-server = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true }
+
+[dev-dependencies]
+stun-formats = { workspace = true }

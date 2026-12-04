@@ -162,6 +162,26 @@ impl WebRtcSession {
             }
         }
 
+        if role == SessionRole::WhipPublish
+            && negotiated.audio.is_some()
+            && let StreamHandle::Publish(ref pub_resp) = stream_handle
+        {
+            use codec_common::audio::{
+                AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
+            };
+            let _ = pub_resp
+                .frame_sender
+                .try_send(stream_center::gop::MediaFrame::AudioConfig {
+                    timestamp_nano: 0,
+                    audio_format: AudioFormat {
+                        sample_rate: SampleRate::Hz48000,
+                        sample_format: SampleFormat::S16,
+                        channels: ChannelLayout::Stereo,
+                    },
+                    config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+                });
+        }
+
         Ok(Self {
             session_id,
             stream_id,
