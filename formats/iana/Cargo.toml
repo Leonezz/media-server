@@ -1,0 +1,12 @@
+[package]
+name = "iana-formats"
+description = "const definitions registered in IANA"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
