@@ -24,3 +24,6 @@ iana-formats = { workspace = true }
 stun-server = { workspace = true }
 utils = { workspace = true }
 connection = { workspace = true }
+observability = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true }

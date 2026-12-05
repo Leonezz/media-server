@@ -34,10 +34,12 @@ pub struct RtmpChunkStream {
     write_timeout_ms: u64,
 
     chunk_size: u32,
+    in_chunk_size: u32,
     ack_window_size_read: Option<u32>,
     ack_window_size_write: Option<SetPeerBandwidth>,
     acknowledged_sequence_number: Option<u32>,
     total_wrote_bytes: u64,
+    total_read_bytes: u64,
     read_buffer_capacity: usize,
 }
 
@@ -54,16 +56,30 @@ impl RtmpChunkStream {
             chunk_writer: chunk::writer::Writer::new(),
             read_buffer: BytesMut::with_capacity(read_buffer_capacity as usize),
             read_buffer_capacity: read_buffer_capacity as usize,
-            // write_buffer: BytesMut::with_capacity(write_buffer_capacity as usize),
             stream: BufWriter::new(io),
             read_timeout_ms,
             write_timeout_ms,
             chunk_size,
+            in_chunk_size: 128,
             ack_window_size_read: None,
             ack_window_size_write: None,
             acknowledged_sequence_number: None,
             total_wrote_bytes: 0,
+            total_read_bytes: 0,
         }
+    }
+
+    pub fn total_read_bytes(&self) -> u64 {
+        self.total_read_bytes
+    }
+
+    pub fn chunk_params(&self) -> (u32, u32, Option<u32>, Option<u32>) {
+        (
+            self.in_chunk_size,
+            self.chunk_size,
+            self.ack_window_size_read,
+            self.ack_window_size_write.as_ref().map(|b| b.size),
+        )
     }
 
     pub fn total_wrote_bytes(&self) -> u64 {
@@ -112,6 +128,9 @@ impl RtmpChunkStream {
             .await
             {
                 Ok(Ok(len)) => {
+                    if len > 0 {
+                        self.total_read_bytes = self.total_read_bytes.saturating_add(len as u64);
+                    }
                     if len == 0 {
                         if self.read_buffer.is_empty() {
                             return Ok(None);
@@ -234,6 +253,7 @@ impl RtmpChunkStream {
 
     fn process_set_chunk_size_request(&mut self, request: SetChunkSize) {
         let chunk_size = request.chunk_size;
+        self.in_chunk_size = chunk_size;
         let old_size = self.chunk_reader.set_chunk_size(chunk_size as usize);
         tracing::trace!(
             "update read chunk size, from {} to {}",

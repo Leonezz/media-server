@@ -2,12 +2,14 @@ use crate::{
     errors::{RtspServerError, RtspServerResult},
     media_session::{MediaTransportIo, RtspMediaSession, RtspSessionCommand},
     middleware::RtspMiddleware,
+    obs::{RtspObservabilityMiddleware, RtspSessionNode, RtspStandardState},
     rtsp_server_simple_response,
 };
 use chrono::TimeDelta;
 use codec_common::audio::AudioConfig;
 use futures::{SinkExt, StreamExt};
 use num::ToPrimitive;
+use observability::NodeGuard;
 use rtp_formats::{
     codec::{
         h264::paramters::{
@@ -50,6 +52,7 @@ use server_utils::{
 use std::{collections::HashMap, net::SocketAddr, pin::Pin, sync::Arc};
 use stream_center::{
     errors::StreamCenterError,
+    events::EndpointInfo,
     gop::MediaFrame,
     stream_center::StreamCenter,
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
@@ -93,6 +96,9 @@ pub struct RtspSession {
     interleaved_inbound_senders: HashMap<u8, InterleavedInboundSender>,
     next_interleaved_channel: u8,
     middlewares: Vec<Box<dyn RtspMiddleware + Send>>,
+    obs_id: String,
+    obs_node: Option<Arc<RtspSessionNode>>,
+    obs_guard: Option<NodeGuard<RtspSessionNode>>,
 }
 
 impl RtspMiddleware for RtspSession {
@@ -138,6 +144,51 @@ impl RtspSession {
             interleaved_inbound_senders: HashMap::new(),
             next_interleaved_channel: 0,
             middlewares: vec![],
+            obs_id: Uuid::now_v7().to_string(),
+            obs_node: None,
+            obs_guard: None,
+        }
+    }
+
+    pub fn with_observability(
+        mut self,
+        obs_id: String,
+        obs_guard: NodeGuard<RtspSessionNode>,
+    ) -> Self {
+        let obs_node = obs_guard.arc();
+        self.obs_id = obs_id.clone();
+        self.obs_node = Some(Arc::clone(&obs_node));
+        self.obs_guard = Some(obs_guard);
+        self.middlewares
+            .push(Box::new(RtspObservabilityMiddleware::new(obs_id, obs_node)));
+        observability::gauge!(
+            "yams.sessions.active",
+            "protocol" => "rtsp",
+            "role" => "session"
+        )
+        .increment(1.0);
+        self
+    }
+
+    pub fn finish_observability(&mut self, reason: &str) {
+        if let Some(guard) = self.obs_guard.take() {
+            if let Some(ref obs_node) = self.obs_node {
+                obs_node.state.set(RtspStandardState::Closed);
+            }
+            observability::gauge!(
+                "yams.sessions.active",
+                "protocol" => "rtsp",
+                "role" => "session"
+            )
+            .decrement(1.0);
+            observability::obs_event!(
+                info,
+                node = %self.obs_id,
+                domain = "rtsp",
+                kind = "rtsp.closed",
+                reason = %reason,
+            );
+            guard.close_with(reason);
         }
     }
 
@@ -561,24 +612,29 @@ impl RtspSession {
         if let Some(res) = self.session_pre_setup(stream_prop, true) {
             return Ok(Some(res));
         }
-        let publish_response = StreamCenter::publish(
+        let stream_id = StreamIdentifier {
+            stream_name: self
+                .stream_properities
+                .as_ref()
+                .unwrap()
+                .stream_name
+                .clone(),
+            app: self.stream_properities.as_ref().unwrap().app.clone(),
+        };
+        let publish_response = StreamCenter::publish_with_endpoint(
             &self.stream_center_event_sender,
             PublishProtocol::RTSP,
-            &StreamIdentifier {
-                stream_name: self
-                    .stream_properities
-                    .as_ref()
-                    .unwrap()
-                    .stream_name
-                    .clone(),
-                app: self.stream_properities.as_ref().unwrap().app.clone(),
-            },
+            &stream_id,
+            EndpointInfo::new(Some(self.obs_id.clone()), Some(self.peer_addr)),
             &self.stream_properities.as_ref().unwrap().stream_context,
         )
         .await;
         if let Err(err) = publish_response {
             tracing::error!("rtsp stream publish to stream center failed: {}", err);
             return Err(err.into());
+        }
+        if let Some(ref obs_node) = self.obs_node {
+            obs_node.stream_id.set(format!("{}", stream_id));
         }
         self.runtime_handle = SessionRuntime::Publish(Arc::new(RwLock::new(PublishHandle {
             stream_data_producer: publish_response.unwrap().frame_sender,
@@ -640,18 +696,20 @@ impl RtspSession {
             return Ok(Some(res));
         }
 
-        let subscribe_response = StreamCenter::subscribe(
+        let stream_id = StreamIdentifier {
+            stream_name: self
+                .stream_properities
+                .as_ref()
+                .unwrap()
+                .stream_name
+                .clone(),
+            app: self.stream_properities.as_ref().unwrap().app.clone(),
+        };
+        let subscribe_response = StreamCenter::subscribe_with_endpoint(
             &self.stream_center_event_sender,
             PlayProtocol::RTSP,
-            &StreamIdentifier {
-                stream_name: self
-                    .stream_properities
-                    .as_ref()
-                    .unwrap()
-                    .stream_name
-                    .clone(),
-                app: self.stream_properities.as_ref().unwrap().app.clone(),
-            },
+            &stream_id,
+            EndpointInfo::new(Some(self.obs_id.clone()), Some(self.peer_addr)),
             &self.stream_properities.as_ref().unwrap().stream_context,
         )
         .await;
@@ -659,6 +717,9 @@ impl RtspSession {
         if let Err(err) = subscribe_response {
             tracing::error!("rtsp subscribe from stream center failed: {}", err);
             return Err(err.into());
+        }
+        if let Some(ref obs_node) = self.obs_node {
+            obs_node.stream_id.set(format!("{}", stream_id));
         }
 
         let subscribe_response = subscribe_response.unwrap();
@@ -807,6 +868,12 @@ impl RtspSession {
             response_builder =
                 response_builder.header(RtspHeader::Transport, format!("{}", server_transport));
             media_session.transport = server_transport.clone();
+            if let Some(ref obs_node) = self.obs_node {
+                let track_obs = media_session.track_obs();
+                track_obs.update_transport(&server_transport);
+                track_obs.node_key.set(self.obs_id.clone());
+                obs_node.add_track(track_obs);
+            }
             tokio::task::spawn(async move {
                 if let Err(err) = media_session.run().await {
                     tracing::error!("media session error: {:?}", err);
@@ -982,6 +1049,12 @@ impl RtspSession {
                 response_builder.header(RtspHeader::Transport, format!("{}", server_transport));
 
             media_session.transport = server_transport.clone();
+            if let Some(ref obs_node) = self.obs_node {
+                let track_obs = media_session.track_obs();
+                track_obs.update_transport(&server_transport);
+                track_obs.node_key.set(self.obs_id.clone());
+                obs_node.add_track(track_obs);
+            }
             tokio::task::spawn(async move {
                 if let Err(err) = media_session.run().await {
                     tracing::error!("media session error: {:?}", err);
@@ -1691,5 +1764,120 @@ a=control:streamid=0\r\n";
             .unwrap();
         let res = send_and_recv_response(&mut play_client, teardown).await;
         assert_eq!(res.status(), RtspStatus::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rtsp_observability_introspection_and_topology() {
+        let (obs_hub, _layer) = observability::ObservabilityHub::with_defaults();
+        let mut center = StreamCenter::with_observability(obs_hub.clone());
+        let stream_center_tx = center.get_event_sender();
+        tokio::spawn(async move {
+            let _ = center.run().await;
+        });
+
+        let spawn_obs_session = |obs_id: &str| {
+            let (c2s_tx, c2s_rx) = tokio::sync::mpsc::channel::<Bytes>(1024);
+            let (s2c_tx, s2c_rx) = tokio::sync::mpsc::channel::<Bytes>(1024);
+            let server_io = ChannelIo::new(c2s_rx, s2c_tx);
+            let client_io = ChannelIo::new(s2c_rx, c2s_tx);
+            let guard = obs_hub.register(
+                obs_id,
+                std::collections::BTreeMap::new(),
+                RtspSessionNode::new("127.0.0.1:50001".to_owned()),
+            );
+            let mut session = RtspSession::new(
+                stream_center_tx.clone(),
+                Box::pin(server_io),
+                "127.0.0.1:50001".parse().unwrap(),
+            )
+            .with_observability(obs_id.to_owned(), guard)
+            .with_middleware(Box::new(ResponseHeaderAppender));
+
+            tokio::spawn(async move {
+                let _ = session.run().await;
+                session.finish_observability("closed");
+            });
+            UnifiyStreamed::new(Box::pin(client_io), RtspMessageFramed)
+        };
+
+        let mut pub_client = spawn_obs_session("rtsp-pub-1");
+        let announce = RtspRequest::builder()
+            .method(RtspMethod::Announce)
+            .uri("rtsp://127.0.0.1:8554/live/obs_rtsp".parse().unwrap())
+            .version(RtspVersion::V1)
+            .header(RtspHeader::CSeq, "1")
+            .header(RtspHeader::ContentType, "application/sdp")
+            .body(TEST_SDP.to_owned())
+            .build()
+            .unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut pub_client, announce)
+                .await
+                .status(),
+            RtspStatus::OK
+        );
+
+        let pub_setup = RtspRequest::builder()
+            .method(RtspMethod::Setup)
+            .uri(
+                "rtsp://127.0.0.1:8554/live/obs_rtsp/streamid=0"
+                    .parse()
+                    .unwrap(),
+            )
+            .version(RtspVersion::V1)
+            .header(RtspHeader::CSeq, "2")
+            .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
+            .build()
+            .unwrap();
+        let res = send_and_recv_response(&mut pub_client, pub_setup).await;
+        assert_eq!(res.status(), RtspStatus::OK);
+        let pub_sid = res
+            .headers()
+            .get_unique(RtspHeader::Session)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let record = RtspRequest::builder()
+            .method(RtspMethod::Record)
+            .uri("rtsp://127.0.0.1:8554/live/obs_rtsp".parse().unwrap())
+            .version(RtspVersion::V1)
+            .header(RtspHeader::CSeq, "3")
+            .header(RtspHeader::Session, &pub_sid)
+            .build()
+            .unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut pub_client, record)
+                .await
+                .status(),
+            RtspStatus::OK
+        );
+
+        let pub_report = obs_hub
+            .get_node(Some("rtsp_session"), "rtsp-pub-1", false)
+            .expect("publisher rtsp_session node registered");
+        assert_eq!(pub_report.snapshot["state"], "recording");
+        assert_eq!(pub_report.snapshot["stream_id"], "live/obs_rtsp");
+        assert_eq!(pub_report.snapshot["methods"]["announce"], 1);
+        assert_eq!(pub_report.snapshot["methods"]["setup"], 1);
+        assert_eq!(pub_report.snapshot["methods"]["record"], 1);
+        assert_eq!(
+            pub_report.snapshot["tracks"][0]["transport"]["transport"],
+            "tcp_interleaved"
+        );
+
+        let stream_report = obs_hub
+            .get_node(Some("stream"), "live/obs_rtsp", false)
+            .expect("stream node registered");
+        assert_eq!(
+            stream_report.snapshot["topology"]["publisher"]["protocol"],
+            "rtsp"
+        );
+        assert_eq!(
+            stream_report.snapshot["topology"]["publisher"]["session_id"],
+            "rtsp-pub-1"
+        );
     }
 }

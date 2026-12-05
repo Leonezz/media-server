@@ -125,6 +125,7 @@ impl Agent {
         match message.message_class() {
             MessageClass::Request => match message.message_method() {
                 StunMethod::BINDING => {
+                    observability::counter!("yams.stun.binding_requests_total").increment(1);
                     let response = Message::builder()
                         .success()
                         .binding()
@@ -137,6 +138,11 @@ impl Agent {
                     Ok(AgentEvent::OutgoingMessage(response))
                 }
                 _ => {
+                    observability::counter!(
+                        "yams.stun.errors_total",
+                        "code" => "400"
+                    )
+                    .increment(1);
                     let response = Message::builder()
                         .error()
                         .transaction_id(*message.transaction_id())

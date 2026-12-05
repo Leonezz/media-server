@@ -1,33 +1,55 @@
-use std::{
-    io, net::{IpAddr, SocketAddr}, pin::Pin, time::Duration
+use crate::{
+    SERVER_AGENT,
+    errors::{RtspServerError, RtspServerResult},
+    obs::RtspTrackObs,
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use rtp_formats::{
     codec::{
-        h264::{packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer}, paramters::rfc6184::RtpH264Fmtp},
-        mpeg4_generic::{packet::{packetizer::RtpMpeg4GenericPacketPacketizer, sequencer::RtpMpeg4GenericSequencer}, parameters::rfc3640::RtpMpeg4Fmtp},
-    }, packet::{packetizer::RtpTrivialPacketPacketizer, sequencer::{RtpBufferedSequencer, RtpTrivialSequencer}, RtpTrivialPacket}, payload_types::rtp_payload_type::get_rtp_clockrate, rtcp::RtcpPacket
+        h264::{
+            packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
+            paramters::rfc6184::RtpH264Fmtp,
+        },
+        mpeg4_generic::{
+            packet::{
+                packetizer::RtpMpeg4GenericPacketPacketizer, sequencer::RtpMpeg4GenericSequencer,
+            },
+            parameters::rfc3640::RtpMpeg4Fmtp,
+        },
+    },
+    packet::{
+        RtpTrivialPacket,
+        packetizer::RtpTrivialPacketPacketizer,
+        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer},
+    },
+    payload_types::rtp_payload_type::get_rtp_clockrate,
+    rtcp::RtcpPacket,
 };
 use rtp_session::{
     session::{RtpSession, RtpSessionCommand},
     simple_statistics::RtpSessionSimpleStatistics,
 };
-use rtsp_formats::{
-    header::transport::TransportHeader, sdp_extension::control::RtspSDPControl,
-};
+use rtsp_formats::{header::transport::TransportHeader, sdp_extension::control::RtspSDPControl};
 use sdp_formats::{
-    attributes::{fmtp::FormatParameters, rtpmap::RtpMap}, session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType}
+    attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
+    session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType},
 };
-use stream_center::{gop::MediaFrame};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use stream_center::gop::MediaFrame;
 use tokio::sync::broadcast::error::TryRecvError;
 use tracing::{Instrument, Span};
 use unified_io::{UnifiedIO, udp::UdpIO};
 use url::Url;
-use utils::{random::{random_u16, random_u32}, traits::buffer::GenericSequencer};
-use crate::{
-    SERVER_AGENT,
-    errors::{RtspServerError, RtspServerResult},
+use utils::{
+    random::{random_u16, random_u32},
+    traits::buffer::GenericSequencer,
 };
 
 #[derive(Debug)]
@@ -46,16 +68,16 @@ pub enum RtspSessionCommand {
 }
 
 enum RuntimeHandler {
-    Play{
+    Play {
         media_frame_receiver: tokio::sync::mpsc::Receiver<MediaFrame>,
         rtp_packetizer: Box<dyn RtpTrivialPacketPacketizer + Send>,
     },
-    Publish{
+    Publish {
         media_frame_sender: tokio::sync::mpsc::Sender<MediaFrame>,
         rtp_receiver: tokio::sync::mpsc::Receiver<RtpTrivialPacket>,
         rtp_sequencer: RtpTrivialSequencer,
         rtp_unpacker: Box<dyn RtpBufferedSequencer + Send>,
-        
+
         control: Box<RtspSDPControl>,
         bandwidth: Option<u64>,
         rtpmap: RtpMap,
@@ -93,6 +115,7 @@ pub struct RtspMediaSession {
     last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
     rtp_clockrate: u64,
     ssrc: u32,
+    track_obs: Arc<RtspTrackObs>,
 }
 
 impl RtspMediaSession {
@@ -112,10 +135,13 @@ impl RtspMediaSession {
         let fmtp = media_sdp.get_fmtp();
         if fmtp.is_none() {
             tracing::error!("fmtp not found in media attributes");
-            return Err(RtspServerError::InvalidMediaDescription("fmtp not found in media description".to_string()));
+            return Err(RtspServerError::InvalidMediaDescription(
+                "fmtp not found in media description".to_string(),
+            ));
         }
         let ssrc = random_u32();
-        let rtp_packetizer = Self::create_rtp_packetizer(ssrc, &fmtp.unwrap(), rtpmap.encoding_name.clone())?;
+        let rtp_packetizer =
+            Self::create_rtp_packetizer(ssrc, &fmtp.unwrap(), rtpmap.encoding_name.clone())?;
         let (rtp_command_tx, rtp_command_rx) =
             tokio::sync::mpsc::channel::<RtpSessionCommand>(1000);
 
@@ -136,6 +162,18 @@ impl RtspMediaSession {
             rtp_command_rx,
             None,
         );
+        let track_obs = Arc::new(RtspTrackObs::new(
+            control.to_string(),
+            format!("{:?}", media_sdp.media_line.media_type),
+            rtpmap.encoding_name.clone(),
+            rtpmap.payload_type,
+            false,
+            &transport,
+            rtp_session.inspect_handle().with_codec(
+                Some(rtpmap.payload_type),
+                Some(rtpmap.encoding_name.clone()),
+            ),
+        ));
         tracing::info!("new rtsp media play session is created");
 
         let stream_name = uri.path();
@@ -163,15 +201,15 @@ impl RtspMediaSession {
             media_type: media_sdp.media_line.media_type.clone(),
             session_handler: RuntimeHandler::Play {
                 media_frame_receiver,
-                rtp_packetizer
+                rtp_packetizer,
             },
 
             first_rtp_packet_timestamp: None,
             last_sps_pps: None,
             rtp_clockrate,
             ssrc,
+            track_obs,
         })
-
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn new_publish_session(
@@ -185,9 +223,13 @@ impl RtspMediaSession {
         media_frame_sender: tokio::sync::mpsc::Sender<MediaFrame>,
     ) -> RtspServerResult<Self> {
         let control = Self::extract_control_attribute(&media_description)?;
-        let rtpmap: RtpMap = media_description.get_rtp_map().ok_or(RtspServerError::InvalidMediaDescription(
-            format!("no rtpmap found in media description: {}", media_description)
-        ))?;
+        let rtpmap: RtpMap =
+            media_description
+                .get_rtp_map()
+                .ok_or(RtspServerError::InvalidMediaDescription(format!(
+                    "no rtpmap found in media description: {}",
+                    media_description
+                )))?;
         let fmtp = media_description.get_fmtp();
         let bandwidth = Self::extract_bandwidth(&media_description).ok();
 
@@ -218,6 +260,18 @@ impl RtspMediaSession {
             rtp_command_rx,
             Some(rtp_tx),
         );
+        let track_obs = Arc::new(RtspTrackObs::new(
+            control.to_string(),
+            format!("{:?}", media_description.media_line.media_type),
+            rtpmap.encoding_name.clone(),
+            rtpmap.payload_type,
+            true,
+            &transport,
+            rtp_session.inspect_handle().with_codec(
+                Some(rtpmap.payload_type),
+                Some(rtpmap.encoding_name.clone()),
+            ),
+        ));
 
         tracing::info!("new rtsp media publish session is created");
 
@@ -255,12 +309,13 @@ impl RtspMediaSession {
                 bandwidth,
                 rtpmap,
                 fmtp,
-                media_description: Box::new(media_description)
+                media_description: Box::new(media_description),
             },
 
             first_rtp_packet_timestamp: None,
             last_sps_pps: None,
             ssrc,
+            track_obs,
         })
     }
 
@@ -300,20 +355,24 @@ impl RtspMediaSession {
         fmtp: &FormatParameters,
         encoding_name: String,
     ) -> RtspServerResult<Box<dyn RtpTrivialPacketPacketizer + Send>> {
-        tracing::info!("got {} encoding, creating packetizer with fmtp: {}", encoding_name, fmtp);
+        tracing::info!(
+            "got {} encoding, creating packetizer with fmtp: {}",
+            encoding_name,
+            fmtp
+        );
         match encoding_name.to_lowercase().as_str() {
             "h264" => {
                 let h264_fmtp: RtpH264Fmtp = fmtp.try_into()?;
                 let packetizer = RtpH264PacketPacketizer::new(
-                    1400, h264_fmtp.packetization_mode.unwrap_or_default(), ssrc
+                    1400,
+                    h264_fmtp.packetization_mode.unwrap_or_default(),
+                    ssrc,
                 );
                 Ok(Box::new(packetizer))
-            },
+            }
             "mpeg4-generic" => {
                 let aac_fmtp: RtpMpeg4Fmtp = fmtp.params.parse()?;
-                let packetizer = RtpMpeg4GenericPacketPacketizer::new(
-                    1400, aac_fmtp, ssrc
-                );
+                let packetizer = RtpMpeg4GenericPacketPacketizer::new(1400, aac_fmtp, ssrc);
                 Ok(Box::new(packetizer))
             }
             _ => {
@@ -348,13 +407,18 @@ impl RtspMediaSession {
                             .to_owned(),
                     ));
                 }
-                let unpacker =
-                    RtpH264Sequencer::new(
-                        h264_fmtp.packetization_mode.unwrap(), 
-                        (&h264_fmtp).into(), 
-                        h264_fmtp.sprop_parameter_sets.as_ref().and_then(|v| v.sps.clone()), 
-                        h264_fmtp.sprop_parameter_sets.as_ref().and_then(|v| v.pps.clone()),
-                    );
+                let unpacker = RtpH264Sequencer::new(
+                    h264_fmtp.packetization_mode.unwrap(),
+                    (&h264_fmtp).into(),
+                    h264_fmtp
+                        .sprop_parameter_sets
+                        .as_ref()
+                        .and_then(|v| v.sps.clone()),
+                    h264_fmtp
+                        .sprop_parameter_sets
+                        .as_ref()
+                        .and_then(|v| v.pps.clone()),
+                );
                 Ok(Box::new(unpacker))
             }
             "mpeg4-generic" => {
@@ -474,6 +538,10 @@ impl RtspMediaSession {
         Ok(((rtp_io, rtp_port), (rtcp_io, rtcp_port)))
     }
 
+    pub fn track_obs(&self) -> Arc<RtspTrackObs> {
+        Arc::clone(&self.track_obs)
+    }
+
     pub async fn run(&mut self) -> RtspServerResult<()> {
         let span = tracing::debug_span!("rtsp media session",
             session_id = %self.session_id,
@@ -483,7 +551,8 @@ impl RtspMediaSession {
         span.in_scope(async || {
             match &mut self
                 .rtp_session_command_tx
-                .send(RtpSessionCommand::Start {}).await
+                .send(RtpSessionCommand::Start {})
+                .await
             {
                 Ok(()) => {
                     tracing::info!("rtp session is started");
@@ -497,21 +566,28 @@ impl RtspMediaSession {
                     ))))
                 }
             }
-        }).await?;
+        })
+        .await?;
         loop {
             self.process_commands(&span).await?;
             match &mut self.session_handler {
-                RuntimeHandler::Play { media_frame_receiver, rtp_packetizer } => {
+                RuntimeHandler::Play {
+                    media_frame_receiver,
+                    rtp_packetizer,
+                } => {
                     match tokio::time::timeout(
                         Duration::from_secs(2),
                         Self::process_play(
                             &span,
                             media_frame_receiver,
                             rtp_packetizer,
-                            &mut self.rtp_session_command_tx
-                        )).await
+                            &mut self.rtp_session_command_tx,
+                            &self.track_obs,
+                        ),
+                    )
+                    .await
                     {
-                        Err(_) => {},
+                        Err(_) => {}
                         Ok(res) => res?,
                     }
                 }
@@ -524,7 +600,7 @@ impl RtspMediaSession {
                     bandwidth: _,
                     rtpmap,
                     fmtp,
-                    media_description: _
+                    media_description: _,
                 } => {
                     match tokio::time::timeout(
                         Duration::from_secs(2),
@@ -538,8 +614,12 @@ impl RtspMediaSession {
                             &mut self.last_sps_pps,
                             fmtp,
                             rtpmap,
-                            self.rtp_clockrate)
-                    ).await {
+                            self.rtp_clockrate,
+                            &self.track_obs,
+                        ),
+                    )
+                    .await
+                    {
                         Err(_) => {}
                         Ok(res) => res?,
                     }
@@ -549,7 +629,6 @@ impl RtspMediaSession {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
-            
         }
     }
 
@@ -558,38 +637,54 @@ impl RtspMediaSession {
         media_frame_receiver: &mut tokio::sync::mpsc::Receiver<MediaFrame>,
         rtp_packetizer: &mut Box<dyn RtpTrivialPacketPacketizer + Send>,
         rtp_sender: &mut tokio::sync::mpsc::Sender<RtpSessionCommand>,
+        track_obs: &RtspTrackObs,
     ) -> RtspServerResult<()> {
         match media_frame_receiver.recv().await {
             None => Err(RtspServerError::IoError(io::Error::other(
                 "media frame channel from stream center to rtsp media session is closed unexpected",
             ))),
-            Some(frame) => span.in_scope(async || {
-                rtp_packetizer.set_frame_timestamp(frame.get_presentation_timestamp_ms());
-                if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(frame) {
-                rtp_packetizer.packetize(item).inspect_err(|err| {
-                    tracing::error!("error while packetizing media frame to rtp: {}", err);
-                })?;
-                let packets = rtp_packetizer.build().inspect_err(|err| {
-                    tracing::error!("error while building rtp packets from packetizer: {}", err);
-                })?;
-                for packet in packets {
-                    match rtp_sender.send(RtpSessionCommand::Rtp(packet)).await {
-                        Ok(()) => {}
-                        Err(err) => {
+            Some(frame) => {
+                span.in_scope(async || {
+                    let ingested_at = frame.ingested_at();
+                    let is_coded_video = matches!(&frame, MediaFrame::Video { .. });
+                    rtp_packetizer.set_frame_timestamp(frame.get_presentation_timestamp_ms());
+                    if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(frame) {
+                        rtp_packetizer.packetize(item).inspect_err(|err| {
+                            tracing::error!("error while packetizing media frame to rtp: {}", err);
+                        })?;
+                        let packets = rtp_packetizer.build().inspect_err(|err| {
                             tracing::error!(
-                                "send rtp packet to rtp session failed: {}",
+                                "error while building rtp packets from packetizer: {}",
                                 err
                             );
-                            return Err(RtspServerError::IoError(io::Error::other(format!(
-                                "send rtp packet to rtp session failed: {}",
-                                err
-                            ))));
+                        })?;
+                        for packet in packets {
+                            match rtp_sender.send(RtpSessionCommand::Rtp(packet)).await {
+                                Ok(()) => {}
+                                Err(err) => {
+                                    tracing::error!(
+                                        "send rtp packet to rtp session failed: {}",
+                                        err
+                                    );
+                                    return Err(RtspServerError::IoError(io::Error::other(
+                                        format!("send rtp packet to rtp session failed: {}", err),
+                                    )));
+                                }
+                            }
+                        }
+                        if let Some(t0) = ingested_at {
+                            track_obs
+                                .pipeline_latency
+                                .record(Instant::now().saturating_duration_since(t0));
+                        }
+                        if is_coded_video {
+                            track_obs.delivery_stall.beat(250);
                         }
                     }
-                }
-                }
-                Ok(())
-            }).await,
+                    Ok(())
+                })
+                .await
+            }
         }
     }
 
@@ -605,6 +700,7 @@ impl RtspMediaSession {
         fmtp: &Option<FormatParameters>,
         rtpmap: &RtpMap,
         rtp_clockrate: u64,
+        track_obs: &RtspTrackObs,
     ) -> RtspServerResult<()> {
         match rtp_rx.recv().await {
             None => Err(RtspServerError::IoError(io::Error::other(
@@ -637,7 +733,7 @@ impl RtspMediaSession {
                                     timestamp_nano: 0,
                                         config: Box::new(config.into()),
                                     };
-                                    
+
                                     media_frame_sender.send(h264_sequence_header).await.map_err(|err| {
                                         tracing::error!("send h264 sequence header to stream center failed: {}", err);
                                         RtspServerError::IoError(io::Error::other(format!("channel send h264 sequence header to stream center failed: {}", err)))
@@ -645,7 +741,7 @@ impl RtspMediaSession {
                                     tracing::info!("publish h264 video sequence header to stream center succeed");
                                 }
                                 "mpeg4-generic" => {
-                                    let aac_fmtp: RtpMpeg4Fmtp = fmtp.params.parse()?;                                    
+                                    let aac_fmtp: RtpMpeg4Fmtp = fmtp.params.parse()?;
                                     let config: AudioSpecificConfig = (&aac_fmtp).try_into()?;
                                     tracing::debug!("make aac specific config from fmtp: {:#?}", config);
                                     let aac_sequence_header = MediaFrame::AudioConfig {
@@ -677,6 +773,23 @@ impl RtspMediaSession {
                             });
                             if changed {
                                 *last_sps_pps = Some((sps_bytes, pps_bytes));
+                                track_obs.inband_config_updates.inc();
+                                if let Some(node_key) = track_obs.node_key.get_cloned() {
+                                    observability::obs_event!(
+                                        info,
+                                        node = %node_key,
+                                        domain = "rtsp",
+                                        kind = "rtsp.inband_config_updated",
+                                        control_uri = %track_obs.control_uri,
+                                    );
+                                } else {
+                                    observability::obs_event!(
+                                        info,
+                                        domain = "rtsp",
+                                        kind = "rtsp.inband_config_updated",
+                                        control_uri = %track_obs.control_uri,
+                                    );
+                                }
                                 let _ = media_frame_sender.send(config_frame).await;
                             }
                         }
@@ -711,7 +824,10 @@ impl RtspMediaSession {
                 )))
             }
             Err(TryRecvError::Lagged(skipped)) => {
-                tracing::warn!("rtsp session command channel lagged, skipped {} messages", skipped);
+                tracing::warn!(
+                    "rtsp session command channel lagged, skipped {} messages",
+                    skipped
+                );
                 Ok(())
             }
             Err(_) => Ok(()),
@@ -720,7 +836,8 @@ impl RtspMediaSession {
                 RtspSessionCommand::Stop => {
                     tracing::info!("rtsp session is stopping");
                     self.rtp_session_command_tx
-                        .send(RtpSessionCommand::Stop).await
+                        .send(RtpSessionCommand::Stop)
+                        .await
                         .map_err(|err| {
                             tracing::error!("failed to stop rtp session: {:?}", err);
                             RtspServerError::IoError(io::Error::other(format!(
@@ -732,7 +849,8 @@ impl RtspMediaSession {
                 }
                 RtspSessionCommand::Rtp(packet) => self
                     .rtp_session_command_tx
-                    .send(RtpSessionCommand::Rtp(packet)).await
+                    .send(RtpSessionCommand::Rtp(packet))
+                    .await
                     .map_err(|err| {
                         tracing::error!("failed to send rtp packet: {:?}", err);
                         RtspServerError::IoError(io::Error::other(format!(
@@ -742,7 +860,8 @@ impl RtspMediaSession {
                     }),
                 RtspSessionCommand::Rtcp(packet) => self
                     .rtp_session_command_tx
-                    .send(RtpSessionCommand::Rtcp(packet)).await
+                    .send(RtpSessionCommand::Rtcp(packet))
+                    .await
                     .map_err(|err| {
                         tracing::error!("failed to send rtcp packet: {:?}", err);
                         RtspServerError::IoError(io::Error::other(format!(
@@ -751,7 +870,8 @@ impl RtspMediaSession {
                         )))
                     }),
             },
-        }).await
+        })
+        .await
     }
 
     fn extract_control_attribute(

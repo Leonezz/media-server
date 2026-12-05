@@ -1,12 +1,20 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+};
+
 use futures::StreamExt;
 use server_utils::stream_properities::StreamProperties;
-use std::{collections::HashMap, convert::Infallible};
 use tokio::sync::mpsc::{self};
+use uuid::Uuid;
 
 use crate::{
     errors::HttpServerError,
     server::HttpServerContext,
-    sessions::httpflv::session::{HttpFlvSession, HttpFlvSessionConfig},
+    sessions::httpflv::{
+        obs::HttpFlvSessionNode,
+        session::{HttpFlvSession, HttpFlvSessionConfig},
+    },
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -45,6 +53,7 @@ pub(crate) async fn serve(
         )));
     }
     let stream = stream.strip_suffix(".flv").unwrap();
+    let stream_key = format!("{app}/{stream}");
 
     let mut ctx_params: HashMap<String, String> = HashMap::new();
 
@@ -62,10 +71,20 @@ pub(crate) async fn serve(
     }
 
     let (response_sender, response_receiver) = mpsc::unbounded_channel();
+    let session_id = Uuid::now_v7().to_string();
+    let chunk_size = 10_000;
+    let mut labels = BTreeMap::new();
+    labels.insert("stream".to_owned(), stream_key.clone());
+    labels.insert("role".to_owned(), "play".to_owned());
+    let obs_guard = ctx.observability.register(
+        &session_id,
+        labels,
+        HttpFlvSessionNode::new(stream_key, chunk_size),
+    );
 
     let mut session = HttpFlvSession::new(
         HttpFlvSessionConfig {
-            chunk_size: 10000,
+            chunk_size,
             write_timeout_ms: 10000,
             read_timeout_ms: 10000,
         },
@@ -76,10 +95,25 @@ pub(crate) async fn serve(
             stream_context: ctx_params,
         },
         response_sender,
-    );
+    )
+    .with_observability(session_id, obs_guard);
 
-    // have to split subscribe from serve_pull_request so we can return 404 if not found
-    let subscribe_response = session.subscribe_from_stream_center().await?;
+    let subscribe_response = match session.subscribe_from_stream_center().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            observability::counter!(
+                "yams.httpflv.requests_total",
+                "status" => "404"
+            )
+            .increment(1);
+            return Err(err.into());
+        }
+    };
+    observability::counter!(
+        "yams.httpflv.requests_total",
+        "status" => "200"
+    )
+    .increment(1);
 
     tokio::spawn(async move {
         let _ = session.serve_pull_request(subscribe_response).await;

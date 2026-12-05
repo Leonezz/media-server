@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
     time::{Duration, Instant},
@@ -9,6 +9,7 @@ use iana_formats::{
     address_family::{AddressFamily, AddressFamilyStatic, IPv4, IPv6},
     protocol_numbers::Protocol,
 };
+use observability::ObservabilityHub;
 use socket2::{Domain, Type};
 use stun_formats::{
     attributes::rfc8489::{MappedAddress, XorMappedAddress},
@@ -35,6 +36,7 @@ use crate::{
     allocation::{ALLOCATION_LIFETIME, Allocation, AllocationCommond, AllocationEvent},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
+    obs::TurnAllocationNode,
 };
 
 const RESERVATION_LIFETIME: Duration = Duration::from_secs(60);
@@ -51,6 +53,7 @@ pub struct Session {
 
     allocation_command_tx: Arc<RwLock<HashMap<AddressFamily, mpsc::Sender<AllocationCommond>>>>,
     reservation: Option<(ReservationToken, UdpSocket, Instant)>,
+    obs_hub: ObservabilityHub,
 }
 
 impl Session {
@@ -72,7 +75,13 @@ impl Session {
             message_rx,
             message_tx,
             reservation: None,
+            obs_hub: ObservabilityHub::noop(),
         }
+    }
+
+    pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
+        self.obs_hub = obs_hub;
+        self
     }
 
     pub async fn run(mut self) -> TurnSessionResult<()> {
@@ -613,6 +622,38 @@ impl Session {
     async fn setup_allocation(&mut self, allocation: Allocation) -> TurnSessionResult<()> {
         let relay_address = allocation.relayed_transport_address();
         let relay_family = iana_formats::address_family::for_address(&relay_address);
+        let obs_id = uuid::Uuid::now_v7().to_string();
+        let initial_expiry = allocation.current_expiry().await;
+        let mut labels = BTreeMap::new();
+        labels.insert("peer".to_owned(), self.fivetuple.remote_addr().to_string());
+        labels.insert("relay".to_owned(), relay_address.to_string());
+        let obs_guard = self.obs_hub.register(
+            &obs_id,
+            labels,
+            TurnAllocationNode::new(
+                format!("{:?}", allocation.five_tuple()),
+                relay_address.to_string(),
+                allocation.username().to_owned(),
+                initial_expiry,
+            ),
+        );
+        let obs_node = obs_guard.arc();
+        let allocation = allocation.with_observability(obs_id.clone(), obs_node);
+        observability::gauge!(
+            "yams.sessions.active",
+            "protocol" => "turn",
+            "role" => "allocation"
+        )
+        .increment(1.0);
+        observability::obs_event!(
+            info,
+            node = %obs_id,
+            domain = "turn",
+            kind = "turn.allocated",
+            relayed_addr = %relay_address,
+            peer = %self.fivetuple.remote_addr(),
+        );
+
         let (command_tx, command_rx) = mpsc::channel(100);
         let (event_tx, event_rx) = mpsc::channel(100);
         self.allocation_command_tx
@@ -621,14 +662,33 @@ impl Session {
             .insert(relay_family, command_tx);
         let command_tx_for_allocation = self.allocation_command_tx.clone();
         tokio::spawn(async move {
-            let _ = allocation
+            let reason = match allocation
                 .run(command_rx, event_tx)
                 .await
-                .inspect_err(|err| tracing::warn!("allocation exit with err: {}", err));
+                .inspect_err(|err| tracing::warn!("allocation exit with err: {}", err))
+            {
+                Ok(()) => "expired_or_closed",
+                Err(_) => "error",
+            };
             command_tx_for_allocation
                 .write()
                 .await
                 .remove(&relay_family);
+            observability::gauge!(
+                "yams.sessions.active",
+                "protocol" => "turn",
+                "role" => "allocation"
+            )
+            .decrement(1.0);
+            observability::obs_event!(
+                info,
+                node = %obs_id,
+                domain = "turn",
+                kind = "turn.closed",
+                relayed_addr = %relay_address,
+                reason = %reason,
+            );
+            obs_guard.close_with(reason);
             tracing::info!("allocation ended");
         });
         let message_tx_for_allocation_event = self.message_tx.clone();
