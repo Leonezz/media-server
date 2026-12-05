@@ -1,5 +1,8 @@
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use std::io::{self, Cursor};
+use std::{
+    io::{self, Cursor},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tokio_util::bytes::{Buf, Bytes};
 use utils::{
     system::time::get_timestamp_ms,
@@ -98,16 +101,60 @@ impl RtpHeaderExtension {
             buf.push((entry.id << 4) | (len_minus_one & 0x0F));
             buf.extend_from_slice(&entry.payload);
         }
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
-        let words = u16::try_from(buf.len() / 4)
-            .map_err(|_| RtpError::PayloadTooLarge(buf.len()))?;
+        let words =
+            u16::try_from(buf.len() / 4).map_err(|_| RtpError::PayloadTooLarge(buf.len()))?;
         Ok(Self {
             profile_defined: ONE_BYTE_EXTENSION_PROFILE,
             length: words,
             bytes: Bytes::from(buf),
         })
+    }
+
+    /// Encode entries into an RFC 8285 Two-Byte header extension (`0x1000`).
+    pub fn from_two_byte_entries(entries: &[RtpHeaderExtensionEntry]) -> RtpResult<Self> {
+        let mut buf = Vec::new();
+        for entry in entries {
+            if entry.id == 0 {
+                return Err(RtpError::InvalidHeaderExtension(
+                    "two-byte extension id must be in 1..=255, got 0".to_string(),
+                ));
+            }
+            if entry.payload.len() > 255 {
+                return Err(RtpError::InvalidHeaderExtension(format!(
+                    "two-byte extension payload len must be <= 255, got {}",
+                    entry.payload.len()
+                )));
+            }
+            buf.push(entry.id);
+            buf.push(entry.payload.len() as u8);
+            buf.extend_from_slice(&entry.payload);
+        }
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        let words =
+            u16::try_from(buf.len() / 4).map_err(|_| RtpError::PayloadTooLarge(buf.len()))?;
+        Ok(Self {
+            profile_defined: TWO_BYTE_EXTENSION_PROFILE,
+            length: words,
+            bytes: Bytes::from(buf),
+        })
+    }
+
+    /// Encode entries using RFC 8285 One-Byte (`0xBEDE`) when all entries fit (id 1..=14,
+    /// payload 1..=16 bytes), falling back to Two-Byte (`0x1000`) otherwise.
+    pub fn from_entries(entries: &[RtpHeaderExtensionEntry]) -> RtpResult<Self> {
+        let fits_one_byte = entries
+            .iter()
+            .all(|e| (1..=14).contains(&e.id) && (1..=16).contains(&e.payload.len()));
+        if fits_one_byte {
+            Self::from_one_byte_entries(entries)
+        } else {
+            Self::from_two_byte_entries(entries)
+        }
     }
 
     /// Parse RFC 8285 One-Byte (`0xBEDE`) or Two-Byte (`0x1000`) extension entries.
@@ -168,6 +215,58 @@ impl RtpHeaderExtension {
         }
 
         Ok(entries)
+    }
+}
+
+/// Encode `abs-send-time` 24-bit 6.18 fixed-point NTP timestamp
+/// (`http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time`).
+pub fn encode_abs_send_time(now: SystemTime) -> [u8; 3] {
+    const NTP_UNIX_EPOCH_OFFSET_SECS: u64 = 2_208_988_800;
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ntp_secs = dur.as_secs().wrapping_add(NTP_UNIX_EPOCH_OFFSET_SECS);
+    let frac_18 = ((dur.subsec_nanos() as u64) << 18) / 1_000_000_000;
+    let val24 = (((ntp_secs & 0x3F) << 18) | (frac_18 & 0x3_FFFF)) as u32;
+    [
+        ((val24 >> 16) & 0xFF) as u8,
+        ((val24 >> 8) & 0xFF) as u8,
+        (val24 & 0xFF) as u8,
+    ]
+}
+
+/// Decode a 3-byte `abs-send-time` RTP header extension payload into its 24-bit 6.18 value.
+pub fn decode_abs_send_time(payload: &[u8]) -> Option<u32> {
+    if payload.len() != 3 {
+        return None;
+    }
+    Some(((payload[0] as u32) << 16) | ((payload[1] as u32) << 8) | (payload[2] as u32))
+}
+
+/// Encode a 16-bit transport-wide sequence number
+/// (`http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01`).
+pub fn encode_transport_wide_cc(seq: u16) -> [u8; 2] {
+    seq.to_be_bytes()
+}
+
+/// Decode a 2-byte `transport-wide-cc-01` RTP header extension payload.
+pub fn decode_transport_wide_cc(payload: &[u8]) -> Option<u16> {
+    if payload.len() != 2 {
+        return None;
+    }
+    Some(u16::from_be_bytes([payload[0], payload[1]]))
+}
+
+impl RtpHeader {
+    /// Look up the payload of an RFC 8285 header extension entry by local `id`.
+    pub fn get_extension_payload(&self, id: u8) -> Option<Bytes> {
+        let ext = self.header_extension.as_ref()?;
+        let entries = ext.parse_entries().ok()?;
+        entries.into_iter().find(|e| e.id == id).map(|e| e.payload)
+    }
+
+    /// Attach an RFC 8285 header extension and set the `X` header bit.
+    pub fn set_extension(&mut self, ext: RtpHeaderExtension) {
+        self.extension = true;
+        self.header_extension = Some(ext);
     }
 }
 
@@ -441,5 +540,60 @@ mod tests {
 
         let parsed_entries = parsed.header_extension.unwrap().parse_entries().unwrap();
         assert_eq!(parsed_entries, entries);
+    }
+
+    #[test]
+    fn test_two_byte_extension_and_webrtc_payload_helpers() {
+        let now = SystemTime::now();
+        let ast = encode_abs_send_time(now);
+        assert!(decode_abs_send_time(&ast).is_some());
+        assert_eq!(decode_abs_send_time(&[0x01, 0x02]), None);
+
+        let twcc = encode_transport_wide_cc(0xABCD);
+        assert_eq!(decode_transport_wide_cc(&twcc), Some(0xABCD));
+        assert_eq!(decode_transport_wide_cc(&[0xAB]), None);
+
+        // Two-byte extension required when id > 14
+        let entries = vec![
+            RtpHeaderExtensionEntry {
+                id: 1,
+                payload: Bytes::from_static(b"video"),
+            },
+            RtpHeaderExtensionEntry {
+                id: 20,
+                payload: Bytes::copy_from_slice(&ast),
+            },
+            RtpHeaderExtensionEntry {
+                id: 25,
+                payload: Bytes::copy_from_slice(&twcc),
+            },
+        ];
+        let ext = RtpHeaderExtension::from_entries(&entries).unwrap();
+        assert_eq!(ext.profile_defined, TWO_BYTE_EXTENSION_PROFILE);
+
+        let mut header = RtpHeaderBuilder::new()
+            .payload_type(102)
+            .sequence_number(7)
+            .ssrc(0x1122_3344)
+            .build();
+        header.set_extension(ext);
+
+        let mut wire = Vec::new();
+        header.write_to(&mut wire).unwrap();
+        let decoded = RtpHeader::read_from(&mut Cursor::new(&wire)).unwrap();
+        assert_eq!(
+            decoded.get_extension_payload(1).as_deref(),
+            Some(b"video".as_slice())
+        );
+        assert_eq!(
+            decoded.get_extension_payload(20).as_deref(),
+            Some(ast.as_slice())
+        );
+        assert_eq!(
+            decoded
+                .get_extension_payload(25)
+                .and_then(|p| decode_transport_wide_cc(&p)),
+            Some(0xABCD)
+        );
     }
 }

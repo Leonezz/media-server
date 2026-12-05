@@ -7,6 +7,15 @@ use sdp_formats::{
     errors::SDPError,
 };
 
+/// RFC 8843 §15: Media Stream Identification (`mid`) RTP header extension URI.
+pub const EXTMAP_URI_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
+/// WebRTC `abs-send-time` 24-bit 6.18 NTP timestamp RTP header extension URI.
+pub const EXTMAP_URI_ABS_SEND_TIME: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
+/// `draft-holmer-rmcat-transport-wide-cc-extensions-01` RTP header extension URI.
+pub const EXTMAP_URI_TRANSPORT_WIDE_CC: &str =
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtMap {
     pub id: u16,

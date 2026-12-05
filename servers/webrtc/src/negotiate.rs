@@ -19,6 +19,7 @@ use webrtc_formats::sdp_extension::{
     rfc5576::Ssrc,
     rfc5761::{RtcpMux, RtcpRsize},
     rfc8122::{Fingerprint, Setup, SetupRole},
+    rfc8285::{EXTMAP_URI_ABS_SEND_TIME, EXTMAP_URI_MID, EXTMAP_URI_TRANSPORT_WIDE_CC, ExtMap},
     rfc8445::{Candidate, IceLite, IcePwd, IceUfrag},
     rfc8843::{Group, Mid},
 };
@@ -43,6 +44,20 @@ pub struct NegotiatedTrack {
     pub fmtp: Option<String>,
 }
 
+/// Negotiated RFC 8285 RTP header extension local IDs (preserved from client Offer).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NegotiatedExtMap {
+    pub mid: Option<u8>,
+    pub abs_send_time: Option<u8>,
+    pub transport_wide_cc: Option<u8>,
+}
+
+impl NegotiatedExtMap {
+    pub fn is_empty(&self) -> bool {
+        self.mid.is_none() && self.abs_send_time.is_none() && self.transport_wide_cc.is_none()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NegotiatedSession {
     pub role: SessionRole,
@@ -50,6 +65,8 @@ pub struct NegotiatedSession {
     pub remote_pwd: String,
     pub remote_fingerprint: Option<String>,
     pub dtls_setup: SetupRole,
+    pub extmap: NegotiatedExtMap,
+    pub transport_cc: bool,
     pub video: Option<NegotiatedTrack>,
     pub audio: Option<NegotiatedTrack>,
     pub answer_sdp: String,
@@ -88,6 +105,8 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
     let mut bundle_mids = Vec::new();
     let mut negotiated_video: Option<NegotiatedTrack> = None;
     let mut negotiated_audio: Option<NegotiatedTrack> = None;
+    let mut session_extmap = NegotiatedExtMap::default();
+    let mut transport_cc_enabled = false;
 
     for (idx, m) in offer.media_description.iter().enumerate() {
         let mid = m
@@ -132,11 +151,28 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
 
         if let Some(track) = matched {
             bundle_mids.push(mid.clone());
+            let media_extmap = extract_extmap(&offer.attributes, &m.attributes);
+            if session_extmap.mid.is_none() {
+                session_extmap.mid = media_extmap.mid;
+            }
+            if session_extmap.abs_send_time.is_none() {
+                session_extmap.abs_send_time = media_extmap.abs_send_time;
+            }
+            if session_extmap.transport_wide_cc.is_none() {
+                session_extmap.transport_wide_cc = media_extmap.transport_wide_cc;
+            }
+            let media_twcc = media_extmap.transport_wide_cc.is_some()
+                && offer_supports_transport_cc(m, track.payload_type);
+            if media_twcc {
+                transport_cc_enabled = true;
+            }
             let answer_m = build_accepted_media(
                 media_type.clone(),
                 &track,
                 params.role,
                 dtls_setup,
+                &media_extmap,
+                media_twcc,
                 params.local_ufrag,
                 params.local_pwd,
                 params.cert_fingerprint,
@@ -198,6 +234,8 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
         remote_pwd,
         remote_fingerprint,
         dtls_setup,
+        extmap: session_extmap,
+        transport_cc: transport_cc_enabled,
         video: negotiated_video,
         audio: negotiated_audio,
         answer_sdp: answer.to_string(),
@@ -236,6 +274,47 @@ fn negotiate_dtls_setup(offer: &Sdp) -> WebRtcServerResult<SetupRole> {
             "offer a=setup:holdconn is not supported".into(),
         )),
     }
+}
+
+fn extract_extmap(
+    session_attrs: &[SDPAttribute],
+    media_attrs: &[SDPAttribute],
+) -> NegotiatedExtMap {
+    let mut out = NegotiatedExtMap::default();
+    for attr in session_attrs.iter().chain(media_attrs.iter()) {
+        if let Ok(ext) = ExtMap::try_from_attr(attr) {
+            if ext
+                .direction
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("inactive"))
+            {
+                continue;
+            }
+            let Ok(id) = u8::try_from(ext.id) else {
+                continue;
+            };
+            if id == 0 {
+                continue;
+            }
+            match ext.uri.as_str() {
+                EXTMAP_URI_MID => out.mid = Some(id),
+                EXTMAP_URI_ABS_SEND_TIME => out.abs_send_time = Some(id),
+                EXTMAP_URI_TRANSPORT_WIDE_CC => out.transport_wide_cc = Some(id),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn offer_supports_transport_cc(media: &SDPMediaDescription, pt: u8) -> bool {
+    let pt_str = pt.to_string();
+    media.attributes.iter().any(|attr| {
+        RtcpFb::try_from_attr(attr).is_ok_and(|fb| {
+            fb.fb_type.eq_ignore_ascii_case("transport-cc")
+                && (fb.payload_type == "*" || fb.payload_type == pt_str)
+        })
+    })
 }
 
 fn find_attr<T: SdpAttributeExtension>(sdp: &Sdp) -> Option<T> {
@@ -315,6 +394,8 @@ fn build_accepted_media(
     track: &NegotiatedTrack,
     role: SessionRole,
     dtls_setup: SetupRole,
+    extmap: &NegotiatedExtMap,
+    enable_transport_cc: bool,
     local_ufrag: &str,
     local_pwd: &str,
     cert_fingerprint: &str,
@@ -331,6 +412,16 @@ fn build_accepted_media(
         Fingerprint::sha256(cert_fingerprint).into_attr(),
         Setup(dtls_setup).into_attr(),
     ];
+
+    if let Some(id) = extmap.mid {
+        attrs.push(ExtMap::new(id as u16, EXTMAP_URI_MID).into_attr());
+    }
+    if let Some(id) = extmap.abs_send_time {
+        attrs.push(ExtMap::new(id as u16, EXTMAP_URI_ABS_SEND_TIME).into_attr());
+    }
+    if let Some(id) = extmap.transport_wide_cc {
+        attrs.push(ExtMap::new(id as u16, EXTMAP_URI_TRANSPORT_WIDE_CC).into_attr());
+    }
 
     match role {
         SessionRole::WhipPublish => {
@@ -357,6 +448,9 @@ fn build_accepted_media(
         attrs.push(RtcpFb::nack_pli(track.payload_type).into_attr());
         attrs.push(RtcpFb::ccm_fir(track.payload_type).into_attr());
         attrs.push(RtcpFb::goog_remb(track.payload_type).into_attr());
+        if enable_transport_cc {
+            attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
+        }
     } else {
         attrs.push(SDPAttribute::RtpMap(RtpMap {
             payload_type: track.payload_type,
@@ -372,6 +466,9 @@ fn build_accepted_media(
             fmt: track.payload_type,
             params: fmtp_params,
         }));
+        if enable_transport_cc {
+            attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
+        }
     }
 
     if role == SessionRole::WhepPlay {
@@ -590,5 +687,60 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_negotiate_extmap_and_transport_cc() {
+        let offer_with_extmap = format!(
+            "{}\
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=extmap:3 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n\
+a=extmap:5 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n\
+a=extmap:9 http://example.com/unsupported-ext\r\n\
+a=rtcp-fb:102 transport-cc\r\n",
+            SAMPLE_OFFER.replacen(
+                "a=rtcp-fb:102 nack pli\r\n",
+                "a=rtcp-fb:102 nack pli\r\n\
+a=rtcp-fb:102 transport-cc\r\n\
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=extmap:3 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n\
+a=extmap:5 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n\
+a=extmap:9 http://example.com/unsupported-ext\r\n",
+                1
+            )
+        );
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+        let res = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &offer_with_extmap,
+            local_ufrag: "srvUfrag",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            has_video: true,
+            has_audio: true,
+        })
+        .unwrap();
+
+        assert_eq!(res.extmap.mid, Some(1));
+        assert_eq!(res.extmap.abs_send_time, Some(3));
+        assert_eq!(res.extmap.transport_wide_cc, Some(5));
+        assert!(res.transport_cc);
+        assert!(
+            res.answer_sdp
+                .contains("a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid")
+        );
+        assert!(
+            res.answer_sdp
+                .contains("a=extmap:3 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time")
+        );
+        assert!(res.answer_sdp.contains(
+            "a=extmap:5 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+        ));
+        assert!(!res.answer_sdp.contains("unsupported-ext"));
+        assert!(res.answer_sdp.contains("a=rtcp-fb:102 transport-cc"));
     }
 }
