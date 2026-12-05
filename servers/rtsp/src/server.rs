@@ -1,12 +1,9 @@
-use std::collections::BTreeMap;
-
 use observability::ObservabilityHub;
 use tokio::sync::mpsc::UnboundedSender;
 use unified_io::tcp::TcpIO;
-use uuid::Uuid;
 
 use crate::{
-    config::RtspServerConfig, errors::RtspServerResult, middleware, obs::RtspSessionNode,
+    config::RtspServerConfig, errors::RtspServerResult, middleware, obs::RtspSessionObs,
     session::RtspSession,
 };
 
@@ -42,19 +39,14 @@ impl RtspServer {
             let (tcp_stream, addr) = listener.accept().await?;
             tracing::info!("got new rtsp connection, peer addr: {}", addr);
 
-            let obs_id = Uuid::now_v7().to_string();
-            let mut labels = BTreeMap::new();
-            labels.insert("peer".to_owned(), addr.to_string());
-            let obs_guard =
-                self.obs_hub
-                    .register(&obs_id, labels, RtspSessionNode::new(addr.to_string()));
+            let session_obs = RtspSessionObs::register(&self.obs_hub, addr);
 
             let mut session = RtspSession::new(
                 self.stream_center_event_sender.clone(),
                 Box::pin(TcpIO::new(tcp_stream)),
                 addr.to_owned(),
             )
-            .with_observability(obs_id, obs_guard)
+            .with_observability(session_obs)
             .with_middleware(Box::new(middleware::file_dumpper::DialogFileDumpper::new(
                 format!(
                     "./debug/rtsp-{}.log",

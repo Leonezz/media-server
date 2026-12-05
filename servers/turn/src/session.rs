@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
     time::{Duration, Instant},
@@ -36,7 +36,7 @@ use crate::{
     allocation::{ALLOCATION_LIFETIME, Allocation, AllocationCommond, AllocationEvent},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
-    obs::TurnAllocationNode,
+    obs::TurnAllocationObs,
 };
 
 const RESERVATION_LIFETIME: Duration = Duration::from_secs(60);
@@ -622,37 +622,16 @@ impl Session {
     async fn setup_allocation(&mut self, allocation: Allocation) -> TurnSessionResult<()> {
         let relay_address = allocation.relayed_transport_address();
         let relay_family = iana_formats::address_family::for_address(&relay_address);
-        let obs_id = uuid::Uuid::now_v7().to_string();
         let initial_expiry = allocation.current_expiry().await;
-        let mut labels = BTreeMap::new();
-        labels.insert("peer".to_owned(), self.fivetuple.remote_addr().to_string());
-        labels.insert("relay".to_owned(), relay_address.to_string());
-        let obs_guard = self.obs_hub.register(
-            &obs_id,
-            labels,
-            TurnAllocationNode::new(
-                format!("{:?}", allocation.five_tuple()),
-                relay_address.to_string(),
-                allocation.username().to_owned(),
-                initial_expiry,
-            ),
+        let (alloc_obs, obs_guard) = TurnAllocationObs::register(
+            &self.obs_hub,
+            self.fivetuple.remote_addr(),
+            relay_address,
+            allocation.five_tuple(),
+            allocation.username(),
+            initial_expiry,
         );
-        let obs_node = obs_guard.arc();
-        let allocation = allocation.with_observability(obs_id.clone(), obs_node);
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "turn",
-            "role" => "allocation"
-        )
-        .increment(1.0);
-        observability::obs_event!(
-            info,
-            node = %obs_id,
-            domain = "turn",
-            kind = "turn.allocated",
-            relayed_addr = %relay_address,
-            peer = %self.fivetuple.remote_addr(),
-        );
+        let allocation = allocation.with_observability(alloc_obs);
 
         let (command_tx, command_rx) = mpsc::channel(100);
         let (event_tx, event_rx) = mpsc::channel(100);
@@ -674,21 +653,7 @@ impl Session {
                 .write()
                 .await
                 .remove(&relay_family);
-            observability::gauge!(
-                "yams.sessions.active",
-                "protocol" => "turn",
-                "role" => "allocation"
-            )
-            .decrement(1.0);
-            observability::obs_event!(
-                info,
-                node = %obs_id,
-                domain = "turn",
-                kind = "turn.closed",
-                relayed_addr = %relay_address,
-                reason = %reason,
-            );
-            obs_guard.close_with(reason);
+            obs_guard.close(reason);
             tracing::info!("allocation ended");
         });
         let message_tx_for_allocation_event = self.message_tx.clone();

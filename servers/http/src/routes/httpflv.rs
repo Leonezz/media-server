@@ -1,18 +1,14 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    convert::Infallible,
-};
+use std::{collections::HashMap, convert::Infallible};
 
 use futures::StreamExt;
 use server_utils::stream_properities::StreamProperties;
 use tokio::sync::mpsc::{self};
-use uuid::Uuid;
 
 use crate::{
     errors::HttpServerError,
     server::HttpServerContext,
     sessions::httpflv::{
-        obs::HttpFlvSessionNode,
+        obs::HttpFlvSessionObs,
         session::{HttpFlvSession, HttpFlvSessionConfig},
     },
 };
@@ -71,16 +67,8 @@ pub(crate) async fn serve(
     }
 
     let (response_sender, response_receiver) = mpsc::unbounded_channel();
-    let session_id = Uuid::now_v7().to_string();
     let chunk_size = 10_000;
-    let mut labels = BTreeMap::new();
-    labels.insert("stream".to_owned(), stream_key.clone());
-    labels.insert("role".to_owned(), "play".to_owned());
-    let obs_guard = ctx.observability.register(
-        &session_id,
-        labels,
-        HttpFlvSessionNode::new(stream_key, chunk_size),
-    );
+    let session_obs = HttpFlvSessionObs::register(&ctx.observability, stream_key, chunk_size);
 
     let mut session = HttpFlvSession::new(
         HttpFlvSessionConfig {
@@ -96,24 +84,16 @@ pub(crate) async fn serve(
         },
         response_sender,
     )
-    .with_observability(session_id, obs_guard);
+    .with_observability(session_obs);
 
     let subscribe_response = match session.subscribe_from_stream_center().await {
         Ok(resp) => resp,
         Err(err) => {
-            observability::counter!(
-                "yams.httpflv.requests_total",
-                "status" => "404"
-            )
-            .increment(1);
+            HttpFlvSessionObs::on_request_status("404");
             return Err(err.into());
         }
     };
-    observability::counter!(
-        "yams.httpflv.requests_total",
-        "status" => "200"
-    )
-    .increment(1);
+    HttpFlvSessionObs::on_request_status("200");
 
     tokio::spawn(async move {
         let _ = session.serve_pull_request(subscribe_response).await;

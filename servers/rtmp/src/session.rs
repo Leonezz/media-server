@@ -3,14 +3,7 @@ use super::{
     consts::{response_code, response_level},
     errors::RtmpServerResult,
 };
-use crate::{
-    chunk_stream::RtmpChunkStream,
-    errors::RtmpServerError,
-    obs::{
-        RtmpChunkSnapshot, RtmpConnectSnapshot, RtmpHandshakeSnapshot, RtmpModeRole,
-        RtmpSessionNode,
-    },
-};
+use crate::{chunk_stream::RtmpChunkStream, errors::RtmpServerError, obs::RtmpSessionObs};
 use ::stream_center::{
     events::{EndpointInfo, StreamCenterEvent},
     stream_source::StreamIdentifier,
@@ -22,7 +15,6 @@ use flv_formats::tag::{
     flv_tag_header::{FLVTagHeader, FLVTagType},
 };
 use num::ToPrimitive;
-use observability::NodeGuard;
 use rtmp_formats::{
     chunk::{
         ChunkMessage, ChunkMessageCommonHeader, RtmpChunkMessageBody, errors::ChunkMessageError,
@@ -47,7 +39,7 @@ use std::{
     io::{self, Cursor, Read},
     net::SocketAddr,
     sync::Arc,
-    time::{Instant, SystemTime},
+    time::SystemTime,
 };
 use stream_center::{
     events::SubscribeResponse,
@@ -75,7 +67,6 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 pub struct RtmpSession {
-    session_id: String,
     peer_addr: Option<SocketAddr>,
     chunk_stream: RtmpChunkStream,
     runtime_handle: SessionRuntime,
@@ -83,11 +74,9 @@ pub struct RtmpSession {
     video_nalu_size_length: Option<u8>,
     connect_info: ConnectCommandRequestObject,
     total_wrote_bytes: usize,
-    prev_read_bytes: u64,
-    prev_wrote_bytes: u64,
     config: RtmpSessionConfig,
     stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
-    obs: Option<NodeGuard<RtmpSessionNode>>,
+    obs: RtmpSessionObs,
 }
 
 impl RtmpSession {
@@ -98,7 +87,6 @@ impl RtmpSession {
     ) -> Self {
         let peer_addr = io.peer_addr().ok();
         Self {
-            session_id: Uuid::now_v7().to_string(),
             peer_addr,
             chunk_stream: RtmpChunkStream::new(
                 4096,
@@ -112,76 +100,28 @@ impl RtmpSession {
             connect_info: Default::default(),
             runtime_handle: SessionRuntime::Unknown,
             total_wrote_bytes: 0,
-            prev_read_bytes: 0,
-            prev_wrote_bytes: 0,
             config,
             stream_center_event_sender,
-            obs: None,
+            obs: RtmpSessionObs::noop(),
         }
     }
 
     pub fn with_observability(
         mut self,
-        session_id: String,
         peer_addr: Option<SocketAddr>,
-        obs: NodeGuard<RtmpSessionNode>,
+        obs: RtmpSessionObs,
     ) -> Self {
-        self.session_id = session_id;
         if peer_addr.is_some() {
             self.peer_addr = peer_addr;
         }
-        self.obs = Some(obs);
+        self.obs = obs;
         self
     }
 
-    fn sync_chunk_and_io_obs(&mut self) {
-        let cur_rx = self.chunk_stream.total_read_bytes();
-        let cur_tx = self.chunk_stream.total_wrote_bytes();
-        let rx_delta = cur_rx.saturating_sub(self.prev_read_bytes);
-        let tx_delta = cur_tx.saturating_sub(self.prev_wrote_bytes);
-        self.prev_read_bytes = cur_rx;
-        self.prev_wrote_bytes = cur_tx;
-
-        if let Some(ref obs) = self.obs {
-            if rx_delta > 0 {
-                obs.io_rx.add(rx_delta);
-            }
-            if tx_delta > 0 {
-                obs.io_tx.add(tx_delta);
-            }
-            let (in_cs, out_cs, win_ack, peer_bw) = self.chunk_stream.chunk_params();
-            obs.chunk.set(RtmpChunkSnapshot {
-                in_chunk_size: in_cs,
-                out_chunk_size: out_cs,
-                window_ack_size: win_ack,
-                peer_bandwidth: peer_bw,
-            });
-        }
-    }
-
     pub async fn run(&mut self) -> RtmpServerResult<()> {
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "rtmp",
-            "role" => "session"
-        )
-        .increment(1.0);
-        let hs_t0 = Instant::now();
+        self.obs.on_session_start();
         self.chunk_stream.handshake().await?;
-        let hs_ms = hs_t0.elapsed().as_secs_f64() * 1000.0;
-        if let Some(ref obs) = self.obs {
-            obs.handshake.set(RtmpHandshakeSnapshot {
-                completed: true,
-                handshake_ms: Some(hs_ms),
-            });
-        }
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.handshake_done",
-            handshake_ms = hs_ms,
-        );
+        self.obs.on_handshake_done();
 
         loop {
             let play_handle = match &self.runtime_handle {
@@ -205,7 +145,7 @@ impl RtmpSession {
 
             match self.chunk_stream.read_chunk().await {
                 Ok(maybe_chunk) => {
-                    self.sync_chunk_and_io_obs();
+                    self.obs.sync_chunk_and_io(&self.chunk_stream);
                     match maybe_chunk {
                         Some(message) => {
                             self.process_message(message).await?;
@@ -262,22 +202,7 @@ impl RtmpSession {
     }
 
     pub async fn clean_up_with_reason(&mut self, reason: &str) -> RtmpServerResult<()> {
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "rtmp",
-            "role" => "session"
-        )
-        .decrement(1.0);
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.closed",
-            reason = reason,
-        );
-        if let Some(guard) = self.obs.take() {
-            guard.close_with(reason);
-        }
+        self.obs.close(reason);
         match &self.runtime_handle {
             SessionRuntime::Play(play_handle) => {
                 let play_id = play_handle.read().await.play_id;
@@ -352,21 +277,10 @@ impl RtmpSession {
                             self.video_nalu_size_length.unwrap_or(4),
                         )?;
                         self.chunk_stream.write_tag(tag).await?;
-                        let now = Instant::now();
-                        if let Some(ref obs) = self.obs {
-                            if let Some(t0) = ingested_at {
-                                obs.pipeline_latency
-                                    .record(now.saturating_duration_since(t0));
-                            }
-                            if is_coded_video {
-                                obs.video_frames.add_at(1, now);
-                                obs.delivery_stall.beat_at(now, 250);
-                            } else if is_coded_audio {
-                                obs.audio_frames.add_at(1, now);
-                            }
-                        }
+                        self.obs
+                            .on_egress_frame_sent(ingested_at, is_coded_video, is_coded_audio);
                     }
-                    self.sync_chunk_and_io_obs();
+                    self.obs.sync_chunk_and_io(&self.chunk_stream);
                 }
             }
         }
@@ -461,13 +375,7 @@ impl RtmpSession {
             None,
         )?;
         for media_frame in media_frames {
-            if let Some(ref obs) = self.obs {
-                if matches!(media_frame, MediaFrame::AudioConfig { .. }) {
-                    obs.audio_sh_rx.inc();
-                } else {
-                    obs.audio_frames.add(1);
-                }
-            }
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -497,13 +405,7 @@ impl RtmpSession {
             None,
         )?;
         for media_frame in media_frames {
-            if let Some(ref obs) = self.obs {
-                if matches!(media_frame, MediaFrame::VideoConfig { .. }) {
-                    obs.video_sh_rx.inc();
-                } else {
-                    obs.video_frames.add(1);
-                }
-            }
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -535,9 +437,7 @@ impl RtmpSession {
         )?;
 
         for media_frame in media_frames {
-            if let Some(ref obs) = self.obs {
-                obs.metadata_rx.inc();
-            }
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -568,6 +468,7 @@ impl RtmpSession {
             None,
         )?;
         for media_frame in media_frames {
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -804,23 +705,7 @@ impl RtmpSession {
         )?;
         self.chunk_stream.flush_chunk().await?;
 
-        if let Some(ref obs) = self.obs {
-            obs.connect.set(RtmpConnectSnapshot {
-                app: self.connect_info.app.clone(),
-                tc_url: self.connect_info.tc_url.clone(),
-                flash_version: self.connect_info.flash_version.clone(),
-                object_encoding: format!("{:?}", self.connect_info.object_encoding),
-                four_cc_list: self.connect_info.four_cc_list.clone().unwrap_or_default(),
-            });
-        }
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.connected",
-            app = %self.connect_info.app,
-            tc_url = %self.connect_info.tc_url,
-        );
+        self.obs.on_connected(&self.connect_info);
         tracing::info!("connect done, connect_info: {:?}", self.connect_info,);
 
         Ok(())
@@ -904,15 +789,7 @@ impl RtmpSession {
     ) -> RtmpServerResult<()> {
         tracing::info!("process delete stream command, request: {:?}", request);
         let _ = self.unpublish_from_stream_center().await;
-        if let Some(ref obs) = self.obs {
-            obs.mode_role.set(RtmpModeRole::Idle);
-        }
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.stream_deleted",
-        );
+        self.obs.on_stream_deleted();
 
         self.chunk_stream.chunk_writer().write_on_status_response(
             response_level::STATUS,
@@ -948,22 +825,11 @@ impl RtmpSession {
                 stream_name: stream_name.to_owned(),
                 app: self.stream_properties.app.clone(),
             },
-            EndpointInfo::new(Some(self.session_id.clone()), self.peer_addr),
+            EndpointInfo::new(Some(self.obs.session_id().to_owned()), self.peer_addr),
             &self.stream_properties.stream_context,
         )
         .await?;
-        if let Some(ref obs) = self.obs {
-            obs.mode_role.set(RtmpModeRole::Publish {
-                stream_id: stream_key.clone(),
-            });
-        }
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_key,
-            domain = "rtmp",
-            kind = "rtmp.publish_started",
-        );
+        self.obs.on_publish_started(&stream_key);
         self.runtime_handle = SessionRuntime::Publish(Arc::new(RwLock::new(PublishHandle {
             stream_data_producer: publish_response.frame_sender,
             no_data_since: None,
@@ -1032,7 +898,7 @@ impl RtmpSession {
                 stream_name: self.stream_properties.stream_name.to_owned(),
                 app: self.stream_properties.app.to_owned(),
             },
-            EndpointInfo::new(Some(self.session_id.clone()), self.peer_addr),
+            EndpointInfo::new(Some(self.obs.session_id().to_owned()), self.peer_addr),
             &self.stream_properties.stream_context,
         )
         .await
@@ -1119,20 +985,7 @@ impl RtmpSession {
                     "{}/{}",
                     self.stream_properties.app, self.stream_properties.stream_name
                 );
-                if let Some(ref obs) = self.obs {
-                    obs.mode_role.set(RtmpModeRole::Play {
-                        stream_id: stream_key.clone(),
-                        subscribe_id: response.subscribe_id.to_string(),
-                    });
-                }
-                observability::obs_event!(
-                    info,
-                    node = %self.session_id,
-                    stream = %stream_key,
-                    domain = "rtmp",
-                    kind = "rtmp.play_started",
-                    subscribe_id = %response.subscribe_id,
-                );
+                self.obs.on_play_started(&stream_key, response.subscribe_id);
                 self.runtime_handle = SessionRuntime::Play(Arc::new(RwLock::new(PlayHandle {
                     stream_data_consumer: response.media_receiver,
                     receive_audio: response.has_audio,

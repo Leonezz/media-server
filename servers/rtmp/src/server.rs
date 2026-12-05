@@ -1,11 +1,8 @@
-use std::collections::BTreeMap;
-
 use observability::ObservabilityHub;
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
-use crate::{config::RtmpSessionConfig, obs::RtmpSessionNode};
+use crate::{config::RtmpSessionConfig, obs::RtmpSessionObs};
 
 use super::{config::RtmpServerConfig, errors::RtmpServerResult, session::RtmpSession};
 
@@ -45,14 +42,8 @@ impl RtmpServer {
                 addr,
                 peer_addr
             );
-            let session_id = Uuid::now_v7().to_string();
-            let mut labels = BTreeMap::new();
-            labels.insert("peer".to_owned(), addr.to_string());
-            let obs_guard = self.obs_hub.register(
-                &session_id,
-                labels,
-                RtmpSessionNode::new(peer_addr.map(|p| p.to_string()), self.config.chunk_size),
-            );
+            let session_obs =
+                RtmpSessionObs::register(&self.obs_hub, peer_addr, self.config.chunk_size);
 
             let mut session = RtmpSession::new(
                 tcp_stream,
@@ -63,7 +54,7 @@ impl RtmpServer {
                     read_timeout_ms: self.config.read_timeout_ms,
                 },
             )
-            .with_observability(session_id, peer_addr, obs_guard);
+            .with_observability(peer_addr, session_obs);
             tokio::spawn(async move {
                 let close_reason = match session.run().await {
                     Ok(()) => {

@@ -40,7 +40,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use stream_center::gop::MediaFrame;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -672,14 +672,7 @@ impl RtspMediaSession {
                                 }
                             }
                         }
-                        if let Some(t0) = ingested_at {
-                            track_obs
-                                .pipeline_latency
-                                .record(Instant::now().saturating_duration_since(t0));
-                        }
-                        if is_coded_video {
-                            track_obs.delivery_stall.beat(250);
-                        }
+                        track_obs.on_egress_frame_sent(ingested_at, is_coded_video);
                     }
                     Ok(())
                 })
@@ -773,23 +766,7 @@ impl RtspMediaSession {
                             });
                             if changed {
                                 *last_sps_pps = Some((sps_bytes, pps_bytes));
-                                track_obs.inband_config_updates.inc();
-                                if let Some(node_key) = track_obs.node_key.get_cloned() {
-                                    observability::obs_event!(
-                                        info,
-                                        node = %node_key,
-                                        domain = "rtsp",
-                                        kind = "rtsp.inband_config_updated",
-                                        control_uri = %track_obs.control_uri,
-                                    );
-                                } else {
-                                    observability::obs_event!(
-                                        info,
-                                        domain = "rtsp",
-                                        kind = "rtsp.inband_config_updated",
-                                        control_uri = %track_obs.control_uri,
-                                    );
-                                }
+                                track_obs.on_inband_config_updated();
                                 let _ = media_frame_sender.send(config_frame).await;
                             }
                         }

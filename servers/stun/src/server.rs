@@ -1,6 +1,7 @@
 use crate::{
     agent::{Agent, AgentCommand, AgentEvent},
     errors::STUNSessionResult,
+    obs::StunObs,
 };
 use connection::connection::Outgoing;
 use std::{io, net::SocketAddr};
@@ -110,11 +111,7 @@ impl STUNServer {
                 message.message_class(),
                 stun_formats::header::MessageClass::Request
             ) {
-                observability::counter!(
-                    "yams.stun.errors_total",
-                    "code" => "non_request"
-                )
-                .increment(1);
+                StunObs::on_non_request();
                 tracing::warn!(
                     "got a stun message that is not a request: {:?}, ignore",
                     message

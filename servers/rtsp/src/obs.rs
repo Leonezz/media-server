@@ -2,12 +2,15 @@
 //! derived from RFC 2326 / RFC 7826, RFC 4566 (SDP), RFC 6184 (H.264), and RFC 3640 (AAC).
 
 use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 use observability::{
-    Counter, Introspectable, LatencyStats, LatencyWindow, StallStats, StallTracker, StateCell,
+    Counter, Introspectable, LatencyStats, LatencyWindow, NodeGuard, ObservabilityHub, StallStats,
+    StallTracker, StateCell,
 };
 use rtp_session::{
     session::RtpSessionInspectHandle,
@@ -20,6 +23,8 @@ use rtsp_formats::{
     response::RtspResponse,
 };
 use serde::{Deserialize, Serialize};
+use stream_center::stream_source::StreamIdentifier;
+use uuid::Uuid;
 
 use crate::{errors::RtspServerResult, middleware::RtspMiddleware};
 
@@ -162,6 +167,37 @@ impl RtspTrackObs {
     pub fn update_transport(&self, transport: &TransportHeader) {
         self.transport
             .set(RtspTrackTransportSnapshot::from_transport_header(transport));
+    }
+
+    #[inline]
+    pub fn on_egress_frame_sent(&self, ingested_at: Option<Instant>, is_coded_video: bool) {
+        if let Some(t0) = ingested_at {
+            self.pipeline_latency
+                .record(Instant::now().saturating_duration_since(t0));
+        }
+        if is_coded_video {
+            self.delivery_stall.beat(250);
+        }
+    }
+
+    pub fn on_inband_config_updated(&self) {
+        self.inband_config_updates.inc();
+        if let Some(node_key) = self.node_key.get_cloned() {
+            observability::obs_event!(
+                info,
+                node = %node_key,
+                domain = "rtsp",
+                kind = "rtsp.inband_config_updated",
+                control_uri = %self.control_uri,
+            );
+        } else {
+            observability::obs_event!(
+                info,
+                domain = "rtsp",
+                kind = "rtsp.inband_config_updated",
+                control_uri = %self.control_uri,
+            );
+        }
     }
 
     pub fn inspect(&self, now: Instant) -> RtspTrackSnapshot {
@@ -361,5 +397,96 @@ impl RtspMiddleware for RtspObservabilityMiddleware {
         }
 
         Ok(response)
+    }
+}
+
+/// Per-session domain probe for RTSP sessions, encapsulating [`RtspSessionNode`],
+/// [`RtspObservabilityMiddleware`], track registration, and RAII teardown.
+#[derive(Debug)]
+pub struct RtspSessionObs {
+    obs_id: String,
+    node: Option<Arc<RtspSessionNode>>,
+    guard: Option<NodeGuard<RtspSessionNode>>,
+}
+
+impl RtspSessionObs {
+    pub fn noop() -> Self {
+        Self {
+            obs_id: Uuid::now_v7().to_string(),
+            node: None,
+            guard: None,
+        }
+    }
+
+    pub fn register(hub: &ObservabilityHub, peer_addr: SocketAddr) -> Self {
+        Self::register_with_id(hub, Uuid::now_v7().to_string(), peer_addr)
+    }
+
+    pub fn register_with_id(hub: &ObservabilityHub, obs_id: String, peer_addr: SocketAddr) -> Self {
+        let mut labels = BTreeMap::new();
+        labels.insert("peer".to_owned(), peer_addr.to_string());
+        let guard = hub.register(&obs_id, labels, RtspSessionNode::new(peer_addr.to_string()));
+        let node = guard.arc();
+        observability::gauge!(
+            "yams.sessions.active",
+            "protocol" => "rtsp",
+            "role" => "session"
+        )
+        .increment(1.0);
+        Self {
+            obs_id,
+            node: Some(node),
+            guard: Some(guard),
+        }
+    }
+
+    #[inline]
+    pub fn session_id(&self) -> &str {
+        &self.obs_id
+    }
+
+    pub fn make_middleware(&self) -> Option<Box<dyn RtspMiddleware + Send>> {
+        self.node.as_ref().map(|node| {
+            Box::new(RtspObservabilityMiddleware::new(
+                self.obs_id.clone(),
+                Arc::clone(node),
+            )) as Box<dyn RtspMiddleware + Send>
+        })
+    }
+
+    pub fn on_stream_bound(&self, stream_id: &StreamIdentifier) {
+        if let Some(ref node) = self.node {
+            node.stream_id.set(format!("{}", stream_id));
+        }
+    }
+
+    pub fn attach_track(&self, track_obs: Arc<RtspTrackObs>, server_transport: &TransportHeader) {
+        track_obs.update_transport(server_transport);
+        if let Some(ref node) = self.node {
+            track_obs.node_key.set(self.obs_id.clone());
+            node.add_track(track_obs);
+        }
+    }
+
+    pub fn close(&mut self, reason: &str) {
+        if let Some(guard) = self.guard.take() {
+            if let Some(ref node) = self.node {
+                node.state.set(RtspStandardState::Closed);
+            }
+            observability::gauge!(
+                "yams.sessions.active",
+                "protocol" => "rtsp",
+                "role" => "session"
+            )
+            .decrement(1.0);
+            observability::obs_event!(
+                info,
+                node = %self.obs_id,
+                domain = "rtsp",
+                kind = "rtsp.closed",
+                reason = %reason,
+            );
+            guard.close_with(reason);
+        }
     }
 }

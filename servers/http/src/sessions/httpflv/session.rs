@@ -1,10 +1,9 @@
-use std::{io, sync::atomic::Ordering, time::Instant};
+use std::io;
 
 use byteorder::{BigEndian, WriteBytesExt};
 use codec_common::video::{H264VideoConfig, VideoConfig};
 use flv_formats::{header::FLVHeader, tag::flv_tag_header::FLVTagHeader};
 use num::ToPrimitive;
-use observability::NodeGuard;
 use server_utils::stream_properities::StreamProperties;
 use stream_center::{
     events::{EndpointInfo, StreamCenterEvent, SubscribeResponse},
@@ -19,7 +18,7 @@ use uuid::Uuid;
 
 use crate::routes::params::{AUDIO_ONLY_KEY, VIDEO_ONLY_KEY};
 
-use super::{errors::HttpFlvSessionResult, obs::HttpFlvSessionNode};
+use super::{errors::HttpFlvSessionResult, obs::HttpFlvSessionObs};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HttpFlvSessionConfig {
@@ -30,7 +29,6 @@ pub struct HttpFlvSessionConfig {
 
 #[derive(Debug)]
 pub struct HttpFlvSession {
-    session_id: String,
     _config: HttpFlvSessionConfig,
     stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     stream_properties: StreamProperties,
@@ -40,7 +38,7 @@ pub struct HttpFlvSession {
 
     has_video: bool,
     has_audio: bool,
-    obs: Option<NodeGuard<HttpFlvSessionNode>>,
+    obs: HttpFlvSessionObs,
 }
 
 impl HttpFlvSession {
@@ -51,7 +49,6 @@ impl HttpFlvSession {
         http_response_bytes_sender: mpsc::UnboundedSender<BytesMut>,
     ) -> Self {
         Self {
-            session_id: Uuid::now_v7().to_string(),
             _config: config,
             nalu_length_size: None,
             stream_center_event_sender,
@@ -60,22 +57,17 @@ impl HttpFlvSession {
             http_response_bytes_sender,
             has_audio: true,
             has_video: true,
-            obs: None,
+            obs: HttpFlvSessionObs::noop(),
         }
     }
 
-    pub fn with_observability(
-        mut self,
-        session_id: String,
-        obs: NodeGuard<HttpFlvSessionNode>,
-    ) -> Self {
-        self.session_id = session_id;
-        self.obs = Some(obs);
+    pub fn with_observability(mut self, obs: HttpFlvSessionObs) -> Self {
+        self.obs = obs;
         self
     }
 
     pub fn session_id(&self) -> &str {
-        &self.session_id
+        self.obs.session_id()
     }
 
     pub async fn serve_pull_request(
@@ -98,27 +90,11 @@ impl HttpFlvSession {
             .contains_key(VIDEO_ONLY_KEY)
             && response.has_audio;
 
-        if let Some(ref obs) = self.obs {
-            obs.subscribe_info.set((
-                response.subscribe_id.to_string(),
-                self.has_video,
-                self.has_audio,
-            ));
-        }
-
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "httpflv",
-            "role" => "play"
-        )
-        .increment(1.0);
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_key,
-            domain = "httpflv",
-            kind = "httpflv.connected",
-            subscribe_id = %response.subscribe_id,
+        self.obs.on_connected(
+            &stream_key,
+            response.subscribe_id,
+            self.has_video,
+            self.has_audio,
         );
 
         let mut bytes = Vec::with_capacity(self._config.chunk_size as usize * 2);
@@ -153,30 +129,18 @@ impl HttpFlvSession {
                         continue;
                     }
 
-                    let ingested_at = frame.ingested_at();
-                    let is_video_seq = matches!(frame, MediaFrame::VideoConfig { .. });
-                    let is_audio_seq = matches!(frame, MediaFrame::AudioConfig { .. });
-                    let is_video = frame.is_video();
-                    let is_audio = frame.is_audio();
-                    let is_coded_video = is_video && !frame.is_sequence_header();
+                    let (
+                        ingested_at,
+                        is_video_seq,
+                        is_audio_seq,
+                        is_video,
+                        is_audio,
+                        is_coded_video,
+                    ) = HttpFlvSessionObs::inspect_frame_meta(&frame);
 
                     self.write_flv_tag(frame, &mut bytes)?;
-
-                    if let Some(ref obs) = self.obs {
-                        if is_video_seq {
-                            obs.video_sh_sent.store(true, Ordering::Relaxed);
-                        }
-                        if is_audio_seq {
-                            obs.audio_sh_sent.store(true, Ordering::Relaxed);
-                        }
-                        if is_video {
-                            obs.video_tags.inc();
-                        } else if is_audio {
-                            obs.audio_tags.inc();
-                        } else {
-                            obs.script_tags.inc();
-                        }
-                    }
+                    self.obs
+                        .on_tag_written(is_video_seq, is_audio_seq, is_video, is_audio);
 
                     if bytes.len() < self._config.chunk_size as usize {
                         continue;
@@ -188,9 +152,7 @@ impl HttpFlvSession {
                         .send(BytesMut::from(&bytes[..]));
                     bytes.clear();
                     if res.is_err() {
-                        if let Some(ref obs) = self.obs {
-                            obs.channel_closed_errors.inc();
-                        }
+                        self.obs.on_channel_closed();
                         close_reason = "client_disconnected";
                         tracing::error!(
                             "send http response bytes to http request handler failed: {:?}, stream: {:?}",
@@ -200,17 +162,8 @@ impl HttpFlvSession {
                         break;
                     }
 
-                    let now = Instant::now();
-                    if let Some(ref obs) = self.obs {
-                        obs.tx_bytes.add_at(chunk_len, now);
-                        if let Some(t0) = ingested_at {
-                            obs.pipeline_latency
-                                .record(now.saturating_duration_since(t0));
-                        }
-                        if is_coded_video {
-                            obs.delivery_stall.beat_at(now, 250);
-                        }
-                    }
+                    self.obs
+                        .on_chunk_flushed(chunk_len, ingested_at, is_coded_video);
                 }
             };
         }
@@ -220,29 +173,12 @@ impl HttpFlvSession {
                 .http_response_bytes_sender
                 .send(BytesMut::from(&bytes[..]))
                 .is_ok()
-                && let Some(ref obs) = self.obs
             {
-                obs.tx_bytes.add(chunk_len);
+                self.obs.on_trailing_bytes_flushed(chunk_len);
             }
         }
 
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "httpflv",
-            "role" => "play"
-        )
-        .decrement(1.0);
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_key,
-            domain = "httpflv",
-            kind = "httpflv.disconnected",
-            reason = close_reason,
-        );
-        if let Some(guard) = self.obs.take() {
-            guard.close_with(close_reason);
-        }
+        self.obs.close(&stream_key, close_reason);
 
         Ok(())
     }
@@ -303,7 +239,7 @@ impl HttpFlvSession {
                 stream_name: self.stream_properties.stream_name.clone(),
                 app: self.stream_properties.app.clone(),
             },
-            EndpointInfo::new(Some(self.session_id.clone()), None),
+            EndpointInfo::new(Some(self.obs.session_id().to_owned()), None),
             &self.stream_properties.stream_context,
         )
         .await
