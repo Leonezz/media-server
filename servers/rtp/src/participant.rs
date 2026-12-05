@@ -237,7 +237,7 @@ impl RtpParticipant {
     }
 
     fn update_sequence_number(&mut self, sequence_number: u16) -> bool {
-        let delta = sequence_number.saturating_sub(self.max_rtp_sequence_number.number());
+        let delta = sequence_number.wrapping_sub(self.max_rtp_sequence_number.number());
         // probation provides a small gap between the first packet arrive and this participant got statisticed
         if self.rtp_packets_probation > 0 {
             if sequence_number == self.max_rtp_sequence_number.next() {
@@ -245,7 +245,7 @@ impl RtpParticipant {
                 self.max_rtp_sequence_number.add_number(1);
                 if self.rtp_packets_probation == 0 {
                     self.reset_sequence_number(sequence_number);
-                    self.rtp_packets_sent.checked_add(1).unwrap();
+                    self.rtp_packets_sent = self.rtp_packets_sent.saturating_add(1);
                     return true;
                 }
             } else {
@@ -276,13 +276,40 @@ impl RtpParticipant {
         true
     }
 
-    pub fn rtp_fraction_lost_report(&self) -> f64 {
-        self.rtp_packets_sent_prior as f64 / self.rtp_packets_expected_prior as f64
+    fn expected_packets(&self) -> u64 {
+        if self.rtp_packets_sent == 0 {
+            return 0;
+        }
+        (self.max_rtp_sequence_number - self.rtp_first_sequence_number)
+            .value()
+            .saturating_add(1)
     }
 
+    /// Snapshot current expected/received counters at the end of an RTCP RR interval (RFC 3550 Appendix A.3).
+    pub fn commit_report_interval(&mut self) {
+        self.rtp_packets_expected_prior = self.expected_packets();
+        self.rtp_packets_sent_prior = self.rtp_packets_sent;
+    }
+
+    /// RFC 3550 Appendix A.3 interval packet loss fraction in `0.0..=1.0`.
+    pub fn rtp_fraction_lost_report(&self) -> f64 {
+        let expected = self.expected_packets();
+        let expected_interval = expected.saturating_sub(self.rtp_packets_expected_prior);
+        let received_interval = self
+            .rtp_packets_sent
+            .saturating_sub(self.rtp_packets_sent_prior);
+        let lost_interval = expected_interval as i64 - received_interval as i64;
+        if expected_interval == 0 || lost_interval <= 0 {
+            0.0
+        } else {
+            (lost_interval as f64 / expected_interval as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    /// RFC 3550 §6.4.1 cumulative packets lost (24-bit signed clamped).
     pub fn rtp_cumulative_packets_lost_report(&self) -> i64 {
-        let expected_rtp_packets = self.max_rtp_sequence_number - self.rtp_first_sequence_number;
-        expected_rtp_packets.value() as i64 - self.rtp_packets_sent as i64
+        let expected = self.expected_packets();
+        (expected as i64 - self.rtp_packets_sent as i64).clamp(-(1 << 23), (1 << 23) - 1)
     }
 
     pub fn get_latest_packet_sent_timestamp(&self) -> Option<SystemTime> {
@@ -344,5 +371,38 @@ mod tests {
         }
         assert!(p.rtp_packets_sent() > 0);
         assert!(p.rtp_bytes_sent() > 0);
+        // Zero packet loss -> fraction_lost must be 0.0, cumulative_lost must be 0
+        assert_eq!(p.rtp_fraction_lost_report(), 0.0);
+        assert_eq!(p.rtp_cumulative_packets_lost_report(), 0);
+
+        // Commit first interval, then simulate 2 lost packets out of 10 (seqs 6..=15, drop 10 & 11)
+        p.commit_report_interval();
+        for seq in [6u16, 7, 8, 9, 12, 13, 14, 15] {
+            let hdr = RtpHeaderBuilder::new()
+                .payload_type(96)
+                .sequence_number(seq)
+                .timestamp(seq as u32 * 3000)
+                .ssrc(0x1122_3344)
+                .build();
+            let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[1, 2, 3, 4]));
+            p.on_rtp_packet_sent(&pkt, now);
+        }
+        assert!((p.rtp_fraction_lost_report() - 0.2).abs() < 1e-6);
+        assert_eq!(p.rtp_cumulative_packets_lost_report(), 2);
+
+        // Next clean interval returns fraction_lost to 0.0
+        p.commit_report_interval();
+        for seq in 16..=20u16 {
+            let hdr = RtpHeaderBuilder::new()
+                .payload_type(96)
+                .sequence_number(seq)
+                .timestamp(seq as u32 * 3000)
+                .ssrc(0x1122_3344)
+                .build();
+            let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[1, 2, 3, 4]));
+            p.on_rtp_packet_sent(&pkt, now);
+        }
+        assert_eq!(p.rtp_fraction_lost_report(), 0.0);
+        assert_eq!(p.rtp_cumulative_packets_lost_report(), 2);
     }
 }
