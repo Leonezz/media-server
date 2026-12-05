@@ -3,7 +3,6 @@ use std::{
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
-use futures::SinkExt;
 use rtp_formats::{
     codec::{
         h264::{packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer}, paramters::rfc6184::RtpH264Fmtp},
@@ -15,7 +14,7 @@ use rtp_session::{
     simple_statistics::RtpSessionSimpleStatistics,
 };
 use rtsp_formats::{
-    header::transport::{TransportHeader, TransportProtocol}, interleaved::RtspInterleavedPacket, sdp_extension::control::RtspSDPControl,
+    header::transport::TransportHeader, sdp_extension::control::RtspSDPControl,
 };
 use sdp_formats::{
     attributes::{fmtp::FormatParameters, rtpmap::RtpMap}, session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType}
@@ -23,7 +22,7 @@ use sdp_formats::{
 use stream_center::{gop::MediaFrame};
 use tokio::sync::broadcast::error::TryRecvError;
 use tracing::{Instrument, Span};
-use unified_io::{UnifiedIO, channel::ChannelIo, udp::UdpIO};
+use unified_io::{UnifiedIO, udp::UdpIO};
 use url::Url;
 use utils::{random::{random_u16, random_u32}, traits::buffer::GenericSequencer};
 use crate::{
@@ -66,6 +65,14 @@ enum RuntimeHandler {
     None,
 }
 
+pub enum MediaTransportIo {
+    Udp,
+    TcpInterleaved {
+        rtp_io: Pin<Box<dyn UnifiedIO>>,
+        rtcp_io: Pin<Box<dyn UnifiedIO>>,
+    },
+}
+
 pub struct RtspMediaSession {
     peer_addr: SocketAddr,
     session_id: String,
@@ -75,9 +82,6 @@ pub struct RtspMediaSession {
     pub(crate) local_rtcp_port: u16,
 
     pub(crate) transport: TransportHeader,
-
-    interleaved_rtp_io: Option<(u8, ChannelIo)>,
-    interleaved_rtcp_io: Option<(u8, ChannelIo)>,
 
     rtp_session_command_tx: tokio::sync::mpsc::Sender<RtpSessionCommand>,
     rtsp_session_command_rx: tokio::sync::broadcast::Receiver<RtspSessionCommand>,
@@ -101,15 +105,10 @@ impl RtspMediaSession {
         rtpmap: &RtpMap,
         session_id: String,
         transport: TransportHeader,
+        media_transport_io: MediaTransportIo,
         rtsp_command_rx: tokio::sync::broadcast::Receiver<RtspSessionCommand>,
         media_frame_receiver: tokio::sync::mpsc::Receiver<MediaFrame>,
     ) -> RtspServerResult<Self> {
-        if transport.profile.is_none() || transport.client_port.is_none() {
-            return Err(RtspServerError::InvalidTransport(format!(
-                "transport profile or client port is none, {:?}",
-                &transport
-            )));
-        }
         let fmtp = media_sdp.get_fmtp();
         if fmtp.is_none() {
             tracing::error!("fmtp not found in media attributes");
@@ -119,17 +118,15 @@ impl RtspMediaSession {
         let rtp_packetizer = Self::create_rtp_packetizer(ssrc, &fmtp.unwrap(), rtpmap.encoding_name.clone())?;
         let (rtp_command_tx, rtp_command_rx) =
             tokio::sync::mpsc::channel::<RtpSessionCommand>(1000);
-        
-        let (client_rtp_port, client_rtcp_port) = transport.client_port.unwrap();
+
         let ((rtp_io, rtp_port), (rtcp_io, rtcp_port)) =
-            Self::create_rtp_io_pair(
-                peer_addr,
-                client_rtp_port,
-                client_rtcp_port,
-                transport.profile.unwrap()
-            ).await?;
-        tracing::debug!("new rtsp play session with rtp port: {}, rtcp port: {}, client rtp port: {}, client rtcp port: {}",
-            rtp_port, rtcp_port, client_rtp_port, client_rtcp_port);
+            Self::resolve_rtp_io_pair(peer_addr, &transport, media_transport_io).await?;
+        tracing::debug!(
+            "new rtsp play session with transport: {}, local rtp port: {}, local rtcp port: {}",
+            transport,
+            rtp_port,
+            rtcp_port
+        );
         let rtp_clockrate = get_rtp_clockrate(&rtpmap.encoding_name).unwrap();
         let rtp_session = RtpSession::new(
             ssrc,
@@ -162,9 +159,6 @@ impl RtspMediaSession {
             local_rtp_port: rtp_port,
             local_rtcp_port: rtcp_port,
 
-            interleaved_rtcp_io: None,
-            interleaved_rtp_io: None,
-
             rtsp_session_command_rx: rtsp_command_rx,
             media_type: media_sdp.media_line.media_type.clone(),
             session_handler: RuntimeHandler::Play {
@@ -179,12 +173,14 @@ impl RtspMediaSession {
         })
 
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn new_publish_session(
         peer_addr: SocketAddr,
         uri: Url,
         session_id: String,
         media_description: SDPMediaDescription,
         transport: TransportHeader,
+        media_transport_io: MediaTransportIo,
         rtsp_command_rx: tokio::sync::broadcast::Receiver<RtspSessionCommand>,
         media_frame_sender: tokio::sync::mpsc::Sender<MediaFrame>,
     ) -> RtspServerResult<Self> {
@@ -194,13 +190,6 @@ impl RtspMediaSession {
         ))?;
         let fmtp = media_description.get_fmtp();
         let bandwidth = Self::extract_bandwidth(&media_description).ok();
-
-        if transport.profile.is_none() || transport.client_port.is_none() {
-            return Err(RtspServerError::InvalidTransport(format!(
-                "transport profile or client port is none, {:?}",
-                &transport
-            )));
-        }
 
         let unpacker = Self::create_rtp_unpacker(
             media_description.media_line.media_type.clone(),
@@ -212,16 +201,14 @@ impl RtspMediaSession {
             tokio::sync::mpsc::channel::<RtpSessionCommand>(1000);
         let (rtp_tx, rtp_rx) = tokio::sync::mpsc::channel::<RtpTrivialPacket>(1000);
 
-        let (client_rtp_port, client_rtcp_port) = transport.client_port.unwrap();
         let ((rtp_io, rtp_port), (rtcp_io, rtcp_port)) =
-            Self::create_rtp_io_pair(
-                peer_addr,
-                client_rtp_port,
-                client_rtcp_port,
-                transport.profile.unwrap()
-            ).await?;
-        tracing::debug!("new rtsp publish session with rtp port: {}, rtcp port: {}, client rtp port: {}, client rtcp port: {}",
-            rtp_port, rtcp_port, client_rtp_port, client_rtcp_port);
+            Self::resolve_rtp_io_pair(peer_addr, &transport, media_transport_io).await?;
+        tracing::debug!(
+            "new rtsp publish session with transport: {}, local rtp port: {}, local rtcp port: {}",
+            transport,
+            rtp_port,
+            rtcp_port
+        );
         let ssrc = random_u32();
         let rtp_session = RtpSession::new(
             ssrc,
@@ -255,9 +242,6 @@ impl RtspMediaSession {
 
             local_rtp_port: rtp_port,
             local_rtcp_port: rtcp_port,
-
-            interleaved_rtcp_io: None,
-            interleaved_rtp_io: None,
 
             rtsp_session_command_rx: rtsp_command_rx,
             media_type: media_description.media_line.media_type.clone(),
@@ -408,35 +392,58 @@ impl RtspMediaSession {
         }
     }
 
-    async fn create_rtp_io_pair(
+    async fn resolve_rtp_io_pair(
         peer_addr: SocketAddr,
-        peer_rtp_port: u16,
-        peer_rtcp_port: u16,
-        protocol: TransportProtocol,
+        transport: &TransportHeader,
+        media_transport_io: MediaTransportIo,
     ) -> RtspServerResult<(
         (Pin<Box<dyn UnifiedIO>>, u16),
         (Pin<Box<dyn UnifiedIO>>, u16),
     )> {
-        let (rtp_io, rtp_port, rtcp_io, rtcp_port) = if protocol.is_udp()
-        {
-            let ((rtp_io, rtp_port), (rtcp_io, rtcp_port)) =
-                Self::create_udp_io_pair(peer_addr.ip(), peer_rtp_port, peer_rtcp_port).await?;
-            tracing::info!(
-                "created udp io, rtp port: {}, rtcp port: {}",
-                rtp_port,
-                rtcp_port
-            );
-
-            (rtp_io, rtp_port, rtcp_io, rtcp_port)
-        } else if protocol.is_tcp() {
-            todo!()
-        } else {
+        let Some(protocol) = transport.profile else {
             return Err(RtspServerError::InvalidTransport(format!(
-                "unsupported protocol: {:?}",
-                protocol
+                "transport profile is none, {:?}",
+                transport
             )));
         };
-        Ok(((Box::pin(rtp_io), rtp_port), (Box::pin(rtcp_io), rtcp_port)))
+
+        match media_transport_io {
+            MediaTransportIo::Udp => {
+                if !protocol.is_udp() {
+                    return Err(RtspServerError::InvalidTransport(format!(
+                        "expected UDP transport profile, got {:?}",
+                        protocol
+                    )));
+                }
+                let Some((peer_rtp_port, peer_rtcp_port)) = transport.client_port else {
+                    return Err(RtspServerError::InvalidTransport(format!(
+                        "UDP transport missing client_port, {:?}",
+                        transport
+                    )));
+                };
+                let ((rtp_io, rtp_port), (rtcp_io, rtcp_port)) =
+                    Self::create_udp_io_pair(peer_addr.ip(), peer_rtp_port, peer_rtcp_port).await?;
+                tracing::info!(
+                    "created udp io, rtp port: {}, rtcp port: {}",
+                    rtp_port,
+                    rtcp_port
+                );
+                Ok(((Box::pin(rtp_io), rtp_port), (Box::pin(rtcp_io), rtcp_port)))
+            }
+            MediaTransportIo::TcpInterleaved { rtp_io, rtcp_io } => {
+                if !protocol.is_tcp() {
+                    return Err(RtspServerError::InvalidTransport(format!(
+                        "expected TCP transport profile, got {:?}",
+                        protocol
+                    )));
+                }
+                tracing::info!(
+                    "using tcp interleaved channel io, interleaved={:?}",
+                    transport.interleaved
+                );
+                Ok(((rtp_io, 0), (rtcp_io, 0)))
+            }
+        }
     }
 
     async fn create_udp_io_pair(
@@ -790,29 +797,5 @@ impl RtspMediaSession {
 
     pub fn media_type(&self) -> &SDPMediaType {
         &self.media_type
-    }
-
-    pub async fn handle_interleaved_packet(&mut self, packet: RtspInterleavedPacket) {
-        if self.interleaved_rtp_io.is_none() && self.interleaved_rtcp_io.is_none() {
-            return;
-        }
-        if let Some((id, io)) = &mut self.interleaved_rtp_io
-            && packet.channel_id == *id
-        {
-            if let Err(err) = io.send(packet.payload).await {
-                tracing::error!("failed to write interleaved packet: {}", err);
-            }
-        } else if let Some((id, io)) = &mut self.interleaved_rtcp_io
-            && packet.channel_id == *id
-        {
-            if let Err(err) = io.send(packet.payload).await {
-                tracing::error!("failed to write interleaved packet: {}", err);
-            }
-        } else {
-            tracing::warn!(
-                "unknown interleaved packet channel id: {}",
-                packet.channel_id
-            );
-        }
     }
 }

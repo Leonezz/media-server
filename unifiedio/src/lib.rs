@@ -83,20 +83,28 @@ where
         let pin = self.get_mut();
         pin.read_buffer.reserve(INITIAL_RD_CAPACITY);
         loop {
-            if pin.is_readable
-                && let Some(frame) = pin.codec.decode_eof(&mut pin.read_buffer)?
-            {
-                return Poll::Ready(Some(Ok(frame)));
+            if pin.is_readable && !pin.read_buffer.is_empty() {
+                if let Some(frame) = pin.codec.decode(&mut pin.read_buffer)? {
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                pin.is_readable = false;
             }
-            pin.is_readable = false;
-            pin.read_buffer.clear();
 
-            let res = ready!(pin.io.poll_next_unpin(cx));
-            if res.is_none() {
-                return Poll::Ready(None);
+            match ready!(pin.io.poll_next_unpin(cx)) {
+                Some(bytes) => {
+                    pin.read_buffer.extend(bytes?);
+                    pin.is_readable = true;
+                }
+                None => {
+                    if pin.read_buffer.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    return match pin.codec.decode_eof(&mut pin.read_buffer)? {
+                        Some(frame) => Poll::Ready(Some(Ok(frame))),
+                        None => Poll::Ready(None),
+                    };
+                }
             }
-            pin.read_buffer.extend(res.unwrap()?);
-            pin.is_readable = true;
         }
     }
 }
@@ -134,5 +142,33 @@ where
         pin.io
             .start_send_unpin(bytes.freeze())
             .map_err(|err| err.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::ChannelIo;
+    use tokio_util::codec::LinesCodec;
+
+    #[test]
+    fn unify_streamed_buffers_partial_frames_across_chunks() {
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let (out_tx, _out_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let io = ChannelIo::new(in_rx, out_tx);
+        let mut streamed = UnifiyStreamed::new(Box::pin(io), LinesCodec::new());
+
+        in_tx.try_send(Bytes::from_static(b"hello ")).unwrap();
+        in_tx
+            .try_send(Bytes::from_static(b"world\r\nsecond"))
+            .unwrap();
+        in_tx.try_send(Bytes::from_static(b" line\r\n")).unwrap();
+        drop(in_tx);
+
+        futures::executor::block_on(async {
+            assert_eq!(streamed.next().await.unwrap().unwrap(), "hello world");
+            assert_eq!(streamed.next().await.unwrap().unwrap(), "second line");
+            assert!(streamed.next().await.is_none());
+        });
     }
 }
