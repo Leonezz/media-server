@@ -354,7 +354,7 @@ impl<R: AsRef<[u8]>> TryReadFrom<R> for RtspHeaders {
         let mut text_reader = TextReader::new(reader.by_ref());
         let mut headers = vec![];
         loop {
-            let line = text_reader.read_line()?;
+            let line = text_reader.try_read_line()?;
             if line.is_none() {
                 // at least CRLF should be there
                 return Ok(None);

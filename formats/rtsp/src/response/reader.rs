@@ -86,7 +86,7 @@ impl<R: AsRef<[u8]>> TryReadRemainingFrom<RtspVersion, R> for RtspResponse {
             ));
         }
 
-        let line = TextReader::new(reader.by_ref()).read_line()?;
+        let line = TextReader::new(reader.by_ref()).try_read_line()?;
         if line.is_none() {
             return Ok(None);
         }
@@ -117,7 +117,9 @@ impl<R: AsRef<[u8]>> TryReadRemainingFrom<RtspVersion, R> for RtspResponse {
 
         let mut text_reader = TextReader::new(reader.by_ref());
         text_reader.skip_empty_lines()?;
-        let body = if let Some(Some(length)) = content_length {
+        let body = if let Some(Some(length)) = content_length
+            && length > 0
+        {
             let body_str = text_reader.try_read_exact(length)?;
             if body_str.is_none() {
                 return Ok(None);
