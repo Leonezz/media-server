@@ -8,7 +8,10 @@ use axum::{
 use server_utils::contracts::webrtc::WhepPlayRequest;
 
 use crate::{
-    routes::whip::{RawSdpBody, build_error_response, build_sdp_created_response},
+    routes::{
+        observability::WebRtcSignalingObs,
+        whip::{RawSdpBody, build_error_response, build_sdp_created_response},
+    },
     server::HttpServerContext,
 };
 
@@ -59,20 +62,11 @@ async fn handle_whep(
     };
     match ctx.service_bus.request(req).await {
         Ok(Ok(resp)) => {
-            observability::counter!(
-                "yams.webrtc.signaling_requests_total",
-                "endpoint" => "whep",
-                "status" => "201"
-            )
-            .increment(1);
-            observability::obs_event!(
-                info,
-                node = %resp.session_id,
-                stream = %stream_key,
-                domain = "webrtc",
-                kind = "signaling.offer_accepted",
-                endpoint = "whep",
-                etag = %resp.etag,
+            WebRtcSignalingObs::on_offer_accepted(
+                "whep",
+                &stream_key,
+                &resp.session_id,
+                &resp.etag,
             );
             build_sdp_created_response(&resp.session_id, &resp.etag, resp.answer_sdp)
         }
@@ -82,35 +76,11 @@ async fn handle_whep(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            let code_str = if status == StatusCode::NOT_FOUND {
-                "404"
-            } else {
-                "400"
-            };
-            observability::counter!(
-                "yams.webrtc.signaling_requests_total",
-                "endpoint" => "whep",
-                "status" => code_str
-            )
-            .increment(1);
-            observability::obs_event!(
-                warn,
-                stream = %stream_key,
-                domain = "webrtc",
-                kind = "signaling.rejected",
-                endpoint = "whep",
-                status = status.as_u16() as u64,
-                reason = %err,
-            );
+            WebRtcSignalingObs::on_offer_rejected("whep", &stream_key, status, &err);
             build_error_response(status, err)
         }
         Err(err) => {
-            observability::counter!(
-                "yams.webrtc.signaling_requests_total",
-                "endpoint" => "whep",
-                "status" => "503"
-            )
-            .increment(1);
+            WebRtcSignalingObs::on_service_unavailable("whep");
             build_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("webrtc service unavailable: {}", err),

@@ -1,12 +1,7 @@
-use std::{
-    backtrace::Backtrace,
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{backtrace::Backtrace, collections::HashMap, sync::Arc, time::SystemTime};
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
-use observability::{NodeGuard, ObservabilityHub};
+use observability::ObservabilityHub;
 use tokio::sync::{
     RwLock,
     mpsc::{self, UnboundedSender},
@@ -22,7 +17,7 @@ use crate::{
         SubscriberInfo,
     },
     gop::MediaFrame,
-    obs::{StreamNode, StreamTopologySnapshot, play_protocol_label, publish_protocol_label},
+    obs::StreamCenterObs,
     signal::StreamSignal,
     stream_source::{
         ParsedContext, PlayProtocol, PublishProtocol, StreamIdentifier, StreamSource,
@@ -51,8 +46,7 @@ struct StreamSourceHandles {
     publish_protocol: PublishProtocol,
     publisher_endpoint: EndpointInfo,
     publish_start_time: SystemTime,
-    obs_node: Arc<StreamNode>,
-    obs_guard: NodeGuard<StreamNode>,
+    obs: StreamCenterObs,
 }
 
 #[derive(Debug)]
@@ -223,49 +217,19 @@ impl StreamCenter {
             audio_config: None,
         }));
 
-        let stream_key = stream_id.to_string();
-        let proto_label = publish_protocol_label(&protocol).to_owned();
-        let initial_topology = StreamTopologySnapshot::build(&protocol, &endpoint, &HashMap::new());
-        let mut labels = BTreeMap::new();
-        labels.insert("app".to_owned(), stream_id.app.clone());
-        labels.insert("stream".to_owned(), stream_id.stream_name.clone());
-        labels.insert("protocol".to_owned(), proto_label.clone());
-
-        let obs_guard = self.obs_hub.register(
-            &stream_key,
-            labels,
-            StreamNode::new(
-                stream_id.app.clone(),
-                stream_id.stream_name.clone(),
-                initial_topology,
-            ),
-        );
-        let obs_node = obs_guard.arc();
-
-        observability::gauge!("yams.streams.active", "protocol" => proto_label.clone())
-            .increment(1.0);
-        observability::obs_event!(
-            info,
-            node = %stream_key,
-            stream = %stream_key,
-            domain = "streamcenter",
-            kind = "stream.published",
-            protocol = %proto_label,
-            session_id = ?endpoint.session_id,
-        );
+        let (center_obs, source_obs) =
+            StreamCenterObs::register(&self.obs_hub, &stream_id, &protocol, &endpoint);
 
         let mut source = StreamSource::new(
             &stream_id.stream_name,
             &stream_id.app,
-            protocol.clone(),
-            endpoint.clone(),
             frame_receiver,
             signal_receiver,
             subscriber_control_receiver,
             publisher_control_sender,
             Arc::clone(&data_distributer),
             Arc::clone(&stream_source_dynamic_info),
-            Arc::clone(&obs_node),
+            source_obs,
         );
 
         self.streams.insert(
@@ -280,8 +244,7 @@ impl StreamCenter {
                 publish_protocol: protocol,
                 publisher_endpoint: endpoint,
                 publish_start_time: source.publish_start_time,
-                obs_node,
-                obs_guard,
+                obs: center_obs,
             },
         );
         tokio::spawn(async move { source.run().await });
@@ -328,19 +291,6 @@ impl StreamCenter {
                     }
                 }),
             Some(handles) => {
-                let stream_key = stream_id.to_string();
-                let proto_label = publish_protocol_label(&handles.publish_protocol).to_owned();
-                observability::gauge!("yams.streams.active", "protocol" => proto_label.clone())
-                    .decrement(1.0);
-                observability::obs_event!(
-                    info,
-                    node = %stream_key,
-                    stream = %stream_key,
-                    domain = "streamcenter",
-                    kind = "stream.unpublished",
-                    protocol = %proto_label,
-                );
-
                 let _ = handles
                     .signal_sender
                     .send(StreamSignal::Stop)
@@ -351,7 +301,7 @@ impl StreamCenter {
                             backtrace: Backtrace::capture(),
                         }
                     });
-                handles.obs_guard.close_with("unpublished");
+                handles.obs.close("unpublished");
 
                 result_sender.send(Ok(())).map_err(|err| {
                     tracing::error!(
@@ -398,8 +348,6 @@ impl StreamCenter {
         let source_has_video;
         let source_has_audio;
         let control_sender;
-        let stream_key = stream_id.to_string();
-        let sub_proto_label = play_protocol_label(&protocol).to_owned();
         {
             let parsed_context: ParsedContext = (&context).into();
             let stream = self.streams.get_mut(&stream_id).expect("this must exist");
@@ -411,34 +359,21 @@ impl StreamCenter {
                         id: uuid,
                         endpoint: endpoint.clone(),
                         context,
-                        play_protocol: protocol,
+                        play_protocol: protocol.clone(),
                         parsed_context,
                         data_sender: tx,
                         stat: Default::default(),
                     },
                 );
-                stream.obs_node.topology.set(StreamTopologySnapshot::build(
-                    &stream.publish_protocol,
-                    &stream.publisher_endpoint,
-                    &dist,
-                ));
+                stream
+                    .obs
+                    .on_subscriber_joined(uuid, &protocol, &endpoint, &dist);
             }
             let info = stream.stream_dynamic_info.read().await;
             source_has_video = info.has_video;
             source_has_audio = info.has_audio;
             control_sender = stream.subscriber_control_sender.clone();
         }
-
-        observability::obs_event!(
-            info,
-            node = %stream_key,
-            stream = %stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_joined",
-            subscribe_id = %uuid,
-            protocol = %sub_proto_label,
-            session_id = ?endpoint.session_id,
-        );
 
         result_sender
             .send(Ok(SubscribeResponse {
@@ -483,7 +418,6 @@ impl StreamCenter {
                     StreamCenterError::StreamNotFound(stream_id.clone())
                 });
         }
-        let stream_key = stream_id.to_string();
         {
             let stream = self.streams.get_mut(&stream_id).expect("this must exist");
             let mut dist = stream.data_distributer.write().await;
@@ -491,21 +425,8 @@ impl StreamCenter {
             if let Some(handler) = removed {
                 tracing::info!("unsubscribe done, stat: {:?}", handler.stat);
             }
-            stream.obs_node.topology.set(StreamTopologySnapshot::build(
-                &stream.publish_protocol,
-                &stream.publisher_endpoint,
-                &dist,
-            ));
+            stream.obs.on_subscriber_left(uuid, &dist);
         }
-
-        observability::obs_event!(
-            info,
-            node = %stream_key,
-            stream = %stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_left",
-            subscribe_id = %uuid,
-        );
 
         result_sender.send(Ok(())).map_err(|err| {
             tracing::error!(
