@@ -6,12 +6,13 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use observability::ObservabilityHub;
 use server_utils::{
     contracts::webrtc::{
-        WebRtcDeleteSessionRequest, WebRtcDeleteSessionResponse, WhepPlayRequest, WhepPlayResponse,
-        WhipPublishRequest, WhipPublishResponse,
+        WebRtcDeleteSessionRequest, WebRtcDeleteSessionResponse, WebRtcSignalingError,
+        WhepPlayRequest, WhepPlayResponse, WhipPublishRequest, WhipPublishResponse,
     },
     service_bus::{ServiceBus, ServiceReceiver},
 };
 use stream_center::{
+    errors::StreamCenterError,
     events::{EndpointInfo, StreamCenterEvent},
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
@@ -112,7 +113,7 @@ impl WebRtcServer {
                     let resp = self
                         .handle_whip_publish(req, actual_port, socket.clone(), notify_tx.clone())
                         .await
-                        .map_err(|e| e.to_string());
+                        .map_err(map_server_error_to_signaling);
                     let _ = responder.send(resp);
                 }
                 Some(call) = whep_rx.recv() => {
@@ -120,7 +121,7 @@ impl WebRtcServer {
                     let resp = self
                         .handle_whep_play(req, actual_port, socket.clone(), notify_tx.clone())
                         .await
-                        .map_err(|e| e.to_string());
+                        .map_err(map_server_error_to_signaling);
                     let _ = responder.send(resp);
                 }
                 Some(call) = del_rx.recv() => {
@@ -414,5 +415,22 @@ impl WebRtcServer {
                 }
             }
         }
+    }
+}
+
+fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError {
+    match err {
+        WebRtcServerError::StreamCenter(StreamCenterError::DuplicateStream(id)) => {
+            WebRtcSignalingError::Conflict(format!("stream is already publishing: {id}"))
+        }
+        WebRtcServerError::StreamCenter(StreamCenterError::StreamNotFound(id)) => {
+            WebRtcSignalingError::NotFound(format!("stream not found: {id}"))
+        }
+        WebRtcServerError::SessionNotFound(id) => {
+            WebRtcSignalingError::NotFound(format!("session not found: {id}"))
+        }
+        WebRtcServerError::Negotiation(msg) => WebRtcSignalingError::BadRequest(msg),
+        WebRtcServerError::Sdp(err) => WebRtcSignalingError::BadRequest(err.to_string()),
+        other => WebRtcSignalingError::Internal(other.to_string()),
     }
 }

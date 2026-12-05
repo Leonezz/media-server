@@ -221,17 +221,25 @@ fn parse_answer_ice_and_port(answer_sdp: &str) -> (String, String, u16) {
     )
 }
 
+fn offer_with_fingerprint(fingerprint: &str) -> String {
+    SAMPLE_OFFER.replace(
+        "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+        fingerprint,
+    )
+}
+
 async fn establish_ice_dtls_srtp_client(
     server_udp_port: u16,
     server_ufrag: &str,
     server_pwd: &str,
     client_ufrag: &str,
+    client_cert: webrtc_server::cert::ServerCertificate,
 ) -> (tokio::net::UdpSocket, webrtc_server::srtp::SrtpContextPair) {
     use std::time::Instant;
     use stun_formats::{
         attributes::rfc8489::Username, builder::MessageBuilder, header::TransactionId,
     };
-    use webrtc_server::{cert::ServerCertificate, dtls::DtlsSession, srtp::SrtpContextPair};
+    use webrtc_server::{dtls::DtlsSession, srtp::SrtpContextPair};
 
     let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = format!("127.0.0.1:{}", server_udp_port);
@@ -266,7 +274,7 @@ async fn establish_ice_dtls_srtp_client(
     ));
 
     // 2. DTLS 1.2 client handshake
-    let client_cert = ServerCertificate::generate().unwrap();
+    sleep(Duration::from_millis(10)).await;
     let mut dtls = DtlsSession::new_client(client_cert.dtls_cert).unwrap();
     let first = dtls.handle_timeout(Instant::now()).unwrap();
     for pkt in first.outgoing_packets {
@@ -339,12 +347,14 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
     sleep(Duration::from_millis(50)).await;
 
     // 1. WHIP publish handshake
+    let whip_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let whip_offer = offer_with_fingerprint(&whip_cert.sha256_fingerprint);
     let (status, _, whip_answer) = send_http_request(
         http_port,
         "POST",
         "/webrtc/v1/whip/live/media",
         Some("application/sdp"),
-        SAMPLE_OFFER,
+        &whip_offer,
     )
     .await;
     assert_eq!(status, 201);
@@ -352,7 +362,8 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
 
     // 2. Establish WHIP UDP ICE + DTLS + SRTP
     let (whip_sock, mut whip_srtp) =
-        establish_ice_dtls_srtp_client(udp_port, &whip_ufrag, &whip_pwd, "e2eUfrag").await;
+        establish_ice_dtls_srtp_client(udp_port, &whip_ufrag, &whip_pwd, "e2eUfrag", whip_cert)
+            .await;
 
     // 3. Push an Opus RTP packet over SRTP so StreamCenter sees audio track
     let opus_payload = b"OPUS_FRAME_TEST_PAYLOAD_123456";
@@ -368,12 +379,14 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
     sleep(Duration::from_millis(50)).await;
 
     // 4. WHEP subscribe handshake
+    let whep_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let whep_offer = offer_with_fingerprint(&whep_cert.sha256_fingerprint);
     let (status, _, whep_answer) = send_http_request(
         http_port,
         "POST",
         "/webrtc/v1/whep/live/media",
         Some("application/sdp"),
-        SAMPLE_OFFER,
+        &whep_offer,
     )
     .await;
     assert_eq!(status, 201);
@@ -382,7 +395,8 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
 
     // 5. Establish WHEP UDP ICE + DTLS + SRTP
     let (whep_sock, mut whep_srtp) =
-        establish_ice_dtls_srtp_client(udp_port, &whep_ufrag, &whep_pwd, "e2eUfrag").await;
+        establish_ice_dtls_srtp_client(udp_port, &whep_ufrag, &whep_pwd, "e2eUfrag", whep_cert)
+            .await;
 
     // 6. Stream Opus RTP packets from WHIP (passing MixQueue's 500ms drain window)
     //    and verify WHEP receives & decrypts the exact Opus payload!
@@ -597,4 +611,205 @@ async fn test_observability_endpoints_and_topology_e2e() {
     let closed_rep: serde_json::Value = serde_json::from_str(&closed_body).unwrap();
     assert_eq!(closed_rep["lifecycle"]["state"], "closed");
     assert_eq!(closed_rep["lifecycle"]["reason"], "client_delete");
+}
+
+async fn send_http_request_with_auth(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    authorization: Option<&str>,
+    body: &str,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(auth) = authorization {
+        req.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp_bytes = Vec::new();
+    stream.read_to_end(&mut resp_bytes).await.unwrap();
+    let resp_str = String::from_utf8(resp_bytes).unwrap();
+    let (head, resp_body) = resp_str.split_once("\r\n\r\n").unwrap();
+    let status_line = head.lines().next().unwrap();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status_code, head.to_string(), resp_body.to_string())
+}
+
+#[derive(Debug)]
+struct StaticBearerAuth {
+    expected_token: String,
+    forbidden_token: String,
+}
+
+impl server_utils::auth::AuthMiddleware for StaticBearerAuth {
+    fn authenticate<'a>(
+        &'a self,
+        request: &'a server_utils::auth::AuthRequest,
+    ) -> server_utils::auth::AuthFuture<'a> {
+        let decision = match &request.credential {
+            server_utils::auth::AuthCredential::Bearer(tok) if tok == &self.expected_token => {
+                server_utils::auth::AuthDecision::Allow
+            }
+            server_utils::auth::AuthCredential::Bearer(tok) if tok == &self.forbidden_token => {
+                server_utils::auth::AuthDecision::forbidden("insufficient scope")
+            }
+            _ => server_utils::auth::AuthDecision::unauthorized("missing or invalid bearer token"),
+        };
+        Box::pin(async move { decision })
+    }
+}
+
+#[tokio::test]
+async fn test_whip_whep_phase1_conflict_link_headers_and_auth_middleware() {
+    use server_utils::contracts::webrtc::IceServerConfig;
+    use std::sync::Arc;
+
+    let mut stream_center = StreamCenter::new();
+    let sc_tx = stream_center.get_event_sender();
+    tokio::spawn(async move {
+        let _ = stream_center.run().await;
+    });
+
+    let service_bus = ServiceBus::new();
+
+    let webrtc_server = WebRtcServer::new(
+        WebRtcServerConfig {
+            enable: true,
+            address: "127.0.0.1".to_string(),
+            port: 0,
+            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ice_timeout_ms: 10_000,
+        },
+        sc_tx.clone(),
+        service_bus.clone(),
+    )
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = webrtc_server.run().await;
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let auth = Arc::new(StaticBearerAuth {
+        expected_token: "secret-ok".to_string(),
+        forbidden_token: "secret-readonly".to_string(),
+    });
+    let http_server = HttpServer::new(
+        HttpServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: http_port,
+            workers: 2,
+        },
+        sc_tx,
+        service_bus,
+    )
+    .with_auth(auth)
+    .with_ice_servers(vec![IceServerConfig::stun("stun:stun.example.net:3478")]);
+    tokio::spawn(async move {
+        let _ = http_server.serve_with_listener(listener).await;
+    });
+
+    sleep(Duration::from_millis(80)).await;
+
+    // 1. OPTIONS preflight does not require auth and exposes Link + ICE server header
+    let (code, head, _) = send_http_request_with_auth(
+        http_port,
+        "OPTIONS",
+        "/webrtc/v1/whip/live/p1",
+        None,
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 204);
+    let lower_head = head.to_ascii_lowercase();
+    assert!(lower_head.contains("access-control-expose-headers: location, etag, link"));
+    assert!(
+        head.contains("link: <stun:stun.example.net:3478>; rel=\"ice-server\"")
+            || head.contains("Link: <stun:stun.example.net:3478>; rel=\"ice-server\"")
+    );
+
+    // 2. Missing Bearer token -> 401 Unauthorized + WWW-Authenticate: Bearer
+    let (code, head, _) = send_http_request_with_auth(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/p1",
+        Some("application/sdp"),
+        None,
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 401);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("www-authenticate: bearer")
+    );
+
+    // 3. Forbidden token -> 403 Forbidden
+    let (code, _, _) = send_http_request_with_auth(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/p1",
+        Some("application/sdp"),
+        Some("Bearer secret-readonly"),
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    // 4. Valid Bearer token -> 201 Created + Link header
+    let (code, head, _) = send_http_request_with_auth(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/p1",
+        Some("application/sdp"),
+        Some("Bearer secret-ok"),
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("link: <stun:stun.example.net:3478>; rel=\"ice-server\"")
+    );
+
+    // 5. Duplicate WHIP publish to same app/stream -> 409 Conflict
+    let (code, _, _) = send_http_request_with_auth(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/p1",
+        Some("application/sdp"),
+        Some("Bearer secret-ok"),
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 409);
+
+    // 6. WHEP play -> 201 Created + a=msid in Answer SDP
+    let (code, _, whep_body) = send_http_request_with_auth(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/p1",
+        Some("application/sdp"),
+        Some("Bearer secret-ok"),
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert!(whep_body.contains("a=msid:"));
 }

@@ -1,7 +1,11 @@
 use std::{collections::HashMap, convert::Infallible};
 
+use axum::http::{HeaderMap, header};
 use futures::StreamExt;
-use server_utils::stream_properities::StreamProperties;
+use server_utils::{
+    auth::{AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest},
+    stream_properities::StreamProperties,
+};
 use tokio::sync::mpsc::{self};
 
 use crate::{
@@ -35,6 +39,7 @@ pub(crate) async fn serve(
     axum::extract::State(ctx): axum::extract::State<HttpServerContext>,
     axum::extract::Path((app, stream)): axum::extract::Path<(String, String)>,
     axum::extract::Query(params): axum::extract::Query<HttpFlvPullRequest>,
+    headers: HeaderMap,
 ) -> impl axum::response::IntoResponse {
     tracing::info!(
         "get http flv pull request, app: {}, stream: {}, params: {:?}",
@@ -49,6 +54,28 @@ pub(crate) async fn serve(
         )));
     }
     let stream = stream.strip_suffix(".flv").unwrap();
+
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let auth_req = AuthRequest::new(AuthProtocol::HttpFlv, AuthAction::Play)
+        .with_stream(app.clone(), stream.to_string())
+        .with_credential(AuthCredential::from_header_or_query(
+            auth_header,
+            &HashMap::new(),
+        ));
+    match ctx.auth.authenticate(&auth_req).await {
+        AuthDecision::Allow => {}
+        AuthDecision::Unauthorized { reason, challenge } => {
+            HttpFlvSessionObs::on_request_status("401");
+            return Err(HttpServerError::Unauthorized { reason, challenge });
+        }
+        AuthDecision::Forbidden { reason } => {
+            HttpFlvSessionObs::on_request_status("403");
+            return Err(HttpServerError::Forbidden(reason));
+        }
+    }
+
     let stream_key = format!("{app}/{stream}");
 
     let mut ctx_params: HashMap<String, String> = HashMap::new();

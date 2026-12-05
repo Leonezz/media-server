@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+serde = { workspace = true, features = ["derive"] }
 url = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

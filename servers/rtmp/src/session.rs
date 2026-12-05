@@ -30,6 +30,10 @@ use rtmp_formats::{
     user_control::UserControlEvent,
 };
 use server_utils::{
+    auth::{
+        AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest, SharedAuthMiddleware,
+        noop_auth_middleware,
+    },
     runtime_handle::{PlayHandle, PublishHandle, SessionRuntime},
     stream_properities::StreamProperties,
 };
@@ -77,6 +81,7 @@ pub struct RtmpSession {
     config: RtmpSessionConfig,
     stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     obs: RtmpSessionObs,
+    auth: SharedAuthMiddleware,
 }
 
 impl RtmpSession {
@@ -103,7 +108,13 @@ impl RtmpSession {
             config,
             stream_center_event_sender,
             obs: RtmpSessionObs::noop(),
+            auth: noop_auth_middleware(),
         }
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn with_observability(
@@ -817,6 +828,29 @@ impl RtmpSession {
         }
 
         self.stream_properties.stream_name = stream_name.to_string();
+
+        let auth_req = AuthRequest::new(AuthProtocol::Rtmp, AuthAction::Publish)
+            .with_stream(self.stream_properties.app.clone(), stream_name.to_string())
+            .with_peer_addr(self.peer_addr)
+            .with_credential(AuthCredential::from_query_params(
+                &self.stream_properties.stream_context,
+            ))
+            .with_query_params(self.stream_properties.stream_context.clone());
+        match self.auth.authenticate(&auth_req).await {
+            AuthDecision::Allow => {}
+            AuthDecision::Unauthorized { reason, .. } | AuthDecision::Forbidden { reason } => {
+                let _ = self.chunk_stream.chunk_writer().write_on_status_response(
+                    response_level::ERROR,
+                    response_code::NET_STREAM_PUBLISH_REJECTED,
+                    &reason,
+                    self.connect_info.object_encoding,
+                    None,
+                );
+                let _ = self.chunk_stream.flush_chunk().await;
+                return Err(RtmpServerError::AuthDenied(reason));
+            }
+        }
+
         let stream_key = format!("{}/{}", self.stream_properties.app, stream_name);
         let publish_response = StreamCenter::publish_with_endpoint(
             &self.stream_center_event_sender,
@@ -958,6 +992,29 @@ impl RtmpSession {
         let reset = request.reset; // this should be ignored
 
         self.stream_properties.stream_name = stream_name.to_string();
+
+        let auth_req = AuthRequest::new(AuthProtocol::Rtmp, AuthAction::Play)
+            .with_stream(self.stream_properties.app.clone(), stream_name.to_string())
+            .with_peer_addr(self.peer_addr)
+            .with_credential(AuthCredential::from_query_params(
+                &self.stream_properties.stream_context,
+            ))
+            .with_query_params(self.stream_properties.stream_context.clone());
+        match self.auth.authenticate(&auth_req).await {
+            AuthDecision::Allow => {}
+            AuthDecision::Unauthorized { reason, .. } | AuthDecision::Forbidden { reason } => {
+                let _ = self.chunk_stream.chunk_writer().write_on_status_response(
+                    response_level::ERROR,
+                    response_code::NET_STREAM_PLAY_FAILED,
+                    &reason,
+                    self.connect_info.object_encoding,
+                    None,
+                );
+                let _ = self.chunk_stream.flush_chunk().await;
+                return Err(RtmpServerError::AuthDenied(reason));
+            }
+        }
+
         let subscribe_result = self.subscribe_from_stream_center().await;
 
         self.chunk_stream

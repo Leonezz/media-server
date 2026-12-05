@@ -10,6 +10,13 @@ pub enum HttpServerError {
     NotFound(String),
     #[error("bad request error: {0}")]
     BadRequest(String),
+    #[error("unauthorized: {reason}")]
+    Unauthorized {
+        reason: String,
+        challenge: Option<String>,
+    },
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("common http internal error: {0}")]
     InternalError(String),
     #[error("invalid request payload type: {0}")]
@@ -42,6 +49,17 @@ impl IntoResponse for HttpServerError {
         match self {
             Self::BadRequest(body) => response_builder
                 .status(axum::http::StatusCode::BAD_REQUEST)
+                .body(Body::from(body))
+                .unwrap(),
+            Self::Unauthorized { reason, challenge } => {
+                let mut builder = response_builder.status(axum::http::StatusCode::UNAUTHORIZED);
+                if let Some(ch) = challenge {
+                    builder = builder.header(axum::http::header::WWW_AUTHENTICATE, ch);
+                }
+                builder.body(Body::from(reason)).unwrap()
+            }
+            Self::Forbidden(body) => response_builder
+                .status(axum::http::StatusCode::FORBIDDEN)
                 .body(Body::from(body))
                 .unwrap(),
             Self::InternalError(body) => response_builder

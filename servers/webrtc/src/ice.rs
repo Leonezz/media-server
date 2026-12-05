@@ -5,11 +5,11 @@ use std::net::SocketAddr;
 use rand::Rng;
 use stun_formats::{
     attributes::{
-        rfc8445::UseCandidate,
-        rfc8489::{ErrorCode, Username, XorMappedAddress},
+        rfc8445::{IceControlled, UseCandidate},
+        rfc8489::{ErrorCode, Fingerprint, Username, XorMappedAddress},
     },
     builder::MessageBuilder,
-    error_codes::ERROR_CODE_UNAUTHENTICATED,
+    error_codes::{ERROR_CODE_ROLE_CONFLICT, ERROR_CODE_UNAUTHENTICATED},
     header::MessageClass,
     message::Message as StunMessage,
     methods::StunMethod,
@@ -74,6 +74,14 @@ impl IceLiteAgent {
     ) -> WebRtcServerResult<Option<Vec<u8>>> {
         self.last_auth_failed = false;
         let msg = StunMessage::decode(raw)?;
+        // Verify inbound FINGERPRINT if present (RFC 8445 §7.3 / RFC 8489 §14.7)
+        if msg.has_attr::<Fingerprint>() && !StunMessage::verify_fingerprint(raw) {
+            tracing::warn!(
+                src = %src_addr,
+                "ICE-Lite STUN FINGERPRINT verification failed; discarding packet"
+            );
+            return Ok(None);
+        }
         if msg.message_method() != StunMethod::BINDING {
             return Ok(None);
         }
@@ -114,6 +122,25 @@ impl IceLiteAgent {
                 .with_fingerprint()
                 .build()?
                 .encode()?;
+            return Ok(Some(err_resp));
+        }
+
+        // ICE-Lite is always CONTROLLED; reject peer ICE-CONTROLLED with 487 Role Conflict (RFC 8445 §7.3.1.1)
+        if msg.has_attr::<IceControlled>() {
+            tracing::warn!(
+                src = %src_addr,
+                "ICE-Lite received ICE-CONTROLLED attribute; replying 487 Role Conflict"
+            );
+            let err_resp = MessageBuilder::new()
+                .binding()
+                .error()
+                .transaction_id(*msg.transaction_id())
+                .attr(&ErrorCode::new(ERROR_CODE_ROLE_CONFLICT))?
+                .with_short_term_integrity(&self.local_pwd)
+                .with_fingerprint()
+                .build()?
+                .encode()
+                .map_err(WebRtcServerError::Stun)?;
             return Ok(Some(err_resp));
         }
 
@@ -201,5 +228,71 @@ mod tests {
             resp.get_attr::<XorMappedAddress>().unwrap().unwrap().0,
             client_addr
         );
+    }
+
+    #[test]
+    fn test_ice_lite_discards_corrupted_fingerprint() {
+        let mut agent = IceLiteAgent::new("remUfrag".into(), "remPwd123456789012345678".into());
+        let client_addr: SocketAddr = "192.168.1.42:51234".parse().unwrap();
+
+        let mut req = MessageBuilder::new()
+            .binding()
+            .request()
+            .transaction_id(TransactionId::new_random())
+            .attr(&Username(agent.expected_username()))
+            .unwrap()
+            .with_short_term_integrity(&agent.local_pwd)
+            .with_fingerprint()
+            .build()
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        // Corrupt last byte of FINGERPRINT value
+        let last = req.len() - 1;
+        req[last] ^= 0xff;
+
+        let resp = agent.handle_stun_packet(&req, client_addr).unwrap();
+        assert!(resp.is_none());
+        assert_eq!(agent.peer_addr, None);
+    }
+
+    #[test]
+    fn test_ice_lite_returns_487_role_conflict_on_ice_controlled() {
+        let mut agent = IceLiteAgent::new("remUfrag".into(), "remPwd123456789012345678".into());
+        let tx_id = TransactionId::new_random();
+        let client_addr: SocketAddr = "192.168.1.42:51234".parse().unwrap();
+
+        let req = MessageBuilder::new()
+            .binding()
+            .request()
+            .transaction_id(tx_id)
+            .attr(&Username(agent.expected_username()))
+            .unwrap()
+            .attr(&IceControlled(0x1122_3344_5566_7788))
+            .unwrap()
+            .with_short_term_integrity(&agent.local_pwd)
+            .with_fingerprint()
+            .build()
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        let resp_bytes = agent
+            .handle_stun_packet(&req, client_addr)
+            .unwrap()
+            .expect("expected 487 role conflict error response");
+        assert_eq!(agent.peer_addr, None);
+        assert!(StunMessage::verify_fingerprint(&resp_bytes));
+        assert!(StunMessage::verify_integrity(
+            &resp_bytes,
+            agent.local_pwd.as_bytes()
+        ));
+
+        let resp = StunMessage::decode(&resp_bytes).unwrap();
+        assert_eq!(resp.message_class(), MessageClass::ErrorResponse);
+        assert_eq!(resp.transaction_id(), &tx_id);
+        let err_code = resp.get_attr::<ErrorCode>().unwrap().unwrap();
+        assert_eq!(err_code.code, ERROR_CODE_ROLE_CONFLICT);
     }
 }

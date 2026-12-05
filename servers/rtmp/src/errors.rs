@@ -29,6 +29,8 @@ pub enum RtmpServerError {
     VideoCodecDemuxFailed(String),
     #[error("video codec mux failed: {0}")]
     VideoCodecMuxFailed(String),
+    #[error("authentication denied: {0}")]
+    AuthDenied(String),
 }
 
 pub type RtmpServerResult<T> = Result<T, RtmpServerError>;

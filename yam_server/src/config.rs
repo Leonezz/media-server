@@ -2,6 +2,7 @@ use std::{env, net::IpAddr};
 
 use config::{Config, ConfigError, Environment, File};
 use serde::Deserialize;
+use server_utils::contracts::webrtc::IceServerConfig;
 
 use crate::{
     cli::AppCli,
@@ -49,6 +50,8 @@ pub(crate) struct WebRtcServer {
     pub(crate) candidate_ips: String,
     #[serde(default = "default_webrtc_ice_timeout_ms")]
     pub(crate) ice_timeout_ms: u64,
+    #[serde(default)]
+    pub(crate) ice_servers: String,
 }
 
 fn default_webrtc_address() -> IpAddr {
@@ -75,11 +78,20 @@ impl Default for WebRtcServer {
             port: default_webrtc_port(),
             candidate_ips: default_webrtc_candidate_ips(),
             ice_timeout_ms: default_webrtc_ice_timeout_ms(),
+            ice_servers: String::new(),
         }
     }
 }
 
 impl WebRtcServer {
+    pub(crate) fn parsed_ice_servers(&self) -> Vec<IceServerConfig> {
+        self.ice_servers
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(IceServerConfig::stun)
+            .collect()
+    }
     pub(crate) fn parsed_candidate_ips(&self) -> Vec<IpAddr> {
         let trimmed = self.candidate_ips.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {

@@ -8,6 +8,8 @@ pub mod response_code {
     pub const NET_STREAM_PLAY_START: &str = "NetStream.Play.Start";
     pub const NET_STREAM_PLAY_RESET: &str = "NetStream.Play.Reset";
     pub const NET_STREAM_PLAY_NOT_FOUND: &str = "NetStream.Play.StreamNotFound";
+    pub const NET_STREAM_PLAY_FAILED: &str = "NetStream.Play.Failed";
+    pub const NET_STREAM_PUBLISH_REJECTED: &str = "NetStream.Publish.Rejected";
 
     // The NetConnection.call() method was not able to invoke the server-side method or command.
     // level: error
