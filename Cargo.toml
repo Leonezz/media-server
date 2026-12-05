@@ -94,6 +94,8 @@ metrics-exporter-prometheus = { version = "0.16", default-features = false }
 hdrhistogram = { version = "7.5", default-features = false }
 schemars = "0.8"
 
+observability = { path = "observability" }
+
 codec-aac = { path = "codec/aac" }
 codec-bitstream = { path = "codec/bitstream" }
 codec-common = { path = "codec/common" }
@@ -151,6 +153,7 @@ serde = { workspace = true, features = ["derive"] }
 config = { workspace = true }
 
 yam_server = { workspace = true }
+observability = { workspace = true }
 stun_client = { workspace = true }
 stun_server = { workspace = true }
 turn_server = { workspace = true }

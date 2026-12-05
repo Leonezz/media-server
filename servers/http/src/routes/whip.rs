@@ -7,7 +7,9 @@ use axum::{
 };
 use server_utils::contracts::webrtc::{WebRtcDeleteSessionRequest, WhipPublishRequest};
 
-use crate::{errors::HttpServerError, server::HttpServerContext};
+use crate::{
+    errors::HttpServerError, routes::observability::WebRtcSignalingObs, server::HttpServerContext,
+};
 
 /// Raw `application/sdp` request body extractor (accepts optional charset parameter).
 #[derive(Debug)]
@@ -139,6 +141,7 @@ async fn handle_whip(
     query_params: HashMap<String, String>,
     offer_sdp: String,
 ) -> Response {
+    let stream_key = format!("{app}/{stream_name}");
     let req = WhipPublishRequest {
         app,
         stream_name,
@@ -146,12 +149,31 @@ async fn handle_whip(
         query_params,
     };
     match ctx.service_bus.request(req).await {
-        Ok(Ok(resp)) => build_sdp_created_response(&resp.session_id, &resp.etag, resp.answer_sdp),
-        Ok(Err(err)) => build_error_response(StatusCode::BAD_REQUEST, err),
-        Err(err) => build_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("webrtc service unavailable: {}", err),
-        ),
+        Ok(Ok(resp)) => {
+            WebRtcSignalingObs::on_offer_accepted(
+                "whip",
+                &stream_key,
+                &resp.session_id,
+                &resp.etag,
+            );
+            build_sdp_created_response(&resp.session_id, &resp.etag, resp.answer_sdp)
+        }
+        Ok(Err(err)) => {
+            WebRtcSignalingObs::on_offer_rejected(
+                "whip",
+                &stream_key,
+                StatusCode::BAD_REQUEST,
+                &err,
+            );
+            build_error_response(StatusCode::BAD_REQUEST, err)
+        }
+        Err(err) => {
+            WebRtcSignalingObs::on_service_unavailable("whip");
+            build_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("webrtc service unavailable: {}", err),
+            )
+        }
     }
 }
 
@@ -160,14 +182,20 @@ pub(crate) async fn delete_resource(
     State(ctx): State<HttpServerContext>,
     Path(session_id): Path<String>,
 ) -> Response {
-    let req = WebRtcDeleteSessionRequest { session_id };
+    let req = WebRtcDeleteSessionRequest {
+        session_id: session_id.clone(),
+    };
     match ctx.service_bus.request(req).await {
         Ok(resp) if resp.deleted => {
+            WebRtcSignalingObs::on_deleted(&session_id, true);
             let mut r = StatusCode::OK.into_response();
             apply_cors_headers(r.headers_mut());
             r
         }
-        Ok(_) => build_error_response(StatusCode::NOT_FOUND, "session not found".to_string()),
+        Ok(_) => {
+            WebRtcSignalingObs::on_deleted(&session_id, false);
+            build_error_response(StatusCode::NOT_FOUND, "session not found".to_string())
+        }
         Err(err) => build_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("webrtc service unavailable: {}", err),

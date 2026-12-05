@@ -1,3 +1,10 @@
+use std::{collections::HashMap, net::SocketAddr, time::SystemTime};
+
+use codec_common::{audio::AudioConfig, video::VideoConfig};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
 use crate::{
     control::StreamControl,
     errors::StreamCenterResult,
@@ -6,16 +13,41 @@ use crate::{
         ParsedContext, PlayProtocol, PlayStat, PublishProtocol, StreamIdentifier, SubscribeHandler,
     },
 };
-use codec_common::{audio::AudioConfig, video::VideoConfig};
-use std::{collections::HashMap, time::SystemTime};
-use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
+
+/// Lightweight session/endpoint identity attached to publishers and subscribers in `StreamCenter`
+/// so stream topology directly links to protocol session introspection nodes.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_addr: Option<SocketAddr>,
+}
+
+impl EndpointInfo {
+    pub fn new(session_id: Option<String>, peer_addr: Option<SocketAddr>) -> Self {
+        Self {
+            session_id,
+            peer_addr,
+        }
+    }
+
+    pub fn from_context(context: &HashMap<String, String>) -> Self {
+        let session_id = context.get("session_id").cloned();
+        let peer_addr = context.get("peer_addr").and_then(|s| s.parse().ok());
+        Self {
+            session_id,
+            peer_addr,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum StreamCenterEvent {
     Publish {
         protocol: PublishProtocol,
         stream_id: StreamIdentifier,
+        endpoint: EndpointInfo,
         context: HashMap<String, String>,
         result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     },
@@ -26,6 +58,7 @@ pub enum StreamCenterEvent {
     Subscribe {
         stream_id: StreamIdentifier,
         protocol: PlayProtocol,
+        endpoint: EndpointInfo,
         context: HashMap<String, String>,
         result_sender: oneshot::Sender<StreamCenterResult<SubscribeResponse>>,
     },
@@ -50,6 +83,7 @@ pub struct PublishResponse {
 pub struct SubscriberInfo {
     pub id: Uuid,
     pub play_protocol: PlayProtocol,
+    pub endpoint: EndpointInfo,
     pub context: HashMap<String, String>,
     pub parsed_context: ParsedContext,
     pub play_stat: PlayStat,
@@ -60,6 +94,7 @@ impl From<&SubscribeHandler> for SubscriberInfo {
         Self {
             id: value.id,
             play_protocol: value.play_protocol.clone(),
+            endpoint: value.endpoint.clone(),
             context: value.context.clone(),
             parsed_context: value.parsed_context.clone(),
             play_stat: value.stat.clone(),
@@ -70,6 +105,7 @@ impl From<&SubscribeHandler> for SubscriberInfo {
 #[derive(Debug)]
 pub struct StreamDescription {
     pub publish_protocol: PublishProtocol,
+    pub publisher_endpoint: EndpointInfo,
     pub stream_id: StreamIdentifier,
     pub video_config: Option<VideoConfig>,
     pub has_video: bool,

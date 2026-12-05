@@ -25,6 +25,7 @@ pub struct RtpParticipant {
     rtp_packets_probation: u16,
     rtp_packets_sent_prior: u64,
     rtp_packets_expected_prior: u64,
+    last_reported_fraction_lost: f64,
 
     last_sr_timestamp_ntp: Option<SimpleNtp>,
     last_sr_timestamp: Option<SystemTime>,
@@ -171,6 +172,7 @@ impl RtpParticipant {
             rtp_packets_sent: 0,
             rtp_packets_expected_prior: 0,
             rtp_packets_sent_prior: 0,
+            last_reported_fraction_lost: 0.0,
             rtp_bytes_sent: 0,
             rtp_packets_probation: MIN_SEQUENTIAL,
 
@@ -287,8 +289,30 @@ impl RtpParticipant {
 
     /// Snapshot current expected/received counters at the end of an RTCP RR interval (RFC 3550 Appendix A.3).
     pub fn commit_report_interval(&mut self) {
+        self.last_reported_fraction_lost = self.rtp_fraction_lost_report();
         self.rtp_packets_expected_prior = self.expected_packets();
         self.rtp_packets_sent_prior = self.rtp_packets_sent;
+    }
+
+    pub fn observable_fraction_lost(&self) -> f64 {
+        let expected = self.expected_packets();
+        if expected.saturating_sub(self.rtp_packets_expected_prior) == 0 {
+            self.last_reported_fraction_lost
+        } else {
+            self.rtp_fraction_lost_report()
+        }
+    }
+
+    pub fn extended_max_seq(&self) -> u64 {
+        self.max_rtp_sequence_number.value()
+    }
+
+    pub fn interarrival_jitter_ms(&self) -> f64 {
+        (self.last_rtp_interarrvial_jitter as f64) * 1000.0 / (self.rtp_clockrate.max(1) as f64)
+    }
+
+    pub fn rtp_clockrate(&self) -> u64 {
+        self.rtp_clockrate
     }
 
     /// RFC 3550 Appendix A.3 interval packet loss fraction in `0.0..=1.0`.

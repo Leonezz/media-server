@@ -7,8 +7,8 @@ use crate::{
 use num::ToPrimitive;
 use rtp_formats::rtcp::{
     RtcpPacket, RtcpPacketTrait, bye::RtcpByePacket, compound_packet::RtcpCompoundPacket,
-    receiver_report::RtcpReceiverReport, sdes::RtcpSourceDescriptionPacket,
-    sender_report::RtcpSenderReport,
+    receiver_report::RtcpReceiverReport, report_block::ReportBlock,
+    sdes::RtcpSourceDescriptionPacket, sender_report::RtcpSenderReport, simple_ntp::SimpleShortNtp,
 };
 use std::{
     collections::HashMap,
@@ -33,6 +33,13 @@ pub(crate) struct RtcpContext {
     about_to_send_bye: bool,
     rtp_clockrate: u64,
     session_observers: Vec<Box<dyn RtpSessionObserver>>,
+    pub(crate) sr_tx_count: u64,
+    pub(crate) rr_tx_count: u64,
+    pub(crate) sr_rx_count: u64,
+    pub(crate) rr_rx_count: u64,
+    pub(crate) peer_reported_fraction_lost: Option<f64>,
+    pub(crate) peer_reported_cumulative_lost: Option<i32>,
+    pub(crate) last_rtt_ms: Option<f64>,
 }
 
 impl RtcpObserver for RtcpContext {
@@ -61,6 +68,17 @@ impl RtcpObserver for RtcpContext {
                     .iter()
                     .for_each(|v| self.on_bye_packet_received(*v, bye.leave_reason.clone()));
             }
+            match item {
+                RtcpPacket::SenderReport(sr) => {
+                    self.sr_rx_count += 1;
+                    self.observe_incoming_report_blocks(&sr.report_blocks, timestamp);
+                }
+                RtcpPacket::ReceiverReport(rr) => {
+                    self.rr_rx_count += 1;
+                    self.observe_incoming_report_blocks(&rr.report_blocks, timestamp);
+                }
+                _ => {}
+            }
         });
         self.update_avg_rtcp_size(packet.get_packet_bytes_count().to_u64().unwrap());
 
@@ -84,6 +102,13 @@ impl RtcpObserver for RtcpContext {
         }
         self.initial = false;
         self.update_avg_rtcp_size(packet.get_packet_bytes_count().to_u64().unwrap());
+        for item in packet.packets() {
+            match item {
+                RtcpPacket::SenderReport(_) => self.sr_tx_count += 1,
+                RtcpPacket::ReceiverReport(_) => self.rr_tx_count += 1,
+                _ => {}
+            }
+        }
         self.participants
             .entry(self.ssrc)
             .and_modify(|p| p.on_rtcp_compound_packet_received(packet, timestamp));
@@ -157,9 +182,16 @@ impl RtcpContext {
             about_to_send_bye: false,
             rtp_clockrate,
             session_observers: Vec::new(),
+            sr_tx_count: 0,
+            rr_tx_count: 0,
+            sr_rx_count: 0,
+            rr_rx_count: 0,
+            peer_reported_fraction_lost: None,
+            peer_reported_cumulative_lost: None,
+            last_rtt_ms: None,
         };
 
-        ctx.reset(None, cname, session_bandwidth, rtp_clockrate);
+        ctx.reset(Some(ssrc), cname, session_bandwidth, rtp_clockrate);
         ctx
     }
 
@@ -184,6 +216,13 @@ impl RtcpContext {
         self.avg_rtcp_size = 0; // TODO(zhuwenq): calculate it
         self.initial = true;
         self.about_to_send_bye = false;
+        self.sr_tx_count = 0;
+        self.rr_tx_count = 0;
+        self.sr_rx_count = 0;
+        self.rr_rx_count = 0;
+        self.peer_reported_fraction_lost = None;
+        self.peer_reported_cumulative_lost = None;
+        self.last_rtt_ms = None;
         self.participants.clear();
         self.participants.insert(
             self.ssrc,
@@ -217,6 +256,47 @@ impl RtcpContext {
             self.rtp_clockrate,
         ));
         self.pmembers = self.members_count();
+    }
+
+    fn observe_incoming_report_blocks(&mut self, blocks: &[ReportBlock], timestamp: SystemTime) {
+        for rb in blocks {
+            if rb.ssrc == self.ssrc {
+                self.peer_reported_fraction_lost = Some(rb.fraction_lost);
+                self.peer_reported_cumulative_lost = Some(rb.cumulative_packet_lost);
+                let lsr: u32 = rb.last_sender_report_timestamp.into();
+                if lsr != 0 {
+                    let now_compact: u32 = SimpleShortNtp::from(timestamp).into();
+                    let rtt_compact = now_compact
+                        .wrapping_sub(lsr)
+                        .wrapping_sub(rb.delay_since_last_sender_report);
+                    if rtt_compact < 0x8000_0000 {
+                        self.last_rtt_ms = Some((rtt_compact as f64) * 1000.0 / 65_536.0);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ssrc(&self) -> u32 {
+        self.ssrc
+    }
+
+    pub(crate) fn clockrate(&self) -> u64 {
+        self.rtp_clockrate
+    }
+
+    pub(crate) fn self_participant(&self) -> Option<&RtpParticipant> {
+        self.participants.get(&self.ssrc)
+    }
+
+    pub(crate) fn remote_participant(&self, remote_ssrc: Option<u32>) -> Option<&RtpParticipant> {
+        if let Some(ssrc) = remote_ssrc {
+            return self.participants.get(&ssrc);
+        }
+        self.participants
+            .iter()
+            .find(|(ssrc, _)| **ssrc != self.ssrc)
+            .map(|(_, p)| p)
     }
 
     fn compute_deterministic_interval_ms(&self) -> f64 {

@@ -43,6 +43,7 @@ use crate::{
     errors::WebRtcServerResult,
     ice::IceLiteAgent,
     negotiate::{NegotiatedSession, SessionRole},
+    obs::WebRtcSessionObs,
     srtp::SrtpContextPair,
 };
 
@@ -106,11 +107,13 @@ pub struct WebRtcSession {
     video_ts_base: Option<u32>,
     audio_ts_base: Option<u32>,
     remote_video_ssrc: Option<u32>,
+    remote_audio_ssrc: Option<u32>,
     last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
     video_packetizer: Option<RtpH264PacketPacketizer>,
     audio_packetizer: Option<RtpOpusPacketizer>,
     srtp_ready_notified: bool,
     last_rtcp_report: Instant,
+    obs: WebRtcSessionObs,
 }
 
 impl WebRtcSession {
@@ -127,6 +130,7 @@ impl WebRtcSession {
         cmd_rx: mpsc::Receiver<SessionCommand>,
         stream_handle: StreamHandle,
         idle_timeout: Duration,
+        obs: WebRtcSessionObs,
     ) -> WebRtcServerResult<Self> {
         let dtls = DtlsSession::new_server(cert)?;
         let role = negotiated.role;
@@ -137,6 +141,7 @@ impl WebRtcSession {
 
         if let Some(ref v) = negotiated.video {
             mux_engine.add_track(v.ssrc, 90_000, 2_000_000, Some("yams-video".into()), 512);
+            mux_engine.set_track_codec(v.ssrc, v.payload_type, "H264");
             if role == SessionRole::WhepPlay {
                 let mut pkt = RtpH264PacketPacketizer::new(
                     WEBRTC_MTU,
@@ -157,6 +162,7 @@ impl WebRtcSession {
                 Some("yams-audio".into()),
                 256,
             );
+            mux_engine.set_track_codec(a.ssrc, a.payload_type, "opus");
             if role == SessionRole::WhepPlay {
                 let hdr = RtpHeaderBuilder::new()
                     .version(2)
@@ -212,15 +218,19 @@ impl WebRtcSession {
             video_ts_base: None,
             audio_ts_base: None,
             remote_video_ssrc: None,
+            remote_audio_ssrc: None,
             last_sps_pps: None,
             video_packetizer,
             audio_packetizer,
             srtp_ready_notified: false,
             last_rtcp_report: Instant::now(),
+            obs,
         })
     }
 
     pub async fn run(mut self) {
+        self.obs.on_session_start();
+
         let mut last_activity = Instant::now();
         let mut tick = time::interval(Duration::from_millis(100));
 
@@ -236,7 +246,14 @@ impl WebRtcSession {
                                         tracing::warn!(session_id = %self.session_id, "handle_udp error: {}", err);
                                     }
                                 }
-                                Some(SessionCommand::Close) | None => break,
+                                Some(SessionCommand::Close) => {
+                                    self.obs.close_reason = "client_delete";
+                                    break;
+                                }
+                                None => {
+                                    self.obs.close_reason = "server_shutdown";
+                                    break;
+                                }
                             }
                         }
                         ctrl = pub_resp.control_receiver.recv() => {
@@ -249,6 +266,7 @@ impl WebRtcSession {
                         _ = tick.tick() => {
                             if last_activity.elapsed() > self.idle_timeout {
                                 tracing::info!(session_id = %self.session_id, "WHIP session idle timeout");
+                                self.obs.close_reason = "idle_timeout";
                                 break;
                             }
                             if let Err(err) = self.on_tick().await {
@@ -267,14 +285,20 @@ impl WebRtcSession {
                                         tracing::warn!(session_id = %self.session_id, "handle_udp error: {}", err);
                                     }
                                 }
-                                Some(SessionCommand::Close) | None => break,
+                                Some(SessionCommand::Close) => {
+                                    self.obs.close_reason = "client_delete";
+                                    break;
+                                }
+                                None => {
+                                    self.obs.close_reason = "server_shutdown";
+                                    break;
+                                }
                             }
                         }
                         frame = sub_resp.media_receiver.recv() => {
                             match frame {
                                 Some(media_frame) => {
                                     if matches!(media_frame, stream_center::gop::MediaFrame::VideoConfig { .. }) {
-                                        // Always cache SPS/PPS into the H.264 packetizer even before DTLS-SRTP finishes
                                         if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
                                             && let Some(ref mut pkt) = self.video_packetizer
                                         {
@@ -288,6 +312,7 @@ impl WebRtcSession {
                                 }
                                 None => {
                                     tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
+                                    self.obs.close_reason = "stream_closed";
                                     break;
                                 }
                             }
@@ -295,6 +320,7 @@ impl WebRtcSession {
                         _ = tick.tick() => {
                             if last_activity.elapsed() > self.idle_timeout {
                                 tracing::info!(session_id = %self.session_id, "WHEP session idle timeout");
+                                self.obs.close_reason = "idle_timeout";
                                 break;
                             }
                             if let Err(err) = self.on_tick().await {
@@ -312,13 +338,20 @@ impl WebRtcSession {
     async fn handle_udp(&mut self, pkt: IncomingUdpPacket) -> WebRtcServerResult<()> {
         match demux_packet(&pkt.data) {
             DemuxKind::Stun => {
+                self.obs.on_stun_rx();
                 let prev_addr = self.ice.peer_addr;
-                if let Some(resp) = self.ice.handle_stun_packet(&pkt.data, pkt.src_addr)? {
+                let res = self.ice.handle_stun_packet(&pkt.data, pkt.src_addr)?;
+                if self.ice.last_auth_failed {
+                    self.obs.on_ice_auth_failed(pkt.src_addr);
+                }
+                if let Some(resp) = res {
+                    self.obs.on_stun_tx();
                     let _ = self.udp_socket.send_to(&resp, pkt.src_addr).await;
                 }
                 if self.ice.peer_addr != prev_addr
                     && let Some(peer_addr) = self.ice.peer_addr
                 {
+                    self.obs.on_ice_peer_bound(prev_addr, peer_addr);
                     let _ = self.notify_tx.send(SessionNotify::PeerAddrBound {
                         session_id: self.session_id.clone(),
                         peer_addr,
@@ -326,6 +359,7 @@ impl WebRtcSession {
                 }
             }
             DemuxKind::Dtls => {
+                self.obs.on_dtls_packet_rx();
                 let poll = self.dtls.handle_packet(&pkt.data)?;
                 self.process_dtls_poll(poll, pkt.src_addr).await?;
             }
@@ -349,6 +383,11 @@ impl WebRtcSession {
             let _ = self.udp_socket.send_to(&out, peer_addr).await;
         }
         if let Some((km, profile)) = poll.srtp_keys {
+            self.obs.on_dtls_connected(
+                profile,
+                self.dtls.peer_fingerprint(),
+                self.negotiated.remote_fingerprint.as_deref(),
+            );
             tracing::info!(
                 session_id = %self.session_id,
                 profile = %profile,
@@ -364,6 +403,9 @@ impl WebRtcSession {
                 }
             }
         }
+        if poll.closed {
+            self.obs.on_dtls_closed();
+        }
         Ok(())
     }
 
@@ -375,13 +417,13 @@ impl WebRtcSession {
             self.process_dtls_poll(poll, peer_addr).await?;
         }
 
-        // For WHIP publish, check if we detected packet loss and should send RTCP NACK
         if self.role == SessionRole::WhipPublish
             && self.srtp.is_some()
             && let (Some(media_ssrc), Some(local_v)) =
                 (self.remote_video_ssrc, self.negotiated.video.as_ref())
             && let Some(nack) = self.mux_engine.build_nack(local_v.ssrc, media_ssrc)
         {
+            self.obs.on_nack_tx();
             let compound = RtcpCompoundPacket::builder()
                 .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
                     nack,
@@ -390,12 +432,17 @@ impl WebRtcSession {
             self.send_rtcp_compound(&compound).await?;
         }
 
-        // Periodic RTCP RR + REMB (WHIP) or SR (WHEP) for bandwidth control & A/V lip-sync
         if self.srtp.is_some() && self.last_rtcp_report.elapsed() >= RTCP_REPORT_INTERVAL {
             self.last_rtcp_report = Instant::now();
             self.send_periodic_rtcp_reports().await?;
         }
 
+        self.obs.sample_tracks(
+            &self.mux_engine,
+            &self.negotiated,
+            self.remote_video_ssrc,
+            self.remote_audio_ssrc,
+        );
         Ok(())
     }
 
@@ -449,12 +496,24 @@ impl WebRtcSession {
     }
 
     async fn handle_srtp_or_srtcp(&mut self, raw: &[u8]) -> WebRtcServerResult<()> {
-        let plaintext = {
+        let is_rtcp = is_rtcp_packet(raw);
+        let decrypt_res = {
             let srtp = self.srtp.as_mut().expect("checked srtp.is_some()");
-            if is_rtcp_packet(raw) {
-                srtp.inbound.unprotect_rtcp(raw)?
+            if is_rtcp {
+                srtp.inbound.unprotect_rtcp(raw)
             } else {
-                srtp.inbound.unprotect_rtp(raw)?
+                srtp.inbound.unprotect_rtp(raw)
+            }
+        };
+
+        let plaintext = match decrypt_res {
+            Ok(pt) => {
+                self.obs.on_srtp_unprotect_ok(is_rtcp, raw.len());
+                pt
+            }
+            Err(err) => {
+                self.obs.on_srtp_unprotect_err(is_rtcp);
+                return Err(err);
             }
         };
 
@@ -466,6 +525,12 @@ impl WebRtcSession {
             MuxedPacketOutput::Rtp(rtp_pkt) => {
                 if self.role == SessionRole::WhipPublish {
                     self.handle_incoming_whip_rtp(rtp_pkt).await;
+                    self.obs.sample_tracks(
+                        &self.mux_engine,
+                        &self.negotiated,
+                        self.remote_video_ssrc,
+                        self.remote_audio_ssrc,
+                    );
                 }
             }
             MuxedPacketOutput::Rtcp {
@@ -474,6 +539,12 @@ impl WebRtcSession {
                 for ev in feedback_events {
                     self.handle_rtcp_feedback(ev).await?;
                 }
+                self.obs.sample_tracks(
+                    &self.mux_engine,
+                    &self.negotiated,
+                    self.remote_video_ssrc,
+                    self.remote_audio_ssrc,
+                );
             }
             MuxedPacketOutput::Incomplete => {}
         }
@@ -498,7 +569,9 @@ impl WebRtcSession {
                 self.remote_video_ssrc = Some(ssrc);
                 self.mux_engine
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
-                // Immediately advertise target bitrate via REMB so Chrome ramps up right away
+                self.mux_engine.set_track_codec(ssrc, pt, "H264");
+                self.mux_engine
+                    .record_remb_sent(local_v_ssrc, DEFAULT_WHIP_REMB_BITRATE_BPS);
                 let remb = RtpMuxedEngine::build_remb(
                     local_v_ssrc,
                     DEFAULT_WHIP_REMB_BITRATE_BPS,
@@ -523,6 +596,7 @@ impl WebRtcSession {
                         });
                         if changed {
                             self.last_sps_pps = Some((sps_bytes, pps_bytes));
+                            self.obs.on_sps_pps_updated();
                             if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
                                 let _ = pub_resp.frame_sender.try_send(config_frame);
                             }
@@ -541,6 +615,9 @@ impl WebRtcSession {
             .filter(|a| a.payload_type == pt)
             .map(|a| a.ssrc)
         {
+            if self.remote_audio_ssrc != Some(ssrc) {
+                self.remote_audio_ssrc = Some(ssrc);
+            }
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, SystemTime::now());
             let base = *self.audio_ts_base.get_or_insert(ts);
@@ -562,13 +639,27 @@ impl WebRtcSession {
     async fn handle_rtcp_feedback(&mut self, ev: RtpFeedbackEvent) -> WebRtcServerResult<()> {
         match ev {
             RtpFeedbackEvent::Nack {
-                retransmit_packets, ..
+                media_ssrc,
+                retransmit_packets,
+                ..
             } => {
+                self.obs.on_nack_rx();
+                let count = retransmit_packets.len() as u64;
+                if count > 0 {
+                    self.mux_engine.record_retransmitted(media_ssrc, count);
+                }
                 for pkt in retransmit_packets {
                     self.send_rtp_packet(&pkt, false).await?;
                 }
             }
-            RtpFeedbackEvent::Pli { .. } | RtpFeedbackEvent::Fir { .. } => {
+            RtpFeedbackEvent::Pli { media_ssrc, .. } => {
+                self.obs.on_pli_rx(media_ssrc);
+                if let StreamHandle::Subscribe(ref sub) = self.stream_handle {
+                    let _ = sub.control_sender.try_send(StreamControl::RequestKeyFrame);
+                }
+            }
+            RtpFeedbackEvent::Fir { media_ssrc, .. } => {
+                self.obs.on_fir_rx(media_ssrc);
                 if let StreamHandle::Subscribe(ref sub) = self.stream_handle {
                     let _ = sub.control_sender.try_send(StreamControl::RequestKeyFrame);
                 }
@@ -585,6 +676,8 @@ impl WebRtcSession {
             return Ok(());
         };
         let sender_ssrc = self.negotiated.video.as_ref().map(|v| v.ssrc).unwrap_or(1);
+        self.mux_engine.record_pli_sent(sender_ssrc);
+        self.obs.on_pli_tx(media_ssrc);
         let pli = RtpMuxedEngine::build_pli(sender_ssrc, media_ssrc);
         let compound = RtcpCompoundPacket::builder()
             .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
@@ -596,6 +689,10 @@ impl WebRtcSession {
         &mut self,
         frame: stream_center::gop::MediaFrame,
     ) -> WebRtcServerResult<()> {
+        let ingested_at = frame.ingested_at();
+        let is_video = frame.is_video() && !frame.is_sequence_header();
+        let is_keyframe = frame.is_video_key_frame();
+
         let ts_ms = match &frame {
             stream_center::gop::MediaFrame::Video { frame_info, .. } => {
                 frame_info.timestamp.pts_ms()
@@ -637,9 +734,21 @@ impl WebRtcSession {
             }
         }
 
+        if packets.is_empty() {
+            return Ok(());
+        }
+
         for rtp in packets {
             self.send_rtp_packet(&rtp, true).await?;
         }
+
+        self.obs.on_egress_frame_sent(
+            ingested_at,
+            is_video,
+            is_keyframe,
+            &self.mux_engine,
+            &self.negotiated,
+        );
         Ok(())
     }
 
@@ -658,6 +767,7 @@ impl WebRtcSession {
         pkt.write_to(&mut raw)?;
         if let Some(ref mut srtp) = self.srtp {
             let protected = srtp.outbound.protect_rtp(&raw)?;
+            self.obs.on_srtp_protect_rtp(protected.len());
             let _ = self.udp_socket.send_to(&protected, peer_addr).await;
         }
         Ok(())
@@ -680,6 +790,13 @@ impl WebRtcSession {
     }
 
     async fn cleanup(&mut self) {
+        self.obs.close(
+            &self.mux_engine,
+            &self.negotiated,
+            self.remote_video_ssrc,
+            self.remote_audio_ssrc,
+        );
+
         match &self.stream_handle {
             StreamHandle::Publish(_) => {
                 let (tx, _rx) = oneshot::channel();

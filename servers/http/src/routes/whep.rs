@@ -8,7 +8,10 @@ use axum::{
 use server_utils::contracts::webrtc::WhepPlayRequest;
 
 use crate::{
-    routes::whip::{RawSdpBody, build_error_response, build_sdp_created_response},
+    routes::{
+        observability::WebRtcSignalingObs,
+        whip::{RawSdpBody, build_error_response, build_sdp_created_response},
+    },
     server::HttpServerContext,
 };
 
@@ -50,6 +53,7 @@ async fn handle_whep(
     query_params: HashMap<String, String>,
     offer_sdp: String,
 ) -> Response {
+    let stream_key = format!("{app}/{stream_name}");
     let req = WhepPlayRequest {
         app,
         stream_name,
@@ -57,18 +61,30 @@ async fn handle_whep(
         query_params,
     };
     match ctx.service_bus.request(req).await {
-        Ok(Ok(resp)) => build_sdp_created_response(&resp.session_id, &resp.etag, resp.answer_sdp),
+        Ok(Ok(resp)) => {
+            WebRtcSignalingObs::on_offer_accepted(
+                "whep",
+                &stream_key,
+                &resp.session_id,
+                &resp.etag,
+            );
+            build_sdp_created_response(&resp.session_id, &resp.etag, resp.answer_sdp)
+        }
         Ok(Err(err)) => {
             let status = if err.to_ascii_lowercase().contains("not found") {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
             };
+            WebRtcSignalingObs::on_offer_rejected("whep", &stream_key, status, &err);
             build_error_response(status, err)
         }
-        Err(err) => build_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("webrtc service unavailable: {}", err),
-        ),
+        Err(err) => {
+            WebRtcSignalingObs::on_service_unavailable("whep");
+            build_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("webrtc service unavailable: {}", err),
+            )
+        }
     }
 }

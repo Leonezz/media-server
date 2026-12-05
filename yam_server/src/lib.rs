@@ -1,21 +1,30 @@
 use http_server::{config::HttpServerConfig, server::HttpServer};
+use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
 use server_utils::service_bus::ServiceBus;
 use stream_center::stream_center;
 use tokio::signal;
 use tracing::{self};
-pub mod config;
-use config::AppConfig;
+
 pub mod cli;
+pub mod config;
 mod errors;
 
+use config::AppConfig;
+
 pub async fn app_run(config: AppConfig) {
+    let (obs_hub, _layer) = ObservabilityHub::with_defaults();
+    let _ = obs_hub.install_prometheus_recorder();
+    app_run_with_observability(config, obs_hub).await;
+}
+
+pub async fn app_run_with_observability(config: AppConfig, obs_hub: ObservabilityHub) {
     {
         let msg = format!("yam_server is starting with config: {:?}", config);
         tracing::info!(msg);
         println!("{}", msg);
     }
-    let mut stream_center = stream_center::StreamCenter::new();
+    let mut stream_center = stream_center::StreamCenter::with_observability(obs_hub.clone());
     let service_bus = ServiceBus::new();
 
     if config.rtmp_server.enable {
@@ -54,7 +63,8 @@ pub async fn app_run(config: AppConfig) {
             },
             stream_center.get_event_sender(),
             service_bus.clone(),
-        );
+        )
+        .with_observability(obs_hub.clone());
         tokio::spawn(async move {
             if let Err(err) = http_server.run().await {
                 tracing::error!("http server thread exit with err: {:?}", err);
@@ -109,6 +119,7 @@ pub async fn app_run(config: AppConfig) {
             service_bus.clone(),
         ) {
             Ok(webrtc_server) => {
+                let webrtc_server = webrtc_server.with_observability(obs_hub.clone());
                 tokio::spawn(async move {
                     if let Err(err) = webrtc_server.run().await {
                         tracing::error!("webrtc server thread exit with err: {:?}", err);

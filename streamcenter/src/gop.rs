@@ -4,7 +4,7 @@ use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo},
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 use tokio_util::bytes::Bytes;
 
 #[derive(Debug, Clone)]
@@ -213,6 +213,33 @@ impl MediaFrame {
         }
         self.video_codec_id() == other.video_codec_id()
     }
+
+    #[inline]
+    pub fn ingested_at(&self) -> Option<Instant> {
+        match self {
+            Self::Video { frame_info, .. } => Some(frame_info.ingested_at),
+            Self::Audio { frame_info, .. } => Some(frame_info.ingested_at),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn set_ingested_at(&mut self, ts: Instant) {
+        match self {
+            Self::Video { frame_info, .. } => frame_info.ingested_at = ts,
+            Self::Audio { frame_info, .. } => frame_info.ingested_at = ts,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub fn payload_bytes_len(&self) -> usize {
+        match self {
+            Self::Video { payload, .. } => payload.bytes_cnt(4),
+            Self::Audio { payload, .. } => payload.len(),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -335,6 +362,7 @@ pub struct GopQueue {
     dropped_gops_cnt: u64,
     dropped_video_cnt: u64,
     dropped_audio_cnt: u64,
+    non_keyframe_drops_cnt: u64,
 }
 
 impl GopQueue {
@@ -350,6 +378,7 @@ impl GopQueue {
             dropped_gops_cnt: 0,
             dropped_video_cnt: 0,
             dropped_audio_cnt: 0,
+            non_keyframe_drops_cnt: 0,
         }
     }
 
@@ -371,6 +400,24 @@ impl GopQueue {
     #[inline]
     pub fn get_dropped_audio_cnt(&self) -> u64 {
         self.dropped_audio_cnt
+    }
+
+    #[inline]
+    pub fn get_non_keyframe_drops_cnt(&self) -> u64 {
+        self.non_keyframe_drops_cnt
+    }
+
+    #[inline]
+    pub fn current_gop_duration_ms(&self) -> f64 {
+        self.gops.back().map_or(0.0, |gop| {
+            let first = gop.get_first_video_dts_nano();
+            let last = gop.get_last_video_dts_nano();
+            if last > first {
+                ((last - first) as f64) / 1_000_000.0
+            } else {
+                0.0
+            }
+        })
     }
 
     #[inline]
@@ -416,6 +463,8 @@ impl GopQueue {
                 frame.video_codec_id(),
                 frame.get_decode_timestamp_ns()
             );
+            self.dropped_video_cnt += 1;
+            self.non_keyframe_drops_cnt += 1;
             return Ok(());
         }
         let first_dts = self

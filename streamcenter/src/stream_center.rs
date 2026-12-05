@@ -1,24 +1,29 @@
-use crate::{
-    control::StreamControl,
-    errors::{StreamCenterError, StreamCenterResult},
-    events::{
-        PublishResponse, StreamCenterEvent, StreamDescription, SubscribeResponse, SubscriberInfo,
-    },
-    gop::MediaFrame,
-    signal::StreamSignal,
-    stream_source::{
-        ParsedContext, PlayProtocol, PublishProtocol, StreamIdentifier, StreamSource,
-        SubscribeHandler,
-    },
-};
-use codec_common::{audio::AudioConfig, video::VideoConfig};
 use std::{backtrace::Backtrace, collections::HashMap, sync::Arc, time::SystemTime};
+
+use codec_common::{audio::AudioConfig, video::VideoConfig};
+use observability::ObservabilityHub;
 use tokio::sync::{
     RwLock,
     mpsc::{self, UnboundedSender},
     oneshot,
 };
 use uuid::Uuid;
+
+use crate::{
+    control::StreamControl,
+    errors::{StreamCenterError, StreamCenterResult},
+    events::{
+        EndpointInfo, PublishResponse, StreamCenterEvent, StreamDescription, SubscribeResponse,
+        SubscriberInfo,
+    },
+    gop::MediaFrame,
+    obs::StreamCenterObs,
+    signal::StreamSignal,
+    stream_source::{
+        ParsedContext, PlayProtocol, PublishProtocol, StreamIdentifier, StreamSource,
+        SubscribeHandler,
+    },
+};
 
 #[derive(Debug)]
 pub struct StreamSourceDynamicInfo {
@@ -39,7 +44,9 @@ struct StreamSourceHandles {
     data_distributer: Arc<RwLock<HashMap<Uuid, SubscribeHandler>>>,
     stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
     publish_protocol: PublishProtocol,
+    publisher_endpoint: EndpointInfo,
     publish_start_time: SystemTime,
+    obs: StreamCenterObs,
 }
 
 #[derive(Debug)]
@@ -47,15 +54,21 @@ pub struct StreamCenter {
     streams: HashMap<StreamIdentifier, StreamSourceHandles>,
     event_receiver: mpsc::UnboundedReceiver<StreamCenterEvent>,
     event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    obs_hub: ObservabilityHub,
 }
 
 impl StreamCenter {
     pub fn new() -> Self {
+        Self::with_observability(ObservabilityHub::noop())
+    }
+
+    pub fn with_observability(obs_hub: ObservabilityHub) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             streams: HashMap::new(),
             event_receiver: rx,
             event_sender: tx,
+            obs_hub,
         }
     }
 
@@ -83,9 +96,12 @@ impl StreamCenter {
             StreamCenterEvent::Publish {
                 protocol,
                 stream_id,
+                endpoint,
                 context,
                 result_sender,
-            } => self.process_publish_event(protocol, stream_id, context, result_sender)?,
+            } => {
+                self.process_publish_event(protocol, stream_id, endpoint, context, result_sender)?
+            }
             StreamCenterEvent::Unpublish {
                 stream_id,
                 result_sender,
@@ -96,10 +112,11 @@ impl StreamCenter {
             StreamCenterEvent::Subscribe {
                 stream_id,
                 protocol,
+                endpoint,
                 result_sender,
                 context,
             } => {
-                self.process_subscribe_event(stream_id, protocol, result_sender, context)
+                self.process_subscribe_event(stream_id, protocol, endpoint, result_sender, context)
                     .await?
             }
             StreamCenterEvent::Unsubscribe {
@@ -148,6 +165,7 @@ impl StreamCenter {
         let dynamic_info = stream.stream_dynamic_info.read().await;
         let description = StreamDescription {
             publish_protocol: stream.publish_protocol.clone(),
+            publisher_endpoint: stream.publisher_endpoint.clone(),
             stream_id: stream._stream_identifier.clone(),
             video_config: dynamic_info.video_config.clone(),
             has_video: dynamic_info.has_video,
@@ -172,6 +190,7 @@ impl StreamCenter {
         &mut self,
         protocol: PublishProtocol,
         stream_id: StreamIdentifier,
+        endpoint: EndpointInfo,
         context: HashMap<String, String>,
         result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     ) -> StreamCenterResult<()> {
@@ -198,16 +217,19 @@ impl StreamCenter {
             audio_config: None,
         }));
 
+        let (center_obs, source_obs) =
+            StreamCenterObs::register(&self.obs_hub, &stream_id, &protocol, &endpoint);
+
         let mut source = StreamSource::new(
             &stream_id.stream_name,
             &stream_id.app,
-            protocol.clone(),
             frame_receiver,
             signal_receiver,
             subscriber_control_receiver,
             publisher_control_sender,
             Arc::clone(&data_distributer),
             Arc::clone(&stream_source_dynamic_info),
+            source_obs,
         );
 
         self.streams.insert(
@@ -220,7 +242,9 @@ impl StreamCenter {
                 data_distributer,
                 stream_dynamic_info: stream_source_dynamic_info,
                 publish_protocol: protocol,
+                publisher_endpoint: endpoint,
                 publish_start_time: source.publish_start_time,
+                obs: center_obs,
             },
         );
         tokio::spawn(async move { source.run().await });
@@ -277,6 +301,7 @@ impl StreamCenter {
                             backtrace: Backtrace::capture(),
                         }
                     });
+                handles.obs.close("unpublished");
 
                 result_sender.send(Ok(())).map_err(|err| {
                     tracing::error!(
@@ -302,6 +327,7 @@ impl StreamCenter {
         &mut self,
         stream_id: StreamIdentifier,
         protocol: PlayProtocol,
+        endpoint: EndpointInfo,
         result_sender: oneshot::Sender<StreamCenterResult<SubscribeResponse>>,
         context: HashMap<String, String>,
     ) -> StreamCenterResult<()> {
@@ -325,17 +351,24 @@ impl StreamCenter {
         {
             let parsed_context: ParsedContext = (&context).into();
             let stream = self.streams.get_mut(&stream_id).expect("this must exist");
-            stream.data_distributer.write().await.insert(
-                uuid,
-                SubscribeHandler {
-                    id: uuid,
-                    context,
-                    play_protocol: protocol,
-                    parsed_context,
-                    data_sender: tx,
-                    stat: Default::default(),
-                },
-            );
+            {
+                let mut dist = stream.data_distributer.write().await;
+                dist.insert(
+                    uuid,
+                    SubscribeHandler {
+                        id: uuid,
+                        endpoint: endpoint.clone(),
+                        context,
+                        play_protocol: protocol.clone(),
+                        parsed_context,
+                        data_sender: tx,
+                        stat: Default::default(),
+                    },
+                );
+                stream
+                    .obs
+                    .on_subscriber_joined(uuid, &protocol, &endpoint, &dist);
+            }
             let info = stream.stream_dynamic_info.read().await;
             source_has_video = info.has_video;
             source_has_audio = info.has_audio;
@@ -386,17 +419,13 @@ impl StreamCenter {
                 });
         }
         {
-            let removed = self
-                .streams
-                .get_mut(&stream_id)
-                .expect("this must exist")
-                .data_distributer
-                .write()
-                .await
-                .remove(&uuid);
+            let stream = self.streams.get_mut(&stream_id).expect("this must exist");
+            let mut dist = stream.data_distributer.write().await;
+            let removed = dist.remove(&uuid);
             if let Some(handler) = removed {
                 tracing::info!("unsubscribe done, stat: {:?}", handler.stat);
             }
+            stream.obs.on_subscriber_left(uuid, &dist);
         }
 
         result_sender.send(Ok(())).map_err(|err| {
@@ -423,6 +452,23 @@ impl StreamCenter {
         stream_id: &StreamIdentifier,
         context: &HashMap<String, String>,
     ) -> StreamCenterResult<PublishResponse> {
+        Self::publish_with_endpoint(
+            stream_center_event_sender,
+            protocol,
+            stream_id,
+            EndpointInfo::from_context(context),
+            context,
+        )
+        .await
+    }
+
+    pub async fn publish_with_endpoint(
+        stream_center_event_sender: &UnboundedSender<StreamCenterEvent>,
+        protocol: PublishProtocol,
+        stream_id: &StreamIdentifier,
+        endpoint: EndpointInfo,
+        context: &HashMap<String, String>,
+    ) -> StreamCenterResult<PublishResponse> {
         let (tx, rx) = oneshot::channel();
         let span = tracing::trace_span!(
             "publish",
@@ -433,6 +479,7 @@ impl StreamCenter {
             .send(StreamCenterEvent::Publish {
                 protocol,
                 stream_id: stream_id.clone(),
+                endpoint,
                 context: context.clone(),
                 result_sender: tx,
             })
@@ -459,12 +506,12 @@ impl StreamCenter {
             }
             Ok(Err(err)) => {
                 let _ = span.enter();
-                tracing::error!("publish to stream center failed: {}", err,);
+                tracing::error!("publish to stream center failed: {}", err);
                 Err(err)
             }
             Ok(Ok(sender)) => {
                 let _ = span.enter();
-                tracing::info!("publish to stream center success",);
+                tracing::info!("publish to stream center success");
                 Ok(sender)
             }
         }
@@ -521,6 +568,23 @@ impl StreamCenter {
         stream_id: &StreamIdentifier,
         context: &HashMap<String, String>,
     ) -> StreamCenterResult<SubscribeResponse> {
+        Self::subscribe_with_endpoint(
+            stream_center_event_sender,
+            protocol,
+            stream_id,
+            EndpointInfo::from_context(context),
+            context,
+        )
+        .await
+    }
+
+    pub async fn subscribe_with_endpoint(
+        stream_center_event_sender: &UnboundedSender<StreamCenterEvent>,
+        protocol: PlayProtocol,
+        stream_id: &StreamIdentifier,
+        endpoint: EndpointInfo,
+        context: &HashMap<String, String>,
+    ) -> StreamCenterResult<SubscribeResponse> {
         let (tx, rx) = oneshot::channel();
         let span = tracing::trace_span!(
             "subscribe",
@@ -532,6 +596,7 @@ impl StreamCenter {
             .send(StreamCenterEvent::Subscribe {
                 stream_id: stream_id.clone(),
                 protocol,
+                endpoint,
                 context: context.clone(),
                 result_sender: tx,
             })
@@ -674,7 +739,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_reverse_control_channel_and_throttling() {
-        let mut center = StreamCenter::new();
+        let (hub, _layer) = ObservabilityHub::with_defaults();
+        let mut center = StreamCenter::with_observability(hub.clone());
         let tx = center.get_event_sender();
         let handle = tokio::spawn(async move {
             let _ = center.run().await;
@@ -685,15 +751,38 @@ mod tests {
             stream_name: "test".to_string(),
         };
 
-        let mut pub_res =
-            StreamCenter::publish(&tx, PublishProtocol::WebRTC, &stream_id, &HashMap::new())
-                .await
-                .unwrap();
+        let mut pub_res = StreamCenter::publish_with_endpoint(
+            &tx,
+            PublishProtocol::WebRTC,
+            &stream_id,
+            EndpointInfo::new(Some("whip-sess-1".into()), None),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
 
-        let sub_res =
-            StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &stream_id, &HashMap::new())
-                .await
-                .unwrap();
+        let sub_res = StreamCenter::subscribe_with_endpoint(
+            &tx,
+            PlayProtocol::WebRTC,
+            &stream_id,
+            EndpointInfo::new(Some("whep-sess-1".into()), None),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+        // Verify StreamNode topology reflects publisher + subscriber session_ids!
+        let stream_report = hub
+            .get_node(Some("stream"), "live/test", false)
+            .expect("active StreamNode registered");
+        assert_eq!(
+            stream_report.snapshot["topology"]["publisher"]["session_id"],
+            "whip-sess-1"
+        );
+        assert_eq!(
+            stream_report.snapshot["topology"]["subscribers"][0]["session_id"],
+            "whep-sess-1"
+        );
 
         // First RequestKeyFrame should be forwarded; immediate duplicate should be throttled
         sub_res
@@ -736,6 +825,8 @@ mod tests {
         }
 
         StreamCenter::unpublish(&tx, &stream_id).await.unwrap();
+        assert!(hub.get_node(Some("stream"), "live/test", false).is_none());
+        assert!(hub.get_node(Some("stream"), "live/test", true).is_some());
         handle.abort();
     }
 }

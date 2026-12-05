@@ -1,13 +1,3 @@
-use crate::{
-    control::StreamControl,
-    errors::StreamCenterResult,
-    gop::{GopQueue, MediaFrame},
-    metadata::StreamMetadata,
-    mix_queue::MixQueue,
-    signal::StreamSignal,
-    stream_center::StreamSourceDynamicInfo,
-};
-use codec_common::video::{H264VideoConfig, VideoCodecCommon};
 use std::{
     cmp::{max, min},
     collections::HashMap,
@@ -15,10 +5,24 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+
+use codec_common::video::{H264VideoConfig, VideoCodecCommon};
 use tokio::sync::{RwLock, mpsc};
 use tracing::trace_span;
 use utils::traits::buffer::GenericSequencer;
 use uuid::Uuid;
+
+use crate::{
+    control::StreamControl,
+    errors::StreamCenterResult,
+    events::EndpointInfo,
+    gop::{GopQueue, MediaFrame},
+    metadata::StreamMetadata,
+    mix_queue::MixQueue,
+    obs::StreamSourceObs,
+    signal::StreamSignal,
+    stream_center::StreamSourceDynamicInfo,
+};
 
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
 
@@ -67,21 +71,22 @@ pub enum ConsumeGopCache {
 
 #[derive(Debug, Default, Clone)]
 pub struct PlayStat {
-    video_sh_sent: bool,
-    audio_sh_sent: bool,
-    first_key_frame_sent: bool,
-    video_frames_sent: u64,
-    audio_frames_sent: u64,
-    script_frames_sent: u64,
+    pub video_sh_sent: bool,
+    pub audio_sh_sent: bool,
+    pub first_key_frame_sent: bool,
+    pub video_frames_sent: u64,
+    pub audio_frames_sent: u64,
+    pub script_frames_sent: u64,
 
-    video_frame_send_fail_cnt: u64,
-    audio_frame_send_fail_cnt: u64,
-    script_frame_send_fail_cnt: u64,
+    pub video_frame_send_fail_cnt: u64,
+    pub audio_frame_send_fail_cnt: u64,
+    pub script_frame_send_fail_cnt: u64,
 }
 
 #[derive(Debug)]
 pub struct SubscribeHandler {
     pub id: Uuid,
+    pub endpoint: EndpointInfo,
     pub context: HashMap<String, String>,
     pub parsed_context: ParsedContext,
     pub data_sender: mpsc::Sender<MediaFrame>,
@@ -115,7 +120,6 @@ impl From<&HashMap<String, String>> for ParsedContext {
 #[derive(Debug)]
 pub struct StreamSource {
     pub(crate) identifier: StreamIdentifier,
-    pub(crate) publish_protocol: PublishProtocol,
     pub(crate) publish_start_time: SystemTime,
 
     data_receiver: mpsc::Receiver<MediaFrame>,
@@ -128,6 +132,7 @@ pub struct StreamSource {
     last_keyframe_request: Option<Instant>,
     gop_cache: GopQueue,
     mix_queue: MixQueue,
+    obs: StreamSourceObs,
 }
 
 impl StreamSource {
@@ -135,20 +140,20 @@ impl StreamSource {
     pub fn new(
         stream_name: &str,
         app: &str,
-        publish_protocol: PublishProtocol,
         data_receiver: mpsc::Receiver<MediaFrame>,
         signal_receiver: mpsc::Receiver<StreamSignal>,
         subscriber_control_receiver: mpsc::Receiver<StreamControl>,
         publisher_control_sender: mpsc::Sender<StreamControl>,
         data_distributer: Arc<RwLock<HashMap<Uuid, SubscribeHandler>>>,
         stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
+        obs: StreamSourceObs,
     ) -> Self {
+        let identifier = StreamIdentifier {
+            stream_name: stream_name.to_string(),
+            app: app.to_string(),
+        };
         Self {
-            identifier: StreamIdentifier {
-                stream_name: stream_name.to_string(),
-                app: app.to_string(),
-            },
-            publish_protocol,
+            identifier,
             publish_start_time: SystemTime::now(),
             data_receiver,
             data_distributer,
@@ -162,6 +167,7 @@ impl StreamSource {
             mix_queue: MixQueue::new(200, 50)
                 .with_drain_timeout(Duration::from_millis(500))
                 .with_av_sync_tolerance(Duration::from_millis(80)),
+            obs,
         }
     }
 
@@ -196,7 +202,9 @@ impl StreamSource {
                                     tracing::error!("enqueue frame to mix queue failed: {:?}", err);
                                 });
 
-                                for frame in self.mix_queue.try_dump() {
+                                let dumped = self.mix_queue.try_dump();
+                                self.obs.on_mix_queue_dump(&self.mix_queue);
+                                for frame in dumped {
                                     if let Err(err) = self.on_media_frame(frame).await {
                                         tracing::error!("on media frame failed: {:?}", err);
                                         return Err(err);
@@ -220,6 +228,7 @@ impl StreamSource {
                 if let Some(last) = self.last_keyframe_request
                     && now.duration_since(last) < KEYFRAME_REQUEST_COOLDOWN
                 {
+                    self.obs.on_keyframe_request(true);
                     tracing::trace!(
                         "throttled duplicate keyframe request for stream {:?}",
                         self.identifier
@@ -227,6 +236,7 @@ impl StreamSource {
                     return;
                 }
                 self.last_keyframe_request = Some(now);
+                self.obs.on_keyframe_request(false);
             }
             StreamControl::Opaque(opaque) => {
                 tracing::trace!(
@@ -243,24 +253,32 @@ impl StreamSource {
     }
 
     async fn on_media_frame(&mut self, frame: MediaFrame) -> StreamCenterResult<()> {
+        let now = Instant::now();
         match &frame {
             MediaFrame::AudioConfig { config, .. } => {
-                self.stream_dynamic_info.write().await.audio_config = Some(*config.clone())
+                self.stream_dynamic_info.write().await.audio_config = Some(*config.clone());
             }
             MediaFrame::VideoConfig { config, .. } => {
-                self.stream_dynamic_info.write().await.video_config = Some(*config.clone())
+                self.stream_dynamic_info.write().await.video_config = Some(*config.clone());
             }
             _ => {}
         }
+        self.obs.on_frame_arrived(&frame, now);
+
         if let Err(err) = self.gop_cache.append_frame(frame.clone()) {
             tracing::error!("append frame to gop cache failed: {:?}", err);
         }
+        self.obs
+            .on_gop_cache_updated(&self.gop_cache, &self.mix_queue, now);
 
         if self.data_distributer.read().await.is_empty() {
             return Ok(());
         }
 
         let update_stat = |stat: &mut PlayStat, frame: &MediaFrame, fail: bool| {
+            if fail {
+                StreamSourceObs::on_subscriber_send_fail();
+            }
             if frame.is_video() {
                 stat.video_frame_send_fail_cnt += <bool as Into<u64>>::into(fail);
                 stat.video_frames_sent += <bool as Into<u64>>::into(!fail);
@@ -306,6 +324,7 @@ impl StreamSource {
                     ..Default::default()
                 };
                 tracing::info!("synthesize stream metadata: {:?}", metadata);
+                self.obs.on_synthesized_metadata(&metadata);
                 self.gop_cache.metadata_frame = Some(MediaFrame::Metadata {
                     timestamp_nano: 0,
                     metadata: Box::new(metadata),
@@ -338,13 +357,22 @@ impl StreamSource {
             }
         }
 
-        self.data_distributer.write().await.retain(|key, value| {
-            if invalid_ids.contains(key) {
-                tracing::info!("remove invalid subscriber: {}, {:?}", key, value);
-                return false;
+        if self
+            .obs
+            .should_refresh_topology(now, !invalid_ids.is_empty())
+        {
+            let mut dist = self.data_distributer.write().await;
+            if !invalid_ids.is_empty() {
+                dist.retain(|key, value| {
+                    if invalid_ids.contains(key) {
+                        tracing::info!("remove invalid subscriber: {}, {:?}", key, value);
+                        return false;
+                    }
+                    true
+                });
             }
-            true
-        });
+            self.obs.refresh_topology(&dist);
+        }
 
         Ok(())
     }
@@ -366,7 +394,6 @@ impl StreamSource {
             audio_cnt=self.gop_cache.get_audio_frame_cut()
         );
         let _enter = span.enter();
-        // we trust the gop stats after 3 gops (but why?)
         if self.gop_cache.gops.len() > 2 {
             self.stream_dynamic_info.write().await.has_audio =
                 self.gop_cache.get_audio_frame_cut() > 0;
@@ -450,12 +477,13 @@ impl StreamSource {
                     ConsumeGopCache::GopCount(cnt) => cnt as usize,
                     ConsumeGopCache::None => 0,
                 },
-                1, // always send at least one gop
+                1,
             ),
             total_gop_cnt,
         );
 
         tracing::info!("dump {} gops", gop_consumer_cnt);
+        let dispatch_ts = Instant::now();
 
         for index in (total_gop_cnt - gop_consumer_cnt)..total_gop_cnt {
             let gop = self.gop_cache.gops.get(index).expect("this cannot be none");
@@ -474,10 +502,12 @@ impl StreamSource {
                 if handler.parsed_context.video_only && frame.is_audio() {
                     continue;
                 }
-                let res = handler.data_sender.try_send(frame.clone());
+                let mut out_frame = frame.clone();
+                out_frame.set_ingested_at(dispatch_ts);
+                let res = handler.data_sender.try_send(out_frame);
                 if let Err(err) = &res {
                     tracing::error!(
-                        "distribute audio sh frame data to {} failed: {:?}",
+                        "distribute cached gop frame data to {} failed: {:?}",
                         key,
                         err
                     );
@@ -485,7 +515,6 @@ impl StreamSource {
                 update_stat(&mut handler.stat, frame, res.is_err());
             }
 
-            // there must be some key frames
             handler.stat.first_key_frame_sent = true;
         }
         Ok(())

@@ -1,4 +1,5 @@
 use axum::routing::{delete, get, options, post};
+use observability::ObservabilityHub;
 use server_utils::service_bus::ServiceBus;
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
@@ -10,6 +11,7 @@ pub struct HttpServerContext {
     pub config: HttpServerConfig,
     pub stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     pub service_bus: ServiceBus,
+    pub observability: ObservabilityHub,
 }
 
 pub struct HttpServer {
@@ -27,13 +29,54 @@ impl HttpServer {
                 config,
                 stream_center_event_sender,
                 service_bus,
+                observability: ObservabilityHub::noop(),
             },
         }
+    }
+
+    pub fn with_observability(mut self, observability: ObservabilityHub) -> Self {
+        self.context.observability = observability;
+        self
     }
 
     pub fn build_router(context: HttpServerContext) -> axum::Router {
         axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
+            .route(
+                "/metrics",
+                get(routes::observability::serve_prometheus)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/overview",
+                get(routes::observability::serve_overview)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/streams",
+                get(routes::observability::list_streams)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/streams/{app}/{stream}",
+                get(routes::observability::get_stream)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/sessions",
+                get(routes::observability::list_sessions)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/sessions/{session_id}",
+                get(routes::observability::get_session)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/events",
+                get(routes::observability::list_events)
+                    .options(routes::observability::cors_preflight),
+            )
             .route(
                 "/live_stream/v1/{app}/{stream}",
                 get(routes::httpflv::serve),
