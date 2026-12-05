@@ -33,6 +33,7 @@ members = [
     "servers/*",
     "unifiedio",
     "utils",
+    "observability",
     "streamcenter",
     "debug_tools",
     "yam_server",
@@ -87,6 +88,11 @@ p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 aes = "0.9.4"
 aes-gcm = "0.11.1"
 ctr = "0.10.1"
+arc-swap = "1.7"
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.16", default-features = false }
+hdrhistogram = { version = "7.5", default-features = false }
+schemars = "0.8"
 
 codec-aac = { path = "codec/aac" }
 codec-bitstream = { path = "codec/bitstream" }
