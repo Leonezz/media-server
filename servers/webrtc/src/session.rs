@@ -36,11 +36,12 @@ use tokio::{
 };
 use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo};
 use uuid::Uuid;
+use webrtc_formats::sdp_extension::rfc8122::SetupRole;
 
 use crate::{
     demux::{DemuxKind, demux_packet},
     dtls::DtlsSession,
-    errors::WebRtcServerResult,
+    errors::{WebRtcServerError, WebRtcServerResult},
     ice::IceLiteAgent,
     negotiate::{NegotiatedSession, SessionRole},
     obs::WebRtcSessionObs,
@@ -112,6 +113,8 @@ pub struct WebRtcSession {
     video_packetizer: Option<RtpH264PacketPacketizer>,
     audio_packetizer: Option<RtpOpusPacketizer>,
     srtp_ready_notified: bool,
+    dtls_fingerprint_verified: bool,
+    closed: bool,
     last_rtcp_report: Instant,
     obs: WebRtcSessionObs,
 }
@@ -132,7 +135,10 @@ impl WebRtcSession {
         idle_timeout: Duration,
         obs: WebRtcSessionObs,
     ) -> WebRtcServerResult<Self> {
-        let dtls = DtlsSession::new_server(cert)?;
+        let dtls = match negotiated.dtls_setup {
+            SetupRole::Active => DtlsSession::new_client(cert)?,
+            _ => DtlsSession::new_server(cert)?,
+        };
         let role = negotiated.role;
 
         let mut mux_engine = RtpMuxedEngine::new();
@@ -223,6 +229,8 @@ impl WebRtcSession {
             video_packetizer,
             audio_packetizer,
             srtp_ready_notified: false,
+            dtls_fingerprint_verified: false,
+            closed: false,
             last_rtcp_report: Instant::now(),
             obs,
         })
@@ -330,6 +338,10 @@ impl WebRtcSession {
                     }
                 }
             }
+
+            if self.closed {
+                break;
+            }
         }
 
         self.cleanup().await;
@@ -356,6 +368,12 @@ impl WebRtcSession {
                         session_id: self.session_id.clone(),
                         peer_addr,
                     });
+                    // When server acts as DTLS client (a=setup:active), initiate ClientHello
+                    // immediately once the peer address is bound via ICE.
+                    if prev_addr.is_none() && !self.dtls.is_server() && !self.dtls.is_connected() {
+                        let poll = self.dtls.handle_timeout(Instant::now())?;
+                        self.process_dtls_poll(poll, peer_addr).await?;
+                    }
                 }
             }
             DemuxKind::Dtls => {
@@ -379,10 +397,34 @@ impl WebRtcSession {
         poll: crate::dtls::DtlsPollResult,
         peer_addr: SocketAddr,
     ) -> WebRtcServerResult<()> {
+        if let Some(ref peer_fp) = poll.peer_fingerprint {
+            self.verify_peer_fingerprint(peer_fp)?;
+        }
         for out in poll.outgoing_packets {
             let _ = self.udp_socket.send_to(&out, peer_addr).await;
         }
+        if poll.closed {
+            tracing::info!(
+                session_id = %self.session_id,
+                "DTLS close_notify received, terminating session"
+            );
+            self.obs.on_dtls_closed();
+            self.obs.close_reason = "dtls_close_notify";
+            self.closed = true;
+            return Ok(());
+        }
         if let Some((km, profile)) = poll.srtp_keys {
+            if !self.dtls_fingerprint_verified {
+                tracing::error!(
+                    session_id = %self.session_id,
+                    "DTLS-SRTP keying material exported without verified peer certificate fingerprint, aborting session"
+                );
+                self.obs.close_reason = "dtls_fingerprint_mismatch";
+                self.closed = true;
+                return Err(WebRtcServerError::Dtls(
+                    "peer certificate fingerprint not verified".into(),
+                ));
+            }
             self.obs.on_dtls_connected(
                 profile,
                 self.dtls.peer_fingerprint(),
@@ -391,10 +433,13 @@ impl WebRtcSession {
             tracing::info!(
                 session_id = %self.session_id,
                 profile = %profile,
+                is_dtls_server = self.dtls.is_server(),
                 "DTLS-SRTP keying material exported"
             );
             self.srtp = Some(SrtpContextPair::from_dtls_keying_material(
-                &km, profile, true,
+                &km,
+                profile,
+                self.dtls.is_server(),
             )?);
             if self.role == SessionRole::WhepPlay && !self.srtp_ready_notified {
                 self.srtp_ready_notified = true;
@@ -403,10 +448,48 @@ impl WebRtcSession {
                 }
             }
         }
-        if poll.closed {
-            self.obs.on_dtls_closed();
-        }
         Ok(())
+    }
+
+    /// Verify DTLS peer certificate SHA-256 fingerprint against SDP `a=fingerprint` (RFC 8122 §5).
+    fn verify_peer_fingerprint(&mut self, actual_fp: &str) -> WebRtcServerResult<()> {
+        match self.negotiated.remote_fingerprint.as_deref() {
+            Some(expected) if expected.eq_ignore_ascii_case(actual_fp) => {
+                self.dtls_fingerprint_verified = true;
+                tracing::debug!(
+                    session_id = %self.session_id,
+                    fingerprint = %actual_fp,
+                    "DTLS peer certificate fingerprint verified"
+                );
+                Ok(())
+            }
+            Some(expected) => {
+                tracing::error!(
+                    session_id = %self.session_id,
+                    expected = %expected,
+                    actual = %actual_fp,
+                    "DTLS peer certificate fingerprint mismatch, aborting session"
+                );
+                self.obs.close_reason = "dtls_fingerprint_mismatch";
+                self.closed = true;
+                Err(WebRtcServerError::Dtls(format!(
+                    "DTLS peer fingerprint mismatch: expected {}, got {}",
+                    expected, actual_fp
+                )))
+            }
+            None => {
+                tracing::error!(
+                    session_id = %self.session_id,
+                    actual = %actual_fp,
+                    "SDP offer missing a=fingerprint, cannot verify DTLS peer certificate"
+                );
+                self.obs.close_reason = "dtls_fingerprint_missing";
+                self.closed = true;
+                Err(WebRtcServerError::Dtls(
+                    "missing expected remote fingerprint in SDP offer".into(),
+                ))
+            }
+        }
     }
 
     async fn on_tick(&mut self) -> WebRtcServerResult<()> {
@@ -820,5 +903,219 @@ impl WebRtcSession {
             local_ufrag: self.ice.local_ufrag.clone(),
             peer_addr: self.ice.peer_addr,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cert::ServerCertificate, dtls::DtlsPollResult};
+
+    async fn build_test_session(
+        server_cert: &ServerCertificate,
+        remote_fingerprint: Option<String>,
+        dtls_setup: SetupRole,
+    ) -> (
+        WebRtcSession,
+        Arc<UdpSocket>,
+        SocketAddr,
+        mpsc::Sender<SessionCommand>,
+        mpsc::UnboundedReceiver<SessionNotify>,
+    ) {
+        let server_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let ice = IceLiteAgent::new("remoteUfrag".into(), "remotePassword1234567890".into());
+        let negotiated = NegotiatedSession {
+            role: SessionRole::WhipPublish,
+            remote_ufrag: "remoteUfrag".into(),
+            remote_pwd: "remotePassword1234567890".into(),
+            remote_fingerprint,
+            dtls_setup,
+            video: None,
+            audio: None,
+            answer_sdp: String::new(),
+        };
+
+        let (sc_tx, _sc_rx) = mpsc::unbounded_channel();
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (frame_tx, _frame_rx) = mpsc::channel(8);
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
+
+        let (hub, _layer) =
+            observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+        let obs = WebRtcSessionObs::register(
+            &hub,
+            "test-session".into(),
+            "live/test".into(),
+            ice.local_ufrag.clone(),
+            &negotiated,
+            &[],
+            0,
+        );
+
+        let session = WebRtcSession::new(
+            "test-session".into(),
+            StreamIdentifier {
+                app: "live".into(),
+                stream_name: "test".into(),
+            },
+            ice,
+            server_cert.dtls_cert.clone(),
+            negotiated,
+            server_sock,
+            sc_tx,
+            notify_tx,
+            cmd_rx,
+            StreamHandle::Publish(PublishResponse {
+                frame_sender: frame_tx,
+                control_receiver: ctrl_rx,
+            }),
+            Duration::from_secs(5),
+            obs,
+        )
+        .unwrap();
+
+        (session, peer_sock, peer_addr, cmd_tx, notify_rx)
+    }
+
+    #[tokio::test]
+    async fn test_dtls_fingerprint_mismatch_aborts_session() {
+        let server_cert = ServerCertificate::generate().unwrap();
+        let client_cert = ServerCertificate::generate().unwrap();
+        let wrong_cert = ServerCertificate::generate().unwrap();
+
+        // Expect wrong_cert's fingerprint, but peer presents client_cert
+        let (mut session, _peer_sock, peer_addr, _cmd_tx, _notify_rx) = build_test_session(
+            &server_cert,
+            Some(wrong_cert.sha256_fingerprint.clone()),
+            SetupRole::Passive,
+        )
+        .await;
+
+        let mut peer_dtls = DtlsSession::new_client(client_cert.dtls_cert.clone()).unwrap();
+        let mut to_server = peer_dtls
+            .handle_timeout(Instant::now())
+            .unwrap()
+            .outgoing_packets;
+        let mut to_client = Vec::new();
+        let mut mismatch_err = None;
+
+        'handshake: for _ in 0..16 {
+            for pkt in to_server.drain(..) {
+                let poll = session.dtls.handle_packet(&pkt).unwrap();
+                let out = poll.outgoing_packets.clone();
+                if let Err(err) = session.process_dtls_poll(poll, peer_addr).await {
+                    mismatch_err = Some(err);
+                    break 'handshake;
+                }
+                to_client.extend(out);
+            }
+            for pkt in to_client.drain(..) {
+                let poll = peer_dtls.handle_packet(&pkt).unwrap();
+                to_server.extend(poll.outgoing_packets);
+            }
+        }
+
+        assert!(
+            mismatch_err.is_some(),
+            "expected DTLS fingerprint mismatch error"
+        );
+        assert!(session.closed, "session must be marked closed on mismatch");
+        assert!(
+            session.srtp.is_none(),
+            "SRTP keys must not be installed on fingerprint mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dtls_close_notify_terminates_session() {
+        let server_cert = ServerCertificate::generate().unwrap();
+        let (mut session, _peer_sock, peer_addr, _cmd_tx, mut notify_rx) =
+            build_test_session(&server_cert, None, SetupRole::Passive).await;
+
+        let poll = DtlsPollResult {
+            closed: true,
+            ..Default::default()
+        };
+        session.process_dtls_poll(poll, peer_addr).await.unwrap();
+        assert!(session.closed);
+
+        // Verify `run()` exits immediately and sends `SessionNotify::Closed`
+        let handle = tokio::spawn(session.run());
+        let notify = time::timeout(Duration::from_secs(1), notify_rx.recv())
+            .await
+            .expect("notify timeout")
+            .expect("notify channel closed");
+        assert!(matches!(notify, SessionNotify::Closed { .. }));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_dtls_active_role_for_passive_offer() {
+        let server_cert = ServerCertificate::generate().unwrap();
+        let peer_cert = ServerCertificate::generate().unwrap();
+
+        // Offer had a=setup:passive -> negotiated.dtls_setup == SetupRole::Active (server is DTLS client)
+        let (mut session, _peer_sock, peer_addr, _cmd_tx, _notify_rx) = build_test_session(
+            &server_cert,
+            Some(peer_cert.sha256_fingerprint.clone()),
+            SetupRole::Active,
+        )
+        .await;
+        assert!(!session.dtls.is_server());
+
+        let mut peer_dtls = DtlsSession::new_server(peer_cert.dtls_cert.clone()).unwrap();
+        let mut peer_keys = None;
+
+        // Trigger initial ClientHello from active server session
+        let init_poll = session.dtls.handle_timeout(Instant::now()).unwrap();
+        let mut to_peer = init_poll.outgoing_packets.clone();
+        session
+            .process_dtls_poll(init_poll, peer_addr)
+            .await
+            .unwrap();
+
+        let mut to_session = Vec::new();
+        for _ in 0..16 {
+            for pkt in to_peer.drain(..) {
+                let poll = peer_dtls.handle_packet(&pkt).unwrap();
+                if let Some(k) = poll.srtp_keys {
+                    peer_keys = Some(k);
+                }
+                to_session.extend(poll.outgoing_packets);
+            }
+            for pkt in to_session.drain(..) {
+                let poll = session.dtls.handle_packet(&pkt).unwrap();
+                let out = poll.outgoing_packets.clone();
+                session.process_dtls_poll(poll, peer_addr).await.unwrap();
+                to_peer.extend(out);
+            }
+            if session.srtp.is_some() && peer_keys.is_some() {
+                break;
+            }
+        }
+
+        assert!(session.dtls_fingerprint_verified);
+        assert!(!session.closed);
+        assert!(session.srtp.is_some());
+
+        // Verify SRTP key direction matches: peer (DTLS server) encrypts -> session (DTLS client) decrypts
+        let (km, profile) = peer_keys.expect("peer exported SRTP keys");
+        let mut peer_srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
+        let sample_rtp = vec![
+            0x80, 96, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44, 0xde, 0xad,
+        ];
+        let protected = peer_srtp.outbound.protect_rtp(&sample_rtp).unwrap();
+        let decrypted = session
+            .srtp
+            .as_mut()
+            .unwrap()
+            .inbound
+            .unprotect_rtp(&protected)
+            .unwrap();
+        assert_eq!(decrypted, sample_rtp);
     }
 }

@@ -112,31 +112,86 @@ fn derive_key(master_key: &[u8], master_salt: &[u8], label: u8, out_len: usize) 
     out
 }
 
-/// Per-SSRC rollover counter (ROC) & highest sequence number tracker (RFC 3711 §3.3.1).
+/// 64-bit sliding replay protection window (RFC 3711 §3.3.2 & §3.4).
+#[derive(Debug, Default, Clone)]
+struct ReplayWindow {
+    initialized: bool,
+    max_index: u64,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    /// Returns `true` if `index` is not a duplicate and not older than the 64-packet window.
+    fn check(&self, index: u64) -> bool {
+        if !self.initialized || index > self.max_index {
+            return true;
+        }
+        let diff = self.max_index - index;
+        if diff >= 64 {
+            return false;
+        }
+        (self.bitmap & (1u64 << diff)) == 0
+    }
+
+    /// Record `index` as received.
+    ///
+    /// MUST only be called after cryptographic authentication succeeds (RFC 3711 §3.3.2).
+    fn update(&mut self, index: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_index = index;
+            self.bitmap = 1u64;
+            return;
+        }
+        if index > self.max_index {
+            let shift = index - self.max_index;
+            if shift >= 64 {
+                self.bitmap = 1u64;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1u64;
+            }
+            self.max_index = index;
+        } else {
+            let diff = self.max_index - index;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
+            }
+        }
+    }
+}
+
+#[inline]
+fn srtp_packet_index(roc: u32, seq: u16) -> u64 {
+    ((roc as u64) << 16) | (seq as u64)
+}
+
+/// Per-SSRC rollover counter (ROC), highest sequence number, and replay window (RFC 3711 §3.3.1 & §3.3.2).
 #[derive(Debug, Default)]
 struct SsrcState {
     initialized: bool,
     roc: u32,
     s_l: u16,
+    replay: ReplayWindow,
 }
 
 impl SsrcState {
     /// Estimate ROC for an incoming/outgoing RTP sequence number `seq`.
-    fn estimate_roc(&self, seq: u16) -> u32 {
+    /// Returns `None` if estimating ROC would underflow below 0 or overflow `u32::MAX`.
+    fn estimate_roc(&self, seq: u16) -> Option<u32> {
         if !self.initialized {
-            return 0;
+            return Some(0);
         }
         let s_l = self.s_l;
         if s_l < 32768 {
-            if seq.wrapping_sub(s_l) > 32768 {
-                self.roc.wrapping_sub(1)
+            if seq > s_l + 32768 {
+                self.roc.checked_sub(1)
             } else {
-                self.roc
+                Some(self.roc)
             }
-        } else if s_l.wrapping_sub(32768) > seq {
-            self.roc.wrapping_add(1)
+        } else if s_l - 32768 > seq {
+            self.roc.checked_add(1)
         } else {
-            self.roc
+            Some(self.roc)
         }
     }
 
@@ -147,8 +202,8 @@ impl SsrcState {
             self.roc = roc;
             return;
         }
-        let old_idx = ((self.roc as u64) << 16) | (self.s_l as u64);
-        let new_idx = ((roc as u64) << 16) | (seq as u64);
+        let old_idx = srtp_packet_index(self.roc, self.s_l);
+        let new_idx = srtp_packet_index(roc, seq);
         if new_idx > old_idx {
             self.roc = roc;
             self.s_l = seq;
@@ -166,6 +221,7 @@ pub struct SrtpContext {
     srtcp_auth_key: Vec<u8>,
     srtcp_salt: Vec<u8>,
     ssrc_states: HashMap<u32, SsrcState>,
+    srtcp_replay: HashMap<u32, ReplayWindow>,
     srtcp_index: u32,
 }
 
@@ -205,6 +261,7 @@ impl SrtpContext {
             srtcp_auth_key,
             srtcp_salt,
             ssrc_states: HashMap::new(),
+            srtcp_replay: HashMap::new(),
             srtcp_index: 0,
         })
     }
@@ -216,7 +273,7 @@ impl SrtpContext {
         let ssrc = BigEndian::read_u32(&rtp[8..12]);
 
         let state = self.ssrc_states.entry(ssrc).or_default();
-        let roc = state.estimate_roc(seq);
+        let roc = state.estimate_roc(seq).unwrap_or(state.roc);
         state.update(seq, roc);
 
         match self.profile {
@@ -256,8 +313,17 @@ impl SrtpContext {
         let seq = BigEndian::read_u16(&srtp[2..4]);
         let ssrc = BigEndian::read_u32(&srtp[8..12]);
 
-        let state = self.ssrc_states.entry(ssrc).or_default();
-        let roc = state.estimate_roc(seq);
+        let (roc, index) = {
+            let state = self.ssrc_states.entry(ssrc).or_default();
+            let roc = state.estimate_roc(seq).ok_or_else(|| {
+                WebRtcServerError::Srtp("SRTP sequence number out of ROC range".into())
+            })?;
+            let index = srtp_packet_index(roc, seq);
+            if !state.replay.check(index) {
+                return Err(WebRtcServerError::Srtp("SRTP replay detected".into()));
+            }
+            (roc, index)
+        };
 
         let plaintext = match self.profile {
             SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => {
@@ -305,7 +371,9 @@ impl SrtpContext {
             _ => return Err(WebRtcServerError::Srtp("unsupported SRTP profile".into())),
         };
 
-        self.ssrc_states.entry(ssrc).or_default().update(seq, roc);
+        let state = self.ssrc_states.entry(ssrc).or_default();
+        state.update(seq, roc);
+        state.replay.update(index);
         Ok(plaintext)
     }
 
@@ -372,11 +440,17 @@ impl SrtpContext {
                 let encrypted = (e_and_index & SRTCP_E_FLAG) != 0;
                 let index = e_and_index & 0x7FFF_FFFF;
 
+                if let Some(window) = self.srtcp_replay.get(&ssrc)
+                    && !window.check(index as u64)
+                {
+                    return Err(WebRtcServerError::Srtp("SRTCP replay detected".into()));
+                }
+
                 let tag_start = idx_start - GCM_TAG_LEN;
                 let tag = &srtcp[tag_start..idx_start];
                 let nonce = build_gcm_srtcp_nonce(&self.srtcp_salt, ssrc, index);
 
-                if encrypted {
+                let plaintext = if encrypted {
                     let mut aad = [0u8; 12];
                     aad[..8].copy_from_slice(&srtcp[..8]);
                     aad[8..12].copy_from_slice(e_and_index_bytes);
@@ -385,15 +459,21 @@ impl SrtpContext {
                     let mut out = Vec::with_capacity(8 + body.len());
                     out.extend_from_slice(&srtcp[..8]);
                     out.extend_from_slice(&body);
-                    Ok(out)
+                    out
                 } else {
                     let mut aad = Vec::with_capacity(tag_start + 4);
                     aad.extend_from_slice(&srtcp[..tag_start]);
                     aad.extend_from_slice(e_and_index_bytes);
                     let mut empty = Vec::new();
                     gcm_decrypt(&self.srtcp_enc_key, &nonce, &aad, &mut empty, tag)?;
-                    Ok(srtcp[..tag_start].to_vec())
-                }
+                    srtcp[..tag_start].to_vec()
+                };
+
+                self.srtcp_replay
+                    .entry(ssrc)
+                    .or_default()
+                    .update(index as u64);
+                Ok(plaintext)
             }
             SrtpProfile::AES128_CM_SHA1_80 => {
                 if srtcp.len() < 8 + 4 + SHA1_80_TAG_LEN {
@@ -402,6 +482,17 @@ impl SrtpContext {
                     ));
                 }
                 let tag_start = srtcp.len() - SHA1_80_TAG_LEN;
+                let idx_start = tag_start - 4;
+                let e_and_index = BigEndian::read_u32(&srtcp[idx_start..tag_start]);
+                let encrypted = (e_and_index & SRTCP_E_FLAG) != 0;
+                let index = e_and_index & 0x7FFF_FFFF;
+
+                if let Some(window) = self.srtcp_replay.get(&ssrc)
+                    && !window.check(index as u64)
+                {
+                    return Err(WebRtcServerError::Srtp("SRTCP replay detected".into()));
+                }
+
                 let auth_part = &srtcp[..tag_start];
                 let expected_tag = &srtcp[tag_start..];
 
@@ -412,11 +503,6 @@ impl SrtpContext {
                     ));
                 }
 
-                let idx_start = tag_start - 4;
-                let e_and_index = BigEndian::read_u32(&srtcp[idx_start..tag_start]);
-                let encrypted = (e_and_index & SRTCP_E_FLAG) != 0;
-                let index = e_and_index & 0x7FFF_FFFF;
-
                 let mut out = srtcp[..idx_start].to_vec();
                 if encrypted {
                     let iv = build_ctr_srtcp_iv(&self.srtcp_salt, ssrc, index);
@@ -424,6 +510,11 @@ impl SrtpContext {
                         .expect("valid key/iv");
                     cipher.apply_keystream(&mut out[8..]);
                 }
+
+                self.srtcp_replay
+                    .entry(ssrc)
+                    .or_default()
+                    .update(index as u64);
                 Ok(out)
             }
             _ => Err(WebRtcServerError::Srtp("unsupported SRTP profile".into())),
@@ -645,6 +736,178 @@ mod tests {
             let mut tampered_rtcp = srtcp.clone();
             tampered_rtcp[9] ^= 0x80;
             assert!(client.inbound.unprotect_rtcp(&tampered_rtcp).is_err());
+        }
+    }
+
+    #[test]
+    fn test_replay_window_sliding_bitmap() {
+        let mut w = ReplayWindow::default();
+        assert!(w.check(0));
+        w.update(0);
+        assert!(!w.check(0));
+
+        // Advance to 63; index 0 is at diff == 63 (still in window, already seen)
+        assert!(w.check(63));
+        w.update(63);
+        assert!(!w.check(0));
+        assert!(w.check(1)); // diff == 62, unseen
+        w.update(1);
+        assert!(!w.check(1));
+
+        // Advance to 64; index 0 is now at diff == 64 (outside window)
+        assert!(w.check(64));
+        w.update(64);
+        assert!(!w.check(0));
+        assert!(!w.check(1)); // diff == 63, already seen
+        assert!(w.check(2)); // diff == 62, unseen
+
+        // Large jump >= 64 resets bitmap
+        assert!(w.check(200));
+        w.update(200);
+        assert!(!w.check(200));
+        assert!(w.check(137)); // diff == 63
+        assert!(!w.check(136)); // diff == 64
+    }
+
+    #[test]
+    fn test_srtp_replay_protection_all_profiles() {
+        for profile in [
+            SrtpProfile::AEAD_AES_128_GCM,
+            SrtpProfile::AEAD_AES_256_GCM,
+            SrtpProfile::AES128_CM_SHA1_80,
+        ] {
+            let km: Vec<u8> = (0..profile.keying_material_len())
+                .map(|i| (i as u8).wrapping_mul(19).wrapping_add(7))
+                .collect();
+
+            let mut client =
+                SrtpContextPair::from_dtls_keying_material(&km, profile, false).unwrap();
+            let mut server =
+                SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
+
+            // Protect packets seq 10..=80
+            let packets: Vec<(u16, Vec<u8>, Vec<u8>)> = (10u16..=80)
+                .map(|seq| {
+                    let rtp = sample_rtp(seq);
+                    let srtp = client.outbound.protect_rtp(&rtp).unwrap();
+                    (seq, rtp, srtp)
+                })
+                .collect();
+
+            // Deliver seq 10, then replay seq 10 -> must fail
+            assert_eq!(
+                server.inbound.unprotect_rtp(&packets[0].2).unwrap(),
+                packets[0].1
+            );
+            assert!(server.inbound.unprotect_rtp(&packets[0].2).is_err());
+
+            // Deliver seq 15 (skip 11..14), then deliver out-of-order seq 12 -> must succeed
+            assert_eq!(
+                server.inbound.unprotect_rtp(&packets[5].2).unwrap(),
+                packets[5].1
+            );
+            assert_eq!(
+                server.inbound.unprotect_rtp(&packets[2].2).unwrap(),
+                packets[2].1
+            );
+            // Replay out-of-order seq 12 -> must fail
+            assert!(server.inbound.unprotect_rtp(&packets[2].2).is_err());
+
+            // Tampered packet at high seq (80) must fail auth and NOT advance replay window
+            let mut tampered_high = packets[70].2.clone();
+            let last = tampered_high.len() - 1;
+            tampered_high[last] ^= 0xFF;
+            assert!(server.inbound.unprotect_rtp(&tampered_high).is_err());
+
+            // seq 11 must still be accepted because tampered seq 80 did not advance window
+            assert_eq!(
+                server.inbound.unprotect_rtp(&packets[1].2).unwrap(),
+                packets[1].1
+            );
+
+            // Now deliver legitimate seq 80 -> seq 16 (diff == 64) must be rejected as too old,
+            // while seq 17 (diff == 63) is still accepted.
+            assert_eq!(
+                server.inbound.unprotect_rtp(&packets[70].2).unwrap(),
+                packets[70].1
+            );
+            assert!(server.inbound.unprotect_rtp(&packets[6].2).is_err()); // seq 16
+            assert_eq!(
+                server.inbound.unprotect_rtp(&packets[7].2).unwrap(),
+                packets[7].1
+            ); // seq 17
+        }
+    }
+
+    #[test]
+    fn test_srtp_replay_across_roc_rollover() {
+        let profile = SrtpProfile::AEAD_AES_128_GCM;
+        let km: Vec<u8> = (0..profile.keying_material_len())
+            .map(|i| (i as u8).wrapping_mul(13).wrapping_add(3))
+            .collect();
+        let mut client = SrtpContextPair::from_dtls_keying_material(&km, profile, false).unwrap();
+        let mut server = SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
+
+        let p_65534 = client.outbound.protect_rtp(&sample_rtp(65534)).unwrap();
+        let p_65535 = client.outbound.protect_rtp(&sample_rtp(65535)).unwrap();
+        let p_0 = client.outbound.protect_rtp(&sample_rtp(0)).unwrap();
+        let p_1 = client.outbound.protect_rtp(&sample_rtp(1)).unwrap();
+
+        assert!(server.inbound.unprotect_rtp(&p_65534).is_ok());
+        // Skip 65535, jump to 1 (ROC=1)
+        assert!(server.inbound.unprotect_rtp(&p_1).is_ok());
+        // Out-of-order 65535 (ROC=0) and 0 (ROC=1) must succeed
+        assert!(server.inbound.unprotect_rtp(&p_65535).is_ok());
+        assert!(server.inbound.unprotect_rtp(&p_0).is_ok());
+        // Replaying any of them must fail
+        assert!(server.inbound.unprotect_rtp(&p_65535).is_err());
+        assert!(server.inbound.unprotect_rtp(&p_0).is_err());
+        assert!(server.inbound.unprotect_rtp(&p_1).is_err());
+    }
+
+    #[test]
+    fn test_srtcp_replay_protection_all_profiles() {
+        for profile in [
+            SrtpProfile::AEAD_AES_128_GCM,
+            SrtpProfile::AEAD_AES_256_GCM,
+            SrtpProfile::AES128_CM_SHA1_80,
+        ] {
+            let km: Vec<u8> = (0..profile.keying_material_len())
+                .map(|i| (i as u8).wrapping_mul(29).wrapping_add(5))
+                .collect();
+
+            let mut server =
+                SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
+            let mut client =
+                SrtpContextPair::from_dtls_keying_material(&km, profile, false).unwrap();
+
+            let rtcp = sample_rtcp();
+            let srtcp_pkts: Vec<Vec<u8>> = (0..70)
+                .map(|_| server.outbound.protect_rtcp(&rtcp).unwrap())
+                .collect();
+
+            // Index 0 succeeds, replay fails
+            assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[0]).unwrap(), rtcp);
+            assert!(client.inbound.unprotect_rtcp(&srtcp_pkts[0]).is_err());
+
+            // Out-of-order: accept index 5, then index 3, then reject replay of index 3
+            assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[5]).unwrap(), rtcp);
+            assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[3]).unwrap(), rtcp);
+            assert!(client.inbound.unprotect_rtcp(&srtcp_pkts[3]).is_err());
+
+            // Tampered index 69 fails auth and does NOT advance window
+            let mut tampered = srtcp_pkts[69].clone();
+            tampered[9] ^= 0xFF;
+            assert!(client.inbound.unprotect_rtcp(&tampered).is_err());
+            assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[2]).unwrap(), rtcp);
+
+            // Legitimate index 69 advances window -> index 5 (diff == 64) rejected, index 6 (diff == 63) accepted
+            assert_eq!(
+                client.inbound.unprotect_rtcp(&srtcp_pkts[69]).unwrap(),
+                rtcp
+            );
+            assert!(client.inbound.unprotect_rtcp(&srtcp_pkts[5]).is_err());
+            assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[6]).unwrap(), rtcp);
         }
     }
 }

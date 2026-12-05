@@ -56,7 +56,8 @@ impl DtlsSession {
         })
     }
 
-    /// Create a DTLS 1.2 client session (`a=setup:active`), used for loopback integration testing.
+    /// Create a DTLS 1.2 client session (`a=setup:active`), used when the Offer specifies
+    /// `a=setup:passive` (RFC 8122 §4) as well as for loopback integration testing.
     pub fn new_client(cert: DtlsCertificate) -> WebRtcServerResult<Self> {
         let config = Arc::new(
             Config::builder()
