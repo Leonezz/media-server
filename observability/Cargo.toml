@@ -1,0 +1,45 @@
+[package]
+name = "observability"
+description = "Protocol-agnostic observability, sliding-window meters, runtime introspection, and event timeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = ["enabled", "prometheus"]
+
+# Master switch: when disabled (--no-default-features), all primitives and macros
+# compile down to zero-sized no-ops so business crates need zero #[cfg] attributes.
+enabled = [
+    "dep:arc-swap",
+    "dep:metrics",
+    "dep:tracing-subscriber",
+    "dep:tokio",
+]
+
+# Built-in Prometheus exposition via metrics-exporter-prometheus
+prometheus = ["enabled", "dep:metrics-exporter-prometheus"]
+
+# Full HDR Histogram p50/p95/p99 latency percentiles
+histograms = ["enabled", "dep:hdrhistogram"]
+
+# Optional JSON Schema reflection for Snapshot types
+json-schema = ["enabled", "dep:schemars"]
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+arc-swap = { workspace = true, optional = true }
+metrics = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, features = ["registry", "std"], optional = true }
+tokio = { workspace = true, features = ["sync"], optional = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
+hdrhistogram = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
