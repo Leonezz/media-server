@@ -344,10 +344,17 @@ impl RtcpContext {
         rtp_timestamp: u32,
         current_timestamp: SystemTime,
     ) -> RtpSessionResult<RtcpSenderReport> {
+        let (pkt_count, byte_count) = self
+            .participants
+            .get(&self.ssrc)
+            .map(|p| (p.rtp_packets_sent() as u32, p.rtp_bytes_sent() as u32))
+            .unwrap_or((0, 0));
         rtp_formats::rtcp::sender_report::RtcpSenderReport::builder()
             .ssrc(self.ssrc)
             .ntp(current_timestamp.into())
-            .rtp_timestamp(rtp_timestamp) // TODO: replace with rtp timestamp
+            .rtp_timestamp(rtp_timestamp)
+            .sender_packet_count(pkt_count)
+            .sender_octet_count(byte_count)
             .report_blocks(self.generate_report_blocks(current_timestamp))
             .build()
             .map_err(RtpSessionError::RtpFormatError)

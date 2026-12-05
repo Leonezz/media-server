@@ -97,9 +97,9 @@ impl RtpObserver for RtpParticipant {
 
         self.update_sequence_number(packet.header.sequence_number);
         if self.rtp_packets_probation == 0 {
-            self.rtp_bytes_sent
-                .checked_add_signed(packet.get_packet_bytes_count().to_i64().unwrap())
-                .unwrap();
+            self.rtp_bytes_sent = self
+                .rtp_bytes_sent
+                .saturating_add(packet.get_packet_bytes_count() as u64);
 
             let r: i64 = timestamp
                 .duration_since(UNIX_EPOCH)
@@ -272,7 +272,7 @@ impl RtpParticipant {
         } else {
             // duplicate or reordered packet
         }
-        self.rtp_packets_sent.checked_add(1).unwrap();
+        self.rtp_packets_sent = self.rtp_packets_sent.saturating_add(1);
         true
     }
 
@@ -311,5 +311,38 @@ impl RtpParticipant {
 
     pub fn first_rtp_sent_timestamp_rtp(&self) -> Option<u32> {
         self.first_rtp_sent_timestamp_rtp
+    }
+
+    pub fn rtp_packets_sent(&self) -> u64 {
+        self.rtp_packets_sent
+    }
+
+    pub fn rtp_bytes_sent(&self) -> u64 {
+        self.rtp_bytes_sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    use tokio_util::bytes::Bytes;
+
+    #[test]
+    fn test_participant_packet_and_byte_counters() {
+        let mut p = RtpParticipant::new(0x1122_3344, Some("test".into()), 90_000);
+        let now = SystemTime::now();
+        for seq in 1..=5u16 {
+            let hdr = RtpHeaderBuilder::new()
+                .payload_type(96)
+                .sequence_number(seq)
+                .timestamp(seq as u32 * 3000)
+                .ssrc(0x1122_3344)
+                .build();
+            let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[1, 2, 3, 4]));
+            p.on_rtp_packet_sent(&pkt, now);
+        }
+        assert!(p.rtp_packets_sent() > 0);
+        assert!(p.rtp_bytes_sent() > 0);
     }
 }
