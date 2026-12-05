@@ -33,6 +33,7 @@ use crate::{
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     get_address_family,
+    obs::TurnAllocationObs,
     permission::{PERMISSION_LIFETIME, Permission},
 };
 
@@ -148,6 +149,7 @@ pub struct Allocation {
     authenticate_info: AuthenticateInfo,
     permissions: Arc<RwLock<HashMap<IpAddr, Permission>>>,
     channel_bindings: Arc<RwLock<HashMap<u16, ChannelBinding>>>,
+    obs: TurnAllocationObs,
 }
 pub const ALLOCATION_LIFETIME: Duration = Duration::from_mins(10);
 
@@ -184,7 +186,25 @@ impl Allocation {
             authenticate_info,
             permissions: Default::default(),
             channel_bindings: Default::default(),
+            obs: TurnAllocationObs::noop(),
         }
+    }
+
+    pub fn with_observability(mut self, obs: TurnAllocationObs) -> Self {
+        self.obs = obs;
+        self
+    }
+
+    pub fn five_tuple(&self) -> &FiveTuple {
+        &self.fivetuple
+    }
+
+    pub fn username(&self) -> &str {
+        self.authenticate_info.username()
+    }
+
+    pub async fn current_expiry(&self) -> Instant {
+        *self.time_to_expiry.read().await
     }
 
     pub fn builder() -> AllocationBuilder {
@@ -195,6 +215,7 @@ impl Allocation {
         self.relayed_address
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn relay_udp_endpoint_loop(
         time_to_expiry: Arc<RwLock<Instant>>,
         relayed_address: SocketAddr,
@@ -203,6 +224,7 @@ impl Allocation {
         permissions: Arc<RwLock<HashMap<IpAddr, Permission>>>,
         channel_bindings: Arc<RwLock<HashMap<u16, ChannelBinding>>>,
         allocation_event_tx: mpsc::Sender<AllocationEvent>,
+        obs: TurnAllocationObs,
     ) -> STUNSessionResult<()> {
         loop {
             if *time_to_expiry.read().await < Instant::now() {
@@ -233,9 +255,11 @@ impl Allocation {
                             tracing::debug!("relay message recved from peer: {}, relay addr: {}, len: {}", peer, relayed_address, len);
 
                             if !permissions.read().await.contains_key(&peer.ip()) {
+                                obs.on_unauthorized_peer(peer);
                                 tracing::warn!("no permission found for peer {}", peer);
                                 continue;
                             }
+                            obs.on_peer_to_client_bytes(len);
                             let channel;
                             {
                                 let guard = channel_bindings.read().await;
@@ -272,6 +296,7 @@ impl Allocation {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn setup_relay(
         relay_time_to_expiry: Arc<RwLock<Instant>>,
         relay_endpoint: tokio::net::UdpSocket,
@@ -281,6 +306,7 @@ impl Allocation {
         allocation_event_tx: mpsc::Sender<AllocationEvent>,
         permissions: Arc<RwLock<HashMap<IpAddr, Permission>>>,
         channel_bindings: Arc<RwLock<HashMap<u16, ChannelBinding>>>,
+        obs: TurnAllocationObs,
     ) -> TurnSessionResult<()> {
         let (relay_outgoing_message_tx, relay_outgoing_message_rx) = mpsc::channel(100);
         let mut relay_handles: HashMap<IpAddr, mpsc::Sender<(Vec<u8>, SocketAddr)>> =
@@ -291,6 +317,7 @@ impl Allocation {
         let channel_binding_for_relay_udp = channel_bindings.clone();
         let event_tx_for_relay_udp = allocation_event_tx.clone();
         let relay_time_to_expiry_for_udp = relay_time_to_expiry.clone();
+        let obs_for_udp = obs.clone();
         tokio::spawn(async move {
             let res = Self::relay_udp_endpoint_loop(
                 relay_time_to_expiry_for_udp,
@@ -300,6 +327,7 @@ impl Allocation {
                 permission_for_relay_udp,
                 channel_binding_for_relay_udp,
                 event_tx_for_relay_udp,
+                obs_for_udp,
             )
             .await;
             tracing::info!(
@@ -329,7 +357,8 @@ impl Allocation {
 
         tokio::spawn(async move {
             let res =
-                Self::process_relay_outgoing(outgoing_message, relay_handles, permissions).await;
+                Self::process_relay_outgoing(outgoing_message, relay_handles, permissions, obs)
+                    .await;
             tracing::info!("relay message sending loop stop, res: {:?}", res);
         });
         Ok(())
@@ -552,6 +581,7 @@ impl Allocation {
         mut outgoing_message: mpsc::Receiver<(IpAddr, Vec<u8>, SocketAddr)>,
         relay_handles: HashMap<IpAddr, mpsc::Sender<(Vec<u8>, SocketAddr)>>,
         permissions: Arc<RwLock<HashMap<IpAddr, Permission>>>,
+        obs: TurnAllocationObs,
     ) -> TurnSessionResult<()> {
         while let Some((local, message, peer)) = outgoing_message.recv().await {
             tracing::debug!(
@@ -566,6 +596,7 @@ impl Allocation {
             }
 
             if !permissions.read().await.contains_key(&peer.ip()) {
+                obs.on_unauthorized_peer(peer);
                 tracing::warn!("no permission found for peer {}", peer);
                 continue;
             }
@@ -608,32 +639,51 @@ impl Allocation {
             allocation_event_tx.clone(),
             self.permissions.clone(),
             self.channel_bindings.clone(),
+            self.obs.clone(),
         )?;
         let permissions = self.permissions.clone();
+        let channel_bindings_for_perm_obs = self.channel_bindings.clone();
+        let obs_for_perm = self.obs.clone();
         let stop_for_permission = stop.clone();
         tokio::spawn(async move {
             loop {
                 if stop_for_permission.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                permissions
-                    .write()
-                    .await
-                    .retain(|_, value| !value.expired());
+                let pruned = {
+                    let mut guard = permissions.write().await;
+                    let before = guard.len();
+                    guard.retain(|_, value| !value.expired());
+                    guard.len() != before
+                };
+                if pruned {
+                    let perms = permissions.read().await;
+                    let chans = channel_bindings_for_perm_obs.read().await;
+                    obs_for_perm.on_sub_tables_pruned(&perms, &chans);
+                }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
         let channl_bindings_for_refresh = self.channel_bindings.clone();
+        let permissions_for_chan_obs = self.permissions.clone();
+        let obs_for_chan = self.obs.clone();
         let stop_for_channel_binding = stop.clone();
         tokio::spawn(async move {
             loop {
                 if stop_for_channel_binding.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                channl_bindings_for_refresh
-                    .write()
-                    .await
-                    .retain(|_, value| !value.expired());
+                let pruned = {
+                    let mut guard = channl_bindings_for_refresh.write().await;
+                    let before = guard.len();
+                    guard.retain(|_, value| !value.expired());
+                    guard.len() != before
+                };
+                if pruned {
+                    let perms = permissions_for_chan_obs.read().await;
+                    let chans = channl_bindings_for_refresh.read().await;
+                    obs_for_chan.on_sub_tables_pruned(&perms, &chans);
+                }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
@@ -655,9 +705,11 @@ impl Allocation {
                         } => {
                             Self::process_create_permission(
                                 &self.permissions,
+                                &self.channel_bindings,
                                 peer_ips,
                                 result_tx,
                                 &self.relayed_address,
+                                &self.obs,
                             )
                             .await?;
                         }
@@ -672,6 +724,7 @@ impl Allocation {
                                 channel_number,
                                 peer_addr,
                                 result_tx,
+                                &self.obs,
                             )
                             .await?;
                         }
@@ -680,6 +733,7 @@ impl Allocation {
                             data,
                             require_no_fragment,
                         } => {
+                            self.obs.on_client_send_bytes(data.len());
                             Self::process_send(
                                 peer_addr,
                                 data,
@@ -690,6 +744,8 @@ impl Allocation {
                             .await?;
                         }
                         AllocationCommond::ChannelData(data) => {
+                            self.obs
+                                .on_client_channel_bytes(data.application_data.len());
                             Self::process_channel_data(
                                 &self.channel_bindings,
                                 data,
@@ -703,8 +759,13 @@ impl Allocation {
                             address_family: _,
                             result_tx,
                         } => {
-                            Self::process_refresh(&self.time_to_expiry, lifetime, result_tx)
-                                .await?;
+                            Self::process_refresh(
+                                &self.time_to_expiry,
+                                lifetime,
+                                result_tx,
+                                &self.obs,
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -725,6 +786,7 @@ impl Allocation {
         time_to_expiry: &Arc<RwLock<Instant>>,
         lifetime: Option<Duration>,
         result_tx: oneshot::Sender<TurnSessionResult<Duration>>,
+        obs: &TurnAllocationObs,
     ) -> TurnSessionResult<()> {
         let lifetime = lifetime.unwrap_or(ALLOCATION_LIFETIME);
         let lifetime = if lifetime.is_zero() {
@@ -734,6 +796,7 @@ impl Allocation {
         };
         let instant = Instant::now().checked_add(lifetime).unwrap();
         *time_to_expiry.write().await = instant;
+        obs.on_refreshed(instant, lifetime);
         result_tx.send(Ok(lifetime)).map_err(|err| {
             std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -813,6 +876,7 @@ impl Allocation {
         channel_number: u16,
         peer_addr: SocketAddr,
         result_tx: oneshot::Sender<TurnSessionResult<()>>,
+        obs: &TurnAllocationObs,
     ) -> TurnSessionResult<()> {
         let mut channel_check = true;
         {
@@ -867,6 +931,11 @@ impl Allocation {
                 Instant::now().checked_add(PERMISSION_LIFETIME).unwrap(),
             ))
             .refresh();
+        {
+            let perms = permissions.read().await;
+            let chans = channel_bindings.read().await;
+            obs.on_channel_bound(channel_number, peer_addr, &perms, &chans);
+        }
         result_tx.send(Ok(())).map_err(|err| {
             std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -881,14 +950,21 @@ impl Allocation {
 
     async fn process_create_permission(
         permissions: &Arc<RwLock<HashMap<IpAddr, Permission>>>,
+        channel_bindings: &Arc<RwLock<HashMap<u16, ChannelBinding>>>,
         peer_ips: Vec<IpAddr>,
         result_tx: oneshot::Sender<TurnSessionResult<()>>,
         local_addr: &SocketAddr,
+        obs: &TurnAllocationObs,
     ) -> TurnSessionResult<()> {
         let time_to_expiry = Instant::now().checked_add(PERMISSION_LIFETIME).unwrap();
         let mut guard = permissions.write().await;
         let mut result = Ok(());
         let local_ip_family = iana_formats::address_family::for_address(local_addr);
+        let peer_ips_str = peer_ips
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         for ip in peer_ips {
             let ip_family: iana_formats::address_family::AddressFamily = get_address_family(ip);
             if ip_family != local_ip_family {
@@ -903,6 +979,12 @@ impl Allocation {
                 .entry(ip)
                 .or_insert(Permission::new(ip, time_to_expiry))
                 .refresh();
+        }
+        drop(guard);
+        if result.is_ok() {
+            let perms = permissions.read().await;
+            let chans = channel_bindings.read().await;
+            obs.on_permission_created(&peer_ips_str, &perms, &chans);
         }
         result_tx.send(result).map_err(|err| {
             std::io::Error::new(

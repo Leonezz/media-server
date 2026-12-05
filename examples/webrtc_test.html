@@ -125,6 +125,127 @@
       line-height: 1.5;
       white-space: pre-wrap;
     }
+    .obs-section { margin-top: 18px; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .stream-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 12px;
+    }
+    .stream-card {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .stream-card h3 {
+      margin: 0;
+      font-size: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .topo-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .link-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-family: ui-monospace, monospace;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .link-pill:hover { background: rgba(56, 189, 248, 0.28); }
+    .inspector-grid {
+      display: grid;
+      grid-template-columns: 340px 1fr;
+      gap: 12px;
+      min-height: 320px;
+    }
+    @media (max-width: 960px) { .inspector-grid { grid-template-columns: 1fr; } }
+    .session-list {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      max-height: 420px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+    .session-item {
+      padding: 9px 11px;
+      border-bottom: 1px solid #1e293b;
+      cursor: pointer;
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .session-item:hover { background: rgba(56, 189, 248, 0.08); }
+    .session-item.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-left: 3px solid var(--accent);
+    }
+    .json-pane {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      max-height: 420px;
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      margin: 0;
+    }
+    .events-wrap {
+      max-height: 280px;
+      overflow: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #020617;
+    }
+    table.events-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+    }
+    table.events-table th, table.events-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid #1e293b;
+      text-align: left;
+      vertical-align: top;
+    }
+    table.events-table th {
+      position: sticky;
+      top: 0;
+      background: #0f172a;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .muted { color: var(--muted); }
   </style>
 </head>
 <body>
@@ -195,6 +316,109 @@
       <button id="clearLogBtn" class="secondary">清空日志</button>
     </h2>
     <div id="log"></div>
+  </section>
+
+  <!-- Server Runtime Introspection & Event Timeline -->
+  <section class="card obs-section" id="obsPanel">
+    <h2>
+      <span>服务端实时可观测性与协议栈内省 (Runtime Introspection)</span>
+      <span id="obsStatusBadge" class="badge">connecting</span>
+    </h2>
+
+    <div class="row">
+      <input id="obsApiBase" type="text" value="http://127.0.0.1:8000" style="max-width: 260px;" />
+      <label style="font-size:12px; display:flex; align-items:center; gap:5px; cursor:pointer;">
+        <input id="obsAutoPoll" type="checkbox" checked /> 自动刷新 (1s)
+      </label>
+      <button id="obsRefreshBtn" class="secondary">立即刷新</button>
+      <button id="obsMetricsBtn" class="secondary">查看 /metrics (OpenMetrics)</button>
+    </div>
+
+    <pre id="obsMetricsPre" class="json-pane" style="display:none; max-height:220px;"></pre>
+
+    <!-- Overview KPIs -->
+    <div class="kpi-grid">
+      <div class="stat-box"><div class="label">服务端运行时长</div><div id="kpiUptime" class="val">-</div></div>
+      <div class="stat-box"><div class="label">活跃媒体流 (Streams)</div><div id="kpiStreams" class="val">0</div></div>
+      <div class="stat-box"><div class="label">活跃协议会话 (W/R/S/F/T)</div><div id="kpiSessions" class="val">0</div></div>
+      <div class="stat-box"><div class="label">归档已关闭节点</div><div id="kpiArchived" class="val">0</div></div>
+      <div class="stat-box"><div class="label">关键事件总数</div><div id="kpiEvents" class="val">0</div></div>
+      <div class="stat-box"><div class="label">近期告警 / 错误</div><div id="kpiAlerts" class="val">0 / 0</div></div>
+    </div>
+
+    <!-- Active Streams & Topology -->
+    <div>
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <strong style="font-size:14px;">StreamCenter 活跃流、编码参数与推拉流拓扑 (`/rest/v1/streams`)</strong>
+        <span id="streamsCountHint" class="muted" style="font-size:12px;">0 active</span>
+      </div>
+      <div id="obsStreamsContainer" class="stream-list">
+        <div class="muted" style="font-size:12px;">暂无活跃媒体流</div>
+      </div>
+    </div>
+
+    <!-- Protocol Session Deep Inspector -->
+    <div>
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <strong style="font-size:14px;">协议会话深度内省树 (`/rest/v1/sessions`)</strong>
+        <div class="row">
+          <select id="obsKindFilter" style="min-width:150px; flex:unset;">
+            <option value="">全部协议会话</option>
+            <option value="webrtc_session">webrtc_session</option>
+            <option value="rtmp_session">rtmp_session</option>
+            <option value="rtsp_session">rtsp_session</option>
+            <option value="httpflv_session">httpflv_session</option>
+            <option value="turn_allocation">turn_allocation</option>
+          </select>
+          <label style="font-size:12px; display:flex; align-items:center; gap:5px; cursor:pointer;">
+            <input id="obsIncludeClosed" type="checkbox" checked /> 含已关闭归档
+          </label>
+        </div>
+      </div>
+      <div class="inspector-grid">
+        <div id="obsSessionList" class="session-list"></div>
+        <pre id="obsSessionDetail" class="json-pane">点击左侧任意协议会话（或上方拓扑中的 Session 胶囊）查看完整协议栈 Context 与该会话最近 64 条私有事件环…</pre>
+      </div>
+    </div>
+
+    <!-- Global Event Timeline -->
+    <div>
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <strong style="font-size:14px;">全局关键信令与协议事件时间线 (`/rest/v1/events`)</strong>
+        <div class="row">
+          <select id="obsEventDomain" style="min-width:130px; flex:unset;">
+            <option value="">全部域 (domain)</option>
+            <option value="streamcenter">streamcenter</option>
+            <option value="webrtc">webrtc</option>
+            <option value="rtmp">rtmp</option>
+            <option value="rtsp">rtsp</option>
+            <option value="httpflv">httpflv</option>
+            <option value="turn">turn</option>
+          </select>
+          <select id="obsEventLevel" style="min-width:120px; flex:unset;">
+            <option value="">全部级别</option>
+            <option value="info">info+</option>
+            <option value="warn">warn+</option>
+            <option value="error">error</option>
+          </select>
+        </div>
+      </div>
+      <div class="events-wrap">
+        <table class="events-table">
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>时间</th>
+              <th>级别</th>
+              <th>Domain / Kind</th>
+              <th>Node / Stream</th>
+              <th>详情字段 (Fields)</th>
+            </tr>
+          </thead>
+          <tbody id="obsEventsTbody"></tbody>
+        </table>
+      </div>
+    </div>
   </section>
 
   <script>
@@ -534,6 +758,290 @@
 
     document.getElementById('whepStartBtn').onclick = startWhep;
     document.getElementById('whepStopBtn').onclick = stopWhep;
+
+    // ---- Server Runtime Introspection & Event Timeline ----
+    let selectedSessionId = null;
+    let cachedSessions = [];
+
+    const obsApiBaseEl = document.getElementById('obsApiBase');
+    try {
+      const initialOrigin = new URL(document.getElementById('whipUrl').value.trim()).origin;
+      obsApiBaseEl.value = initialOrigin;
+    } catch (_) {}
+
+    function escHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function fmtDurationMs(ms) {
+      if (ms == null) return '-';
+      const s = Math.floor(ms / 1000);
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      if (m < 60) return `${m}m ${s % 60}s`;
+      return `${Math.floor(m / 60)}h ${m % 60}m`;
+    }
+
+    function shortId(id) {
+      if (!id) return '-';
+      return id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+    }
+
+    window.inspectSessionById = async function(sessionId) {
+      if (!sessionId) return;
+      selectedSessionId = sessionId;
+      await refreshSessionDetail(sessionId);
+      renderSessionList(cachedSessions);
+      document.getElementById('obsSessionDetail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    };
+
+    function summarizeSession(rep) {
+      const kind = rep.meta?.kind || '';
+      const snap = rep.snapshot || {};
+      if (kind === 'webrtc_session') {
+        const role = snap.role || '-';
+        const dtls = snap.dtls?.stage || '-';
+        const media = snap.media || {};
+        if (media.mode === 'whip_publish') {
+          return `${role} · dtls:${dtls} · ${(media.rx_bitrate_kbps || 0).toFixed(0)}kbps · ${snap.stream_id || ''}`;
+        }
+        const rtt = media.tracks?.[0]?.rtt_ms != null ? ` · rtt:${media.tracks[0].rtt_ms.toFixed(1)}ms` : '';
+        return `${role} · dtls:${dtls} · ${(media.tx_bitrate_kbps || 0).toFixed(0)}kbps${rtt} · ${snap.stream_id || ''}`;
+      }
+      if (kind === 'rtmp_session') {
+        const mode = snap.mode?.mode || 'idle';
+        const sid = snap.mode?.stream_id ? ` · ${snap.mode.stream_id}` : '';
+        return `rtmp ${mode}${sid} · rx:${(snap.io_rx_kbps || 0).toFixed(0)}k / tx:${(snap.io_tx_kbps || 0).toFixed(0)}k`;
+      }
+      if (kind === 'rtsp_session') {
+        return `rtsp ${snap.state || '-'} · tracks:${(snap.tracks || []).length} · ${snap.stream_id || snap.peer_addr || ''}`;
+      }
+      if (kind === 'httpflv_session') {
+        return `flv pull · ${(snap.tx_bitrate_kbps || 0).toFixed(0)}kbps · ${snap.stream_id || ''}`;
+      }
+      if (kind === 'turn_allocation') {
+        return `relay ${snap.relayed_addr || '-'} · ttl:${(snap.lifetime_remaining_s || 0).toFixed(0)}s`;
+      }
+      return rep.meta?.key || '-';
+    }
+
+    function renderStreams(streams) {
+      const container = document.getElementById('obsStreamsContainer');
+      document.getElementById('streamsCountHint').textContent = `${streams.length} active`;
+      if (!streams.length) {
+        container.innerHTML = '<div class="muted" style="font-size:12px;">暂无活跃媒体流</div>';
+        return;
+      }
+      container.innerHTML = streams.map(rep => {
+        const s = rep.snapshot || {};
+        const vc = s.video_config;
+        const ac = s.audio_config;
+        const stall = s.ingest_stall || {};
+        const gop = s.gop_and_sync || {};
+        const pub = s.topology?.publisher || {};
+        const subs = s.topology?.subscribers || [];
+        const stallPct = ((stall.stall_ratio_60s || 0) * 100).toFixed(2);
+        const freezeMs = stall.current_freeze_ms || 0;
+        const stallCls = freezeMs > 500 || (stall.stall_ratio_60s || 0) > 0.05 ? 'err' : (freezeMs > 0 ? 'warn' : 'ok');
+
+        const vDesc = vc
+          ? `${escHtml(vc.codec)} ${escHtml(vc.profile_name)} L${vc.level_idc} · ${vc.width}x${vc.height}${vc.fps_from_sps ? ` @${vc.fps_from_sps.toFixed(0)}fps` : ''}`
+          : '无视频配置';
+        const aDesc = ac
+          ? `${escHtml(ac.codec)} · ${ac.sample_rate || '-'}Hz · ${ac.channels || '-'}ch`
+          : '无音频轨道';
+
+        const pubLink = pub.session_id
+          ? `<span class="link-pill" onclick="inspectSessionById('${escHtml(pub.session_id)}')">${escHtml(pub.protocol)} · ${escHtml(shortId(pub.session_id))}</span>`
+          : `<span class="badge">${escHtml(pub.protocol || '-')}</span>`;
+
+        const subsHtml = subs.length
+          ? subs.map(sub => {
+              const pill = sub.session_id
+                ? `<span class="link-pill" onclick="inspectSessionById('${escHtml(sub.session_id)}')">${escHtml(sub.protocol)} · ${escHtml(shortId(sub.session_id))}</span>`
+                : `<span class="badge">${escHtml(sub.protocol)}</span>`;
+              return `<div class="row" style="justify-content:space-between; font-size:11px;">
+                <div>↳ 拉流端 ${pill} <span class="muted">${escHtml(sub.peer_addr || '')}</span></div>
+                <span class="muted">V:${sub.video_frames_sent} A:${sub.audio_frames_sent}${sub.send_failures ? ` err:${sub.send_failures}` : ''}</span>
+              </div>`;
+            }).join('')
+          : '<div class="muted" style="font-size:11px;">↳ 暂无拉流订阅端</div>';
+
+        return `<div class="stream-card">
+          <h3>
+            <span>${escHtml(rep.meta?.key)}</span>
+            <span class="badge ${stallCls}">卡顿率 ${stallPct}%${freezeMs ? ` · 冻结 ${freezeMs}ms` : ''}</span>
+          </h3>
+          <div class="muted">${vDesc} ｜ ${aDesc}</div>
+          <div class="stats">
+            <div class="stat-box"><div class="label">视频帧率 / 码率</div><div class="val">${(s.video_fps || 0).toFixed(1)} fps · ${(s.video_bitrate_kbps || 0).toFixed(0)} kbps</div></div>
+            <div class="stat-box"><div class="label">音频帧率 / 码率</div><div class="val">${(s.audio_fps || 0).toFixed(1)} fps · ${(s.audio_bitrate_kbps || 0).toFixed(0)} kbps</div></div>
+            <div class="stat-box"><div class="label">GOP 缓存 / 音画差</div><div class="val">${gop.cached_gops ?? 0} GOP · ${gop.av_skew_ms != null ? `${gop.av_skew_ms.toFixed(0)}ms` : '-'}</div></div>
+          </div>
+          <div class="topo-box">
+            <div class="row" style="justify-content:space-between; font-size:11px;">
+              <div>推流源 (Publisher): ${pubLink} <span class="muted">${escHtml(pub.peer_addr || '')}</span></div>
+              <span class="muted">IDR请求: ${gop.keyframe_requests_forwarded ?? 0}</span>
+            </div>
+            ${subsHtml}
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function renderSessionList(sessions) {
+      const listEl = document.getElementById('obsSessionList');
+      if (!sessions.length) {
+        listEl.innerHTML = '<div class="muted" style="padding:12px; font-size:12px;">暂无匹配的协议会话</div>';
+        return;
+      }
+      if (!selectedSessionId || !sessions.some(s => s.meta?.key === selectedSessionId)) {
+        selectedSessionId = sessions[0].meta?.key;
+      }
+      listEl.innerHTML = sessions.map(rep => {
+        const key = rep.meta?.key || '';
+        const isClosed = rep.lifecycle?.state === 'closed';
+        const stateBadge = isClosed
+          ? `<span class="badge warn">closed: ${escHtml(rep.lifecycle?.reason || '')}</span>`
+          : `<span class="badge ok">active</span>`;
+        return `<div class="session-item ${key === selectedSessionId ? 'active' : ''}" onclick="inspectSessionById('${escHtml(key)}')">
+          <div class="row" style="justify-content:space-between;">
+            <strong>${escHtml(rep.meta?.kind)} · ${escHtml(shortId(key))}</strong>
+            ${stateBadge}
+          </div>
+          <div class="muted" style="font-family:ui-monospace,monospace; font-size:11px;">${escHtml(summarizeSession(rep))}</div>
+          <div class="muted" style="font-size:11px;">uptime ${fmtDurationMs(rep.uptime_ms)} · events ${(rep.recent_events || []).length}</div>
+        </div>`;
+      }).join('');
+    }
+
+    async function refreshSessionDetail(sessionId) {
+      const base = obsApiBaseEl.value.trim().replace(/\/$/, '');
+      const detailEl = document.getElementById('obsSessionDetail');
+      try {
+        const r = await fetch(`${base}/rest/v1/sessions/${encodeURIComponent(sessionId)}?include_closed=true`);
+        if (!r.ok) return;
+        const report = await r.json();
+        detailEl.textContent = JSON.stringify(report, null, 2);
+      } catch (_) {}
+    }
+
+    function renderEvents(events) {
+      const tbody = document.getElementById('obsEventsTbody');
+      if (!events.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无事件记录</td></tr>';
+        return;
+      }
+      const rows = [...events].reverse();
+      tbody.innerHTML = rows.map(ev => {
+        const lvlCls = ev.level === 'error' ? 'err' : (ev.level === 'warn' ? 'warn' : 'ok');
+        const ts = new Date(ev.last_seen_unix_ms || ev.timestamp_unix_ms).toLocaleTimeString();
+        const occ = ev.occurrences > 1 ? ` <span class="badge warn">×${ev.occurrences}</span>` : '';
+        const nodeHtml = (ev.node && ev.node !== ev.stream)
+          ? `<span class="link-pill" onclick="inspectSessionById('${escHtml(ev.node)}')">${escHtml(shortId(ev.node))}</span>`
+          : '';
+        const streamHtml = ev.stream ? `<span class="badge">${escHtml(ev.stream)}</span>` : '';
+        const fieldsStr = JSON.stringify(ev.fields || {});
+        return `<tr>
+          <td>#${ev.seq}</td>
+          <td>${escHtml(ts)}</td>
+          <td><span class="badge ${lvlCls}">${escHtml(ev.level)}</span>${occ}</td>
+          <td><strong>${escHtml(ev.domain)}</strong> / ${escHtml(ev.kind)}</td>
+          <td>${nodeHtml} ${streamHtml}</td>
+          <td class="muted">${escHtml(fieldsStr)}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function pollObservability() {
+      const base = obsApiBaseEl.value.trim().replace(/\/$/, '');
+      const badge = document.getElementById('obsStatusBadge');
+      const kindFilter = document.getElementById('obsKindFilter').value;
+      const includeClosed = document.getElementById('obsIncludeClosed').checked;
+      const evDomain = document.getElementById('obsEventDomain').value;
+      const evLevel = document.getElementById('obsEventLevel').value;
+
+      try {
+        const sessParams = new URLSearchParams({ include_closed: String(includeClosed) });
+        if (kindFilter) sessParams.set('kind', kindFilter);
+
+        const evParams = new URLSearchParams({ limit: '80' });
+        if (evDomain) evParams.set('domain', evDomain);
+        if (evLevel) evParams.set('min_level', evLevel);
+
+        const [ovRes, stRes, seRes, evRes] = await Promise.all([
+          fetch(`${base}/rest/v1/overview`),
+          fetch(`${base}/rest/v1/streams`),
+          fetch(`${base}/rest/v1/sessions?${sessParams}`),
+          fetch(`${base}/rest/v1/events?${evParams}`),
+        ]);
+        if (!ovRes.ok) throw new Error(`HTTP ${ovRes.status}`);
+
+        const [ov, streams, sessions, events] = await Promise.all([
+          ovRes.json(),
+          stRes.json(),
+          seRes.json(),
+          evRes.json(),
+        ]);
+
+        setBadge(badge, 'live', 'ok');
+        const byKind = ov.active_nodes_by_kind || {};
+        document.getElementById('kpiUptime').textContent = fmtDurationMs(ov.uptime_ms);
+        document.getElementById('kpiStreams').textContent = String(byKind.stream || 0);
+        document.getElementById('kpiSessions').textContent =
+          `${byKind.webrtc_session || 0} / ${byKind.rtmp_session || 0} / ${byKind.rtsp_session || 0} / ${byKind.httpflv_session || 0} / ${byKind.turn_allocation || 0}`;
+        document.getElementById('kpiArchived').textContent = String(ov.closed_archived_nodes || 0);
+        document.getElementById('kpiEvents').textContent = String(ov.total_events_emitted || 0);
+        document.getElementById('kpiAlerts').textContent = `${ov.recent_warn_events || 0} / ${ov.recent_error_events || 0}`;
+
+        renderStreams(streams);
+        cachedSessions = sessions;
+        renderSessionList(sessions);
+        if (selectedSessionId) {
+          const found = sessions.find(s => s.meta?.key === selectedSessionId);
+          if (found) {
+            document.getElementById('obsSessionDetail').textContent = JSON.stringify(found, null, 2);
+          }
+        }
+        renderEvents(events);
+      } catch (e) {
+        setBadge(badge, `offline (${e.message})`, 'err');
+      }
+    }
+
+    document.getElementById('obsRefreshBtn').onclick = pollObservability;
+    document.getElementById('obsKindFilter').onchange = pollObservability;
+    document.getElementById('obsIncludeClosed').onchange = pollObservability;
+    document.getElementById('obsEventDomain').onchange = pollObservability;
+    document.getElementById('obsEventLevel').onchange = pollObservability;
+
+    document.getElementById('obsMetricsBtn').onclick = async () => {
+      const pre = document.getElementById('obsMetricsPre');
+      if (pre.style.display !== 'none') {
+        pre.style.display = 'none';
+        return;
+      }
+      const base = obsApiBaseEl.value.trim().replace(/\/$/, '');
+      pre.style.display = 'block';
+      pre.textContent = 'Loading /metrics ...';
+      try {
+        const r = await fetch(`${base}/metrics`);
+        pre.textContent = await r.text();
+      } catch (e) {
+        pre.textContent = `Failed to load /metrics: ${e.message}`;
+      }
+    };
+
+    pollObservability();
+    setInterval(() => {
+      if (document.getElementById('obsAutoPoll').checked) {
+        pollObservability();
+      }
+    }, 1000);
   </script>
 </body>
 </html>

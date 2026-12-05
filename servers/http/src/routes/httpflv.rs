@@ -1,12 +1,16 @@
+use std::{collections::HashMap, convert::Infallible};
+
 use futures::StreamExt;
 use server_utils::stream_properities::StreamProperties;
-use std::{collections::HashMap, convert::Infallible};
 use tokio::sync::mpsc::{self};
 
 use crate::{
     errors::HttpServerError,
     server::HttpServerContext,
-    sessions::httpflv::session::{HttpFlvSession, HttpFlvSessionConfig},
+    sessions::httpflv::{
+        obs::HttpFlvSessionObs,
+        session::{HttpFlvSession, HttpFlvSessionConfig},
+    },
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -45,6 +49,7 @@ pub(crate) async fn serve(
         )));
     }
     let stream = stream.strip_suffix(".flv").unwrap();
+    let stream_key = format!("{app}/{stream}");
 
     let mut ctx_params: HashMap<String, String> = HashMap::new();
 
@@ -62,10 +67,12 @@ pub(crate) async fn serve(
     }
 
     let (response_sender, response_receiver) = mpsc::unbounded_channel();
+    let chunk_size = 10_000;
+    let session_obs = HttpFlvSessionObs::register(&ctx.observability, stream_key, chunk_size);
 
     let mut session = HttpFlvSession::new(
         HttpFlvSessionConfig {
-            chunk_size: 10000,
+            chunk_size,
             write_timeout_ms: 10000,
             read_timeout_ms: 10000,
         },
@@ -76,10 +83,17 @@ pub(crate) async fn serve(
             stream_context: ctx_params,
         },
         response_sender,
-    );
+    )
+    .with_observability(session_obs);
 
-    // have to split subscribe from serve_pull_request so we can return 404 if not found
-    let subscribe_response = session.subscribe_from_stream_center().await?;
+    let subscribe_response = match session.subscribe_from_stream_center().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            HttpFlvSessionObs::on_request_status("404");
+            return Err(err.into());
+        }
+    };
+    HttpFlvSessionObs::on_request_status("200");
 
     tokio::spawn(async move {
         let _ = session.serve_pull_request(subscribe_response).await;

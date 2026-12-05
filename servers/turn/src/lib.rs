@@ -7,6 +7,7 @@ pub mod authenticate_info;
 pub mod channel_binding;
 pub mod errors;
 pub mod five_tuple;
+pub mod obs;
 pub mod permission;
 pub mod server;
 pub mod session;

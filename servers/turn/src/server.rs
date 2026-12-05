@@ -1,5 +1,6 @@
 use crate::{errors::TurnSessionResult, session::Session};
 use iana_formats::protocol_numbers::ProtocolNumberStatic;
+use observability::ObservabilityHub;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use turn_formats::message::Message;
 
@@ -8,6 +9,7 @@ pub struct TurnServer {
     address: SocketAddr,
     ipv4_address: SocketAddrV4,
     ipv6_address: SocketAddrV6,
+    obs_hub: ObservabilityHub,
 }
 
 impl TurnServer {
@@ -32,7 +34,13 @@ impl TurnServer {
             address,
             ipv4_address,
             ipv6_address,
+            obs_hub: ObservabilityHub::noop(),
         })
+    }
+
+    pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
+        self.obs_hub = obs_hub;
+        self
     }
 
     pub async fn run(self) -> TurnSessionResult<()> {
@@ -68,7 +76,8 @@ impl TurnServer {
                 self.ipv6_address,
                 message_tx,
                 message_rx,
-            );
+            )
+            .with_observability(self.obs_hub.clone());
             tokio::spawn(async move {
                 let _ = session.run().await.inspect_err(|err| {
                     tracing::warn!(

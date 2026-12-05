@@ -3,8 +3,11 @@ use super::{
     consts::{response_code, response_level},
     errors::RtmpServerResult,
 };
-use crate::{chunk_stream::RtmpChunkStream, errors::RtmpServerError};
-use ::stream_center::{events::StreamCenterEvent, stream_source::StreamIdentifier};
+use crate::{chunk_stream::RtmpChunkStream, errors::RtmpServerError, obs::RtmpSessionObs};
+use ::stream_center::{
+    events::{EndpointInfo, StreamCenterEvent},
+    stream_source::StreamIdentifier,
+};
 use codec_common::video::{H264VideoConfig, VideoConfig};
 use flv_formats::tag::{
     FLVTag,
@@ -34,6 +37,7 @@ use std::{
     backtrace::Backtrace,
     collections::HashMap,
     io::{self, Cursor, Read},
+    net::SocketAddr,
     sync::Arc,
     time::SystemTime,
 };
@@ -63,6 +67,7 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 pub struct RtmpSession {
+    peer_addr: Option<SocketAddr>,
     chunk_stream: RtmpChunkStream,
     runtime_handle: SessionRuntime,
     stream_properties: StreamProperties,
@@ -71,6 +76,7 @@ pub struct RtmpSession {
     total_wrote_bytes: usize,
     config: RtmpSessionConfig,
     stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    obs: RtmpSessionObs,
 }
 
 impl RtmpSession {
@@ -79,7 +85,9 @@ impl RtmpSession {
         stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
         config: RtmpSessionConfig,
     ) -> Self {
+        let peer_addr = io.peer_addr().ok();
         Self {
+            peer_addr,
             chunk_stream: RtmpChunkStream::new(
                 4096,
                 io,
@@ -94,11 +102,26 @@ impl RtmpSession {
             total_wrote_bytes: 0,
             config,
             stream_center_event_sender,
+            obs: RtmpSessionObs::noop(),
         }
     }
 
+    pub fn with_observability(
+        mut self,
+        peer_addr: Option<SocketAddr>,
+        obs: RtmpSessionObs,
+    ) -> Self {
+        if peer_addr.is_some() {
+            self.peer_addr = peer_addr;
+        }
+        self.obs = obs;
+        self
+    }
+
     pub async fn run(&mut self) -> RtmpServerResult<()> {
+        self.obs.on_session_start();
         self.chunk_stream.handshake().await?;
+        self.obs.on_handshake_done();
 
         loop {
             let play_handle = match &self.runtime_handle {
@@ -121,28 +144,30 @@ impl RtmpSession {
             }
 
             match self.chunk_stream.read_chunk().await {
-                Ok(maybe_chunk) => match maybe_chunk {
-                    Some(message) => {
-                        self.process_message(message).await?;
-                    }
-                    None => {
-                        if let SessionRuntime::Publish(handle) = &self.runtime_handle {
-                            let current_time = SystemTime::now();
-                            if current_time
-                                .duration_since(
-                                    handle.read().await.no_data_since.unwrap_or(current_time),
-                                )
-                                .expect("stop time must be before")
-                                .as_secs()
-                                > 10
-                            {
-                                // 10 seconds after publish stop, and no data received, we close this session
-                                tracing::info!("publish session timeout, closing");
-                                return Ok(());
+                Ok(maybe_chunk) => {
+                    self.obs.sync_chunk_and_io(&self.chunk_stream);
+                    match maybe_chunk {
+                        Some(message) => {
+                            self.process_message(message).await?;
+                        }
+                        None => {
+                            if let SessionRuntime::Publish(handle) = &self.runtime_handle {
+                                let current_time = SystemTime::now();
+                                if current_time
+                                    .duration_since(
+                                        handle.read().await.no_data_since.unwrap_or(current_time),
+                                    )
+                                    .expect("stop time must be before")
+                                    .as_secs()
+                                    > 10
+                                {
+                                    tracing::info!("publish session timeout, closing");
+                                    return Ok(());
+                                }
                             }
                         }
                     }
-                },
+                }
                 Err(err) => match err {
                     RtmpServerError::ChunkMessageReadFailed(
                         ChunkMessageError::UnknownMessageType { type_id, backtrace },
@@ -172,7 +197,12 @@ impl RtmpSession {
         }
     }
 
-    pub async fn clean_up(&self) -> RtmpServerResult<()> {
+    pub async fn clean_up(&mut self) -> RtmpServerResult<()> {
+        self.clean_up_with_reason("closed").await
+    }
+
+    pub async fn clean_up_with_reason(&mut self, reason: &str) -> RtmpServerResult<()> {
+        self.obs.close(reason);
         match &self.runtime_handle {
             SessionRuntime::Play(play_handle) => {
                 let play_id = play_handle.read().await.play_id;
@@ -239,13 +269,18 @@ impl RtmpSession {
                                 }
                             }
                         }
+                        let ingested_at = message.ingested_at();
+                        let is_coded_video = message.is_video() && !message.is_sequence_header();
+                        let is_coded_audio = message.is_audio() && !message.is_sequence_header();
                         let tag = flv_adapter::media_frame_to_flv_tag(
-                            &message,
+                            message,
                             self.video_nalu_size_length.unwrap_or(4),
                         )?;
                         self.chunk_stream.write_tag(tag).await?;
-                        // message.log_runtime_stat();
+                        self.obs
+                            .on_egress_frame_sent(ingested_at, is_coded_video, is_coded_audio);
                     }
+                    self.obs.sync_chunk_and_io(&self.chunk_stream);
                 }
             }
         }
@@ -340,6 +375,7 @@ impl RtmpSession {
             None,
         )?;
         for media_frame in media_frames {
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -369,6 +405,7 @@ impl RtmpSession {
             None,
         )?;
         for media_frame in media_frames {
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -400,6 +437,7 @@ impl RtmpSession {
         )?;
 
         for media_frame in media_frames {
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -430,6 +468,7 @@ impl RtmpSession {
             None,
         )?;
         for media_frame in media_frames {
+            self.obs.on_ingress_frame(&media_frame);
             let res = handle
                 .stream_data_producer
                 .send(media_frame)
@@ -666,6 +705,7 @@ impl RtmpSession {
         )?;
         self.chunk_stream.flush_chunk().await?;
 
+        self.obs.on_connected(&self.connect_info);
         tracing::info!("connect done, connect_info: {:?}", self.connect_info,);
 
         Ok(())
@@ -749,6 +789,7 @@ impl RtmpSession {
     ) -> RtmpServerResult<()> {
         tracing::info!("process delete stream command, request: {:?}", request);
         let _ = self.unpublish_from_stream_center().await;
+        self.obs.on_stream_deleted();
 
         self.chunk_stream.chunk_writer().write_on_status_response(
             response_level::STATUS,
@@ -776,16 +817,19 @@ impl RtmpSession {
         }
 
         self.stream_properties.stream_name = stream_name.to_string();
-        let publish_response = StreamCenter::publish(
+        let stream_key = format!("{}/{}", self.stream_properties.app, stream_name);
+        let publish_response = StreamCenter::publish_with_endpoint(
             &self.stream_center_event_sender,
             PublishProtocol::RTMP,
             &StreamIdentifier {
                 stream_name: stream_name.to_owned(),
                 app: self.stream_properties.app.clone(),
             },
+            EndpointInfo::new(Some(self.obs.session_id().to_owned()), self.peer_addr),
             &self.stream_properties.stream_context,
         )
         .await?;
+        self.obs.on_publish_started(&stream_key);
         self.runtime_handle = SessionRuntime::Publish(Arc::new(RwLock::new(PublishHandle {
             stream_data_producer: publish_response.frame_sender,
             no_data_since: None,
@@ -847,13 +891,14 @@ impl RtmpSession {
     }
 
     async fn subscribe_from_stream_center(&self) -> RtmpServerResult<SubscribeResponse> {
-        StreamCenter::subscribe(
+        StreamCenter::subscribe_with_endpoint(
             &self.stream_center_event_sender,
             PlayProtocol::RTMP,
             &StreamIdentifier {
                 stream_name: self.stream_properties.stream_name.to_owned(),
                 app: self.stream_properties.app.to_owned(),
             },
+            EndpointInfo::new(Some(self.obs.session_id().to_owned()), self.peer_addr),
             &self.stream_properties.stream_context,
         )
         .await
@@ -936,6 +981,11 @@ impl RtmpSession {
                 )?;
             }
             Ok(response) => {
+                let stream_key = format!(
+                    "{}/{}",
+                    self.stream_properties.app, self.stream_properties.stream_name
+                );
+                self.obs.on_play_started(&stream_key, response.subscribe_id);
                 self.runtime_handle = SessionRuntime::Play(Arc::new(RwLock::new(PlayHandle {
                     stream_data_consumer: response.media_receiver,
                     receive_audio: response.has_audio,

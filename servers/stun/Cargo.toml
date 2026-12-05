@@ -19,3 +19,4 @@ futures = { workspace = true }
 stun-formats = { workspace = true }
 utils = { workspace = true }
 connection = { workspace = true }
+observability = { workspace = true }

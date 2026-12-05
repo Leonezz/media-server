@@ -37,7 +37,8 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
                 read_timeout_ms: config.rtmp_server.read_timeout_ms,
             },
             stream_center.get_event_sender(),
-        );
+        )
+        .with_observability(obs_hub.clone());
         tokio::spawn(async move {
             if let Err(err) = rtmp_server.run().await {
                 tracing::error!("rtmp server thread exit with err: {:?}", err);
@@ -88,7 +89,8 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
                 address: config.rtsp_server.address,
                 port: config.rtsp_server.port,
             },
-        );
+        )
+        .with_observability(obs_hub.clone());
         tokio::spawn(async move {
             if let Err(err) = rtsp_server.run().await {
                 tracing::error!("rtsp server thread exit with err: {:?}", err);
