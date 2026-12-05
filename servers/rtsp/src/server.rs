@@ -1,4 +1,5 @@
 use observability::ObservabilityHub;
+use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use tokio::sync::mpsc::UnboundedSender;
 use unified_io::tcp::TcpIO;
 
@@ -12,6 +13,7 @@ pub struct RtspServer {
     stream_center_event_sender: UnboundedSender<stream_center::events::StreamCenterEvent>,
     config: RtspServerConfig,
     obs_hub: ObservabilityHub,
+    auth: SharedAuthMiddleware,
 }
 
 impl RtspServer {
@@ -23,11 +25,17 @@ impl RtspServer {
             stream_center_event_sender,
             config,
             obs_hub: ObservabilityHub::noop(),
+            auth: noop_auth_middleware(),
         }
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
         self.obs_hub = obs_hub;
+        self
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.auth = auth;
         self
     }
 
@@ -47,6 +55,7 @@ impl RtspServer {
                 addr.to_owned(),
             )
             .with_observability(session_obs)
+            .with_auth(self.auth.clone())
             .with_middleware(Box::new(middleware::file_dumpper::DialogFileDumpper::new(
                 format!(
                     "./debug/rtsp-{}.log",

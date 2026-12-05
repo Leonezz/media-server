@@ -45,6 +45,10 @@ use sdp_formats::{
     session::{SDPAddrType, SDPAttrManager, SDPMediaDescription, SDPMediaType, SDPNetType, Sdp},
 };
 use server_utils::{
+    auth::{
+        AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest, SharedAuthMiddleware,
+        noop_auth_middleware,
+    },
     runtime_handle::{PlayHandle, PublishHandle, SessionRuntime},
     stream_properities::StreamProperties,
 };
@@ -96,6 +100,7 @@ pub struct RtspSession {
     next_interleaved_channel: u8,
     middlewares: Vec<Box<dyn RtspMiddleware + Send>>,
     obs: RtspSessionObs,
+    auth: SharedAuthMiddleware,
 }
 
 impl RtspMiddleware for RtspSession {
@@ -142,6 +147,55 @@ impl RtspSession {
             next_interleaved_channel: 0,
             middlewares: vec![],
             obs: RtspSessionObs::noop(),
+            auth: noop_auth_middleware(),
+        }
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    fn check_auth(
+        &self,
+        request: &RtspRequest,
+        action: AuthAction,
+        stream_props: Option<&StreamProperties>,
+    ) -> impl std::future::Future<Output = RtspServerResult<Option<RtspResponse>>> + Send + 'static
+    {
+        let auth = self.auth.clone();
+        let auth_header = request
+            .headers()
+            .get_unique(RtspHeader::Authorization)
+            .map(|s| s.as_str());
+        let empty_params = HashMap::new();
+        let query_params = stream_props
+            .map(|p| &p.stream_context)
+            .unwrap_or(&empty_params);
+        let mut auth_req = AuthRequest::new(AuthProtocol::Rtsp, action)
+            .with_peer_addr(Some(self.peer_addr))
+            .with_credential(AuthCredential::from_header_or_query(
+                auth_header,
+                query_params,
+            ))
+            .with_query_params(query_params.clone());
+        if let Some(props) = stream_props {
+            auth_req = auth_req.with_stream(props.app.clone(), props.stream_name.clone());
+        }
+        async move {
+            match auth.authenticate(&auth_req).await {
+                AuthDecision::Allow => Ok(None),
+                AuthDecision::Unauthorized { challenge, .. } => {
+                    let mut builder = RtspResponse::builder().status(RtspStatus::Unauthorized);
+                    if let Some(ch) = challenge {
+                        builder = builder.header(RtspHeader::WWWAuthenticate, ch);
+                    }
+                    Ok(Some(builder.build()?))
+                }
+                AuthDecision::Forbidden { .. } => {
+                    Ok(Some(rtsp_server_simple_response(RtspStatus::Forbidden)))
+                }
+            }
         }
     }
 
@@ -1096,6 +1150,12 @@ impl RtspRequestHandler for RtspSession {
     async fn handle_describe(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
         // Handle DESCRIBE request
         let stream_properities: StreamProperties = request.uri().try_into()?;
+        if let Some(resp) = self
+            .check_auth(request, AuthAction::Describe, Some(&stream_properities))
+            .await?
+        {
+            return Ok(resp);
+        }
         let stream_id = StreamIdentifier {
             stream_name: stream_properities.stream_name,
             app: stream_properities.app,
@@ -1249,6 +1309,12 @@ impl RtspRequestHandler for RtspSession {
             ));
         }
         let stream_prop: StreamProperties = request.uri().try_into()?;
+        if let Some(resp) = self
+            .check_auth(request, AuthAction::Play, Some(&stream_prop))
+            .await?
+        {
+            return Ok(resp);
+        }
         if let Some(response) = self.subscribe_stream(stream_prop).await? {
             return Ok(response);
         }
@@ -1392,6 +1458,13 @@ impl RtspRequestHandler for RtspSession {
     }
 
     async fn handle_announce(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
+        let stream_props: Option<StreamProperties> = request.uri().try_into().ok();
+        if let Some(resp) = self
+            .check_auth(request, AuthAction::Publish, stream_props.as_ref())
+            .await?
+        {
+            return Ok(resp);
+        }
         let content_type = request.headers().get_unique(RtspHeader::ContentType);
         if content_type.is_none() || content_type.unwrap() != "application/sdp" {
             tracing::warn!(

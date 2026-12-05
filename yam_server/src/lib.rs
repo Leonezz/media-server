@@ -1,7 +1,7 @@
 use http_server::{config::HttpServerConfig, server::HttpServer};
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
-use server_utils::service_bus::ServiceBus;
+use server_utils::{auth::noop_auth_middleware, service_bus::ServiceBus};
 use stream_center::stream_center;
 use tokio::signal;
 use tracing::{self};
@@ -26,6 +26,7 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
     }
     let mut stream_center = stream_center::StreamCenter::with_observability(obs_hub.clone());
     let service_bus = ServiceBus::new();
+    let auth_middleware = noop_auth_middleware();
 
     if config.rtmp_server.enable {
         let mut rtmp_server = rtmp_server::server::RtmpServer::new(
@@ -38,7 +39,8 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
             },
             stream_center.get_event_sender(),
         )
-        .with_observability(obs_hub.clone());
+        .with_observability(obs_hub.clone())
+        .with_auth(auth_middleware.clone());
         tokio::spawn(async move {
             if let Err(err) = rtmp_server.run().await {
                 tracing::error!("rtmp server thread exit with err: {:?}", err);
@@ -65,7 +67,9 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
             stream_center.get_event_sender(),
             service_bus.clone(),
         )
-        .with_observability(obs_hub.clone());
+        .with_observability(obs_hub.clone())
+        .with_auth(auth_middleware.clone())
+        .with_ice_servers(config.webrtc_server.parsed_ice_servers());
         tokio::spawn(async move {
             if let Err(err) = http_server.run().await {
                 tracing::error!("http server thread exit with err: {:?}", err);
@@ -90,7 +94,8 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
                 port: config.rtsp_server.port,
             },
         )
-        .with_observability(obs_hub.clone());
+        .with_observability(obs_hub.clone())
+        .with_auth(auth_middleware.clone());
         tokio::spawn(async move {
             if let Err(err) = rtsp_server.run().await {
                 tracing::error!("rtsp server thread exit with err: {:?}", err);

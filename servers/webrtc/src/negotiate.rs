@@ -21,6 +21,7 @@ use webrtc_formats::sdp_extension::{
     rfc8122::{Fingerprint, Setup, SetupRole},
     rfc8285::{EXTMAP_URI_ABS_SEND_TIME, EXTMAP_URI_MID, EXTMAP_URI_TRANSPORT_WIDE_CC, ExtMap},
     rfc8445::{Candidate, IceLite, IcePwd, IceUfrag},
+    rfc8830::Msid,
     rfc8843::{Group, Mid},
 };
 
@@ -472,6 +473,18 @@ fn build_accepted_media(
     }
 
     if role == SessionRole::WhepPlay {
+        let track_id = match media_type {
+            SDPMediaType::Video => format!("video-{}", track.mid),
+            SDPMediaType::Audio => format!("audio-{}", track.mid),
+            _ => format!("track-{}", track.mid),
+        };
+        attrs.push(
+            Msid {
+                id: cname.to_string(),
+                appdata: Some(track_id),
+            }
+            .into_attr(),
+        );
         attrs.push(Ssrc::cname(track.ssrc, cname).into_attr());
     }
 
@@ -742,5 +755,27 @@ a=extmap:9 http://example.com/unsupported-ext\r\n",
         ));
         assert!(!res.answer_sdp.contains("unsupported-ext"));
         assert!(res.answer_sdp.contains("a=rtcp-fb:102 transport-cc"));
+    }
+
+    #[test]
+    fn test_whep_answer_emits_msid_for_video_and_audio() {
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+        let res = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhepPlay,
+            offer_sdp: SAMPLE_OFFER,
+            local_ufrag: "whepUfrg",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            has_video: true,
+            has_audio: true,
+        })
+        .unwrap();
+
+        assert!(res.answer_sdp.contains("a=msid:yams-whepUfrg video-0"));
+        assert!(res.answer_sdp.contains("a=msid:yams-whepUfrg audio-1"));
     }
 }

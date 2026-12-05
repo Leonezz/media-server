@@ -1,4 +1,5 @@
 use observability::ObservabilityHub;
+use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
 
@@ -11,6 +12,7 @@ pub struct RtmpServer {
     config: RtmpServerConfig,
     stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     obs_hub: ObservabilityHub,
+    auth: SharedAuthMiddleware,
 }
 
 impl RtmpServer {
@@ -22,11 +24,17 @@ impl RtmpServer {
             config,
             stream_center_event_sender,
             obs_hub: ObservabilityHub::noop(),
+            auth: noop_auth_middleware(),
         }
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
         self.obs_hub = obs_hub;
+        self
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.auth = auth;
         self
     }
 
@@ -54,7 +62,8 @@ impl RtmpServer {
                     read_timeout_ms: self.config.read_timeout_ms,
                 },
             )
-            .with_observability(peer_addr, session_obs);
+            .with_observability(peer_addr, session_obs)
+            .with_auth(self.auth.clone());
             tokio::spawn(async move {
                 let close_reason = match session.run().await {
                     Ok(()) => {

@@ -1,6 +1,10 @@
 use axum::routing::{delete, get, options, post};
 use observability::ObservabilityHub;
-use server_utils::service_bus::ServiceBus;
+use server_utils::{
+    auth::{SharedAuthMiddleware, noop_auth_middleware},
+    contracts::webrtc::IceServerConfig,
+    service_bus::ServiceBus,
+};
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
 
@@ -12,6 +16,8 @@ pub struct HttpServerContext {
     pub stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     pub service_bus: ServiceBus,
     pub observability: ObservabilityHub,
+    pub auth: SharedAuthMiddleware,
+    pub ice_servers: Vec<IceServerConfig>,
 }
 
 pub struct HttpServer {
@@ -30,12 +36,24 @@ impl HttpServer {
                 stream_center_event_sender,
                 service_bus,
                 observability: ObservabilityHub::noop(),
+                auth: noop_auth_middleware(),
+                ice_servers: Vec::new(),
             },
         }
     }
 
     pub fn with_observability(mut self, observability: ObservabilityHub) -> Self {
         self.context.observability = observability;
+        self
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.context.auth = auth;
+        self
+    }
+
+    pub fn with_ice_servers(mut self, ice_servers: Vec<IceServerConfig>) -> Self {
+        self.context.ice_servers = ice_servers;
         self
     }
 

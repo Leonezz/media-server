@@ -5,6 +5,7 @@ pub const ERROR_CODE_BAD_REQUEST: u16 = 400;
 pub const ERROR_CODE_UNAUTHENTICATED: u16 = 401;
 pub const ERROR_CODE_UNKNOWN_ATTRIBUTE: u16 = 420;
 pub const ERROR_CODE_STALE_NONCE: u16 = 438;
+pub const ERROR_CODE_ROLE_CONFLICT: u16 = 487;
 pub const ERROR_CODE_SERVER_ERROR: u16 = 500;
 
 pub fn default_reason_phrase(code: u16) -> &'static str {
@@ -14,6 +15,7 @@ pub fn default_reason_phrase(code: u16) -> &'static str {
         ERROR_CODE_UNAUTHENTICATED => "Unauthenticated",
         ERROR_CODE_UNKNOWN_ATTRIBUTE => "Unknown Attribute",
         ERROR_CODE_STALE_NONCE => "Stale Nonce",
+        ERROR_CODE_ROLE_CONFLICT => "Role Conflict",
         ERROR_CODE_SERVER_ERROR => "Server Error",
         _ => "Error",
     }
