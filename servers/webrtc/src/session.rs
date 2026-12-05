@@ -103,6 +103,7 @@ pub struct WebRtcSession {
     video_ts_base: Option<u32>,
     audio_ts_base: Option<u32>,
     remote_video_ssrc: Option<u32>,
+    last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
     video_packetizer: Option<RtpH264PacketPacketizer>,
     audio_packetizer: Option<RtpOpusPacketizer>,
     srtp_ready_notified: bool,
@@ -162,6 +163,26 @@ impl WebRtcSession {
             }
         }
 
+        if role == SessionRole::WhipPublish
+            && negotiated.audio.is_some()
+            && let StreamHandle::Publish(ref pub_resp) = stream_handle
+        {
+            use codec_common::audio::{
+                AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
+            };
+            let _ = pub_resp
+                .frame_sender
+                .try_send(stream_center::gop::MediaFrame::AudioConfig {
+                    timestamp_nano: 0,
+                    audio_format: AudioFormat {
+                        sample_rate: SampleRate::Hz48000,
+                        sample_format: SampleFormat::S16,
+                        channels: ChannelLayout::Stereo,
+                    },
+                    config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+                });
+        }
+
         Ok(Self {
             session_id,
             stream_id,
@@ -187,6 +208,7 @@ impl WebRtcSession {
             video_ts_base: None,
             audio_ts_base: None,
             remote_video_ssrc: None,
+            last_sps_pps: None,
             video_packetizer,
             audio_packetizer,
             srtp_ready_notified: false,
@@ -246,7 +268,14 @@ impl WebRtcSession {
                         frame = sub_resp.media_receiver.recv() => {
                             match frame {
                                 Some(media_frame) => {
-                                    if self.srtp.is_some()
+                                    if matches!(media_frame, stream_center::gop::MediaFrame::VideoConfig { .. }) {
+                                        // Always cache SPS/PPS into the H.264 packetizer even before DTLS-SRTP finishes
+                                        if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
+                                            && let Some(ref mut pkt) = self.video_packetizer
+                                        {
+                                            let _ = pkt.packetize(item);
+                                        }
+                                    } else if self.srtp.is_some()
                                         && let Err(err) = self.send_media_frame(media_frame).await
                                     {
                                         tracing::debug!(session_id = %self.session_id, "send_media_frame error: {}", err);
@@ -410,6 +439,20 @@ impl WebRtcSession {
             let base = *self.video_ts_base.get_or_insert(ts);
             if let Ok(()) = self.video_sequencer.enqueue(pkt) {
                 for item in self.video_sequencer.try_dump() {
+                    if let Some((sps_bytes, pps_bytes, config_frame)) =
+                        rtp_adapter::extract_h264_video_config(&item)
+                    {
+                        let changed = self.last_sps_pps.as_ref().is_none_or(|(s, p)| {
+                            s.as_slice() != sps_bytes.as_slice()
+                                || p.as_slice() != pps_bytes.as_slice()
+                        });
+                        if changed {
+                            self.last_sps_pps = Some((sps_bytes, pps_bytes));
+                            if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
+                                let _ = pub_resp.frame_sender.try_send(config_frame);
+                            }
+                        }
+                    }
                     let frame = rtp_adapter::rtp_buffer_item_to_media_frame(item, base, 90_000);
                     if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
                         let _ = pub_resp.frame_sender.try_send(frame);

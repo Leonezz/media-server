@@ -96,11 +96,10 @@ impl RtpH264PacketPacketizer {
         self
     }
 
-    fn packetize_sps_pps(&mut self) -> RtpH264Result<Vec<RtpH264NalUnit>> {
-        if self.sps_nalu.is_none() || self.pps_nalu.is_none() {
+    fn packetize_sps_pps(&self) -> RtpH264Result<Vec<RtpH264NalUnit>> {
+        let (Some(sps), Some(pps)) = (self.sps_nalu.as_ref(), self.pps_nalu.as_ref()) else {
             return Ok(vec![]);
-        }
-        let (sps, pps) = (self.sps_nalu.take().unwrap(), self.pps_nalu.take().unwrap());
+        };
         if !matches!(self.packetization_mode, PacketizationMode::SingleNalu)
             && let Ok(res) = self.packetize_aggregated_nalu(vec![sps.clone(), pps.clone()])
         {
@@ -108,7 +107,7 @@ impl RtpH264PacketPacketizer {
         }
 
         let mut result = vec![];
-        for item in [sps, pps].into_iter() {
+        for item in [sps.clone(), pps.clone()].into_iter() {
             if let Ok(res) = self.packetize_single_nalu(item.clone()) {
                 result.push(res);
             } else if matches!(self.packetization_mode, PacketizationMode::SingleNalu) {
@@ -215,7 +214,13 @@ impl RtpH264PacketPacketizer {
             return Ok(vec![]);
         }
         let mut result = vec![];
-        // result.extend(self.packetize_sps_pps()?);
+        let has_idr = self
+            .nal_units
+            .iter()
+            .any(|n| matches!(n.header.nal_unit_type, NALUType::IDRSlice));
+        if has_idr {
+            result.extend(self.packetize_sps_pps()?);
+        }
 
         let mut fragments = vec![];
         let (mut start_idx, mut total_size) = (0, 0);
@@ -272,7 +277,13 @@ impl RtpH264PacketPacketizer {
         let mut result = vec![];
         match self.packetization_mode {
             PacketizationMode::SingleNalu => {
-                // result.extend(self.packetize_sps_pps()?);
+                let has_idr = self
+                    .nal_units
+                    .iter()
+                    .any(|n| matches!(n.header.nal_unit_type, NALUType::IDRSlice));
+                if has_idr {
+                    result.extend(self.packetize_sps_pps()?);
+                }
                 let nalus: Vec<_> = self.nal_units.drain(..).collect();
                 for nalu in nalus {
                     result.push(self.packetize_single_nalu(nalu)?);

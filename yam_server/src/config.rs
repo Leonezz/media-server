@@ -38,10 +38,73 @@ pub(crate) struct RtspServer {
 
 #[derive(Debug, Deserialize)]
 #[allow(unused)]
+pub(crate) struct WebRtcServer {
+    #[serde(default)]
+    pub(crate) enable: bool,
+    #[serde(default = "default_webrtc_address")]
+    pub(crate) address: IpAddr,
+    #[serde(default = "default_webrtc_port")]
+    pub(crate) port: u16,
+    #[serde(default = "default_webrtc_candidate_ips")]
+    pub(crate) candidate_ips: String,
+    #[serde(default = "default_webrtc_ice_timeout_ms")]
+    pub(crate) ice_timeout_ms: u64,
+}
+
+fn default_webrtc_address() -> IpAddr {
+    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+}
+
+fn default_webrtc_port() -> u16 {
+    8000
+}
+
+fn default_webrtc_candidate_ips() -> String {
+    "auto".to_string()
+}
+
+fn default_webrtc_ice_timeout_ms() -> u64 {
+    30_000
+}
+
+impl Default for WebRtcServer {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            address: default_webrtc_address(),
+            port: default_webrtc_port(),
+            candidate_ips: default_webrtc_candidate_ips(),
+            ice_timeout_ms: default_webrtc_ice_timeout_ms(),
+        }
+    }
+}
+
+impl WebRtcServer {
+    pub(crate) fn parsed_candidate_ips(&self) -> Vec<IpAddr> {
+        let trimmed = self.candidate_ips.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return webrtc_server::config::detect_default_candidate_ips();
+        }
+        let ips: Vec<IpAddr> = trimmed
+            .split(',')
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .collect();
+        if ips.is_empty() {
+            webrtc_server::config::detect_default_candidate_ips()
+        } else {
+            ips
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(unused)]
 pub struct AppConfig {
     pub(crate) rtmp_server: RtmpServer,
     pub(crate) http_server: HttpServer,
     pub(crate) rtsp_server: RtspServer,
+    #[serde(default)]
+    pub(crate) webrtc_server: WebRtcServer,
 }
 
 impl AppConfig {
@@ -73,6 +136,10 @@ impl AppConfig {
 
         if cli_args.rtsp_port.is_some() {
             self.rtsp_server.port = cli_args.rtsp_port.unwrap();
+        }
+
+        if let Some(port) = cli_args.webrtc_port {
+            self.webrtc_server.port = port;
         }
         Ok(())
     }

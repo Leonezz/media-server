@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YAMS WebRTC WHIP / WHEP 端到端测试台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --yellow: #eab308;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+    header h1 { margin: 0; font-size: 20px; }
+    header span { color: var(--muted); font-size: 13px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #334155;
+      color: var(--muted);
+    }
+    .badge.ok { background: rgba(34,197,94,0.2); color: var(--green); }
+    .badge.warn { background: rgba(234,179,8,0.2); color: var(--yellow); }
+    .badge.err { background: rgba(239,68,68,0.2); color: var(--red); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type="text"], select {
+      flex: 1;
+      min-width: 180px;
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: var(--red); color: #fff; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    video {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #020617;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      object-fit: contain;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      font-size: 12px;
+    }
+    .stat-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+    }
+    .stat-box .label { color: var(--muted); font-size: 11px; }
+    .stat-box .val { font-weight: 600; margin-top: 2px; font-family: ui-monospace, monospace; }
+    #log {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      height: 180px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>YAMS WebRTC WHIP / WHEP 端到端测试台</h1>
+    <span>Single UDP Port · ICE-Lite · DTLS-SRTP (Pure Rust) · RFC 9725</span>
+  </header>
+
+  <div class="grid">
+    <!-- WHIP Publisher -->
+    <section class="card">
+      <h2>
+        WHIP 推流端 (Publisher)
+        <span id="whipBadge" class="badge">idle</span>
+      </h2>
+      <div class="row">
+        <input id="whipUrl" type="text" value="http://127.0.0.1:8000/webrtc/v1/whip/live/whip_demo" />
+      </div>
+      <div class="row">
+        <select id="whipSource">
+          <option value="canvas">Canvas 动态测试画面 + 合成音频 (免摄像头)</option>
+          <option value="file">本地视频文件 (video.captureStream)</option>
+          <option value="camera">摄像头 + 麦克风 (getUserMedia)</option>
+        </select>
+        <input id="whipFile" type="file" accept="video/*" style="display:none; max-width:200px;" />
+      </div>
+      <div class="row">
+        <button id="whipStartBtn">开始 WHIP 推流</button>
+        <button id="whipStopBtn" class="danger" disabled>停止推流 (DELETE)</button>
+      </div>
+      <video id="whipPreview" autoplay playsinline muted controls></video>
+      <div class="stats">
+        <div class="stat-box"><div class="label">ICE / Conn</div><div id="whipIce" class="val">-</div></div>
+        <div class="stat-box"><div class="label">发送包数 (V / A)</div><div id="whipPkts" class="val">0 / 0</div></div>
+        <div class="stat-box"><div class="label">发送字节</div><div id="whipBytes" class="val">0 KB</div></div>
+      </div>
+    </section>
+
+    <!-- WHEP Player -->
+    <section class="card">
+      <h2>
+        WHEP 拉流端 (Player)
+        <span id="whepBadge" class="badge">idle</span>
+      </h2>
+      <div class="row">
+        <input id="whepUrl" type="text" value="http://127.0.0.1:8000/webrtc/v1/whep/live/test" />
+      </div>
+      <div class="row">
+        <button class="secondary" id="presetRtmpBtn">拉 FFmpeg RTMP 流 (live/test)</button>
+        <button class="secondary" id="presetWhipBtn">拉本页 WHIP 流 (live/whip_demo)</button>
+      </div>
+      <div class="row">
+        <button id="whepStartBtn">开始 WHEP 播放</button>
+        <button id="whepStopBtn" class="danger" disabled>停止播放 (DELETE)</button>
+      </div>
+      <video id="whepVideo" autoplay playsinline muted controls></video>
+      <div class="stats">
+        <div class="stat-box"><div class="label">ICE / Conn</div><div id="whepIce" class="val">-</div></div>
+        <div class="stat-box"><div class="label">分辨率 / 解码帧数</div><div id="whepRes" class="val">-</div></div>
+        <div class="stat-box"><div class="label">接收包数 (V / A)</div><div id="whepPkts" class="val">0 / 0</div></div>
+      </div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>
+      信令与状态日志
+      <button id="clearLogBtn" class="secondary">清空日志</button>
+    </h2>
+    <div id="log"></div>
+  </section>
+
+  <script>
+    const logEl = document.getElementById('log');
+    function log(msg) {
+      const ts = new Date().toLocaleTimeString();
+      logEl.textContent += `[${ts}] ${msg}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+      console.log(msg);
+    }
+    document.getElementById('clearLogBtn').onclick = () => { logEl.textContent = ''; };
+
+    function setBadge(el, text, cls = '') {
+      el.textContent = text;
+      el.className = 'badge ' + cls;
+    }
+
+    // ---- Canvas + WebAudio synthetic media generator ----
+    function createSyntheticStream() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      let frame = 0;
+      const timer = setInterval(() => {
+        frame++;
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Animated color bars
+        const colors = ['#38bdf8', '#22c55e', '#eab308', '#f97316', '#ec4899', '#a855f7'];
+        colors.forEach((c, i) => {
+          ctx.fillStyle = c;
+          ctx.fillRect(i * 106, 0, 107, 40);
+        });
+
+        // Bouncing ball
+        const x = 60 + Math.abs(((frame * 6) % 1040) - 520);
+        const y = 180 + Math.sin(frame * 0.12) * 80;
+        ctx.beginPath();
+        ctx.arc(x, y, 28, 0, Math.PI * 2);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fill();
+
+        // Timecode overlay
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 28px monospace';
+        ctx.fillText(`YAMS WHIP LIVE  #${frame}`, 40, 120);
+        ctx.font = '20px monospace';
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(new Date().toISOString(), 40, 320);
+      }, 33);
+
+      const videoStream = canvas.captureStream(30);
+
+      // Gentle 440Hz sine tone via WebAudio
+      let audioCtx = null;
+      try {
+        audioCtx = new AudioContext();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        gain.gain.value = 0.05;
+        osc.frequency.value = 440;
+        const dest = audioCtx.createMediaStreamDestination();
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start();
+        dest.stream.getAudioTracks().forEach(t => videoStream.addTrack(t));
+      } catch (e) {
+        log('WebAudio init skipped: ' + e.message);
+      }
+
+      return {
+        stream: videoStream,
+        cleanup: () => {
+          clearInterval(timer);
+          if (audioCtx) audioCtx.close().catch(() => {});
+        }
+      };
+    }
+
+    // ---- WHIP State ----
+    let whipPc = null;
+    let whipResourceUrl = null;
+    let whipCleanup = null;
+    let whipStatsTimer = null;
+
+    const whipSourceEl = document.getElementById('whipSource');
+    const whipFileEl = document.getElementById('whipFile');
+    whipSourceEl.onchange = () => {
+      whipFileEl.style.display = whipSourceEl.value === 'file' ? 'inline-block' : 'none';
+    };
+
+    async function startWhip() {
+      const url = document.getElementById('whipUrl').value.trim();
+      const badge = document.getElementById('whipBadge');
+      const preview = document.getElementById('whipPreview');
+      setBadge(badge, 'connecting', 'warn');
+
+      try {
+        let stream;
+        if (whipSourceEl.value === 'canvas') {
+          const gen = createSyntheticStream();
+          stream = gen.stream;
+          whipCleanup = gen.cleanup;
+          preview.srcObject = stream;
+        } else if (whipSourceEl.value === 'file') {
+          const file = whipFileEl.files[0];
+          if (!file) throw new Error('请先选择一个本地视频文件');
+          preview.srcObject = null;
+          preview.src = URL.createObjectURL(file);
+          preview.loop = true;
+          await preview.play();
+          stream = preview.captureStream();
+          whipCleanup = () => { preview.pause(); preview.src = ''; };
+        } else {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+          preview.srcObject = stream;
+          whipCleanup = () => stream.getTracks().forEach(t => t.stop());
+        }
+
+        whipPc = new RTCPeerConnection({ iceServers: [] });
+        for (const track of stream.getTracks()) {
+          const transceiver = whipPc.addTransceiver(track, { direction: 'sendonly', streams: [stream] });
+          if (track.kind === 'video' && RTCRtpReceiver.getCapabilities) {
+            const h264 = RTCRtpReceiver.getCapabilities('video').codecs.filter(
+              c => c.mimeType.toLowerCase() === 'video/h264'
+            );
+            if (h264.length > 0 && transceiver.setCodecPreferences) {
+              transceiver.setCodecPreferences(h264);
+            }
+          }
+        }
+
+        whipPc.oniceconnectionstatechange = () => {
+          document.getElementById('whipIce').textContent = `${whipPc.iceConnectionState} / ${whipPc.connectionState}`;
+          if (whipPc.iceConnectionState === 'connected' || whipPc.iceConnectionState === 'completed') {
+            setBadge(badge, 'publishing', 'ok');
+          } else if (whipPc.iceConnectionState === 'failed') {
+            setBadge(badge, 'ice failed', 'err');
+          }
+          log(`[WHIP] ICE=${whipPc.iceConnectionState}, Conn=${whipPc.connectionState}`);
+        };
+        whipPc.onconnectionstatechange = whipPc.oniceconnectionstatechange;
+
+        const offer = await whipPc.createOffer();
+        await whipPc.setLocalDescription(offer);
+
+        log(`[WHIP] POST ${url}`);
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: offer.sdp,
+        });
+        if (!resp.ok) {
+          throw new Error(`WHIP HTTP ${resp.status}: ${await resp.text()}`);
+        }
+        const location = resp.headers.get('Location');
+        const etag = resp.headers.get('ETag');
+        const answerSdp = await resp.text();
+        whipResourceUrl = location ? new URL(location, url).toString() : null;
+        log(`[WHIP] 201 Created, Location=${location}, ETag=${etag}`);
+
+        await whipPc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+        document.getElementById('whipStartBtn').disabled = true;
+        document.getElementById('whipStopBtn').disabled = false;
+
+        whipStatsTimer = setInterval(async () => {
+          if (!whipPc) return;
+          const stats = await whipPc.getStats();
+          let vPkts = 0, aPkts = 0, bytes = 0;
+          stats.forEach(s => {
+            if (s.type === 'outbound-rtp') {
+              if (s.kind === 'video') vPkts += s.packetsSent || 0;
+              if (s.kind === 'audio') aPkts += s.packetsSent || 0;
+              bytes += s.bytesSent || 0;
+            }
+          });
+          document.getElementById('whipPkts').textContent = `${vPkts} / ${aPkts}`;
+          document.getElementById('whipBytes').textContent = `${(bytes / 1024).toFixed(1)} KB`;
+        }, 500);
+      } catch (err) {
+        log(`[WHIP] ERROR: ${err.message}`);
+        setBadge(badge, 'error', 'err');
+        await stopWhip();
+      }
+    }
+
+    async function stopWhip() {
+      clearInterval(whipStatsTimer);
+      whipStatsTimer = null;
+      if (whipPc) { whipPc.close(); whipPc = null; }
+      if (whipCleanup) { whipCleanup(); whipCleanup = null; }
+      if (whipResourceUrl) {
+        try {
+          const r = await fetch(whipResourceUrl, { method: 'DELETE' });
+          log(`[WHIP] DELETE ${whipResourceUrl} -> ${r.status}`);
+        } catch (e) {
+          log(`[WHIP] DELETE error: ${e.message}`);
+        }
+        whipResourceUrl = null;
+      }
+      document.getElementById('whipStartBtn').disabled = false;
+      document.getElementById('whipStopBtn').disabled = true;
+      setBadge(document.getElementById('whipBadge'), 'idle');
+    }
+
+    document.getElementById('whipStartBtn').onclick = startWhip;
+    document.getElementById('whipStopBtn').onclick = stopWhip;
+
+    // ---- WHEP State ----
+    let whepPc = null;
+    let whepResourceUrl = null;
+    let whepStatsTimer = null;
+
+    document.getElementById('presetRtmpBtn').onclick = () => {
+      document.getElementById('whepUrl').value = 'http://127.0.0.1:8000/webrtc/v1/whep/live/test';
+    };
+    document.getElementById('presetWhipBtn').onclick = () => {
+      document.getElementById('whepUrl').value = 'http://127.0.0.1:8000/webrtc/v1/whep/live/whip_demo';
+    };
+
+    async function startWhep() {
+      const url = document.getElementById('whepUrl').value.trim();
+      const badge = document.getElementById('whepBadge');
+      const videoEl = document.getElementById('whepVideo');
+      setBadge(badge, 'connecting', 'warn');
+
+      try {
+        whepPc = new RTCPeerConnection({ iceServers: [] });
+        whepPc.addTransceiver('video', { direction: 'recvonly' });
+        whepPc.addTransceiver('audio', { direction: 'recvonly' });
+
+        const remoteStream = new MediaStream();
+        videoEl.srcObject = remoteStream;
+        whepPc.ontrack = (ev) => {
+          log(`[WHEP] ontrack: kind=${ev.track.kind}, id=${ev.track.id}`);
+          remoteStream.addTrack(ev.track);
+          videoEl.play().catch(() => {});
+        };
+
+        whepPc.oniceconnectionstatechange = () => {
+          document.getElementById('whepIce').textContent = `${whepPc.iceConnectionState} / ${whepPc.connectionState}`;
+          if (whepPc.iceConnectionState === 'connected' || whepPc.iceConnectionState === 'completed') {
+            setBadge(badge, 'playing', 'ok');
+          } else if (whepPc.iceConnectionState === 'failed') {
+            setBadge(badge, 'ice failed', 'err');
+          }
+          log(`[WHEP] ICE=${whepPc.iceConnectionState}, Conn=${whepPc.connectionState}`);
+        };
+        whepPc.onconnectionstatechange = whepPc.oniceconnectionstatechange;
+
+        const offer = await whepPc.createOffer();
+        await whepPc.setLocalDescription(offer);
+
+        log(`[WHEP] POST ${url}`);
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: offer.sdp,
+        });
+        if (!resp.ok) {
+          throw new Error(`WHEP HTTP ${resp.status}: ${await resp.text()}`);
+        }
+        const location = resp.headers.get('Location');
+        const etag = resp.headers.get('ETag');
+        const answerSdp = await resp.text();
+        whepResourceUrl = location ? new URL(location, url).toString() : null;
+        log(`[WHEP] 201 Created, Location=${location}, ETag=${etag}`);
+
+        await whepPc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+        document.getElementById('whepStartBtn').disabled = true;
+        document.getElementById('whepStopBtn').disabled = false;
+
+        whepStatsTimer = setInterval(async () => {
+          if (!whepPc) return;
+          const stats = await whepPc.getStats();
+          let vPkts = 0, aPkts = 0, framesDecoded = 0;
+          stats.forEach(s => {
+            if (s.type === 'inbound-rtp') {
+              if (s.kind === 'video') {
+                vPkts += s.packetsReceived || 0;
+                framesDecoded += s.framesDecoded || 0;
+              }
+              if (s.kind === 'audio') aPkts += s.packetsReceived || 0;
+            }
+          });
+          document.getElementById('whepPkts').textContent = `${vPkts} / ${aPkts}`;
+          document.getElementById('whepRes').textContent =
+            `${videoEl.videoWidth}x${videoEl.videoHeight} / ${framesDecoded}f`;
+        }, 500);
+      } catch (err) {
+        log(`[WHEP] ERROR: ${err.message}`);
+        setBadge(badge, 'error', 'err');
+        await stopWhep();
+      }
+    }
+
+    async function stopWhep() {
+      clearInterval(whepStatsTimer);
+      whepStatsTimer = null;
+      if (whepPc) { whepPc.close(); whepPc = null; }
+      if (whepResourceUrl) {
+        try {
+          const r = await fetch(whepResourceUrl, { method: 'DELETE' });
+          log(`[WHEP] DELETE ${whepResourceUrl} -> ${r.status}`);
+        } catch (e) {
+          log(`[WHEP] DELETE error: ${e.message}`);
+        }
+        whepResourceUrl = null;
+      }
+      document.getElementById('whepStartBtn').disabled = false;
+      document.getElementById('whepStopBtn').disabled = true;
+      setBadge(document.getElementById('whepBadge'), 'idle');
+    }
+
+    document.getElementById('whepStartBtn').onclick = startWhep;
+    document.getElementById('whepStopBtn').onclick = stopWhep;
+  </script>
+</body>
+</html>

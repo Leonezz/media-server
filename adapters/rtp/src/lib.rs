@@ -157,3 +157,39 @@ pub fn rtp_buffer_item_to_media_frame(
         },
     }
 }
+
+/// Extract an H.264 `MediaFrame::VideoConfig` from an in-band `RtpBufferItem` that carries
+/// both SPS and PPS NAL units (e.g., WebRTC WHIP or RTSP streams without `sprop-parameter-sets`,
+/// or mid-stream resolution changes).
+///
+/// Returns `(sps_raw_bytes, pps_raw_bytes, MediaFrame::VideoConfig)` so callers can deduplicate
+/// and only emit to `StreamCenter` on the first keyframe or when SPS/PPS actually change.
+pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u8>, MediaFrame)> {
+    let RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) = item else {
+        return None;
+    };
+    let (Some(sps_nalu), Some(pps_nalu)) = (&h264.sps, &h264.pps) else {
+        return None;
+    };
+
+    let sps = codec_h264::sps::Sps::try_from(sps_nalu).ok()?;
+    let chroma = sps
+        .get_chroma_format_idc()
+        .unwrap_or(codec_h264::sps::chroma_format_idc::ChromaFormatIdc::Chroma420);
+    let pps = codec_h264::pps::Pps::try_from((chroma, pps_nalu)).ok()?;
+    let avc_record =
+        codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::from((
+            &sps, &pps,
+        ));
+
+    let mut sps_bytes = Vec::with_capacity(sps_nalu.get_packet_bytes_count());
+    let mut pps_bytes = Vec::with_capacity(pps_nalu.get_packet_bytes_count());
+    sps_nalu.write_to(&mut sps_bytes).ok()?;
+    pps_nalu.write_to(&mut pps_bytes).ok()?;
+
+    let config_frame = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(avc_record)),
+    };
+    Some((sps_bytes, pps_bytes, config_frame))
+}
