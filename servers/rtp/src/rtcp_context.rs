@@ -12,7 +12,6 @@ use rtp_formats::rtcp::{
 };
 use std::{
     collections::HashMap,
-    ops::Mul,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use utils::{
@@ -332,9 +331,11 @@ impl RtcpContext {
         &self,
         current_timestamp: SystemTime,
     ) -> Vec<rtp_formats::rtcp::report_block::ReportBlock> {
-        let count = self.participants.len().min(31);
-        let iter = self.participants.values().take(count);
-        iter.map(|v| v.generate_report_block(current_timestamp))
+        self.participants
+            .iter()
+            .filter(|(ssrc, _)| **ssrc != self.ssrc)
+            .take(31)
+            .map(|(_, v)| v.generate_report_block(current_timestamp))
             .collect()
     }
 
@@ -356,10 +357,12 @@ impl RtcpContext {
         &self,
         current_timestamp: SystemTime,
     ) -> RtpSessionResult<RtcpReceiverReport> {
-        rtp_formats::rtcp::receiver_report::RtcpReceiverReport::builder()
+        let mut rr = rtp_formats::rtcp::receiver_report::RtcpReceiverReport::builder()
             .report_blocks(self.generate_report_blocks(current_timestamp))
             .build()
-            .map_err(RtpSessionError::RtpFormatError)
+            .map_err(RtpSessionError::RtpFormatError)?;
+        rr.sender_ssrc = self.ssrc;
+        Ok(rr)
     }
 
     fn generate_sdes(&self) -> RtpSessionResult<RtcpSourceDescriptionPacket> {
@@ -405,21 +408,12 @@ impl RtcpContext {
             if let Some(first_rtp_sent_timestamp) = first_rtp_sent_timestamp
                 && let Some(first_rtp_sent_timestamp_rtp) = first_rtp_sent_timestamp_rtp
             {
-                let rtp_timestamp = first_rtp_sent_timestamp_rtp
-                    .checked_add(
-                        (current_timestamp
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap()
-                            .as_secs_f64()
-                            - first_rtp_sent_timestamp
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs_f64())
-                        .mul(self.rtp_clockrate.to_f64().unwrap())
-                        .to_u32()
-                        .unwrap(),
-                    )
-                    .unwrap();
+                let elapsed_secs = current_timestamp
+                    .duration_since(first_rtp_sent_timestamp)
+                    .unwrap_or_default()
+                    .as_secs_f64();
+                let delta_ticks = (elapsed_secs * (self.rtp_clockrate as f64)) as u64;
+                let rtp_timestamp = first_rtp_sent_timestamp_rtp.wrapping_add(delta_ticks as u32);
                 builder = builder.packet(RtcpPacket::SenderReport(
                     self.generate_sender_report(rtp_timestamp, current_timestamp)?,
                 ));

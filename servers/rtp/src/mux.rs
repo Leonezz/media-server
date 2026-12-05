@@ -8,7 +8,7 @@ use rtp_formats::{
     rtcp::{
         RtcpPacket,
         compound_packet::RtcpCompoundPacket,
-        feedback::{RtcpFeedbackPacket, RtcpNackPacket, RtcpPliPacket},
+        feedback::{RtcpFeedbackPacket, RtcpNackPacket, RtcpPliPacket, RtcpRembPacket},
     },
 };
 use utils::traits::reader::TryReadFrom;
@@ -196,6 +196,44 @@ impl RtpMuxedEngine {
     /// Build a PLI packet requesting a keyframe for `media_ssrc`.
     pub fn build_pli(sender_ssrc: u32, media_ssrc: u32) -> RtcpPliPacket {
         RtcpPliPacket::new(sender_ssrc, media_ssrc)
+    }
+
+    /// Build a REMB packet advertising receiver estimated maximum bitrate (`bps`) for `media_ssrcs`.
+    pub fn build_remb(sender_ssrc: u32, bitrate_bps: u64, media_ssrcs: Vec<u32>) -> RtcpRembPacket {
+        RtcpRembPacket::new(sender_ssrc, bitrate_bps, media_ssrcs)
+    }
+
+    /// Build a periodic RTCP compound report (SR if `ssrc` has sent RTP, otherwise RR) + SDES + optional extra packets.
+    pub fn build_rtcp_report(
+        &mut self,
+        ssrc: u32,
+        now: SystemTime,
+        extra_packets: Vec<RtcpPacket>,
+    ) -> RtpSessionResult<Option<RtcpCompoundPacket>> {
+        let Some(track) = self.tracks.get_mut(&ssrc) else {
+            return Ok(None);
+        };
+        let compound =
+            track
+                .rtcp_context
+                .generate_rtcp_compound_packet(now, false, None, extra_packets)?;
+        track
+            .rtcp_context
+            .on_rtcp_compound_packet_sent(&compound, now);
+        Ok(Some(compound))
+    }
+
+    /// Record an incoming RTP packet against an explicit local receiver track `local_ssrc`
+    /// so that `build_rtcp_report(local_ssrc, ...)` includes a Receiver Report block for the remote sender.
+    pub fn record_remote_rtp_for_receiver(
+        &mut self,
+        local_ssrc: u32,
+        packet: &RtpTrivialPacket,
+        now: SystemTime,
+    ) {
+        if let Some(track) = self.tracks.get_mut(&local_ssrc) {
+            track.rtcp_context.on_rtp_packet_received(packet, now);
+        }
     }
 }
 

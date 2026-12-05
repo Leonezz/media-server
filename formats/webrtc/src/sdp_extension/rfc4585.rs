@@ -39,6 +39,14 @@ impl RtcpFb {
             param: Some("fir".to_owned()),
         }
     }
+
+    pub fn goog_remb(pt: u8) -> Self {
+        Self {
+            payload_type: pt.to_string(),
+            fb_type: "goog-remb".to_owned(),
+            param: None,
+        }
+    }
 }
 
 impl SdpAttributeExtension for RtcpFb {

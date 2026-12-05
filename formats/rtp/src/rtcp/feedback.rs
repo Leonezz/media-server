@@ -21,6 +21,8 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 pub const RTPFB_FMT_NACK: u8 = 1;
 pub const PSFB_FMT_PLI: u8 = 1;
 pub const PSFB_FMT_FIR: u8 = 4;
+pub const PSFB_FMT_REMB: u8 = 15;
+pub const REMB_UNIQUE_ID: &[u8; 4] = b"REMB";
 
 /// A single RFC 4585 §6.2.1 Generic NACK FCI entry (PID + BLP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,12 +285,100 @@ impl<W: io::Write> WriteTo<W> for RtcpFirPacket {
     }
 }
 
+/// Receiver Estimated Maximum Bitrate (`draft-alvestrand-rmcat-remb`, PT=206, FMT=15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtcpRembPacket {
+    pub header: RtcpCommonHeader,
+    pub sender_ssrc: u32,
+    pub media_ssrc: u32,
+    pub bitrate_bps: u64,
+    pub ssrcs: Vec<u32>,
+}
+
+impl RtcpRembPacket {
+    pub fn new(sender_ssrc: u32, bitrate_bps: u64, ssrcs: Vec<u32>) -> Self {
+        // 8 bytes (sender_ssrc + media_ssrc) + 4 bytes ("REMB") + 4 bytes (num_ssrc + exp/mantissa) + 4 * ssrcs.len()
+        let length = (4 + ssrcs.len()) as u16;
+        let header = RtcpCommonHeader {
+            version: 2,
+            padding: false,
+            count: PSFB_FMT_REMB,
+            payload_type: RtcpPayloadType::PayloadSpecificFeedback,
+            length,
+        };
+        Self {
+            header,
+            sender_ssrc,
+            media_ssrc: 0,
+            bitrate_bps,
+            ssrcs,
+        }
+    }
+
+    fn encode_bitrate(bitrate_bps: u64) -> (u8, u32) {
+        let mut exp: u8 = 0;
+        let mut mantissa = bitrate_bps;
+        while mantissa > 0x3_FFFF && exp < 63 {
+            mantissa >>= 1;
+            exp += 1;
+        }
+        (exp, (mantissa & 0x3_FFFF) as u32)
+    }
+
+    fn decode_bitrate(exp: u8, mantissa: u32) -> u64 {
+        (mantissa as u64)
+            .checked_shl(exp as u32)
+            .unwrap_or(u64::MAX)
+    }
+}
+
+impl RtcpPacketSizeTrait for RtcpRembPacket {
+    fn get_packet_bytes_count_without_padding(&self) -> usize {
+        RtcpCommonHeader::bytes_count() + 8 + 8 + self.ssrcs.len() * 4
+    }
+
+    fn get_header(&self) -> RtcpCommonHeader {
+        let mut header = self.header;
+        header.payload_type = RtcpPayloadType::PayloadSpecificFeedback;
+        header.count = PSFB_FMT_REMB;
+        header.length = (self.get_packet_bytes_count() / 4).saturating_sub(1) as u16;
+        header
+    }
+}
+
+impl DynamicSizedPacket for RtcpRembPacket {
+    fn get_packet_bytes_count(&self) -> usize {
+        let raw = self.get_packet_bytes_count_without_padding();
+        raw + rtp_get_padding_size(raw)
+    }
+}
+
+impl<W: io::Write> WriteTo<W> for RtcpRembPacket {
+    type Error = RtpError;
+    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+        self.get_header().write_to(writer)?;
+        writer.write_u32::<BigEndian>(self.sender_ssrc)?;
+        writer.write_u32::<BigEndian>(self.media_ssrc)?;
+        writer.write_all(REMB_UNIQUE_ID)?;
+        let (exp, mantissa) = Self::encode_bitrate(self.bitrate_bps);
+        writer.write_u8(self.ssrcs.len() as u8)?;
+        writer.write_u8((exp << 2) | ((mantissa >> 16) as u8 & 0x03))?;
+        writer.write_u8(((mantissa >> 8) & 0xFF) as u8)?;
+        writer.write_u8((mantissa & 0xFF) as u8)?;
+        for &ssrc in &self.ssrcs {
+            writer.write_u32::<BigEndian>(ssrc)?;
+        }
+        Ok(())
+    }
+}
+
 /// Unified RTCP AVPF feedback packet enum (covers PT=205 RTPFB and PT=206 PSFB).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtcpFeedbackPacket {
     Nack(RtcpNackPacket),
     Pli(RtcpPliPacket),
     Fir(RtcpFirPacket),
+    Remb(RtcpRembPacket),
     Unknown {
         header: RtcpCommonHeader,
         sender_ssrc: u32,
@@ -303,6 +393,7 @@ impl RtcpFeedbackPacket {
             Self::Nack(p) => p.sender_ssrc,
             Self::Pli(p) => p.sender_ssrc,
             Self::Fir(p) => p.sender_ssrc,
+            Self::Remb(p) => p.sender_ssrc,
             Self::Unknown { sender_ssrc, .. } => *sender_ssrc,
         }
     }
@@ -312,6 +403,7 @@ impl RtcpFeedbackPacket {
             Self::Nack(p) => p.media_ssrc,
             Self::Pli(p) => p.media_ssrc,
             Self::Fir(p) => p.media_ssrc,
+            Self::Remb(p) => p.media_ssrc,
             Self::Unknown { media_ssrc, .. } => *media_ssrc,
         }
     }
@@ -323,6 +415,7 @@ impl RtcpPacketSizeTrait for RtcpFeedbackPacket {
             Self::Nack(p) => p.get_packet_bytes_count_without_padding(),
             Self::Pli(p) => p.get_packet_bytes_count_without_padding(),
             Self::Fir(p) => p.get_packet_bytes_count_without_padding(),
+            Self::Remb(p) => p.get_packet_bytes_count_without_padding(),
             Self::Unknown { fci, .. } => RtcpCommonHeader::bytes_count() + 8 + fci.len(),
         }
     }
@@ -332,6 +425,7 @@ impl RtcpPacketSizeTrait for RtcpFeedbackPacket {
             Self::Nack(p) => p.get_header(),
             Self::Pli(p) => p.get_header(),
             Self::Fir(p) => p.get_header(),
+            Self::Remb(p) => p.get_header(),
             Self::Unknown { header, .. } => *header,
         }
     }
@@ -404,6 +498,31 @@ impl<R: Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpFeedbackPacket {
                     entries,
                 }))
             }
+            (RtcpPayloadType::PayloadSpecificFeedback, PSFB_FMT_REMB)
+                if fci_bytes.len() >= 8 && &fci_bytes[0..4] == REMB_UNIQUE_ID =>
+            {
+                let num_ssrcs = fci_bytes[4] as usize;
+                let exp = fci_bytes[5] >> 2;
+                let mantissa = (((fci_bytes[5] & 0x03) as u32) << 16)
+                    | ((fci_bytes[6] as u32) << 8)
+                    | (fci_bytes[7] as u32);
+                let bitrate_bps = RtcpRembPacket::decode_bitrate(exp, mantissa);
+                let mut ssrcs = Vec::with_capacity(num_ssrcs);
+                let mut cursor = io::Cursor::new(&fci_bytes[8..]);
+                for _ in 0..num_ssrcs {
+                    if (cursor.position() as usize) + 4 > fci_bytes.len() - 8 {
+                        break;
+                    }
+                    ssrcs.push(cursor.read_u32::<BigEndian>()?);
+                }
+                Ok(Self::Remb(RtcpRembPacket {
+                    header,
+                    sender_ssrc,
+                    media_ssrc,
+                    bitrate_bps,
+                    ssrcs,
+                }))
+            }
             _ => Ok(Self::Unknown {
                 header,
                 sender_ssrc,
@@ -421,6 +540,7 @@ impl<W: io::Write> WriteTo<W> for RtcpFeedbackPacket {
             Self::Nack(p) => p.write_to(writer),
             Self::Pli(p) => p.write_to(writer),
             Self::Fir(p) => p.write_to(writer),
+            Self::Remb(p) => p.write_to(writer),
             Self::Unknown {
                 header,
                 sender_ssrc,
@@ -528,6 +648,28 @@ mod tests {
                 assert_eq!(p.entries[0].seq_nr, 7);
             }
             other => panic!("expected FIR, got {:?}", other),
+        }
+
+        let remb = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(RtcpRembPacket::new(
+            0x1234_5678,
+            4_000_000,
+            vec![0xABCD_EF01],
+        )));
+        buf.clear();
+        remb.write_to(&mut buf).unwrap();
+        let mut cur = Cursor::new(&buf);
+        let hdr = RtcpCommonHeader::try_read_from(&mut cur).unwrap().unwrap();
+        let decoded = RtcpPacket::try_read_remaining_from(hdr, &mut cur)
+            .unwrap()
+            .unwrap();
+        match decoded {
+            RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(p)) => {
+                assert_eq!(p.sender_ssrc, 0x1234_5678);
+                assert_eq!(p.ssrcs, vec![0xABCD_EF01]);
+                // Bitrate mantissa/exp rounding is within 1% of 4_000_000
+                assert!((3_960_000..=4_040_000).contains(&p.bitrate_bps));
+            }
+            other => panic!("expected REMB, got {:?}", other),
         }
     }
 }
