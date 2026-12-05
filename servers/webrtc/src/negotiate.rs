@@ -49,6 +49,7 @@ pub struct NegotiatedSession {
     pub remote_ufrag: String,
     pub remote_pwd: String,
     pub remote_fingerprint: Option<String>,
+    pub dtls_setup: SetupRole,
     pub video: Option<NegotiatedTrack>,
     pub audio: Option<NegotiatedTrack>,
     pub answer_sdp: String,
@@ -76,7 +77,8 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
     let remote_pwd = find_attr::<IcePwd>(&offer)
         .map(|p| p.0)
         .ok_or_else(|| WebRtcServerError::Negotiation("offer missing a=ice-pwd".into()))?;
-    let remote_fingerprint = find_attr::<Fingerprint>(&offer).map(|fp| fp.value);
+    let remote_fingerprint = find_sha256_fingerprint(&offer);
+    let dtls_setup = negotiate_dtls_setup(&offer)?;
 
     let mut rng = rand::rng();
     let sess_id: u64 = rng.random_range(1_000_000..9_999_999_999);
@@ -134,6 +136,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                 media_type.clone(),
                 &track,
                 params.role,
+                dtls_setup,
                 params.local_ufrag,
                 params.local_pwd,
                 params.cert_fingerprint,
@@ -194,10 +197,45 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
         remote_ufrag,
         remote_pwd,
         remote_fingerprint,
+        dtls_setup,
         video: negotiated_video,
         audio: negotiated_audio,
         answer_sdp: answer.to_string(),
     })
+}
+
+fn find_sha256_fingerprint(sdp: &Sdp) -> Option<String> {
+    let all_fps = sdp
+        .attributes
+        .iter()
+        .chain(
+            sdp.media_description
+                .iter()
+                .flat_map(|m| m.attributes.iter()),
+        )
+        .filter_map(|a| Fingerprint::try_from_attr(a).ok());
+
+    let mut fallback = None;
+    for fp in all_fps {
+        if fp.hash_func.eq_ignore_ascii_case("sha-256") {
+            return Some(fp.value);
+        }
+        if fallback.is_none() {
+            fallback = Some(fp.value);
+        }
+    }
+    fallback
+}
+
+/// Determine server's DTLS `a=setup` Answer role from client Offer (RFC 4145 §4.1 / RFC 8122 §4).
+fn negotiate_dtls_setup(offer: &Sdp) -> WebRtcServerResult<SetupRole> {
+    match find_attr::<Setup>(offer).map(|s| s.0) {
+        Some(SetupRole::Passive) => Ok(SetupRole::Active),
+        Some(SetupRole::Active | SetupRole::Actpass) | None => Ok(SetupRole::Passive),
+        Some(SetupRole::Holdconn) => Err(WebRtcServerError::Negotiation(
+            "offer a=setup:holdconn is not supported".into(),
+        )),
+    }
 }
 
 fn find_attr<T: SdpAttributeExtension>(sdp: &Sdp) -> Option<T> {
@@ -276,6 +314,7 @@ fn build_accepted_media(
     media_type: SDPMediaType,
     track: &NegotiatedTrack,
     role: SessionRole,
+    dtls_setup: SetupRole,
     local_ufrag: &str,
     local_pwd: &str,
     cert_fingerprint: &str,
@@ -290,7 +329,7 @@ fn build_accepted_media(
         IceUfrag(local_ufrag.to_string()).into_attr(),
         IcePwd(local_pwd.to_string()).into_attr(),
         Fingerprint::sha256(cert_fingerprint).into_attr(),
-        Setup(SetupRole::Passive).into_attr(),
+        Setup(dtls_setup).into_attr(),
     ];
 
     match role {
@@ -492,5 +531,64 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
         .unwrap();
         assert!(whep.answer_sdp.contains("a=sendonly"));
         assert!(whep.answer_sdp.contains("a=ssrc:"));
+        assert_eq!(whep.dtls_setup, SetupRole::Passive);
+    }
+
+    #[test]
+    fn test_negotiate_dtls_setup_roles() {
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+        // Offer a=setup:passive -> Answer a=setup:active (RFC 8122 §4)
+        let passive_offer = SAMPLE_OFFER.replace("a=setup:actpass", "a=setup:passive");
+        let res = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &passive_offer,
+            local_ufrag: "srvUfrag",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            has_video: true,
+            has_audio: true,
+        })
+        .unwrap();
+        assert_eq!(res.dtls_setup, SetupRole::Active);
+        assert!(res.answer_sdp.contains("a=setup:active"));
+        assert!(!res.answer_sdp.contains("a=setup:passive"));
+
+        // Offer a=setup:active -> Answer a=setup:passive
+        let active_offer = SAMPLE_OFFER.replace("a=setup:actpass", "a=setup:active");
+        let res = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &active_offer,
+            local_ufrag: "srvUfrag",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            has_video: true,
+            has_audio: true,
+        })
+        .unwrap();
+        assert_eq!(res.dtls_setup, SetupRole::Passive);
+        assert!(res.answer_sdp.contains("a=setup:passive"));
+
+        // Offer a=setup:holdconn -> rejected
+        let holdconn_offer = SAMPLE_OFFER.replace("a=setup:actpass", "a=setup:holdconn");
+        assert!(
+            negotiate_sdp(NegotiateParams {
+                role: SessionRole::WhipPublish,
+                offer_sdp: &holdconn_offer,
+                local_ufrag: "srvUfrag",
+                local_pwd: "srvPassword1234567890123",
+                cert_fingerprint: fp,
+                candidate_ips: &ips,
+                udp_port: 8000,
+                has_video: true,
+                has_audio: true,
+            })
+            .is_err()
+        );
     }
 }
