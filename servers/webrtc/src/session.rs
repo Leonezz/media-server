@@ -15,7 +15,10 @@ use rtp_formats::{
         },
         opus::{OPUS_RTP_CLOCK_RATE, RtpOpusPacketizer, RtpOpusSequencer},
     },
-    header::RtpHeaderBuilder,
+    header::{
+        RtpHeaderBuilder, RtpHeaderExtension, RtpHeaderExtensionEntry, decode_transport_wide_cc,
+        encode_abs_send_time, encode_transport_wide_cc,
+    },
     packet::{
         RtpTrivialPacket,
         packetizer::{RtpPacketizerItem, RtpTrivialPacketPacketizer},
@@ -23,7 +26,10 @@ use rtp_formats::{
     },
     rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket},
 };
-use rtp_session::mux::{MuxedPacketOutput, RtpFeedbackEvent, RtpMuxedEngine, is_rtcp_packet};
+use rtp_session::{
+    mux::{MuxedPacketOutput, RtpFeedbackEvent, RtpMuxedEngine, is_rtcp_packet},
+    twcc::TwccReceiver,
+};
 use stream_center::{
     control::StreamControl,
     events::{PublishResponse, StreamCenterEvent, SubscribeResponse},
@@ -34,6 +40,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time,
 };
+use tokio_util::bytes::Bytes;
 use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo};
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::rfc8122::SetupRole;
@@ -103,6 +110,8 @@ pub struct WebRtcSession {
 
     // RTP/RTCP state
     mux_engine: RtpMuxedEngine,
+    twcc_receiver: TwccReceiver,
+    outbound_twcc_seq: u16,
     video_sequencer: RtpH264Sequencer,
     audio_sequencer: RtpOpusSequencer,
     video_ts_base: Option<u32>,
@@ -214,6 +223,8 @@ impl WebRtcSession {
             stream_handle,
             idle_timeout,
             mux_engine,
+            twcc_receiver: TwccReceiver::new(),
+            outbound_twcc_seq: 0,
             video_sequencer: RtpH264Sequencer::new(
                 PacketizationMode::NonInterleaved,
                 Default::default(),
@@ -515,6 +526,28 @@ impl WebRtcSession {
             self.send_rtcp_compound(&compound).await?;
         }
 
+        if self.role == SessionRole::WhipPublish
+            && self.srtp.is_some()
+            && self.negotiated.transport_cc
+            && let Some(media_ssrc) = self.remote_video_ssrc.or(self.remote_audio_ssrc)
+        {
+            let sender_ssrc = self
+                .negotiated
+                .video
+                .as_ref()
+                .or(self.negotiated.audio.as_ref())
+                .map(|t| t.ssrc)
+                .unwrap_or(1);
+            if let Some(twcc) = self.twcc_receiver.build_feedback(sender_ssrc, media_ssrc) {
+                let compound = RtcpCompoundPacket::builder()
+                    .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
+                        twcc,
+                    )))
+                    .build()?;
+                self.send_rtcp_compound(&compound).await?;
+            }
+        }
+
         if self.srtp.is_some() && self.last_rtcp_report.elapsed() >= RTCP_REPORT_INTERVAL {
             self.last_rtcp_report = Instant::now();
             self.send_periodic_rtcp_reports().await?;
@@ -635,17 +668,37 @@ impl WebRtcSession {
     }
 
     async fn handle_incoming_whip_rtp(&mut self, pkt: RtpTrivialPacket) {
+        if let Some(twcc_id) = self.negotiated.extmap.transport_wide_cc
+            && let Some(payload) = pkt.header.get_extension_payload(twcc_id)
+            && let Some(twcc_seq) = decode_transport_wide_cc(&payload)
+        {
+            self.twcc_receiver.on_packet(twcc_seq, Instant::now());
+        }
+
+        let header_mid = self
+            .negotiated
+            .extmap
+            .mid
+            .and_then(|mid_id| pkt.header.get_extension_payload(mid_id))
+            .and_then(|bytes| std::str::from_utf8(&bytes).ok().map(str::to_owned));
+
         let pt = pkt.header.payload_type;
         let ssrc = pkt.header.ssrc;
         let ts = pkt.header.timestamp;
 
-        if let Some(local_v_ssrc) = self
-            .negotiated
-            .video
-            .as_ref()
-            .filter(|v| v.payload_type == pt)
-            .map(|v| v.ssrc)
-        {
+        let is_video = self.negotiated.video.as_ref().is_some_and(|v| {
+            header_mid
+                .as_deref()
+                .map_or(v.payload_type == pt, |m| m == v.mid)
+        });
+        let is_audio = !is_video
+            && self.negotiated.audio.as_ref().is_some_and(|a| {
+                header_mid
+                    .as_deref()
+                    .map_or(a.payload_type == pt, |m| m == a.mid)
+            });
+
+        if is_video && let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_v_ssrc, &pkt, SystemTime::now());
             if self.remote_video_ssrc != Some(ssrc) {
@@ -691,12 +744,8 @@ impl WebRtcSession {
                     }
                 }
             }
-        } else if let Some(local_a_ssrc) = self
-            .negotiated
-            .audio
-            .as_ref()
-            .filter(|a| a.payload_type == pt)
-            .map(|a| a.ssrc)
+        } else if is_audio
+            && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
         {
             if self.remote_audio_ssrc != Some(ssrc) {
                 self.remote_audio_ssrc = Some(ssrc);
@@ -821,7 +870,9 @@ impl WebRtcSession {
             return Ok(());
         }
 
-        for rtp in packets {
+        let now = SystemTime::now();
+        for mut rtp in packets {
+            self.attach_rtp_header_extensions(&mut rtp, now);
             self.send_rtp_packet(&rtp, true).await?;
         }
 
@@ -833,6 +884,55 @@ impl WebRtcSession {
             &self.negotiated,
         );
         Ok(())
+    }
+
+    fn attach_rtp_header_extensions(&mut self, pkt: &mut RtpTrivialPacket, now: SystemTime) {
+        if self.negotiated.extmap.is_empty() {
+            return;
+        }
+        let mut entries = Vec::with_capacity(3);
+        if let Some(mid_id) = self.negotiated.extmap.mid {
+            let mid = self
+                .negotiated
+                .video
+                .as_ref()
+                .filter(|v| v.ssrc == pkt.header.ssrc)
+                .map(|v| v.mid.as_str())
+                .or_else(|| {
+                    self.negotiated
+                        .audio
+                        .as_ref()
+                        .filter(|a| a.ssrc == pkt.header.ssrc)
+                        .map(|a| a.mid.as_str())
+                });
+            if let Some(mid) = mid
+                && !mid.is_empty()
+            {
+                entries.push(RtpHeaderExtensionEntry {
+                    id: mid_id,
+                    payload: Bytes::copy_from_slice(mid.as_bytes()),
+                });
+            }
+        }
+        if let Some(ast_id) = self.negotiated.extmap.abs_send_time {
+            entries.push(RtpHeaderExtensionEntry {
+                id: ast_id,
+                payload: Bytes::copy_from_slice(&encode_abs_send_time(now)),
+            });
+        }
+        if let Some(twcc_id) = self.negotiated.extmap.transport_wide_cc {
+            let seq = self.outbound_twcc_seq;
+            self.outbound_twcc_seq = seq.wrapping_add(1);
+            entries.push(RtpHeaderExtensionEntry {
+                id: twcc_id,
+                payload: Bytes::copy_from_slice(&encode_transport_wide_cc(seq)),
+            });
+        }
+        if !entries.is_empty()
+            && let Ok(ext) = RtpHeaderExtension::from_entries(&entries)
+        {
+            pkt.header.set_extension(ext);
+        }
     }
 
     async fn send_rtp_packet(
@@ -933,6 +1033,8 @@ mod tests {
             remote_pwd: "remotePassword1234567890".into(),
             remote_fingerprint,
             dtls_setup,
+            extmap: Default::default(),
+            transport_cc: false,
             video: None,
             audio: None,
             answer_sdp: String::new(),

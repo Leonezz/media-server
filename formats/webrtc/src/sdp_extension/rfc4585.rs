@@ -47,6 +47,14 @@ impl RtcpFb {
             param: None,
         }
     }
+
+    pub fn transport_cc(pt: u8) -> Self {
+        Self {
+            payload_type: pt.to_string(),
+            fb_type: "transport-cc".to_owned(),
+            param: None,
+        }
+    }
 }
 
 impl SdpAttributeExtension for RtcpFb {
