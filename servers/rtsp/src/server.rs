@@ -1,11 +1,17 @@
-use crate::{config::RtspServerConfig, errors::RtspServerResult, middleware, session::RtspSession};
+use observability::ObservabilityHub;
 use tokio::sync::mpsc::UnboundedSender;
 use unified_io::tcp::TcpIO;
+
+use crate::{
+    config::RtspServerConfig, errors::RtspServerResult, middleware, obs::RtspSessionObs,
+    session::RtspSession,
+};
 
 #[derive(Debug)]
 pub struct RtspServer {
     stream_center_event_sender: UnboundedSender<stream_center::events::StreamCenterEvent>,
     config: RtspServerConfig,
+    obs_hub: ObservabilityHub,
 }
 
 impl RtspServer {
@@ -16,7 +22,13 @@ impl RtspServer {
         Self {
             stream_center_event_sender,
             config,
+            obs_hub: ObservabilityHub::noop(),
         }
+    }
+
+    pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
+        self.obs_hub = obs_hub;
+        self
     }
 
     pub async fn run(&self) -> RtspServerResult<()> {
@@ -27,11 +39,14 @@ impl RtspServer {
             let (tcp_stream, addr) = listener.accept().await?;
             tracing::info!("got new rtsp connection, peer addr: {}", addr);
 
+            let session_obs = RtspSessionObs::register(&self.obs_hub, addr);
+
             let mut session = RtspSession::new(
                 self.stream_center_event_sender.clone(),
                 Box::pin(TcpIO::new(tcp_stream)),
                 addr.to_owned(),
             )
+            .with_observability(session_obs)
             .with_middleware(Box::new(middleware::file_dumpper::DialogFileDumpper::new(
                 format!(
                     "./debug/rtsp-{}.log",
@@ -43,14 +58,17 @@ impl RtspServer {
                 middleware::response_header_appender::ResponseHeaderAppender {},
             ));
             tokio::task::spawn(async move {
-                match session.run().await {
+                let reason = match session.run().await {
                     Ok(()) => {
                         tracing::info!("rtsp session gracefully closed, peer addr: {}", addr);
+                        "graceful"
                     }
                     Err(err) => {
                         tracing::error!("rtsp session exit with error: {}", err);
+                        "closed_or_eof"
                     }
                 };
+                session.finish_observability(reason);
             });
         }
     }

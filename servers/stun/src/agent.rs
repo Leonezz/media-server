@@ -13,7 +13,10 @@ use stun_formats::{
 };
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::errors::{STUNSessionError, STUNSessionResult};
+use crate::{
+    errors::{STUNSessionError, STUNSessionResult},
+    obs::StunObs,
+};
 
 #[derive(Debug)]
 pub struct Transaction {
@@ -125,6 +128,7 @@ impl Agent {
         match message.message_class() {
             MessageClass::Request => match message.message_method() {
                 StunMethod::BINDING => {
+                    StunObs::on_binding_request();
                     let response = Message::builder()
                         .success()
                         .binding()
@@ -137,6 +141,7 @@ impl Agent {
                     Ok(AgentEvent::OutgoingMessage(response))
                 }
                 _ => {
+                    StunObs::on_bad_request();
                     let response = Message::builder()
                         .error()
                         .transaction_id(*message.transaction_id())

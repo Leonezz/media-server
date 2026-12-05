@@ -18,6 +18,7 @@ codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 stream-center = { workspace = true }
 flv-adapter = { workspace = true }
+observability = { workspace = true }
 server-utils = { workspace = true }
 
 thiserror = { workspace = true }

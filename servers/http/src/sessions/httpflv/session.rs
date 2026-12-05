@@ -1,22 +1,24 @@
-use super::errors::HttpFlvSessionResult;
-use crate::routes::params::{AUDIO_ONLY_KEY, VIDEO_ONLY_KEY};
+use std::io;
+
 use byteorder::{BigEndian, WriteBytesExt};
 use codec_common::video::{H264VideoConfig, VideoConfig};
 use flv_formats::{header::FLVHeader, tag::flv_tag_header::FLVTagHeader};
 use num::ToPrimitive;
 use server_utils::stream_properities::StreamProperties;
-use std::io;
 use stream_center::{
-    events::{StreamCenterEvent, SubscribeResponse},
+    events::{EndpointInfo, StreamCenterEvent, SubscribeResponse},
     gop::MediaFrame,
     stream_center::StreamCenter,
     stream_source::{PlayProtocol, StreamIdentifier},
 };
 use tokio::sync::mpsc;
 use tokio_util::bytes::BytesMut;
-use utils::traits::fixed_packet::FixedPacket;
-use utils::traits::writer::WriteTo;
+use utils::traits::{fixed_packet::FixedPacket, writer::WriteTo};
 use uuid::Uuid;
+
+use crate::routes::params::{AUDIO_ONLY_KEY, VIDEO_ONLY_KEY};
+
+use super::{errors::HttpFlvSessionResult, obs::HttpFlvSessionObs};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HttpFlvSessionConfig {
@@ -36,6 +38,7 @@ pub struct HttpFlvSession {
 
     has_video: bool,
     has_audio: bool,
+    obs: HttpFlvSessionObs,
 }
 
 impl HttpFlvSession {
@@ -46,7 +49,7 @@ impl HttpFlvSession {
         http_response_bytes_sender: mpsc::UnboundedSender<BytesMut>,
     ) -> Self {
         Self {
-            _config: config.clone(),
+            _config: config,
             nalu_length_size: None,
             stream_center_event_sender,
             stream_properties,
@@ -54,26 +57,46 @@ impl HttpFlvSession {
             http_response_bytes_sender,
             has_audio: true,
             has_video: true,
+            obs: HttpFlvSessionObs::noop(),
         }
+    }
+
+    pub fn with_observability(mut self, obs: HttpFlvSessionObs) -> Self {
+        self.obs = obs;
+        self
+    }
+
+    pub fn session_id(&self) -> &str {
+        self.obs.session_id()
     }
 
     pub async fn serve_pull_request(
         &mut self,
         mut response: SubscribeResponse,
     ) -> HttpFlvSessionResult<()> {
+        let stream_key = format!(
+            "{}/{}",
+            self.stream_properties.app, self.stream_properties.stream_name
+        );
         self.play_id = Some(response.subscribe_id);
-        self.has_video = self
+        self.has_video = !self
             .stream_properties
             .stream_context
-            .get(AUDIO_ONLY_KEY)
-            .map_or_else(|| true, |_| false)
+            .contains_key(AUDIO_ONLY_KEY)
             && response.has_video;
-        self.has_audio = self
+        self.has_audio = !self
             .stream_properties
             .stream_context
-            .get(VIDEO_ONLY_KEY)
-            .map_or_else(|| true, |_| false)
+            .contains_key(VIDEO_ONLY_KEY)
             && response.has_audio;
+
+        self.obs.on_connected(
+            &stream_key,
+            response.subscribe_id,
+            self.has_video,
+            self.has_audio,
+        );
+
         let mut bytes = Vec::with_capacity(self._config.chunk_size as usize * 2);
 
         {
@@ -83,6 +106,7 @@ impl HttpFlvSession {
             bytes.write_u32::<BigEndian>(0)?;
         }
 
+        let mut close_reason = "stream_closed";
         let mut has_video_sequence_header = !self.has_video;
         let mut has_audio_sequence_header = !self.has_audio;
         loop {
@@ -102,36 +126,60 @@ impl HttpFlvSession {
                         && !has_video_sequence_header
                         && !frame.is_metadata()
                     {
-                        // we hold until sequence header
                         continue;
                     }
 
+                    let (
+                        ingested_at,
+                        is_video_seq,
+                        is_audio_seq,
+                        is_video,
+                        is_audio,
+                        is_coded_video,
+                    ) = HttpFlvSessionObs::inspect_frame_meta(&frame);
+
                     self.write_flv_tag(frame, &mut bytes)?;
+                    self.obs
+                        .on_tag_written(is_video_seq, is_audio_seq, is_video, is_audio);
+
                     if bytes.len() < self._config.chunk_size as usize {
                         continue;
                     }
 
+                    let chunk_len = bytes.len() as u64;
                     let res = self
                         .http_response_bytes_sender
                         .send(BytesMut::from(&bytes[..]));
                     bytes.clear();
                     if res.is_err() {
+                        self.obs.on_channel_closed();
+                        close_reason = "client_disconnected";
                         tracing::error!(
-                            "send http response bytes to http request handler failed: {:?},
-                            the receiver must been closed, which means the consumer must have unsubscribed. stream: {:?}",
+                            "send http response bytes to http request handler failed: {:?}, stream: {:?}",
                             res,
                             self.stream_properties
                         );
-                        return Ok(());
+                        break;
                     }
+
+                    self.obs
+                        .on_chunk_flushed(chunk_len, ingested_at, is_coded_video);
                 }
             };
         }
         if !bytes.is_empty() {
-            let _ = self
+            let chunk_len = bytes.len() as u64;
+            if self
                 .http_response_bytes_sender
-                .send(BytesMut::from(&bytes[..]));
+                .send(BytesMut::from(&bytes[..]))
+                .is_ok()
+            {
+                self.obs.on_trailing_bytes_flushed(chunk_len);
+            }
         }
+
+        self.obs.close(&stream_key, close_reason);
+
         Ok(())
     }
 
@@ -156,8 +204,7 @@ impl HttpFlvSession {
                     .map(|v| v.length_size_minus_one.checked_add(1).unwrap()),
             }
         }
-        let tag =
-            flv_adapter::media_frame_to_flv_tag(&frame, self.nalu_length_size.unwrap_or(4))?;
+        let tag = flv_adapter::media_frame_to_flv_tag(&frame, self.nalu_length_size.unwrap_or(4))?;
         tag.write_to(bytes_buffer)?;
         bytes_buffer.write_u32::<BigEndian>(
             tag.tag_header
@@ -185,13 +232,14 @@ impl HttpFlvSession {
     }
 
     pub async fn subscribe_from_stream_center(&self) -> HttpFlvSessionResult<SubscribeResponse> {
-        StreamCenter::subscribe(
+        StreamCenter::subscribe_with_endpoint(
             &self.stream_center_event_sender,
             PlayProtocol::HTTPFLV,
             &StreamIdentifier {
                 stream_name: self.stream_properties.stream_name.clone(),
                 app: self.stream_properties.app.clone(),
             },
+            EndpointInfo::new(Some(self.obs.session_id().to_owned()), None),
             &self.stream_properties.stream_context,
         )
         .await
