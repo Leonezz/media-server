@@ -1,5 +1,5 @@
 use std::{
-    fmt::{self, Write},
+    fmt,
     io::{self, BufRead, Read, Seek},
     str::FromStr,
 };
@@ -15,7 +15,7 @@ use interleaved::{DOLLAR_SIGN, RtspInterleavedPacket};
 use request::RtspRequest;
 use response::RtspResponse;
 use tokio_util::{
-    bytes::Buf,
+    bytes::{Buf, BufMut},
     codec::{Decoder, Encoder},
 };
 use utils::traits::{
@@ -140,8 +140,7 @@ impl Encoder<RtspMessage> for RtspMessageFramed {
         item: RtspMessage,
         dst: &mut tokio_util::bytes::BytesMut,
     ) -> Result<(), Self::Error> {
-        dst.write_fmt(format_args!("{}", item))?;
-        Ok(())
+        item.write_to(&mut dst.writer())
     }
 }
 
@@ -309,6 +308,37 @@ Content-Length: 120\r\n\r\n";
             Some(RtspMessage::Interleaved(pkt)) => {
                 assert_eq!(pkt.channel_id, 0);
                 assert_eq!(pkt.payload.as_ref(), &[0x80, 0x60, 0x00, 0x01]);
+            }
+            other => panic!("expected Interleaved, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn encode_and_decode_interleaved_preserves_binary_payload() {
+        use tokio_util::{bytes::Bytes, codec::Encoder};
+
+        let raw_rtp = vec![0x80, 0xe0, 0x12, 0x34, 0xff, 0xfe, 0x00, 0xab, 0xcd, 0xef];
+        let mut codec = RtspMessageFramed;
+        let mut buf = BytesMut::new();
+        codec
+            .encode(
+                RtspMessage::Interleaved(crate::interleaved::RtspInterleavedPacket {
+                    channel_id: 2,
+                    payload: Bytes::from(raw_rtp.clone()),
+                }),
+                &mut buf,
+            )
+            .unwrap();
+
+        assert_eq!(&buf[..4], &[b'$', 2, 0, raw_rtp.len() as u8]);
+        assert_eq!(&buf[4..], raw_rtp.as_slice());
+
+        let decoded = codec.decode(&mut buf).unwrap();
+        assert!(buf.is_empty());
+        match decoded {
+            Some(RtspMessage::Interleaved(pkt)) => {
+                assert_eq!(pkt.channel_id, 2);
+                assert_eq!(pkt.payload.as_ref(), raw_rtp.as_slice());
             }
             other => panic!("expected Interleaved, got {:?}", other),
         }
