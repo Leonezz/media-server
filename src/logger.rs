@@ -1,11 +1,13 @@
-use crate::errors::{AppError, AppResult};
+use std::{env, path::PathBuf};
+
 use config::{Environment, File};
 use serde::Deserialize;
-use std::{env, path::PathBuf};
 use time::macros::format_description;
 use tracing::Dispatch;
 use tracing_appender::rolling::Rotation;
 use tracing_subscriber::fmt::time::LocalTime;
+
+use crate::errors::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
 #[allow(unused)]
@@ -23,6 +25,7 @@ impl Default for LoggerConfig {
     }
 }
 
+#[allow(dead_code)]
 pub fn read_logger_config(path: Option<String>) -> AppResult<LoggerConfig> {
     let config_path_composed = path
         .map(|v| v.to_owned())
@@ -38,13 +41,11 @@ pub fn read_logger_config(path: Option<String>) -> AppResult<LoggerConfig> {
     Ok(config)
 }
 
+#[allow(dead_code)]
 pub fn setup_logger(env_filter: String, config: LoggerConfig) {
     use tracing_subscriber::EnvFilter;
-    let log_writer = tracing_appender::rolling::RollingFileAppender::new(
-        Rotation::DAILY,
-        config.dir.clone(),
-        "yam.log",
-    );
+    let log_writer =
+        tracing_appender::rolling::RollingFileAppender::new(Rotation::DAILY, config.dir, "yam.log");
     let subscriber = tracing_subscriber::fmt()
         .with_timer(LocalTime::new(format_description!(
             "[year]-[month]-[day] [hour]:[minute]:[second] [unix_timestamp]"
@@ -61,6 +62,36 @@ pub fn setup_logger(env_filter: String, config: LoggerConfig) {
     tracing::dispatcher::set_global_default(Dispatch::new(subscriber)).unwrap();
 }
 
+#[allow(dead_code)]
+pub fn setup_logger_with_observability(
+    env_filter: String,
+    config: LoggerConfig,
+    event_layer: observability::EventRingLayer,
+) {
+    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
+    let log_writer =
+        tracing_appender::rolling::RollingFileAppender::new(Rotation::DAILY, config.dir, "yam.log");
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(env_filter));
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_timer(LocalTime::new(format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second] [unix_timestamp]"
+        )))
+        .compact()
+        .with_ansi(true)
+        .with_file(true)
+        .with_line_number(true)
+        .with_thread_ids(false)
+        .with_target(false)
+        .with_writer(log_writer)
+        .with_filter(filter);
+
+    let subscriber = tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(event_layer);
+    tracing::dispatcher::set_global_default(Dispatch::new(subscriber)).unwrap();
+}
+
+#[allow(dead_code)]
 pub fn parse_log_level(level: &str) -> AppResult<tracing::Level> {
     match level.to_lowercase().as_str() {
         "trace" => Ok(tracing::Level::TRACE),
@@ -72,8 +103,9 @@ pub fn parse_log_level(level: &str) -> AppResult<tracing::Level> {
     }
 }
 
+#[allow(dead_code)]
 pub fn validate_log_path(path: PathBuf) -> AppResult<()> {
-    if path.clone().into_os_string().is_empty() {
+    if path.into_os_string().is_empty() {
         return Err(AppError::LogPathNotValid("path is empty".to_owned()));
     }
 

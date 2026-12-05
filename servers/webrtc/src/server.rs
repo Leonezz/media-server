@@ -1,8 +1,14 @@
 //! Single-UDP-port `WebRtcServer` with two-level routing (`ufrag` + `SocketAddr`)
 //! and typed `ServiceBus` handlers for WHIP / WHEP / DELETE.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 
+use observability::ObservabilityHub;
 use server_utils::{
     contracts::webrtc::{
         WebRtcDeleteSessionRequest, WebRtcDeleteSessionResponse, WhepPlayRequest, WhepPlayResponse,
@@ -11,7 +17,7 @@ use server_utils::{
     service_bus::{ServiceBus, ServiceReceiver},
 };
 use stream_center::{
-    events::StreamCenterEvent,
+    events::{EndpointInfo, StreamCenterEvent},
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
 use tokio::{
@@ -27,6 +33,7 @@ use crate::{
     errors::{WebRtcServerError, WebRtcServerResult},
     ice::{IceLiteAgent, extract_local_ufrag},
     negotiate::{NegotiateParams, SessionRole, negotiate_sdp},
+    obs::WebRtcSessionNode,
     session::{IncomingUdpPacket, SessionCommand, SessionNotify, StreamHandle, WebRtcSession},
 };
 
@@ -41,6 +48,7 @@ pub struct WebRtcServer {
     cert: ServerCertificate,
     stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
     service_bus: ServiceBus,
+    obs_hub: ObservabilityHub,
     ufrag_routes: HashMap<String, SessionEntry>,
     addr_routes: HashMap<SocketAddr, SessionEntry>,
     sessions: HashMap<String, SessionEntry>,
@@ -62,10 +70,16 @@ impl WebRtcServer {
             cert,
             stream_center_tx,
             service_bus,
+            obs_hub: ObservabilityHub::noop(),
             ufrag_routes: HashMap::new(),
             addr_routes: HashMap::new(),
             sessions: HashMap::new(),
         })
+    }
+
+    pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
+        self.obs_hub = obs_hub;
+        self
     }
 
     pub async fn run(mut self) -> WebRtcServerResult<()> {
@@ -127,7 +141,6 @@ impl WebRtcServer {
     }
 
     fn dispatch_udp(&self, data: &[u8], src_addr: SocketAddr) {
-        // Fast path: already bound SocketAddr -> O(1) lookup
         if let Some(entry) = self.addr_routes.get(&src_addr) {
             let _ = entry
                 .cmd_tx
@@ -138,7 +151,6 @@ impl WebRtcServer {
             return;
         }
 
-        // Slow path: initial STUN packet -> route via USERNAME `<local_ufrag>:<remote_ufrag>`
         let kind = demux_packet(data);
         if kind == DemuxKind::Stun {
             match extract_local_ufrag(data) {
@@ -151,6 +163,13 @@ impl WebRtcServer {
                                 data: data.to_vec(),
                             }));
                     } else {
+                        observability::obs_event!(
+                            warn,
+                            domain = "webrtc",
+                            kind = "ice.unknown_ufrag",
+                            src = %src_addr,
+                            ufrag = %ufrag,
+                        );
                         tracing::warn!(
                             src = %src_addr,
                             ufrag = %ufrag,
@@ -159,6 +178,12 @@ impl WebRtcServer {
                     }
                 }
                 None => {
+                    observability::obs_event!(
+                        warn,
+                        domain = "webrtc",
+                        kind = "ice.missing_ufrag",
+                        src = %src_addr,
+                    );
                     tracing::warn!(
                         src = %src_addr,
                         len = data.len(),
@@ -167,6 +192,13 @@ impl WebRtcServer {
                 }
             }
         } else {
+            observability::obs_event!(
+                warn,
+                domain = "webrtc",
+                kind = "udp.unbound_non_stun",
+                src = %src_addr,
+                packet_kind = ?kind,
+            );
             tracing::warn!(
                 src = %src_addr,
                 kind = ?kind,
@@ -187,6 +219,7 @@ impl WebRtcServer {
             app: req.app,
             stream_name: req.stream_name,
         };
+        let stream_key = stream_id.to_string();
 
         let mut ice = IceLiteAgent::new(String::new(), String::new());
         let negotiated = negotiate_sdp(NegotiateParams {
@@ -203,12 +236,14 @@ impl WebRtcServer {
         ice.remote_ufrag = negotiated.remote_ufrag.clone();
         ice.remote_pwd = negotiated.remote_pwd.clone();
 
-        // Register publisher in StreamCenter
+        let session_id = Uuid::new_v4().to_string();
+
         let (res_tx, res_rx) = oneshot::channel();
         self.stream_center_tx
             .send(StreamCenterEvent::Publish {
                 protocol: PublishProtocol::WebRTC,
                 stream_id: stream_id.clone(),
+                endpoint: EndpointInfo::new(Some(session_id.clone()), None),
                 context: req.query_params,
                 result_sender: res_tx,
             })
@@ -217,10 +252,24 @@ impl WebRtcServer {
             WebRtcServerError::Ice("stream center publish response dropped".into())
         })??;
 
-        let session_id = Uuid::new_v4().to_string();
         let etag = ice.local_ufrag.clone();
         let answer_sdp = negotiated.answer_sdp.clone();
         let local_ufrag = ice.local_ufrag.clone();
+        let candidate_ips = self
+            .config
+            .candidate_ips
+            .iter()
+            .map(|ip| format!("{ip}:{udp_port}"))
+            .collect();
+
+        let mut labels = BTreeMap::new();
+        labels.insert("role".to_owned(), "whip_publish".to_owned());
+        labels.insert("stream".to_owned(), stream_key.clone());
+        let obs_guard = self.obs_hub.register(
+            &session_id,
+            labels,
+            WebRtcSessionNode::new(stream_key, local_ufrag.clone(), &negotiated, candidate_ips),
+        );
 
         let (cmd_tx, cmd_rx) = mpsc::channel(512);
         let session = WebRtcSession::new(
@@ -235,6 +284,7 @@ impl WebRtcServer {
             cmd_rx,
             StreamHandle::Publish(pub_resp),
             Duration::from_millis(self.config.ice_timeout_ms),
+            obs_guard,
         )?;
 
         let entry = SessionEntry {
@@ -264,8 +314,8 @@ impl WebRtcServer {
             app: req.app,
             stream_name: req.stream_name,
         };
+        let stream_key = stream_id.to_string();
 
-        // Check stream exists via Describe
         let (desc_tx, desc_rx) = oneshot::channel();
         self.stream_center_tx
             .send(StreamCenterEvent::Describe {
@@ -277,12 +327,14 @@ impl WebRtcServer {
             .await
             .map_err(|_| WebRtcServerError::Ice("stream center describe dropped".into()))??;
 
-        // Subscribe to stream
+        let session_id = Uuid::new_v4().to_string();
+
         let (sub_tx, sub_rx) = oneshot::channel();
         self.stream_center_tx
             .send(StreamCenterEvent::Subscribe {
                 stream_id: stream_id.clone(),
                 protocol: PlayProtocol::WebRTC,
+                endpoint: EndpointInfo::new(Some(session_id.clone()), None),
                 context: req.query_params,
                 result_sender: sub_tx,
             })
@@ -293,7 +345,6 @@ impl WebRtcServer {
 
         let mut ice = IceLiteAgent::new(String::new(), String::new());
         let (has_video, has_audio) = if !desc.has_video && !desc.has_audio {
-            // Stream just started publishing and hasn't emitted config/media frames yet
             (true, true)
         } else {
             (desc.has_video, desc.has_audio)
@@ -312,10 +363,24 @@ impl WebRtcServer {
         ice.remote_ufrag = negotiated.remote_ufrag.clone();
         ice.remote_pwd = negotiated.remote_pwd.clone();
 
-        let session_id = Uuid::new_v4().to_string();
         let etag = ice.local_ufrag.clone();
         let answer_sdp = negotiated.answer_sdp.clone();
         let local_ufrag = ice.local_ufrag.clone();
+        let candidate_ips = self
+            .config
+            .candidate_ips
+            .iter()
+            .map(|ip| format!("{ip}:{udp_port}"))
+            .collect();
+
+        let mut labels = BTreeMap::new();
+        labels.insert("role".to_owned(), "whep_play".to_owned());
+        labels.insert("stream".to_owned(), stream_key.clone());
+        let obs_guard = self.obs_hub.register(
+            &session_id,
+            labels,
+            WebRtcSessionNode::new(stream_key, local_ufrag.clone(), &negotiated, candidate_ips),
+        );
 
         let (cmd_tx, cmd_rx) = mpsc::channel(512);
         let session = WebRtcSession::new(
@@ -330,6 +395,7 @@ impl WebRtcServer {
             cmd_rx,
             StreamHandle::Subscribe(sub_resp),
             Duration::from_millis(self.config.ice_timeout_ms),
+            obs_guard,
         )?;
 
         let entry = SessionEntry {
@@ -363,7 +429,6 @@ impl WebRtcServer {
                 session_id,
                 peer_addr,
             } => {
-                // Remove any stale addr mapping for this session (NAT drift)
                 self.addr_routes.retain(|_, v| v.session_id != session_id);
                 if let Some(entry) = self.sessions.get(&session_id).cloned() {
                     self.addr_routes.insert(peer_addr, entry);

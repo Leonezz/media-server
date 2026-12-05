@@ -17,6 +17,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 config = { workspace = true }
 
+observability = { workspace = true }
 rtmp-server = { workspace = true }
 http-server = { workspace = true }
 rtsp-server = { workspace = true }
@@ -25,4 +26,6 @@ server-utils = { workspace = true }
 stream-center = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 stun-formats = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["registry"] }

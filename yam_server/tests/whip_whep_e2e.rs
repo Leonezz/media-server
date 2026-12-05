@@ -441,3 +441,160 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
     sender_task.abort();
     assert_eq!(received_payload.as_deref(), Some(opus_payload_2.as_slice()));
 }
+
+#[tokio::test]
+async fn test_observability_endpoints_and_topology_e2e() {
+    use observability::ObservabilityHub;
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+    let (hub, event_layer) = ObservabilityHub::with_defaults();
+    let _ = hub.install_prometheus_recorder();
+    let _ = tracing_subscriber::registry().with(event_layer).try_init();
+
+    let mut stream_center = StreamCenter::with_observability(hub.clone());
+    let sc_tx = stream_center.get_event_sender();
+    tokio::spawn(async move {
+        let _ = stream_center.run().await;
+    });
+
+    let service_bus = ServiceBus::new();
+
+    let webrtc_server = WebRtcServer::new(
+        WebRtcServerConfig {
+            enable: true,
+            address: "127.0.0.1".to_string(),
+            port: 0,
+            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ice_timeout_ms: 10_000,
+        },
+        sc_tx.clone(),
+        service_bus.clone(),
+    )
+    .unwrap()
+    .with_observability(hub.clone());
+    tokio::spawn(async move {
+        let _ = webrtc_server.run().await;
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let http_server = HttpServer::new(
+        HttpServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: http_port,
+            workers: 2,
+        },
+        sc_tx,
+        service_bus,
+    )
+    .with_observability(hub);
+    tokio::spawn(async move {
+        let _ = http_server.serve_with_listener(listener).await;
+    });
+    sleep(Duration::from_millis(50)).await;
+
+    // 1. Publish WHIP + subscribe WHEP
+    let (code, whip_head, _) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/obs_e2e",
+        Some("application/sdp"),
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 201);
+    let whip_loc = whip_head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("location:")
+                .then(|| l.split_once(':').unwrap().1.trim().to_string())
+        })
+        .unwrap();
+    let whip_id = whip_loc.rsplit('/').next().unwrap();
+
+    let (code, whep_head, _) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/obs_e2e",
+        Some("application/sdp"),
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 201);
+    let whep_loc = whep_head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("location:")
+                .then(|| l.split_once(':').unwrap().1.trim().to_string())
+        })
+        .unwrap();
+    let whep_id = whep_loc.rsplit('/').next().unwrap();
+
+    // 2. Verify /metrics (Prometheus text)
+    let (code, _, prom_body) = send_http_request(http_port, "GET", "/metrics", None, "").await;
+    assert_eq!(code, 200);
+    assert!(prom_body.contains("yams_webrtc_signaling_requests_total"));
+    assert!(prom_body.contains("yams_streams_active"));
+
+    // 3. Verify /rest/v1/overview
+    let (code, _, ov_body) =
+        send_http_request(http_port, "GET", "/rest/v1/overview", None, "").await;
+    assert_eq!(code, 200);
+    let ov: serde_json::Value = serde_json::from_str(&ov_body).unwrap();
+    assert_eq!(ov["active_nodes_by_kind"]["stream"], 1);
+    assert_eq!(ov["active_nodes_by_kind"]["webrtc_session"], 2);
+
+    // 4. Verify /rest/v1/streams/live/obs_e2e topology links publisher & subscriber session_ids
+    let (code, _, stream_body) =
+        send_http_request(http_port, "GET", "/rest/v1/streams/live/obs_e2e", None, "").await;
+    assert_eq!(code, 200);
+    let stream_rep: serde_json::Value = serde_json::from_str(&stream_body).unwrap();
+    assert_eq!(
+        stream_rep["snapshot"]["topology"]["publisher"]["session_id"],
+        whip_id
+    );
+    assert_eq!(
+        stream_rep["snapshot"]["topology"]["subscribers"][0]["session_id"],
+        whep_id
+    );
+
+    // 5. Verify /rest/v1/sessions/{whip_id}
+    let (code, _, sess_body) = send_http_request(
+        http_port,
+        "GET",
+        &format!("/rest/v1/sessions/{whip_id}"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let sess_rep: serde_json::Value = serde_json::from_str(&sess_body).unwrap();
+    assert_eq!(sess_rep["snapshot"]["role"], "whip_publish");
+    assert_eq!(sess_rep["lifecycle"]["state"], "active");
+
+    // 6. Verify /rest/v1/events
+    let (code, _, ev_body) = send_http_request(http_port, "GET", "/rest/v1/events", None, "").await;
+    assert_eq!(code, 200);
+    let events: serde_json::Value = serde_json::from_str(&ev_body).unwrap();
+    assert!(events.as_array().is_some_and(|arr| !arr.is_empty()));
+
+    // 7. DELETE WHIP session and verify post-mortem RecentClosedRing lookup!
+    let (code, _, _) = send_http_request(http_port, "DELETE", &whip_loc, None, "").await;
+    assert_eq!(code, 200);
+    sleep(Duration::from_millis(50)).await;
+
+    let (code, _, closed_body) = send_http_request(
+        http_port,
+        "GET",
+        &format!("/rest/v1/sessions/{whip_id}"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let closed_rep: serde_json::Value = serde_json::from_str(&closed_body).unwrap();
+    assert_eq!(closed_rep["lifecycle"]["state"], "closed");
+    assert_eq!(closed_rep["lifecycle"]["reason"], "client_delete");
+}

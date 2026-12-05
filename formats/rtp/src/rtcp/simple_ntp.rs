@@ -27,12 +27,10 @@ impl From<SystemTime> for SimpleNtp {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_else(|_| Duration::from_secs(0))
             .as_nanos() as u64;
-        let mut seconds = duration / 1_000_000_000;
-        seconds += 0x83AA7E80; //offset in seconds between unix epoch and ntp epoch
+        let seconds = (duration / 1_000_000_000).wrapping_add(0x83AA7E80); // offset between Unix and NTP epochs
         let mut fraction = duration % 1_000_000_000;
         fraction <<= 32;
         fraction /= 1_000_000_000;
-        seconds <<= 32;
         Self {
             seconds: seconds as u32,
             fraction: fraction as u32,
@@ -77,8 +75,8 @@ impl From<u32> for SimpleShortNtp {
 impl From<SimpleNtp> for SimpleShortNtp {
     fn from(value: SimpleNtp) -> Self {
         Self {
-            seconds: value.seconds as u16,
-            fraction: value.fraction as u16,
+            seconds: (value.seconds & 0xFFFF) as u16,
+            fraction: ((value.fraction >> 16) & 0xFFFF) as u16,
         }
     }
 }
@@ -93,7 +91,7 @@ impl From<SimpleShortNtp> for SimpleNtp {
     fn from(value: SimpleShortNtp) -> Self {
         SimpleNtp {
             seconds: value.seconds as u32,
-            fraction: value.fraction as u32,
+            fraction: (value.fraction as u32) << 16,
         }
     }
 }

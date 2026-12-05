@@ -179,11 +179,11 @@ pub fn media_frame_to_flv_tag(
             timestamp_nano,
             config,
         } => {
-            let frame_info = VideoFrameInfo {
-                codec_id: config.as_ref().into(),
-                frame_type: FrameType::SequenceStart,
-                timestamp: MediaFrameTimestamp::with_timestamp_nano(*timestamp_nano),
-            };
+            let frame_info = VideoFrameInfo::new(
+                config.as_ref().into(),
+                FrameType::SequenceStart,
+                MediaFrameTimestamp::with_timestamp_nano(*timestamp_nano),
+            );
             let span = debug_span!("video_config", ?frame_info);
             let _enter = span.enter();
             let legacy_header: LegacyVideoTagHeader = (&frame_info).try_into()?;
@@ -237,12 +237,14 @@ pub fn media_frame_to_flv_tag(
             audio_format,
             config,
         } => {
-            let frame_info = AudioFrameInfo {
-                codec_id: config.as_ref().into(),
-                frame_type: FrameType::SequenceStart,
-                timestamp_nano: *timestamp_nano,
-                format: *audio_format,
-            };
+            let frame_info = AudioFrameInfo::new(
+                config.as_ref().into(),
+                FrameType::SequenceStart,
+                audio_format.sample_rate,
+                audio_format.sample_format,
+                audio_format.channels,
+                *timestamp_nano,
+            );
             let span = debug_span!("audio_config", ?frame_info);
             let _enter = span.enter();
             let legacy_header: LegacyAudioTagHeader = (&frame_info).try_into()?;

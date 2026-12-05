@@ -238,6 +238,7 @@ pub struct AudioFrameInfo {
     pub frame_type: FrameType,
     pub format: AudioFormat,
     pub timestamp_nano: u64,
+    pub ingested_at: std::time::Instant,
 }
 
 impl AudioFrameInfo {
@@ -258,6 +259,7 @@ impl AudioFrameInfo {
                 channels,
             },
             timestamp_nano,
+            ingested_at: std::time::Instant::now(),
         }
     }
 }

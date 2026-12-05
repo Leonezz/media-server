@@ -1,13 +1,3 @@
-use crate::{
-    control::StreamControl,
-    errors::StreamCenterResult,
-    gop::{GopQueue, MediaFrame},
-    metadata::StreamMetadata,
-    mix_queue::MixQueue,
-    signal::StreamSignal,
-    stream_center::StreamSourceDynamicInfo,
-};
-use codec_common::video::{H264VideoConfig, VideoCodecCommon};
 use std::{
     cmp::{max, min},
     collections::HashMap,
@@ -15,12 +5,30 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+
+use codec_common::video::{H264VideoConfig, VideoCodecCommon};
 use tokio::sync::{RwLock, mpsc};
 use tracing::trace_span;
 use utils::traits::buffer::GenericSequencer;
 use uuid::Uuid;
 
+use crate::{
+    control::StreamControl,
+    errors::StreamCenterResult,
+    events::EndpointInfo,
+    gop::{GopQueue, MediaFrame},
+    metadata::StreamMetadata,
+    mix_queue::MixQueue,
+    obs::{
+        AudioConfigSnapshot, GopSyncSnapshot, MetadataSnapshot, StreamNode, StreamTopologySnapshot,
+        VideoConfigSnapshot,
+    },
+    signal::StreamSignal,
+    stream_center::StreamSourceDynamicInfo,
+};
+
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
+const OBS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, PartialEq, Eq)]
 enum StreamStatus {
@@ -67,21 +75,22 @@ pub enum ConsumeGopCache {
 
 #[derive(Debug, Default, Clone)]
 pub struct PlayStat {
-    video_sh_sent: bool,
-    audio_sh_sent: bool,
-    first_key_frame_sent: bool,
-    video_frames_sent: u64,
-    audio_frames_sent: u64,
-    script_frames_sent: u64,
+    pub video_sh_sent: bool,
+    pub audio_sh_sent: bool,
+    pub first_key_frame_sent: bool,
+    pub video_frames_sent: u64,
+    pub audio_frames_sent: u64,
+    pub script_frames_sent: u64,
 
-    video_frame_send_fail_cnt: u64,
-    audio_frame_send_fail_cnt: u64,
-    script_frame_send_fail_cnt: u64,
+    pub video_frame_send_fail_cnt: u64,
+    pub audio_frame_send_fail_cnt: u64,
+    pub script_frame_send_fail_cnt: u64,
 }
 
 #[derive(Debug)]
 pub struct SubscribeHandler {
     pub id: Uuid,
+    pub endpoint: EndpointInfo,
     pub context: HashMap<String, String>,
     pub parsed_context: ParsedContext,
     pub data_sender: mpsc::Sender<MediaFrame>,
@@ -116,6 +125,7 @@ impl From<&HashMap<String, String>> for ParsedContext {
 pub struct StreamSource {
     pub(crate) identifier: StreamIdentifier,
     pub(crate) publish_protocol: PublishProtocol,
+    pub(crate) publisher_endpoint: EndpointInfo,
     pub(crate) publish_start_time: SystemTime,
 
     data_receiver: mpsc::Receiver<MediaFrame>,
@@ -128,6 +138,19 @@ pub struct StreamSource {
     last_keyframe_request: Option<Instant>,
     gop_cache: GopQueue,
     mix_queue: MixQueue,
+
+    // Observability state
+    obs: Arc<StreamNode>,
+    stream_key: String,
+    video_config_updates: u64,
+    audio_config_updates: u64,
+    last_keyframe_at: Option<Instant>,
+    stall_threshold_ms: u64,
+    prev_non_kf_drops: u64,
+    prev_sync_adj_total: u64,
+    kf_requests_forwarded: u64,
+    kf_requests_throttled: u64,
+    last_topology_sample: Instant,
 }
 
 impl StreamSource {
@@ -136,19 +159,24 @@ impl StreamSource {
         stream_name: &str,
         app: &str,
         publish_protocol: PublishProtocol,
+        publisher_endpoint: EndpointInfo,
         data_receiver: mpsc::Receiver<MediaFrame>,
         signal_receiver: mpsc::Receiver<StreamSignal>,
         subscriber_control_receiver: mpsc::Receiver<StreamControl>,
         publisher_control_sender: mpsc::Sender<StreamControl>,
         data_distributer: Arc<RwLock<HashMap<Uuid, SubscribeHandler>>>,
         stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
+        obs: Arc<StreamNode>,
     ) -> Self {
+        let identifier = StreamIdentifier {
+            stream_name: stream_name.to_string(),
+            app: app.to_string(),
+        };
+        let stream_key = identifier.to_string();
         Self {
-            identifier: StreamIdentifier {
-                stream_name: stream_name.to_string(),
-                app: app.to_string(),
-            },
+            identifier,
             publish_protocol,
+            publisher_endpoint,
             publish_start_time: SystemTime::now(),
             data_receiver,
             data_distributer,
@@ -162,6 +190,17 @@ impl StreamSource {
             mix_queue: MixQueue::new(200, 50)
                 .with_drain_timeout(Duration::from_millis(500))
                 .with_av_sync_tolerance(Duration::from_millis(80)),
+            obs,
+            stream_key,
+            video_config_updates: 0,
+            audio_config_updates: 0,
+            last_keyframe_at: None,
+            stall_threshold_ms: 200,
+            prev_non_kf_drops: 0,
+            prev_sync_adj_total: 0,
+            kf_requests_forwarded: 0,
+            kf_requests_throttled: 0,
+            last_topology_sample: Instant::now(),
         }
     }
 
@@ -196,7 +235,9 @@ impl StreamSource {
                                     tracing::error!("enqueue frame to mix queue failed: {:?}", err);
                                 });
 
-                                for frame in self.mix_queue.try_dump() {
+                                let dumped = self.mix_queue.try_dump();
+                                self.observe_mix_queue_adjustments();
+                                for frame in dumped {
                                     if let Err(err) = self.on_media_frame(frame).await {
                                         tracing::error!("on media frame failed: {:?}", err);
                                         return Err(err);
@@ -213,6 +254,29 @@ impl StreamSource {
         }
     }
 
+    fn observe_mix_queue_adjustments(&mut self) {
+        let (adj_v, adj_a) = self.mix_queue.sync_adjustments();
+        let total = adj_v + adj_a;
+        if total > self.prev_sync_adj_total {
+            let delta = total - self.prev_sync_adj_total;
+            self.prev_sync_adj_total = total;
+            observability::counter!(
+                "yams.streamcenter.frames_dropped_total",
+                "reason" => "av_sync"
+            )
+            .increment(delta);
+            observability::obs_event!(
+                warn,
+                node = %self.stream_key,
+                stream = %self.stream_key,
+                domain = "streamcenter",
+                kind = "stream.av_sync_adjusted",
+                video_adjustments = adj_v,
+                audio_adjustments = adj_a,
+            );
+        }
+    }
+
     fn on_subscriber_control(&mut self, control: StreamControl) {
         match &control {
             StreamControl::RequestKeyFrame => {
@@ -220,6 +284,15 @@ impl StreamSource {
                 if let Some(last) = self.last_keyframe_request
                     && now.duration_since(last) < KEYFRAME_REQUEST_COOLDOWN
                 {
+                    self.kf_requests_throttled += 1;
+                    observability::obs_event!(
+                        info,
+                        node = %self.stream_key,
+                        stream = %self.stream_key,
+                        domain = "streamcenter",
+                        kind = "stream.keyframe_requested",
+                        throttled = true,
+                    );
                     tracing::trace!(
                         "throttled duplicate keyframe request for stream {:?}",
                         self.identifier
@@ -227,6 +300,15 @@ impl StreamSource {
                     return;
                 }
                 self.last_keyframe_request = Some(now);
+                self.kf_requests_forwarded += 1;
+                observability::obs_event!(
+                    info,
+                    node = %self.stream_key,
+                    stream = %self.stream_key,
+                    domain = "streamcenter",
+                    kind = "stream.keyframe_requested",
+                    throttled = false,
+                );
             }
             StreamControl::Opaque(opaque) => {
                 tracing::trace!(
@@ -243,24 +325,135 @@ impl StreamSource {
     }
 
     async fn on_media_frame(&mut self, frame: MediaFrame) -> StreamCenterResult<()> {
+        let now = Instant::now();
         match &frame {
             MediaFrame::AudioConfig { config, .. } => {
-                self.stream_dynamic_info.write().await.audio_config = Some(*config.clone())
+                self.stream_dynamic_info.write().await.audio_config = Some(*config.clone());
+                self.audio_config_updates += 1;
+                let snap =
+                    AudioConfigSnapshot::from_audio_config(config, self.audio_config_updates);
+                observability::obs_event!(
+                    info,
+                    node = %self.stream_key,
+                    stream = %self.stream_key,
+                    domain = "streamcenter",
+                    kind = "stream.audio_config_updated",
+                    codec = %snap.codec,
+                    sample_rate = snap.sample_rate as u64,
+                    channels = snap.channels as u64,
+                    updates = self.audio_config_updates,
+                );
+                self.obs.audio_config.set(snap);
             }
             MediaFrame::VideoConfig { config, .. } => {
-                self.stream_dynamic_info.write().await.video_config = Some(*config.clone())
+                self.stream_dynamic_info.write().await.video_config = Some(*config.clone());
+                self.video_config_updates += 1;
+                let snap =
+                    VideoConfigSnapshot::from_video_config(config, self.video_config_updates);
+                if let Some(fps) = snap.fps_from_sps
+                    && fps > 1.0
+                {
+                    self.stall_threshold_ms = ((3000.0 / fps).round() as u64).clamp(150, 1000);
+                }
+                observability::obs_event!(
+                    info,
+                    node = %self.stream_key,
+                    stream = %self.stream_key,
+                    domain = "streamcenter",
+                    kind = "stream.video_config_updated",
+                    codec = %snap.codec,
+                    profile = %snap.profile_name,
+                    width = snap.width,
+                    height = snap.height,
+                    updates = self.video_config_updates,
+                );
+                self.obs.video_config.set(snap);
             }
-            _ => {}
+            MediaFrame::Metadata { metadata, .. } => {
+                self.obs
+                    .metadata
+                    .set(MetadataSnapshot::from(metadata.as_ref()));
+            }
+            MediaFrame::Video { .. } => {
+                self.obs.video_fps.add_at(1, now);
+                self.obs
+                    .video_bytes
+                    .add_at(frame.payload_bytes_len() as u64, now);
+                self.obs.ingest_stall.beat_at(now, self.stall_threshold_ms);
+                if frame.is_video_key_frame() {
+                    self.last_keyframe_at = Some(now);
+                }
+            }
+            MediaFrame::Audio { .. } => {
+                self.obs.audio_fps.add_at(1, now);
+                self.obs
+                    .audio_bytes
+                    .add_at(frame.payload_bytes_len() as u64, now);
+            }
         }
+
         if let Err(err) = self.gop_cache.append_frame(frame.clone()) {
             tracing::error!("append frame to gop cache failed: {:?}", err);
         }
+
+        let cur_non_kf_drops = self.gop_cache.get_non_keyframe_drops_cnt();
+        if cur_non_kf_drops > self.prev_non_kf_drops {
+            let delta = cur_non_kf_drops - self.prev_non_kf_drops;
+            self.prev_non_kf_drops = cur_non_kf_drops;
+            observability::counter!(
+                "yams.streamcenter.frames_dropped_total",
+                "reason" => "not_keyframe"
+            )
+            .increment(delta);
+            observability::obs_event!(
+                warn,
+                node = %self.stream_key,
+                stream = %self.stream_key,
+                domain = "streamcenter",
+                kind = "stream.non_keyframe_dropped",
+                dropped_total = cur_non_kf_drops,
+            );
+        }
+
+        // Rate-gated projection of GopQueue & MixQueue state into `StreamNode`
+        let gop_cache = &self.gop_cache;
+        let mix_queue = &self.mix_queue;
+        let last_kf = self.last_keyframe_at;
+        let kf_fwd = self.kf_requests_forwarded;
+        let kf_thr = self.kf_requests_throttled;
+        self.obs
+            .gop_and_sync
+            .sample_at(now, OBS_SAMPLE_INTERVAL, || {
+                let (adj_v, adj_a) = mix_queue.sync_adjustments();
+                GopSyncSnapshot {
+                    cached_gops: gop_cache.get_gops_cnt(),
+                    buffered_video_frames: gop_cache.get_video_frame_cnt(),
+                    buffered_audio_frames: gop_cache.get_audio_frame_cut(),
+                    current_gop_duration_ms: gop_cache.current_gop_duration_ms(),
+                    last_keyframe_ms_ago: last_kf
+                        .map(|t| now.saturating_duration_since(t).as_millis() as u64),
+                    av_skew_ms: mix_queue.current_av_skew_ms(),
+                    mix_queue_len: mix_queue.len(),
+                    av_sync_adjustments_video: adj_v,
+                    av_sync_adjustments_audio: adj_a,
+                    non_keyframe_drops: gop_cache.get_non_keyframe_drops_cnt(),
+                    keyframe_requests_forwarded: kf_fwd,
+                    keyframe_requests_throttled: kf_thr,
+                }
+            });
 
         if self.data_distributer.read().await.is_empty() {
             return Ok(());
         }
 
         let update_stat = |stat: &mut PlayStat, frame: &MediaFrame, fail: bool| {
+            if fail {
+                observability::counter!(
+                    "yams.streamcenter.frames_dropped_total",
+                    "reason" => "send_fail"
+                )
+                .increment(1);
+            }
             if frame.is_video() {
                 stat.video_frame_send_fail_cnt += <bool as Into<u64>>::into(fail);
                 stat.video_frames_sent += <bool as Into<u64>>::into(!fail);
@@ -306,6 +499,7 @@ impl StreamSource {
                     ..Default::default()
                 };
                 tracing::info!("synthesize stream metadata: {:?}", metadata);
+                self.obs.metadata.set(MetadataSnapshot::from(&metadata));
                 self.gop_cache.metadata_frame = Some(MediaFrame::Metadata {
                     timestamp_nano: 0,
                     metadata: Box::new(metadata),
@@ -338,13 +532,26 @@ impl StreamSource {
             }
         }
 
-        self.data_distributer.write().await.retain(|key, value| {
-            if invalid_ids.contains(key) {
-                tracing::info!("remove invalid subscriber: {}, {:?}", key, value);
-                return false;
+        if !invalid_ids.is_empty()
+            || now.duration_since(self.last_topology_sample) >= OBS_SAMPLE_INTERVAL
+        {
+            self.last_topology_sample = now;
+            let mut dist = self.data_distributer.write().await;
+            if !invalid_ids.is_empty() {
+                dist.retain(|key, value| {
+                    if invalid_ids.contains(key) {
+                        tracing::info!("remove invalid subscriber: {}, {:?}", key, value);
+                        return false;
+                    }
+                    true
+                });
             }
-            true
-        });
+            self.obs.topology.set(StreamTopologySnapshot::build(
+                &self.publish_protocol,
+                &self.publisher_endpoint,
+                &dist,
+            ));
+        }
 
         Ok(())
     }
@@ -366,7 +573,6 @@ impl StreamSource {
             audio_cnt=self.gop_cache.get_audio_frame_cut()
         );
         let _enter = span.enter();
-        // we trust the gop stats after 3 gops (but why?)
         if self.gop_cache.gops.len() > 2 {
             self.stream_dynamic_info.write().await.has_audio =
                 self.gop_cache.get_audio_frame_cut() > 0;
@@ -450,12 +656,13 @@ impl StreamSource {
                     ConsumeGopCache::GopCount(cnt) => cnt as usize,
                     ConsumeGopCache::None => 0,
                 },
-                1, // always send at least one gop
+                1,
             ),
             total_gop_cnt,
         );
 
         tracing::info!("dump {} gops", gop_consumer_cnt);
+        let dispatch_ts = Instant::now();
 
         for index in (total_gop_cnt - gop_consumer_cnt)..total_gop_cnt {
             let gop = self.gop_cache.gops.get(index).expect("this cannot be none");
@@ -474,10 +681,12 @@ impl StreamSource {
                 if handler.parsed_context.video_only && frame.is_audio() {
                     continue;
                 }
-                let res = handler.data_sender.try_send(frame.clone());
+                let mut out_frame = frame.clone();
+                out_frame.set_ingested_at(dispatch_ts);
+                let res = handler.data_sender.try_send(out_frame);
                 if let Err(err) = &res {
                     tracing::error!(
-                        "distribute audio sh frame data to {} failed: {:?}",
+                        "distribute cached gop frame data to {} failed: {:?}",
                         key,
                         err
                     );
@@ -485,7 +694,6 @@ impl StreamSource {
                 update_stat(&mut handler.stat, frame, res.is_err());
             }
 
-            // there must be some key frames
             handler.stat.first_key_frame_sent = true;
         }
         Ok(())

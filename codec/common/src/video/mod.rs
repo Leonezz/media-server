@@ -42,6 +42,7 @@ pub struct VideoFrameInfo {
     pub codec_id: VideoCodecCommon,
     pub frame_type: FrameType,
     pub timestamp: MediaFrameTimestamp,
+    pub ingested_at: std::time::Instant,
 }
 
 impl VideoFrameInfo {
@@ -54,6 +55,7 @@ impl VideoFrameInfo {
             codec_id,
             frame_type,
             timestamp,
+            ingested_at: std::time::Instant::now(),
         }
     }
 }

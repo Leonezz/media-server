@@ -46,6 +46,7 @@ pub struct IceLiteAgent {
     pub remote_ufrag: String,
     pub remote_pwd: String,
     pub peer_addr: Option<SocketAddr>,
+    pub last_auth_failed: bool,
 }
 
 impl IceLiteAgent {
@@ -56,6 +57,7 @@ impl IceLiteAgent {
             remote_ufrag,
             remote_pwd,
             peer_addr: None,
+            last_auth_failed: false,
         }
     }
 
@@ -70,6 +72,7 @@ impl IceLiteAgent {
         raw: &[u8],
         src_addr: SocketAddr,
     ) -> WebRtcServerResult<Option<Vec<u8>>> {
+        self.last_auth_failed = false;
         let msg = StunMessage::decode(raw)?;
         if msg.message_method() != StunMethod::BINDING {
             return Ok(None);
@@ -94,6 +97,7 @@ impl IceLiteAgent {
         // Verify MESSAGE-INTEGRITY with local_pwd (short-term credential per RFC 8445 §7.3)
         let integrity_ok = StunMessage::verify_integrity(raw, self.local_pwd.as_bytes());
         if !username_ok || !integrity_ok {
+            self.last_auth_failed = true;
             tracing::warn!(
                 src = %src_addr,
                 expected_username = %self.expected_username(),

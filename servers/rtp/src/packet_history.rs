@@ -5,6 +5,7 @@ use rtp_formats::packet::RtpTrivialPacket;
 pub struct PacketHistory {
     slots: Vec<Option<(u16, RtpTrivialPacket)>>,
     capacity: usize,
+    buffered: usize,
 }
 
 impl PacketHistory {
@@ -13,13 +14,22 @@ impl PacketHistory {
         Self {
             slots: vec![None; capacity],
             capacity,
+            buffered: 0,
         }
     }
 
     pub fn record(&mut self, packet: RtpTrivialPacket) {
         let seq = packet.header.sequence_number;
         let idx = (seq as usize) % self.capacity;
+        if self.slots[idx].is_none() {
+            self.buffered += 1;
+        }
         self.slots[idx] = Some((seq, packet));
+    }
+
+    #[inline]
+    pub fn buffered_count(&self) -> usize {
+        self.buffered
     }
 
     pub fn get(&self, seq: u16) -> Option<&RtpTrivialPacket> {
@@ -39,6 +49,7 @@ impl PacketHistory {
         for slot in &mut self.slots {
             *slot = None;
         }
+        self.buffered = 0;
     }
 }
 

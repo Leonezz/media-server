@@ -11,10 +11,12 @@ crate-type = ["lib"]
 
 [dependencies]
 thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
 codec-common = { workspace = true }
+observability = { workspace = true }
 utils = { workspace = true }

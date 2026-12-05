@@ -7,6 +7,7 @@ pub mod frame_info;
 pub mod gop;
 pub mod metadata;
 pub mod mix_queue;
+pub mod obs;
 pub mod signal;
 pub mod stream_center;
 pub mod stream_source;

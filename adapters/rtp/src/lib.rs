@@ -1,8 +1,6 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    audio::{
-        AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
-    },
+    audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
     video::{H264VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
 use rtp_formats::packet::{
@@ -101,30 +99,26 @@ pub fn rtp_buffer_item_to_media_frame(
                     .write_to(&mut bytes.as_mut().writer())
                     .unwrap();
                 MediaFrame::Audio {
-                    frame_info: AudioFrameInfo {
-                        codec_id: AudioCodecCommon::AAC,
-                        frame_type: FrameType::CodedFrames,
-                        format: AudioFormat {
-                            sample_rate: SampleRate::from_hz(clock_rate as u32),
-                            sample_format: SampleFormat::S16,
-                            channels: ChannelLayout::Stereo,
-                        },
-                        timestamp_nano: pts_nano,
-                    },
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::AAC,
+                        FrameType::CodedFrames,
+                        SampleRate::from_hz(clock_rate as u32),
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        pts_nano,
+                    ),
                     payload: bytes.freeze(),
                 }
             }
             RtpBufferAudioItem::Opus(opus) => MediaFrame::Audio {
-                frame_info: AudioFrameInfo {
-                    codec_id: AudioCodecCommon::OPUS,
-                    frame_type: FrameType::CodedFrames,
-                    format: AudioFormat {
-                        sample_rate: SampleRate::from_hz(clock_rate as u32),
-                        sample_format: SampleFormat::S16,
-                        channels: ChannelLayout::Stereo,
-                    },
-                    timestamp_nano: pts_nano,
-                },
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::from_hz(clock_rate as u32),
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    pts_nano,
+                ),
                 payload: opus.payload,
             },
         },
@@ -142,15 +136,15 @@ pub fn rtp_buffer_item_to_media_frame(
                 }
                 nal_units.extend(h264.nal_units);
                 MediaFrame::Video {
-                    frame_info: VideoFrameInfo {
-                        codec_id: VideoCodecCommon::AVC,
-                        frame_type: if is_idr {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        if is_idr {
                             FrameType::KeyFrame
                         } else {
                             FrameType::CodedFrames
                         },
-                        timestamp: MediaFrameTimestamp::with_timestamp_nano(pts_nano),
-                    },
+                        MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                    ),
                     payload: VideoFrameUnit::H264 { nal_units },
                 }
             }

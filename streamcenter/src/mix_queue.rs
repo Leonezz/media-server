@@ -17,6 +17,8 @@ pub struct MixQueue {
     last_enqueue: Instant,
     drain_timeout: Option<Duration>,
     av_sync_tolerance_ns: u64, // Max allowed A/V skew before dropping/delaying
+    sync_adjustments_video: u64,
+    sync_adjustments_audio: u64,
 }
 
 impl MixQueue {
@@ -33,6 +35,8 @@ impl MixQueue {
             last_enqueue: Instant::now(),
             drain_timeout: None,
             av_sync_tolerance_ns: 50_000_000, // 50ms by default
+            sync_adjustments_video: 0,
+            sync_adjustments_audio: 0,
         }
     }
 
@@ -44,6 +48,26 @@ impl MixQueue {
     pub fn with_av_sync_tolerance(mut self, tolerance: Duration) -> Self {
         self.av_sync_tolerance_ns = tolerance.as_nanos() as u64;
         self
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.media_frames.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.media_frames.is_empty()
+    }
+
+    #[inline]
+    pub fn current_av_skew_ms(&self) -> Option<f64> {
+        self.current_av_skew().map(|ns| (ns as f64) / 1_000_000.0)
+    }
+
+    #[inline]
+    pub fn sync_adjustments(&self) -> (u64, u64) {
+        (self.sync_adjustments_video, self.sync_adjustments_audio)
     }
 
     fn current_av_skew(&self) -> Option<i64> {
@@ -93,6 +117,7 @@ impl MixQueue {
                 {
                     let dropped = self.media_frames.remove(&key).unwrap();
                     self.video_cnt = self.video_cnt.saturating_sub(1);
+                    self.sync_adjustments_video += 1;
                     tracing::warn!("Dropping early video frame for A/V sync (skew={}ns)", skew);
                     return Some(dropped);
                 }
@@ -106,6 +131,7 @@ impl MixQueue {
                 {
                     let dropped = self.media_frames.remove(&key).unwrap();
                     self.audio_cnt = self.audio_cnt.saturating_sub(1);
+                    self.sync_adjustments_audio += 1;
                     tracing::warn!("Dropping early audio frame for A/V sync (skew={}ns)", skew);
                     return Some(dropped);
                 }

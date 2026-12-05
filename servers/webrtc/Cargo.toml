@@ -27,6 +27,7 @@ aes = { workspace = true }
 aes-gcm = { workspace = true }
 ctr = { workspace = true }
 
+observability = { workspace = true }
 utils = { workspace = true }
 codec-common = { workspace = true }
 sdp-formats = { workspace = true }

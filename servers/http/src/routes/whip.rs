@@ -139,6 +139,7 @@ async fn handle_whip(
     query_params: HashMap<String, String>,
     offer_sdp: String,
 ) -> Response {
+    let stream_key = format!("{app}/{stream_name}");
     let req = WhipPublishRequest {
         app,
         stream_name,
@@ -146,12 +147,54 @@ async fn handle_whip(
         query_params,
     };
     match ctx.service_bus.request(req).await {
-        Ok(Ok(resp)) => build_sdp_created_response(&resp.session_id, &resp.etag, resp.answer_sdp),
-        Ok(Err(err)) => build_error_response(StatusCode::BAD_REQUEST, err),
-        Err(err) => build_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("webrtc service unavailable: {}", err),
-        ),
+        Ok(Ok(resp)) => {
+            observability::counter!(
+                "yams.webrtc.signaling_requests_total",
+                "endpoint" => "whip",
+                "status" => "201"
+            )
+            .increment(1);
+            observability::obs_event!(
+                info,
+                node = %resp.session_id,
+                stream = %stream_key,
+                domain = "webrtc",
+                kind = "signaling.offer_accepted",
+                endpoint = "whip",
+                etag = %resp.etag,
+            );
+            build_sdp_created_response(&resp.session_id, &resp.etag, resp.answer_sdp)
+        }
+        Ok(Err(err)) => {
+            observability::counter!(
+                "yams.webrtc.signaling_requests_total",
+                "endpoint" => "whip",
+                "status" => "400"
+            )
+            .increment(1);
+            observability::obs_event!(
+                warn,
+                stream = %stream_key,
+                domain = "webrtc",
+                kind = "signaling.rejected",
+                endpoint = "whip",
+                status = 400_u64,
+                reason = %err,
+            );
+            build_error_response(StatusCode::BAD_REQUEST, err)
+        }
+        Err(err) => {
+            observability::counter!(
+                "yams.webrtc.signaling_requests_total",
+                "endpoint" => "whip",
+                "status" => "503"
+            )
+            .increment(1);
+            build_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("webrtc service unavailable: {}", err),
+            )
+        }
     }
 }
 
@@ -160,14 +203,36 @@ pub(crate) async fn delete_resource(
     State(ctx): State<HttpServerContext>,
     Path(session_id): Path<String>,
 ) -> Response {
-    let req = WebRtcDeleteSessionRequest { session_id };
+    let req = WebRtcDeleteSessionRequest {
+        session_id: session_id.clone(),
+    };
     match ctx.service_bus.request(req).await {
         Ok(resp) if resp.deleted => {
+            observability::counter!(
+                "yams.webrtc.signaling_requests_total",
+                "endpoint" => "delete",
+                "status" => "200"
+            )
+            .increment(1);
+            observability::obs_event!(
+                info,
+                node = %session_id,
+                domain = "webrtc",
+                kind = "signaling.deleted",
+            );
             let mut r = StatusCode::OK.into_response();
             apply_cors_headers(r.headers_mut());
             r
         }
-        Ok(_) => build_error_response(StatusCode::NOT_FOUND, "session not found".to_string()),
+        Ok(_) => {
+            observability::counter!(
+                "yams.webrtc.signaling_requests_total",
+                "endpoint" => "delete",
+                "status" => "404"
+            )
+            .increment(1);
+            build_error_response(StatusCode::NOT_FOUND, "session not found".to_string())
+        }
         Err(err) => build_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("webrtc service unavailable: {}", err),
