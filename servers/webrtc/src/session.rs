@@ -47,6 +47,9 @@ use crate::{
 };
 
 const WEBRTC_MTU: usize = 1200;
+const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// Target maximum bitrate advertised via RTCP REMB to WHIP publishers (4 Mbps).
+const DEFAULT_WHIP_REMB_BITRATE_BPS: u64 = 4_000_000;
 
 /// Incoming UDP packet delivered from `WebRtcServer` to a specific `WebRtcSession`.
 #[derive(Debug)]
@@ -107,6 +110,7 @@ pub struct WebRtcSession {
     video_packetizer: Option<RtpH264PacketPacketizer>,
     audio_packetizer: Option<RtpOpusPacketizer>,
     srtp_ready_notified: bool,
+    last_rtcp_report: Instant,
 }
 
 impl WebRtcSession {
@@ -212,6 +216,7 @@ impl WebRtcSession {
             video_packetizer,
             audio_packetizer,
             srtp_ready_notified: false,
+            last_rtcp_report: Instant::now(),
         })
     }
 
@@ -385,6 +390,61 @@ impl WebRtcSession {
             self.send_rtcp_compound(&compound).await?;
         }
 
+        // Periodic RTCP RR + REMB (WHIP) or SR (WHEP) for bandwidth control & A/V lip-sync
+        if self.srtp.is_some() && self.last_rtcp_report.elapsed() >= RTCP_REPORT_INTERVAL {
+            self.last_rtcp_report = Instant::now();
+            self.send_periodic_rtcp_reports().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn send_periodic_rtcp_reports(&mut self) -> WebRtcServerResult<()> {
+        let now = SystemTime::now();
+        match self.role {
+            SessionRole::WhipPublish => {
+                if let Some(ref local_v) = self.negotiated.video {
+                    let mut extra = Vec::new();
+                    if let Some(media_ssrc) = self.remote_video_ssrc {
+                        let remb = RtpMuxedEngine::build_remb(
+                            local_v.ssrc,
+                            DEFAULT_WHIP_REMB_BITRATE_BPS,
+                            vec![media_ssrc],
+                        );
+                        extra.push(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(remb)));
+                    }
+                    if let Some(compound) =
+                        self.mux_engine
+                            .build_rtcp_report(local_v.ssrc, now, extra)?
+                    {
+                        self.send_rtcp_compound(&compound).await?;
+                    }
+                }
+                if let Some(ref local_a) = self.negotiated.audio
+                    && let Some(compound) =
+                        self.mux_engine
+                            .build_rtcp_report(local_a.ssrc, now, Vec::new())?
+                {
+                    self.send_rtcp_compound(&compound).await?;
+                }
+            }
+            SessionRole::WhepPlay => {
+                if let Some(ref local_v) = self.negotiated.video
+                    && let Some(compound) =
+                        self.mux_engine
+                            .build_rtcp_report(local_v.ssrc, now, Vec::new())?
+                {
+                    self.send_rtcp_compound(&compound).await?;
+                }
+                if let Some(ref local_a) = self.negotiated.audio
+                    && let Some(compound) =
+                        self.mux_engine
+                            .build_rtcp_report(local_a.ssrc, now, Vec::new())?
+                {
+                    self.send_rtcp_compound(&compound).await?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -425,16 +485,31 @@ impl WebRtcSession {
         let ssrc = pkt.header.ssrc;
         let ts = pkt.header.timestamp;
 
-        if self
+        if let Some(local_v_ssrc) = self
             .negotiated
             .video
             .as_ref()
-            .is_some_and(|v| v.payload_type == pt)
+            .filter(|v| v.payload_type == pt)
+            .map(|v| v.ssrc)
         {
+            self.mux_engine
+                .record_remote_rtp_for_receiver(local_v_ssrc, &pkt, SystemTime::now());
             if self.remote_video_ssrc != Some(ssrc) {
                 self.remote_video_ssrc = Some(ssrc);
                 self.mux_engine
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
+                // Immediately advertise target bitrate via REMB so Chrome ramps up right away
+                let remb = RtpMuxedEngine::build_remb(
+                    local_v_ssrc,
+                    DEFAULT_WHIP_REMB_BITRATE_BPS,
+                    vec![ssrc],
+                );
+                if let Ok(compound) = RtcpCompoundPacket::builder()
+                    .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(remb)))
+                    .build()
+                {
+                    let _ = self.send_rtcp_compound(&compound).await;
+                }
             }
             let base = *self.video_ts_base.get_or_insert(ts);
             if let Ok(()) = self.video_sequencer.enqueue(pkt) {
@@ -459,12 +534,15 @@ impl WebRtcSession {
                     }
                 }
             }
-        } else if self
+        } else if let Some(local_a_ssrc) = self
             .negotiated
             .audio
             .as_ref()
-            .is_some_and(|a| a.payload_type == pt)
+            .filter(|a| a.payload_type == pt)
+            .map(|a| a.ssrc)
         {
+            self.mux_engine
+                .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, SystemTime::now());
             let base = *self.audio_ts_base.get_or_insert(ts);
             if let Ok(()) = self.audio_sequencer.enqueue(pkt) {
                 for item in self.audio_sequencer.try_dump() {

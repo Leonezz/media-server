@@ -363,20 +363,32 @@
         document.getElementById('whipStartBtn').disabled = true;
         document.getElementById('whipStopBtn').disabled = false;
 
+        let prevWhipBytes = 0, prevWhipTs = performance.now();
         whipStatsTimer = setInterval(async () => {
           if (!whipPc) return;
           const stats = await whipPc.getStats();
-          let vPkts = 0, aPkts = 0, bytes = 0;
+          let vPkts = 0, aPkts = 0, bytes = 0, encW = 0, encH = 0, fps = 0, limit = '';
           stats.forEach(s => {
             if (s.type === 'outbound-rtp') {
-              if (s.kind === 'video') vPkts += s.packetsSent || 0;
+              if (s.kind === 'video') {
+                vPkts += s.packetsSent || 0;
+                encW = s.frameWidth || encW;
+                encH = s.frameHeight || encH;
+                fps = s.framesPerSecond || fps;
+                limit = s.qualityLimitationReason || limit;
+              }
               if (s.kind === 'audio') aPkts += s.packetsSent || 0;
               bytes += s.bytesSent || 0;
             }
           });
+          const now = performance.now();
+          const kbps = prevWhipTs ? (((bytes - prevWhipBytes) * 8) / (now - prevWhipTs)).toFixed(0) : '0';
+          prevWhipBytes = bytes;
+          prevWhipTs = now;
           document.getElementById('whipPkts').textContent = `${vPkts} / ${aPkts}`;
-          document.getElementById('whipBytes').textContent = `${(bytes / 1024).toFixed(1)} KB`;
-        }, 500);
+          document.getElementById('whipBytes').textContent =
+            `${encW}x${encH}@${Math.round(fps)}fps · ${kbps}kbps${limit && limit !== 'none' ? ` (${limit})` : ''}`;
+        }, 1000);
       } catch (err) {
         log(`[WHIP] ERROR: ${err.message}`);
         setBadge(badge, 'error', 'err');
@@ -471,23 +483,30 @@
         document.getElementById('whepStartBtn').disabled = true;
         document.getElementById('whepStopBtn').disabled = false;
 
+        let prevWhepBytes = 0, prevWhepTs = performance.now();
         whepStatsTimer = setInterval(async () => {
           if (!whepPc) return;
           const stats = await whepPc.getStats();
-          let vPkts = 0, aPkts = 0, framesDecoded = 0;
+          let vPkts = 0, aPkts = 0, framesDecoded = 0, fps = 0, bytes = 0;
           stats.forEach(s => {
             if (s.type === 'inbound-rtp') {
               if (s.kind === 'video') {
                 vPkts += s.packetsReceived || 0;
                 framesDecoded += s.framesDecoded || 0;
+                fps = s.framesPerSecond || fps;
               }
               if (s.kind === 'audio') aPkts += s.packetsReceived || 0;
+              bytes += s.bytesReceived || 0;
             }
           });
-          document.getElementById('whepPkts').textContent = `${vPkts} / ${aPkts}`;
+          const now = performance.now();
+          const kbps = prevWhepTs ? (((bytes - prevWhepBytes) * 8) / (now - prevWhepTs)).toFixed(0) : '0';
+          prevWhepBytes = bytes;
+          prevWhepTs = now;
+          document.getElementById('whepPkts').textContent = `${vPkts} / ${aPkts} · ${kbps}kbps`;
           document.getElementById('whepRes').textContent =
-            `${videoEl.videoWidth}x${videoEl.videoHeight} / ${framesDecoded}f`;
-        }, 500);
+            `${videoEl.videoWidth}x${videoEl.videoHeight}@${Math.round(fps)}fps / ${framesDecoded}f`;
+        }, 1000);
       } catch (err) {
         log(`[WHEP] ERROR: ${err.message}`);
         setBadge(badge, 'error', 'err');

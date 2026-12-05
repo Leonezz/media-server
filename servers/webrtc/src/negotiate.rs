@@ -317,6 +317,7 @@ fn build_accepted_media(
         attrs.push(RtcpFb::nack(track.payload_type).into_attr());
         attrs.push(RtcpFb::nack_pli(track.payload_type).into_attr());
         attrs.push(RtcpFb::ccm_fir(track.payload_type).into_attr());
+        attrs.push(RtcpFb::goog_remb(track.payload_type).into_attr());
     } else {
         attrs.push(SDPAttribute::RtpMap(RtpMap {
             payload_type: track.payload_type,
