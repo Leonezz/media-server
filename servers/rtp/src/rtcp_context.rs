@@ -87,6 +87,11 @@ impl RtcpObserver for RtcpContext {
         self.participants
             .entry(self.ssrc)
             .and_modify(|p| p.on_rtcp_compound_packet_received(packet, timestamp));
+        for (ssrc, p) in &mut self.participants {
+            if *ssrc != self.ssrc {
+                p.commit_report_interval();
+            }
+        }
 
         self.session_observers
             .iter_mut()
