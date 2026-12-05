@@ -175,6 +175,9 @@ impl RtpSession {
             {
                 rtcp_context.write().await.check_timeout();
                 if !rtcp_context.read().await.timed_out(now) {
+                    if send {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     continue;
                 }
             }
