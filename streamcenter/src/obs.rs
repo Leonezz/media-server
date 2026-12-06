@@ -50,6 +50,12 @@ pub struct SubscriberEndpointSnapshot {
     pub audio_frames_sent: u64,
     pub script_frames_sent: u64,
     pub send_failures: u64,
+    pub queue_backlog: usize,
+    pub queue_capacity: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_video_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_audio_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -66,17 +72,25 @@ impl StreamTopologySnapshot {
     ) -> Self {
         let mut subscribers: Vec<SubscriberEndpointSnapshot> = subs
             .values()
-            .map(|h| SubscriberEndpointSnapshot {
-                subscribe_id: h.id.to_string(),
-                protocol: play_protocol_label(&h.play_protocol).to_owned(),
-                session_id: h.endpoint.session_id.clone(),
-                peer_addr: h.endpoint.peer_addr.map(|a| a.to_string()),
-                video_frames_sent: h.stat.video_frames_sent,
-                audio_frames_sent: h.stat.audio_frames_sent,
-                script_frames_sent: h.stat.script_frames_sent,
-                send_failures: h.stat.video_frame_send_fail_cnt
-                    + h.stat.audio_frame_send_fail_cnt
-                    + h.stat.script_frame_send_fail_cnt,
+            .map(|h| {
+                let cap = h.data_sender.max_capacity();
+                let backlog = cap.saturating_sub(h.data_sender.capacity());
+                SubscriberEndpointSnapshot {
+                    subscribe_id: h.id.to_string(),
+                    protocol: play_protocol_label(&h.play_protocol).to_owned(),
+                    session_id: h.endpoint.session_id.clone(),
+                    peer_addr: h.endpoint.peer_addr.map(|a| a.to_string()),
+                    video_frames_sent: h.stat.video_frames_sent,
+                    audio_frames_sent: h.stat.audio_frames_sent,
+                    script_frames_sent: h.stat.script_frames_sent,
+                    send_failures: h.stat.video_frame_send_fail_cnt
+                        + h.stat.audio_frame_send_fail_cnt
+                        + h.stat.script_frame_send_fail_cnt,
+                    queue_backlog: backlog,
+                    queue_capacity: cap,
+                    first_video_ms: h.stat.first_video_ms,
+                    first_audio_ms: h.stat.first_audio_ms,
+                }
             })
             .collect();
         subscribers.sort_by(|a, b| a.subscribe_id.cmp(&b.subscribe_id));
@@ -288,6 +302,11 @@ pub struct GopSyncSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub av_skew_ms: Option<f64>,
     pub mix_queue_len: usize,
+    pub mix_queue_peak: usize,
+    pub ingest_queue_len: usize,
+    pub ingest_queue_capacity: usize,
+    pub ingest_queue_peak: usize,
+    pub subscriber_queue_max_backlog: usize,
     pub av_sync_adjustments_video: u64,
     pub av_sync_adjustments_audio: u64,
     pub non_keyframe_drops: u64,
@@ -305,6 +324,12 @@ pub struct StreamSnapshot {
     pub audio_fps: f64,
     pub audio_bitrate_kbps: f64,
     pub audio_frames_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_video_frame_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_keyframe_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_audio_frame_ms: Option<f64>,
     pub ingest_stall: StallStats,
     pub topology: StreamTopologySnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,6 +349,9 @@ pub struct StreamNode {
     pub video_bytes: RateWindow,
     pub audio_fps: RateWindow,
     pub audio_bytes: RateWindow,
+    pub first_video_frame_ms: StateCell<f64>,
+    pub first_keyframe_ms: StateCell<f64>,
+    pub first_audio_frame_ms: StateCell<f64>,
     pub ingest_stall: StallTracker,
     pub topology: StateCell<StreamTopologySnapshot>,
     pub video_config: StateCell<VideoConfigSnapshot>,
@@ -341,6 +369,9 @@ impl StreamNode {
             video_bytes: RateWindow::new(),
             audio_fps: RateWindow::new(),
             audio_bytes: RateWindow::new(),
+            first_video_frame_ms: StateCell::new(),
+            first_keyframe_ms: StateCell::new(),
+            first_audio_frame_ms: StateCell::new(),
             ingest_stall: StallTracker::new(),
             topology: StateCell::with_initial(initial_topology),
             video_config: StateCell::new(),
@@ -370,6 +401,9 @@ impl Introspectable for StreamNode {
             audio_fps: a_fps.per_sec,
             audio_bitrate_kbps: a_bytes.kbps(),
             audio_frames_total: a_fps.total,
+            first_video_frame_ms: self.first_video_frame_ms.get_cloned(),
+            first_keyframe_ms: self.first_keyframe_ms.get_cloned(),
+            first_audio_frame_ms: self.first_audio_frame_ms.get_cloned(),
             ingest_stall: self.ingest_stall.snapshot(now),
             topology: self.topology.get_cloned().unwrap_or_default(),
             video_config: self.video_config.get_cloned(),
@@ -509,6 +543,10 @@ pub struct StreamSourceObs {
     stream_key: String,
     publish_protocol: PublishProtocol,
     publisher_endpoint: EndpointInfo,
+    started_at: Instant,
+    first_video_seen: bool,
+    first_keyframe_seen: bool,
+    first_audio_seen: bool,
     video_config_updates: u64,
     audio_config_updates: u64,
     last_keyframe_at: Option<Instant>,
@@ -517,6 +555,8 @@ pub struct StreamSourceObs {
     prev_sync_adj_total: u64,
     kf_requests_forwarded: u64,
     kf_requests_throttled: u64,
+    ingest_queue_peak: usize,
+    mix_queue_peak: usize,
     last_topology_sample: Instant,
 }
 
@@ -527,11 +567,16 @@ impl StreamSourceObs {
         publish_protocol: PublishProtocol,
         publisher_endpoint: EndpointInfo,
     ) -> Self {
+        let now = Instant::now();
         Self {
             node,
             stream_key,
             publish_protocol,
             publisher_endpoint,
+            started_at: now,
+            first_video_seen: false,
+            first_keyframe_seen: false,
+            first_audio_seen: false,
             video_config_updates: 0,
             audio_config_updates: 0,
             last_keyframe_at: None,
@@ -540,7 +585,9 @@ impl StreamSourceObs {
             prev_sync_adj_total: 0,
             kf_requests_forwarded: 0,
             kf_requests_throttled: 0,
-            last_topology_sample: Instant::now(),
+            ingest_queue_peak: 0,
+            mix_queue_peak: 0,
+            last_topology_sample: now,
         }
     }
 
@@ -636,7 +683,41 @@ impl StreamSourceObs {
                     .video_bytes
                     .add_at(frame.payload_bytes_len() as u64, now);
                 self.node.ingest_stall.beat_at(now, self.stall_threshold_ms);
-                if frame.is_video_key_frame() {
+                let is_kf = frame.is_video_key_frame();
+                let elapsed_ms =
+                    (now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0 * 10.0)
+                        .round()
+                        / 10.0;
+                if !self.first_video_seen {
+                    self.first_video_seen = true;
+                    self.node.first_video_frame_ms.set(elapsed_ms);
+                    observability::obs_event!(
+                        info,
+                        node = %self.stream_key,
+                        stream = %self.stream_key,
+                        domain = "streamcenter",
+                        kind = "stream.first_video_frame",
+                        elapsed_ms = elapsed_ms,
+                        keyframe = is_kf,
+                    );
+                    if let Some(ref sid) = self.publisher_endpoint.session_id {
+                        observability::obs_event!(
+                            info,
+                            node = %sid,
+                            stream = %self.stream_key,
+                            domain = "media",
+                            kind = "session.first_video_frame",
+                            role = "publish",
+                            elapsed_ms = elapsed_ms,
+                            keyframe = is_kf,
+                        );
+                    }
+                }
+                if is_kf {
+                    if !self.first_keyframe_seen {
+                        self.first_keyframe_seen = true;
+                        self.node.first_keyframe_ms.set(elapsed_ms);
+                    }
                     self.last_keyframe_at = Some(now);
                 }
             }
@@ -645,6 +726,34 @@ impl StreamSourceObs {
                 self.node
                     .audio_bytes
                     .add_at(frame.payload_bytes_len() as u64, now);
+                if !self.first_audio_seen {
+                    self.first_audio_seen = true;
+                    let elapsed_ms = (now.saturating_duration_since(self.started_at).as_secs_f64()
+                        * 1000.0
+                        * 10.0)
+                        .round()
+                        / 10.0;
+                    self.node.first_audio_frame_ms.set(elapsed_ms);
+                    observability::obs_event!(
+                        info,
+                        node = %self.stream_key,
+                        stream = %self.stream_key,
+                        domain = "streamcenter",
+                        kind = "stream.first_audio_frame",
+                        elapsed_ms = elapsed_ms,
+                    );
+                    if let Some(ref sid) = self.publisher_endpoint.session_id {
+                        observability::obs_event!(
+                            info,
+                            node = %sid,
+                            stream = %self.stream_key,
+                            domain = "media",
+                            kind = "session.first_audio_frame",
+                            role = "publish",
+                            elapsed_ms = elapsed_ms,
+                        );
+                    }
+                }
             }
         }
     }
@@ -653,8 +762,18 @@ impl StreamSourceObs {
         &mut self,
         gop_cache: &GopQueue,
         mix_queue: &MixQueue,
+        ingest_queue_len: usize,
+        ingest_queue_capacity: usize,
+        sub_max_backlog: usize,
         now: Instant,
     ) {
+        if ingest_queue_len > self.ingest_queue_peak {
+            self.ingest_queue_peak = ingest_queue_len;
+        }
+        let cur_mix_len = mix_queue.len();
+        if cur_mix_len > self.mix_queue_peak {
+            self.mix_queue_peak = cur_mix_len;
+        }
         let cur_non_kf_drops = gop_cache.get_non_keyframe_drops_cnt();
         if cur_non_kf_drops > self.prev_non_kf_drops {
             let delta = cur_non_kf_drops - self.prev_non_kf_drops;
@@ -677,6 +796,8 @@ impl StreamSourceObs {
         let last_kf = self.last_keyframe_at;
         let kf_fwd = self.kf_requests_forwarded;
         let kf_thr = self.kf_requests_throttled;
+        let in_peak = self.ingest_queue_peak;
+        let mix_peak = self.mix_queue_peak;
         self.node
             .gop_and_sync
             .sample_at(now, OBS_SAMPLE_INTERVAL, || {
@@ -689,7 +810,12 @@ impl StreamSourceObs {
                     last_keyframe_ms_ago: last_kf
                         .map(|t| now.saturating_duration_since(t).as_millis() as u64),
                     av_skew_ms: mix_queue.current_av_skew_ms(),
-                    mix_queue_len: mix_queue.len(),
+                    mix_queue_len: cur_mix_len,
+                    mix_queue_peak: mix_peak,
+                    ingest_queue_len,
+                    ingest_queue_capacity,
+                    ingest_queue_peak: in_peak,
+                    subscriber_queue_max_backlog: sub_max_backlog,
                     av_sync_adjustments_video: adj_v,
                     av_sync_adjustments_audio: adj_a,
                     non_keyframe_drops: gop_cache.get_non_keyframe_drops_cnt(),

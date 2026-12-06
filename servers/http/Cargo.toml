@@ -9,6 +9,12 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+default = []
+cpu-stats = ["observability/cpu-stats"]
+cpu-profiling = ["cpu-stats", "observability/cpu-profiling"]
+otlp = ["observability/otlp"]
+
 [dependencies]
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -34,3 +40,4 @@ server-utils = { workspace = true }
 
 [dev-dependencies]
 debug-tools = { workspace = true }
+tracing-subscriber = { workspace = true }

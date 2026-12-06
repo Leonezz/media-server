@@ -67,6 +67,7 @@ pub fn setup_logger_with_observability(
     env_filter: String,
     config: LoggerConfig,
     event_layer: observability::EventRingLayer,
+    otlp_layer: observability::OtlpTraceLayer,
 ) {
     use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
     let log_writer =
@@ -87,7 +88,8 @@ pub fn setup_logger_with_observability(
 
     let subscriber = tracing_subscriber::registry()
         .with(fmt_layer)
-        .with(event_layer);
+        .with(event_layer)
+        .with(otlp_layer);
     tracing::dispatcher::set_global_default(Dispatch::new(subscriber)).unwrap();
 }
 

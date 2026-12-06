@@ -26,9 +26,22 @@ use crate::{
 
 const TRACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebRtcExtMapSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mid: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abs_send_time: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_wide_cc: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebRtcSignalingSnapshot {
     pub etag: String,
+    pub dtls_setup: String,
+    pub transport_cc: bool,
+    pub extmap: WebRtcExtMapSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_mid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,11 +49,15 @@ pub struct WebRtcSignalingSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_ssrc: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_fmtp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_mid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_pt: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_fmtp: Option<String>,
     pub candidate_ips: Vec<String>,
 }
 
@@ -87,6 +104,8 @@ pub enum WebRtcMediaModeSnapshot {
     WhipPublish {
         rx_bitrate_kbps: f64,
         sps_pps_updates: u64,
+        twcc_pkts_rx: u64,
+        twcc_feedback_tx: u64,
         tracks: Vec<RtpInboundTrackSnapshot>,
     },
     WhepPlay {
@@ -132,6 +151,8 @@ pub struct WebRtcSessionNode {
 
     pub bytes_rate: RateWindow,
     pub sps_pps_updates: Counter,
+    pub twcc_pkts_rx: Counter,
+    pub twcc_feedback_tx: Counter,
     pub pipeline_latency: LatencyWindow,
     pub pli_freeze_recovery: LatencyWindow,
     pub delivery_stall: StallTracker,
@@ -146,14 +167,30 @@ impl WebRtcSessionNode {
         negotiated: &NegotiatedSession,
         candidate_ips: Vec<String>,
     ) -> Self {
+        let dtls_setup = match negotiated.dtls_setup {
+            webrtc_formats::sdp_extension::rfc8122::SetupRole::Active => "active",
+            webrtc_formats::sdp_extension::rfc8122::SetupRole::Passive => "passive",
+            webrtc_formats::sdp_extension::rfc8122::SetupRole::Actpass => "actpass",
+            webrtc_formats::sdp_extension::rfc8122::SetupRole::Holdconn => "holdconn",
+        }
+        .to_owned();
         let signaling = WebRtcSignalingSnapshot {
             etag: local_ufrag.clone(),
+            dtls_setup,
+            transport_cc: negotiated.transport_cc,
+            extmap: WebRtcExtMapSnapshot {
+                mid: negotiated.extmap.mid,
+                abs_send_time: negotiated.extmap.abs_send_time,
+                transport_wide_cc: negotiated.extmap.transport_wide_cc,
+            },
             video_mid: negotiated.video.as_ref().map(|v| v.mid.clone()),
             video_pt: negotiated.video.as_ref().map(|v| v.payload_type),
             video_ssrc: negotiated.video.as_ref().map(|v| v.ssrc),
+            video_fmtp: negotiated.video.as_ref().and_then(|v| v.fmtp.clone()),
             audio_mid: negotiated.audio.as_ref().map(|a| a.mid.clone()),
             audio_pt: negotiated.audio.as_ref().map(|a| a.payload_type),
             audio_ssrc: negotiated.audio.as_ref().map(|a| a.ssrc),
+            audio_fmtp: negotiated.audio.as_ref().and_then(|a| a.fmtp.clone()),
             candidate_ips,
         };
         Self {
@@ -174,6 +211,8 @@ impl WebRtcSessionNode {
             srtp_rtcp_fail: Counter::new(),
             bytes_rate: RateWindow::new(),
             sps_pps_updates: Counter::new(),
+            twcc_pkts_rx: Counter::new(),
+            twcc_feedback_tx: Counter::new(),
             pipeline_latency: LatencyWindow::new(),
             pli_freeze_recovery: LatencyWindow::new(),
             delivery_stall: StallTracker::new(),
@@ -220,6 +259,8 @@ impl Introspectable for WebRtcSessionNode {
             SessionRole::WhipPublish => WebRtcMediaModeSnapshot::WhipPublish {
                 rx_bitrate_kbps: rate_kbps,
                 sps_pps_updates: self.sps_pps_updates.get(),
+                twcc_pkts_rx: self.twcc_pkts_rx.get(),
+                twcc_feedback_tx: self.twcc_feedback_tx.get(),
                 tracks: self.inbound_tracks.get_cloned().unwrap_or_default(),
             },
             SessionRole::WhepPlay => WebRtcMediaModeSnapshot::WhepPlay {
@@ -524,6 +565,26 @@ impl WebRtcSessionObs {
         if let Some(n) = self.node() {
             n.sps_pps_updates.inc();
         }
+    }
+
+    #[inline]
+    pub fn on_twcc_pkt_rx(&self) {
+        if let Some(n) = self.node() {
+            n.twcc_pkts_rx.inc();
+        }
+    }
+
+    #[inline]
+    pub fn on_twcc_feedback_tx(&self) {
+        if let Some(n) = self.node() {
+            n.twcc_feedback_tx.inc();
+        }
+        observability::counter!(
+            "yams.webrtc.rtcp_feedback_total",
+            "type" => "twcc",
+            "direction" => "tx"
+        )
+        .increment(1);
     }
 
     #[inline]

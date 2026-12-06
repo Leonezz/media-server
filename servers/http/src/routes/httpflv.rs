@@ -94,7 +94,7 @@ pub(crate) async fn serve(
     }
 
     let (response_sender, response_receiver) = mpsc::unbounded_channel();
-    let chunk_size = 10_000;
+    let chunk_size = 4_096;
     let session_obs = HttpFlvSessionObs::register(&ctx.observability, stream_key, chunk_size);
 
     let mut session = HttpFlvSession::new(

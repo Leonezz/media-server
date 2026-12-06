@@ -370,8 +370,11 @@ impl StreamCenter {
                     .on_subscriber_joined(uuid, &protocol, &endpoint, &dist);
             }
             let info = stream.stream_dynamic_info.read().await;
+            let opus_unsupported_in_flv = matches!(protocol, PlayProtocol::HTTPFLV)
+                && (matches!(stream.publish_protocol, PublishProtocol::WebRTC)
+                    || matches!(info.audio_config.as_ref(), Some(AudioConfig::Opus(_))));
             source_has_video = info.has_video;
-            source_has_audio = info.has_audio;
+            source_has_audio = info.has_audio && !opus_unsupported_in_flv;
             control_sender = stream.subscriber_control_sender.clone();
         }
 

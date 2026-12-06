@@ -10,13 +10,19 @@
 
 pub mod cell;
 pub mod clock;
+pub mod cpu;
 pub mod errors;
 pub mod event_layer;
 pub mod hub;
 pub mod introspect;
+pub mod otlp;
 pub mod window;
 
 pub use cell::{StateCell, ThrottledCell};
+pub use cpu::{
+    CpuFunctionHotspot, CpuModuleShare, CpuOverheadSnapshot, CpuProfileReport, CpuSampler,
+    CpuThreadShare, ObservabilityCapabilities, capture_cpu_profile,
+};
 pub use errors::{ObservabilityError, ObservabilityResult};
 pub use event_layer::{
     EVENT_TARGET, EventLevel, EventQuery, EventReceiver, EventRecord, EventRingLayer,
@@ -26,6 +32,7 @@ pub use event_layer::{
 pub use hub::snapshot_json_schema;
 pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport};
 pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeReport};
+pub use otlp::{OtlpConfig, OtlpTraceLayer};
 pub use window::{
     Counter, LatencyStats, LatencyWindow, RateStats, RateWindow, StallStats, StallTracker,
 };

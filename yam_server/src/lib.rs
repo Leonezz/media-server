@@ -1,4 +1,7 @@
-use http_server::{config::HttpServerConfig, server::HttpServer};
+use http_server::{
+    config::{HttpServerConfig, ProtocolEndpointInfo, ServerProtocolsInfo},
+    server::HttpServer,
+};
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
 use server_utils::{auth::noop_auth_middleware, service_bus::ServiceBus};
@@ -58,6 +61,25 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
     }
 
     if config.http_server.enable {
+        let protocols_info = ServerProtocolsInfo {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            http: ProtocolEndpointInfo {
+                enabled: config.http_server.enable,
+                port: config.http_server.port,
+            },
+            rtmp: ProtocolEndpointInfo {
+                enabled: config.rtmp_server.enable,
+                port: config.rtmp_server.port,
+            },
+            rtsp: ProtocolEndpointInfo {
+                enabled: config.rtsp_server.enable,
+                port: config.rtsp_server.port,
+            },
+            webrtc_udp: ProtocolEndpointInfo {
+                enabled: config.webrtc_server.enable,
+                port: config.webrtc_server.port,
+            },
+        };
         let mut http_server = HttpServer::new(
             HttpServerConfig {
                 address: config.http_server.address,
@@ -67,6 +89,7 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
             stream_center.get_event_sender(),
             service_bus.clone(),
         )
+        .with_protocols_info(protocols_info)
         .with_observability(obs_hub.clone())
         .with_auth(auth_middleware.clone())
         .with_ice_servers(config.webrtc_server.parsed_ice_servers());

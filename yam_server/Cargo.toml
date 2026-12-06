@@ -9,6 +9,12 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+default = []
+cpu-stats = ["observability/cpu-stats", "http-server/cpu-stats"]
+cpu-profiling = ["cpu-stats", "observability/cpu-profiling", "http-server/cpu-profiling"]
+otlp = ["observability/otlp", "http-server/otlp"]
+
 [dependencies]
 tokio = { workspace = true }
 tracing = { workspace = true }

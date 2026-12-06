@@ -11,3 +11,33 @@ pub struct HttpServerConfig {
     // number of threads to use for executing futures
     pub workers: u64,
 }
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct ProtocolEndpointInfo {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerProtocolsInfo {
+    pub version: String,
+    pub http: ProtocolEndpointInfo,
+    pub rtmp: ProtocolEndpointInfo,
+    pub rtsp: ProtocolEndpointInfo,
+    pub webrtc_udp: ProtocolEndpointInfo,
+}
+
+impl ServerProtocolsInfo {
+    pub fn from_http_port(http_port: u16) -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            http: ProtocolEndpointInfo {
+                enabled: true,
+                port: http_port,
+            },
+            rtmp: ProtocolEndpointInfo::default(),
+            rtsp: ProtocolEndpointInfo::default(),
+            webrtc_udp: ProtocolEndpointInfo::default(),
+        }
+    }
+}

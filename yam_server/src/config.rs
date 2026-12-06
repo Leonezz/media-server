@@ -109,6 +109,38 @@ impl WebRtcServer {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ObservabilitySection {
+    #[serde(default = "default_otlp_enable")]
+    pub otlp_enable: bool,
+    #[serde(default = "default_otlp_endpoint")]
+    pub otlp_endpoint: String,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+}
+
+fn default_otlp_enable() -> bool {
+    true
+}
+
+fn default_otlp_endpoint() -> String {
+    "http://127.0.0.1:4318/v1/traces".to_owned()
+}
+
+fn default_service_name() -> String {
+    "yam_server".to_owned()
+}
+
+impl Default for ObservabilitySection {
+    fn default() -> Self {
+        Self {
+            otlp_enable: default_otlp_enable(),
+            otlp_endpoint: default_otlp_endpoint(),
+            service_name: default_service_name(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[allow(unused)]
 pub struct AppConfig {
@@ -117,6 +149,8 @@ pub struct AppConfig {
     pub(crate) rtsp_server: RtspServer,
     #[serde(default)]
     pub(crate) webrtc_server: WebRtcServer,
+    #[serde(default)]
+    pub observability: ObservabilitySection,
 }
 
 impl AppConfig {

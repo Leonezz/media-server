@@ -1,0 +1,63 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+@import "uplot/dist/uPlot.min.css";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #09090b;
+    color: #f4f4f5;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    margin: 0;
+  }
+
+  .mono-num {
+    font-family: "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Broadcast Precision Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+/* Flow animated edges */
+@keyframes yamsFlowDash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.yams-edge-flowing path {
+  stroke-dasharray: 6 6;
+  animation: yamsFlowDash 0.65s linear infinite;
+}
+
+.yams-edge-frozen path {
+  stroke-dasharray: 4 6;
+  animation: none;
+}
+
+/* uPlot dark overrides */
+.uplot {
+  font-family: "JetBrains Mono", "SF Mono", Menlo, monospace !important;
+}
+.u-legend {
+  font-size: 11px !important;
+  color: #a1a1aa !important;
+}

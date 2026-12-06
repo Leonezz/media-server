@@ -19,6 +19,8 @@ pub struct MixQueue {
     av_sync_tolerance_ns: u64, // Max allowed A/V skew before dropping/delaying
     sync_adjustments_video: u64,
     sync_adjustments_audio: u64,
+    last_video_dts_ns: Option<u64>,
+    last_audio_dts_ns: Option<u64>,
 }
 
 impl MixQueue {
@@ -37,6 +39,8 @@ impl MixQueue {
             av_sync_tolerance_ns: 50_000_000, // 50ms by default
             sync_adjustments_video: 0,
             sync_adjustments_audio: 0,
+            last_video_dts_ns: None,
+            last_audio_dts_ns: None,
         }
     }
 
@@ -62,7 +66,12 @@ impl MixQueue {
 
     #[inline]
     pub fn current_av_skew_ms(&self) -> Option<f64> {
-        self.current_av_skew().map(|ns| (ns as f64) / 1_000_000.0)
+        self.current_av_skew()
+            .or_else(|| match (self.last_audio_dts_ns, self.last_video_dts_ns) {
+                (Some(a), Some(v)) => Some(a as i64 - v as i64),
+                _ => None,
+            })
+            .map(|ns| (ns as f64) / 1_000_000.0)
     }
 
     #[inline]
@@ -185,8 +194,10 @@ impl GenericSequencer for MixQueue {
         let inserted = self.media_frames.get(&key).unwrap();
         if inserted.is_video() {
             self.video_cnt += 1;
+            self.last_video_dts_ns = Some(key.0);
         } else if inserted.is_audio() {
             self.audio_cnt += 1;
+            self.last_audio_dts_ns = Some(key.0);
         } else {
             unreachable!("MixQueue only supports audio and video packets");
         }
