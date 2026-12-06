@@ -200,6 +200,8 @@ pub struct WhepPlayResponse {
     /// Answer SDP (when client sent Offer) or Server Offer SDP (when client sent empty POST).
     pub sdp: String,
     pub etag: String,
+    /// Whether the upstream stream exposes Simulcast layers selectable via `/layer`.
+    pub has_simulcast: bool,
 }
 
 impl ServiceRequest for WhepPlayRequest {
@@ -245,6 +247,27 @@ pub struct WebRtcDeleteSessionResponse {
 
 impl ServiceRequest for WebRtcDeleteSessionRequest {
     type Response = WebRtcDeleteSessionResponse;
+}
+
+#[derive(Debug, Clone)]
+pub struct WebRtcSelectLayerRequest {
+    pub session_id: String,
+    /// `None` selects automatic highest-active-layer mode; `Some(rid)` pins `rid`.
+    pub encoding_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcSelectLayerResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_layer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<String>,
+    pub available_layers: Vec<String>,
+    pub switch_count: u64,
+}
+
+impl ServiceRequest for WebRtcSelectLayerRequest {
+    type Response = Result<WebRtcSelectLayerResponse, WebRtcSignalingError>;
 }
 
 #[cfg(test)]

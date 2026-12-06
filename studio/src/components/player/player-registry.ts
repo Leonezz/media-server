@@ -18,6 +18,9 @@ export interface ViewportSnapshot {
   bufferMs: number;
   dropped: number;
   vu: [number, number];
+  simulcastLayers: string[];
+  selectedLayer: string | null;
+  activeLayer: string | null;
 }
 
 export interface PersistentPlayerSession {
@@ -89,6 +92,9 @@ export function getOrCreateSession(
       bufferMs: 0,
       dropped: 0,
       vu: [-60, -60],
+      simulcastLayers: [],
+      selectedLayer: null,
+      activeLayer: null,
     },
     listeners: new Set(),
   };
@@ -178,8 +184,38 @@ export async function stopPersistentSession(sess: PersistentPlayerSession) {
     bufferMs: 0,
     dropped: 0,
     vu: [-60, -60],
+    simulcastLayers: [],
+    selectedLayer: null,
+    activeLayer: null,
   };
   notifySession(sess);
+}
+
+export async function selectPersistentWhepLayer(
+  sess: PersistentPlayerSession,
+  encodingId: string | null,
+) {
+  if (!sess.whepHandle) return;
+  sess.state = { ...sess.state, selectedLayer: encodingId };
+  notifySession(sess);
+  try {
+    const info = await sess.whepHandle.selectLayer(encodingId);
+    if (info) {
+      sess.state = {
+        ...sess.state,
+        simulcastLayers: info.available_layers ?? sess.state.simulcastLayers,
+        activeLayer: info.active_layer ?? sess.state.activeLayer,
+        selectedLayer: info.target_layer ?? null,
+      };
+      notifySession(sess);
+    }
+  } catch (err) {
+    sess.state = {
+      ...sess.state,
+      error: err instanceof Error ? err.message : String(err),
+    };
+    notifySession(sess);
+  }
 }
 
 export async function startPersistentSession(
@@ -240,6 +276,22 @@ export async function startPersistentSession(
       sess.state = { ...sess.state, playing: true, connecting: false };
       startStatsLoop(sess);
       notifySession(sess);
+
+      if (handle.hasSimulcast) {
+        void handle
+          .selectLayer(null)
+          .then((info) => {
+            if (sess.attempt !== myAttempt || !info) return;
+            sess.state = {
+              ...sess.state,
+              simulcastLayers: info.available_layers ?? [],
+              activeLayer: info.active_layer ?? null,
+              selectedLayer: info.target_layer ?? null,
+            };
+            notifySession(sess);
+          })
+          .catch(() => {});
+      }
 
       window.setTimeout(() => {
         if (sess.attempt !== myAttempt) return;

@@ -7,8 +7,8 @@ mod node;
 mod probes;
 
 pub use models::{
-    DtlsStageSnapshot, IceLiteSnapshot, SrtpSnapshot, WebRtcExtMapSnapshot,
+    DtlsStageSnapshot, IceLiteSnapshot, SimulcastLayerSnapshot, SrtpSnapshot, WebRtcExtMapSnapshot,
     WebRtcMediaModeSnapshot, WebRtcSessionSnapshot, WebRtcSignalingSnapshot,
 };
 pub use node::WebRtcSessionNode;
-pub use probes::{WebRtcServerObs, WebRtcSessionObs};
+pub use probes::{SimulcastLayerSample, WebRtcServerObs, WebRtcSessionObs};

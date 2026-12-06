@@ -16,8 +16,9 @@ use rand::Rng;
 use server_utils::{
     contracts::webrtc::{
         IceMode, WebRtcDeleteSessionRequest, WebRtcDeleteSessionResponse,
-        WebRtcPatchSessionRequest, WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse,
-        WhipPublishRequest, WhipPublishResponse,
+        WebRtcPatchSessionRequest, WebRtcSelectLayerRequest, WebRtcSelectLayerResponse,
+        WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse, WhipPublishRequest,
+        WhipPublishResponse,
     },
     service_bus::{ServiceBus, ServiceReceiver},
 };
@@ -151,6 +152,8 @@ impl WebRtcServer {
         let mut whep_rx: ServiceReceiver<WhepPlayRequest> = self.service_bus.register().await?;
         let mut patch_rx: ServiceReceiver<WebRtcPatchSessionRequest> =
             self.service_bus.register().await?;
+        let mut layer_rx: ServiceReceiver<WebRtcSelectLayerRequest> =
+            self.service_bus.register().await?;
         let mut del_rx: ServiceReceiver<WebRtcDeleteSessionRequest> =
             self.service_bus.register().await?;
 
@@ -249,6 +252,10 @@ impl WebRtcServer {
                 Some(call) = patch_rx.recv() => {
                     let (req, responder) = call.into_parts();
                     self.handle_patch_session(req, responder);
+                }
+                Some(call) = layer_rx.recv() => {
+                    let (req, responder) = call.into_parts();
+                    self.handle_select_layer(req, responder);
                 }
                 Some(call) = del_rx.recv() => {
                     let (req, responder) = call.into_parts();
@@ -416,6 +423,11 @@ impl WebRtcServer {
                         .collect()
                 })
                 .unwrap_or_default(),
+            simulcast_rids: negotiated
+                .video
+                .as_ref()
+                .map(|t| t.simulcast_layers.iter().map(|l| l.rid.clone()).collect())
+                .unwrap_or_default(),
         };
 
         let (res_tx, res_rx) = oneshot::channel();
@@ -424,7 +436,7 @@ impl WebRtcServer {
                 protocol: PublishProtocol::WebRTC,
                 stream_id: stream_id.clone(),
                 endpoint: EndpointInfo::new(Some(session_id.clone()), None),
-                track_ids,
+                track_ids: Box::new(track_ids),
                 context: req.query_params,
                 result_sender: res_tx,
             })
@@ -627,6 +639,7 @@ impl WebRtcServer {
             udp_port,
         );
 
+        let has_simulcast = !sub_resp.available_layers.is_empty();
         let (cmd_tx, cmd_rx) = mpsc::channel(512);
         let session = WebRtcSession::new(
             session_id.clone(),
@@ -656,7 +669,35 @@ impl WebRtcServer {
             session_id,
             sdp,
             etag,
+            has_simulcast,
         })
+    }
+
+    fn handle_select_layer(
+        &self,
+        req: WebRtcSelectLayerRequest,
+        responder: oneshot::Sender<Result<WebRtcSelectLayerResponse, WebRtcSignalingError>>,
+    ) {
+        let Some(entry) = self.sessions.get(&req.session_id) else {
+            let _ = responder.send(Err(WebRtcSignalingError::NotFound(format!(
+                "session not found: {}",
+                req.session_id
+            ))));
+            return;
+        };
+
+        if let Err(
+            mpsc::error::TrySendError::Closed(SessionCommand::SelectLayer { responder, .. })
+            | mpsc::error::TrySendError::Full(SessionCommand::SelectLayer { responder, .. }),
+        ) = entry.cmd_tx.try_send(SessionCommand::SelectLayer {
+            encoding_id: req.encoding_id,
+            responder,
+        }) {
+            let _ = responder.send(Err(WebRtcSignalingError::NotFound(format!(
+                "session closed: {}",
+                req.session_id
+            ))));
+        }
     }
 
     fn handle_patch_session(
@@ -863,6 +904,9 @@ fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError
         }
         WebRtcServerError::StreamCenter(StreamCenterError::StreamNotFound(id)) => {
             WebRtcSignalingError::NotFound(format!("stream not found: {id}"))
+        }
+        WebRtcServerError::StreamCenter(StreamCenterError::InvalidLayer(layer)) => {
+            WebRtcSignalingError::BadRequest(format!("invalid simulcast layer: {layer}"))
         }
         WebRtcServerError::SessionNotFound(id) => {
             WebRtcSignalingError::NotFound(format!("session not found: {id}"))

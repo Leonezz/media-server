@@ -43,6 +43,8 @@ pub struct VideoFrameInfo {
     pub frame_type: FrameType,
     pub timestamp: MediaFrameTimestamp,
     pub ingested_at: std::time::Instant,
+    /// Optional Simulcast `rid` layer identifier (`None` for single-layer streams).
+    pub layer_id: Option<String>,
 }
 
 impl VideoFrameInfo {
@@ -56,7 +58,13 @@ impl VideoFrameInfo {
             frame_type,
             timestamp,
             ingested_at: std::time::Instant::now(),
+            layer_id: None,
         }
+    }
+
+    pub fn with_layer(mut self, layer_id: Option<String>) -> Self {
+        self.layer_id = layer_id;
+        self
     }
 }
 
@@ -73,6 +81,18 @@ pub struct H264VideoConfig {
 pub enum VideoConfig {
     H264(H264VideoConfig),
     // TODO
+}
+
+impl VideoConfig {
+    /// Extract `(width, height)` from codec sequence parameters when available.
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::H264(H264VideoConfig { sps: Some(sps), .. }) => {
+                Some((sps.get_video_width() as u32, sps.get_video_height() as u32))
+            }
+            Self::H264(_) => None,
+        }
+    }
 }
 
 impl From<AvcDecoderConfigurationRecord> for VideoConfig {

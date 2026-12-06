@@ -12,9 +12,17 @@ use crate::{
 };
 
 use super::models::{
-    DtlsStageSnapshot, IceLiteSnapshot, SrtpSnapshot, WebRtcExtMapSnapshot,
+    DtlsStageSnapshot, IceLiteSnapshot, SimulcastLayerSnapshot, SrtpSnapshot, WebRtcExtMapSnapshot,
     WebRtcMediaModeSnapshot, WebRtcSessionSnapshot, WebRtcSignalingSnapshot,
 };
+
+#[derive(Debug, Clone, Default)]
+pub struct WhepLayerStateCell {
+    pub available_layers: Vec<String>,
+    pub active_layer: Option<String>,
+    pub target_layer: Option<String>,
+    pub layer_switches: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct IcePeerCell {
@@ -62,6 +70,8 @@ pub struct WebRtcSessionNode {
     pub delivery_stall: StallTracker,
     pub inbound_tracks: ThrottledCell<Vec<RtpInboundTrackSnapshot>>,
     pub outbound_tracks: ThrottledCell<Vec<RtpOutboundTrackSnapshot>>,
+    pub simulcast_layers: ThrottledCell<Vec<SimulcastLayerSnapshot>>,
+    pub whep_layer_state: StateCell<WhepLayerStateCell>,
 }
 
 impl WebRtcSessionNode {
@@ -85,8 +95,15 @@ impl WebRtcSessionNode {
                 mid: negotiated.extmap.mid,
                 abs_send_time: negotiated.extmap.abs_send_time,
                 transport_wide_cc: negotiated.extmap.transport_wide_cc,
+                rtp_stream_id: negotiated.extmap.rtp_stream_id,
+                repaired_rtp_stream_id: negotiated.extmap.repaired_rtp_stream_id,
             },
             msid_semantic: Some(negotiated.msid_semantic.to_summary_string()),
+            simulcast_rids: negotiated
+                .video
+                .as_ref()
+                .map(|v| v.simulcast_layers.iter().map(|l| l.rid.clone()).collect())
+                .unwrap_or_default(),
             video_mid: negotiated.video.as_ref().map(|v| v.mid.clone()),
             video_pt: negotiated.video.as_ref().map(|v| v.payload_type),
             video_ssrc: negotiated.video.as_ref().map(|v| v.ssrc),
@@ -154,6 +171,8 @@ impl WebRtcSessionNode {
             delivery_stall: StallTracker::new(),
             inbound_tracks: ThrottledCell::new(),
             outbound_tracks: ThrottledCell::new(),
+            simulcast_layers: ThrottledCell::new(),
+            whep_layer_state: StateCell::with_initial(WhepLayerStateCell::default()),
         }
     }
 
@@ -219,15 +238,23 @@ impl Introspectable for WebRtcSessionNode {
                 sps_pps_updates: self.sps_pps_updates.get(),
                 twcc_pkts_rx: self.twcc_pkts_rx.get(),
                 twcc_feedback_tx: self.twcc_feedback_tx.get(),
+                simulcast_layers: self.simulcast_layers.get_cloned().unwrap_or_default(),
                 tracks: self.inbound_tracks.get_cloned().unwrap_or_default(),
             },
-            SessionRole::WhepPlay => WebRtcMediaModeSnapshot::WhepPlay {
-                tx_bitrate_kbps: rate_kbps,
-                pipeline_latency: self.pipeline_latency.snapshot(),
-                pli_freeze_recovery: self.pli_freeze_recovery.snapshot(),
-                delivery_stall: self.delivery_stall.snapshot(now),
-                tracks: self.outbound_tracks.get_cloned().unwrap_or_default(),
-            },
+            SessionRole::WhepPlay => {
+                let ls = self.whep_layer_state.get_cloned().unwrap_or_default();
+                WebRtcMediaModeSnapshot::WhepPlay {
+                    tx_bitrate_kbps: rate_kbps,
+                    pipeline_latency: self.pipeline_latency.snapshot(),
+                    pli_freeze_recovery: self.pli_freeze_recovery.snapshot(),
+                    delivery_stall: self.delivery_stall.snapshot(now),
+                    available_layers: ls.available_layers,
+                    active_layer: ls.active_layer,
+                    target_layer: ls.target_layer,
+                    layer_switches: ls.layer_switches,
+                    tracks: self.outbound_tracks.get_cloned().unwrap_or_default(),
+                }
+            }
         };
 
         let signaling = self

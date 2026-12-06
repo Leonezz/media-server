@@ -16,6 +16,10 @@ pub enum StreamCenterError {
     ChannelSendFailed { backtrace: Backtrace },
     #[error("invalid stream type: {0}")]
     InvalidStreamType(String),
+    #[error("subscriber not found: {0}")]
+    SubscriberNotFound(uuid::Uuid),
+    #[error("invalid simulcast layer: {0}")]
+    InvalidLayer(String),
     #[error("mix queue full: {0} {1}")]
     MixQueueFull(String, usize),
 }

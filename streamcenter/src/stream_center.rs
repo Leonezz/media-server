@@ -13,15 +13,15 @@ use crate::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        EndpointInfo, PublishResponse, StreamCenterEvent, StreamDescription, StreamTrackIds,
-        SubscribeResponse, SubscriberInfo,
+        EndpointInfo, LayerSelectionResult, PublishResponse, StreamCenterEvent, StreamDescription,
+        StreamTrackIds, SubscribeResponse, SubscriberInfo,
     },
     gop::MediaFrame,
     obs::StreamCenterObs,
     signal::StreamSignal,
     stream_source::{
         ParsedContext, PlayProtocol, PublishProtocol, StreamIdentifier, StreamSource,
-        SubscribeHandler,
+        SubscribeHandler, SubscriberLayerState,
     },
 };
 
@@ -105,7 +105,7 @@ impl StreamCenter {
                 protocol,
                 stream_id,
                 endpoint,
-                track_ids,
+                *track_ids,
                 context,
                 result_sender,
             )?,
@@ -140,6 +140,57 @@ impl StreamCenter {
             } => {
                 self.process_describe_event(&stream_id, result_sender)
                     .await?;
+            }
+            StreamCenterEvent::SelectLayer {
+                stream_id,
+                subscribe_id,
+                target_layer,
+                result_sender,
+            } => {
+                self.process_select_layer_event(
+                    &stream_id,
+                    subscribe_id,
+                    target_layer,
+                    result_sender,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_select_layer_event(
+        &self,
+        stream_id: &StreamIdentifier,
+        subscribe_id: Uuid,
+        target_layer: Option<String>,
+        result_sender: oneshot::Sender<StreamCenterResult<LayerSelectionResult>>,
+    ) -> StreamCenterResult<()> {
+        let Some(stream) = self.streams.get(stream_id) else {
+            let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id.clone())));
+            return Ok(());
+        };
+        let (tx, rx) = oneshot::channel();
+        if stream
+            .signal_sender
+            .send(StreamSignal::SelectLayer {
+                subscribe_id,
+                target_layer,
+                responder: tx,
+            })
+            .await
+            .is_err()
+        {
+            let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id.clone())));
+            return Ok(());
+        }
+        match rx.await {
+            Ok(res) => {
+                let _ = result_sender.send(res);
+            }
+            Err(_) => {
+                let _ =
+                    result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id.clone())));
             }
         }
         Ok(())
@@ -214,8 +265,8 @@ impl StreamCenter {
                 });
         }
 
-        let (frame_sender, frame_receiver) = mpsc::channel(128);
-        let (signal_sender, signal_receiver) = mpsc::channel(1);
+        let (frame_sender, frame_receiver) = mpsc::channel(256);
+        let (signal_sender, signal_receiver) = mpsc::channel(64);
         let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
         let (publisher_control_sender, publisher_control_receiver) = mpsc::channel(64);
         let data_distributer = Arc::new(RwLock::new(HashMap::new()));
@@ -239,7 +290,8 @@ impl StreamCenter {
             Arc::clone(&data_distributer),
             Arc::clone(&stream_source_dynamic_info),
             source_obs,
-        );
+        )
+        .with_simulcast_rids(track_ids.simulcast_rids.clone());
 
         self.streams.insert(
             stream_id.clone(),
@@ -357,12 +409,36 @@ impl StreamCenter {
         let uuid = Uuid::now_v7();
         let source_has_video;
         let source_has_audio;
+        let available_layers;
+        let selected_layer;
         let control_sender;
         {
             let parsed_context: ParsedContext = (&context).into();
             let stream = self.streams.get_mut(&stream_id).expect("this must exist");
+            if let Some(ref req_layer) = parsed_context.preferred_layer
+                && !stream.track_ids.simulcast_rids.is_empty()
+                && !stream
+                    .track_ids
+                    .simulcast_rids
+                    .iter()
+                    .any(|r| r == req_layer)
+            {
+                let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(req_layer.clone())));
+                return Ok(());
+            }
+            available_layers = stream.track_ids.simulcast_rids.clone();
+            selected_layer = parsed_context
+                .preferred_layer
+                .clone()
+                .or_else(|| available_layers.first().cloned());
             {
                 let mut dist = stream.data_distributer.write().await;
+                let layer_state = SubscriberLayerState {
+                    preferred_layer: parsed_context.preferred_layer.clone(),
+                    active_layer: None,
+                    pending_layer: None,
+                    switch_count: 0,
+                };
                 dist.insert(
                     uuid,
                     SubscribeHandler {
@@ -373,6 +449,7 @@ impl StreamCenter {
                         parsed_context,
                         data_sender: tx,
                         stat: Default::default(),
+                        layer_state,
                     },
                 );
                 stream
@@ -393,6 +470,8 @@ impl StreamCenter {
                 subscribe_id: uuid,
                 has_video: source_has_video,
                 has_audio: source_has_audio,
+                available_layers,
+                selected_layer,
                 media_receiver: rx,
                 control_sender,
             }))
@@ -493,7 +572,7 @@ impl StreamCenter {
                 protocol,
                 stream_id: stream_id.clone(),
                 endpoint,
-                track_ids: StreamTrackIds::default(),
+                track_ids: Box::default(),
                 context: context.clone(),
                 result_sender: tx,
             })
@@ -841,6 +920,299 @@ mod tests {
         StreamCenter::unpublish(&tx, &stream_id).await.unwrap();
         assert!(hub.get_node(Some("stream"), "live/test", false).is_none());
         assert!(hub.get_node(Some("stream"), "live/test", true).is_some());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            audio::{
+                AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+                SampleFormat, SampleRate,
+            },
+            video::{H264VideoConfig, VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+        };
+        use tokio_util::bytes::Bytes;
+
+        let make_vconfig = |ts_ms: u64, layer: &str| MediaFrame::VideoConfig {
+            timestamp_nano: ts_ms * 1_000_000,
+            config: Box::new(VideoConfig::H264(H264VideoConfig {
+                sps: None,
+                pps: None,
+                sps_ext: None,
+                avc_decoder_configuration_record: None,
+            })),
+            layer_id: Some(layer.to_string()),
+        };
+        let make_vframe = |ts_ms: u64, is_key: bool, layer: &str| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+            )
+            .with_layer(Some(layer.to_string())),
+            payload: VideoFrameUnit::H264 {
+                nal_units: Vec::new(),
+            },
+        };
+        let make_aframe = |ts_ms: u64| MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ts_ms * 1_000_000,
+            ),
+            payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+        };
+
+        let mut center = StreamCenter::new();
+        let tx = center.get_event_sender();
+        let handle = tokio::spawn(async move {
+            let _ = center.run().await;
+        });
+
+        let stream_id = StreamIdentifier {
+            app: "live".to_string(),
+            stream_name: "sim".to_string(),
+        };
+
+        let (pub_tx, pub_rx) = oneshot::channel();
+        tx.send(StreamCenterEvent::Publish {
+            protocol: PublishProtocol::WebRTC,
+            stream_id: stream_id.clone(),
+            endpoint: EndpointInfo::new(Some("whip-sim".into()), None),
+            track_ids: Box::new(StreamTrackIds {
+                simulcast_rids: vec!["h".into(), "m".into(), "l".into()],
+                ..Default::default()
+            }),
+            context: HashMap::new(),
+            result_sender: pub_tx,
+        })
+        .unwrap();
+        let mut pub_res = pub_rx.await.unwrap().unwrap();
+
+        // Seed initial configs + keyframes for `h` and `l`, plus audio so MixQueue flushes immediately
+        pub_res
+            .frame_sender
+            .send(MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz48000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Stereo,
+                },
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            })
+            .await
+            .unwrap();
+        pub_res
+            .frame_sender
+            .send(make_vconfig(0, "h"))
+            .await
+            .unwrap();
+        pub_res
+            .frame_sender
+            .send(make_vconfig(0, "l"))
+            .await
+            .unwrap();
+        pub_res
+            .frame_sender
+            .send(make_vframe(0, true, "h"))
+            .await
+            .unwrap();
+        pub_res
+            .frame_sender
+            .send(make_vframe(0, true, "l"))
+            .await
+            .unwrap();
+        pub_res.frame_sender.send(make_aframe(0)).await.unwrap();
+        pub_res.frame_sender.send(make_aframe(20)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // 1. Default subscriber (`auto`) gets `h`; explicit `?layer=l` subscriber gets `l`
+        let mut sub_auto =
+            StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &stream_id, &HashMap::new())
+                .await
+                .unwrap();
+        assert_eq!(sub_auto.available_layers, vec!["h", "m", "l"]);
+
+        let mut low_ctx = HashMap::new();
+        low_ctx.insert("layer".to_string(), "l".to_string());
+        let mut sub_low = StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &stream_id, &low_ctx)
+            .await
+            .unwrap();
+        assert_eq!(sub_low.selected_layer.as_deref(), Some("l"));
+
+        // Trigger live tick so `StreamSource::on_new_consumer` flushes each subscriber's target layer GOP
+        pub_res
+            .frame_sender
+            .send(make_vframe(20, false, "h"))
+            .await
+            .unwrap();
+        pub_res
+            .frame_sender
+            .send(make_vframe(20, false, "l"))
+            .await
+            .unwrap();
+        pub_res.frame_sender.send(make_aframe(25)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let mut auto_layers = Vec::new();
+        while let Ok(f) = sub_auto.media_receiver.try_recv() {
+            if f.is_video() {
+                auto_layers.push((
+                    f.video_layer().map(str::to_owned),
+                    f.is_sequence_header(),
+                    f.is_video_key_frame(),
+                ));
+            }
+        }
+        assert!(
+            auto_layers
+                .iter()
+                .all(|(l, _, _)| l.as_deref() == Some("h")),
+            "auto subscriber must only receive `h` GOP frames, got {:?}",
+            auto_layers
+        );
+        assert!(auto_layers.iter().any(|(_, sh, _)| *sh));
+        assert!(auto_layers.iter().any(|(_, _, kf)| *kf));
+
+        let mut low_layers = Vec::new();
+        while let Ok(f) = sub_low.media_receiver.try_recv() {
+            if f.is_video() {
+                low_layers.push(f.video_layer().map(str::to_owned));
+            }
+        }
+        assert!(
+            !low_layers.is_empty() && low_layers.iter().all(|l| l.as_deref() == Some("l")),
+            "layer=l subscriber must only receive `l` GOP frames, got {:?}",
+            low_layers
+        );
+
+        // 2. Invalid layer selection must fail with `InvalidLayer`
+        let (bad_tx, bad_rx) = oneshot::channel();
+        tx.send(StreamCenterEvent::SelectLayer {
+            stream_id: stream_id.clone(),
+            subscribe_id: sub_auto.subscribe_id,
+            target_layer: Some("nonexistent".into()),
+            result_sender: bad_tx,
+        })
+        .unwrap();
+        assert!(matches!(
+            bad_rx.await.unwrap(),
+            Err(StreamCenterError::InvalidLayer(_))
+        ));
+
+        // 3. Switch `sub_auto` to `"l"`: must request keyframe for `"l"` and hold `"h"` until `"l"` IDR arrives!
+        let (sel_tx, sel_rx) = oneshot::channel();
+        tx.send(StreamCenterEvent::SelectLayer {
+            stream_id: stream_id.clone(),
+            subscribe_id: sub_auto.subscribe_id,
+            target_layer: Some("l".into()),
+            result_sender: sel_tx,
+        })
+        .unwrap();
+        let sel_info = sel_rx.await.unwrap().unwrap();
+        assert_eq!(sel_info.active_layer.as_deref(), Some("h"));
+        assert_eq!(sel_info.target_layer.as_deref(), Some("l"));
+        assert_eq!(sel_info.switch_count, 0);
+
+        let ctrl = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            pub_res.control_receiver.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            ctrl,
+            StreamControl::RequestLayerKeyFrame { ref layer_id } if layer_id == "l"
+        ));
+
+        // Send non-keyframe P-frame on `"l"` + P-frame on `"h"`: `"l"` P-frame MUST NOT leak before IDR!
+        pub_res
+            .frame_sender
+            .send(make_vframe(40, false, "l"))
+            .await
+            .unwrap();
+        pub_res
+            .frame_sender
+            .send(make_vframe(40, false, "h"))
+            .await
+            .unwrap();
+        pub_res.frame_sender.send(make_aframe(40)).await.unwrap();
+        pub_res.frame_sender.send(make_aframe(50)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        while let Ok(f) = sub_auto.media_receiver.try_recv() {
+            if f.is_video() {
+                assert_eq!(
+                    f.video_layer(),
+                    Some("h"),
+                    "pending switch must stay on `h` until `l` keyframe arrives"
+                );
+            }
+        }
+
+        // Now send `"l"` IDR KeyFrame: `sub_auto` must receive `"l"` VideoConfig + `"l"` KeyFrame!
+        pub_res
+            .frame_sender
+            .send(make_vframe(60, true, "l"))
+            .await
+            .unwrap();
+        pub_res
+            .frame_sender
+            .send(make_vframe(60, false, "h"))
+            .await
+            .unwrap();
+        pub_res.frame_sender.send(make_aframe(60)).await.unwrap();
+        pub_res.frame_sender.send(make_aframe(80)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let mut switched_video = Vec::new();
+        while let Ok(f) = sub_auto.media_receiver.try_recv() {
+            if f.is_video() {
+                switched_video.push((
+                    f.video_layer().map(str::to_owned),
+                    f.is_sequence_header(),
+                    f.is_video_key_frame(),
+                ));
+            }
+        }
+        assert!(
+            switched_video
+                .iter()
+                .any(|(l, sh, _)| l.as_deref() == Some("l") && *sh),
+            "target layer VideoConfig must precede switched IDR, got {:?}",
+            switched_video
+        );
+        assert!(
+            switched_video
+                .iter()
+                .any(|(l, _, kf)| l.as_deref() == Some("l") && *kf),
+            "target layer IDR keyframe must be delivered, got {:?}",
+            switched_video
+        );
+
+        let (q_tx, q_rx) = oneshot::channel();
+        tx.send(StreamCenterEvent::SelectLayer {
+            stream_id: stream_id.clone(),
+            subscribe_id: sub_auto.subscribe_id,
+            target_layer: Some("l".into()),
+            result_sender: q_tx,
+        })
+        .unwrap();
+        let after_switch = q_rx.await.unwrap().unwrap();
+        assert_eq!(after_switch.active_layer.as_deref(), Some("l"));
+        assert_eq!(after_switch.switch_count, 1);
+
         handle.abort();
     }
 }

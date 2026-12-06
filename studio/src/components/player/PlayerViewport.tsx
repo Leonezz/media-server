@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils';
 import {
   getOrCreateSession,
   getParkingContainer,
+  selectPersistentWhepLayer,
   startPersistentSession,
   stopPersistentSession,
   type PlayProto,
@@ -103,16 +104,58 @@ export function PlayerViewport({
           )}
         />
 
-        <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-zinc-950/85 border border-zinc-800 text-[10px] mono-num font-semibold flex items-center gap-1.5 pointer-events-none">
-          <span
-            className={cn(
-              'w-1.5 h-1.5 rounded-full',
-              snap.playing ? 'bg-emerald-400' : snap.connecting ? 'bg-amber-400 animate-pulse' : 'bg-zinc-600',
-            )}
-          />
-          <span className={protocol === 'whep' ? 'text-sky-300' : 'text-teal-300'}>
-            {protoTitle}
-          </span>
+        <div className="absolute top-1.5 left-1.5 z-10 flex items-center gap-1">
+          <div className="px-1.5 py-0.5 rounded bg-zinc-950/85 border border-zinc-800 text-[10px] mono-num font-semibold flex items-center gap-1.5 pointer-events-none">
+            <span
+              className={cn(
+                'w-1.5 h-1.5 rounded-full',
+                snap.playing
+                  ? 'bg-emerald-400'
+                  : snap.connecting
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-zinc-600',
+              )}
+            />
+            <span className={protocol === 'whep' ? 'text-sky-300' : 'text-teal-300'}>
+              {protoTitle}
+            </span>
+          </div>
+
+          {snap.playing && protocol === 'whep' && snap.simulcastLayers.length > 0 && (
+            <div className="flex items-center gap-0.5 p-0.5 rounded bg-zinc-950/90 border border-zinc-800 text-[9px] mono-num">
+              <button
+                type="button"
+                onClick={() => void selectPersistentWhepLayer(sess, null)}
+                title="自动选最高活跃层 (DELETE /layer)"
+                className={cn(
+                  'px-1.5 py-0.2 rounded cursor-pointer transition-colors',
+                  snap.selectedLayer === null
+                    ? 'bg-sky-500/25 text-sky-200 font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-200',
+                )}
+              >
+                {snap.selectedLayer === null && snap.activeLayer
+                  ? `Auto(${snap.activeLayer})`
+                  : 'Auto'}
+              </button>
+              {snap.simulcastLayers.map((rid) => (
+                <button
+                  key={rid}
+                  type="button"
+                  onClick={() => void selectPersistentWhepLayer(sess, rid)}
+                  title={`切换至 ${rid} 层 (关键帧边界无缝切换)`}
+                  className={cn(
+                    'px-1.5 py-0.2 rounded cursor-pointer transition-colors',
+                    snap.selectedLayer === rid
+                      ? 'bg-sky-500/25 text-sky-200 font-semibold'
+                      : 'text-zinc-400 hover:text-zinc-200',
+                  )}
+                >
+                  {rid}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {!snap.playing && (

@@ -725,6 +725,7 @@ impl RtspMediaSession {
                                 let h264_sequence_header = MediaFrame::VideoConfig {
                                     timestamp_nano: 0,
                                         config: Box::new(config.into()),
+                                        layer_id: None,
                                     };
 
                                     media_frame_sender.send(h264_sequence_header).await.map_err(|err| {

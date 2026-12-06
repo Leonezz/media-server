@@ -24,14 +24,27 @@ pub struct EndpointInfo {
     pub peer_addr: Option<SocketAddr>,
 }
 
-/// Optional MediaStream / Track identification metadata carried from an upstream publisher
-/// (such as WebRTC RFC 8830 `a=msid`) to downstream subscribers.
+/// Optional MediaStream / Track / Simulcast identification metadata carried from an upstream
+/// publisher (such as WebRTC RFC 8830 `a=msid` and RFC 8851/8853 `a=rid` / `a=simulcast`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamTrackIds {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video_msids: Vec<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_msids: Vec<(String, Option<String>)>,
+    /// Ordered Simulcast `rid` identifiers advertised by the publisher (e.g. `["h", "m", "l"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulcast_rids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerSelectionResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_layer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<String>,
+    pub available_layers: Vec<String>,
+    pub switch_count: u64,
 }
 
 impl EndpointInfo {
@@ -58,7 +71,7 @@ pub enum StreamCenterEvent {
         protocol: PublishProtocol,
         stream_id: StreamIdentifier,
         endpoint: EndpointInfo,
-        track_ids: StreamTrackIds,
+        track_ids: Box<StreamTrackIds>,
         context: HashMap<String, String>,
         result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     },
@@ -81,6 +94,12 @@ pub enum StreamCenterEvent {
     Describe {
         stream_id: StreamIdentifier,
         result_sender: oneshot::Sender<StreamCenterResult<StreamDescription>>,
+    },
+    SelectLayer {
+        stream_id: StreamIdentifier,
+        subscribe_id: Uuid,
+        target_layer: Option<String>,
+        result_sender: oneshot::Sender<StreamCenterResult<LayerSelectionResult>>,
     },
 }
 
@@ -132,6 +151,8 @@ pub struct SubscribeResponse {
     pub subscribe_id: Uuid,
     pub has_video: bool,
     pub has_audio: bool,
+    pub available_layers: Vec<String>,
+    pub selected_layer: Option<String>,
     pub media_receiver: mpsc::Receiver<MediaFrame>,
     pub control_sender: mpsc::Sender<StreamControl>,
 }

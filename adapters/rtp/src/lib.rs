@@ -43,6 +43,7 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
         MediaFrame::VideoConfig {
             timestamp_nano: _,
             config,
+            ..
         } => match *config {
             VideoConfig::H264(H264VideoConfig {
                 sps,
@@ -184,6 +185,7 @@ pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u
     let config_frame = MediaFrame::VideoConfig {
         timestamp_nano: 0,
         config: Box::new(VideoConfig::from(avc_record)),
+        layer_id: None,
     };
     Some((sps_bytes, pps_bytes, config_frame))
 }
