@@ -77,6 +77,12 @@ impl MessageBuilder {
         Ok(self)
     }
 
+    /// Sign the message with RFC 8489 §14.5 `MESSAGE-INTEGRITY` (HMAC-SHA1) using a raw key.
+    pub fn with_integrity_key(mut self, key: Vec<u8>) -> Self {
+        self.integrity_key = Some(key);
+        self
+    }
+
     /// Sign the message with RFC 8489 §14.5 `MESSAGE-INTEGRITY` (HMAC-SHA1) using a short-term key.
     pub fn with_short_term_integrity(mut self, password: &str) -> Self {
         self.integrity_key = Some(password.as_bytes().to_vec());

@@ -3,8 +3,10 @@ use std::net::IpAddr;
 use iana_formats::address_family::AddressFamilyStatic;
 
 pub mod allocation;
+pub mod allocation_engine;
 pub mod authenticate_info;
 pub mod channel_binding;
+pub mod client_engine;
 pub mod errors;
 pub mod five_tuple;
 pub mod obs;

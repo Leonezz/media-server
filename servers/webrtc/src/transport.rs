@@ -1,0 +1,279 @@
+//! Unified transport abstraction (`PeerTransport`) covering Dual-Stack UDP (`udp_v4` +
+//! `IPV6_V6ONLY` `udp_v6`), RFC 6544 / RFC 4571 `ICE-TCP` with backpressure protection,
+//! and Full-ICE TURN relay paths.
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
+
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::mpsc,
+};
+use tokio_util::bytes::Bytes;
+
+/// Identifier distinguishing local transport endpoints inside `IceAgent` and `WebRtcSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransportId {
+    UdpV4,
+    UdpV6,
+    Tcp(u64),
+    TurnRelay(usize),
+}
+
+impl TransportId {
+    pub fn protocol_label(self) -> &'static str {
+        match self {
+            Self::UdpV4 | Self::UdpV6 => "udp",
+            Self::Tcp(_) => "tcp",
+            Self::TurnRelay(_) => "turn-udp",
+        }
+    }
+}
+
+/// Active transport sink used by `WebRtcSession` to transmit STUN, DTLS, SRTP, and SRTCP packets.
+#[derive(Debug, Clone)]
+pub enum PeerTransport {
+    Udp {
+        id: TransportId,
+        socket: Arc<UdpSocket>,
+        peer_addr: SocketAddr,
+    },
+    Tcp {
+        id: TransportId,
+        peer_addr: SocketAddr,
+        tx: mpsc::Sender<Bytes>,
+    },
+    /// Packet is wrapped via `IceAgent`'s `TurnClientEngine[relay_index]` and sent over `socket` to `turn_server`.
+    TurnRelay {
+        relay_index: usize,
+        socket: Arc<UdpSocket>,
+        turn_server_addr: SocketAddr,
+        peer_addr: SocketAddr,
+    },
+}
+
+impl PeerTransport {
+    pub fn peer_addr(&self) -> SocketAddr {
+        match self {
+            Self::Udp { peer_addr, .. }
+            | Self::Tcp { peer_addr, .. }
+            | Self::TurnRelay { peer_addr, .. } => *peer_addr,
+        }
+    }
+
+    pub fn transport_id(&self) -> TransportId {
+        match self {
+            Self::Udp { id, .. } | Self::Tcp { id, .. } => *id,
+            Self::TurnRelay { relay_index, .. } => TransportId::TurnRelay(*relay_index),
+        }
+    }
+
+    /// Send control-plane datagram (STUN, DTLS flight, SRTCP feedback).
+    pub async fn send_control_raw(&self, payload: &[u8]) {
+        match self {
+            Self::Udp {
+                socket, peer_addr, ..
+            } => {
+                let _ = socket.send_to(payload, *peer_addr).await;
+            }
+            Self::Tcp { tx, .. } => {
+                let _ = tx.send(Bytes::copy_from_slice(payload)).await;
+            }
+            Self::TurnRelay {
+                socket,
+                turn_server_addr,
+                ..
+            } => {
+                let _ = socket.send_to(payload, *turn_server_addr).await;
+            }
+        }
+    }
+
+    /// Send media-plane SRTP packet without head-of-line blocking on congested TCP sockets.
+    /// Returns `false` if dropped due to TCP send-buffer backpressure.
+    pub async fn send_media_raw(&self, payload: &[u8]) -> bool {
+        match self {
+            Self::Udp {
+                socket, peer_addr, ..
+            } => {
+                let _ = socket.send_to(payload, *peer_addr).await;
+                true
+            }
+            Self::Tcp { tx, .. } => tx.try_send(Bytes::copy_from_slice(payload)).is_ok(),
+            Self::TurnRelay {
+                socket,
+                turn_server_addr,
+                ..
+            } => {
+                let _ = socket.send_to(payload, *turn_server_addr).await;
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct BoundUdpSockets {
+    pub v4: Option<Arc<UdpSocket>>,
+    pub v6: Option<Arc<UdpSocket>>,
+    pub port: u16,
+}
+
+impl BoundUdpSockets {
+    pub fn socket_for(&self, dst: SocketAddr) -> Option<&Arc<UdpSocket>> {
+        match dst {
+            SocketAddr::V4(_) => self.v4.as_ref(),
+            SocketAddr::V6(_) => self.v6.as_ref(),
+        }
+    }
+}
+
+/// Bind explicit IPv4 and/or `IPV6_V6ONLY = true` IPv6 UDP sockets on the same port.
+///
+/// Avoiding `IPV6_V6ONLY = false` prevents IPv4 peers from appearing as `::ffff:x.x.x.x`
+/// `SocketAddr::V6`, which would corrupt STUN `XOR-MAPPED-ADDRESS` address families.
+pub fn bind_dual_stack_udp(address: &str, port: u16) -> io::Result<BoundUdpSockets> {
+    let parsed_ip: IpAddr = address.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+    match parsed_ip {
+        IpAddr::V4(v4) if v4.is_unspecified() => {
+            let s4 = bind_udp_v4(SocketAddr::new(IpAddr::V4(v4), port))?;
+            let actual_port = s4.local_addr()?.port();
+            let s6 = bind_udp_v6_only(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                actual_port,
+            ))
+            .ok()
+            .map(Arc::new);
+            Ok(BoundUdpSockets {
+                v4: Some(Arc::new(s4)),
+                v6: s6,
+                port: actual_port,
+            })
+        }
+        IpAddr::V6(v6) if v6.is_unspecified() => {
+            let s6 = bind_udp_v6_only(SocketAddr::new(IpAddr::V6(v6), port))?;
+            let actual_port = s6.local_addr()?.port();
+            let s4 = bind_udp_v4(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                actual_port,
+            ))
+            .ok()
+            .map(Arc::new);
+            Ok(BoundUdpSockets {
+                v4: s4,
+                v6: Some(Arc::new(s6)),
+                port: actual_port,
+            })
+        }
+        IpAddr::V4(v4) => {
+            let s4 = bind_udp_v4(SocketAddr::new(IpAddr::V4(v4), port))?;
+            let actual_port = s4.local_addr()?.port();
+            // When bound to 127.0.0.1, also opportunistically bind [::1] on the same port if available
+            let s6 = if v4.is_loopback() {
+                bind_udp_v6_only(SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    actual_port,
+                ))
+                .ok()
+                .map(Arc::new)
+            } else {
+                None
+            };
+            Ok(BoundUdpSockets {
+                v4: Some(Arc::new(s4)),
+                v6: s6,
+                port: actual_port,
+            })
+        }
+        IpAddr::V6(v6) => {
+            let s6 = bind_udp_v6_only(SocketAddr::new(IpAddr::V6(v6), port))?;
+            let actual_port = s6.local_addr()?.port();
+            Ok(BoundUdpSockets {
+                v4: None,
+                v6: Some(Arc::new(s6)),
+                port: actual_port,
+            })
+        }
+    }
+}
+
+fn bind_udp_v4(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+fn bind_udp_v6_only(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_only_v6(true)?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+/// Bind dual-stack TCP listeners (`tcp_v4` + `IPV6_V6ONLY` `tcp_v6`) for RFC 6544 ICE-TCP.
+pub fn bind_dual_stack_tcp(
+    address: &str,
+    port: u16,
+) -> io::Result<(Option<TcpListener>, Option<TcpListener>, Option<u16>)> {
+    let parsed_ip: IpAddr = address.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+    match parsed_ip {
+        IpAddr::V4(v4) => {
+            let l4 = bind_tcp_v4(SocketAddr::new(IpAddr::V4(v4), port))?;
+            let actual_port = l4.local_addr()?.port();
+            let v6_target = if v4.is_unspecified() {
+                Some(Ipv6Addr::UNSPECIFIED)
+            } else if v4.is_loopback() {
+                Some(Ipv6Addr::LOCALHOST)
+            } else {
+                None
+            };
+            let l6 = v6_target.and_then(|ip6| {
+                bind_tcp_v6_only(SocketAddr::new(IpAddr::V6(ip6), actual_port)).ok()
+            });
+            Ok((Some(l4), l6, Some(actual_port)))
+        }
+        IpAddr::V6(v6) => {
+            let l6 = bind_tcp_v6_only(SocketAddr::new(IpAddr::V6(v6), port))?;
+            let actual_port = l6.local_addr()?.port();
+            let l4 = if v6.is_unspecified() {
+                bind_tcp_v4(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    actual_port,
+                ))
+                .ok()
+            } else {
+                None
+            };
+            Ok((l4, Some(l6), Some(actual_port)))
+        }
+    }
+}
+
+fn bind_tcp_v4(addr: SocketAddr) -> io::Result<TcpListener> {
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(512)?;
+    TcpListener::from_std(sock.into())
+}
+
+fn bind_tcp_v6_only(addr: SocketAddr) -> io::Result<TcpListener> {
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_only_v6(true)?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(512)?;
+    TcpListener::from_std(sock.into())
+}

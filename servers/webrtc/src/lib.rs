@@ -1,4 +1,4 @@
-//! WebRTC WHIP/WHEP server (single UDP port, ICE-Lite, DTLS-SRTP, SRTP/SRTCP).
+//! WebRTC WHIP/WHEP server (Lite & Full ICE, Dual-Stack UDP + ICE-TCP, DTLS-SRTP, SRTP/SRTCP).
 
 pub mod cert;
 pub mod config;
@@ -11,3 +11,4 @@ pub mod obs;
 pub mod server;
 pub mod session;
 pub mod srtp;
+pub mod transport;

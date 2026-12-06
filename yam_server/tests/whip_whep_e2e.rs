@@ -96,6 +96,7 @@ async fn test_whip_whep_http_signaling_end_to_end() {
             port: 0,
             candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             ice_timeout_ms: 10_000,
+            ..Default::default()
         },
         sc_tx.clone(),
         service_bus.clone(),
@@ -173,21 +174,83 @@ async fn test_whip_whep_http_signaling_end_to_end() {
     assert!(whep_answer.contains("a=sendonly"));
     assert!(whep_answer.contains("a=ssrc:"));
 
-    // 4. PATCH returns 405 Method Not Allowed (non-trickle RFC 9725)
-    let (status, headers, _) = send_http_request(
+    let etag = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("etag") {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .expect("ETag header present");
+
+    // 4. PATCH Trickle ICE returns 204 No Content; unsupported Content-Type returns 415;
+    //    ICE Restart enforces 428 / 412 / 200 OK with rotated ETag.
+    let trickle_frag = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=candidate:1 1 udp 2130706431 127.0.0.1 54321 typ host\r\n";
+    let (status, _, _) = send_http_request(
         http_port,
         "PATCH",
         &location,
         Some("application/trickle-ice-sdpfrag"),
-        "",
+        trickle_frag,
     )
     .await;
-    assert_eq!(status, 405);
+    assert_eq!(status, 204);
+
+    let (status, _, _) = send_http_request(
+        http_port,
+        "PATCH",
+        &location,
+        Some("text/plain"),
+        trickle_frag,
+    )
+    .await;
+    assert_eq!(status, 415);
+
+    let restart_frag = "a=ice-ufrag:newRemUfrag\r\na=ice-pwd:newRemPassword123456789012\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\n";
+    // Missing If-Match -> 428 Precondition Required
+    let (status, _, _) = send_http_request(
+        http_port,
+        "PATCH",
+        &location,
+        Some("application/trickle-ice-sdpfrag"),
+        restart_frag,
+    )
+    .await;
+    assert_eq!(status, 428);
+
+    // Wildcard If-Match: * -> 412 Precondition Failed
+    let (status, _, _) = send_http_request_with_headers(
+        http_port,
+        "PATCH",
+        &location,
+        Some("application/trickle-ice-sdpfrag"),
+        &[("If-Match", "*")],
+        restart_frag,
+    )
+    .await;
+    assert_eq!(status, 412);
+
+    // Matching If-Match -> 200 OK + new ETag
+    let (status, restart_headers, restart_body) = send_http_request_with_headers(
+        http_port,
+        "PATCH",
+        &location,
+        Some("application/trickle-ice-sdpfrag"),
+        &[("If-Match", &etag)],
+        restart_frag,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(restart_body.contains("a=ice-ufrag:"));
     assert!(
-        headers
+        restart_headers
             .to_ascii_lowercase()
-            .contains("allow: delete, options")
+            .contains("content-type: application/trickle-ice-sdpfrag")
     );
+    assert!(!restart_headers.contains(&etag));
 
     // 5. DELETE removes session, second DELETE returns 404
     let (status, _, _) = send_http_request(http_port, "DELETE", &location, None, "").await;
@@ -209,7 +272,7 @@ fn parse_answer_ice_and_port(answer_sdp: &str) -> (String, String, u16) {
             pwd = Some(v.to_string());
         } else if let Some(v) = line.strip_prefix("a=candidate:") {
             let parts: Vec<&str> = v.split_whitespace().collect();
-            if parts.len() >= 6 {
+            if parts.len() >= 6 && parts[2].eq_ignore_ascii_case("udp") && port.is_none() {
                 port = parts[5].parse::<u16>().ok();
             }
         }
@@ -321,6 +384,7 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
             port: 0,
             candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             ice_timeout_ms: 10_000,
+            ..Default::default()
         },
         sc_tx.clone(),
         service_bus.clone(),
@@ -480,6 +544,7 @@ async fn test_observability_endpoints_and_topology_e2e() {
             port: 0,
             candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             ice_timeout_ms: 10_000,
+            ..Default::default()
         },
         sc_tx.clone(),
         service_bus.clone(),
@@ -694,6 +759,7 @@ async fn test_whip_whep_phase1_conflict_link_headers_and_auth_middleware() {
             port: 0,
             candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             ice_timeout_ms: 10_000,
+            ..Default::default()
         },
         sc_tx.clone(),
         service_bus.clone(),
@@ -812,4 +878,955 @@ async fn test_whip_whep_phase1_conflict_link_headers_and_auth_middleware() {
     .await;
     assert_eq!(code, 201);
     assert!(whep_body.contains("a=msid:"));
+}
+
+async fn send_http_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp_bytes = Vec::new();
+    stream.read_to_end(&mut resp_bytes).await.unwrap();
+    let resp_str = String::from_utf8(resp_bytes).unwrap();
+    let (head, resp_body) = resp_str.split_once("\r\n\r\n").unwrap();
+    let status_line = head.lines().next().unwrap();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status_code, head.to_string(), resp_body.to_string())
+}
+
+fn extract_header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_answer_tcp_port(sdp: &str) -> u16 {
+    for line in sdp.lines() {
+        if let Some(v) = line.trim().strip_prefix("a=candidate:") {
+            let parts: Vec<&str> = v.split_whitespace().collect();
+            if parts.len() >= 6 && parts[2].eq_ignore_ascii_case("tcp") {
+                return parts[5].parse::<u16>().expect("valid tcp port");
+            }
+        }
+    }
+    panic!("missing TCP candidate in SDP:\n{sdp}");
+}
+
+fn extract_rtp_payload(decrypted: &[u8]) -> &[u8] {
+    if decrypted.len() < 12 {
+        return &[];
+    }
+    let cc = (decrypted[0] & 0x0F) as usize;
+    let has_ext = (decrypted[0] & 0x10) != 0;
+    let has_padding = (decrypted[0] & 0x20) != 0;
+    let mut offset = 12 + cc * 4;
+    if has_ext {
+        if decrypted.len() < offset + 4 {
+            return &[];
+        }
+        let ext_words = u16::from_be_bytes([decrypted[offset + 2], decrypted[offset + 3]]) as usize;
+        offset += 4 + ext_words * 4;
+    }
+    let end = if has_padding {
+        let pad_len = *decrypted.last().unwrap_or(&0) as usize;
+        decrypted.len().saturating_sub(pad_len)
+    } else {
+        decrypted.len()
+    };
+    if offset <= end && end <= decrypted.len() {
+        &decrypted[offset..end]
+    } else {
+        &[]
+    }
+}
+
+#[tokio::test]
+async fn test_zero_downtime_ice_restart_during_live_media() {
+    use observability::ObservabilityHub;
+    use stun_formats::{
+        attributes::{
+            rfc8445::{IceControlling, UseCandidate},
+            rfc8489::Username,
+        },
+        builder::MessageBuilder,
+        header::TransactionId,
+    };
+
+    let (hub, _layer) = ObservabilityHub::with_defaults();
+    let mut stream_center = StreamCenter::with_observability(hub.clone());
+    let sc_tx = stream_center.get_event_sender();
+    tokio::spawn(async move {
+        let _ = stream_center.run().await;
+    });
+    let service_bus = ServiceBus::new();
+
+    let webrtc_server = WebRtcServer::new(
+        WebRtcServerConfig {
+            enable: true,
+            address: "127.0.0.1".to_string(),
+            port: 0,
+            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ice_timeout_ms: 10_000,
+            ..Default::default()
+        },
+        sc_tx.clone(),
+        service_bus.clone(),
+    )
+    .unwrap()
+    .with_observability(hub.clone());
+    tokio::spawn(async move {
+        let _ = webrtc_server.run().await;
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let http_server = HttpServer::new(
+        HttpServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: http_port,
+            workers: 2,
+        },
+        sc_tx,
+        service_bus,
+    )
+    .with_observability(hub);
+    tokio::spawn(async move {
+        let _ = http_server.serve_with_listener(listener).await;
+    });
+    sleep(Duration::from_millis(50)).await;
+
+    // 1. Establish WHIP publisher
+    let whip_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let whip_offer = offer_with_fingerprint(&whip_cert.sha256_fingerprint);
+    let (status, whip_head, whip_answer) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/restart_stream",
+        Some("application/sdp"),
+        &whip_offer,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let whip_loc = extract_header(&whip_head, "location").unwrap();
+    let whip_id = whip_loc.rsplit('/').next().unwrap().to_string();
+    let whip_etag = extract_header(&whip_head, "etag").unwrap();
+    let (whip_ufrag, whip_pwd, udp_port) = parse_answer_ice_and_port(&whip_answer);
+
+    let (whip_sock_1, mut whip_srtp) =
+        establish_ice_dtls_srtp_client(udp_port, &whip_ufrag, &whip_pwd, "e2eUfrag", whip_cert)
+            .await;
+
+    // Seed initial Opus packet
+    let mut seed_rtp = vec![
+        0x80, 111, 0x00, 0x01, 0x00, 0x00, 0x03, 0xc0, 0x11, 0x22, 0x33, 0x44,
+    ];
+    seed_rtp.extend_from_slice(b"SEED_OPUS");
+    whip_sock_1
+        .send(&whip_srtp.outbound.protect_rtp(&seed_rtp).unwrap())
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(40)).await;
+
+    // 2. Establish WHEP subscriber
+    let whep_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let whep_offer = offer_with_fingerprint(&whep_cert.sha256_fingerprint);
+    let (status, _, whep_answer) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/restart_stream",
+        Some("application/sdp"),
+        &whep_offer,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (whep_ufrag, whep_pwd, _) = parse_answer_ice_and_port(&whep_answer);
+    let (whep_sock, mut whep_srtp) =
+        establish_ice_dtls_srtp_client(udp_port, &whep_ufrag, &whep_pwd, "e2eUfrag", whep_cert)
+            .await;
+
+    // 3. Trigger ICE Restart on WHIP session via PATCH
+    let restart_frag = "a=ice-ufrag:restartedClientUfrag\r\na=ice-pwd:restartedClientPassword123456\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\n";
+    let (status, restart_head, restart_body) = send_http_request_with_headers(
+        http_port,
+        "PATCH",
+        &whip_loc,
+        Some("application/trickle-ice-sdpfrag"),
+        &[("If-Match", &whip_etag)],
+        restart_frag,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let new_etag = extract_header(&restart_head, "etag").unwrap();
+    assert_ne!(new_etag, whip_etag);
+    let parsed_frag =
+        webrtc_formats::sdp_extension::rfc8840::TrickleIceSdpFrag::parse(&restart_body).unwrap();
+    let new_srv_ufrag = parsed_frag.ice_ufrag.unwrap();
+    let new_srv_pwd = parsed_frag.ice_pwd.unwrap();
+
+    // 4. Migrate WHIP publisher onto a brand-new UDP socket WITHOUT re-running DTLS!
+    let whip_sock_2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    whip_sock_2
+        .connect(format!("127.0.0.1:{udp_port}"))
+        .await
+        .unwrap();
+    let bind_new = MessageBuilder::new()
+        .binding()
+        .request()
+        .transaction_id(TransactionId::new_random())
+        .attr(&Username(format!("{new_srv_ufrag}:restartedClientUfrag")))
+        .unwrap()
+        .attr(&IceControlling(777))
+        .unwrap()
+        .attr(&UseCandidate)
+        .unwrap()
+        .with_short_term_integrity(&new_srv_pwd)
+        .with_fingerprint()
+        .build()
+        .unwrap()
+        .encode()
+        .unwrap();
+    whip_sock_2.send(&bind_new).await.unwrap();
+    let mut stun_buf = vec![0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(2), whip_sock_2.recv(&mut stun_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stun_formats::message::Message::verify_integrity(
+        &stun_buf[..n],
+        new_srv_pwd.as_bytes()
+    ));
+
+    // Stream Opus frames over whip_sock_2 using the EXISTING SRTP context!
+    let marker_payload = b"POST_RESTART_ZERO_DOWNTIME_OPUS";
+    let sender = tokio::spawn(async move {
+        for seq in 2u16..=65u16 {
+            let mut pkt = vec![
+                0x80,
+                111,
+                (seq >> 8) as u8,
+                (seq & 0xFF) as u8,
+                0,
+                0,
+                0,
+                0,
+                0x11,
+                0x22,
+                0x33,
+                0x44,
+            ];
+            let ts = (seq as u32) * 960;
+            pkt[4..8].copy_from_slice(&ts.to_be_bytes());
+            pkt.extend_from_slice(marker_payload);
+            let protected = whip_srtp.outbound.protect_rtp(&pkt).unwrap();
+            let _ = whip_sock_2.send(&protected).await;
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let mut rx_buf = vec![0u8; 4096];
+    let mut got_post_restart = false;
+    for _ in 0..40 {
+        let n = tokio::time::timeout(Duration::from_secs(3), whep_sock.recv(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let pkt = &rx_buf[..n];
+        if pkt.len() >= 2 && (192..=223).contains(&pkt[1]) {
+            continue;
+        }
+        let decrypted = whep_srtp.inbound.unprotect_rtp(pkt).unwrap();
+        if extract_rtp_payload(&decrypted) == marker_payload {
+            got_post_restart = true;
+            break;
+        }
+    }
+    sender.abort();
+    assert!(
+        got_post_restart,
+        "WHEP must receive SRTP sent from migrated WHIP socket"
+    );
+
+    // 5. Verify observability snapshot recorded restart_count == 1
+    let (code, _, snap_body) = send_http_request(
+        http_port,
+        "GET",
+        &format!("/rest/v1/sessions/{whip_id}"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+    assert_eq!(snap["snapshot"]["ice"]["restart_count"], 1);
+    assert_eq!(snap["snapshot"]["ice"]["local_ufrag"], new_srv_ufrag);
+}
+
+#[tokio::test]
+async fn test_whep_empty_post_server_offer_and_patch_sdp_answer_e2e() {
+    let mut stream_center = StreamCenter::new();
+    let sc_tx = stream_center.get_event_sender();
+    tokio::spawn(async move {
+        let _ = stream_center.run().await;
+    });
+    let service_bus = ServiceBus::new();
+
+    let webrtc_server = WebRtcServer::new(
+        WebRtcServerConfig {
+            enable: true,
+            address: "127.0.0.1".to_string(),
+            port: 0,
+            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ice_timeout_ms: 10_000,
+            ..Default::default()
+        },
+        sc_tx.clone(),
+        service_bus.clone(),
+    )
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = webrtc_server.run().await;
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let http_server = HttpServer::new(
+        HttpServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: http_port,
+            workers: 2,
+        },
+        sc_tx,
+        service_bus,
+    );
+    tokio::spawn(async move {
+        let _ = http_server.serve_with_listener(listener).await;
+    });
+    sleep(Duration::from_millis(50)).await;
+
+    // 1. Publish WHIP stream
+    let whip_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let whip_offer = offer_with_fingerprint(&whip_cert.sha256_fingerprint);
+    let (status, _, whip_answer) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/srv_offer",
+        Some("application/sdp"),
+        &whip_offer,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (whip_ufrag, whip_pwd, udp_port) = parse_answer_ice_and_port(&whip_answer);
+    let (whip_sock, mut whip_srtp) =
+        establish_ice_dtls_srtp_client(udp_port, &whip_ufrag, &whip_pwd, "e2eUfrag", whip_cert)
+            .await;
+
+    let mut seed = vec![
+        0x80, 111, 0x00, 0x01, 0x00, 0x00, 0x03, 0xc0, 0x11, 0x22, 0x33, 0x44,
+    ];
+    seed.extend_from_slice(b"SEED");
+    whip_sock
+        .send(&whip_srtp.outbound.protect_rtp(&seed).unwrap())
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(40)).await;
+
+    // 2. Empty POST /webrtc/v1/whep/live/srv_offer (no Content-Type, empty body) -> Server Offer!
+    let (status, whep_head, server_offer_sdp) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/srv_offer",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert!(server_offer_sdp.contains("a=setup:actpass"));
+    assert!(server_offer_sdp.contains("a=sendonly"));
+    let whep_loc = extract_header(&whep_head, "location").unwrap();
+    let whep_etag = extract_header(&whep_head, "etag").unwrap();
+    let (srv_whep_ufrag, srv_whep_pwd, _) = parse_answer_ice_and_port(&server_offer_sdp);
+
+    // 3. PATCH client Answer SDP (`application/sdp`) -> 204 No Content!
+    let whep_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let client_answer_sdp = format!(
+        "v=0\r\n\
+         o=- 99999 2 IN IP4 127.0.0.1\r\n\
+         s=-\r\n\
+         t=0 0\r\n\
+         a=group:BUNDLE 0 1\r\n\
+         m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=ice-ufrag:whepAnsUfrag\r\n\
+         a=ice-pwd:whepAnsPassword1234567890\r\n\
+         a=fingerprint:sha-256 {}\r\n\
+         a=setup:active\r\n\
+         a=mid:0\r\n\
+         a=recvonly\r\n\
+         a=rtcp-mux\r\n\
+         a=rtpmap:96 H264/90000\r\n\
+         m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=ice-ufrag:whepAnsUfrag\r\n\
+         a=ice-pwd:whepAnsPassword1234567890\r\n\
+         a=fingerprint:sha-256 {}\r\n\
+         a=setup:active\r\n\
+         a=mid:1\r\n\
+         a=recvonly\r\n\
+         a=rtcp-mux\r\n\
+         a=rtpmap:111 opus/48000/2\r\n",
+        whep_cert.sha256_fingerprint, whep_cert.sha256_fingerprint
+    );
+    let (status, _, _) = send_http_request_with_headers(
+        http_port,
+        "PATCH",
+        &whep_loc,
+        Some("application/sdp"),
+        &[("If-Match", &whep_etag)],
+        &client_answer_sdp,
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    // 4. Complete STUN + DTLS + SRTP and receive media!
+    let (whep_sock, mut whep_srtp) = establish_ice_dtls_srtp_client(
+        udp_port,
+        &srv_whep_ufrag,
+        &srv_whep_pwd,
+        "whepAnsUfrag",
+        whep_cert,
+    )
+    .await;
+
+    let payload = b"SERVER_OFFER_WHEP_OPUS_OK";
+    let sender = tokio::spawn(async move {
+        for seq in 2u16..=65u16 {
+            let mut pkt = vec![
+                0x80,
+                111,
+                (seq >> 8) as u8,
+                (seq & 0xFF) as u8,
+                0,
+                0,
+                0,
+                0,
+                0x11,
+                0x22,
+                0x33,
+                0x44,
+            ];
+            let ts = (seq as u32) * 960;
+            pkt[4..8].copy_from_slice(&ts.to_be_bytes());
+            pkt.extend_from_slice(payload);
+            let protected = whip_srtp.outbound.protect_rtp(&pkt).unwrap();
+            let _ = whip_sock.send(&protected).await;
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let mut buf = vec![0u8; 4096];
+    let mut got = false;
+    for _ in 0..35 {
+        let n = tokio::time::timeout(Duration::from_secs(3), whep_sock.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let pkt = &buf[..n];
+        if pkt.len() >= 2 && (192..=223).contains(&pkt[1]) {
+            continue;
+        }
+        let pt = whep_srtp.inbound.unprotect_rtp(pkt).unwrap();
+        if extract_rtp_payload(&pt) == payload {
+            got = true;
+            break;
+        }
+    }
+    sender.abort();
+    assert!(got);
+}
+
+#[tokio::test]
+async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
+    use futures::{SinkExt, StreamExt};
+    use observability::ObservabilityHub;
+    use std::time::Instant;
+    use stun_formats::{
+        attributes::rfc8489::Username, builder::MessageBuilder, header::TransactionId,
+    };
+    use tokio_util::{bytes::Bytes, codec::Framed};
+    use webrtc_formats::rfc4571::Rfc4571Framed;
+    use webrtc_server::{dtls::DtlsSession, srtp::SrtpContextPair};
+
+    let (hub, _layer) = ObservabilityHub::with_defaults();
+    let mut stream_center = StreamCenter::with_observability(hub.clone());
+    let sc_tx = stream_center.get_event_sender();
+    tokio::spawn(async move {
+        let _ = stream_center.run().await;
+    });
+    let service_bus = ServiceBus::new();
+
+    let webrtc_server = WebRtcServer::new(
+        WebRtcServerConfig {
+            enable: true,
+            address: "127.0.0.1".to_string(),
+            port: 0,
+            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            enable_tcp: true,
+            ice_timeout_ms: 10_000,
+            ..Default::default()
+        },
+        sc_tx.clone(),
+        service_bus.clone(),
+    )
+    .unwrap()
+    .with_observability(hub.clone());
+    tokio::spawn(async move {
+        let _ = webrtc_server.run().await;
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let http_server = HttpServer::new(
+        HttpServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: http_port,
+            workers: 2,
+        },
+        sc_tx,
+        service_bus,
+    )
+    .with_observability(hub);
+    tokio::spawn(async move {
+        let _ = http_server.serve_with_listener(listener).await;
+    });
+    sleep(Duration::from_millis(50)).await;
+
+    // 1. WHIP publish negotiation -> inspect `tcptype passive` candidate
+    let whip_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let whip_offer = offer_with_fingerprint(&whip_cert.sha256_fingerprint);
+    let (status, whip_head, whip_answer) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/tcp_media",
+        Some("application/sdp"),
+        &whip_offer,
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert!(whip_answer.contains("tcptype passive"));
+    let whip_id = extract_header(&whip_head, "location")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (whip_ufrag, whip_pwd, udp_port) = parse_answer_ice_and_port(&whip_answer);
+    let tcp_port = parse_answer_tcp_port(&whip_answer);
+
+    // 2. Connect WHIP client over TCP using RFC 4571 2-byte framing!
+    let tcp_stream = TcpStream::connect(("127.0.0.1", tcp_port)).await.unwrap();
+    let mut tcp_framed = Framed::new(tcp_stream, Rfc4571Framed::default());
+
+    let stun_req = MessageBuilder::new()
+        .binding()
+        .request()
+        .transaction_id(TransactionId::new_random())
+        .attr(&Username(format!("{whip_ufrag}:e2eUfrag")))
+        .unwrap()
+        .with_short_term_integrity(&whip_pwd)
+        .with_fingerprint()
+        .build()
+        .unwrap()
+        .encode()
+        .unwrap();
+    tcp_framed.send(Bytes::from(stun_req)).await.unwrap();
+
+    let stun_resp = tokio::time::timeout(Duration::from_secs(2), tcp_framed.next())
+        .await
+        .expect("TCP STUN timeout")
+        .unwrap()
+        .unwrap();
+    assert!(stun_formats::message::Message::verify_integrity(
+        &stun_resp,
+        whip_pwd.as_bytes()
+    ));
+
+    // DTLS 1.2 over RFC 4571 TCP
+    let mut dtls = DtlsSession::new_client(whip_cert.dtls_cert).unwrap();
+    for pkt in dtls
+        .handle_timeout(Instant::now())
+        .unwrap()
+        .outgoing_packets
+    {
+        tcp_framed.send(Bytes::from(pkt)).await.unwrap();
+    }
+    let mut srtp_keys = None;
+    for _ in 0..32 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), tcp_framed.next())
+            .await
+            .expect("TCP DTLS timeout")
+            .unwrap()
+            .unwrap();
+        let res = dtls.handle_packet(&frame).unwrap();
+        for pkt in res.outgoing_packets {
+            tcp_framed.send(Bytes::from(pkt)).await.unwrap();
+        }
+        if let Some(k) = res.srtp_keys {
+            srtp_keys = Some(k);
+        }
+        if dtls.is_connected() && srtp_keys.is_some() {
+            break;
+        }
+    }
+    let (km, profile) = srtp_keys.expect("TCP DTLS exported SRTP keys");
+    let mut whip_srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, false).unwrap();
+
+    // Seed Opus packet over TCP
+    let mut seed = vec![
+        0x80, 111, 0x00, 0x01, 0x00, 0x00, 0x03, 0xc0, 0x11, 0x22, 0x33, 0x44,
+    ];
+    seed.extend_from_slice(b"TCP_SEED");
+    tcp_framed
+        .send(Bytes::from(whip_srtp.outbound.protect_rtp(&seed).unwrap()))
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(40)).await;
+
+    // 3. Subscribe WHEP and verify media arrives from ICE-TCP publisher!
+    let whep_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let whep_offer = offer_with_fingerprint(&whep_cert.sha256_fingerprint);
+    let (status, _, whep_answer) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/tcp_media",
+        Some("application/sdp"),
+        &whep_offer,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (whep_ufrag, whep_pwd, _) = parse_answer_ice_and_port(&whep_answer);
+    let (whep_sock, mut whep_srtp) =
+        establish_ice_dtls_srtp_client(udp_port, &whep_ufrag, &whep_pwd, "e2eUfrag", whep_cert)
+            .await;
+
+    let tcp_payload = b"ICE_TCP_RFC4571_LIVE_OPUS";
+    let sender = tokio::spawn(async move {
+        for seq in 2u16..=65u16 {
+            let mut pkt = vec![
+                0x80,
+                111,
+                (seq >> 8) as u8,
+                (seq & 0xFF) as u8,
+                0,
+                0,
+                0,
+                0,
+                0x11,
+                0x22,
+                0x33,
+                0x44,
+            ];
+            let ts = (seq as u32) * 960;
+            pkt[4..8].copy_from_slice(&ts.to_be_bytes());
+            pkt.extend_from_slice(tcp_payload);
+            let protected = whip_srtp.outbound.protect_rtp(&pkt).unwrap();
+            let _ = tcp_framed.send(Bytes::from(protected)).await;
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let mut rx_buf = vec![0u8; 4096];
+    let mut got_tcp_media = false;
+    for _ in 0..35 {
+        let n = tokio::time::timeout(Duration::from_secs(3), whep_sock.recv(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let pkt = &rx_buf[..n];
+        if pkt.len() >= 2 && (192..=223).contains(&pkt[1]) {
+            continue;
+        }
+        let pt = whep_srtp.inbound.unprotect_rtp(pkt).unwrap();
+        if extract_rtp_payload(&pt) == tcp_payload {
+            got_tcp_media = true;
+            break;
+        }
+    }
+    sender.abort();
+    assert!(got_tcp_media);
+
+    // Verify observability snapshot shows `selected_transport == "tcp"`
+    let (code, _, snap_body) = send_http_request(
+        http_port,
+        "GET",
+        &format!("/rest/v1/sessions/{whip_id}"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+    assert_eq!(snap["snapshot"]["ice"]["selected_transport"], "tcp");
+}
+
+#[tokio::test]
+async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
+    use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
+    use observability::ObservabilityHub;
+    use server_utils::contracts::webrtc::{IceMode, IceServerConfig};
+    use std::{
+        net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+        time::Instant,
+    };
+    use turn_server::server::TurnServer;
+    use webrtc_formats::sdp_extension::rfc8445::Candidate;
+    use webrtc_server::{
+        dtls::DtlsSession,
+        ice::{IceAgent, IceAgentConfig, IceRole, IceState},
+        srtp::SrtpContextPair,
+        transport::TransportId,
+    };
+
+    let (hub, _layer) = ObservabilityHub::with_defaults();
+
+    // 1. Start in-process TurnServer on loopback UDP!
+    let turn_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let turn_addr = turn_sock.local_addr().unwrap();
+    let turn_srv = TurnServer::new(
+        UDP::PROTOCOL,
+        turn_addr,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+    )
+    .unwrap()
+    .with_observability(hub.clone());
+    tokio::spawn(async move {
+        let _ = turn_srv.serve_udp_with_socket(turn_sock).await;
+    });
+
+    // 2. Start WebRtcServer in `IceMode::Full` configured to gather `relay` from `turn_srv`!
+    let mut stream_center = StreamCenter::with_observability(hub.clone());
+    let sc_tx = stream_center.get_event_sender();
+    tokio::spawn(async move {
+        let _ = stream_center.run().await;
+    });
+    let service_bus = ServiceBus::new();
+
+    let turn_cfg = IceServerConfig::turn(format!("turn:{turn_addr}"), "alice", "secret");
+    let webrtc_server = WebRtcServer::new(
+        WebRtcServerConfig {
+            enable: true,
+            address: "127.0.0.1".to_string(),
+            port: 0,
+            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ice_mode: IceMode::Full,
+            enable_tcp: false,
+            ice_servers: vec![turn_cfg.clone()],
+            ice_timeout_ms: 10_000,
+            ..Default::default()
+        },
+        sc_tx.clone(),
+        service_bus.clone(),
+    )
+    .unwrap()
+    .with_observability(hub.clone());
+    tokio::spawn(async move {
+        let _ = webrtc_server.run().await;
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let http_server = HttpServer::new(
+        HttpServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: http_port,
+            workers: 2,
+        },
+        sc_tx,
+        service_bus,
+    )
+    .with_observability(hub)
+    .with_ice_servers(vec![turn_cfg]);
+    tokio::spawn(async move {
+        let _ = http_server.serve_with_listener(listener).await;
+    });
+    sleep(Duration::from_millis(50)).await;
+
+    // 3. Create a Full-ICE client (`IceAgent` in `IceMode::Full` + `Controlling`)
+    let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_port = client_udp.local_addr().unwrap().port();
+    let mut client_ice = IceAgent::new(
+        Instant::now(),
+        IceAgentConfig {
+            mode: IceMode::Full,
+            initial_role: IceRole::Controlling,
+            ..Default::default()
+        },
+    );
+    client_ice.add_local_host_candidates(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], client_port, None);
+
+    let client_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
+    let offer_sdp = offer_with_fingerprint(&client_cert.sha256_fingerprint)
+        .replace("e2eUfrag", client_ice.local_ufrag())
+        .replace("e2ePassword1234567890123", client_ice.local_pwd());
+
+    let (status, whip_head, answer_sdp) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/full_turn",
+        Some("application/sdp"),
+        &offer_sdp,
+    )
+    .await;
+    assert_eq!(status, 201);
+    // In Full mode, server Answer MUST NOT contain `a=ice-lite`!
+    assert!(!answer_sdp.contains("a=ice-lite"));
+    let whip_loc = extract_header(&whip_head, "location").unwrap();
+    let whip_id = whip_loc.rsplit('/').next().unwrap().to_string();
+    let (srv_ufrag, srv_pwd, srv_udp_port) = parse_answer_ice_and_port(&answer_sdp);
+
+    client_ice.set_remote_credentials(srv_ufrag, srv_pwd);
+
+    // Trickle client's host candidate to server via PATCH so server's Full-ICE checklist checks back too!
+    let client_cand_frag = format!(
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=candidate:1 1 udp 2130706431 127.0.0.1 {client_port} typ host\r\n"
+    );
+    let (patch_code, _, _) = send_http_request(
+        http_port,
+        "PATCH",
+        &whip_loc,
+        Some("application/trickle-ice-sdpfrag"),
+        &client_cand_frag,
+    )
+    .await;
+    assert_eq!(patch_code, 204);
+
+    // Drive Full-ICE connectivity & nomination between `client_ice` and `WebRtcServer`!
+    let srv_cand = Candidate::udp_host_indexed(0, IpAddr::V4(Ipv4Addr::LOCALHOST), srv_udp_port);
+    let init_poll = client_ice.add_remote_candidates(Instant::now(), &[srv_cand]);
+    for tx in init_poll.transmits {
+        client_udp.send_to(&tx.bytes, tx.dst).await.unwrap();
+    }
+
+    let mut buf = vec![0u8; 4096];
+    for _ in 0..20 {
+        if client_ice.state() == IceState::Completed {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(60), client_udp.recv_from(&mut buf)).await
+        {
+            Ok(Ok((n, src))) => {
+                let out =
+                    client_ice.handle_packet(Instant::now(), TransportId::UdpV4, src, &buf[..n]);
+                for tx in out.poll.transmits {
+                    client_udp.send_to(&tx.bytes, tx.dst).await.unwrap();
+                }
+            }
+            _ => {
+                let poll = client_ice.handle_timeout(Instant::now());
+                for tx in poll.transmits {
+                    client_udp.send_to(&tx.bytes, tx.dst).await.unwrap();
+                }
+            }
+        }
+    }
+    assert_eq!(client_ice.state(), IceState::Completed);
+
+    // Complete DTLS handshake on the nominated Full-ICE path!
+    let srv_addr: SocketAddr = format!("127.0.0.1:{srv_udp_port}").parse().unwrap();
+    let mut dtls = DtlsSession::new_client(client_cert.dtls_cert).unwrap();
+    for pkt in dtls
+        .handle_timeout(Instant::now())
+        .unwrap()
+        .outgoing_packets
+    {
+        client_udp.send_to(&pkt, srv_addr).await.unwrap();
+    }
+    let mut srtp_keys = None;
+    for _ in 0..32 {
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), client_udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        if webrtc_server::demux::demux_packet(&buf[..n]) == webrtc_server::demux::DemuxKind::Stun {
+            let out = client_ice.handle_packet(Instant::now(), TransportId::UdpV4, src, &buf[..n]);
+            for tx in out.poll.transmits {
+                client_udp.send_to(&tx.bytes, tx.dst).await.unwrap();
+            }
+            continue;
+        }
+        let res = dtls.handle_packet(&buf[..n]).unwrap();
+        for pkt in res.outgoing_packets {
+            client_udp.send_to(&pkt, srv_addr).await.unwrap();
+        }
+        if let Some(k) = res.srtp_keys {
+            srtp_keys = Some(k);
+        }
+        if dtls.is_connected() && srtp_keys.is_some() {
+            break;
+        }
+    }
+    let (km, profile) = srtp_keys.expect("Full-ICE DTLS exported SRTP keys");
+    let mut srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, false).unwrap();
+    let mut sample = vec![
+        0x80, 111, 0x00, 0x01, 0x00, 0x00, 0x03, 0xc0, 0x11, 0x22, 0x33, 0x44,
+    ];
+    sample.extend_from_slice(b"FULL_ICE_OPUS");
+    client_udp
+        .send_to(&srtp.outbound.protect_rtp(&sample).unwrap(), srv_addr)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(80)).await;
+
+    // Verify both WebRTC Full-ICE observability AND TurnServer allocation observability!
+    let (code, _, sess_body) = send_http_request(
+        http_port,
+        "GET",
+        &format!("/rest/v1/sessions/{whip_id}"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    let sess: serde_json::Value = serde_json::from_str(&sess_body).unwrap();
+    assert_eq!(sess["snapshot"]["ice"]["mode"], "full");
+    assert_eq!(sess["snapshot"]["ice"]["state"], "completed");
+    assert_eq!(sess["snapshot"]["ice"]["nominated"], true);
+    assert!(sess["snapshot"]["ice"]["checklist"].is_object());
+
+    let (code, _, ov_body) =
+        send_http_request(http_port, "GET", "/rest/v1/overview", None, "").await;
+    assert_eq!(code, 200);
+    let ov: serde_json::Value = serde_json::from_str(&ov_body).unwrap();
+    assert_eq!(
+        ov["active_nodes_by_kind"]["turn_allocation"], 1,
+        "WebRtcServer Full-ICE gatherer must allocate a live relay on TurnServer"
+    );
 }

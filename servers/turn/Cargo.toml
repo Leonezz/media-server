@@ -1,6 +1,6 @@
 [package]
 name = "turn-server"
-description = "client and server for TURN protocol"
+description = "Sans-I/O client/allocation engines and server for TURN protocol (RFC 8656)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["lib"]
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
 socket2 = { workspace = true }
 pnet = { workspace = true }
 futures = { workspace = true }
@@ -23,7 +23,6 @@ turn-formats = { workspace = true }
 iana-formats = { workspace = true }
 stun-server = { workspace = true }
 utils = { workspace = true }
-connection = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true }

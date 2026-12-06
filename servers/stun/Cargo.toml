@@ -1,6 +1,6 @@
 [package]
 name = "stun-server"
-description = "agent and client and server for STUN protocol"
+description = "Sans-I/O engines, client, and server for STUN protocol (RFC 8489)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,10 +13,11 @@ crate-type = ["lib"]
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
 futures = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
 stun-formats = { workspace = true }
 utils = { workspace = true }
-connection = { workspace = true }
 observability = { workspace = true }

@@ -1,176 +1,151 @@
-use crate::{
-    agent::{Agent, AgentCommand, AgentEvent},
-    errors::STUNSessionResult,
-    obs::StunObs,
-};
-use connection::connection::Outgoing;
-use std::{io, net::SocketAddr};
-use stun_formats::message::Message;
+//! Thin single-loop Tokio driver for standalone RFC 8489 STUN Server (UDP & TCP)
+//! backed by Sans-I/O [`StunServerEngine`] and [`StunServerObs`].
+
+use std::{net::SocketAddr, sync::Arc};
+
+use futures::{SinkExt, StreamExt};
+use observability::ObservabilityHub;
+use stun_formats::message::{Message, MessageFramed};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_util::codec::Framed;
 use utils::net::protocol::Protocol;
+
+use crate::{
+    engine::{StunAuthPolicy, StunDatagramAction, StunDiscardReason, StunServerEngine},
+    errors::STUNSessionResult,
+    obs::StunServerObs,
+};
 
 pub struct STUNServer {
     protocol: Protocol,
     address: SocketAddr,
+    engine: StunServerEngine,
+    obs_hub: ObservabilityHub,
 }
 
 impl STUNServer {
     pub fn new(protocol: Protocol, address: SocketAddr) -> Self {
-        Self { protocol, address }
+        Self {
+            protocol,
+            address,
+            engine: StunServerEngine::default(),
+            obs_hub: ObservabilityHub::noop(),
+        }
+    }
+
+    pub fn with_auth_policy(mut self, auth_policy: StunAuthPolicy) -> Self {
+        self.engine.auth_policy = auth_policy;
+        self
+    }
+
+    pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
+        self.obs_hub = obs_hub;
+        self
     }
 
     pub async fn run(self) -> STUNSessionResult<()> {
-        tracing::info!(
-            "stun server is starting at: {}://{}",
-            self.protocol,
-            self.address
-        );
-
-        let (agent_command_tx, agent_command_rx) = tokio::sync::mpsc::channel(100);
-        let (agent_event_tx, mut agent_event_rx) = tokio::sync::mpsc::channel(100);
-        let (agent_event_broadcaster, _) = tokio::sync::broadcast::channel(1000);
-        let agent = Agent::new(agent_command_rx, agent_event_tx);
-        tokio::spawn(async move {
-            if let Err(err) = agent.run().await {
-                tracing::error!("agent exit with err: {}", err);
-            }
-        });
-        let agent_event_broadcaster_copy = agent_event_broadcaster.clone();
-        tokio::spawn(async move {
-            loop {
-                match agent_event_rx.recv().await {
-                    Some(event) => match agent_event_broadcaster_copy.send(event.clone()) {
-                        Ok(size) => {
-                            tracing::debug!(
-                                "broadcasting agent event success, current {} subscribers",
-                                size
-                            );
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                "error broadcasting agent event: {:?}, err: {}",
-                                event,
-                                err
-                            );
-                        }
-                    },
-                    None => {
-                        tracing::info!("agent event tx closed, exiting");
-                    }
-                }
-            }
-        });
-
-        let mut endpoint = match self.protocol {
-            Protocol::Tcp => connection::endpoint::ServerEndpoint::new_tcp(self.address).await?,
-            Protocol::Udp => connection::endpoint::ServerEndpoint::new_udp(self.address).await?,
-        };
-
-        while let Ok((remote_addr, conn, message_tx, message_rx)) =
-            endpoint.accept::<Message>().await
-        {
-            tracing::info!("got new connection from {}", remote_addr);
-            tokio::spawn(async move {
-                let _ = conn.await.inspect_err(|err| {
-                    tracing::error!("connection from {} closed with err: {}", remote_addr, err);
-                });
-            });
-            let agent_command_tx = agent_command_tx.clone();
-            let agent_event_rx = agent_event_broadcaster.subscribe();
-            tokio::spawn(async move {
-                let _ = Self::handle_connection(
-                    remote_addr,
-                    message_tx,
-                    message_rx,
-                    agent_command_tx,
-                    agent_event_rx,
-                )
-                .await
-                .inspect_err(|err| {
-                    tracing::error!(
-                        "error handling connection from {}, err: {}",
-                        remote_addr,
-                        err
-                    );
-                });
-            });
+        match self.protocol {
+            Protocol::Udp => self.run_udp().await,
+            Protocol::Tcp => self.run_tcp().await,
         }
-
-        Ok(())
     }
 
-    async fn handle_connection(
-        remote_addr: SocketAddr,
-        message_tx: tokio::sync::mpsc::Sender<Outgoing<Message>>,
-        mut message_rx: tokio::sync::mpsc::Receiver<Message>,
-        agent_command_tx: tokio::sync::mpsc::Sender<AgentCommand>,
-        mut agent_event_rx: tokio::sync::broadcast::Receiver<AgentEvent>,
-    ) -> STUNSessionResult<()> {
-        while let Some(message) = message_rx.recv().await {
-            tracing::info!("got stun message: {:?}", message);
-            if !matches!(
-                message.message_class(),
-                stun_formats::header::MessageClass::Request
-            ) {
-                StunObs::on_non_request();
-                tracing::warn!(
-                    "got a stun message that is not a request: {:?}, ignore",
-                    message
-                );
-                continue;
-            }
+    async fn run_udp(self) -> STUNSessionResult<()> {
+        let socket = UdpSocket::bind(self.address).await?;
+        let local_addr = socket.local_addr()?;
+        tracing::info!("STUN server listening on udp://{}", local_addr);
 
-            if let Err(err) = agent_command_tx
-                .send(crate::agent::AgentCommand::IncomingMessage((
-                    message.clone(),
-                    remote_addr,
-                )))
-                .await
-            {
-                tracing::error!(
-                    "error sending new incoming message to agent, message: {:?}, remote: {}, err: {}",
-                    message,
-                    remote_addr,
-                    err
-                );
-                return Err(std::io::Error::new(io::ErrorKind::BrokenPipe, err).into());
-            }
+        let (obs, guard) = StunServerObs::register(&self.obs_hub, local_addr, "udp");
+        let mut buf = vec![0u8; 4096];
 
-            loop {
-                match agent_event_rx.recv().await {
-                    Ok(event) => match event {
-                        AgentEvent::OutgoingMessage(response)
-                            if response.transaction_id().eq(message.transaction_id()) =>
-                        {
-                            tracing::info!("got response from agent: {:?}", response);
-                            let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
-                            if let Err(err) = message_tx.send((response, Some(flush_tx))).await {
-                                tracing::error!(
-                                    "error sending stun message bytes to remote: {}, err: {}",
-                                    remote_addr,
+        let res = loop {
+            match socket.recv_from(&mut buf).await {
+                Ok((n, src_addr)) => {
+                    obs.on_rx_bytes(n);
+                    match self.engine.handle_binding_datagram(&buf[..n], src_addr) {
+                        StunDatagramAction::Reply { bytes, error } => {
+                            let tx_len = bytes.len();
+                            if let Err(err) = socket.send_to(&bytes, src_addr).await {
+                                tracing::warn!(
+                                    src = %src_addr,
+                                    "STUN UDP send_to failed: {}",
                                     err
                                 );
-                                return Err(
-                                    std::io::Error::new(io::ErrorKind::BrokenPipe, err).into()
-                                );
+                            } else {
+                                obs.on_reply(tx_len, error);
                             }
-                            tracing::debug!("waiting for flush ack from connection");
-                            let _ = flush_rx.await;
-                            tracing::debug!("flush ack received, finish");
-                            return Ok(());
                         }
-                        _ => {}
-                    },
-                    Err(err) => {
-                        tracing::error!(
-                            "error receiving response from agent for request: {:?}, err: {}",
-                            message,
-                            err
-                        );
-                        return Err(std::io::Error::new(io::ErrorKind::BrokenPipe, err).into());
+                        StunDatagramAction::Discard(reason) => {
+                            obs.on_discard(reason);
+                        }
                     }
                 }
+                Err(err) => break Err(err.into()),
+            }
+        };
+
+        guard.close("stopped");
+        res
+    }
+
+    async fn run_tcp(self) -> STUNSessionResult<()> {
+        let listener = TcpListener::bind(self.address).await?;
+        let local_addr = listener.local_addr()?;
+        tracing::info!("STUN server listening on tcp://{}", local_addr);
+
+        let (obs, guard) = StunServerObs::register(&self.obs_hub, local_addr, "tcp");
+        let engine = Arc::new(self.engine);
+
+        let res = loop {
+            match listener.accept().await {
+                Ok((stream, peer_addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    let engine = Arc::clone(&engine);
+                    let obs = obs.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = handle_tcp_client(stream, peer_addr, &engine, &obs).await
+                        {
+                            tracing::debug!(peer = %peer_addr, "STUN TCP client closed: {}", err);
+                        }
+                    });
+                }
+                Err(err) => break Err(err.into()),
+            }
+        };
+
+        guard.close("stopped");
+        res
+    }
+}
+
+async fn handle_tcp_client(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    engine: &StunServerEngine,
+    obs: &StunServerObs,
+) -> STUNSessionResult<()> {
+    let mut framed = Framed::new(stream, MessageFramed);
+    while let Some(frame) = framed.next().await {
+        let msg = match frame {
+            Ok(m) => m,
+            Err(_) => {
+                obs.on_discard(StunDiscardReason::Malformed);
+                break;
+            }
+        };
+        let raw = msg.encode()?;
+        obs.on_rx_bytes(raw.len());
+        match engine.handle_binding_datagram(&raw, peer_addr) {
+            StunDatagramAction::Reply { bytes, error } => {
+                let tx_len = bytes.len();
+                let resp_msg = Message::decode(&bytes)?;
+                framed.send(resp_msg).await?;
+                obs.on_reply(tx_len, error);
+            }
+            StunDatagramAction::Discard(reason) => {
+                obs.on_discard(reason);
             }
         }
-        Ok(())
     }
+    Ok(())
 }

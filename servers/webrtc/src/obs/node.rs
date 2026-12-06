@@ -4,26 +4,47 @@ use observability::{
     Counter, Introspectable, LatencyWindow, RateWindow, StallTracker, StateCell, ThrottledCell,
 };
 use rtp_session::snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot};
+use server_utils::contracts::webrtc::IceMode;
 
-use crate::negotiate::{NegotiatedSession, SessionRole};
+use crate::{
+    ice::{ChecklistSnapshot, IceRole, IceState},
+    negotiate::{NegotiatedSession, SessionRole},
+};
 
 use super::models::{
     DtlsStageSnapshot, IceLiteSnapshot, SrtpSnapshot, WebRtcExtMapSnapshot,
     WebRtcMediaModeSnapshot, WebRtcSessionSnapshot, WebRtcSignalingSnapshot,
 };
 
+#[derive(Debug, Clone)]
+pub struct IcePeerCell {
+    pub peer_addr: String,
+    pub transport: String,
+    pub pair_types: String,
+    pub nominated: bool,
+    pub bind_ms: f64,
+}
+
 #[derive(Debug)]
 pub struct WebRtcSessionNode {
     pub role: SessionRole,
+    pub ice_mode: IceMode,
     pub stream_id: String,
-    pub signaling: WebRtcSignalingSnapshot,
-    pub local_ufrag: String,
-    pub remote_ufrag: String,
+    pub signaling: StateCell<WebRtcSignalingSnapshot>,
+    pub local_ufrag: StateCell<String>,
+    pub remote_ufrag: StateCell<String>,
+    pub ice_role: StateCell<String>,
+    pub ice_state: StateCell<String>,
 
     pub stun_rx: Counter,
     pub stun_tx: Counter,
     pub stun_auth_fail: Counter,
-    pub ice_peer: StateCell<(String, f64)>,
+    pub ice_restarts: Counter,
+    pub tcp_tx_dropped: Counter,
+    pub ice_peer: StateCell<IcePeerCell>,
+    pub last_consent_at: StateCell<Instant>,
+    pub stun_rtt: LatencyWindow,
+    pub checklist: ThrottledCell<ChecklistSnapshot>,
 
     pub dtls: StateCell<DtlsStageSnapshot>,
     pub srtp_profile: StateCell<String>,
@@ -44,12 +65,11 @@ pub struct WebRtcSessionNode {
 }
 
 impl WebRtcSessionNode {
-    pub fn new(
-        stream_id: String,
-        local_ufrag: String,
+    pub fn build_signaling_snapshot(
+        etag: String,
         negotiated: &NegotiatedSession,
         candidate_ips: Vec<String>,
-    ) -> Self {
+    ) -> WebRtcSignalingSnapshot {
         let dtls_setup = match negotiated.dtls_setup {
             webrtc_formats::sdp_extension::rfc8122::SetupRole::Active => "active",
             webrtc_formats::sdp_extension::rfc8122::SetupRole::Passive => "passive",
@@ -57,8 +77,8 @@ impl WebRtcSessionNode {
             webrtc_formats::sdp_extension::rfc8122::SetupRole::Holdconn => "holdconn",
         }
         .to_owned();
-        let signaling = WebRtcSignalingSnapshot {
-            etag: local_ufrag.clone(),
+        WebRtcSignalingSnapshot {
+            etag,
             dtls_setup,
             transport_cc: negotiated.transport_cc,
             extmap: WebRtcExtMapSnapshot {
@@ -75,17 +95,37 @@ impl WebRtcSessionNode {
             audio_ssrc: negotiated.audio.as_ref().map(|a| a.ssrc),
             audio_fmtp: negotiated.audio.as_ref().and_then(|a| a.fmtp.clone()),
             candidate_ips,
-        };
+        }
+    }
+
+    pub fn new(
+        stream_id: String,
+        ice_mode: IceMode,
+        initial_ice_role: IceRole,
+        local_ufrag: String,
+        negotiated: &NegotiatedSession,
+        candidate_ips: Vec<String>,
+    ) -> Self {
+        let signaling =
+            Self::build_signaling_snapshot(local_ufrag.clone(), negotiated, candidate_ips);
         Self {
             role: negotiated.role,
+            ice_mode,
             stream_id,
-            signaling,
-            local_ufrag,
-            remote_ufrag: negotiated.remote_ufrag.clone(),
+            signaling: StateCell::with_initial(signaling),
+            local_ufrag: StateCell::with_initial(local_ufrag),
+            remote_ufrag: StateCell::with_initial(negotiated.remote_ufrag.clone()),
+            ice_role: StateCell::with_initial(initial_ice_role.as_str().to_owned()),
+            ice_state: StateCell::with_initial(IceState::New.as_str().to_owned()),
             stun_rx: Counter::new(),
             stun_tx: Counter::new(),
             stun_auth_fail: Counter::new(),
+            ice_restarts: Counter::new(),
+            tcp_tx_dropped: Counter::new(),
             ice_peer: StateCell::new(),
+            last_consent_at: StateCell::new(),
+            stun_rtt: LatencyWindow::new(),
+            checklist: ThrottledCell::new(),
             dtls: StateCell::with_initial(DtlsStageSnapshot::New),
             srtp_profile: StateCell::new(),
             srtp_rtp_ok: Counter::new(),
@@ -118,14 +158,36 @@ impl Introspectable for WebRtcSessionNode {
 
     fn inspect(&self, now: Instant) -> Self::Snapshot {
         let peer_info = self.ice_peer.get_cloned();
+        let consent_age_ms = self
+            .last_consent_at
+            .get_cloned()
+            .map(|t| now.saturating_duration_since(t).as_secs_f64() * 1000.0);
+
         let ice = IceLiteSnapshot {
-            local_ufrag: self.local_ufrag.clone(),
-            remote_ufrag: self.remote_ufrag.clone(),
-            peer_addr: peer_info.as_ref().map(|(addr, _)| addr.clone()),
+            mode: self.ice_mode.as_str().to_owned(),
+            role: self
+                .ice_role
+                .get_cloned()
+                .unwrap_or_else(|| "controlled".to_owned()),
+            state: self
+                .ice_state
+                .get_cloned()
+                .unwrap_or_else(|| "new".to_owned()),
+            local_ufrag: self.local_ufrag.get_cloned().unwrap_or_default(),
+            remote_ufrag: self.remote_ufrag.get_cloned().unwrap_or_default(),
+            peer_addr: peer_info.as_ref().map(|p| p.peer_addr.clone()),
+            selected_transport: peer_info.as_ref().map(|p| p.transport.clone()),
+            selected_pair_types: peer_info.as_ref().map(|p| p.pair_types.clone()),
+            nominated: peer_info.as_ref().is_some_and(|p| p.nominated),
             stun_rx: self.stun_rx.get(),
             stun_tx: self.stun_tx.get(),
             auth_fail: self.stun_auth_fail.get(),
-            bind_latency_ms: peer_info.map(|(_, ms)| ms),
+            restart_count: self.ice_restarts.get(),
+            tcp_tx_dropped: self.tcp_tx_dropped.get(),
+            bind_latency_ms: peer_info.map(|p| p.bind_ms),
+            consent_age_ms,
+            stun_rtt: self.stun_rtt.snapshot(),
+            checklist: self.checklist.get_cloned(),
         };
 
         let dtls = self.dtls.get_cloned().unwrap_or(DtlsStageSnapshot::New);
@@ -155,10 +217,15 @@ impl Introspectable for WebRtcSessionNode {
             },
         };
 
+        let signaling = self
+            .signaling
+            .get_cloned()
+            .expect("signaling snapshot initialized");
+
         WebRtcSessionSnapshot {
             role: Self::role_label(self.role).to_owned(),
             stream_id: self.stream_id.clone(),
-            signaling: self.signaling.clone(),
+            signaling,
             ice,
             dtls,
             srtp,
