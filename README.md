@@ -1,280 +1,498 @@
-# YAMS - Yet Another Media Server
+# YAMS — Yet Another Media Server
 
-A high-performance media server written in Rust 2024 edition, implementing streaming media protocols and codecs with a modular, event-driven architecture.
+**YAMS** 是一个基于 **Rust 2024 Edition** 构建的高性能、模块化、全协议实时流媒体服务器。项目以 **Sans-I/O 协议状态机**、**协议无关中心化媒体总线（`StreamCenter`）** 与 **零锁热路径全栈可观测性** 为核心设计理念，原生打通传统直播协议（**RTMP / Enhanced RTMP / HTTP-FLV / RTSP**）、超低延迟实时通信协议（**WebRTC WHIP/WHEP / ICE / DTLS-SRTP / Simulcast / RTX**）、下一代 **IETF Media over QUIC（MOQT / MSF / LOC / WebTransport）** 以及完整的 **STUN / TURN** NAT 穿透基础设施，并配套实时可视化调试与剖析控制台 **YAMS Studio**。
 
-## Architecture Overview
+---
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         YAMS Media Server                           │
-├─────────────────────────────────────────────────────────────────────┤
-│  ┌──────────────┐   ┌──────────────┐   ┌──────────────────────┐    │
-│  │   RTMP Server│   │  RTSP Server │   │    HTTP Server       │    │
-│  │   :1935      │   │   :554       │   │    :80               │    │
-│  └──────┬───────┘   └──────┬───────┘   └──────────┬───────────┘    │
-│         │                  │                       │                │
-│         └──────────────────┼───────────────────────┘                │
-│                            │                                        │
-│                    ┌───────┴───────┐                                │
-│                    │  StreamCenter │  ◄── Central Event Hub        │
-│                    │  (Pub/Sub)    │                                │
-│                    └───────┬───────┘                                │
-│                            │                                        │
-│         ┌──────────────────┼──────────────────┐                    │
-│         │                  │                  │                     │
-│  ┌──────┴───────┐   ┌──────┴───────┐   ┌─────┴────────┐           │
-│  │   Codecs     │   │   Formats    │   │   Servers    │           │
-│  ├──────────────┤   ├──────────────┤   ├──────────────┤           │
-│  │ • H264       │   │ • RTMP       │   │ • RTP        │           │
-│  │ • AAC        │   │ • RTSP       │   │ • STUN       │           │
-│  │ • Bitstream  │   │ • RTP        │   │ • TURN       │           │
-│  │ • Common     │   │ • FLV        │   │ • HTTP       │           │
-│  │              │   │ • WebRTC     │   │              │           │
-│  │              │   │ • AMF        │   │              │           │
-│  │              │   │ • SDP        │   │              │           │
-│  │              │   │ • STUN/TURN  │   │              │           │
-│  └──────────────┘   └──────────────┘   └──────────────┘           │
-└─────────────────────────────────────────────────────────────────────┘
-```
+## 目录
 
-### Core Design Patterns
+- [1. 系统架构全景](#1-系统架构全景)
+- [2. 功能全景与标准文献映射](#2-功能全景与标准文献映射)
+  - [2.1 媒体接入与分发协议](#21-媒体接入与分发协议)
+  - [2.2 实时传输、安全加密与拥塞丢包恢复](#22-实时传输安全加密与拥塞丢包恢复)
+  - [2.3 NAT 穿透、连通性检测与中继基础设施](#23-nat-穿透连通性检测与中继基础设施)
+  - [2.4 视音频编解码器与容器元数据规范](#24-视音频编解码器与容器元数据规范)
+  - [2.5 流媒体中枢与跨协议互转矩阵](#25-流媒体中枢与跨协议互转矩阵)
+  - [2.6 接入鉴权、全栈可观测性与性能剖析](#26-接入鉴权全栈可观测性与性能剖析)
+  - [2.7 YAMS Studio 实时流媒体控制台](#27-yams-studio-实时流媒体控制台)
+- [3. HTTP 信令、直播与可观测性端点](#3-http-信令直播与可观测性端点)
+- [4. Workspace 工程结构](#4-workspace-工程结构)
+- [5. 快速开始与构建指南](#5-快速开始与构建指南)
+- [6. 配置文件参考](#6-配置文件参考)
+- [7. 标准文献与技术规范索引](#7-标准文献与技术规范索引)
+- [8. License](#8-license)
 
-- **Event-Driven Architecture**: All servers communicate through `StreamCenter`, a central event hub managing stream publish/subscribe events
-- **Unified I/O Abstraction**: `UnifiedIO` trait abstracts TCP/UDP/Channel transports with consistent async Stream/Sink interface
-- **Protocol Adapters**: `StreamCenter` provides adaptors (FLV, RTP) for protocol translation
-- **GOP (Group of Pictures) Management**: Built-in GOP cache and management for efficient stream distribution
+---
 
-## Supported Protocols
+## 1. 系统架构全景
 
-### Publishing Protocols
-
-| Protocol | Port | Description |
-|----------|------|-------------|
-| **RTMP** | 1935 | Real-Time Messaging Protocol for flash-compatible streaming |
-| **RTSP** | 554 | Real-Time Streaming Protocol with RTP transport |
-| **WebRTC (WIP)** | (via HTTP) | WHIP endpoint for WebRTC ingest |
-
-### Playback Protocols
-
-| Protocol | Endpoint | Description |
-|----------|----------|-------------|
-| **HTTP-FLV** | `/live_stream/v1/{app}/{stream}` | FLV streaming over HTTP |
-| **RTSP** | rtsp:// | RTSP play with RTP transport |
-| **WebRTC (WIP)** | (future) | WebRTC playback via WHEP |
-
-### Network Protocols
-
-| Protocol | Usage |
-|----------|-------|
-| **STUN** | NAT traversal for WebRTC (RFC 5389) |
-| **TURN** | Relay server for NAT traversal (RFC 8656) |
-| **RTP/RTCP** | Media transport with RTCP feedback |
-
-## Supported Codecs
-
-### Video Codecs
-
-| Codec | Support | Features |
-|-------|---------|----------|
-| **H.264/AVC** | ✅ Full | SPS/PPS parsing, NALU processing, AVCC format, VUI parameters, Scaling lists |
-| **H.264 Bitstream** | ✅ Parser | Bit-level reading/writing |
-
-### Audio Codecs
-
-| Codec | Support | Features |
-|-------|---------|----------|
-| **AAC** | ✅ Full | MPEG-4 Audio Specific Config, all profiles (LC, SBR, PS,ELD, etc.) |
-| **AAC Parser** | ✅ Complete | GA, SSC, TTS, CELP, HVXC, DST, ALS, SLS specific configs |
-
-### Codec Framework
-
-```
-codec/
-├── common/          # Shared audio/video traits
-│   ├── audio/       # AudioCodecCommon, AudioConfig
-│   └── video/       # VideoCodecCommon, VideoConfig
-├── h264/            # Complete H.264 implementation
-│   ├── sps/         # Sequence Parameter Set parsing/generation
-│   ├── pps/         # Picture Parameter Set
-│   ├── nalu/        # NAL Unit handling
-│   ├── vui/         # Video Usability Information
-│   └── avc_config/  # AVC Decoder Configuration Record
-└── aac/             # Complete AAC implementation
-    └── mpeg4_configuration/  # All audio object types
+```text
+┌───────────────────────────────────────────────────────────────────────────────────────────┐
+│                                 YAMS Media Server Workspace                               │
+├───────────────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                           │
+│  ┌──────────────┐  ┌──────────────┐  ┌────────────────────┐  ┌─────────────────────────┐  │
+│  │ RTMP Server  │  │ RTSP Server  │  │    HTTP Server     │  │      MoQ Server         │  │
+│  │  TCP :1935   │  │  TCP :8554   │  │     TCP :8000      │  │       UDP :4443         │  │
+│  │ RTMP / eRTMP │  │ RTSP 1.0/2.0 │  │ • HTTP-FLV         │  │ • Native QUIC (moqt)    │  │
+│  └──────┬───────┘  └──────┬───────┘  │ • WHIP / WHEP / ICE│  │ • WebTransport / HTTP/3 │  │
+│         │                 │          │ • REST / SSE / Prom│  └────────────┬────────────┘  │
+│         │                 │          └────┬──────────┬────┘               │               │
+│         │                 │               │          │ SDP / Trickle /    │               │
+│         │                 │               │          ▼ Layer Control      │               │
+│         │                 │               │   ┌───────────────────────┐   │               │
+│         │                 │               │   │     WebRTC Server     │   │               │
+│         │                 │               │   │   UDP & TCP :8080     │   │               │
+│         │                 │               │   │ ICE(Lite/Full) • DTLS │   │               │
+│         │                 │               │   │ SRTP • RTX • Simulcast│   │               │
+│         │                 │               │   └──────────┬────────────┘   │               │
+│         ▼                 ▼               ▼              ▼                ▼               │
+│  ┌─────────────────────────────────────────────────────────────────────────────────────┐  │
+│  │                  Protocol Adapters: flv-adapter • rtp-adapter • moq-adapter         │  │
+│  └──────────────────────────────────────────┬──────────────────────────────────────────┘  │
+│                                             ▼                                             │
+│  ┌─────────────────────────────────────────────────────────────────────────────────────┐  │
+│  │                         StreamCenter (Central Pub/Sub Media Hub)                    │  │
+│  │   Multi-GOP Backtrack Cache • MixQueue A/V Sync • PLI Rate Limiter • Simulcast Hub  │  │
+│  └──────────────────────────────────────────┬──────────────────────────────────────────┘  │
+│                                             │                                             │
+│      ┌──────────────────────────────────────┼──────────────────────────────────────┐      │
+│      ▼                                      ▼                                      ▼      │
+│ ┌──────────────────────┐       ┌─────────────────────────┐       ┌──────────────────────┐ │
+│ │ Codecs & Formats     │       │ NAT Traversal & Relay   │       │ Observability & UI   │ │
+│ │ • H.264 / AAC / Opus │       │ • STUN Client & Server  │       │ • ObservabilityHub   │ │
+│ │ • FLV / AMF0 & AMF3  │       │   (RFC 8489 / RFC 5780) │       │ • Prometheus / OTLP  │ │
+│ │ • RTP / RTCP / SDP   │       │ • TURN Dual-Stack Relay │       │ • SIGPROF Flamegraph │ │
+│ │ • MOQT / MSF / LOC   │       │   (RFC 8656 / RFC 8016) │       │ • YAMS Studio (:5173)│ │
+│ └──────────────────────┘       └─────────────────────────┘       └──────────────────────┘ │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Format Specifications
+### 核心工程设计
 
-### Message Formats
+- **Sans-I/O 纯状态机协议栈**：核心复杂状态机（`IceAgent`、`StunEngine`、`TurnAllocationEngine`、`TurnClientEngine`、`MoqtSessionEngine`、`H3WebTransportServerSession`、`MoqIngestEngine` / `MoqEgressEngine`、`dimpl` DTLS 引擎、`quinn-proto` QUIC 引擎）均将协议逻辑、定时器推演与底层 Socket 读写彻底剥离，支持确定性单测、微秒级事件推进与高并发调度。
+- **统一异步传输抽象（`UnifiedIO`）**：通过 `Stream + Sink` 统一封装 TCP、UDP 与内存通道，配合 `ReadFrom` / `WriteTo` 二进制编解码特征及 `codec-bitstream` 位流读写器实现清晰的分层解析。
+- **中心化协议无关媒体总线（`StreamCenter`）**：所有推流协议统一解封装为 `MediaFrame` 进入中枢，所有拉流协议按需通过 `flv-adapter`、`rtp-adapter`、`moq-adapter` 实时重封装，实现任意异构协议的一推多拉互通。
+- **零锁热路径可观测性（`ObservabilityHub`）**：媒体转发热路径仅执行 `Relaxed` 原子递增、环形速率桶与线程局部 `HdrHistogram` 采样；控制面按需拉取实体快照（`Introspectable`）、SSE 实时事件流、Prometheus 指标、OpenTelemetry 链路追踪与按需 `SIGPROF` CPU 火焰图。
 
-| Format | Support | Features |
-|--------|---------|----------|
-| **RTMP** | ✅ Complete | Handshake, Chunking, Commands, AMF0/AMF1, User Control |
-| **FLV** | ✅ Complete | Header, Tags, OnMetaData, Script/Video/Audio tags |
-| **RTSP** | ✅ Complete | Request/Response parsing, Headers, SDP integration |
-| **RTP** | ✅ Complete | Packet building, Payload formatting, RTCP SR/RR/SDES |
-| **AMF** | ✅ Complete | AMF0/AMF3 encoding/decoding |
-| **SDP** | ✅ Complete | Session description, Media attributes, RTP map |
-| **WebRTC** | ✅ SDP | SDP extensions for WebRTC (RFC 8830) |
-| **STUN/TURN** | ✅ Complete | Attributes, Channel Data, RFC 8656 compliance |
+---
 
-## Key Components
+## 2. 功能全景与标准文献映射
 
-### StreamCenter
+### 2.1 媒体接入与分发协议
 
-The central hub managing all stream operations:
+| 功能模块 | 所属 Crate / 默认入口 | 核心能力描述 | 涉及标准与技术规范 |
+| :--- | :--- | :--- | :--- |
+| **RTMP / Enhanced RTMP 推拉流** | `rtmp-formats`<br>`rtmp-server`<br>`TCP :1935` | • 完整 C0/C1/C2 握手、Chunk Stream（fmt 0–3 动态分块复用）、Window Ack Size / Peer Bandwidth 流控与 User Control 事件<br>• 支持 `connect`、`createStream`、`publish`、`play`、`FCUnpublish`、`deleteStream`、`@setDataFrame` / `onMetaData` 全生命周期交互<br>• 支持 Enhanced RTMP `fourCcList` 与 `capsEx` 扩展能力协商 | • **Adobe RTMP Specification v1.0** (*Real-Time Messaging Protocol*)<br>• **Veovera Enhanced RTMP Specification v1 / v2** |
+| **HTTP-FLV 直播拉流** | `flv-formats`<br>`flv-adapter`<br>`http-server`<br>`GET /live_stream/v1/{app}/{stream}` | • 基于 HTTP 分块流式传输（Chunked Transfer）下发 FLV Header、音视频 Sequence Header、缓存 GOP 关键帧序列与实时音视频 Tag<br>• 支持跨域访问与浏览器 `mpegts.js` / `flv.js` MSE 低延迟播放 | • **Adobe Flash Video File Format Specification v10.1**<br>• **IETF RFC 9110** (*HTTP Semantics*)<br>• **IETF RFC 9112** (*HTTP/1.1 Chunked Transfer Coding*) |
+| **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP，支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
+| **WebRTC HTTP 信令接入（WHIP）与拉流（WHEP）** | `http-server`<br>`webrtc-server`<br>`TCP :8000`（信令）<br>`UDP/TCP :8080`（媒体） | • 标准 HTTP `POST` SDP Offer/Answer 协商，返回 `201 Created`、会话资源 `Location`、`ETag` 与 `Link: <turn/stun>; rel="ice-server"` 头<br>• 支持路径模式（`/webrtc/v1/whip/{app}/{stream}`、`/webrtc/v1/whep/{app}/{stream}`）与查询参数模式<br>• 支持 `PATCH`（`application/trickle-ice-sdpfrag`）增量候选注入、零中断 **ICE Restart** 及 `DELETE` 会话销毁 | • **IETF RFC 9725** (*WebRTC-HTTP Ingestion Protocol — WHIP*)<br>• **IETF `draft-ietf-wish-whep`** (*WebRTC HTTP Egress Protocol — WHEP*)<br>• **IETF RFC 8829** (*JSEP: JavaScript Session Establishment Protocol*)<br>• **IETF RFC 8840** (*Trickle ICE SDP Fragmentation*) |
+| **IETF Media over QUIC（MoQ）原生 QUIC 与 WebTransport 推拉流** | `moq-formats`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 单 UDP 端口双栈复用 **Native QUIC**（ALPN `moqt` / `moqt-23`）与浏览器 **HTTP/3 WebTransport**（ALPN `h3`，路径 `/moq/{app}/{stream}`）<br>• 完整实现 MOQT 控制流（`CLIENT_SETUP` / `SERVER_SETUP` / `GOAWAY` / `MAX_REQUEST_ID` / `REQUESTS_BLOCKED`）与每请求独立双向流（`SUBSCRIBE` / `PUBLISH` / `PUBLISH_NAMESPACE` / `SUBSCRIBE_NAMESPACE` / `FETCH` / `TRACK_STATUS` / `REQUEST_UPDATE`）<br>• 数据面支持单向流 `SUBGROUP_HEADER`（Video GOP-per-Group / Audio Frame-per-Group）与 `OBJECT_DATAGRAM`，支持 Standalone 及 Relative/Absolute Joining `FETCH` 追帧<br>• 自动生成并热轮换 `<= 14` 天有效期 ECDSA P-256 自签证书，通过 `/rest/v1/server-info` 下发 SHA-256 指纹供浏览器 `WebTransport` `serverCertificateHashes` 免 CA 直连 | • **IETF `draft-ietf-moq-transport`** (*Media over QUIC Transport — MOQT draft-23*)<br>• **IETF `draft-ietf-moq-msf`** (*MOQ Streaming Format — MSF Catalog*)<br>• **IETF `draft-ietf-moq-loc`** (*Low Overhead Media Container — LOC*)<br>• **IETF RFC 9000** (*QUIC: A UDP-Based Multiplexed and Secure Transport*)<br>• **IETF RFC 9114** (*HTTP/3*)<br>• **IETF RFC 9204** (*QPACK: Field Compression for HTTP/3*)<br>• **IETF RFC 9297** (*HTTP Datagrams and the Capsule Protocol*)<br>• **IETF `draft-ietf-webtrans-http3`** (*WebTransport over HTTP/3*)<br>• **W3C WebTransport API** |
 
-```rust
-// Publish a stream from any protocol
-StreamCenter::publish(
-    &event_sender,
-    PublishProtocol::RTMP,
-    &stream_id,
-    &context,
-).await?;
+---
 
-// Subscribe to receive frames
-let response = StreamCenter::subscribe(
-    &event_sender,
-    PlayProtocol::HTTP_FLV,
-    &stream_id,
-    &context,
-).await?;
+### 2.2 实时传输、安全加密与拥塞丢包恢复
 
-// Get stream information
-let description = StreamCenter::describe(&event_sender, &stream_id).await?;
+| 功能模块 | 所属 Crate | 核心能力描述 | 涉及标准与技术规范 |
+| :--- | :--- | :--- | :--- |
+| **RTP / RTCP 核心会话与传输统计** | `rtp-formats`<br>`rtp-session` | • RTP 固定头、CSRC、扩展头、Padding 编解码，16-bit 序列号回绕（ROC）与扩展序列号解算<br>• RTCP 复合包解析与生成：`SR`（Sender Report，含 NTP↔RTP 时间戳映射）、`RR`（Receiver Report）、`SDES`（`CNAME`）、`BYE`、`APP`<br>• 精确实现区间丢包率计算、到达间隔抖动（Interarrival Jitter）平滑估算及 RTCP 发送定时器重评估（Timer Reconsideration）<br>• 支持单端口 RTP/RTCP 复用（`a=rtcp-mux`）与 `SSRC` / `ssrc-group`（`FID` / `SIM`）源属性协商 | • **IETF RFC 3550** (*RTP: A Transport Protocol for Real-Time Applications*, §6.3, Appendix A.1 / A.3 / A.8)<br>• **IETF RFC 5761** (*Multiplexing RTP Data and Control Packets on a Single Port*)<br>• **IETF RFC 5576** (*Source-Specific Media Attributes in SDP*) |
+| **RTP 头部扩展体系** | `rtp-formats`<br>`webrtc-formats` | • 同时支持 One-Byte（`0xBEDE`）与 Two-Byte（`0x1000`）RTP 头部扩展读写与动态 `a=extmap` URI 映射<br>• 已内置 `sdes:mid`、`sdes:rtp-stream-id`（RID）、`sdes:repaired-rtp-stream-id`（RTX 修复流关联）、`transport-wide-cc` 包级传输序号及 `abs-send-time`（6.18 固定点绝对发送时间） | • **IETF RFC 8285** (*A General Mechanism for RTP Header Extensions*)<br>• **IETF RFC 8843** (*BUNDLE — `sdes:mid`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description — `rtp-stream-id`*)<br>• **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** |
+| **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持立体声/单声道 Opus RTP 载荷透明打包与 `fmtp` 参数协商 | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
+| **丢包检测、乱序重排与重传恢复（NACK / RTX / PLI / FIR）** | `rtp-formats`<br>`webrtc-server` | • **上行入站（WHIP）**：基于 `RtpTrivialSequencer` 乱序重排缓冲与 `LossDetector` 间隙追踪生成周期性 RTCP Generic `NACK` 位图；支持 `video/rtx` 关联流（`a=fmtp:... apt=<pt>` + `a=ssrc-group:FID` 或 `repaired-rtp-stream-id`）OSN 原包恢复；遇关键帧丢失或首帧缺失主动发送 `PLI` / `FIR`<br>• **下行出站（WHEP）**：维护每轨道 RTP 历史发送环形缓存，收到客户端 `NACK` 后优先通过协商的 `RTX` SSRC/PT 重传，未协商 RTX 时自动回退原流重传 | • **IETF RFC 4585** (*Extended RTP Profile for RTCP-Based Feedback — RTP/AVPF: Generic NACK & PLI*)<br>• **IETF RFC 4588** (*RTP Retransmission Payload Format — RTX*)<br>• **IETF RFC 5104** (*Codec Control Messages in RTP/AVPF — FIR*) |
+| **带宽评估反馈（TWCC / REMB）与 MoQ 慢消费者防堆积控制** | `rtp-formats`<br>`webrtc-server`<br>`moq-server` | • **WebRTC 上行**：记录每个入站 RTP 包的传输层序号与微秒级到达时刻，周期构造 **TWCC**（Run Length Chunk / 1-bit & 2-bit Status Vector Chunk + Recv Delta）及 **REMB** 反馈包驱动推流端拥塞控制器<br>• **WebRTC 下行**：解析拉流端发回的 TWCC / REMB 反馈实时提取对端带宽估计并暴露至监控面板<br>• **MoQ 下行**：严格按 QUIC 流优先级调度（Control `0` > Audio `16` > Video `64+`），结合底层 `quinn-proto` 流发送缓冲排空回调追踪真实未确认视频 Group 数，超阈值时主动对陈旧 GOP 发出 `RESET_STREAM` 实现跳帧追赶零堆积 | • **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** (*Transport-Wide Congestion Control*)<br>• **IETF `draft-alvestrand-rmcat-remb-03`** (*RTCP Message for Receiver Estimated Maximum Bitrate*)<br>• **IETF RFC 9000** (*QUIC Stream Prioritization & `RESET_STREAM`*, §2.3, §4.5, §19.4) |
+| **WebRTC 多层联播（Simulcast）与媒体轨道语义（MSID）** | `webrtc-formats`<br>`webrtc-server`<br>`stream-center`<br>`http-server` | • 支持 WHIP 推流端 `a=rid` + `a=simulcast:recv ...` 多空间层协商，基于 RTP `sdes:rtp-stream-id`（及 `repaired-rtp-stream-id`）独立维护每层解包器、GOP 缓存与 PLI 目标路由<br>• WHEP 拉流端可通过 HTTP API（`POST/PATCH/DELETE /webrtc/v1/resource/{session_id}/layer`）动态选择目标层：中枢自动向目标层请求关键帧、在新层 IDR 到达前平滑保持当前层输出，并在切换瞬间重写 RTP Sequence Number、Timestamp 与 Marker 位保持解码器连续无花屏<br>• 支持会话级 `a=msid-semantic` 与媒体级 `a=msid` 协商、入站提取与跨中枢至 WHEP Answer 透传 | • **IETF RFC 8851** (*RTP Payload Format Restrictions — `a=rid`*)<br>• **IETF RFC 8853** (*Using Simulcast in SDP and RTP Sessions — `a=simulcast`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description*)<br>• **IETF RFC 8830** (*WebRTC MediaStream Identification in SDP — `msid`*) |
+| **传输层安全与媒体加解密（TLS 1.3 / DTLS-SRTP / SRTP）** | `webrtc-server`<br>`moq-server` | • **连接首字节分流**：单端口零歧义分流 STUN（`0..=3`）、DTLS（`20..=63`）与 RTP/RTCP（`128..=191`）报文<br>• **DTLS-SRTP 密钥导出**：基于纯 Rust Sans-I/O `dimpl` 实现 DTLS 1.2 握手、ECDSA P-256 证书指纹（`a=fingerprint:sha-256`）校验、`a=setup` 角色协商与 SRTP 主密钥/盐值导出<br>• **高性能纯 Rust SRTP / SRTCP**：完整支持 `SRTP_AEAD_AES_256_GCM`、`SRTP_AEAD_AES_128_GCM` 与 `SRTP_AES128_CM_HMAC_SHA1_80` 三套加密套件，内置轮密钥预扩展缓存、64-bit 滑动防重放窗口与 ROC 翻转管理<br>• **QUIC TLS 1.3**：基于 `rustls` + `ring` 提供 TLS 1.3 加密握手与 ALPN 协商 | • **IETF RFC 7983** (*Multiplexing Scheme Updates for Secure Real-time Transport Protocol*)<br>• **IETF RFC 6347** (*Datagram Transport Layer Security Version 1.2*)<br>• **IETF RFC 5764** (*DTLS Extension to Establish Keys for SRTP*)<br>• **IETF RFC 8122** (*Connection-Oriented Media Transport over TLS in SDP*)<br>• **IETF RFC 3711** (*The Secure Real-time Transport Protocol — SRTP*)<br>• **IETF RFC 7714** (*AES-GCM Authenticated Encryption in SRTP*)<br>• **IETF RFC 8446** (*The Transport Layer Security Protocol Version 1.3*) |
+
+---
+
+### 2.3 NAT 穿透、连通性检测与中继基础设施
+
+| 功能模块 | 所属 Crate / 工具 | 核心能力描述 | 涉及标准与技术规范 |
+| :--- | :--- | :--- | :--- |
+| **ICE 连通性引擎（ICE-Lite & Full ICE）** | `webrtc-formats`<br>`webrtc-server` | • **双工作模式**：支持公网服务端零开销 **ICE-Lite** 被动响应模式，以及复杂局域网/对称 NAT 环境下的 **Full ICE** 主动探测模式（Host / Server-Reflexive / Peer-Reflexive / Relayed 全类型候选收集、RFC 8445 候选对优先级排序、周期性 Connectivity Check 状态机、`USE-CANDIDATE` 提名与 Tie-Breaker 角色冲突消解）<br>• **同意保活与多路复用**：实现周期性 STUN Consent Freshness 保活检测与超时保护，全面启用 `BUNDLE` 单传输通道音视频复用 | • **IETF RFC 8445** (*Interactive Connectivity Establishment — ICE*)<br>• **IETF RFC 7675** (*Session Traversal Utilities for NAT Usage for Consent Freshness*)<br>• **IETF RFC 8843** (*Negotiating Media Multiplexing Using SDP — BUNDLE*) |
+| **ICE-TCP 候选与流式帧定界** | `webrtc-formats`<br>`webrtc-server` | • 在 UDP 受限防火墙场景下提供 `tcptype passive` TCP 候选监听，使用 2 字节大端长度前缀在单条 TCP 连接上承载 STUN、DTLS 与 SRTP/SRTCP 报文 | • **IETF RFC 6544** (*TCP Candidates with Interactive Connectivity Establishment*)<br>• **IETF RFC 4571** (*Framing RTP and RTCP Packets over Connection-Oriented Transport*) |
+| **STUN 协议栈、服务端与 NAT 行为探测客户端** | `stun-formats`<br>`stun-server`<br>`stun_server`<br>`stun_client` | • 完整解析/序列化 20 字节 STUN 头部（Magic Cookie `0x2112A442`、96-bit Transaction ID）及全量 TLV 属性<br>• 支持短期与长期凭证认证：`MESSAGE-INTEGRITY`（HMAC-SHA1）、`MESSAGE-INTEGRITY-SHA256`（HMAC-SHA256）、`USERHASH`（匿名用户名 SHA-256）、`PASSWORD-ALGORITHMS` 与 `FINGERPRINT`（CRC-32 XOR `0x5354554e`）<br>• `stun_client` 支持 UDP/TCP、IPv4/IPv6 映射探测及基于 `CHANGE-REQUEST`、`RESPONSE-ORIGIN`、`OTHER-ADDRESS` 的 NAT 映射与过滤类型诊断 | • **IETF RFC 8489** (*Session Traversal Utilities for NAT — STUN*, obsoletes RFC 5389)<br>• **IETF RFC 5780** (*NAT Behavior Discovery Using STUN*) |
+| **TURN 双栈中继协议栈与中继服务器** | `turn-formats`<br>`turn-server`<br>`turn_server` | • Sans-I/O `TurnAllocationEngine`（服务端）与 `TurnClientEngine`（WebRTC Full-ICE 内嵌中继客户端）双向完备实现<br>• 支持 UDP 与 TCP 客户端传输、长期凭证 Nonce 挑战认证、5 元组隔离分配（`ALLOCATE` / `REFRESH`）、IPv4 与 IPv6 双栈中继地址申请（`REQUESTED-ADDRESS-FAMILY`）<br>• 支持对端 IP 级权限管理（`CREATE-PERMISSION`，300s 过期）、`SEND` / `DATA` 指示中继，以及低开销 4 字节头 `ChannelData`（`0x4000..=0x4FFF`）快速通道绑定（`CHANNEL-BIND`）<br>• 支持 `EVEN-PORT` 与 `RESERVATION-TOKEN` 连续奇偶端口对预留及 `MOBILITY-TICKET` 会话无缝迁移 | • **IETF RFC 8656** (*Traversal Using Relays around NAT — TURN*, obsoletes RFC 5766 & RFC 6156)<br>• **IETF RFC 8016** (*Mobility with Traversal Using Relays around NAT — MICE*) |
+
+---
+
+### 2.4 视音频编解码器与容器元数据规范
+
+| 功能模块 | 所属 Crate | 核心能力描述 | 涉及标准与技术规范 |
+| :--- | :--- | :--- | :--- |
+| **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`codec-bitstream` | • Annex-B（`0x000001` / `0x00000001`）起始码切分、SIMD 加速 RBSP 防竞争字节（`0x000003`）扫描与脱壳加壳、无符号/有符号指数哥伦布编码（`ue(v)` / `se(v)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（AVCC 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of Network Abstraction Layer Unit Structured Video in ISO Base Media File Format*) |
+| **AAC（MPEG-4 Audio）全规格配置解析** | `codec-aac`<br>`codec-common` | • 完整解析与序列化 `AudioSpecificConfig`，覆盖全部标准 Audio Object Types（AAC Main / LC / SSR / LTP、SBR / HE-AAC、PS / HE-AAC v2、ER-AAC-ELD 等）<br>• 子配置完备支持：`GASpecificConfig`、`ProgramConfigElement`、`ELDSpecificConfig`、`SSCSpecificConfig`、`TTSSpecificConfig`、`CELPSpecificConfig`、`HVXCSpecificConfig`、`DSTSpecificConfig`、`ALSSpecificConfig`、`SLSSpecificConfig`、`StructuredAudioSpecificConfig`、`ErrorProtectionSpecificConfig` | • **ISO/IEC 14496-3** (*Information technology — Coding of audio-visual objects — Part 3: Audio*) |
+| **Opus 实时音频支持** | `codec-common`<br>`rtp-formats`<br>`moq-adapter` | • 支持 48 kHz 单/双声道 Opus 音频配置建模、WebRTC RTP 推拉流、MoQ LOC 帧级封装与跨协议直通分发 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7587** (*RTP Payload Format for Opus*) |
+| **容器格式、元数据与会话描述** | `amf-formats`<br>`flv-formats`<br>`sdp-formats`<br>`moq-formats`<br>`iana-formats` | • **AMF0 / AMF3**：完整支持 Number、Boolean、String、Object、ECMA Array、Strict Array、Date、XML、ByteArray 等类型编解码<br>• **FLV & Enhanced FLV**：传统 Audio/Video/ScriptData Tag、Enhanced FLV FourCC 多编码信令头及加密元数据头<br>• **SDP**：会话级与媒体级描述（`v=`、`o=`、`s=`、`c=`、`t=`、`m=`、`a=`）及可扩展强类型属性注册表（`SDPAttrManager`）<br>• **MSF & LOC**：MOQ Streaming Format JSON Catalog 生成解析、LOC 头部 TLV 扩展（含视频帧标记与音频电平扩展）及 WebCodecs 编解码器注册表字符串（`avc1.*` / `avc3.*` / `mp4a.40.*` / `opus` 等）互转 | • **Adobe AMF0 / AMF3 Specifications**<br>• **Adobe FLV v10.1** & **Veovera Enhanced RTMP v1/v2** & **IETF RFC 2630** (*Cryptographic Message Syntax*)<br>• **IETF RFC 8866** (*SDP: Session Description Protocol*, obsoletes RFC 4566)<br>• **IETF RFC 5234** (*ABNF*) & **IETF RFC 5322** (*Internet Message Format*)<br>• **IETF `draft-ietf-moq-msf`** & **`draft-ietf-moq-loc`**<br>• **IETF RFC 9626** (*Video Frame Marking RTP Header Extension*)<br>• **IETF RFC 6464** (*Client-to-Mixer Audio Level Indication*)<br>• **W3C WebCodecs Codec Registry**<br>• **IANA Address Family & Protocol Numbers** |
+
+---
+
+### 2.5 流媒体中枢与跨协议互转矩阵
+
+`streamcenter` 作为协议无关的核心发布/订阅（Pub/Sub）媒体总线，提供以下实时处理能力：
+
+1. **多 GOP 关键帧回溯缓存（`GopGroup`）**：按视频关键帧（IDR）边界切分并保留最近 `N` 个完整 GOP 及最新音视频 Sequence Header，新订阅者接入实现首屏秒开；同时在 GOP 队列超限时自动裁剪旧 GOP 防止慢消费者内存膨胀。
+2. **音视频时间戳交织与漂移自愈（`MixQueue`）**：对乱序到达的音频与视频流按单调时间戳重排交织，并在检测到推流端时间戳跳变或音画偏移超限（默认阈值 `500ms`）时自动平滑校准。
+3. **关键帧请求冷却限流（PLI Cooldown）**：汇总下游 WebRTC WHEP 与 MoQ 订阅者的关键帧请求，按最小冷却窗口向上游 WHIP / MoQ 推流源转发，防止海量观众同时进房引发“关键帧风暴”。
+4. **Simulcast 多层中枢调度**：在同一流标识下并行维护多条 RID 空间层轨道与独立 GOP 缓存，支持下游按层订阅与运行期关键帧对齐无缝切层。
+
+#### 跨协议实时互转支持矩阵
+
+| 推流协议 (Ingest) ＼ 拉流协议 (Egress) | **HTTP-FLV** | **RTMP** | **RTSP** | **WebRTC (WHEP)** | **MoQ (QUIC / WT)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **RTMP / Enhanced RTMP** (`H.264 + AAC`) | ✅ | ✅ | ✅ | ✅ *(H.264 视频¹)* | ✅ *(H.264 + AAC)* |
+| **RTSP** (`H.264 + AAC / Opus`) | ✅ *(AAC²)* | ✅ *(AAC²)* | ✅ | ✅ *(H.264 + Opus¹)* | ✅ *(H.264 + AAC / Opus)* |
+| **WebRTC (WHIP)** (`H.264 + Opus`, 含 Simulcast) | ✅ *(H.264 视频²)* | ✅ *(H.264 视频²)* | ✅ | ✅ *(含 Simulcast 切层)* | ✅ *(H.264 + Opus)* |
+| **MoQ (QUIC / WebTransport)** (`H.264 + Opus / AAC`) | ✅ *(AAC²)* | ✅ *(AAC²)* | ✅ | ✅ *(H.264 + Opus¹)* | ✅ *(H.264 + Opus / AAC)* |
+
+> **说明**（当前无服务端音频转码，保持零转码超低延迟直通）：
+> 1. 浏览器标准 WebRTC `WHEP` 音频仅协商 `Opus`（RFC 7587）；当上游推流音频为 `AAC` 时，WHEP 正常下发 `H.264` 视频轨并自动跳过不兼容音频轨。
+> 2. 传统 `FLV` / `RTMP` 容器标准音频使用 `AAC`；当上游推流音频为 `Opus`（如浏览器 WHIP / MoQ WebCodecs 推流）时，HTTP-FLV / RTMP 正常下发 `H.264` 视频轨并跳过 Opus 音频轨，而 `MoQ`、`WHEP` 与 `RTSP` 可完整接收 `H.264 + Opus` 音视频。
+
+---
+
+### 2.6 接入鉴权、全栈可观测性与性能剖析
+
+| 功能模块 | 所属 Crate / 编译特性 | 核心能力描述 | 涉及标准与技术规范 |
+| :--- | :--- | :--- | :--- |
+| **统一接入鉴权中间件** | `server-utils` (`AuthMiddleware`) | • 覆盖 RTMP、RTSP、HTTP-FLV、WHIP/WHEP、MoQ 全入口的异步可插拔鉴权特征（动作区分 `Publish` / `Play` / `Describe` / `Manage`）<br>• 内置静态 Token 鉴权与带过期时间戳（`expires`）的 **HMAC-SHA256 签名 URL 鉴权**，支持 `Authorization: Bearer`、`Authorization: Basic` 与 URL Query 凭证提取及常量时间防时序侧信道比对 | • **IETF RFC 6750** (*OAuth 2.0 Bearer Token Usage*)<br>• **IETF RFC 7617** (*The 'Basic' HTTP Authentication Scheme*)<br>• **IETF RFC 2104** (*HMAC: Keyed-Hashing for Message Authentication*) |
+| **Prometheus / OpenMetrics 指标导出** | `observability`<br>`http-server` (`GET /metrics`) | • 导出全量活跃流数、协议级会话计数、上下行字节/帧吞吐、重传/丢包计数、TURN 分配统计及进程级 CPU/内存指标，可直接接入 Prometheus 与 Grafana | • **CNCF OpenMetrics 1.0** / **Prometheus Text Exposition Format 0.0.4** |
+| **OpenTelemetry 分布式链路追踪** | `observability`<br>`--features otlp` | • 自定义轻量级异步批量 OTLP/HTTP JSON Exporter（零重型 gRPC 依赖），支持自动解析入站 HTTP `traceparent` 追踪上下文并将信令、流生命周期与关键协议 Span 推送至 Jaeger / Grafana Tempo / OTel Collector | • **W3C Trace Context** (`traceparent` header)<br>• **CNCF OpenTelemetry OTLP/HTTP Specification** (`/v1/traces`) |
+| **REST 实时内省与 SSE 事件总线** | `observability`<br>`http-server` | • 所有协议会话（WebRTC / MoQ / RTMP / RTSP / HTTP-FLV / TURN / StreamCenter）实现 `Introspectable` 特征输出强类型 JSON 诊断快照，并保留最近关闭会话环形归档<br>• `EventRingLayer` 拦截结构化告警、握手里程碑、卡顿恢复与断流事件，通过 **Server-Sent Events** 实时流式推送给前端控制台 | • **W3C Server-Sent Events (SSE)** (`text/event-stream`) |
+| **进程资源监控与按需 CPU 火焰图剖析** | `observability`<br>`--features cpu-stats`<br>`--features cpu-profiling` | • `cpu-stats`：基于 `getrusage` 后台采样进程 User/Sys CPU 使用率、物理常驻内存（RSS）与上下文切换次数<br>• `cpu-profiling`：通过 `GET /debug/pprof/profile?seconds=10&hz=99` 按需触发 `SIGPROF` 栈回溯采样（单实例互斥保护），同时返回交互式 **Flamegraph SVG**、按子系统归类的 Self/Total CPU 热点排行以及兼容 **Firefox Profiler / speedscope** 的标准 Profile JSON | • **IEEE Std 1003.1 (POSIX.1)** `getrusage(2)` / `setitimer(2)` `SIGPROF` |
+
+---
+
+### 2.7 YAMS Studio 实时流媒体控制台
+
+`studio/` 是基于 **React 19 + TypeScript + Vite + Tailwind CSS v4 + XYFlow + uPlot** 打造的现代化全链路可观测性与浏览器原生推拉流实验台（默认运行于 `http://127.0.0.1:5173`）：
+
+- **Overview 全局态势与在线性能剖析**：实时展示全服上下行总吞吐、活跃流/会话分布、60s 滚动告警流、外链监控跳转（Grafana / Jaeger / Prometheus）以及可视化一键 **CPU 火焰图采样器**。
+- **Stream 实时流拓扑与协议深度检视**：
+  - 自动绘制 `推流端 → StreamCenter 中枢 → 多协议拉流端` 动态有向拓扑图，直观呈现每条链路的码率、帧率、AV Sync 偏移、队列水位与卡顿率。
+  - 点击任意节点展开协议专属深度检视器（WebRTC ICE 候选对 / DTLS 指纹 / SRTP 套件 / NACK & RTX 效率 / TWCC 延迟、MoQ ALPN / Subgroup 统计 / `RESET_STREAM` 计数、RTMP Chunk 流控、RTSP 传输通道、HTTP-FLV 首帧耗时等）。
+  - **内置多源浏览器推流器**：支持 **WHIP (WebRTC)** 与 **MoQ (WebTransport + WebCodecs H.264/Opus → MSF + LOC)** 两种浏览器直推协议，内置 **合成彩条毫秒表 + 1kHz 整秒蜂鸣同步源**、摄像头麦克风、桌面屏幕共享与本地 MP4 文件循环推流四种信号源。
+  - **内置同屏多协议播放器**：同屏并排播放 **WHEP**（含 Simulcast 空间层实时切换按钮）、**MoQ (WebTransport + WebCodecs)** 与 **HTTP-FLV (`mpegts.js`)**，直观对比端到端毫秒表延迟与音画同步表现，并一键生成 FFmpeg / OBS 推拉流命令。
+- **Compare 多协议横向对比**：在同一测试流下对齐采样各协议的首帧时间（TTFF）、转发延迟（均值 / P95）、卡顿占比与恢复开销。
+- **TURN 中继专题页** 与 **History 历史会话归档**：监控 TURN 分配池、通道绑定与中继流量，回溯已断开推拉流会话的退出原因与生命周期指标。
+
+---
+
+## 3. HTTP 信令、直播与可观测性端点
+
+HTTP 服务默认监听 `0.0.0.0:8000`，统一承载直播分发、WebRTC 信令与可观测性 API：
+
+| 分类 | 方法与路径 | 说明 |
+| :--- | :--- | :--- |
+| **HTTP-FLV 拉流** | `GET /live_stream/v1/{app}/{stream}` | 拉取指定 `{app}/{stream}` 的实时 HTTP-FLV 流（支持可选 `.flv` 后缀） |
+| **WHIP 推流信令** | `POST /webrtc/v1/whip/{app}/{stream}`<br>`POST /webrtc/v1/whip?app={app}&stream={stream}` | 提交 `application/sdp` Offer 发起 WebRTC 推流，返回 `201 Created`、Answer SDP 与会话资源 `Location` |
+| **WHEP 拉流信令** | `POST /webrtc/v1/whep/{app}/{stream}`<br>`POST /webrtc/v1/whep?app={app}&stream={stream}` | 提交 `application/sdp` Offer 发起 WebRTC 拉流，返回 `201 Created`、Answer SDP 与会话资源 `Location` |
+| **WebRTC 会话管理** | `PATCH /webrtc/v1/resource/{session_id}`<br>`DELETE /webrtc/v1/resource/{session_id}` | `PATCH`（`application/trickle-ice-sdpfrag`）注入 Trickle ICE 候选或执行 ICE Restart；`DELETE` 主动销毁会话 |
+| **Simulcast 切层** | `POST / PATCH /webrtc/v1/resource/{session_id}/layer`<br>`DELETE /webrtc/v1/resource/{session_id}/layer` | JSON `{"rid": "h"}` 切换目标 WHEP 订阅的 Simulcast 空间层；`DELETE` 恢复自动最高层选择 |
+| **服务元信息与健康** | `GET /rest/v1/hello`<br>`GET /rest/v1/server-info` | 存活探针；查询各协议监听端口、编译特性开关、MoQ WebTransport 证书 SHA-256 指纹与外部监控地址 |
+| **实时状态内省** | `GET /rest/v1/overview`<br>`GET /rest/v1/streams`<br>`GET /rest/v1/streams/{app}/{stream}`<br>`GET /rest/v1/sessions`<br>`GET /rest/v1/sessions/{session_id}` | 获取全局聚合概览、活跃流列表、单流全链路拓扑快照及活跃/历史归档会话详情 |
+| **实时告警事件流** | `GET /rest/v1/events`<br>`GET /rest/v1/events/stream` | 拉取最近结构化事件快照，或通过 SSE（`text/event-stream`）实时订阅服务事件 |
+| **指标与 CPU 剖析** | `GET /metrics`<br>`GET /rest/v1/system/cpu`<br>`GET /debug/pprof/profile?seconds=10&hz=99&format=json` | Prometheus 指标抓取；进程 CPU/RSS 快照（需 `cpu-stats`）；按需采样生成 CPU 火焰图 SVG / JSON（需 `cpu-profiling`） |
+
+---
+
+## 4. Workspace 工程结构
+
+仓库采用 Cargo Workspace 组织（共 **31 个 Rust Crates** + **`studio/` 前端工程**）：
+
+```text
+media-server/
+├── Cargo.toml                 # Workspace 根配置、共享依赖、可选特性与 profiling 构建配置
+├── config/
+│   └── config.example.ini     # 服务端完整示例配置文件
+├── src/                       # 四个命令行二进制入口封装
+│   ├── media_server.rs        #   -> yam_server 主流媒体服务器
+│   ├── stun_client.rs         #   -> stun_client STUN / NAT 行为探测工具
+│   ├── stun_server.rs         #   -> stun_server 独立 STUN 服务器
+│   └── turn_server.rs         #   -> turn_server 独立 TURN 中继服务器
+├── yam_server/                # 主服务器装配、CLI/环境变量覆盖与端到端集成测试
+├── streamcenter/              # 核心流媒体中枢（Pub/Sub、多 GOP 缓存、MixQueue、Simulcast 调度）
+├── observability/             # 全栈可观测性原语（Counter/Rate/HdrHistogram/SSE/Prometheus/OTLP/pprof）
+├── adapters/                  # 跨协议媒体帧桥接适配层
+│   ├── flv/                   #   flv-adapter: MediaFrame <-> FLV Tag 互转
+│   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264 / AAC / Opus) 封包解包
+│   └── moq/                   #   moq-adapter: Sans-I/O MediaFrame <-> MSF Catalog + LOC Object 互转
+├── codec/                     # 视音频编解码语法与位流库
+│   ├── bitstream/             #   codec-bitstream: 位级读写器
+│   ├── common/                #   codec-common: 通用视音频配置、时间戳与 Annex-B / AVCC 工具
+│   ├── h264/                  #   codec-h264: H.264 NALU / RBSP / SPS / PPS / VUI / HRD / AVCC
+│   └── aac/                   #   codec-aac: MPEG-4 AudioSpecificConfig 全规格解析
+├── formats/                   # 纯协议报文格式与 Sans-I/O 编解码层（11 个 Crates）
+│   ├── amf/                   #   amf-formats: AMF0 / AMF3 序列化与反序列化
+│   ├── flv/                   #   flv-formats: FLV 与 Enhanced FLV Tag 格式
+│   ├── rtmp/                  #   rtmp-formats: RTMP 握手、Chunk 与控制/命令消息
+│   ├── rtsp/                  #   rtsp-formats: RTSP 1.0 / 2.0 报文与传输头解析
+│   ├── sdp/                   #   sdp-formats: RFC 8866 SDP 核心解析与扩展注册框架
+│   ├── rtp/                   #   rtp-formats: RTP / RTCP / 头部扩展 / H.264 / AAC / Opus / RTX / TWCC / REMB
+│   ├── webrtc/                #   webrtc-formats: WebRTC SDP 扩展（ICE / DTLS / BUNDLE / MSID / RID / Simulcast）与 RFC 4571
+│   ├── stun/                  #   stun-formats: RFC 8489 / RFC 5780 / RFC 8445 STUN 报文与完整性校验
+│   ├── turn/                  #   turn-formats: RFC 8656 / RFC 8016 TURN 属性与 ChannelData 报文
+│   ├── moq/                   #   moq-formats: QUIC VarInt / MOQT 控制与数据流 / MSF / LOC / HTTP/3 / QPACK / WebTransport
+│   └── iana/                  #   iana-formats: IANA 地址族与传输协议号定义
+├── servers/                   # 异步网络协议服务与 Sans-I/O 会话驱动层（9 个 Crates）
+│   ├── rtmp/                  #   rtmp-server: RTMP 推拉流服务
+│   ├── rtsp/                  #   rtsp-server: RTSP 推拉流服务（TCP Interleaved & UDP）
+│   ├── http/                  #   http-server: Axum HTTP 服务（HTTP-FLV / WHIP / WHEP / REST / Metrics）
+│   ├── webrtc/                #   webrtc-server: ICE (Lite/Full) + ICE-TCP + DTLS-SRTP + RTX + Simulcast
+│   ├── moq/                   #   moq-server: quinn-proto QUIC + WebTransport H3 + MOQT 会话引擎
+│   ├── rtp/                   #   rtp-session: RTP/RTCP 会话状态与定时器任务管理
+│   ├── stun/                  #   stun-server: Sans-I/O STUN 客户端/服务端引擎与网络服务
+│   ├── turn/                  #   turn-server: Sans-I/O TURN 分配/中继引擎与网络服务
+│   └── utils/                 #   server-utils: 服务生命周期总线与统一鉴权中间件
+├── unifiedio/                 # TCP / UDP / Channel 统一异步 Stream + Sink 抽象
+├── utils/                     # 二进制 ReadFrom / WriteTo 特征、网络工具与公共基础设施
+├── debug_tools/               # 位流与协议报文转储调试辅助工具
+├── stun_client/               # 独立 STUN 客户端应用组装层
+├── stun_server/               # 独立 STUN 服务端应用组装层
+├── turn_server/               # 独立 TURN 服务端应用组装层
+└── studio/                    # YAMS Studio 前端控制台（React 19 + TypeScript + Vite）
 ```
 
-### Unified I/O
+---
 
-Abstracted transport layer:
+## 5. 快速开始与构建指南
 
-```rust
-// Single interface for TCP, UDP, Channel
-pub trait UnifiedIO:
-    Stream<Item = Result<Bytes, std::io::Error>>
-    + Sink<Bytes, Error = std::io::Error>>
+### 环境要求
 
-// Used with custom codecs
-let stream = UnifiyStreamed::new(io, codec);
-```
+- **Rust**：Nightly 工具链（仓库根目录 [rust-toolchain.toml](rust-toolchain.toml) 自动锁定 Rust 2024 Edition 所需版本）
+- **Node.js**（可选，运行 `studio/` 控制台）：Node.js `>= 20`
 
-### Event System
-
-```rust
-pub enum StreamCenterEvent {
-    Publish { protocol, stream_id, context, result_sender },
-    Unpublish { stream_id, result_sender },
-    Subscribe { stream_id, protocol, result_sender, context },
-    Unsubscribe { stream_id, uuid, result_sender },
-    Describe { stream_id, result_sender },
-}
-```
-
-## Server Configuration
-
-### RTMP Server
-
-```toml
-[rtmp_server]
-enable = true
-address = "0.0.0.0"
-port = 1935
-chunk_size = 6000
-write_timeout_ms = 6000
-read_timeout_ms = 6000
-```
-
-### HTTP Server
-
-```toml
-[http_server]
-enable = true
-address = "0.0.0.0"
-port = 80
-workers = 10
-```
-
-### RTSP Server
-
-```toml
-[rtsp_server]
-enable = true
-address = "0.0.0.0"
-port = 554
-```
-
-## Building
+### 编译与测试
 
 ```bash
-# Build all workspace crates
-cargo build --workspace
-
-# Build release
+# 编译全部 Workspace Crates（推荐使用 --release 以获得完整的 1080p60 / 高码率加解密与转发性能）
 cargo build --workspace --release
 
-# Run all tests
+# 启用全量可观测性特性构建（含进程 CPU/RSS 统计、按需火焰图剖析与 OTLP 链路导出）
+RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --features full-observability
+
+# 运行全量单元与端到端集成测试
 cargo test --workspace
 
-# Run clippy
+# 代码静态检查与格式化
 cargo clippy --workspace
-
-# Format code
 cargo fmt
 ```
 
-## Project Structure
+#### 可选 Cargo Feature Flags（根包 `yams` / `yam_server`）
 
-```
-media-server/
-├── codec/              # Codec implementations
-│   ├── aac/           # AAC audio codec
-│   ├── bitstream/     # Bitstream utilities
-│   ├── common/        # Shared codec traits
-│   └── h264/          # H.264 video codec
-├── formats/           # Protocol format implementations
-│   ├── amf/           # AMF0/AMF3
-│   ├── flv/           # FLV container
-│   ├── rtmp/          # RTMP protocol
-│   ├── rtp/           # RTP/RTCP
-│   ├── rtsp/          # RTSP protocol
-│   ├── sdp/           # SDP description
-│   ├── stun/          # STUN format
-│   ├── turn/          # TURN format
-│   ├── webrtc/        # WebRTC SDP extensions
-│   └── iana/          # IANA constants
-├── servers/           # Server implementations
-│   ├── http/          # HTTP server (HTTP-FLV, WHIP)
-│   ├── rtmp/          # RTMP server
-│   ├── rtp/           # RTP session management
-│   ├── rtsp/          # RTSP server
-│   ├── stun/          # STUN server
-│   ├── turn/          # TURN relay server
-│   └── utils/         # Server utilities
-├── streamcenter/      # Central stream management
-│   ├── adaptors/      # Protocol adaptors (FLV, RTP)
-│   ├── events/        # Event definitions
-│   ├── gop/           # GOP management
-│   └── stream_center/ # Core stream hub
-├── unifiedio/         # Unified I/O abstraction
-├── connection/        # Connection utilities
-├── utils/             # General utilities
-├── yam_server/        # Main server binary
-└── src/               # Standalone binaries
-    ├── media_server.rs
-    ├── stun_client.rs
-    └── stun_server.rs
+| Feature 名称 | 默认状态 | 功能说明 |
+| :--- | :---: | :--- |
+| `cpu-stats` | 关闭 | 启用基于 `getrusage` 的进程实时 CPU%（User/Sys）与 RSS 内存采集（暴露于 `/rest/v1/system/cpu` 与 Studio 顶栏） |
+| `cpu-profiling` | 关闭 | 自动包含 `cpu-stats`，启用 `/debug/pprof/profile` 按需 `SIGPROF` 采样与 SVG 火焰图生成 |
+| `otlp` | 关闭 | 启用 OpenTelemetry OTLP/HTTP 分布式追踪导出器 |
+| `full-observability` | 关闭 | 一键启用 `cpu-profiling` + `otlp` 全套可观测性能力 |
+
+### 启动 `yam_server` 与 `YAMS Studio`
+
+```bash
+# 1. 启动主媒体服务器（读取示例配置）
+./target/release/yam_server -c config/config.example.ini
+
+# 2. （新终端）启动 YAMS Studio Web 控制台
+cd studio
+npm install
+npm run dev
+# 浏览器打开 http://127.0.0.1:5173 即可进行浏览器 WHIP / MoQ 推流、多协议同屏拉流与拓扑诊断
 ```
 
-## Dependencies
+### 常用推拉流命令示例
 
-- **tokio**: Async runtime with full features and tracing
-- **tracing**: Structured logging
-- **thiserror**: Error type derivation
-- **serde**: Serialization
-- **clap**: CLI argument parsing
-- **axum**: HTTP server framework
+```bash
+# 1. FFmpeg RTMP 推流（H.264 + AAC）
+ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=1000:sample_rate=48000 \
+  -c:v libx264 -pix_fmt yuv420p -profile:v baseline -g 60 -b:v 2500k \
+  -c:a aac -ar 48000 -ac 2 -b:a 128k \
+  -f flv rtmp://127.0.0.1:1935/live/camera_01
 
-## License
+# 2. FFmpeg RTSP (TCP Interleaved) 推流
+ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=1000:sample_rate=48000 \
+  -c:v libx264 -pix_fmt yuv420p -profile:v baseline -g 60 \
+  -c:a libopus -ar 48000 -ac 2 \
+  -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/live/camera_01
 
-MIT License - See LICENSE file for details
+# 3. FFplay 多协议拉流验证
+ffplay http://127.0.0.1:8000/live_stream/v1/live/camera_01      # HTTP-FLV 拉流
+ffplay rtmp://127.0.0.1:1935/live/camera_01                     # RTMP 拉流
+ffplay -rtsp_transport tcp rtsp://127.0.0.1:8554/live/camera_01 # RTSP 拉流
+```
+
+### 独立 NAT 穿透工具（`stun_client` / `stun_server` / `turn_server`）
+
+```bash
+# 运行 STUN 客户端探测公网反射地址
+cargo run --release --bin stun_client -- --server stun.l.google.com:19302 --protocol udp --family v4 --loglevel info
+
+# 启动独立 STUN 服务器
+cargo run --release --bin stun_server -- --protocol udp --family v4 --localaddr 0.0.0.0 --localport 3478 --loglevel info
+
+# 启动独立 TURN 中继服务器（默认监听 udp://127.0.0.1:5799）
+cargo run --release --bin turn_server
+```
+
+---
+
+## 6. 配置文件参考
+
+`yam_server` 支持 `.ini` 或 `.toml` 格式配置文件（参见 [config.example.ini](config/config.example.ini)），且所有关键端口与开关均可通过命令行参数或 `YAM_*` / `OTEL_*` 环境变量覆盖：
+
+```ini
+[logger]
+level = info
+dir = ./logs/
+
+[rtmp_server]
+enable = true
+address = 0.0.0.0
+port = 1935
+chunk_size = 60000
+write_timeout_ms = 10000
+read_timeout_ms = 10000
+
+[http_server]
+enable = true
+address = 0.0.0.0
+port = 8000
+workers = 16
+
+[rtsp_server]
+enable = true
+address = 0.0.0.0
+port = 8554
+
+[webrtc_server]
+enable = true
+address = 0.0.0.0
+port = 8080
+candidate_ips = auto
+announced_ips =
+ice_mode = lite
+enable_tcp = true
+ice_timeout_ms = 30000
+ice_servers =
+
+[moq_server]
+enable = true
+address = 0.0.0.0
+port = 4443
+webtransport_path = /moq
+max_concurrent_sessions = 2048
+max_pending_video_groups = 2
+setup_timeout_ms = 5000
+idle_timeout_ms = 30000
+
+[observability]
+otlp_enable = true
+otlp_endpoint = http://127.0.0.1:4318/v1/traces
+service_name = yam_server
+prometheus_url = http://127.0.0.1:9090
+grafana_url = http://127.0.0.1:3000
+grafana_embed_url = http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk
+jaeger_url = http://127.0.0.1:16686
+```
+
+---
+
+## 7. 标准文献与技术规范索引
+
+下表汇总了 YAMS 代码库各模块直接实现或遵循的标准文献：
+
+### IETF RFC 正式标准
+
+| 标准编号 | 标准名称 | 对应模块 |
+| :--- | :--- | :--- |
+| [RFC 2104](https://www.rfc-editor.org/rfc/rfc2104) | HMAC: Keyed-Hashing for Message Authentication | `server-utils`, `stun-formats`, `turn-formats` |
+| [RFC 2326](https://www.rfc-editor.org/rfc/rfc2326) | Real Time Streaming Protocol (RTSP 1.0) | `rtsp-formats`, `rtsp-server` |
+| [RFC 2630](https://www.rfc-editor.org/rfc/rfc2630) | Cryptographic Message Syntax | `flv-formats` |
+| [RFC 3550](https://www.rfc-editor.org/rfc/rfc3550) | RTP: A Transport Protocol for Real-Time Applications | `rtp-formats`, `rtp-session`, `webrtc-server` |
+| [RFC 3640](https://www.rfc-editor.org/rfc/rfc3640) | RTP Payload Format for Transport of MPEG-4 Elementary Streams | `rtp-formats`, `rtp-adapter` |
+| [RFC 3711](https://www.rfc-editor.org/rfc/rfc3711) | The Secure Real-time Transport Protocol (SRTP) | `webrtc-server` |
+| [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986) | Uniform Resource Identifier (URI): Generic Syntax | `rtsp-formats` |
+| [RFC 4571](https://www.rfc-editor.org/rfc/rfc4571) | Framing RTP and RTCP Packets over Connection-Oriented Transport | `webrtc-formats`, `webrtc-server` |
+| [RFC 4585](https://www.rfc-editor.org/rfc/rfc4585) | Extended RTP Profile for RTCP-Based Feedback (RTP/AVPF) | `rtp-formats`, `webrtc-formats`, `webrtc-server` |
+| [RFC 4588](https://www.rfc-editor.org/rfc/rfc4588) | RTP Retransmission Payload Format (RTX) | `rtp-formats`, `webrtc-server` |
+| [RFC 5104](https://www.rfc-editor.org/rfc/rfc5104) | Codec Control Messages in the RTP Audio-Visual Profile with Feedback (CCM) | `rtp-formats`, `webrtc-server` |
+| [RFC 5234](https://www.rfc-editor.org/rfc/rfc5234) | Augmented BNF for Syntax Specifications: ABNF | `rtsp-formats`, `sdp-formats` |
+| [RFC 5322](https://www.rfc-editor.org/rfc/rfc5322) | Internet Message Format | `rtsp-formats` |
+| [RFC 5576](https://www.rfc-editor.org/rfc/rfc5576) | Source-Specific Media Attributes in the Session Description Protocol (SDP) | `webrtc-formats`, `webrtc-server` |
+| [RFC 5761](https://www.rfc-editor.org/rfc/rfc5761) | Multiplexing RTP Data and Control Packets on a Single Port (`rtcp-mux`) | `webrtc-formats`, `webrtc-server` |
+| [RFC 5764](https://www.rfc-editor.org/rfc/rfc5764) | Datagram Transport Layer Security (DTLS) Extension to Establish Keys for SRTP | `webrtc-server` |
+| [RFC 5780](https://www.rfc-editor.org/rfc/rfc5780) | NAT Behavior Discovery Using Session Traversal Utilities for NAT (STUN) | `stun-formats`, `stun-server`, `stun_client` |
+| [RFC 6184](https://www.rfc-editor.org/rfc/rfc6184) | RTP Payload Format for H.264 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server` |
+| [RFC 6347](https://www.rfc-editor.org/rfc/rfc6347) | Datagram Transport Layer Security Version 1.2 (DTLS 1.2) | `webrtc-server` |
+| [RFC 6464](https://www.rfc-editor.org/rfc/rfc6464) | A Real-time Transport Protocol (RTP) Header Extension for Client-to-Mixer Audio Level Indication | `moq-formats` (LOC header extension) |
+| [RFC 6544](https://www.rfc-editor.org/rfc/rfc6544) | TCP Candidates with Interactive Connectivity Establishment (ICE) | `webrtc-formats`, `webrtc-server` |
+| [RFC 6716](https://www.rfc-editor.org/rfc/rfc6716) | Definition of the Opus Audio Codec | `codec-common`, `rtp-adapter`, `moq-adapter` |
+| [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750) | The OAuth 2.0 Authorization Framework: Bearer Token Usage | `server-utils` |
+| [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541) | HPACK: Header Compression for HTTP/2 (Canonical Huffman Table reused by QPACK) | `moq-formats` |
+| [RFC 7587](https://www.rfc-editor.org/rfc/rfc7587) | RTP Payload Format for the Opus Speech and Audio Codec | `rtp-formats`, `rtp-adapter`, `webrtc-server` |
+| [RFC 7617](https://www.rfc-editor.org/rfc/rfc7617) | The 'Basic' HTTP Authentication Scheme | `server-utils` |
+| [RFC 7675](https://www.rfc-editor.org/rfc/rfc7675) | Session Traversal Utilities for NAT (STUN) Usage for Consent Freshness | `webrtc-server` |
+| [RFC 7714](https://www.rfc-editor.org/rfc/rfc7714) | AES-GCM Authenticated Encryption in the Secure Real-time Transport Protocol (SRTP) | `webrtc-server` |
+| [RFC 7826](https://www.rfc-editor.org/rfc/rfc7826) | Real-Time Streaming Protocol Version 2.0 (RTSP 2.0) | `rtsp-formats`, `rtsp-server` |
+| [RFC 7983](https://www.rfc-editor.org/rfc/rfc7983) | Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for DTLS | `webrtc-server` |
+| [RFC 8016](https://www.rfc-editor.org/rfc/rfc8016) | Mobility with Traversal Using Relays around NAT (TURN) | `turn-formats`, `turn-server` |
+| [RFC 8122](https://www.rfc-editor.org/rfc/rfc8122) | Connection-Oriented Media Transport over the Transport Layer Security (TLS) Protocol in SDP | `webrtc-formats`, `webrtc-server` |
+| [RFC 8285](https://www.rfc-editor.org/rfc/rfc8285) | A General Mechanism for RTP Header Extensions | `rtp-formats`, `webrtc-formats`, `webrtc-server` |
+| [RFC 8445](https://www.rfc-editor.org/rfc/rfc8445) | Interactive Connectivity Establishment (ICE): A Protocol for Network Address Translator (NAT) Traversal | `stun-formats`, `webrtc-formats`, `webrtc-server` |
+| [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) | The Transport Layer Security (TLS) Protocol Version 1.3 | `moq-server` |
+| [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489) | Session Traversal Utilities for NAT (STUN) *(obsoletes RFC 5389)* | `stun-formats`, `stun-server`, `stun_client` |
+| [RFC 8656](https://www.rfc-editor.org/rfc/rfc8656) | Traversal Using Relays around NAT (TURN): Relay Extensions to STUN *(obsoletes RFC 5766 & RFC 6156)* | `turn-formats`, `turn-server`, `turn_server` |
+| [RFC 8829](https://www.rfc-editor.org/rfc/rfc8829) | JavaScript Session Establishment Protocol (JSEP) | `webrtc-formats`, `webrtc-server`, `http-server` |
+| [RFC 8830](https://www.rfc-editor.org/rfc/rfc8830) | WebRTC MediaStream Identification in the Session Description Protocol (`msid`) | `webrtc-formats`, `webrtc-server`, `stream-center` |
+| [RFC 8840](https://www.rfc-editor.org/rfc/rfc8840) | A Session Description Protocol (SDP) Offer/Answer Mechanism to Enable File Transfer / Trickle ICE (`sdpfrag`) | `webrtc-formats`, `webrtc-server`, `http-server` |
+| [RFC 8843](https://www.rfc-editor.org/rfc/rfc8843) | Negotiating Media Multiplexing Using the Session Description Protocol (`BUNDLE`) | `webrtc-formats`, `webrtc-server` |
+| [RFC 8851](https://www.rfc-editor.org/rfc/rfc8851) | RTP Payload Format Restrictions (`a=rid`) | `webrtc-formats`, `webrtc-server` |
+| [RFC 8852](https://www.rfc-editor.org/rfc/rfc8852) | RTP Stream Identifier Source Description (SDES `rtp-stream-id`) | `rtp-formats`, `webrtc-server` |
+| [RFC 8853](https://www.rfc-editor.org/rfc/rfc8853) | Using Simulcast in Session Description Protocol (SDP) and RTP Sessions (`a=simulcast`) | `webrtc-formats`, `webrtc-server`, `stream-center` |
+| [RFC 8866](https://www.rfc-editor.org/rfc/rfc8866) | SDP: Session Description Protocol *(obsoletes RFC 4566)* | `sdp-formats` |
+| [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000) | QUIC: A UDP-Based Multiplexed and Secure Transport | `moq-formats`, `moq-server` |
+| [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) | HTTP Semantics | `http-server` |
+| [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112) | HTTP/1.1 | `http-server` |
+| [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114) | HTTP/3 | `moq-formats`, `moq-server` |
+| [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204) | QPACK: Field Compression for HTTP/3 | `moq-formats` |
+| [RFC 9297](https://www.rfc-editor.org/rfc/rfc9297) | HTTP Datagrams and the Capsule Protocol | `moq-formats`, `moq-server` |
+| [RFC 9626](https://www.rfc-editor.org/rfc/rfc9626) | Video Frame Marking RTP Header Extension | `moq-formats` (LOC header extension) |
+| [RFC 9725](https://www.rfc-editor.org/rfc/rfc9725) | WebRTC-HTTP Ingestion Protocol (WHIP) | `http-server`, `webrtc-server` |
+
+### IETF Internet-Drafts
+
+| 草案标识 | 草案名称 | 对应模块 |
+| :--- | :--- | :--- |
+| [`draft-ietf-wish-whep`](https://datatracker.ietf.org/doc/draft-ietf-wish-whep/) | WebRTC HTTP Egress Protocol (WHEP) | `http-server`, `webrtc-server`, `studio` |
+| [`draft-ietf-moq-transport`](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/) | Media over QUIC Transport (MOQT `draft-23`) | `moq-formats`, `moq-adapter`, `moq-server`, `studio` |
+| [`draft-ietf-moq-msf`](https://datatracker.ietf.org/doc/draft-ietf-moq-msf/) | Media over QUIC Streaming Format (MSF) | `moq-formats`, `moq-adapter`, `studio` |
+| [`draft-ietf-moq-loc`](https://datatracker.ietf.org/doc/draft-ietf-moq-loc/) | Low Overhead Media Container (LOC) | `moq-formats`, `moq-adapter`, `studio` |
+| [`draft-ietf-webtrans-http3`](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/) | WebTransport over HTTP/3 | `moq-formats`, `moq-server`, `studio` |
+| [`draft-holmer-rmcat-transport-wide-cc-extensions-01`](https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01) | RTP Extensions for Transport-Wide Congestion Control (TWCC) | `rtp-formats`, `webrtc-server` |
+| [`draft-alvestrand-rmcat-remb-03`](https://datatracker.ietf.org/doc/html/draft-alvestrand-rmcat-remb-03) | RTCP Message for Receiver Estimated Maximum Bitrate (REMB) | `rtp-formats`, `webrtc-server` |
+
+### ITU-T、ISO/IEC、W3C、CNCF 与行业规范
+
+| 规范机构与编号 | 规范名称 | 对应模块 |
+| :--- | :--- | :--- |
+| **ITU-T Rec. H.264** / **ISO/IEC 14496-10** | Advanced Video Coding for Generic Audiovisual Services (AVC) | `codec-h264`, `codec-common` |
+| **ISO/IEC 14496-15** | Carriage of NAL Unit Structured Video in the ISO Base Media File Format (`AVCDecoderConfigurationRecord`) | `codec-h264`, `flv-adapter`, `moq-adapter` |
+| **ISO/IEC 14496-3** | Coding of Audio-Visual Objects — Part 3: Audio (MPEG-4 AAC) | `codec-aac`, `codec-common` |
+| **Adobe RTMP v1.0** | Real-Time Messaging Protocol Specification | `rtmp-formats`, `rtmp-server` |
+| **Adobe AMF0 / AMF3** | Action Message Format — AMF 0 & AMF 3 Specifications | `amf-formats`, `rtmp-formats`, `flv-formats` |
+| **Adobe FLV v10.1** | Adobe Flash Video File Format Specification Version 10.1 | `flv-formats`, `flv-adapter`, `http-server` |
+| **Veovera Enhanced RTMP v1 / v2** | Enhanced RTMP & Enhanced FLV Specification (FourCC Codec Signaling) | `flv-formats`, `rtmp-formats` |
+| **W3C WebTransport** | WebTransport API Specification | `moq-server`, `studio` |
+| **W3C WebCodecs** | WebCodecs API & WebCodecs Codec Registry | `moq-formats`, `studio` |
+| **W3C Media Source Extensions** | Media Source Extensions (MSE) | `studio` (`mpegts.js` HTTP-FLV playback) |
+| **W3C Server-Sent Events** | Server-Sent Events (`text/event-stream`) | `http-server`, `studio` |
+| **W3C Trace Context** | Trace Context (`traceparent`) | `observability`, `http-server` |
+| **CNCF OpenTelemetry** | OpenTelemetry Protocol (OTLP/HTTP Traces Specification) | `observability` |
+| **CNCF OpenMetrics 1.0** | OpenMetrics / Prometheus Text Exposition Format | `observability`, `http-server` |
+
+---
+
+## 8. License
+
+本项目基于 [MIT License](LICENSE) 开源发布。
