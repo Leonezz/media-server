@@ -62,6 +62,8 @@ pub const H3_SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 pub const H3_SETTING_H3_DATAGRAM: u64 = 0x33;
 pub const H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT04: u64 = 0x2b60_3742;
 pub const H3_SETTING_WEBTRANSPORT_MAX_SESSIONS: u64 = 0xc671_706a;
+pub const H3_SETTING_WT_MAX_SESSIONS_DRAFT14: u64 = 0x14e9_cd29;
+pub const H3_SETTING_WT_ENABLED: u64 = 0x2c7c_f000;
 
 /// Strongly-typed HTTP/3 Control / Request stream frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +95,8 @@ impl H3Frame {
             (H3_SETTING_H3_DATAGRAM, 1),
             (H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT04, 1),
             (H3_SETTING_WEBTRANSPORT_MAX_SESSIONS, 16),
+            (H3_SETTING_WT_MAX_SESSIONS_DRAFT14, 16),
+            (H3_SETTING_WT_ENABLED, 1),
         ]);
         settings.encode(&mut buf).unwrap();
         buf.freeze()
@@ -231,7 +235,7 @@ impl WebTransportConnectRequest {
                 "expected :method = CONNECT, got {method:?}"
             )));
         }
-        if protocol != Some("webtransport") {
+        if !matches!(protocol, Some("webtransport" | "webtransport-h3")) {
             return Err(MoqFormatError::WebTransportFraming(format!(
                 "expected :protocol = webtransport, got {protocol:?}"
             )));

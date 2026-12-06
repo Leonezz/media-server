@@ -529,7 +529,12 @@ export async function connectMoqSession(
     throw new Error(`获取服务信息失败: HTTP ${infoRes.status}`);
   }
   const info = (await infoRes.json()) as ServerProtocolsInfo;
-  if (info.moq && !info.moq.enabled) {
+  if (!info.moq) {
+    throw new Error(
+      `当前连接的服务端 (${base}) 未启用或不包含 MoQ 模块，请确认右上角服务器地址指向最新的 yam_server 端口`,
+    );
+  }
+  if (!info.moq.enabled) {
     throw new Error('服务端未启用 moq_server（请在配置文件中设置 [moq_server] enable = true）');
   }
 

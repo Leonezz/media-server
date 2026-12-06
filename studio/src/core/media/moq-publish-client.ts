@@ -162,10 +162,20 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   let audioWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   let audioGroup = -1;
   let audioObjId = 0;
+  let catalogReady = false;
 
-  let sendChain = Promise.resolve();
-  const enqueueSend = (fn: () => Promise<void>) => {
-    sendChain = sendChain.then(fn).catch(() => {});
+  // Shared capture-time monotonic clock (`performance.now() * 1000`)
+  const captureOriginPerfUs = performance.now() * 1000;
+  let lastVideoPtsUs = -1;
+  let lastAudioPtsUs: number | null = null;
+
+  let videoSendChain = Promise.resolve();
+  let audioSendChain = Promise.resolve();
+  const enqueueVideoSend = (fn: () => Promise<void>) => {
+    videoSendChain = videoSendChain.then(fn).catch(() => {});
+  };
+  const enqueueAudioSend = (fn: () => Promise<void>) => {
+    audioSendChain = audioSendChain.then(fn).catch(() => {});
   };
 
   const vEncoder = new VideoEncoder({
@@ -185,10 +195,11 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
             : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
       }
 
-      enqueueSend(async () => {
+      enqueueVideoSend(async () => {
         if (stopped) return;
         if (descBytes) {
           await publishCatalogIfNeeded(descBytes);
+          catalogReady = true;
         }
         if (isKey || videoWriter === null) {
           if (videoWriter) {
@@ -235,15 +246,37 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     },
   });
 
-  vEncoder.configure({
-    codec: 'avc1.42001f',
+  // H.264 Level 3.1 (`1f`) caps at 1280x720@30; use Level 4.2 (`2a`) for 1080p or 60fps
+  const h264CodecId =
+    opts.width * opts.height > 1280 * 720 || opts.fps > 30 ? 'avc1.42002a' : 'avc1.42001f';
+
+  const baseVideoCfg: VideoEncoderConfig = {
+    codec: h264CodecId,
     width: opts.width,
     height: opts.height,
     bitrate: opts.maxBitrateKbps * 1000,
     framerate: opts.fps,
     latencyMode: 'realtime',
     avc: { format: 'avc' },
-  });
+  };
+  let configuredHw = false;
+  if (typeof VideoEncoder.isConfigSupported === 'function') {
+    try {
+      const hwSup = await VideoEncoder.isConfigSupported({
+        ...baseVideoCfg,
+        hardwareAcceleration: 'prefer-hardware',
+      });
+      if (hwSup.supported && hwSup.config) {
+        vEncoder.configure(hwSup.config);
+        configuredHw = true;
+      }
+    } catch {
+      // fallback to default config
+    }
+  }
+  if (!configuredHw) {
+    vEncoder.configure(baseVideoCfg);
+  }
 
   // Drive video frames via MediaStreamTrackProcessor if available, else Canvas pump
   let videoPumpTimer: number | null = null;
@@ -268,8 +301,16 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
         while (!stopped) {
           const { value: frame, done } = await trackReader!.read();
           if (done || !frame) break;
-          if (vEncoder.encodeQueueSize < 4) {
-            vEncoder.encode(frame, { keyFrame: encodedFrames % gopInterval === 0 });
+          if (vEncoder.encodeQueueSize < 3) {
+            const rawCapturePtsUs = Math.max(
+              0,
+              Math.round(performance.now() * 1000 - captureOriginPerfUs),
+            );
+            const capturePtsUs = Math.max(lastVideoPtsUs + 1, rawCapturePtsUs);
+            lastVideoPtsUs = capturePtsUs;
+            const stamped = new VideoFrame(frame, { timestamp: capturePtsUs });
+            vEncoder.encode(stamped, { keyFrame: encodedFrames % gopInterval === 0 });
+            stamped.close();
             encodedFrames += 1;
           }
           frame.close();
@@ -284,12 +325,13 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     helperVideo.playsInline = true;
     helperVideo.srcObject = new MediaStream([vTrack]);
     await helperVideo.play().catch(() => {});
-    const startPerfUs = performance.now() * 1000;
     videoPumpTimer = window.setInterval(() => {
       if (stopped || helperVideo.readyState < 2) return;
-      const tsUs = Math.round(performance.now() * 1000 - startPerfUs);
+      const rawTsUs = Math.max(0, Math.round(performance.now() * 1000 - captureOriginPerfUs));
+      const tsUs = Math.max(lastVideoPtsUs + 1, rawTsUs);
+      lastVideoPtsUs = tsUs;
       const vf = new VideoFrame(helperVideo, { timestamp: tsUs });
-      if (vEncoder.encodeQueueSize < 4) {
+      if (vEncoder.encodeQueueSize < 3) {
         vEncoder.encode(vf, { keyFrame: encodedFrames % gopInterval === 0 });
         encodedFrames += 1;
       }
@@ -312,13 +354,29 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   if (hasAudioTrack && aTrack && AudioProcCtor) {
     aEncoder = new AudioEncoder({
       output: (chunk) => {
-        if (stopped) return;
+        if (stopped || !catalogReady) return;
         const abuf = new Uint8Array(chunk.byteLength);
         chunk.copyTo(abuf);
-        const ptsUs = Math.max(0, Math.round(chunk.timestamp));
+        const frameDurUs = chunk.duration && chunk.duration > 0 ? chunk.duration : 20_000;
+        const wallStartPtsUs = Math.max(
+          0,
+          Math.round(performance.now() * 1000 - captureOriginPerfUs - frameDurUs),
+        );
+        let ptsUs: number;
+        if (lastAudioPtsUs === null) {
+          ptsUs = wallStartPtsUs;
+        } else {
+          const expectedPtsUs = lastAudioPtsUs + frameDurUs;
+          // Keep sample-accurate 20ms stepping, but re-lock if WebAudio underruns > 35ms under CPU load
+          ptsUs =
+            Math.abs(wallStartPtsUs - expectedPtsUs) > 35_000
+              ? Math.max(lastAudioPtsUs + 1_000, wallStartPtsUs)
+              : expectedPtsUs;
+        }
+        lastAudioPtsUs = ptsUs;
 
-        enqueueSend(async () => {
-          if (stopped) return;
+        enqueueAudioSend(async () => {
+          if (stopped || !catalogReady) return;
           const targetGroup = Math.max(0, currentVideoGroup);
           if (audioWriter === null || targetGroup !== audioGroup) {
             if (audioWriter) {

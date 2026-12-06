@@ -218,6 +218,21 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
     }
 
     if config.webrtc_server.enable {
+        let enable_ice_tcp = if config.webrtc_server.enable_tcp
+            && config.http_server.enable
+            && config.webrtc_server.port == config.http_server.port
+            && (config.webrtc_server.address == config.http_server.address
+                || config.webrtc_server.address.is_unspecified()
+                || config.http_server.address.is_unspecified())
+        {
+            tracing::warn!(
+                "disabling WebRTC ICE-TCP on port {} because http_server is bound to the same TCP port; set a distinct [webrtc_server] port (e.g. 8080) to enable ICE-TCP alongside HTTP",
+                config.webrtc_server.port
+            );
+            false
+        } else {
+            config.webrtc_server.enable_tcp
+        };
         let webrtc_cfg = webrtc_server::config::WebRtcServerConfig {
             enable: config.webrtc_server.enable,
             address: config.webrtc_server.address.to_string(),
@@ -225,7 +240,7 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
             candidate_ips: config.webrtc_server.parsed_candidate_ips(),
             announced_ips: config.webrtc_server.parsed_announced_ips(),
             ice_mode: config.webrtc_server.parsed_ice_mode(),
-            enable_tcp: config.webrtc_server.enable_tcp,
+            enable_tcp: enable_ice_tcp,
             ice_servers: config.webrtc_server.parsed_ice_servers(),
             ice_timeout_ms: config.webrtc_server.ice_timeout_ms,
         };
