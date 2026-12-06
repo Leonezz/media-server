@@ -1,4 +1,4 @@
-//! Reusable RFC 3550 / RFC 4585 / REMB per-track snapshots shared by WebRTC and RTSP sessions.
+//! Reusable RFC 3550 / RFC 4585 / RFC 4588 RTX / REMB per-track snapshots shared by WebRTC and RTSP sessions.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,18 @@ pub struct RtpInboundTrackSnapshot {
     pub pli_tx_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remb_tx_bps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtx_ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtx_payload_type: Option<u8>,
+    #[serde(default)]
+    pub rtx_packets_rx: u64,
+    #[serde(default)]
+    pub rtx_bytes_rx: u64,
+    #[serde(default)]
+    pub rtx_repaired_pkts: u64,
+    #[serde(default)]
+    pub rtx_padding_pkts: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,4 +61,12 @@ pub struct RtpOutboundTrackSnapshot {
     pub retransmitted_pkts: u64,
     pub pli_rx_count: u64,
     pub fir_rx_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtx_ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtx_payload_type: Option<u8>,
+    #[serde(default)]
+    pub rtx_packets_tx: u64,
+    #[serde(default)]
+    pub rtx_bytes_tx: u64,
 }

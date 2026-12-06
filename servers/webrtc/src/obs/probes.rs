@@ -487,6 +487,29 @@ impl WebRtcSessionObs {
         .increment(1);
     }
 
+    #[inline]
+    pub fn on_rtx_rx(&self, is_padding: bool) {
+        let kind = if is_padding { "padding" } else { "retransmit" };
+        observability::counter!(
+            "yams.webrtc.rtx_packets_total",
+            "direction" => "rx",
+            "kind" => kind
+        )
+        .increment(1);
+    }
+
+    #[inline]
+    pub fn on_rtx_tx(&self, count: u64) {
+        if count > 0 {
+            observability::counter!(
+                "yams.webrtc.rtx_packets_total",
+                "direction" => "tx",
+                "kind" => "retransmit"
+            )
+            .increment(count);
+        }
+    }
+
     pub fn on_pli_rx(&mut self, media_ssrc: u32) {
         observability::counter!(
             "yams.webrtc.rtcp_feedback_total",

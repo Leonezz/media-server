@@ -89,6 +89,16 @@ impl WebRtcSessionNode {
             video_mid: negotiated.video.as_ref().map(|v| v.mid.clone()),
             video_pt: negotiated.video.as_ref().map(|v| v.payload_type),
             video_ssrc: negotiated.video.as_ref().map(|v| v.ssrc),
+            video_rtx_pt: negotiated
+                .video
+                .as_ref()
+                .and_then(|v| v.rtx.map(|r| r.payload_type)),
+            video_rtx_ssrc: negotiated.video.as_ref().and_then(|v| {
+                v.rtx.map(|r| match negotiated.role {
+                    SessionRole::WhepPlay => r.ssrc,
+                    SessionRole::WhipPublish => r.remote_ssrc.unwrap_or(r.ssrc),
+                })
+            }),
             video_fmtp: negotiated.video.as_ref().and_then(|v| v.fmtp.clone()),
             audio_mid: negotiated.audio.as_ref().map(|a| a.mid.clone()),
             audio_pt: negotiated.audio.as_ref().map(|a| a.payload_type),

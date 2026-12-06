@@ -20,6 +20,12 @@ export interface RtpInboundTrackSnapshot {
   nack_tx_count: number;
   pli_tx_count: number;
   remb_tx_bps?: number;
+  rtx_ssrc?: number;
+  rtx_payload_type?: number;
+  rtx_packets_rx?: number;
+  rtx_bytes_rx?: number;
+  rtx_repaired_pkts?: number;
+  rtx_padding_pkts?: number;
 }
 
 export interface RtpOutboundTrackSnapshot {
@@ -40,6 +46,10 @@ export interface RtpOutboundTrackSnapshot {
   retransmitted_pkts: number;
   pli_rx_count: number;
   fir_rx_count: number;
+  rtx_ssrc?: number;
+  rtx_payload_type?: number;
+  rtx_packets_tx?: number;
+  rtx_bytes_tx?: number;
 }
 
 // ============================================================================
@@ -59,6 +69,8 @@ export interface WebRtcSignalingSnapshot {
   video_mid?: string;
   video_pt?: number;
   video_ssrc?: number;
+  video_rtx_pt?: number;
+  video_rtx_ssrc?: number;
   video_fmtp?: string;
   audio_mid?: string;
   audio_pt?: number;

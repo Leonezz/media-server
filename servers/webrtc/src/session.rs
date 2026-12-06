@@ -30,7 +30,8 @@ use rtp_formats::{
     rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket},
 };
 use rtp_session::{
-    mux::{MuxedPacketOutput, RtpFeedbackEvent, RtpMuxedEngine, is_rtcp_packet},
+    mux::{InboundRtxResult, MuxedPacketOutput, RtpFeedbackEvent, RtpMuxedEngine, is_rtcp_packet},
+    reorder_buffer::RtpReorderBuffer,
     twcc::TwccReceiver,
 };
 use server_utils::contracts::webrtc::{
@@ -143,12 +144,14 @@ pub struct WebRtcSession {
     mux_engine: RtpMuxedEngine,
     twcc_receiver: TwccReceiver,
     outbound_twcc_seq: u16,
+    video_reorder: RtpReorderBuffer,
     video_sequencer: RtpH264Sequencer,
     audio_sequencer: RtpOpusSequencer,
     video_ts_base: Option<u32>,
     audio_ts_base: Option<u32>,
     remote_video_ssrc: Option<u32>,
     remote_audio_ssrc: Option<u32>,
+    initial_remb_sent: bool,
     last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
     video_packetizer: Option<RtpH264PacketPacketizer>,
     audio_packetizer: Option<RtpOpusPacketizer>,
@@ -188,11 +191,30 @@ impl WebRtcSession {
         let mut mux_engine = RtpMuxedEngine::new();
         let mut video_packetizer = None;
         let mut audio_packetizer = None;
+        let remote_video_ssrc = negotiated.video.as_ref().and_then(|v| v.remote_ssrc);
+        let remote_audio_ssrc = negotiated.audio.as_ref().and_then(|a| a.remote_ssrc);
 
         if let Some(ref v) = negotiated.video {
             mux_engine.add_track(v.ssrc, 90_000, 2_000_000, Some("yams-video".into()), 512);
             mux_engine.set_track_codec(v.ssrc, v.payload_type, "H264");
-            if role == SessionRole::WhepPlay {
+            if role == SessionRole::WhipPublish {
+                if let Some(rem_v) = v.remote_ssrc {
+                    mux_engine.add_track(rem_v, 90_000, 2_000_000, None, 256);
+                    mux_engine.set_track_codec(rem_v, v.payload_type, "H264");
+                }
+                if let Some(rtx) = v.rtx {
+                    mux_engine.configure_inbound_rtx(v.ssrc, rtx.payload_type, rtx.remote_ssrc);
+                }
+            } else if role == SessionRole::WhepPlay {
+                if let Some(rtx) = v.rtx {
+                    mux_engine.configure_outbound_rtx(
+                        v.ssrc,
+                        rtx.ssrc,
+                        rtx.payload_type,
+                        90_000,
+                        Some("yams-video".into()),
+                    );
+                }
                 let mut pkt = RtpH264PacketPacketizer::new(
                     WEBRTC_MTU,
                     PacketizationMode::NonInterleaved,
@@ -262,6 +284,7 @@ impl WebRtcSession {
             mux_engine,
             twcc_receiver: TwccReceiver::new(),
             outbound_twcc_seq: 0,
+            video_reorder: RtpReorderBuffer::new(128, Duration::from_millis(200)),
             video_sequencer: RtpH264Sequencer::new(
                 PacketizationMode::NonInterleaved,
                 Default::default(),
@@ -271,8 +294,9 @@ impl WebRtcSession {
             audio_sequencer: RtpOpusSequencer::new(256, 1),
             video_ts_base: None,
             audio_ts_base: None,
-            remote_video_ssrc: None,
-            remote_audio_ssrc: None,
+            remote_video_ssrc,
+            remote_audio_ssrc,
+            initial_remb_sent: false,
             last_sps_pps: None,
             video_packetizer,
             audio_packetizer,
@@ -797,7 +821,19 @@ impl WebRtcSession {
                     self.negotiated.remote_ufrag.clone(),
                     self.negotiated.remote_pwd.clone(),
                 );
-                if self.negotiated.video.is_none() {
+                if let Some(ref v) = self.negotiated.video {
+                    if let Some(rtx) = v.rtx {
+                        self.mux_engine.configure_outbound_rtx(
+                            v.ssrc,
+                            rtx.ssrc,
+                            rtx.payload_type,
+                            90_000,
+                            Some("yams-video".into()),
+                        );
+                    } else {
+                        self.mux_engine.clear_outbound_rtx(v.ssrc);
+                    }
+                } else {
                     self.video_packetizer = None;
                 }
                 if self.negotiated.audio.is_none() {
@@ -931,24 +967,18 @@ impl WebRtcSession {
     }
 
     async fn on_tick(&mut self) -> WebRtcServerResult<()> {
+        let now = Instant::now();
         if !self.dtls.is_connected() && self.active_transport.is_some() {
-            let poll = self.dtls.handle_timeout(Instant::now())?;
+            let poll = self.dtls.handle_timeout(now)?;
             self.process_dtls_poll(poll, self.ice.peer_addr()).await?;
         }
 
-        if self.role == SessionRole::WhipPublish
-            && self.srtp.is_some()
-            && let (Some(media_ssrc), Some(local_v)) =
-                (self.remote_video_ssrc, self.negotiated.video.as_ref())
-            && let Some(nack) = self.mux_engine.build_nack(local_v.ssrc, media_ssrc)
-        {
-            self.obs.on_nack_tx();
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
-                    nack,
-                )))
-                .build()?;
-            self.send_rtcp_compound(&compound).await?;
+        if self.role == SessionRole::WhipPublish {
+            let timed_out_pkts = self.video_reorder.poll_timeout(now);
+            if !timed_out_pkts.is_empty() {
+                self.feed_video_sequencer(timed_out_pkts);
+            }
+            self.maybe_send_video_nack(now).await?;
         }
 
         if self.role == SessionRole::WhipPublish
@@ -988,6 +1018,24 @@ impl WebRtcSession {
         Ok(())
     }
 
+    async fn maybe_send_video_nack(&mut self, now: Instant) -> WebRtcServerResult<()> {
+        if self.role == SessionRole::WhipPublish
+            && self.srtp.is_some()
+            && let (Some(media_ssrc), Some(local_v)) =
+                (self.remote_video_ssrc, self.negotiated.video.as_ref())
+            && let Some(nack) = self.mux_engine.build_nack_at(local_v.ssrc, media_ssrc, now)
+        {
+            self.obs.on_nack_tx();
+            let compound = RtcpCompoundPacket::builder()
+                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
+                    nack,
+                )))
+                .build()?;
+            self.send_rtcp_compound(&compound).await?;
+        }
+        Ok(())
+    }
+
     async fn send_periodic_rtcp_reports(&mut self) -> WebRtcServerResult<()> {
         let now = SystemTime::now();
         match self.role {
@@ -1018,12 +1066,22 @@ impl WebRtcSession {
                 }
             }
             SessionRole::WhepPlay => {
-                if let Some(ref local_v) = self.negotiated.video
-                    && let Some(compound) =
-                        self.mux_engine
-                            .build_rtcp_report(local_v.ssrc, now, Vec::new())?
+                if let Some((v_ssrc, v_rtx)) =
+                    self.negotiated.video.as_ref().map(|v| (v.ssrc, v.rtx))
                 {
-                    self.send_rtcp_compound(&compound).await?;
+                    if let Some(compound) =
+                        self.mux_engine.build_rtcp_report(v_ssrc, now, Vec::new())?
+                    {
+                        self.send_rtcp_compound(&compound).await?;
+                    }
+                    if let Some(rtx) = v_rtx
+                        && self.mux_engine.has_sent_rtp(rtx.ssrc)
+                        && let Some(rtx_compound) =
+                            self.mux_engine
+                                .build_rtcp_report(rtx.ssrc, now, Vec::new())?
+                    {
+                        self.send_rtcp_compound(&rtx_compound).await?;
+                    }
                 }
                 if let Some(ref local_a) = self.negotiated.audio
                     && let Some(compound) =
@@ -1113,19 +1171,51 @@ impl WebRtcSession {
         let ssrc = pkt.header.ssrc;
         let ts = pkt.header.timestamp;
 
+        // 1. Check RFC 4588 video RTX stream BEFORE `mid` primary video demux so RTX packets
+        // (and BWE pure-padding probes on `rtx_ssrc`) never pollute `remote_video_ssrc` or H.264 NAL assembly.
+        if let Some((local_v_ssrc, video_pt, rtx)) = self
+            .negotiated
+            .video
+            .as_ref()
+            .and_then(|v| v.rtx.map(|r| (v.ssrc, v.payload_type, r)))
+            && (pt == rtx.payload_type || rtx.remote_ssrc == Some(ssrc))
+        {
+            match self.mux_engine.process_inbound_rtx(
+                local_v_ssrc,
+                self.remote_video_ssrc,
+                video_pt,
+                &pkt,
+                SystemTime::now(),
+            ) {
+                InboundRtxResult::PaddingProbe => {
+                    self.obs.on_rtx_rx(true);
+                }
+                InboundRtxResult::Malformed => {}
+                InboundRtxResult::Recovered {
+                    packet: recovered_pkt,
+                    ..
+                } => {
+                    self.obs.on_rtx_rx(false);
+                    let _ = self
+                        .video_ts_base
+                        .get_or_insert(recovered_pkt.header.timestamp);
+                    let ordered = self.video_reorder.push(Instant::now(), recovered_pkt);
+                    self.feed_video_sequencer(ordered);
+                }
+            }
+            return;
+        }
+
         let is_video = self.negotiated.video.as_ref().is_some_and(|v| {
-            header_mid
-                .as_deref()
-                .map_or(v.payload_type == pt, |m| m == v.mid)
+            v.payload_type == pt && header_mid.as_deref().is_none_or(|m| m == v.mid)
         });
         let is_audio = !is_video
             && self.negotiated.audio.as_ref().is_some_and(|a| {
-                header_mid
-                    .as_deref()
-                    .map_or(a.payload_type == pt, |m| m == a.mid)
+                a.payload_type == pt && header_mid.as_deref().is_none_or(|m| m == a.mid)
             });
 
         if is_video && let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
+            let now_inst = Instant::now();
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_v_ssrc, &pkt, SystemTime::now());
             if self.remote_video_ssrc != Some(ssrc) {
@@ -1133,6 +1223,17 @@ impl WebRtcSession {
                 self.mux_engine
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
                 self.mux_engine.set_track_codec(ssrc, pt, "H264");
+                let _ = self.mux_engine.on_incoming_packet(
+                    &{
+                        let mut b = Vec::with_capacity(pkt.get_packet_bytes_count());
+                        let _ = pkt.write_to(&mut b);
+                        b
+                    },
+                    SystemTime::now(),
+                );
+            }
+            if !self.initial_remb_sent {
+                self.initial_remb_sent = true;
                 self.mux_engine
                     .record_remb_sent(local_v_ssrc, DEFAULT_WHIP_REMB_BITRATE_BPS);
                 let remb = RtpMuxedEngine::build_remb(
@@ -1147,30 +1248,12 @@ impl WebRtcSession {
                     let _ = self.send_rtcp_compound(&compound).await;
                 }
             }
-            let base = *self.video_ts_base.get_or_insert(ts);
-            if let Ok(()) = self.video_sequencer.enqueue(pkt) {
-                for item in self.video_sequencer.try_dump() {
-                    if let Some((sps_bytes, pps_bytes, config_frame)) =
-                        rtp_adapter::extract_h264_video_config(&item)
-                    {
-                        let changed = self.last_sps_pps.as_ref().is_none_or(|(s, p)| {
-                            s.as_slice() != sps_bytes.as_slice()
-                                || p.as_slice() != pps_bytes.as_slice()
-                        });
-                        if changed {
-                            self.last_sps_pps = Some((sps_bytes, pps_bytes));
-                            self.obs.on_sps_pps_updated();
-                            if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
-                                let _ = pub_resp.frame_sender.try_send(config_frame);
-                            }
-                        }
-                    }
-                    let frame = rtp_adapter::rtp_buffer_item_to_media_frame(item, base, 90_000);
-                    if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
-                        let _ = pub_resp.frame_sender.try_send(frame);
-                    }
-                }
+            let _ = self.video_ts_base.get_or_insert(ts);
+            if self.mux_engine.has_pending_loss(ssrc) {
+                let _ = self.maybe_send_video_nack(now_inst).await;
             }
+            let ordered = self.video_reorder.push(now_inst, pkt);
+            self.feed_video_sequencer(ordered);
         } else if is_audio
             && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
         {
@@ -1195,11 +1278,41 @@ impl WebRtcSession {
         }
     }
 
+    fn feed_video_sequencer(&mut self, packets: Vec<RtpTrivialPacket>) {
+        for pkt in packets {
+            let base = *self.video_ts_base.get_or_insert(pkt.header.timestamp);
+            if let Ok(()) = self.video_sequencer.enqueue(pkt) {
+                for item in self.video_sequencer.try_dump() {
+                    if let Some((sps_bytes, pps_bytes, config_frame)) =
+                        rtp_adapter::extract_h264_video_config(&item)
+                    {
+                        let changed = self.last_sps_pps.as_ref().is_none_or(|(s, p)| {
+                            s.as_slice() != sps_bytes.as_slice()
+                                || p.as_slice() != pps_bytes.as_slice()
+                        });
+                        if changed {
+                            self.last_sps_pps = Some((sps_bytes, pps_bytes));
+                            self.obs.on_sps_pps_updated();
+                            if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
+                                let _ = pub_resp.frame_sender.try_send(config_frame);
+                            }
+                        }
+                    }
+                    let frame = rtp_adapter::rtp_buffer_item_to_media_frame(item, base, 90_000);
+                    if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
+                        let _ = pub_resp.frame_sender.try_send(frame);
+                    }
+                }
+            }
+        }
+    }
+
     async fn handle_rtcp_feedback(&mut self, ev: RtpFeedbackEvent) -> WebRtcServerResult<()> {
         match ev {
             RtpFeedbackEvent::Nack {
                 media_ssrc,
                 retransmit_packets,
+                is_rtx,
                 ..
             } => {
                 self.obs.on_nack_rx();
@@ -1207,7 +1320,13 @@ impl WebRtcSession {
                 if count > 0 {
                     self.mux_engine.record_retransmitted(media_ssrc, count);
                 }
-                for pkt in retransmit_packets {
+                let now = SystemTime::now();
+                for mut pkt in retransmit_packets {
+                    self.attach_rtp_header_extensions(&mut pkt, now);
+                    if is_rtx {
+                        self.mux_engine.on_outgoing_rtx(media_ssrc, &pkt, now);
+                        self.obs.on_rtx_tx(1);
+                    }
                     self.send_rtp_packet(&pkt, false).await?;
                 }
             }
@@ -1314,7 +1433,9 @@ impl WebRtcSession {
                 .negotiated
                 .video
                 .as_ref()
-                .filter(|v| v.ssrc == pkt.header.ssrc)
+                .filter(|v| {
+                    v.ssrc == pkt.header.ssrc || v.rtx.is_some_and(|r| r.ssrc == pkt.header.ssrc)
+                })
                 .map(|v| v.mid.as_str())
                 .or_else(|| {
                     self.negotiated

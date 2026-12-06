@@ -51,8 +51,9 @@ export function WebRtcSessionInspector({
             {s.signaling.dtls_setup ? ` · setup:${s.signaling.dtls_setup}` : ''}
           </div>
           <div className="text-[11px] text-zinc-400">
-            V: mid={s.signaling.video_mid ?? '-'} PT={s.signaling.video_pt ?? '-'} · A: mid=
-            {s.signaling.audio_mid ?? '-'} PT={s.signaling.audio_pt ?? '-'}
+            V: mid={s.signaling.video_mid ?? '-'} PT={s.signaling.video_pt ?? '-'}
+            {s.signaling.video_rtx_pt !== undefined ? `+RTX(${s.signaling.video_rtx_pt})` : ''} · A:
+            mid={s.signaling.audio_mid ?? '-'} PT={s.signaling.audio_pt ?? '-'}
           </div>
           {s.signaling.video_fmtp && (
             <div className="text-[10px] text-zinc-500 truncate" title={s.signaling.video_fmtp}>

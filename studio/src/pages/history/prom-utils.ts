@@ -102,6 +102,7 @@ export const PROMQL_PRESETS = [
   { label: '活跃协议会话数', expr: 'yams_sessions_active' },
   { label: '活跃媒体流数', expr: 'yams_streams_active' },
   { label: 'RTCP 反馈包速率 (TWCC/PLI/NACK)', expr: 'rate(yams_webrtc_rtcp_feedback_total[1m])' },
+  { label: 'WebRTC RTX 重传与探测包速率', expr: 'rate(yams_webrtc_rtx_packets_total[1m])' },
   {
     label: 'DTLS 握手 P95 耗时',
     expr: 'histogram_quantile(0.95, rate(yams_webrtc_dtls_handshake_ms_bucket[5m]))',
