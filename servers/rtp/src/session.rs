@@ -67,6 +67,7 @@ impl RtpSessionInspectHandle {
             nack_tx_count: 0,
             pli_tx_count: 0,
             remb_tx_bps: None,
+            ..Default::default()
         })
     }
 
@@ -92,6 +93,7 @@ impl RtpSessionInspectHandle {
             retransmitted_pkts: 0,
             pli_rx_count: 0,
             fir_rx_count: 0,
+            ..Default::default()
         })
     }
 }

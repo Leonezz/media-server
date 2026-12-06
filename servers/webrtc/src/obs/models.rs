@@ -27,6 +27,10 @@ pub struct WebRtcSignalingSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_ssrc: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_rtx_pt: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_rtx_ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_fmtp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_mid: Option<String>,

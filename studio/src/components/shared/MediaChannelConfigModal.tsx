@@ -135,8 +135,8 @@ export function MediaChannelConfigModal({
         : w.media.tracks.find((t) => t.clock_rate === 90000);
     videoItems.push(
       {
-        label: 'WebRTC 视频 RTP 协商',
-        value: `mid=${w.signaling.video_mid ?? '-'} · PT=${w.signaling.video_pt ?? '-'} · SSRC=${w.signaling.video_ssrc !== undefined ? `0x${w.signaling.video_ssrc.toString(16)} (${w.signaling.video_ssrc})` : '-'} · Clock=${vt?.clock_rate ?? 90000}Hz`,
+        label: 'WebRTC 视频 RTP / RTX 协商',
+        value: `mid=${w.signaling.video_mid ?? '-'} · PT=${w.signaling.video_pt ?? '-'} · SSRC=${w.signaling.video_ssrc !== undefined ? `0x${w.signaling.video_ssrc.toString(16)}` : '-'} · RTX=${w.signaling.video_rtx_pt !== undefined ? `PT ${w.signaling.video_rtx_pt}${w.signaling.video_rtx_ssrc !== undefined ? ` (FID 0x${w.signaling.video_rtx_ssrc.toString(16)})` : ''}` : '未协商'} · Clock=${vt?.clock_rate ?? 90000}Hz`,
       },
       {
         label: 'SDP Video a=fmtp 完整参数',

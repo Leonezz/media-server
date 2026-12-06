@@ -23,6 +23,12 @@ export function RtpInboundTrackPanel({ track }: { track: RtpInboundTrackSnapshot
           {track.payload_type !== undefined && (
             <span className="text-[11px] text-zinc-400">PT {track.payload_type}</span>
           )}
+          {track.rtx_payload_type !== undefined && (
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+              RTX PT {track.rtx_payload_type}
+              {track.rtx_ssrc !== undefined ? ` · ${hexSsrc(track.rtx_ssrc)}` : ''}
+            </span>
+          )}
         </div>
         <span className="text-[11px] text-zinc-500">{track.clock_rate} Hz</span>
       </div>
@@ -54,6 +60,12 @@ export function RtpInboundTrackPanel({ track }: { track: RtpInboundTrackSnapshot
         <span>SR 收: {track.sr_rx_count}</span>
         <span>RR 发: {track.rr_tx_count}</span>
         <span>NACK 发: {track.nack_tx_count}</span>
+        {track.rtx_payload_type !== undefined && (
+          <span className="text-emerald-300">
+            RTX 收/修复: {track.rtx_packets_rx ?? 0}/{track.rtx_repaired_pkts ?? 0}
+            {(track.rtx_padding_pkts ?? 0) > 0 ? ` (探测 ${track.rtx_padding_pkts})` : ''}
+          </span>
+        )}
         <span>PLI 发: {track.pli_tx_count}</span>
         {track.remb_tx_bps !== undefined && (
           <span>REMB: {Math.round(track.remb_tx_bps / 1000)} kbps</span>
@@ -80,6 +92,12 @@ export function RtpOutboundTrackPanel({ track }: { track: RtpOutboundTrackSnapsh
           </span>
           {track.payload_type !== undefined && (
             <span className="text-[11px] text-zinc-400">PT {track.payload_type}</span>
+          )}
+          {track.rtx_payload_type !== undefined && (
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300">
+              RTX PT {track.rtx_payload_type}
+              {track.rtx_ssrc !== undefined ? ` · ${hexSsrc(track.rtx_ssrc)}` : ''}
+            </span>
           )}
         </div>
         <span className="text-[11px] text-zinc-500">
@@ -120,6 +138,11 @@ export function RtpOutboundTrackPanel({ track }: { track: RtpOutboundTrackSnapsh
 
       <div className="pt-2 border-t border-zinc-900 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-zinc-400">
         <span>累计发包: {track.packets_tx.toLocaleString()} ({formatBytes(track.bytes_tx)})</span>
+        {track.rtx_payload_type !== undefined && (
+          <span className="text-sky-300">
+            RTX 重发: {(track.rtx_packets_tx ?? 0).toLocaleString()} ({formatBytes(track.rtx_bytes_tx ?? 0)})
+          </span>
+        )}
         <span>SR 发: {track.sr_tx_count}</span>
         <span>RR 收: {track.rr_rx_count}</span>
       </div>

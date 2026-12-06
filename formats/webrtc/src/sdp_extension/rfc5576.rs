@@ -1,4 +1,4 @@
-//! RFC 5576: Source-Specific Media Attributes (`a=ssrc:<ssrc-id> <attribute>[:<value>]`).
+//! RFC 5576: Source-Specific Media Attributes (`a=ssrc` and `a=ssrc-group`).
 
 use std::{fmt, str::FromStr};
 
@@ -93,5 +93,168 @@ impl FromStr for Ssrc {
 impl fmt::Display for Ssrc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.clone().into_attr().fmt(f)
+    }
+}
+
+/// Strongly-typed RFC 5576 §4.2 `a=ssrc-group:<semantics>` token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsrcGroupSemantics {
+    /// RFC 5576 / RFC 4588 §8.6 Flow Identification (`FID`, primary + RTX SSRC pair).
+    Fid,
+    /// RFC 5956 Forward Error Correction (`FEC` / `FEC-FR`).
+    Fec,
+    FecFr,
+    /// Simulcast SSRC grouping (`SIM`).
+    Sim,
+    Other(String),
+}
+
+impl SsrcGroupSemantics {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Fid => "FID",
+            Self::Fec => "FEC",
+            Self::FecFr => "FEC-FR",
+            Self::Sim => "SIM",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+impl FromStr for SsrcGroupSemantics {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        let sem = if trimmed.eq_ignore_ascii_case("FID") {
+            Self::Fid
+        } else if trimmed.eq_ignore_ascii_case("FEC") {
+            Self::Fec
+        } else if trimmed.eq_ignore_ascii_case("FEC-FR") {
+            Self::FecFr
+        } else if trimmed.eq_ignore_ascii_case("SIM") {
+            Self::Sim
+        } else {
+            Self::Other(trimmed.to_owned())
+        };
+        Ok(sem)
+    }
+}
+
+impl fmt::Display for SsrcGroupSemantics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// RFC 5576 §4.2 `a=ssrc-group:<semantics> <ssrc-id> ...` attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsrcGroup {
+    pub semantics: SsrcGroupSemantics,
+    pub ssrcs: Vec<u32>,
+}
+
+impl SsrcGroup {
+    pub fn fid(primary_ssrc: u32, rtx_ssrc: u32) -> Self {
+        Self {
+            semantics: SsrcGroupSemantics::Fid,
+            ssrcs: vec![primary_ssrc, rtx_ssrc],
+        }
+    }
+
+    pub fn is_fid(&self) -> bool {
+        self.semantics == SsrcGroupSemantics::Fid
+    }
+
+    /// Return `(primary_ssrc, rtx_ssrc)` if this is a 2-element `FID` group.
+    pub fn fid_pair(&self) -> Option<(u32, u32)> {
+        if self.is_fid() && self.ssrcs.len() >= 2 {
+            Some((self.ssrcs[0], self.ssrcs[1]))
+        } else {
+            None
+        }
+    }
+}
+
+impl SdpAttributeExtension for SsrcGroup {
+    fn attr_name() -> &'static str {
+        "ssrc-group"
+    }
+
+    fn value(&self) -> Option<String> {
+        let ids: Vec<String> = self.ssrcs.iter().map(u32::to_string).collect();
+        Some(format!("{} {}", self.semantics, ids.join(" ")))
+    }
+
+    fn into_attr(self) -> SDPAttribute {
+        SDPAttribute::Trivial(SDPTrivialAttribute {
+            name: Self::attr_name().to_owned(),
+            value: self.into_value(),
+        })
+    }
+
+    fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
+        match attr {
+            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
+                let raw = t.value.as_deref().ok_or_else(|| {
+                    SDPError::InvalidAttributeExtension("missing value for ssrc-group".to_owned())
+                })?;
+                raw.parse().map_err(SDPError::InvalidAttributeExtension)
+            }
+            _ => Err(SDPError::InvalidAttributeExtension(format!(
+                "{} not match {} extension",
+                attr,
+                Self::attr_name()
+            ))),
+        }
+    }
+}
+
+impl FromStr for SsrcGroup {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut parts = s.split_whitespace();
+        let sem_raw = parts
+            .next()
+            .ok_or_else(|| format!("missing semantics in ssrc-group: {}", s))?;
+        let semantics: SsrcGroupSemantics = sem_raw.parse().expect("infallible");
+        let mut ssrcs = Vec::new();
+        for tok in parts {
+            let id: u32 = tok
+                .parse()
+                .map_err(|e| format!("invalid ssrc '{}' in ssrc-group: {}", tok, e))?;
+            ssrcs.push(id);
+        }
+        if ssrcs.is_empty() {
+            return Err(format!("ssrc-group missing ssrc ids: {}", s));
+        }
+        Ok(Self { semantics, ssrcs })
+    }
+}
+
+impl fmt::Display for SsrcGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.clone().into_attr().fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ssrc_group_fid_and_sim_roundtrip() {
+        let fid = SsrcGroup::fid(111_222, 333_444);
+        assert!(fid.is_fid());
+        assert_eq!(fid.fid_pair(), Some((111_222, 333_444)));
+
+        let attr = fid.clone().into_attr();
+        let parsed = SsrcGroup::try_from_attr(&attr).unwrap();
+        assert_eq!(parsed, fid);
+
+        let sim: SsrcGroup = "SIM 1001 1002 1003".parse().unwrap();
+        assert_eq!(sim.semantics, SsrcGroupSemantics::Sim);
+        assert_eq!(sim.ssrcs, vec![1001, 1002, 1003]);
     }
 }
