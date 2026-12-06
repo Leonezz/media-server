@@ -25,13 +25,13 @@ use rtp_formats::{
     packet::{
         RtpTrivialPacket,
         packetizer::{RtpPacketizerItem, RtpTrivialPacketPacketizer},
-        sequencer::RtpBufferedSequencer,
+        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer},
     },
     rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket},
 };
 use rtp_session::{
+    loss_detector::SequencerGapWatchdog,
     mux::{InboundRtxResult, MuxedPacketOutput, RtpFeedbackEvent, RtpMuxedEngine, is_rtcp_packet},
-    reorder_buffer::RtpReorderBuffer,
     twcc::TwccReceiver,
 };
 use server_utils::contracts::webrtc::{
@@ -50,7 +50,9 @@ use tokio::{
     time,
 };
 use tokio_util::bytes::Bytes;
-use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo};
+use utils::traits::{
+    buffer::GenericSequencer, dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo,
+};
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::{rfc8122::SetupRole, rfc8840::TrickleIceSdpFrag};
 
@@ -144,7 +146,8 @@ pub struct WebRtcSession {
     mux_engine: RtpMuxedEngine,
     twcc_receiver: TwccReceiver,
     outbound_twcc_seq: u16,
-    video_reorder: RtpReorderBuffer,
+    video_pkt_sequencer: RtpTrivialSequencer,
+    video_gap_watchdog: SequencerGapWatchdog,
     video_sequencer: RtpH264Sequencer,
     audio_sequencer: RtpOpusSequencer,
     video_ts_base: Option<u32>,
@@ -284,7 +287,8 @@ impl WebRtcSession {
             mux_engine,
             twcc_receiver: TwccReceiver::new(),
             outbound_twcc_seq: 0,
-            video_reorder: RtpReorderBuffer::new(128, Duration::from_millis(200)),
+            video_pkt_sequencer: RtpTrivialSequencer::new_realtime(128),
+            video_gap_watchdog: SequencerGapWatchdog::new(Duration::from_millis(200)),
             video_sequencer: RtpH264Sequencer::new(
                 PacketizationMode::NonInterleaved,
                 Default::default(),
@@ -974,11 +978,13 @@ impl WebRtcSession {
         }
 
         if self.role == SessionRole::WhipPublish {
-            let timed_out_pkts = self.video_reorder.poll_timeout(now);
+            self.maybe_send_video_nack(now).await?;
+            let timed_out_pkts = self
+                .video_gap_watchdog
+                .observe_and_poll(now, &mut self.video_pkt_sequencer);
             if !timed_out_pkts.is_empty() {
                 self.feed_video_sequencer(timed_out_pkts);
             }
-            self.maybe_send_video_nack(now).await?;
         }
 
         if self.role == SessionRole::WhipPublish
@@ -1023,15 +1029,26 @@ impl WebRtcSession {
             && self.srtp.is_some()
             && let (Some(media_ssrc), Some(local_v)) =
                 (self.remote_video_ssrc, self.negotiated.video.as_ref())
-            && let Some(nack) = self.mux_engine.build_nack_at(local_v.ssrc, media_ssrc, now)
         {
-            self.obs.on_nack_tx();
-            let compound = RtcpCompoundPacket::builder()
-                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
-                    nack,
-                )))
-                .build()?;
-            self.send_rtcp_compound(&compound).await?;
+            let (maybe_nack, abandoned) =
+                self.mux_engine.poll_nack_at(local_v.ssrc, media_ssrc, now);
+            if !abandoned.is_empty() {
+                let mut released = self.video_pkt_sequencer.mark_abandoned(&abandoned);
+                released.extend(
+                    self.video_gap_watchdog
+                        .observe_and_poll(now, &mut self.video_pkt_sequencer),
+                );
+                self.feed_video_sequencer(released);
+            }
+            if let Some(nack) = maybe_nack {
+                self.obs.on_nack_tx();
+                let compound = RtcpCompoundPacket::builder()
+                    .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
+                        nack,
+                    )))
+                    .build()?;
+                self.send_rtcp_compound(&compound).await?;
+            }
         }
         Ok(())
     }
@@ -1199,8 +1216,7 @@ impl WebRtcSession {
                     let _ = self
                         .video_ts_base
                         .get_or_insert(recovered_pkt.header.timestamp);
-                    let ordered = self.video_reorder.push(Instant::now(), recovered_pkt);
-                    self.feed_video_sequencer(ordered);
+                    self.push_video_rtp_packet(Instant::now(), recovered_pkt);
                 }
             }
             return;
@@ -1252,8 +1268,7 @@ impl WebRtcSession {
             if self.mux_engine.has_pending_loss(ssrc) {
                 let _ = self.maybe_send_video_nack(now_inst).await;
             }
-            let ordered = self.video_reorder.push(now_inst, pkt);
-            self.feed_video_sequencer(ordered);
+            self.push_video_rtp_packet(now_inst, pkt);
         } else if is_audio
             && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
         {
@@ -1276,6 +1291,16 @@ impl WebRtcSession {
                 }
             }
         }
+    }
+
+    fn push_video_rtp_packet(&mut self, now: Instant, pkt: RtpTrivialPacket) {
+        let _ = self.video_pkt_sequencer.enqueue(pkt);
+        let mut ordered = self.video_pkt_sequencer.try_dump();
+        ordered.extend(
+            self.video_gap_watchdog
+                .observe_and_poll(now, &mut self.video_pkt_sequencer),
+        );
+        self.feed_video_sequencer(ordered);
     }
 
     fn feed_video_sequencer(&mut self, packets: Vec<RtpTrivialPacket>) {

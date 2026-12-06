@@ -485,6 +485,16 @@ impl RtpMuxedEngine {
         media_ssrc: u32,
         now: Instant,
     ) -> Option<RtcpNackPacket> {
+        self.poll_nack_at(sender_ssrc, media_ssrc, now).0
+    }
+
+    /// Poll due rate-limited NACK entries and any newly abandoned sequence numbers on `media_ssrc`.
+    pub fn poll_nack_at(
+        &mut self,
+        sender_ssrc: u32,
+        media_ssrc: u32,
+        now: Instant,
+    ) -> (Option<RtcpNackPacket>, Vec<u16>) {
         let rtt_ms = self
             .tracks
             .get(&sender_ssrc)
@@ -499,18 +509,22 @@ impl RtpMuxedEngine {
                 .clamp(MIN_NACK_COOLDOWN, MAX_NACK_COOLDOWN)
         });
 
-        let entries = self
-            .tracks
-            .get_mut(&media_ssrc)?
+        let Some(media_track) = self.tracks.get_mut(&media_ssrc) else {
+            return (None, Vec::new());
+        };
+        let outcome = media_track
             .loss_detector
-            .poll_nacks(now, cooldown);
-        if entries.is_empty() {
-            return None;
+            .poll_nacks_with_abandoned(now, cooldown);
+        if outcome.nacks.is_empty() {
+            return (None, outcome.abandoned);
         }
         if let Some(sender_track) = self.tracks.get_mut(&sender_ssrc) {
             sender_track.nack_tx_count = sender_track.nack_tx_count.saturating_add(1);
         }
-        Some(RtcpNackPacket::new(sender_ssrc, media_ssrc, entries))
+        (
+            Some(RtcpNackPacket::new(sender_ssrc, media_ssrc, outcome.nacks)),
+            outcome.abandoned,
+        )
     }
 
     /// Build a PLI packet requesting a keyframe for `media_ssrc`.

@@ -4,7 +4,6 @@ pub mod loss_detector;
 pub mod mux;
 pub mod packet_history;
 pub mod participant;
-pub mod reorder_buffer;
 pub mod rtcp_context;
 pub mod rtcp_observer;
 pub mod rtp_observer;

@@ -2,13 +2,14 @@ use super::RtpTrivialPacket;
 use crate::{
     codec::{
         h264::packet::sequencer::RtpH264BufferItem,
-        mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem,
-        opus::RtpOpusBufferItem,
+        mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem, opus::RtpOpusBufferItem,
     },
     errors::RtpError,
-    sequence_number::SequenceNumber,
 };
-use std::{cmp, collections::VecDeque};
+use std::{
+    cmp,
+    collections::{BTreeMap, VecDeque},
+};
 use utils::traits::buffer::GenericSequencer;
 
 #[derive(Debug)]
@@ -77,55 +78,171 @@ pub trait RtpBufferedSequencer {
     fn try_dump(&mut self) -> Vec<RtpBufferItem>;
 }
 
-/// RtpTrivialSequencer takes rtp packets from outside systems,
-/// and one can obtain RtpTrivialPacket from it with sequence number being continuous
+#[derive(Debug)]
+enum SequencerSlot {
+    Packet(RtpTrivialPacket),
+    /// Sequence number explicitly abandoned by an upper-layer retransmission controller.
+    Skipped,
+}
+
+/// Pure RFC 3550 modular `u16` sequence-space RTP packet sequencer (time-free).
+///
+/// Orders incoming primary and unwrapped RFC 4588 RTX packets into contiguous sequence order
+/// across `65535 -> 0` wraparound, suppresses duplicates/late arrivals, and exposes time-free
+/// gap inspection (`pending_gap`) and abandonment primitives (`mark_abandoned`, `skip_next_gap`)
+/// for upper-layer NACK/RTX controllers.
+#[derive(Debug)]
 pub struct RtpTrivialSequencer {
     capacity: usize,
     initial_buffer_packets: usize,
+    gap_hold_limit: usize,
+    initialized: bool,
     initial_buffering: bool,
-    next_sequence_number: SequenceNumber,
-    buffer: VecDeque<RtpTrivialPacket>,
+    expected_seq: u16,
+    /// Keyed by modular offset `seq.wrapping_sub(expected_seq)` in `0..32768`.
+    pending: BTreeMap<u16, SequencerSlot>,
+    overflow_ready: VecDeque<RtpTrivialPacket>,
 }
 
 impl RtpTrivialSequencer {
     pub fn new(capacity: usize, initial_buffer_packets: usize) -> Self {
+        let capacity = capacity.max(4);
         Self {
             capacity,
             initial_buffer_packets,
-            initial_buffering: true,
-            next_sequence_number: SequenceNumber::new(0, 0),
-            buffer: VecDeque::with_capacity(capacity),
+            gap_hold_limit: (capacity / 4).max(1),
+            initialized: false,
+            initial_buffering: initial_buffer_packets > 1,
+            expected_seq: 0,
+            pending: BTreeMap::new(),
+            overflow_ready: VecDeque::new(),
+        }
+    }
+
+    /// Create a zero-initial-delay sequencer whose gap advancement is driven by upper-layer
+    /// NACK/RTX abandonment (only auto-skipping on full `capacity` saturation).
+    pub fn new_realtime(capacity: usize) -> Self {
+        let capacity = capacity.max(8);
+        Self {
+            capacity,
+            initial_buffer_packets: 0,
+            gap_hold_limit: capacity,
+            initialized: false,
+            initial_buffering: false,
+            expected_seq: 0,
+            pending: BTreeMap::new(),
+            overflow_ready: VecDeque::new(),
         }
     }
 
     pub fn timestamp_minmax(&self) -> Option<(u32, u32)> {
-        if self.buffer.is_empty() {
-            return None;
-        }
-
-        Some(
-            self.buffer
-                .iter()
-                .fold((u32::MAX, u32::MIN), |(min, max), item| {
-                    (
-                        cmp::min(min, item.header.timestamp),
-                        cmp::max(max, item.header.timestamp),
-                    )
-                }),
-        )
+        let mut iter = self.pending.values().filter_map(|slot| match slot {
+            SequencerSlot::Packet(pkt) => Some(pkt.header.timestamp),
+            SequencerSlot::Skipped => None,
+        });
+        let first = iter.next()?;
+        Some(iter.fold((first, first), |(min, max), ts| {
+            (cmp::min(min, ts), cmp::max(max, ts))
+        }))
     }
 
-    pub fn smallest_sequence_number_item_index(&self) -> Option<(u16, usize)> {
-        if self.buffer.is_empty() {
+    /// Returns the missing head-of-line `expected_seq` if at least one subsequent packet is
+    /// currently buffered behind it.
+    pub fn pending_gap(&self) -> Option<u16> {
+        if !self.initialized || self.initial_buffering || self.pending.contains_key(&0) {
             return None;
         }
-        let mut result = (u16::MAX, 0);
-        for (i, item) in self.buffer.iter().enumerate() {
-            if item.header.sequence_number < result.0 {
-                result = (item.header.sequence_number, i);
+        self.pending
+            .values()
+            .any(|slot| matches!(slot, SequencerSlot::Packet(_)))
+            .then_some(self.expected_seq)
+    }
+
+    /// Mark missing sequence numbers as permanently abandoned (e.g. NACK retries exhausted)
+    /// and immediately drain any packets unblocked as a result.
+    pub fn mark_abandoned(&mut self, abandoned_seqs: &[u16]) -> Vec<RtpTrivialPacket> {
+        if !self.initialized || self.initial_buffering || abandoned_seqs.is_empty() {
+            return Vec::new();
+        }
+        let max_offset = self.capacity.saturating_mul(4);
+        for &seq in abandoned_seqs {
+            let delta = seq.wrapping_sub(self.expected_seq) as i16;
+            if delta >= 0 && (delta as usize) <= max_offset {
+                self.pending
+                    .entry(delta as u16)
+                    .or_insert(SequencerSlot::Skipped);
             }
         }
-        Some(result)
+        let mut out = Vec::new();
+        self.drain_contiguous(&mut out);
+        out
+    }
+
+    /// Explicitly advance `expected_seq` across the current head-of-line missing gap to the
+    /// earliest buffered packet and drain all contiguous packets from there.
+    pub fn skip_next_gap(&mut self) -> Vec<RtpTrivialPacket> {
+        let mut out = Vec::new();
+        if !self.initialized || self.initial_buffering {
+            return out;
+        }
+        self.drain_contiguous(&mut out);
+        self.skip_next_gap_into(&mut out);
+        out
+    }
+
+    fn packet_count(&self) -> usize {
+        self.pending
+            .values()
+            .filter(|slot| matches!(slot, SequencerSlot::Packet(_)))
+            .count()
+    }
+
+    fn drain_contiguous(&mut self, out: &mut Vec<RtpTrivialPacket>) {
+        if !self.pending.contains_key(&0) {
+            return;
+        }
+        let mut step = 0u16;
+        while let Some(slot) = self.pending.remove(&step) {
+            if let SequencerSlot::Packet(pkt) = slot {
+                out.push(pkt);
+            }
+            step = step.saturating_add(1);
+        }
+        self.expected_seq = self.expected_seq.wrapping_add(step);
+        if !self.pending.is_empty() {
+            let old = std::mem::take(&mut self.pending);
+            for (k, v) in old {
+                self.pending.insert(k - step, v);
+            }
+        }
+    }
+
+    fn skip_next_gap_into(&mut self, out: &mut Vec<RtpTrivialPacket>) {
+        let Some(first_pkt_offset) = self
+            .pending
+            .iter()
+            .find_map(|(&k, v)| matches!(v, SequencerSlot::Packet(_)).then_some(k))
+        else {
+            self.pending.clear();
+            return;
+        };
+        let old = std::mem::take(&mut self.pending);
+        self.expected_seq = self.expected_seq.wrapping_add(first_pkt_offset);
+        for (k, v) in old {
+            if k >= first_pkt_offset {
+                self.pending.insert(k - first_pkt_offset, v);
+            }
+        }
+        self.drain_contiguous(out);
+    }
+
+    fn flush_all_on_reset(&mut self) {
+        let old = std::mem::take(&mut self.pending);
+        for slot in old.into_values() {
+            if let SequencerSlot::Packet(pkt) = slot {
+                self.overflow_ready.push_back(pkt);
+            }
+        }
     }
 }
 
@@ -133,76 +250,170 @@ impl GenericSequencer for RtpTrivialSequencer {
     type In = RtpTrivialPacket;
     type Out = RtpTrivialPacket;
     type Error = RtpError;
+
     fn enqueue(&mut self, packet: Self::In) -> Result<(), Self::Error> {
-        self.buffer.push_back(packet);
+        let seq = packet.header.sequence_number;
+        if !self.initialized {
+            self.initialized = true;
+            self.expected_seq = seq;
+            self.pending.insert(0, SequencerSlot::Packet(packet));
+            return Ok(());
+        }
+
+        let delta = seq.wrapping_sub(self.expected_seq) as i16;
+        let max_window = self.capacity.saturating_mul(4);
+
+        if self.initial_buffering && delta < 0 && (delta.unsigned_abs() as usize) <= max_window {
+            let shift = delta.unsigned_abs();
+            let old = std::mem::take(&mut self.pending);
+            self.expected_seq = seq;
+            for (k, v) in old {
+                self.pending.insert(k.saturating_add(shift), v);
+            }
+            self.pending.insert(0, SequencerSlot::Packet(packet));
+            return Ok(());
+        }
+
+        if (delta.unsigned_abs() as usize) > max_window {
+            // Stream reset / sequence discontinuity: flush buffered packets and resynchronize.
+            self.flush_all_on_reset();
+            self.expected_seq = seq;
+            self.pending.insert(0, SequencerSlot::Packet(packet));
+            return Ok(());
+        }
+
+        if delta < 0 {
+            // Duplicate or late packet behind `expected_seq`; ignore to preserve downstream order.
+            return Ok(());
+        }
+
+        let offset = delta as u16;
+        if !matches!(self.pending.get(&offset), Some(SequencerSlot::Packet(_))) {
+            self.pending.insert(offset, SequencerSlot::Packet(packet));
+        }
         Ok(())
     }
 
     fn try_dump(&mut self) -> Vec<Self::Out> {
-        let _span =
-            tracing::debug_span!("rtp sequencer dump", queue_size = self.buffer.len()).entered();
-        if self.buffer.is_empty() {
-            return vec![];
+        let mut result: Vec<RtpTrivialPacket> = self.overflow_ready.drain(..).collect();
+        if self.pending.is_empty() {
+            return result;
         }
-        if self.initial_buffering && self.buffer.len() < self.initial_buffer_packets {
-            return vec![];
-        }
-
-        let mut result = vec![];
         if self.initial_buffering {
+            if self.packet_count() < self.initial_buffer_packets {
+                return result;
+            }
             self.initial_buffering = false;
-            let (min_seq, index) = self.smallest_sequence_number_item_index().unwrap();
-            self.next_sequence_number.set_round(0);
-            self.next_sequence_number.set_number(min_seq);
-            self.next_sequence_number.add_number(1);
-            let item = self.buffer.remove(index).unwrap();
-            result.push(item);
-        }
-        while let Some((min_seq, index)) = self.smallest_sequence_number_item_index() {
-            if self.next_sequence_number.number() < min_seq && self.buffer.len() < self.capacity / 4
-            {
-                tracing::debug!(
-                    "interleaved rtp packets detected, waiting. expected seq: {}, min seq: {}",
-                    self.next_sequence_number.number(),
-                    min_seq
-                );
-                break;
-            }
-            if self.next_sequence_number.number() > min_seq {
-                let item = self.buffer.remove(index).unwrap();
-                if self.next_sequence_number.number() - min_seq < 10000 {
-                    tracing::warn!("outdated rtp packets detected: {:?}", item.header);
-                } else {
-                    tracing::trace!(
-                        "rtp sequence number might wrapped, adjuest next_sequence_number: {}",
-                        min_seq
-                    );
-                    result.push(item);
-                    self.next_sequence_number.set_number(min_seq);
-                    self.next_sequence_number.add_number(1);
-                }
-                continue;
-            }
-            let item = self.buffer.remove(index).unwrap();
-            // here: min_seq = self.next_seqence_number
-            result.push(item);
-            self.next_sequence_number.set_number(min_seq);
-            self.next_sequence_number.add_number(1);
         }
 
-        while self.buffer.len() > self.capacity
-            && let Some((min_seq, index)) = self.smallest_sequence_number_item_index()
-        {
-            tracing::warn!(
-                "sequencer buffer overflow, dump smallest sequence number item: {}",
-                min_seq
-            );
-
-            let item = self.buffer.remove(index).unwrap();
-            result.push(item);
-            self.next_sequence_number.set_number(min_seq);
-            self.next_sequence_number.add_number(1);
+        self.drain_contiguous(&mut result);
+        while self.packet_count() >= self.gap_hold_limit {
+            self.skip_next_gap_into(&mut result);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::RtpHeaderBuilder;
+    use tokio_util::bytes::Bytes;
+
+    fn pkt(seq: u16) -> RtpTrivialPacket {
+        let hdr = RtpHeaderBuilder::new()
+            .sequence_number(seq)
+            .timestamp(seq as u32 * 3000)
+            .build();
+        RtpTrivialPacket::new(hdr, Bytes::from_static(&[0xAA]))
+    }
+
+    #[test]
+    fn test_realtime_sequencer_zero_delay_and_wraparound_rtx_gap_fill() {
+        let mut seq = RtpTrivialSequencer::new_realtime(64);
+
+        // 1. In-order pass-through with zero initial buffering delay
+        seq.enqueue(pkt(65534)).unwrap();
+        let out = seq.try_dump();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].header.sequence_number, 65534);
+        assert_eq!(seq.pending_gap(), None);
+
+        // 2. Drop 65535 and 0; receive 1, 2, and duplicate 1
+        seq.enqueue(pkt(1)).unwrap();
+        seq.enqueue(pkt(2)).unwrap();
+        seq.enqueue(pkt(1)).unwrap();
+        assert!(seq.try_dump().is_empty());
+        assert_eq!(seq.pending_gap(), Some(65535));
+
+        // 3. RTX recovers 65535 -> drains 65535, head-of-line gap advances to 0
+        seq.enqueue(pkt(65535)).unwrap();
+        let out = seq.try_dump();
+        assert_eq!(
+            out.iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            vec![65535]
+        );
+        assert_eq!(seq.pending_gap(), Some(0));
+
+        // 4. RTX recovers 0 -> drains [0, 1, 2] contiguously across wraparound
+        seq.enqueue(pkt(0)).unwrap();
+        let out = seq.try_dump();
+        assert_eq!(
+            out.iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(seq.pending_gap(), None);
+    }
+
+    #[test]
+    fn test_mark_abandoned_and_initial_buffering_across_wraparound() {
+        let mut seq = RtpTrivialSequencer::new_realtime(64);
+        seq.enqueue(pkt(10)).unwrap();
+        assert_eq!(seq.try_dump().len(), 1);
+
+        // 11 and 13 missing; 12 and 14 arrive
+        seq.enqueue(pkt(12)).unwrap();
+        seq.enqueue(pkt(14)).unwrap();
+        assert!(seq.try_dump().is_empty());
+        assert_eq!(seq.pending_gap(), Some(11));
+
+        // Abandoning 11 releases 12 while keeping 14 waiting on 13
+        let out = seq.mark_abandoned(&[11]);
+        assert_eq!(
+            out.iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            vec![12]
+        );
+        assert_eq!(seq.pending_gap(), Some(13));
+
+        // Skipping next gap releases 14
+        let out = seq.skip_next_gap();
+        assert_eq!(
+            out.iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            vec![14]
+        );
+        assert_eq!(seq.pending_gap(), None);
+
+        // Initial buffering with out-of-order arrival across wraparound (0 arrives before 65535)
+        let mut buffered = RtpTrivialSequencer::new(32, 3);
+        buffered.enqueue(pkt(0)).unwrap();
+        assert!(buffered.try_dump().is_empty());
+        buffered.enqueue(pkt(65535)).unwrap();
+        assert!(buffered.try_dump().is_empty());
+        buffered.enqueue(pkt(1)).unwrap();
+        let out = buffered.try_dump();
+        assert_eq!(
+            out.iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            vec![65535, 0, 1]
+        );
     }
 }
