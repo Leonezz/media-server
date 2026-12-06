@@ -26,7 +26,9 @@ logs/
 *.log
 .DS_Store
 
+studio/node_modules
 studio/node_modules/
 studio/dist/
 studio/.vite/
+.worktrees/
 

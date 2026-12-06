@@ -1,6 +1,8 @@
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
 
 use serde::{Deserialize, Serialize};
+
+pub type DynamicCertHashesGetter = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct HttpServerConfig {
@@ -16,6 +18,15 @@ pub struct HttpServerConfig {
 pub struct ProtocolEndpointInfo {
     pub enabled: bool,
     pub port: u16,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct MoqEndpointInfo {
+    pub enabled: bool,
+    pub port: u16,
+    pub webtransport_path: String,
+    #[serde(default)]
+    pub cert_sha256_hashes: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -36,6 +47,8 @@ pub struct ServerProtocolsInfo {
     pub rtmp: ProtocolEndpointInfo,
     pub rtsp: ProtocolEndpointInfo,
     pub webrtc_udp: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub moq: MoqEndpointInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitoring: Option<MonitoringEndpointsInfo>,
 }
@@ -51,6 +64,7 @@ impl ServerProtocolsInfo {
             rtmp: ProtocolEndpointInfo::default(),
             rtsp: ProtocolEndpointInfo::default(),
             webrtc_udp: ProtocolEndpointInfo::default(),
+            moq: MoqEndpointInfo::default(),
             monitoring: None,
         }
     }

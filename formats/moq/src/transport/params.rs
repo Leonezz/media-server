@@ -1,0 +1,475 @@
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+
+use crate::{
+    errors::{MoqFormatError, MoqFormatResult},
+    primitives::{GroupId, Location, PublisherPriority, RequestId, SubscriberPriority},
+    transport::kvp::{RawKeyValuePair, RawParamValue, decode_counted_kvps, encode_counted_kvps},
+    varint::QuicVarInt,
+};
+
+/// Normative `AUTHORIZATION_TOKEN` alias mode (`draft-ietf-moq-transport` §9.2.1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthToken {
+    /// `DELETE` (`0x0`): Evict `alias` from peer token cache.
+    Delete { alias: u64 },
+    /// `REGISTER` (`0x1`): Register `(alias, token_type, token_value)` in peer token cache.
+    Register {
+        alias: u64,
+        token_type: u64,
+        token_value: Bytes,
+    },
+    /// `USE_ALIAS` (`0x2`): Reference a previously registered `alias`.
+    UseAlias { alias: u64 },
+    /// `USE_VALUE` (`0x3`): Inline one-off `(token_type, token_value)`.
+    UseValue { token_type: u64, token_value: Bytes },
+}
+
+impl AuthToken {
+    pub fn to_bytes(&self) -> MoqFormatResult<Bytes> {
+        let mut buf = BytesMut::with_capacity(32);
+        match self {
+            Self::Delete { alias } => {
+                QuicVarInt(0x0).write_buf(&mut buf)?;
+                QuicVarInt::new(*alias)?.write_buf(&mut buf)?;
+            }
+            Self::Register {
+                alias,
+                token_type,
+                token_value,
+            } => {
+                QuicVarInt(0x1).write_buf(&mut buf)?;
+                QuicVarInt::new(*alias)?.write_buf(&mut buf)?;
+                QuicVarInt::new(*token_type)?.write_buf(&mut buf)?;
+                buf.put_slice(token_value);
+            }
+            Self::UseAlias { alias } => {
+                QuicVarInt(0x2).write_buf(&mut buf)?;
+                QuicVarInt::new(*alias)?.write_buf(&mut buf)?;
+            }
+            Self::UseValue {
+                token_type,
+                token_value,
+            } => {
+                QuicVarInt(0x3).write_buf(&mut buf)?;
+                QuicVarInt::new(*token_type)?.write_buf(&mut buf)?;
+                buf.put_slice(token_value);
+            }
+        }
+        Ok(buf.freeze())
+    }
+
+    pub fn from_bytes(mut raw: Bytes) -> MoqFormatResult<Self> {
+        let alias_type = QuicVarInt::read_buf(&mut raw, "auth_token.alias_type")
+            .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias_type".to_owned()))?
+            .0;
+        match alias_type {
+            0x0 => {
+                let alias = QuicVarInt::read_buf(&mut raw, "auth_token.alias")
+                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?
+                    .0;
+                if raw.has_remaining() {
+                    return Err(MoqFormatError::MalformedAuthToken(
+                        "trailing bytes in DELETE token".to_owned(),
+                    ));
+                }
+                Ok(Self::Delete { alias })
+            }
+            0x1 => {
+                let alias = QuicVarInt::read_buf(&mut raw, "auth_token.alias")
+                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?
+                    .0;
+                let token_type = QuicVarInt::read_buf(&mut raw, "auth_token.token_type")
+                    .map_err(|_| {
+                        MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
+                    })?
+                    .0;
+                Ok(Self::Register {
+                    alias,
+                    token_type,
+                    token_value: raw,
+                })
+            }
+            0x2 => {
+                let alias = QuicVarInt::read_buf(&mut raw, "auth_token.alias")
+                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?
+                    .0;
+                if raw.has_remaining() {
+                    return Err(MoqFormatError::MalformedAuthToken(
+                        "trailing bytes in USE_ALIAS token".to_owned(),
+                    ));
+                }
+                Ok(Self::UseAlias { alias })
+            }
+            0x3 => {
+                let token_type = QuicVarInt::read_buf(&mut raw, "auth_token.token_type")
+                    .map_err(|_| {
+                        MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
+                    })?
+                    .0;
+                Ok(Self::UseValue {
+                    token_type,
+                    token_value: raw,
+                })
+            }
+            other => Err(MoqFormatError::MalformedAuthToken(format!(
+                "unknown alias_type {other:#x}"
+            ))),
+        }
+    }
+}
+
+/// Strongly-typed `SETUP` options (`draft-ietf-moq-transport` §9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupOption {
+    /// `0x01` (odd): URI path when negotiating over raw QUIC.
+    Path(String),
+    /// `0x02` (even): Initial maximum `RequestId` the peer is allowed to open.
+    MaxRequestId(RequestId),
+    /// `0x03` (odd): Session-level authorization token.
+    AuthorizationToken(AuthToken),
+    /// `0x04` (even): Maximum byte capacity of peer auth-token alias cache.
+    MaxAuthTokenCacheSize(u64),
+    /// `0x05` (odd): URI authority when negotiating over raw QUIC.
+    Authority(String),
+    /// `0x06` (even): Maximum in-flight `REQUEST_UPDATE` messages per request stream.
+    MaxRequestUpdates(u64),
+    /// `0x07` (odd): Human-readable implementation identifier string (e.g. `"yams/0.1.0"`).
+    MoqtImplementation(String),
+    /// Unrecognized extension option preserved verbatim.
+    Unknown(RawKeyValuePair),
+}
+
+impl SetupOption {
+    pub const KEY_PATH: u64 = 0x01;
+    pub const KEY_MAX_REQUEST_ID: u64 = 0x02;
+    pub const KEY_AUTHORIZATION_TOKEN: u64 = 0x03;
+    pub const KEY_MAX_AUTH_TOKEN_CACHE_SIZE: u64 = 0x04;
+    pub const KEY_AUTHORITY: u64 = 0x05;
+    pub const KEY_MAX_REQUEST_UPDATES: u64 = 0x06;
+    pub const KEY_MOQT_IMPLEMENTATION: u64 = 0x07;
+
+    pub fn to_raw(&self) -> MoqFormatResult<RawKeyValuePair> {
+        match self {
+            Self::Path(s) => {
+                RawKeyValuePair::odd(Self::KEY_PATH, Bytes::copy_from_slice(s.as_bytes()))
+            }
+            Self::MaxRequestId(id) => RawKeyValuePair::even(Self::KEY_MAX_REQUEST_ID, id.0),
+            Self::AuthorizationToken(tok) => {
+                RawKeyValuePair::odd(Self::KEY_AUTHORIZATION_TOKEN, tok.to_bytes()?)
+            }
+            Self::MaxAuthTokenCacheSize(sz) => {
+                RawKeyValuePair::even(Self::KEY_MAX_AUTH_TOKEN_CACHE_SIZE, *sz)
+            }
+            Self::Authority(s) => {
+                RawKeyValuePair::odd(Self::KEY_AUTHORITY, Bytes::copy_from_slice(s.as_bytes()))
+            }
+            Self::MaxRequestUpdates(v) => RawKeyValuePair::even(Self::KEY_MAX_REQUEST_UPDATES, *v),
+            Self::MoqtImplementation(s) => RawKeyValuePair::odd(
+                Self::KEY_MOQT_IMPLEMENTATION,
+                Bytes::copy_from_slice(s.as_bytes()),
+            ),
+            Self::Unknown(raw) => {
+                raw.validate()?;
+                Ok(raw.clone())
+            }
+        }
+    }
+
+    pub fn from_raw(raw: RawKeyValuePair) -> MoqFormatResult<Self> {
+        match (raw.key, raw.value) {
+            (Self::KEY_PATH, RawParamValue::Bytes(b)) => {
+                let s = String::from_utf8(b.to_vec())
+                    .map_err(|e| MoqFormatError::MalformedPath(e.to_string()))?;
+                if s.is_empty() || s.contains('\0') {
+                    return Err(MoqFormatError::MalformedPath(
+                        "empty or NUL-containing path".to_owned(),
+                    ));
+                }
+                Ok(Self::Path(s))
+            }
+            (Self::KEY_MAX_REQUEST_ID, RawParamValue::VarInt(v)) => {
+                Ok(Self::MaxRequestId(RequestId(v)))
+            }
+            (Self::KEY_AUTHORIZATION_TOKEN, RawParamValue::Bytes(b)) => {
+                Ok(Self::AuthorizationToken(AuthToken::from_bytes(b)?))
+            }
+            (Self::KEY_MAX_AUTH_TOKEN_CACHE_SIZE, RawParamValue::VarInt(v)) => {
+                Ok(Self::MaxAuthTokenCacheSize(v))
+            }
+            (Self::KEY_AUTHORITY, RawParamValue::Bytes(b)) => {
+                let s = String::from_utf8(b.to_vec())
+                    .map_err(|e| MoqFormatError::MalformedAuthority(e.to_string()))?;
+                if s.is_empty() || s.contains('\0') {
+                    return Err(MoqFormatError::MalformedAuthority(
+                        "empty or NUL-containing authority".to_owned(),
+                    ));
+                }
+                Ok(Self::Authority(s))
+            }
+            (Self::KEY_MAX_REQUEST_UPDATES, RawParamValue::VarInt(v)) => {
+                Ok(Self::MaxRequestUpdates(v))
+            }
+            (Self::KEY_MOQT_IMPLEMENTATION, RawParamValue::Bytes(b)) => {
+                let s = String::from_utf8(b.to_vec()).map_err(|source| {
+                    MoqFormatError::InvalidUtf8 {
+                        field: "moqt_implementation",
+                        source,
+                    }
+                })?;
+                Ok(Self::MoqtImplementation(s))
+            }
+            (key, value) => Ok(Self::Unknown(RawKeyValuePair { key, value })),
+        }
+    }
+
+    pub fn encode_list<B: BufMut>(opts: &[Self], buf: &mut B) -> MoqFormatResult<()> {
+        let mut raw = Vec::with_capacity(opts.len());
+        for opt in opts {
+            raw.push(opt.to_raw()?);
+        }
+        encode_counted_kvps(&raw, buf)
+    }
+
+    pub fn decode_list(buf: &mut Bytes) -> MoqFormatResult<Vec<Self>> {
+        let raw = decode_counted_kvps(buf, "setup_options")?;
+        raw.into_iter().map(Self::from_raw).collect()
+    }
+}
+
+/// Group delivery order preference (`draft-ietf-moq-transport`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GroupOrder {
+    /// `0x0`: Use publisher's default group order.
+    #[default]
+    Default,
+    /// `0x1`: Deliver older groups before newer groups (`group N` before `group N+1`).
+    Ascending,
+    /// `0x2`: Deliver newer groups before older groups (`group N+1` before `group N`).
+    Descending,
+}
+
+impl GroupOrder {
+    pub const fn to_wire(self) -> u64 {
+        match self {
+            Self::Default => 0x0,
+            Self::Ascending => 0x1,
+            Self::Descending => 0x2,
+        }
+    }
+
+    pub fn from_wire(v: u64) -> MoqFormatResult<Self> {
+        match v {
+            0x0 => Ok(Self::Default),
+            0x1 => Ok(Self::Ascending),
+            0x2 => Ok(Self::Descending),
+            other => Err(MoqFormatError::ProtocolViolation(format!(
+                "invalid group_order value {other:#x}"
+            ))),
+        }
+    }
+}
+
+/// Strongly-typed subscription filter (`SUBSCRIPTION_FILTER` parameter `0x21` or inline filter).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubscriptionFilter {
+    /// `0x1`: Start at Object 0 of the next Group produced.
+    NextGroupStart,
+    /// `0x2`: Start at the latest / next available Object of the current Group (or Group 0).
+    #[default]
+    LatestObject,
+    /// `0x3`: Start at an explicit `Location` and continue indefinitely.
+    AbsoluteStart { start: Location },
+    /// `0x4`: Deliver objects from `start` through the end of `end_group` (inclusive).
+    AbsoluteRange { start: Location, end_group: GroupId },
+}
+
+impl SubscriptionFilter {
+    pub const FILTER_NEXT_GROUP_START: u64 = 0x1;
+    pub const FILTER_LATEST_OBJECT: u64 = 0x2;
+    pub const FILTER_ABSOLUTE_START: u64 = 0x3;
+    pub const FILTER_ABSOLUTE_RANGE: u64 = 0x4;
+
+    pub fn write_buf<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
+        match self {
+            Self::NextGroupStart => QuicVarInt(Self::FILTER_NEXT_GROUP_START).write_buf(buf)?,
+            Self::LatestObject => QuicVarInt(Self::FILTER_LATEST_OBJECT).write_buf(buf)?,
+            Self::AbsoluteStart { start } => {
+                QuicVarInt(Self::FILTER_ABSOLUTE_START).write_buf(buf)?;
+                start.write_buf(buf)?;
+            }
+            Self::AbsoluteRange { start, end_group } => {
+                QuicVarInt(Self::FILTER_ABSOLUTE_RANGE).write_buf(buf)?;
+                start.write_buf(buf)?;
+                QuicVarInt::new(end_group.0)?.write_buf(buf)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_buf(buf: &mut Bytes) -> MoqFormatResult<Self> {
+        let kind = QuicVarInt::read_buf(buf, "subscription_filter.type")?.0;
+        match kind {
+            Self::FILTER_NEXT_GROUP_START => Ok(Self::NextGroupStart),
+            Self::FILTER_LATEST_OBJECT => Ok(Self::LatestObject),
+            Self::FILTER_ABSOLUTE_START => {
+                let start = Location::read_buf(buf, "subscription_filter.start")?;
+                Ok(Self::AbsoluteStart { start })
+            }
+            Self::FILTER_ABSOLUTE_RANGE => {
+                let start = Location::read_buf(buf, "subscription_filter.start")?;
+                let end_group =
+                    GroupId(QuicVarInt::read_buf(buf, "subscription_filter.end_group")?.0);
+                if end_group < start.group {
+                    return Err(MoqFormatError::ProtocolViolation(format!(
+                        "AbsoluteRange end_group {} < start.group {}",
+                        end_group.0, start.group.0
+                    )));
+                }
+                Ok(Self::AbsoluteRange { start, end_group })
+            }
+            other => Err(MoqFormatError::ProtocolViolation(format!(
+                "unknown subscription filter type {other:#x}"
+            ))),
+        }
+    }
+
+    pub fn to_bytes(&self) -> MoqFormatResult<Bytes> {
+        let mut buf = BytesMut::with_capacity(16);
+        self.write_buf(&mut buf)?;
+        Ok(buf.freeze())
+    }
+
+    pub fn from_bytes(mut raw: Bytes) -> MoqFormatResult<Self> {
+        let filter = Self::read_buf(&mut raw)?;
+        if raw.has_remaining() {
+            return Err(MoqFormatError::ProtocolViolation(
+                "trailing bytes in SUBSCRIPTION_FILTER parameter".to_owned(),
+            ));
+        }
+        Ok(filter)
+    }
+}
+
+/// Strongly-typed request/response message parameters (`draft-ietf-moq-transport` §9.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageParameter {
+    /// `0x02` (even): Per-object delivery timeout in milliseconds.
+    DeliveryTimeout(Duration),
+    /// `0x03` (odd): Request-scoped authorization token.
+    AuthorizationToken(AuthToken),
+    /// `0x04` (even): Maximum cache duration in milliseconds.
+    MaxCacheDuration(Duration),
+    /// `0x0E` (even): Publisher default priority (`0..=255`).
+    PublisherPriority(PublisherPriority),
+    /// `0x10` (even): Forward media immediately (`0` = false, `1` = true).
+    Forward(bool),
+    /// `0x20` (even): Subscriber priority (`0..=255`).
+    SubscriberPriority(SubscriberPriority),
+    /// `0x21` (odd): Structured `SubscriptionFilter`.
+    SubscriptionFilter(SubscriptionFilter),
+    /// `0x22` (even): `GroupOrder` preference.
+    GroupOrder(GroupOrder),
+    /// `0x32` (even): Request publisher to start a new group (keyframe request).
+    NewGroupRequest(u64),
+    /// Unrecognized extension parameter preserved verbatim.
+    Unknown(RawKeyValuePair),
+}
+
+impl MessageParameter {
+    pub const KEY_DELIVERY_TIMEOUT: u64 = 0x02;
+    pub const KEY_AUTHORIZATION_TOKEN: u64 = 0x03;
+    pub const KEY_MAX_CACHE_DURATION: u64 = 0x04;
+    pub const KEY_PUBLISHER_PRIORITY: u64 = 0x0E;
+    pub const KEY_FORWARD: u64 = 0x10;
+    pub const KEY_SUBSCRIBER_PRIORITY: u64 = 0x20;
+    pub const KEY_SUBSCRIPTION_FILTER: u64 = 0x21;
+    pub const KEY_GROUP_ORDER: u64 = 0x22;
+    pub const KEY_NEW_GROUP_REQUEST: u64 = 0x32;
+
+    pub fn to_raw(&self) -> MoqFormatResult<RawKeyValuePair> {
+        match self {
+            Self::DeliveryTimeout(d) => {
+                RawKeyValuePair::even(Self::KEY_DELIVERY_TIMEOUT, d.as_millis() as u64)
+            }
+            Self::AuthorizationToken(tok) => {
+                RawKeyValuePair::odd(Self::KEY_AUTHORIZATION_TOKEN, tok.to_bytes()?)
+            }
+            Self::MaxCacheDuration(d) => {
+                RawKeyValuePair::even(Self::KEY_MAX_CACHE_DURATION, d.as_millis() as u64)
+            }
+            Self::PublisherPriority(p) => {
+                RawKeyValuePair::even(Self::KEY_PUBLISHER_PRIORITY, u64::from(p.0))
+            }
+            Self::Forward(fwd) => RawKeyValuePair::even(Self::KEY_FORWARD, u64::from(*fwd)),
+            Self::SubscriberPriority(p) => {
+                RawKeyValuePair::even(Self::KEY_SUBSCRIBER_PRIORITY, u64::from(p.0))
+            }
+            Self::SubscriptionFilter(f) => {
+                RawKeyValuePair::odd(Self::KEY_SUBSCRIPTION_FILTER, f.to_bytes()?)
+            }
+            Self::GroupOrder(o) => RawKeyValuePair::even(Self::KEY_GROUP_ORDER, o.to_wire()),
+            Self::NewGroupRequest(v) => RawKeyValuePair::even(Self::KEY_NEW_GROUP_REQUEST, *v),
+            Self::Unknown(raw) => {
+                raw.validate()?;
+                Ok(raw.clone())
+            }
+        }
+    }
+
+    pub fn from_raw(raw: RawKeyValuePair) -> MoqFormatResult<Self> {
+        match (raw.key, raw.value) {
+            (Self::KEY_DELIVERY_TIMEOUT, RawParamValue::VarInt(ms)) => {
+                Ok(Self::DeliveryTimeout(Duration::from_millis(ms)))
+            }
+            (Self::KEY_AUTHORIZATION_TOKEN, RawParamValue::Bytes(b)) => {
+                Ok(Self::AuthorizationToken(AuthToken::from_bytes(b)?))
+            }
+            (Self::KEY_MAX_CACHE_DURATION, RawParamValue::VarInt(ms)) => {
+                Ok(Self::MaxCacheDuration(Duration::from_millis(ms)))
+            }
+            (Self::KEY_PUBLISHER_PRIORITY, RawParamValue::VarInt(p)) => {
+                let p8 = u8::try_from(p).map_err(|_| {
+                    MoqFormatError::ProtocolViolation(format!("publisher priority {p} > 255"))
+                })?;
+                Ok(Self::PublisherPriority(PublisherPriority(p8)))
+            }
+            (Self::KEY_FORWARD, RawParamValue::VarInt(v)) => match v {
+                0 => Ok(Self::Forward(false)),
+                1 => Ok(Self::Forward(true)),
+                other => Err(MoqFormatError::ProtocolViolation(format!(
+                    "invalid forward parameter {other} (must be 0 or 1)"
+                ))),
+            },
+            (Self::KEY_SUBSCRIBER_PRIORITY, RawParamValue::VarInt(p)) => {
+                let p8 = u8::try_from(p).map_err(|_| {
+                    MoqFormatError::ProtocolViolation(format!("subscriber priority {p} > 255"))
+                })?;
+                Ok(Self::SubscriberPriority(SubscriberPriority(p8)))
+            }
+            (Self::KEY_SUBSCRIPTION_FILTER, RawParamValue::Bytes(b)) => {
+                Ok(Self::SubscriptionFilter(SubscriptionFilter::from_bytes(b)?))
+            }
+            (Self::KEY_GROUP_ORDER, RawParamValue::VarInt(v)) => {
+                Ok(Self::GroupOrder(GroupOrder::from_wire(v)?))
+            }
+            (Self::KEY_NEW_GROUP_REQUEST, RawParamValue::VarInt(v)) => Ok(Self::NewGroupRequest(v)),
+            (key, value) => Ok(Self::Unknown(RawKeyValuePair { key, value })),
+        }
+    }
+
+    pub fn encode_list<B: BufMut>(params: &[Self], buf: &mut B) -> MoqFormatResult<()> {
+        let mut raw = Vec::with_capacity(params.len());
+        for p in params {
+            raw.push(p.to_raw()?);
+        }
+        encode_counted_kvps(&raw, buf)
+    }
+
+    pub fn decode_list(buf: &mut Bytes) -> MoqFormatResult<Vec<Self>> {
+        let raw = decode_counted_kvps(buf, "message_parameters")?;
+        raw.into_iter().map(Self::from_raw).collect()
+    }
+}

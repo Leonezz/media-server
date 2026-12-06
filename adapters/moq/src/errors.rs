@@ -1,0 +1,23 @@
+use std::io;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MoqAdapterError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("moq format error: {0}")]
+    Format(#[from] moq_formats::errors::MoqFormatError),
+    #[error("codec common error: {0}")]
+    CodecCommon(#[from] codec_common::errors::CodecCommonError),
+    #[error("h264 codec error: {0}")]
+    H264(#[from] codec_h264::errors::H264CodecError),
+    #[error("aac codec error: {0}")]
+    Aac(#[from] codec_aac::errors::AACCodecError),
+    #[error("unsupported or missing codec configuration: {0}")]
+    UnsupportedCodec(String),
+    #[error("unknown ingest track '{0}' (not declared in MSF catalog)")]
+    UnknownTrack(String),
+}
+
+pub type MoqAdapterResult<T> = Result<T, MoqAdapterError>;

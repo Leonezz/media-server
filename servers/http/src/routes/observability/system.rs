@@ -35,18 +35,22 @@ pub(crate) async fn serve_prometheus(State(ctx): State<HttpServerContext>) -> Re
 }
 
 #[derive(Serialize)]
-struct ServerInfoResponse<'a> {
+struct ServerInfoResponse {
     #[serde(flatten)]
-    protocols: &'a crate::config::ServerProtocolsInfo,
+    protocols: crate::config::ServerProtocolsInfo,
     capabilities: ObservabilityCapabilities,
 }
 
 /// `GET /rest/v1/server-info`
 pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> Response {
+    let mut protocols = ctx.protocols_info.clone();
+    if let Some(getter) = &ctx.moq_cert_hashes_getter {
+        protocols.moq.cert_sha256_hashes = getter();
+    }
     json_with_cors(
         StatusCode::OK,
         ServerInfoResponse {
-            protocols: &ctx.protocols_info,
+            protocols,
             capabilities: ctx.observability.capabilities(),
         },
     )

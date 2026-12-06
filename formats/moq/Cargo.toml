@@ -1,0 +1,18 @@
+[package]
+name = "moq-formats"
+description = "Strong-typed Zero-I/O wire formats for IETF MOQT, MSF Catalog, LOC Container, and H3 WebTransport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+base64 = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
+utils = { workspace = true }

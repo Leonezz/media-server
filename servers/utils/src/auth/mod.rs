@@ -12,6 +12,7 @@ pub enum AuthProtocol {
     Whip,
     Whep,
     WebRtcResource,
+    Moq,
     Stun,
     Turn,
     Other(String),

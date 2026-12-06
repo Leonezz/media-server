@@ -7,6 +7,7 @@ import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { useBrowserPublishStore } from './browser-publish-store';
 import { CliCommandsTab } from './CliCommandsTab';
+import { MoqPublishTab } from './MoqPublishTab';
 import { WhipPublishTab } from './WhipPublishTab';
 
 export { useBrowserPublishStore } from './browser-publish-store';
@@ -19,7 +20,7 @@ export function StreamDrawer() {
     <Sheet open={drawer.open} onOpenChange={(o) => !o && closeDrawer()}>
       <SheetContent
         title="推流 / 拉流"
-        subtitle="发起浏览器 WHIP 推流、WHEP/HTTP-FLV 拉流，或生成 FFmpeg / OBS 参数化接入指令"
+        subtitle="发起浏览器 WHIP / MoQ 推流、WHEP / MoQ / HTTP-FLV 拉流，或生成 FFmpeg / OBS 参数化接入指令"
       >
         <StreamLaunchPanel
           initialApp={drawer.app}
@@ -40,7 +41,7 @@ export function StreamLaunchPanel({
 }: {
   initialApp?: string;
   initialStream?: string;
-  initialMode?: 'whip' | 'play' | 'cli';
+  initialMode?: 'whip' | 'moq' | 'play' | 'cli';
   onDoneNavigate?: () => void;
 }) {
   const navigate = useNavigate();
@@ -53,10 +54,10 @@ export function StreamLaunchPanel({
 
   const [app, setApp] = useState(initialApp);
   const [stream, setStream] = useState(initialStream);
-  const [mode, setMode] = useState<'whip' | 'play' | 'cli'>(initialMode);
+  const [mode, setMode] = useState<'whip' | 'moq' | 'play' | 'cli'>(initialMode);
 
   // Browser Play options
-  const [playProto, setPlayProto] = useState<'whep' | 'httpflv'>('whep');
+  const [playProto, setPlayProto] = useState<'whep' | 'moq' | 'httpflv'>('whep');
   const [gopCnt, setGopCnt] = useState<number>(1);
   const [videoOnly, setVideoOnly] = useState(false);
   const [audioOnly, setAudioOnly] = useState(false);
@@ -151,10 +152,11 @@ export function StreamLaunchPanel({
           </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-1 p-1 rounded-md bg-zinc-950 border border-zinc-800">
+        <div className="grid grid-cols-4 gap-1 p-1 rounded-md bg-zinc-950 border border-zinc-800">
           {(
             [
               ['whip', 'WHIP 推流'],
+              ['moq', 'MoQ 推流'],
               ['play', '浏览器拉流'],
               ['cli', '命令行 / OBS'],
             ] as const
@@ -184,9 +186,20 @@ export function StreamLaunchPanel({
         />
       )}
 
+      {mode === 'moq' && (
+        <MoqPublishTab
+          app={app}
+          stream={stream}
+          httpBaseUrl={endpoints.httpBaseUrl}
+          webtransportUrl={endpoints.moqWebTransportUrl}
+          certHashPreview={endpoints.moqCertHashes[0]}
+          onOpenStream={handleNavigateStream}
+        />
+      )}
+
       {mode === 'play' && (
         <div className="p-4 space-y-3.5">
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-3 gap-2">
             <div
               onClick={() => setPlayProto('whep')}
               className={cn(
@@ -202,6 +215,24 @@ export function StreamLaunchPanel({
               </div>
               <p className="text-[11px] text-zinc-400 mt-1">
                 超低延迟播放，支持观察 NACK 重传与 PLI 恢复
+              </p>
+            </div>
+
+            <div
+              onClick={() => setPlayProto('moq')}
+              className={cn(
+                'p-3 rounded-lg border cursor-pointer',
+                playProto === 'moq'
+                  ? 'border-violet-500/60 bg-violet-500/10'
+                  : 'border-zinc-800 bg-zinc-950/60',
+              )}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-zinc-100">MoQ (QUIC)</span>
+                <span className="text-[10px] mono-num text-violet-300">WT/H3</span>
+              </div>
+              <p className="text-[11px] text-zinc-400 mt-1">
+                IETF MOQT + MSF + LOC，GOP 独立流分发不队头阻塞
               </p>
             </div>
 
@@ -280,7 +311,9 @@ export function StreamLaunchPanel({
             <div className="p-2 rounded bg-zinc-900/90 border border-zinc-800 text-[11px] mono-num text-sky-300 truncate">
               {playProto === 'whep'
                 ? `POST ${endpoints.httpBaseUrl}/webrtc/v1/whep/${app}/${stream}`
-                : `GET ${flvPreviewUrl}`}
+                : playProto === 'moq'
+                  ? `WT ${endpoints.moqWebTransportUrl}/${app}/${stream}`
+                  : `GET ${flvPreviewUrl}`}
             </div>
           </div>
 

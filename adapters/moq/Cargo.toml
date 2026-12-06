@@ -1,0 +1,25 @@
+[package]
+name = "moq-adapter"
+description = "Sans-I/O media frame remuxing engines bridging StreamCenter MediaFrame and MOQT/MSF/LOC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+base64 = { workspace = true }
+bitstream-io = { workspace = true }
+thiserror = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
+tracing = { workspace = true }
+
+codec-aac = { workspace = true }
+codec-bitstream = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+moq-formats = { workspace = true }
+stream-center = { workspace = true }
+utils = { workspace = true }

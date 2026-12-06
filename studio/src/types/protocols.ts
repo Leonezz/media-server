@@ -422,3 +422,57 @@ export interface StunServerSnapshot {
   dropped_malformed: number;
   dropped_non_request: number;
 }
+
+// ============================================================================
+// Media over QUIC (`kind = "moq_session"`)
+// ============================================================================
+export type MoqUnderlayKind = 'webtransport' | 'raw_quic';
+export type MoqSessionRole = 'connecting' | 'publish' | 'play' | 'bidirectional';
+
+export interface MoqTransportSnapshot {
+  underlay: MoqUnderlayKind;
+  alpn: string;
+  negotiated_version: string;
+  peer_addr: string;
+  path?: string;
+  peer_implementation?: string;
+  rtt_ms: number;
+  cwnd_bytes: number;
+  lost_packets: number;
+  sent_packets: number;
+  congestion_events: number;
+  udp_rx_bytes: number;
+  udp_tx_bytes: number;
+}
+
+export interface MoqControlSnapshot {
+  setup_completed: boolean;
+  setup_ms?: number;
+  requests_rx: number;
+  requests_tx: number;
+  active_subscriptions: number;
+  active_publications: number;
+  announced_namespaces: string[];
+  groups_reset_dropped: number;
+}
+
+export interface MoqTrackSnapshot {
+  name: string;
+  direction: 'inbound' | 'outbound' | string;
+  alias: number;
+  codec?: string;
+  groups_total: number;
+  objects_total: number;
+  bytes_total: number;
+}
+
+export interface MoqSessionSnapshot {
+  role: MoqSessionRole;
+  stream_id?: string;
+  transport: MoqTransportSnapshot;
+  control: MoqControlSnapshot;
+  bitrate_kbps: number;
+  pipeline_latency: LatencyStats;
+  delivery_stall: StallStats;
+  tracks: MoqTrackSnapshot[];
+}

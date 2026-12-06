@@ -1,6 +1,7 @@
 import type React from 'react';
 import type {
   HttpFlvSessionSnapshot,
+  MoqSessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
   RtspSessionSnapshot,
@@ -13,6 +14,7 @@ import type {
 import { StreamCenterInspector } from './streamcenter';
 import {
   HttpFlvSessionInspector,
+  MoqSessionInspector,
   RtmpSessionInspector,
   RtspSessionInspector,
   StunServerInspector,
@@ -39,6 +41,11 @@ const REGISTRY: Record<string, DomainModuleDescriptor> = {
     renderInspector: (rep: NodeReport<WebRtcSessionSnapshot>) => (
       <WebRtcSessionInspector report={rep} />
     ),
+  },
+  moq_session: {
+    kind: 'moq_session',
+    label: 'MoQ',
+    renderInspector: (rep: NodeReport<MoqSessionSnapshot>) => <MoqSessionInspector report={rep} />,
   },
   rtsp_session: {
     kind: 'rtsp_session',

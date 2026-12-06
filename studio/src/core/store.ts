@@ -48,7 +48,7 @@ export interface DrawerContext {
   open: boolean;
   app: string;
   stream: string;
-  initialMode: 'whip' | 'play' | 'cli';
+  initialMode: 'whip' | 'moq' | 'play' | 'cli';
 }
 
 export interface StudioState {
@@ -77,7 +77,7 @@ export interface StudioState {
   activePlayerRequest: {
     app: string;
     stream: string;
-    protocol: 'whep' | 'httpflv';
+    protocol: 'whep' | 'moq' | 'httpflv';
     backtrackGopCnt: number;
     videoOnly: boolean;
     audioOnly: boolean;
@@ -105,7 +105,7 @@ export interface StudioState {
   requestStreamPlay: (req: {
     app: string;
     stream: string;
-    protocol: 'whep' | 'httpflv';
+    protocol: 'whep' | 'moq' | 'httpflv';
     backtrackGopCnt?: number;
     videoOnly?: boolean;
     audioOnly?: boolean;

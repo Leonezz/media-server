@@ -34,9 +34,11 @@ export function StreamPlayer({
   const [showHud, setShowHud] = useState(true);
   const [muted, setMuted] = useState(true);
   const [whepNonce, setWhepNonce] = useState(0);
+  const [moqNonce, setMoqNonce] = useState(0);
   const [flvNonce, setFlvNonce] = useState(0);
   const [statusMap, setStatusMap] = useState<Record<PlayProto, ViewportSnapshot | null>>({
     whep: null,
+    moq: null,
     httpflv: null,
   });
   const lastHandledNonceRef = useRef(0);
@@ -61,6 +63,8 @@ export function StreamPlayer({
       setCollapsed(false);
       if (activePlayerRequest.protocol === 'httpflv') {
         setFlvNonce(activePlayerRequest.nonce);
+      } else if (activePlayerRequest.protocol === 'moq') {
+        setMoqNonce(activePlayerRequest.nonce);
       } else {
         setWhepNonce(activePlayerRequest.nonce);
       }
@@ -71,13 +75,19 @@ export function StreamPlayer({
     setStatusMap((prev) => ({ ...prev, [proto]: s }));
   }, []);
 
-  const anyPlaying = Boolean(statusMap.whep?.playing || statusMap.httpflv?.playing);
+  const anyPlaying = Boolean(
+    statusMap.whep?.playing || statusMap.moq?.playing || statusMap.httpflv?.playing,
+  );
   const whepPlaying = Boolean(statusMap.whep?.playing);
+  const moqPlaying = Boolean(statusMap.moq?.playing);
 
   const collapsedSummary = useMemo(() => {
     const parts: string[] = [];
     if (statusMap.whep?.playing) {
       parts.push(`WHEP ${statusMap.whep.resLabel} @ ${statusMap.whep.renderFps.toFixed(1)}fps`);
+    }
+    if (statusMap.moq?.playing) {
+      parts.push(`MoQ ${statusMap.moq.resLabel} @ ${statusMap.moq.renderFps.toFixed(1)}fps`);
     }
     if (statusMap.httpflv?.playing) {
       parts.push(`FLV ${statusMap.httpflv.resLabel} @ ${statusMap.httpflv.renderFps.toFixed(1)}fps`);
@@ -107,7 +117,7 @@ export function StreamPlayer({
           <div className="flex items-center gap-2">
             <span className="font-semibold text-zinc-200">画面预览</span>
             <span className="text-[11px] text-zinc-500">
-              WHEP + HTTP-FLV 同框对比 · 切换页面保持后台不断流
+              WHEP + MoQ + HTTP-FLV 同框对比 · 切换页面保持后台不断流
             </span>
           </div>
 
@@ -165,7 +175,7 @@ export function StreamPlayer({
             </div>
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <PlayerViewport
               httpBaseUrl={endpoints.httpBaseUrl}
               app={app}
@@ -181,11 +191,22 @@ export function StreamPlayer({
               httpBaseUrl={endpoints.httpBaseUrl}
               app={app}
               stream={stream}
+              protocol="moq"
+              backtrackGopCnt={1}
+              showHud={showHud}
+              muted={whepPlaying ? true : muted}
+              autoStartNonce={moqNonce}
+              onStateChange={handleViewportState}
+            />
+            <PlayerViewport
+              httpBaseUrl={endpoints.httpBaseUrl}
+              app={app}
+              stream={stream}
               protocol="httpflv"
               backtrackGopCnt={activePlayerRequest?.backtrackGopCnt ?? 1}
               forceFlvVideoOnly={Boolean(activePlayerRequest?.videoOnly || isOpusAudio)}
               showHud={showHud}
-              muted={whepPlaying ? true : muted}
+              muted={whepPlaying || moqPlaying ? true : muted}
               autoStartNonce={flvNonce}
               onStateChange={handleViewportState}
             />

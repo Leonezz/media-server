@@ -5,6 +5,13 @@ export interface ProtocolEndpointInfo {
   port: number;
 }
 
+export interface MoqEndpointInfo {
+  enabled: boolean;
+  port: number;
+  webtransport_path: string;
+  cert_sha256_hashes: string[];
+}
+
 export interface ObservabilityCapabilities {
   prometheus: boolean;
   cpu_stats: boolean;
@@ -28,6 +35,7 @@ export interface ServerProtocolsInfo {
   rtmp: ProtocolEndpointInfo;
   rtsp: ProtocolEndpointInfo;
   webrtc_udp: ProtocolEndpointInfo;
+  moq?: MoqEndpointInfo;
   capabilities?: ObservabilityCapabilities;
   monitoring?: MonitoringEndpointsInfo;
 }

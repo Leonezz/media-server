@@ -1,0 +1,38 @@
+[package]
+name = "moq-server"
+description = "Media over QUIC (MOQT + MSF + LOC) server with Sans-I/O QUIC/WebTransport/MOQT engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+arc-swap = { workspace = true }
+base64 = { workspace = true }
+metrics = { workspace = true }
+p256 = { workspace = true }
+quinn-proto = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true, features = ["codec"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+codec-common = { workspace = true }
+moq-adapter = { workspace = true }
+moq-formats = { workspace = true }
+observability = { workspace = true }
+server-utils = { workspace = true }
+stream-center = { workspace = true }
+utils = { workspace = true }

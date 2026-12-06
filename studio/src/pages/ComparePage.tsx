@@ -6,9 +6,11 @@ import { useBrowserPublishStore } from '@/components/drawer/StreamDrawer';
 import { resolveEndpoints } from '@/core/api-client';
 import {
   startHttpFlvPlay,
+  startMoqPlay,
   startWhepPlay,
-   startWhipPublish,
+  startWhipPublish,
   type HttpFlvPlayerHandle,
+  type MoqPlayerHandle,
   type WhepPlayerHandle,
 } from '@/core/media-clients';
 import { useStudioStore } from '@/core/store';
@@ -16,10 +18,11 @@ import { createSyntheticTestSource } from '@/core/test-source';
 import { cn, formatKbps } from '@/lib/utils';
 import type {
   HttpFlvSessionSnapshot,
+  MoqSessionSnapshot,
   WebRtcSessionSnapshot,
 } from '@/types/observability';
 
-type SlotProto = 'whep' | 'flv_gop1' | 'flv_gop0';
+type SlotProto = 'whep' | 'moq' | 'flv_gop1' | 'flv_gop0';
 
 interface CompareSlotCardProps {
   slotLabel: string;
@@ -52,12 +55,18 @@ function CompareSlotCard({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const freezeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const whepRef = useRef<WhepPlayerHandle | null>(null);
+  const moqRef = useRef<MoqPlayerHandle | null>(null);
   const flvRef = useRef<HttpFlvPlayerHandle | null>(null);
 
   const stopSlot = useCallback(async () => {
     if (whepRef.current) {
       const h = whepRef.current;
       whepRef.current = null;
+      await h.stop();
+    }
+    if (moqRef.current) {
+      const h = moqRef.current;
+      moqRef.current = null;
       await h.stop();
     }
     if (flvRef.current) {
@@ -99,6 +108,15 @@ function CompareSlotCard({
           }
           whepRef.current = h;
           setSessionId(h.sessionId);
+          vEl.srcObject = h.stream;
+          await vEl.play().catch(() => {});
+        } else if (proto === 'moq') {
+          const h = await startMoqPlay({ httpBaseUrl, app, stream });
+          if (cancelledRef?.current) {
+            await h.stop();
+            return;
+          }
+          moqRef.current = h;
           vEl.srcObject = h.stream;
           await vEl.play().catch(() => {});
         } else {
@@ -193,6 +211,21 @@ function CompareSlotCard({
           kbps: snap.media.tx_bitrate_kbps,
         };
       }
+    } else if (proto === 'moq') {
+      const node = sessions.find(
+        (n) =>
+          n.meta.kind === 'moq_session' &&
+          n.lifecycle.state === 'active' &&
+          (n.snapshot as MoqSessionSnapshot).stream_id === streamKey &&
+          (n.snapshot as MoqSessionSnapshot).role !== 'publish',
+      );
+      const snap = node?.snapshot as MoqSessionSnapshot | undefined;
+      if (snap) {
+        return {
+          p95Ms: snap.pipeline_latency.p95_ms,
+          kbps: snap.bitrate_kbps,
+        };
+      }
     } else {
       const node = sessions.find(
         (n) =>
@@ -222,6 +255,7 @@ function CompareSlotCard({
             className="h-7 px-2 rounded bg-zinc-900 border border-zinc-800 text-xs text-zinc-100 mono-num"
           >
             <option value="whep">WebRTC WHEP (UDP)</option>
+            <option value="moq">MoQ (WebTransport / QUIC)</option>
             <option value="flv_gop1">HTTP-FLV (GOP=1 秒开)</option>
             <option value="flv_gop0">HTTP-FLV (GOP=0 等关键帧)</option>
           </select>

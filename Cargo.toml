@@ -95,6 +95,9 @@ schemars = "0.8"
 libc = "0.2"
 pprof = { version = "0.14", default-features = false, features = ["flamegraph"] }
 fxprof-processed-profile = "0.8"
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
 
 observability = { path = "observability" }
 
@@ -108,6 +111,7 @@ debug-tools = { path = "debug_tools" }
 amf-formats = { path = "formats/amf" }
 flv-formats = { path = "formats/flv" }
 iana-formats = { path = "formats/iana" }
+moq-formats = { path = "formats/moq" }
 rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp" }
 rtsp-formats = { path = "formats/rtsp" }
@@ -117,6 +121,7 @@ turn-formats = { path = "formats/turn" }
 webrtc-formats = { path = "formats/webrtc" }
 
 http-server = { path = "servers/http" }
+moq-server = { path = "servers/moq" }
 rtmp-server = { path = "servers/rtmp" }
 rtp-session = { path = "servers/rtp" }
 rtsp-server = { path = "servers/rtsp" }
@@ -131,6 +136,7 @@ utils = { path = "utils" }
 
 stream-center = { path = "streamcenter" }
 flv-adapter = { path = "adapters/flv" }
+moq-adapter = { path = "adapters/moq" }
 rtp-adapter = { path = "adapters/rtp" }
 yam_server = { path = "yam_server" }
 stun_client = { path = "stun_client" }

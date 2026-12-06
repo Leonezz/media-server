@@ -159,6 +159,76 @@ impl WebRtcServer {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[allow(unused)]
+pub(crate) struct MoqServer {
+    #[serde(default)]
+    pub(crate) enable: bool,
+    #[serde(default = "default_moq_address")]
+    pub(crate) address: IpAddr,
+    #[serde(default = "default_moq_port")]
+    pub(crate) port: u16,
+    #[serde(default = "default_moq_webtransport_path")]
+    pub(crate) webtransport_path: String,
+    #[serde(default)]
+    pub(crate) cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) key_path: Option<PathBuf>,
+    #[serde(default = "default_moq_max_sessions")]
+    pub(crate) max_concurrent_sessions: usize,
+    #[serde(default = "default_moq_max_pending_video_groups")]
+    pub(crate) max_pending_video_groups: usize,
+    #[serde(default = "default_moq_setup_timeout_ms")]
+    pub(crate) setup_timeout_ms: u64,
+    #[serde(default = "default_moq_idle_timeout_ms")]
+    pub(crate) idle_timeout_ms: u64,
+}
+
+fn default_moq_address() -> IpAddr {
+    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+}
+
+fn default_moq_port() -> u16 {
+    4443
+}
+
+fn default_moq_webtransport_path() -> String {
+    "/moq".to_owned()
+}
+
+fn default_moq_max_sessions() -> usize {
+    2048
+}
+
+fn default_moq_max_pending_video_groups() -> usize {
+    2
+}
+
+fn default_moq_setup_timeout_ms() -> u64 {
+    5_000
+}
+
+fn default_moq_idle_timeout_ms() -> u64 {
+    30_000
+}
+
+impl Default for MoqServer {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            address: default_moq_address(),
+            port: default_moq_port(),
+            webtransport_path: default_moq_webtransport_path(),
+            cert_path: None,
+            key_path: None,
+            max_concurrent_sessions: default_moq_max_sessions(),
+            max_pending_video_groups: default_moq_max_pending_video_groups(),
+            setup_timeout_ms: default_moq_setup_timeout_ms(),
+            idle_timeout_ms: default_moq_idle_timeout_ms(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ObservabilitySection {
     #[serde(default = "default_otlp_enable")]
@@ -230,6 +300,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub(crate) webrtc_server: WebRtcServer,
     #[serde(default)]
+    pub(crate) moq_server: MoqServer,
+    #[serde(default)]
     pub observability: ObservabilitySection,
 }
 
@@ -293,6 +365,18 @@ impl AppConfig {
         }
         if let Some(servers) = cli_args.webrtc_ice_servers {
             self.webrtc_server.ice_servers = servers;
+        }
+        if let Some(enable) = cli_args.moq_enable {
+            self.moq_server.enable = enable;
+        }
+        if let Some(port) = cli_args.moq_port {
+            self.moq_server.port = port;
+        }
+        if let Some(cert_path) = cli_args.moq_cert_path {
+            self.moq_server.cert_path = Some(cert_path);
+        }
+        if let Some(key_path) = cli_args.moq_key_path {
+            self.moq_server.key_path = Some(key_path);
         }
 
         if let Some(enable) = cli_args.otlp_enable {
@@ -366,6 +450,7 @@ mod tests {
                 port: 8554,
             },
             webrtc_server: WebRtcServer::default(),
+            moq_server: MoqServer::default(),
             observability: ObservabilitySection::default(),
         };
 

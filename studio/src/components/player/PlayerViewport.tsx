@@ -91,7 +91,8 @@ export function PlayerViewport({
 
   const vuPctL = Math.max(0, Math.min(100, ((snap.vu[0] + 60) / 60) * 100));
   const vuPctR = Math.max(0, Math.min(100, ((snap.vu[1] + 60) / 60) * 100));
-  const protoTitle = protocol === 'whep' ? 'WHEP' : 'HTTP-FLV';
+  const protoTitle =
+    protocol === 'whep' ? 'WHEP' : protocol === 'moq' ? 'MoQ (WT)' : 'HTTP-FLV';
 
   return (
     <div className="space-y-1.5 min-w-0">
@@ -116,7 +117,15 @@ export function PlayerViewport({
                     : 'bg-zinc-600',
               )}
             />
-            <span className={protocol === 'whep' ? 'text-sky-300' : 'text-teal-300'}>
+            <span
+              className={
+                protocol === 'whep'
+                  ? 'text-sky-300'
+                  : protocol === 'moq'
+                    ? 'text-violet-300'
+                    : 'text-teal-300'
+              }
+            >
               {protoTitle}
             </span>
           </div>
