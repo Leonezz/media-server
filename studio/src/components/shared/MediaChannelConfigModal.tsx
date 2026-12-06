@@ -8,8 +8,10 @@ import type {
   RtmpSessionSnapshot,
   RtspSessionSnapshot,
   StreamSnapshot,
+  StunServerSnapshot,
   SubscriberEndpointSnapshot,
   TurnAllocationSnapshot,
+  TurnClientSnapshot,
   WebRtcSessionSnapshot,
 } from '@/types/observability';
 
@@ -259,8 +261,19 @@ export function MediaChannelConfigModal({
           value: `${w.role} · ${w.stream_id} · ETag="${w.signaling.etag}"`,
         },
         {
-          label: 'ICE-Lite 凭据与地址',
-          value: `对端 ${w.ice.peer_addr ?? '未绑定'} · ufrag ${w.ice.remote_ufrag} → ${w.ice.local_ufrag} · 绑定耗时 ${w.ice.bind_latency_ms !== undefined ? `${w.ice.bind_latency_ms.toFixed(1)}ms` : '-'}`,
+          label: `ICE 状态 (${w.ice.mode === 'full' ? 'Full ICE' : 'ICE-Lite'})`,
+          value: `mode=${w.ice.mode ?? 'lite'} · role=${w.ice.role ?? 'controlled'} · state=${w.ice.state ?? '-'} · transport=${w.ice.selected_transport ?? 'udp'}${w.ice.selected_pair_types ? ` (${w.ice.selected_pair_types}${w.ice.nominated ? ' ★' : ''})` : ''}`,
+          highlight:
+            w.ice.state === 'failed' || w.ice.state === 'disconnected'
+              ? 'err'
+              : w.ice.peer_addr
+                ? 'ok'
+                : 'warn',
+        },
+        {
+          label: 'ICE 凭据、保活与重启统计',
+          value: `对端 ${w.ice.peer_addr ?? '未绑定'} · ufrag ${w.ice.remote_ufrag} → ${w.ice.local_ufrag} · 绑定 ${w.ice.bind_latency_ms !== undefined ? `${w.ice.bind_latency_ms.toFixed(1)}ms` : '-'} · 保活 ${w.ice.consent_age_ms !== undefined ? `${(w.ice.consent_age_ms / 1000).toFixed(1)}s` : '-'} · 重启 ${w.ice.restart_count ?? 0} 次 · TCP丢包 ${w.ice.tcp_tx_dropped ?? 0}`,
+          fullWidth: true,
         },
         {
           label: '服务端候选地址 (Candidate IPs)',
@@ -373,6 +386,36 @@ export function MediaChannelConfigModal({
       channelItems.push(
         { label: '五元组 → Relay 地址', value: `${t.five_tuple} → ${t.relayed_addr}`, fullWidth: true },
         { label: '认证用户名 / 剩余租期', value: `${t.username || '-'} · 剩余 ${Math.round(t.lifetime_remaining_s)} s` },
+      );
+      break;
+    }
+    case 'turn_client': {
+      const tc = report.snapshot as TurnClientSnapshot;
+      channelItems.push(
+        {
+          label: 'TURN Server → Relay 地址',
+          value: `${tc.server_addr} → Relay ${tc.relayed_addr ?? '分配中'}${tc.mapped_addr ? ` (Mapped ${tc.mapped_addr})` : ''}`,
+          fullWidth: true,
+        },
+        {
+          label: '状态 / 用户 / 剩余租期',
+          value: `state=${tc.state} · user=${tc.username || '-'} · TTL=${Math.round(tc.lifetime_remaining_s)}s · 已绑定通道=${tc.bound_channels.length}`,
+        },
+      );
+      break;
+    }
+    case 'stun_server': {
+      const st = report.snapshot as StunServerSnapshot;
+      channelItems.push(
+        {
+          label: 'STUN 监听地址与传输协议',
+          value: `${st.transport.toUpperCase()}://${st.listen_addr}`,
+        },
+        {
+          label: 'Binding 成功与错误统计',
+          value: `OK=${st.binding_ok} · 400=${st.err_400} · 401=${st.err_401} · 403=${st.err_403 ?? 0} · 420=${st.err_420} · 438=${st.err_438}`,
+          fullWidth: true,
+        },
       );
       break;
     }

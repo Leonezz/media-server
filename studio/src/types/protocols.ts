@@ -67,14 +67,42 @@ export interface WebRtcSignalingSnapshot {
   candidate_ips: string[];
 }
 
+export interface ChecklistPairSummary {
+  local: string;
+  remote: string;
+  local_type: string;
+  remote_type: string;
+  state: 'waiting' | 'in_progress' | 'succeeded' | 'failed' | string;
+  nominated: boolean;
+}
+
+export interface ChecklistSnapshot {
+  waiting: number;
+  in_progress: number;
+  succeeded: number;
+  failed: number;
+  pairs: ChecklistPairSummary[];
+}
+
 export interface IceLiteSnapshot {
+  mode?: 'lite' | 'full' | string;
+  role?: 'controlling' | 'controlled' | string;
+  state?: 'new' | 'checking' | 'connected' | 'completed' | 'disconnected' | 'failed' | string;
   local_ufrag: string;
   remote_ufrag: string;
   peer_addr?: string;
+  selected_transport?: 'udp' | 'tcp' | 'turn_relay' | string;
+  selected_pair_types?: string;
+  nominated?: boolean;
   stun_rx: number;
   stun_tx: number;
   auth_fail: number;
+  restart_count?: number;
+  tcp_tx_dropped?: number;
   bind_latency_ms?: number;
+  consent_age_ms?: number;
+  stun_rtt?: LatencyStats;
+  checklist?: ChecklistSnapshot;
 }
 
 export type DtlsStageSnapshot =
@@ -320,4 +348,43 @@ export interface TurnAllocationSnapshot {
   peer_to_client_kbps: number;
   peer_to_client_total_bytes: number;
   dropped_unauthorized_peer: number;
+}
+
+// ============================================================================
+// TURN Client (`kind = "turn_client"`)
+// ============================================================================
+export interface TurnClientSnapshot {
+  server_addr: string;
+  username: string;
+  state: 'idle' | 'allocating' | 'active' | 'refreshing' | 'deallocating' | 'closed' | 'failed' | string;
+  relayed_addr?: string;
+  mapped_addr?: string;
+  lifetime_remaining_s: number;
+  stun_rtt: LatencyStats;
+  tx_kbps: number;
+  rx_kbps: number;
+  tx_total_bytes: number;
+  rx_total_bytes: number;
+  bound_channels: TurnChannelBindingSnapshot[];
+}
+
+// ============================================================================
+// STUN Server (`kind = "stun_server"`)
+// ============================================================================
+export interface StunServerSnapshot {
+  listen_addr: string;
+  transport: 'udp' | 'tcp' | string;
+  rx_kbps: number;
+  tx_kbps: number;
+  rx_total_bytes: number;
+  tx_total_bytes: number;
+  binding_ok: number;
+  err_400: number;
+  err_401: number;
+  err_403?: number;
+  err_420: number;
+  err_438: number;
+  dropped_bad_fingerprint: number;
+  dropped_malformed: number;
+  dropped_non_request: number;
 }

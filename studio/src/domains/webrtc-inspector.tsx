@@ -62,23 +62,69 @@ export function WebRtcSessionInspector({
         </div>
 
         <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-1">
-          <div
-            className={cn(
-              'font-sans font-semibold',
-              s.ice.peer_addr ? 'text-emerald-400' : 'text-amber-300',
-            )}
-          >
-            2. ICE-Lite
+          <div className="flex items-center justify-between gap-1.5">
+            <span
+              className={cn(
+                'font-sans font-semibold',
+                s.ice.state === 'failed' || s.ice.state === 'disconnected'
+                  ? 'text-rose-400'
+                  : s.ice.peer_addr
+                    ? 'text-emerald-400'
+                    : 'text-amber-300',
+              )}
+            >
+              2. {s.ice.mode === 'full' ? 'Full ICE' : 'ICE-Lite'}
+              {s.ice.state ? ` (${s.ice.state})` : ''}
+            </span>
+            <div className="flex items-center gap-1">
+              {s.ice.selected_transport && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] border bg-sky-500/15 text-sky-300 border-sky-500/30 uppercase">
+                  {s.ice.selected_transport === 'turn_relay' ? 'TURN' : s.ice.selected_transport}
+                </span>
+              )}
+              {s.ice.role && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] border bg-zinc-900 text-zinc-300 border-zinc-700">
+                  {s.ice.role === 'controlling' ? 'Ctrl' : 'Ctld'}
+                </span>
+              )}
+            </div>
           </div>
-          <div className="text-zinc-200">
-            {s.ice.peer_addr ?? '等待 STUN Binding'}{' '}
+          <div className="text-zinc-200 truncate" title={s.ice.peer_addr}>
+            {s.ice.peer_addr ?? '等待 STUN 连通性校验'}{' '}
             {s.ice.bind_latency_ms !== undefined ? `(${s.ice.bind_latency_ms.toFixed(1)} ms)` : ''}
+            {s.ice.selected_pair_types ? ` · ${s.ice.selected_pair_types}` : ''}
+            {s.ice.nominated ? ' ★' : ''}
           </div>
-          <div className="text-[11px] text-zinc-400">
-            STUN 收/发: {s.ice.stun_rx}/{s.ice.stun_tx} ·{' '}
+          <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-x-1.5">
+            <span>
+              STUN 收/发: {s.ice.stun_rx}/{s.ice.stun_tx}
+            </span>
+            <span>·</span>
             <span className={s.ice.auth_fail > 0 ? 'text-rose-400 font-semibold' : ''}>
               鉴权失败: {s.ice.auth_fail}
             </span>
+            {s.ice.consent_age_ms !== undefined && (
+              <>
+                <span>·</span>
+                <span className={s.ice.consent_age_ms > 15_000 ? 'text-amber-300' : ''}>
+                  保活 {(s.ice.consent_age_ms / 1000).toFixed(1)}s
+                </span>
+              </>
+            )}
+            {(s.ice.restart_count ?? 0) > 0 && (
+              <>
+                <span>·</span>
+                <span className="text-sky-300">重启 ×{s.ice.restart_count}</span>
+              </>
+            )}
+            {(s.ice.tcp_tx_dropped ?? 0) > 0 && (
+              <>
+                <span>·</span>
+                <span className="text-amber-300 font-semibold">
+                  TCP丢包 {s.ice.tcp_tx_dropped}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -129,6 +175,92 @@ export function WebRtcSessionInspector({
           )}
         </div>
       </div>
+
+      {/* 1.5 Full-ICE Candidate Checklist & STUN RTT */}
+      {(s.ice.checklist || (s.ice.stun_rtt && s.ice.stun_rtt.count > 0)) && (
+        <div className="space-y-2.5 mono-num">
+          {s.ice.stun_rtt && s.ice.stun_rtt.count > 0 && (
+            <LatencyCard
+              title="ICE STUN 连通性探测 RTT (stun_rtt)"
+              stats={s.ice.stun_rtt}
+              warnMs={80}
+              dangerMs={250}
+            />
+          )}
+          {s.ice.checklist && (
+            <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-sans font-semibold text-zinc-200">
+                  Full-ICE 候选对检查表 (Checklist · {s.ice.checklist.pairs.length} pairs)
+                </span>
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="text-emerald-400">成功 {s.ice.checklist.succeeded}</span>
+                  <span className="text-sky-300">进行中 {s.ice.checklist.in_progress}</span>
+                  <span className="text-zinc-400">等待 {s.ice.checklist.waiting}</span>
+                  <span
+                    className={
+                      s.ice.checklist.failed > 0 ? 'text-rose-400' : 'text-zinc-500'
+                    }
+                  >
+                    失败 {s.ice.checklist.failed}
+                  </span>
+                </div>
+              </div>
+              {s.ice.checklist.pairs.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11px] text-left">
+                    <thead className="text-zinc-500 border-b border-zinc-800/80">
+                      <tr>
+                        <th className="py-1 pr-2">本地候选</th>
+                        <th className="py-1 pr-2">远端候选</th>
+                        <th className="py-1 pr-2">类型配对</th>
+                        <th className="py-1 pr-2">状态</th>
+                        <th className="py-1">提名</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-900">
+                      {s.ice.checklist.pairs.map((p, idx) => (
+                        <tr
+                          key={`${p.local}-${p.remote}-${idx}`}
+                          className={cn(p.nominated && 'bg-emerald-500/5')}
+                        >
+                          <td className="py-1 pr-2 text-zinc-200">{p.local}</td>
+                          <td className="py-1 pr-2 text-zinc-300">{p.remote}</td>
+                          <td className="py-1 pr-2 text-zinc-400">
+                            {p.local_type} → {p.remote_type}
+                          </td>
+                          <td className="py-1 pr-2">
+                            <span
+                              className={cn(
+                                p.state === 'succeeded'
+                                  ? 'text-emerald-400'
+                                  : p.state === 'in_progress'
+                                    ? 'text-sky-300'
+                                    : p.state === 'failed'
+                                      ? 'text-rose-400'
+                                      : 'text-zinc-400',
+                              )}
+                            >
+                              {p.state}
+                            </span>
+                          </td>
+                          <td className="py-1">
+                            {p.nominated ? (
+                              <span className="text-emerald-400 font-semibold">★ Nominated</span>
+                            ) : (
+                              <span className="text-zinc-600">-</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 2. Role-Branched Media */}
       {s.media.mode === 'whip_publish' ? (

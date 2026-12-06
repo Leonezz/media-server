@@ -3,8 +3,10 @@ import type {
   EventRecord,
   NodeReport,
   StreamSnapshot,
+  StunServerSnapshot,
   SubscriberEndpointSnapshot,
   TurnAllocationSnapshot,
+  TurnClientSnapshot,
 } from '@/types/observability';
 import {
   buildHttpFlvMilestones,
@@ -290,6 +292,60 @@ export function buildMilestoneSteps(params: {
               .map((c) => `0x${c.channel_number.toString(16)}→${c.peer_addr}`)
               .join(' · ') || '使用 Send/Data Indication 或待绑定',
           status: s.sub_tables.channel_bindings.length > 0 ? 'done' : 'pending',
+        },
+      ];
+    }
+    case 'turn_client': {
+      const s = report.snapshot as TurnClientSnapshot;
+      const allocEv = findFirstEvent(mergedEvents, (e) => e.kind === 'turn.client_allocated');
+      return [
+        {
+          id: 'alloc-req',
+          title: '发起 TURN Allocate 请求与长期凭据鉴权',
+          detail: `Server ${s.server_addr} · 用户 ${s.username || '-'} · 当前状态 ${s.state}`,
+          status: s.state === 'failed' ? 'error' : 'done',
+          atUnixMs: t0,
+          relMs: 0,
+        },
+        {
+          id: 'alloc-done',
+          title: '中继地址分配就绪 (XOR-RELAYED-ADDRESS)',
+          detail: s.relayed_addr
+            ? `Relay ${s.relayed_addr}${s.mapped_addr ? ` · Mapped ${s.mapped_addr}` : ''} · 剩余租期 ${Math.round(s.lifetime_remaining_s)}s`
+            : '等待 TURN Server 分配响应',
+          status: s.relayed_addr ? 'done' : s.state === 'failed' ? 'error' : 'active',
+          atUnixMs: allocEv?.timestamp_unix_ms,
+          relMs: allocEv ? allocEv.timestamp_unix_ms - t0 : undefined,
+          costLabel:
+            s.stun_rtt.count > 0 ? `RTT ${s.stun_rtt.avg_ms.toFixed(1)}ms` : undefined,
+        },
+        {
+          id: 'chan-bind',
+          title: `ChannelBind 中继快速通道 (${s.bound_channels.length})`,
+          detail:
+            s.bound_channels
+              .map((c) => `0x${c.channel_number.toString(16)}→${c.peer_addr}`)
+              .join(' · ') || '按需绑定对端通道',
+          status: s.bound_channels.length > 0 ? 'done' : 'pending',
+        },
+      ];
+    }
+    case 'stun_server': {
+      const s = report.snapshot as StunServerSnapshot;
+      return [
+        {
+          id: 'listen',
+          title: `STUN ${s.transport.toUpperCase()} 服务监听启动`,
+          detail: `监听地址 ${s.listen_addr}`,
+          status: 'done',
+          atUnixMs: t0,
+          relMs: 0,
+        },
+        {
+          id: 'serve',
+          title: 'RFC 8489 Binding 请求处理',
+          detail: `成功 ${s.binding_ok.toLocaleString()} 次 · 错误响应 ${s.err_400 + s.err_401 + (s.err_403 ?? 0) + s.err_420 + s.err_438} 次`,
+          status: s.binding_ok > 0 ? 'done' : 'active',
         },
       ];
     }

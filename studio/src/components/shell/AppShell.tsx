@@ -303,7 +303,7 @@ export function AppShell() {
             <RailItem
               to="/turn"
               icon={<Shuffle className="w-4 h-4" />}
-              label="TURN"
+              label="STUN / TURN"
               collapsed={collapsed}
             />
             <RailItem

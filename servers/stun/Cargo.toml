@@ -19,5 +19,6 @@ serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
 stun-formats = { workspace = true }
+server-utils = { workspace = true }
 utils = { workspace = true }
 observability = { workspace = true }

@@ -1,11 +1,13 @@
 //! Sans-I/O RFC 8489 STUN Server Validation & Binding Responder Engine.
 //!
-//! Shared across standalone `STUNServer`, `TurnAllocationEngine`, and WebRTC `IceAgent`
+//! Shared across standalone `STUNServer`, `TurnServer`, and WebRTC `IceAgent`
 //! (both `Lite` and `Full` modes) so RFC 8489 §7.3.1 / §10.1 / §10.2 validation
-//! (`FINGERPRINT`, `400`, `401`, `420`, `438`, `XOR-MAPPED-ADDRESS`) is implemented once.
+//! (`FINGERPRINT`, `400`, `401`, `403`, `420`, `438`, `XOR-MAPPED-ADDRESS`) is implemented once,
+//! while authorization policy is delegated to [`server_utils::auth::AuthMiddleware`].
 
-use std::{collections::HashMap, net::SocketAddr};
+use std::net::SocketAddr;
 
+use server_utils::auth::{AuthCredential, AuthDecision, StunSecret};
 use stun_formats::{
     attributes::{
         StunAttributeExt,
@@ -16,10 +18,10 @@ use stun_formats::{
     },
     builder::MessageBuilder,
     error_codes::{
-        ERROR_CODE_BAD_REQUEST, ERROR_CODE_STALE_NONCE, ERROR_CODE_UNAUTHENTICATED,
-        ERROR_CODE_UNKNOWN_ATTRIBUTE,
+        ERROR_CODE_BAD_REQUEST, ERROR_CODE_FORBIDDEN, ERROR_CODE_STALE_NONCE,
+        ERROR_CODE_UNAUTHENTICATED, ERROR_CODE_UNKNOWN_ATTRIBUTE,
     },
-    header::MessageClass,
+    header::{MessageClass, TransactionId},
     message::Message,
     methods::StunMethod,
 };
@@ -38,13 +40,14 @@ const BASE_KNOWN_REQUIRED_ATTRS: &[u16] = &[
     0x001E, // USERHASH
 ];
 
-/// Credential verification policy for incoming STUN requests.
+/// Wire-level RFC 8489 §10 `MESSAGE-INTEGRITY` verification parameters for a single
+/// STUN/TURN request, resolved from ICE session credentials or [`server_utils::auth::AuthMiddleware`].
 #[derive(Debug, Clone, Default)]
-pub enum StunAuthPolicy {
-    /// Unauthenticated public RFC 8489 Binding Server.
+pub enum StunIntegrityParams {
+    /// Unauthenticated public RFC 8489 Binding request.
     #[default]
     None,
-    /// RFC 8489 §10.1 short-term credential (used by RFC 8445 ICE).
+    /// RFC 8489 §10.1 short-term credential (used by RFC 8445 ICE or short-term STUN).
     ShortTerm {
         /// Exact `USERNAME` expected (e.g. `<local_ufrag>:<remote_ufrag>`), or `None`
         /// to match only `local_ufrag_prefix` when remote ufrag is not yet known.
@@ -52,13 +55,37 @@ pub enum StunAuthPolicy {
         local_ufrag_prefix: Option<String>,
         password: Vec<u8>,
     },
-    /// RFC 8489 §10.2 long-term credential (`key = MD5(username:realm:password)`).
+    /// RFC 8489 §10.2 long-term credential (`integrity_key = MD5(username:realm:password)`).
     LongTerm {
         realm: String,
         nonce: String,
-        /// Map of `username -> 16-byte MD5(user:realm:pass)` key.
-        user_keys: HashMap<String, Vec<u8>>,
+        expected_username: Option<String>,
+        integrity_key: Vec<u8>,
     },
+}
+
+impl StunIntegrityParams {
+    /// Build wire-level integrity verification parameters from an [`AuthMiddleware`] [`StunSecret`].
+    pub fn from_secret(expected_username: Option<String>, secret: Option<StunSecret>) -> Self {
+        match secret {
+            None => Self::None,
+            Some(StunSecret::ShortTerm { password }) => Self::ShortTerm {
+                expected_username,
+                local_ufrag_prefix: None,
+                password,
+            },
+            Some(StunSecret::LongTerm {
+                realm,
+                nonce,
+                integrity_key,
+            }) => Self::LongTerm {
+                realm,
+                nonce,
+                expected_username,
+                integrity_key,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +99,7 @@ pub enum StunDiscardReason {
 pub enum StunErrorKind {
     BadRequest400,
     Unauthenticated401,
+    Forbidden403,
     UnknownAttribute420,
     StaleNonce438,
 }
@@ -107,14 +135,14 @@ pub enum StunDatagramAction {
 /// Stateless/configurable Sans-I/O STUN request validator and Binding responder.
 #[derive(Debug, Clone, Default)]
 pub struct StunServerEngine {
-    pub auth_policy: StunAuthPolicy,
+    pub integrity: StunIntegrityParams,
     pub require_fingerprint: bool,
 }
 
 impl StunServerEngine {
-    pub fn new(auth_policy: StunAuthPolicy) -> Self {
+    pub fn new(integrity: StunIntegrityParams) -> Self {
         Self {
-            auth_policy,
+            integrity,
             require_fingerprint: false,
         }
     }
@@ -124,6 +152,78 @@ impl StunServerEngine {
         self
     }
 
+    /// Extract [`AuthCredential::Stun`] (`USERNAME`, `REALM`, `NONCE`) from a decoded STUN [`Message`].
+    pub fn extract_stun_credential(msg: &Message) -> AuthCredential {
+        let username = msg
+            .get_attr::<Username>()
+            .transpose()
+            .ok()
+            .flatten()
+            .map(|u| u.0);
+        let realm = msg
+            .get_attr::<Realm>()
+            .transpose()
+            .ok()
+            .flatten()
+            .map(|r| r.0);
+        let nonce = msg
+            .get_attr::<Nonce>()
+            .transpose()
+            .ok()
+            .flatten()
+            .map(|n| n.0);
+        AuthCredential::Stun {
+            username,
+            realm,
+            nonce,
+        }
+    }
+
+    /// Pre-check a raw STUN packet (`decode`, `FINGERPRINT`, `MessageClass::Request`) and extract
+    /// its [`AuthCredential::Stun`] before invoking [`server_utils::auth::AuthMiddleware`].
+    pub fn decode_request_credential(
+        raw: &[u8],
+        require_fingerprint: bool,
+    ) -> Result<(Message, AuthCredential), StunDiscardReason> {
+        let msg = Message::decode(raw).map_err(|_| StunDiscardReason::Malformed)?;
+        let has_fp = msg.has_attr::<Fingerprint>();
+        if (has_fp || require_fingerprint) && !Message::verify_fingerprint(raw) {
+            return Err(StunDiscardReason::BadFingerprint);
+        }
+        if msg.message_class() != MessageClass::Request {
+            return Err(StunDiscardReason::NonRequest);
+        }
+        let cred = Self::extract_stun_credential(&msg);
+        Ok((msg, cred))
+    }
+
+    /// Convert a rejected [`AuthDecision`] (`Unauthorized` or `Forbidden`) into a wire-encoded
+    /// STUN Error Response (`401` with optional `REALM`/`NONCE` challenge, or `403 Forbidden`).
+    pub fn build_auth_rejection(
+        method: StunMethod,
+        tx_id: TransactionId,
+        decision: &AuthDecision,
+    ) -> (StunErrorKind, Vec<u8>) {
+        let (code, kind, realm_nonce) = match decision {
+            AuthDecision::Forbidden { .. } => {
+                (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None)
+            }
+            AuthDecision::Unauthorized { .. } | AuthDecision::Allow => (
+                ERROR_CODE_UNAUTHENTICATED,
+                StunErrorKind::Unauthenticated401,
+                decision.stun_realm_nonce(),
+            ),
+        };
+        let StunValidationError::ErrorResponse {
+            kind,
+            response_bytes,
+        } = build_error_rejection(method, tx_id, code, kind, None, realm_nonce, None)
+        else {
+            unreachable!("build_error_rejection always returns ErrorResponse");
+        };
+        (kind, response_bytes)
+    }
+
     /// Validate a raw incoming STUN packet per RFC 8489 §7.3.1 / §10.1 / §10.2.
     ///
     /// `extra_known_attrs` lets higher-layer protocols (such as ICE with `PRIORITY` /
@@ -131,7 +231,7 @@ impl StunServerEngine {
     /// comprehension-required attributes before the `420 Unknown Attribute` check.
     pub fn validate_request(
         raw: &[u8],
-        auth_policy: &StunAuthPolicy,
+        integrity: &StunIntegrityParams,
         require_fingerprint: bool,
         extra_known_attrs: &[u16],
     ) -> Result<ValidatedStunRequest, StunValidationError> {
@@ -155,9 +255,17 @@ impl StunServerEngine {
         let method = msg.message_method();
 
         // Step 1: Credential authentication (RFC 8489 §10.1.2 / §10.2.2)
-        let (signing_key, parsed_user) = match auth_policy {
-            StunAuthPolicy::None => (None, None),
-            StunAuthPolicy::ShortTerm {
+        let (signing_key, parsed_user) = match integrity {
+            StunIntegrityParams::None => {
+                let opt_user = msg
+                    .get_attr::<Username>()
+                    .transpose()
+                    .ok()
+                    .flatten()
+                    .map(|u| u.0);
+                (None, opt_user)
+            }
+            StunIntegrityParams::ShortTerm {
                 expected_username,
                 local_ufrag_prefix,
                 password,
@@ -209,10 +317,11 @@ impl StunServerEngine {
                 }
                 (Some(password.clone()), Some(uname))
             }
-            StunAuthPolicy::LongTerm {
+            StunIntegrityParams::LongTerm {
                 realm,
                 nonce,
-                user_keys,
+                expected_username,
+                integrity_key,
             } => {
                 let has_mi = msg.has_attr::<MessageIntegrity>();
                 if !has_mi {
@@ -255,19 +364,9 @@ impl StunServerEngine {
                     ));
                 }
 
-                let Some(key) = user_keys.get(&u.0) else {
-                    return Err(build_error_rejection(
-                        method,
-                        tx_id,
-                        ERROR_CODE_UNAUTHENTICATED,
-                        StunErrorKind::Unauthenticated401,
-                        None,
-                        Some((realm.as_str(), nonce.as_str())),
-                        None,
-                    ));
-                };
-
-                if !Message::verify_integrity(raw, key) {
+                if let Some(expected) = expected_username
+                    && &u.0 != expected
+                {
                     return Err(build_error_rejection(
                         method,
                         tx_id,
@@ -278,7 +377,19 @@ impl StunServerEngine {
                         None,
                     ));
                 }
-                (Some(key.clone()), Some(u.0))
+
+                if !Message::verify_integrity(raw, integrity_key) {
+                    return Err(build_error_rejection(
+                        method,
+                        tx_id,
+                        ERROR_CODE_UNAUTHENTICATED,
+                        StunErrorKind::Unauthenticated401,
+                        None,
+                        Some((realm.as_str(), nonce.as_str())),
+                        None,
+                    ));
+                }
+                (Some(integrity_key.clone()), Some(u.0))
             }
         };
 
@@ -313,24 +424,34 @@ impl StunServerEngine {
         })
     }
 
-    /// Handle a standalone RFC 8489 STUN Binding datagram from `src_addr`.
+    /// Handle a standalone RFC 8489 STUN Binding datagram from `src_addr` using `self.integrity`.
     pub fn handle_binding_datagram(&self, raw: &[u8], src_addr: SocketAddr) -> StunDatagramAction {
-        let validated =
-            match Self::validate_request(raw, &self.auth_policy, self.require_fingerprint, &[]) {
-                Ok(v) => v,
-                Err(StunValidationError::SilentDiscard(reason)) => {
-                    return StunDatagramAction::Discard(reason);
-                }
-                Err(StunValidationError::ErrorResponse {
-                    kind,
-                    response_bytes,
-                }) => {
-                    return StunDatagramAction::Reply {
-                        bytes: response_bytes,
-                        error: Some(kind),
-                    };
-                }
-            };
+        self.handle_binding_with_integrity(raw, src_addr, &self.integrity)
+    }
+
+    /// Handle a standalone RFC 8489 STUN Binding datagram using per-request `integrity` parameters.
+    pub fn handle_binding_with_integrity(
+        &self,
+        raw: &[u8],
+        src_addr: SocketAddr,
+        integrity: &StunIntegrityParams,
+    ) -> StunDatagramAction {
+        let validated = match Self::validate_request(raw, integrity, self.require_fingerprint, &[])
+        {
+            Ok(v) => v,
+            Err(StunValidationError::SilentDiscard(reason)) => {
+                return StunDatagramAction::Discard(reason);
+            }
+            Err(StunValidationError::ErrorResponse {
+                kind,
+                response_bytes,
+            }) => {
+                return StunDatagramAction::Reply {
+                    bytes: response_bytes,
+                    error: Some(kind),
+                };
+            }
+        };
 
         let msg = &validated.message;
         if msg.message_method() != StunMethod::BINDING {
@@ -378,7 +499,7 @@ impl StunServerEngine {
 
 fn build_error_rejection(
     method: StunMethod,
-    tx_id: stun_formats::header::TransactionId,
+    tx_id: TransactionId,
     code: u16,
     kind: StunErrorKind,
     signing_key: Option<&[u8]>,
@@ -426,7 +547,7 @@ fn build_error_rejection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stun_formats::{attributes::RawAttribute, header::TransactionId};
+    use stun_formats::attributes::RawAttribute;
 
     #[test]
     fn test_public_binding_success_ipv4_and_ipv6() {
@@ -458,7 +579,7 @@ mod tests {
 
     #[test]
     fn test_short_term_missing_credentials_returns_400_and_unknown_attr_returns_420() {
-        let policy = StunAuthPolicy::ShortTerm {
+        let policy = StunIntegrityParams::ShortTerm {
             expected_username: Some("srv:cli".into()),
             local_ufrag_prefix: Some("srv".into()),
             password: b"secretpwd123456789012345".to_vec(),

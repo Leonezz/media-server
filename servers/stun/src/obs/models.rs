@@ -11,6 +11,7 @@ pub struct StunServerSnapshot {
     pub binding_ok: u64,
     pub err_400: u64,
     pub err_401: u64,
+    pub err_403: u64,
     pub err_420: u64,
     pub err_438: u64,
     pub dropped_bad_fingerprint: u64,

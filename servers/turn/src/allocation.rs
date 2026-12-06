@@ -500,6 +500,11 @@ impl AllocationBuilder {
         self
     }
 
+    pub fn username(mut self, username: Option<String>) -> Self {
+        self.username = username;
+        self
+    }
+
     pub fn relay_address_family(
         mut self,
         family: Option<iana_formats::address_family::AddressFamily>,

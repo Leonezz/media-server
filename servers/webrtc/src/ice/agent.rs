@@ -23,7 +23,8 @@ use stun_formats::{
 };
 use stun_server::{
     engine::{
-        StunAuthPolicy, StunDiscardReason, StunErrorKind, StunServerEngine, StunValidationError,
+        StunDiscardReason, StunErrorKind, StunIntegrityParams, StunServerEngine,
+        StunValidationError,
     },
     tx_pool::{
         StunTransactionPool, StunTxConfig, StunTxTimeoutEvent, encode_tagged_transaction_id,
@@ -33,7 +34,7 @@ use tokio_util::bytes::Bytes;
 use turn_server::client_engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent};
 use utils::random::random_fill;
 use webrtc_formats::sdp_extension::rfc8445::{
-    Candidate, TYPE_PREF_PRFLX, compute_candidate_priority, compute_local_preference,
+    Candidate, CandidateType, TYPE_PREF_PRFLX, compute_candidate_priority, compute_local_preference,
 };
 
 use crate::{
@@ -130,8 +131,8 @@ impl IceCredentials {
 pub struct SelectedPair {
     pub transport_id: TransportId,
     pub peer_addr: SocketAddr,
-    pub local_type: String,
-    pub remote_type: String,
+    pub local_type: CandidateType,
+    pub remote_type: CandidateType,
     pub nominated: bool,
 }
 
@@ -443,7 +444,7 @@ impl IceAgent {
         let host_bases: Vec<(TransportId, SocketAddr)> = self
             .local_candidates
             .iter()
-            .filter(|c| c.candidate.is_udp() && c.candidate.candidate_type == "host")
+            .filter(|c| c.candidate.is_udp() && c.candidate.candidate_type == CandidateType::Host)
             .map(|c| (c.transport_id, c.base_addr))
             .collect();
 
@@ -766,7 +767,7 @@ impl IceAgent {
                 if let Some((ref prev_creds, grace_until)) = self.prev_local_creds
                     && now < grace_until
                 {
-                    let prev_policy = StunAuthPolicy::ShortTerm {
+                    let prev_policy = StunIntegrityParams::ShortTerm {
                         expected_username: None,
                         local_ufrag_prefix: Some(prev_creds.ufrag.clone()),
                         password: prev_creds.pwd.as_bytes().to_vec(),
@@ -849,7 +850,7 @@ impl IceAgent {
         self.last_consent_at = Some(now);
 
         // In Full mode, discover `prflx` if needed and schedule a Triggered Check (RFC 8445 §7.3.1.4)
-        let mut remote_cand_type = "host".to_owned();
+        let mut remote_cand_type = CandidateType::Host;
         if let Some(ref mut full) = self.full {
             if let Some(existing_rc) = full
                 .remote_candidates
@@ -873,7 +874,7 @@ impl IceAgent {
                         )
                     });
                 let prflx = Candidate::udp_prflx(peer_prio, src_addr);
-                remote_cand_type = "prflx".to_owned();
+                remote_cand_type = CandidateType::Prflx;
                 full.remote_candidates.push(prflx.clone());
                 let is_ctrl = self.role == IceRole::Controlling;
                 for (idx, lc) in self.local_candidates.iter().enumerate() {
@@ -1162,12 +1163,12 @@ impl IceAgent {
         }
     }
 
-    fn local_type_for(&self, transport_id: TransportId) -> String {
+    fn local_type_for(&self, transport_id: TransportId) -> CandidateType {
         self.local_candidates
             .iter()
             .find(|c| c.transport_id == transport_id)
             .map(|c| c.candidate.candidate_type.clone())
-            .unwrap_or_else(|| "host".to_owned())
+            .unwrap_or(CandidateType::Host)
     }
 
     fn emit_stun_reply(
@@ -1511,11 +1512,14 @@ fn new_tagged_tx_id(session_tag: u32) -> TransactionId {
     encode_tagged_transaction_id(session_tag, tail)
 }
 
-fn build_short_term_policy(creds: &IceCredentials, remote_ufrag: Option<&str>) -> StunAuthPolicy {
+fn build_short_term_policy(
+    creds: &IceCredentials,
+    remote_ufrag: Option<&str>,
+) -> StunIntegrityParams {
     let expected_username = remote_ufrag
         .filter(|r| !r.is_empty())
         .map(|rem| format!("{}:{}", creds.ufrag, rem));
-    StunAuthPolicy::ShortTerm {
+    StunIntegrityParams::ShortTerm {
         expected_username,
         local_ufrag_prefix: Some(creds.ufrag.clone()),
         password: creds.pwd.as_bytes().to_vec(),

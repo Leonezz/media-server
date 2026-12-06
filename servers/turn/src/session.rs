@@ -11,13 +11,21 @@ use iana_formats::{
     protocol_numbers::Protocol,
 };
 use observability::ObservabilityHub;
+use server_utils::auth::{
+    AuthAction, AuthCredential, AuthProtocol, AuthRequest, SharedAuthMiddleware,
+    noop_auth_middleware,
+};
 use socket2::{Domain, Type};
 use stun_formats::{
-    attributes::rfc8489::{MappedAddress, XorMappedAddress},
+    attributes::{
+        StunAttributeExt,
+        rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
+    },
     builder::MessageBuilder,
     header::{MessageClass, TransactionId},
     methods::StunMethod,
 };
+use stun_server::engine::{StunIntegrityParams, StunServerEngine, StunValidationError};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -42,6 +50,27 @@ use crate::{
 
 const RESERVATION_LIFETIME: Duration = Duration::from_secs(60);
 
+const TURN_KNOWN_REQUIRED_ATTRS: &[u16] = &[
+    ChannelNumber::ATTR_TYPE,
+    Lifetime::ATTR_TYPE,
+    XorPeerAddress::ATTR_TYPE,
+    Data::ATTR_TYPE,
+    RequestedAddressFamily::ATTR_TYPE,
+    EvenPort::ATTR_TYPE,
+    RequestedTransport::ATTR_TYPE,
+    DontFragment::ATTR_TYPE,
+    ReservationToken::ATTR_TYPE,
+];
+
+enum TurnAuthOutcome {
+    Authorized {
+        signing_key: Option<Vec<u8>>,
+        username: Option<String>,
+    },
+    Reject(stun_formats::message::Message),
+    SilentDrop,
+}
+
 pub struct Session {
     local_ipv4_address: SocketAddrV4,
     local_ipv6_address: SocketAddrV6,
@@ -54,6 +83,8 @@ pub struct Session {
     alloc_exit_tx: mpsc::UnboundedSender<AddressFamily>,
     alloc_exit_rx: mpsc::UnboundedReceiver<AddressFamily>,
     reservation: Option<(ReservationToken, UdpSocket, Instant)>,
+    auth: SharedAuthMiddleware,
+    authenticated_username: Option<String>,
     obs_hub: ObservabilityHub,
 }
 
@@ -81,8 +112,15 @@ impl Session {
             message_rx,
             message_tx,
             reservation: None,
+            auth: noop_auth_middleware(),
+            authenticated_username: None,
             obs_hub: ObservabilityHub::noop(),
         }
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -243,6 +281,73 @@ impl Session {
         Ok(None)
     }
 
+    async fn authenticate_turn_request(
+        &self,
+        remote_addr: SocketAddr,
+        message: &stun_formats::message::Message,
+        action: AuthAction,
+    ) -> TurnSessionResult<TurnAuthOutcome> {
+        let raw = message.encode()?;
+        let cred = StunServerEngine::extract_stun_credential(message);
+        let req_username = match &cred {
+            AuthCredential::Stun { username, .. } => username.clone(),
+            _ => None,
+        };
+
+        let auth_req = AuthRequest::new(AuthProtocol::Turn, action)
+            .with_peer_addr(Some(remote_addr))
+            .with_credential(cred);
+
+        match self.auth.authenticate_stun(&auth_req).await {
+            Err(decision) => {
+                let (_, bytes) = StunServerEngine::build_auth_rejection(
+                    message.message_method(),
+                    *message.transaction_id(),
+                    &decision,
+                );
+                let err_msg = stun_formats::message::Message::decode(&bytes)?;
+                Ok(TurnAuthOutcome::Reject(err_msg))
+            }
+            Ok(secret) => {
+                // RFC 8656 §6.2: subsequent requests on an existing allocation must use the same USERNAME
+                if secret.is_some()
+                    && let Some(ref alloc_user) = self.authenticated_username
+                    && let Some(ref req_u) = req_username
+                    && req_u != alloc_user
+                {
+                    let err_msg = MessageBuilder::new()
+                        .method(message.message_method())
+                        .error()
+                        .transaction_id(*message.transaction_id())
+                        .attr(&ErrorCode::new(
+                            turn_formats::error_codes::WRONG_CREDENTIALS,
+                        ))?
+                        .with_fingerprint()
+                        .build()?;
+                    return Ok(TurnAuthOutcome::Reject(err_msg));
+                }
+
+                let integrity = StunIntegrityParams::from_secret(req_username, secret);
+                match StunServerEngine::validate_request(
+                    &raw,
+                    &integrity,
+                    false,
+                    TURN_KNOWN_REQUIRED_ATTRS,
+                ) {
+                    Ok(v) => Ok(TurnAuthOutcome::Authorized {
+                        signing_key: v.signing_key,
+                        username: v.username,
+                    }),
+                    Err(StunValidationError::ErrorResponse { response_bytes, .. }) => {
+                        let err_msg = stun_formats::message::Message::decode(&response_bytes)?;
+                        Ok(TurnAuthOutcome::Reject(err_msg))
+                    }
+                    Err(StunValidationError::SilentDiscard(_)) => Ok(TurnAuthOutcome::SilentDrop),
+                }
+            }
+        }
+    }
+
     async fn process_refresh(
         &mut self,
         remote_addr: SocketAddr,
@@ -251,6 +356,14 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
+        let signing_key = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Manage)
+            .await?
+        {
+            TurnAuthOutcome::Authorized { signing_key, .. } => signing_key,
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
         if self.allocations.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: remote_addr,
@@ -289,15 +402,15 @@ impl Session {
             return Err(TurnSessionError::UnsupportedAddressFamily(family));
         }
         let secs = duration.unwrap_or(Duration::ZERO).as_secs() as u32;
-        Ok(Some(
-            MessageBuilder::new()
-                .method(methods::REFRESH)
-                .success()
-                .transaction_id(*message.transaction_id())
-                .attr(&Lifetime::new(secs))?
-                .with_fingerprint()
-                .build()?,
-        ))
+        let mut builder = MessageBuilder::new()
+            .method(methods::REFRESH)
+            .success()
+            .transaction_id(*message.transaction_id())
+            .attr(&Lifetime::new(secs))?;
+        if let Some(key) = signing_key {
+            builder = builder.with_integrity_key(key);
+        }
+        Ok(Some(builder.with_fingerprint().build()?))
     }
 
     async fn process_channel_binding(
@@ -308,6 +421,14 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
+        let signing_key = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Manage)
+            .await?
+        {
+            TurnAuthOutcome::Authorized { signing_key, .. } => signing_key,
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
         if self.allocations.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: remote_addr,
@@ -346,14 +467,14 @@ impl Session {
             result_rx.await.map_err(|err| {
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
             })??;
-            Ok(Some(
-                MessageBuilder::new()
-                    .method(methods::CHANNEL_BIND)
-                    .success()
-                    .transaction_id(*message.transaction_id())
-                    .with_fingerprint()
-                    .build()?,
-            ))
+            let mut builder = MessageBuilder::new()
+                .method(methods::CHANNEL_BIND)
+                .success()
+                .transaction_id(*message.transaction_id());
+            if let Some(key) = signing_key {
+                builder = builder.with_integrity_key(key);
+            }
+            Ok(Some(builder.with_fingerprint().build()?))
         } else {
             Err(TurnSessionError::PeerAddressFamilyNotMatch(peer_family))
         }
@@ -367,6 +488,14 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
+        let signing_key = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Manage)
+            .await?
+        {
+            TurnAuthOutcome::Authorized { signing_key, .. } => signing_key,
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
         if self.allocations.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: remote_addr,
@@ -398,14 +527,14 @@ impl Session {
             result_rx.await.map_err(|err| {
                 std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
             })??;
-            Ok(Some(
-                MessageBuilder::new()
-                    .method(methods::CREATE_PERMISSION)
-                    .success()
-                    .transaction_id(*message.transaction_id())
-                    .with_fingerprint()
-                    .build()?,
-            ))
+            let mut builder = MessageBuilder::new()
+                .method(methods::CREATE_PERMISSION)
+                .success()
+                .transaction_id(*message.transaction_id());
+            if let Some(key) = signing_key {
+                builder = builder.with_integrity_key(key);
+            }
+            Ok(Some(builder.with_fingerprint().build()?))
         } else {
             Err(TurnSessionError::PeerAddressFamilyNotMatch(probe_family))
         }
@@ -419,6 +548,17 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
+        let (signing_key, auth_username) = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Allocate)
+            .await?
+        {
+            TurnAuthOutcome::Authorized {
+                signing_key,
+                username,
+            } => (signing_key, username),
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
         if !self.allocations.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: remote_addr,
@@ -441,20 +581,24 @@ impl Session {
                 .local_ipv4_addr(self.local_ipv4_address)
                 .local_ipv6_addr(self.local_ipv6_address)
                 .remote_addr(remote_addr)
+                .username(auth_username.clone())
                 .with_reservation(Some(socket))
                 .build()
                 .await?;
             let relay_addr = allocation.relayed_transport_address();
+            self.authenticated_username = auth_username;
             self.setup_allocation(allocation);
-            let response = MessageBuilder::new()
+            let mut builder = MessageBuilder::new()
                 .method(methods::ALLOCATE)
                 .success()
                 .transaction_id(*message.transaction_id())
                 .attr(&Lifetime::new(ALLOCATION_LIFETIME.as_secs() as u32))?
                 .attr(&XorRelayedAddress::new(relay_addr))?
-                .attr(&XorMappedAddress(remote_addr))?
-                .with_fingerprint()
-                .build()?;
+                .attr(&XorMappedAddress(remote_addr))?;
+            if let Some(key) = signing_key {
+                builder = builder.with_integrity_key(key);
+            }
+            let response = builder.with_fingerprint().build()?;
             return Ok(Some(response));
         }
 
@@ -489,6 +633,7 @@ impl Session {
                     .local_ipv4_addr(self.local_ipv4_address)
                     .local_ipv6_addr(self.local_ipv6_address)
                     .remote_addr(remote_addr)
+                    .username(auth_username.clone())
                     .relay_address_family(Some(family))?
                     .protocol(protocol)?
                     .require_even_port(require_even_port)
@@ -507,6 +652,7 @@ impl Session {
                 self.setup_allocation(allocation);
             }
         }
+        self.authenticated_username = auth_username;
 
         let mut response = MessageBuilder::new()
             .method(methods::ALLOCATE)
@@ -520,11 +666,11 @@ impl Session {
             response = response.attr(token)?;
         }
 
-        let response = response
-            .attr(&XorMappedAddress(remote_addr))?
-            .with_fingerprint()
-            .build()?;
-        Ok(Some(response))
+        let mut response = response.attr(&XorMappedAddress(remote_addr))?;
+        if let Some(key) = signing_key {
+            response = response.with_integrity_key(key);
+        }
+        Ok(Some(response.with_fingerprint().build()?))
     }
 
     fn setup_allocation(&mut self, allocation: Allocation) {

@@ -10,6 +10,7 @@ use std::{
 use futures::{SinkExt, StreamExt};
 use iana_formats::protocol_numbers::ProtocolNumberStatic;
 use observability::ObservabilityHub;
+use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::mpsc,
@@ -28,6 +29,7 @@ pub struct TurnServer {
     address: SocketAddr,
     ipv4_address: SocketAddrV4,
     ipv6_address: SocketAddrV6,
+    auth: SharedAuthMiddleware,
     obs_hub: ObservabilityHub,
 }
 
@@ -51,8 +53,14 @@ impl TurnServer {
             address,
             ipv4_address,
             ipv6_address,
+            auth: noop_auth_middleware(),
             obs_hub: ObservabilityHub::noop(),
         })
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -121,6 +129,7 @@ impl TurnServer {
                         out_tx,
                         in_rx,
                     )
+                    .with_auth(Arc::clone(&self.auth))
                     .with_observability(self.obs_hub.clone());
 
                     let closed_tx = closed_tx.clone();
@@ -146,6 +155,7 @@ impl TurnServer {
         loop {
             let (stream, remote_addr) = listener.accept().await?;
             let _ = stream.set_nodelay(true);
+            let auth = Arc::clone(&self.auth);
             let obs_hub = self.obs_hub.clone();
             let protocol = self.protocol;
             let ipv4 = self.ipv4_address;
@@ -158,6 +168,7 @@ impl TurnServer {
                     remote_addr,
                     ipv4,
                     ipv6,
+                    auth,
                     obs_hub,
                 )
                 .await;
@@ -166,6 +177,7 @@ impl TurnServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_tcp_session(
     stream: TcpStream,
     protocol: iana_formats::protocol_numbers::Protocol,
@@ -173,12 +185,14 @@ async fn handle_tcp_session(
     remote_addr: SocketAddr,
     ipv4: SocketAddrV4,
     ipv6: SocketAddrV6,
+    auth: SharedAuthMiddleware,
     obs_hub: ObservabilityHub,
 ) {
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
 
     let session = Session::new(protocol, local_addr, remote_addr, ipv4, ipv6, out_tx, in_rx)
+        .with_auth(auth)
         .with_observability(obs_hub);
 
     tokio::spawn(async move {

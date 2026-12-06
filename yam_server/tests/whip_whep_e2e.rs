@@ -1600,7 +1600,10 @@ async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
 async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
     use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
     use observability::ObservabilityHub;
-    use server_utils::contracts::webrtc::{IceMode, IceServerConfig};
+    use server_utils::{
+        auth::{AuthCredential, AuthDecision, AuthMiddleware},
+        contracts::webrtc::{IceMode, IceServerConfig},
+    };
     use std::{
         net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
         time::Instant,
@@ -1616,7 +1619,44 @@ async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
 
     let (hub, _layer) = ObservabilityHub::with_defaults();
 
-    // 1. Start in-process TurnServer on loopback UDP!
+    // 1. Start in-process TurnServer on loopback UDP with generic `AuthMiddleware`!
+    #[derive(Debug)]
+    struct TurnLongTermAuth;
+
+    impl AuthMiddleware for TurnLongTermAuth {
+        fn authenticate<'a>(
+            &'a self,
+            _request: &'a server_utils::auth::AuthRequest,
+        ) -> server_utils::auth::AuthFuture<'a> {
+            Box::pin(async { AuthDecision::unauthorized("turn long-term credentials required") })
+        }
+
+        fn authenticate_stun<'a>(
+            &'a self,
+            request: &'a server_utils::auth::AuthRequest,
+        ) -> server_utils::auth::StunAuthFuture<'a> {
+            Box::pin(async move {
+                match &request.credential {
+                    AuthCredential::Stun {
+                        username: Some(u), ..
+                    } if u == "alice" => Ok(Some(
+                        server_utils::auth::StunSecret::long_term_from_password(
+                            "alice",
+                            "yams.local",
+                            "nonce-e2e",
+                            "secret",
+                        ),
+                    )),
+                    _ => Err(AuthDecision::stun_challenge(
+                        "missing credentials",
+                        "yams.local",
+                        "nonce-e2e",
+                    )),
+                }
+            })
+        }
+    }
+
     let turn_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let turn_addr = turn_sock.local_addr().unwrap();
     let turn_srv = TurnServer::new(
@@ -1626,6 +1666,7 @@ async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
     )
     .unwrap()
+    .with_auth(std::sync::Arc::new(TurnLongTermAuth))
     .with_observability(hub.clone());
     tokio::spawn(async move {
         let _ = turn_srv.serve_udp_with_socket(turn_sock).await;

@@ -16,7 +16,9 @@ mod tests {
         rfc5761::RtcpMux,
         rfc8122::{Fingerprint, Setup, SetupRole},
         rfc8285::ExtMap,
-        rfc8445::{Candidate, IceOptions, IcePwd, IceUfrag},
+        rfc8445::{
+            Candidate, CandidateAddress, CandidateType, IceOption, IceOptions, IcePwd, IceUfrag,
+        },
         rfc8830::Msid,
         rfc8843::{Group, Mid},
     };
@@ -79,7 +81,7 @@ a=rtpmap:111 opus/48000/2\r\n\
         );
         assert_eq!(
             video.get_extension_attr::<IceOptions>().unwrap(),
-            IceOptions(vec!["trickle".to_owned()])
+            IceOptions(vec![IceOption::Trickle])
         );
         assert_eq!(
             video.get_extension_attr::<Fingerprint>().unwrap(),
@@ -105,8 +107,11 @@ a=rtpmap:111 opus/48000/2\r\n\
         assert_eq!(msid.appdata.as_deref(), Some("video0"));
 
         let cand = video.get_extension_attr::<Candidate>().unwrap();
-        assert_eq!(cand.connection_address, "192.168.1.10");
+        assert_eq!(
+            cand.connection_address,
+            CandidateAddress::Ip("192.168.1.10".parse().unwrap())
+        );
         assert_eq!(cand.port, 50000);
-        assert_eq!(cand.candidate_type, "host");
+        assert_eq!(cand.candidate_type, CandidateType::Host);
     }
 }

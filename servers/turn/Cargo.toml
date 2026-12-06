@@ -22,6 +22,7 @@ stun-formats = { workspace = true }
 turn-formats = { workspace = true }
 iana-formats = { workspace = true }
 stun-server = { workspace = true }
+server-utils = { workspace = true }
 utils = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

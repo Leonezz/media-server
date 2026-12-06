@@ -4,7 +4,7 @@ use std::{collections::VecDeque, net::SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use stun_formats::header::TransactionId;
-use webrtc_formats::sdp_extension::rfc8445::Candidate;
+use webrtc_formats::sdp_extension::rfc8445::{Candidate, CandidateType};
 
 use crate::transport::TransportId;
 
@@ -33,10 +33,10 @@ pub struct CandidatePair {
     pub local_transport: TransportId,
     pub local_base_addr: SocketAddr,
     pub local_addr: SocketAddr,
-    pub local_type: String,
+    pub local_type: CandidateType,
     pub local_priority: u32,
     pub remote_addr: SocketAddr,
-    pub remote_type: String,
+    pub remote_type: CandidateType,
     pub remote_priority: u32,
     pub priority: u64,
     pub state: PairState,
@@ -233,8 +233,8 @@ impl Checklist {
             .map(|p| ChecklistPairSummary {
                 local: p.local_addr.to_string(),
                 remote: p.remote_addr.to_string(),
-                local_type: p.local_type.clone(),
-                remote_type: p.remote_type.clone(),
+                local_type: p.local_type.as_str().to_owned(),
+                remote_type: p.remote_type.as_str().to_owned(),
                 state: p.state,
                 nominated: p.nominated,
             })

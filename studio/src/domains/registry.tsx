@@ -5,7 +5,9 @@ import type {
   RtmpSessionSnapshot,
   RtspSessionSnapshot,
   StreamSnapshot,
+  StunServerSnapshot,
   TurnAllocationSnapshot,
+  TurnClientSnapshot,
   WebRtcSessionSnapshot,
 } from '@/types/observability';
 import { StreamCenterInspector } from './streamcenter';
@@ -13,7 +15,9 @@ import {
   HttpFlvSessionInspector,
   RtmpSessionInspector,
   RtspSessionInspector,
+  StunServerInspector,
   TurnAllocationInspector,
+  TurnClientInspector,
   WebRtcSessionInspector,
 } from './protocols';
 
@@ -58,6 +62,20 @@ const REGISTRY: Record<string, DomainModuleDescriptor> = {
     label: 'TURN',
     renderInspector: (rep: NodeReport<TurnAllocationSnapshot>) => (
       <TurnAllocationInspector report={rep} />
+    ),
+  },
+  turn_client: {
+    kind: 'turn_client',
+    label: 'TURN Client',
+    renderInspector: (rep: NodeReport<TurnClientSnapshot>) => (
+      <TurnClientInspector report={rep} />
+    ),
+  },
+  stun_server: {
+    kind: 'stun_server',
+    label: 'STUN',
+    renderInspector: (rep: NodeReport<StunServerSnapshot>) => (
+      <StunServerInspector report={rep} />
     ),
   },
 };

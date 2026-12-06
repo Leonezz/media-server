@@ -96,6 +96,7 @@ impl StunServerObs {
                 None => n.binding_ok.inc(),
                 Some(StunErrorKind::BadRequest400) => n.err_400.inc(),
                 Some(StunErrorKind::Unauthenticated401) => n.err_401.inc(),
+                Some(StunErrorKind::Forbidden403) => n.err_403.inc(),
                 Some(StunErrorKind::UnknownAttribute420) => n.err_420.inc(),
                 Some(StunErrorKind::StaleNonce438) => n.err_438.inc(),
             }
@@ -104,6 +105,7 @@ impl StunServerObs {
             None => "ok",
             Some(StunErrorKind::BadRequest400) => "400",
             Some(StunErrorKind::Unauthenticated401) => "401",
+            Some(StunErrorKind::Forbidden403) => "403",
             Some(StunErrorKind::UnknownAttribute420) => "420",
             Some(StunErrorKind::StaleNonce438) => "438",
         };
