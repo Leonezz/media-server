@@ -129,6 +129,7 @@ export function StreamTimeline({
   streamSessions: NodeReport[];
 }) {
   const events = useStudioStore((s) => s.events);
+  const serverInfo = useStudioStore((s) => s.serverInfo);
   const setSelectedNodeKey = useStudioStore((s) => s.setSelectedNodeKey);
 
   const [lens, setLens] = useState<TimelineLens>('overview');
@@ -840,8 +841,9 @@ export function StreamTimeline({
     URL.revokeObjectURL(url);
   };
 
-  // Optional Grafana deep-link using current visible time window
-  const grafanaBaseUrl = localStorage.getItem('yams_ext_grafana_url') || '';
+  // Optional Grafana deep-link using current visible time window (localStorage override -> server config)
+  const grafanaBaseUrl =
+    localStorage.getItem('yams_ext_grafana_url') || serverInfo?.monitoring?.grafana_url || '';
   const grafanaLink = useMemo(() => {
     if (!grafanaBaseUrl) return null;
     const fromMs = Math.round(visibleSpan.minSec * 1000);

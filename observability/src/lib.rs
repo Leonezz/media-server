@@ -32,7 +32,7 @@ pub use event_layer::{
 pub use hub::snapshot_json_schema;
 pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport};
 pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeReport};
-pub use otlp::{OtlpConfig, OtlpTraceLayer};
+pub use otlp::{OtlpConfig, OtlpTraceLayer, normalize_otlp_traces_endpoint};
 pub use window::{
     Counter, LatencyStats, LatencyWindow, RateStats, RateWindow, StallStats, StallTracker,
 };

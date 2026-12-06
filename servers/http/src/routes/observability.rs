@@ -548,6 +548,7 @@ mod tests {
                 enabled: true,
                 port: 8000,
             },
+            monitoring: None,
         };
         let server = HttpServer::new(cfg, sc_tx, ServiceBus::new())
             .with_protocols_info(info)

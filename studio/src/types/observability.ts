@@ -14,6 +14,16 @@ export interface ObservabilityCapabilities {
   otlp?: boolean;
 }
 
+export interface MonitoringEndpointsInfo {
+  service_name: string;
+  otlp_enable: boolean;
+  otlp_endpoint: string;
+  prometheus_url: string;
+  grafana_url: string;
+  grafana_embed_url: string;
+  jaeger_url: string;
+}
+
 export interface ServerProtocolsInfo {
   version: string;
   http: ProtocolEndpointInfo;
@@ -21,6 +31,7 @@ export interface ServerProtocolsInfo {
   rtsp: ProtocolEndpointInfo;
   webrtc_udp: ProtocolEndpointInfo;
   capabilities?: ObservabilityCapabilities;
+  monitoring?: MonitoringEndpointsInfo;
 }
 
 export interface CpuOverheadSnapshot {

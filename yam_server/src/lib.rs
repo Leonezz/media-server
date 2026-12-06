@@ -1,5 +1,7 @@
 use http_server::{
-    config::{HttpServerConfig, ProtocolEndpointInfo, ServerProtocolsInfo},
+    config::{
+        HttpServerConfig, MonitoringEndpointsInfo, ProtocolEndpointInfo, ServerProtocolsInfo,
+    },
     server::HttpServer,
 };
 use observability::ObservabilityHub;
@@ -79,6 +81,15 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
                 enabled: config.webrtc_server.enable,
                 port: config.webrtc_server.port,
             },
+            monitoring: Some(MonitoringEndpointsInfo {
+                service_name: config.observability.service_name.clone(),
+                otlp_enable: config.observability.otlp_enable,
+                otlp_endpoint: config.observability.otlp_endpoint.clone(),
+                prometheus_url: config.observability.prometheus_url.clone(),
+                grafana_url: config.observability.grafana_url.clone(),
+                grafana_embed_url: config.observability.grafana_embed_url.clone(),
+                jaeger_url: config.observability.jaeger_url.clone(),
+            }),
         };
         let mut http_server = HttpServer::new(
             HttpServerConfig {

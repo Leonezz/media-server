@@ -149,7 +149,7 @@ tracing-subscriber = { workspace = true, features = [
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
 time = { workspace = true, features = ["macros"] }
 tracing-appender = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

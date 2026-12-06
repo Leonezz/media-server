@@ -6,7 +6,7 @@ use std::{
 use clap::Parser;
 use observability::ObservabilityHub;
 
-use crate::logger::{read_logger_config, setup_logger_with_observability};
+use crate::logger::{LoggerConfig, setup_logger_with_observability};
 
 mod errors;
 mod logger;
@@ -28,38 +28,37 @@ fn main() {
 async fn async_main() {
     let cli = yam_server::cli::AppCli::parse();
     let config_path = cli.config.clone().map(|v| v.to_string_lossy().to_string());
-    let config = yam_server::config::AppConfig::new(config_path.clone());
+    let config = yam_server::config::AppConfig::new(config_path);
 
-    if config.is_err() {
-        eprintln!("app config is not valid: {}", config.unwrap_err());
+    if let Err(err) = config {
+        eprintln!("app config is not valid: {err}");
         process::exit(1);
     }
 
     let mut config = config.unwrap();
-    let logger_config = read_logger_config(config_path);
-    if let Err(err) = logger_config.as_ref() {
-        eprintln!("read logger config failed: {}", err);
+    if let Err(err) = config.apply(cli) {
+        eprintln!("failed to apply CLI / environment overrides: {err}");
+        process::exit(1);
     }
-    let logger_config = logger_config.unwrap_or_default();
+    if let Err(err) = config.validate() {
+        panic!("config is not valid: {err}.\nconfig is: {config:?}");
+    }
+
+    let logger_config = LoggerConfig {
+        level: config.logger.level.clone(),
+        dir: config.logger.dir.clone(),
+    };
 
     let (obs_hub, event_layer) = ObservabilityHub::with_defaults();
     if let Err(err) = obs_hub.install_prometheus_recorder() {
-        eprintln!("warning: failed to install prometheus recorder: {}", err);
+        eprintln!("warning: failed to install prometheus recorder: {err}");
     }
 
-    let mut otlp_cfg = observability::OtlpConfig::from_env();
-    otlp_cfg.enabled = otlp_cfg.enabled && config.observability.otlp_enable;
-    if std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_err()
-        && std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_err()
-        && !config.observability.otlp_endpoint.trim().is_empty()
-    {
-        otlp_cfg.endpoint = config.observability.otlp_endpoint.clone();
-    }
-    if std::env::var("OTEL_SERVICE_NAME").is_err()
-        && !config.observability.service_name.trim().is_empty()
-    {
-        otlp_cfg.service_name = config.observability.service_name.clone();
-    }
+    let otlp_cfg = observability::OtlpConfig::new(
+        config.observability.otlp_enable,
+        &config.observability.otlp_endpoint,
+        &config.observability.service_name,
+    );
     let otlp_layer = observability::OtlpTraceLayer::new(otlp_cfg);
 
     setup_logger_with_observability(
@@ -68,15 +67,6 @@ async fn async_main() {
         event_layer,
         otlp_layer,
     );
-    config.apply(cli).unwrap();
-    let validate_res = config.validate();
-    if validate_res.is_err() {
-        panic!(
-            "config is not valid: {}.\nconfig is: {:?}",
-            validate_res.unwrap_err(),
-            config
-        );
-    }
 
     yam_server::app_run_with_observability(config, obs_hub).await;
 }

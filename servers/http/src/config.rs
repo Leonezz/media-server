@@ -18,6 +18,17 @@ pub struct ProtocolEndpointInfo {
     pub port: u16,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct MonitoringEndpointsInfo {
+    pub service_name: String,
+    pub otlp_enable: bool,
+    pub otlp_endpoint: String,
+    pub prometheus_url: String,
+    pub grafana_url: String,
+    pub grafana_embed_url: String,
+    pub jaeger_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerProtocolsInfo {
     pub version: String,
@@ -25,6 +36,8 @@ pub struct ServerProtocolsInfo {
     pub rtmp: ProtocolEndpointInfo,
     pub rtsp: ProtocolEndpointInfo,
     pub webrtc_udp: ProtocolEndpointInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitoring: Option<MonitoringEndpointsInfo>,
 }
 
 impl ServerProtocolsInfo {
@@ -38,6 +51,7 @@ impl ServerProtocolsInfo {
             rtmp: ProtocolEndpointInfo::default(),
             rtsp: ProtocolEndpointInfo::default(),
             webrtc_udp: ProtocolEndpointInfo::default(),
+            monitoring: None,
         }
     }
 }

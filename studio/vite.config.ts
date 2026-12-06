@@ -59,12 +59,16 @@ export default defineConfig({
     },
     proxy: {
       '/ext-proxy/jaeger': {
-        target: 'http://127.0.0.1:16686',
+        target:
+          process.env.YAM_JAEGER_URL || process.env.VITE_JAEGER_URL || 'http://127.0.0.1:16686',
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/ext-proxy\/jaeger/, ''),
       },
       '/ext-proxy/prom': {
-        target: 'http://127.0.0.1:9090',
+        target:
+          process.env.YAM_PROMETHEUS_URL ||
+          process.env.VITE_PROMETHEUS_URL ||
+          'http://127.0.0.1:9090',
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/ext-proxy\/prom/, ''),
       },

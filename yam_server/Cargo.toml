@@ -18,7 +18,7 @@ otlp = ["observability/otlp", "http-server/otlp"]
 [dependencies]
 tokio = { workspace = true }
 tracing = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
 config = { workspace = true }

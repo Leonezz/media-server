@@ -151,22 +151,60 @@ export function HistoryPage() {
   );
   const [promLoading, setPromLoading] = useState(false);
 
-  // External Endpoints
+  // External Endpoints (priority: user localStorage override -> yam_server CLI/config -> Vite env -> default)
   const [extPromUrl, setExtPromUrl] = useState(
-    () => localStorage.getItem('yams_ext_prom_url') || 'http://127.0.0.1:9090',
+    () =>
+      localStorage.getItem('yams_ext_prom_url') ||
+      serverInfo?.monitoring?.prometheus_url ||
+      (import.meta as any).env?.VITE_PROMETHEUS_URL ||
+      'http://127.0.0.1:9090',
   );
   const [extGrafanaUrl, setExtGrafanaUrl] = useState(
-    () => localStorage.getItem('yams_ext_grafana_url') || 'http://127.0.0.1:3000',
+    () =>
+      localStorage.getItem('yams_ext_grafana_url') ||
+      serverInfo?.monitoring?.grafana_url ||
+      (import.meta as any).env?.VITE_GRAFANA_URL ||
+      'http://127.0.0.1:3000',
   );
   const [extGrafanaEmbedUrl, setExtGrafanaEmbedUrl] = useState(
-    () => localStorage.getItem('yams_ext_grafana_embed') || '',
+    () =>
+      localStorage.getItem('yams_ext_grafana_embed') ||
+      serverInfo?.monitoring?.grafana_embed_url ||
+      '',
   );
   const [extJaegerUrl, setExtJaegerUrl] = useState(
-    () => localStorage.getItem('yams_ext_jaeger_url') || 'http://127.0.0.1:16686',
+    () =>
+      localStorage.getItem('yams_ext_jaeger_url') ||
+      serverInfo?.monitoring?.jaeger_url ||
+      (import.meta as any).env?.VITE_JAEGER_URL ||
+      'http://127.0.0.1:16686',
   );
 
   // OpenTelemetry Tab state
-  const [otelService, setOtelService] = useState('yam_server');
+  const [otelService, setOtelService] = useState(
+    () => serverInfo?.monitoring?.service_name || 'yam_server',
+  );
+
+  // Sync from yam_server `/rest/v1/server-info` (`[observability]` / CLI flags) when no local override is saved
+  useEffect(() => {
+    const mon = serverInfo?.monitoring;
+    if (!mon) return;
+    if (!localStorage.getItem('yams_ext_prom_url') && mon.prometheus_url) {
+      setExtPromUrl(mon.prometheus_url);
+    }
+    if (!localStorage.getItem('yams_ext_grafana_url') && mon.grafana_url) {
+      setExtGrafanaUrl(mon.grafana_url);
+    }
+    if (!localStorage.getItem('yams_ext_grafana_embed') && mon.grafana_embed_url) {
+      setExtGrafanaEmbedUrl(mon.grafana_embed_url);
+    }
+    if (!localStorage.getItem('yams_ext_jaeger_url') && mon.jaeger_url) {
+      setExtJaegerUrl(mon.jaeger_url);
+    }
+    if (mon.service_name) {
+      setOtelService(mon.service_name);
+    }
+  }, [serverInfo?.monitoring]);
   const [otelMode, setOtelMode] = useState<'waterfall' | 'jaeger_iframe'>('waterfall');
   const [tracesBusy, setTracesBusy] = useState(false);
   const [tracesErr, setTracesErr] = useState<string | null>(null);
