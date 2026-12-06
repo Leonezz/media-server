@@ -276,6 +276,62 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         stream_id: StreamId::new(Side::Server, Dir::Uni, 1),
         code: StreamResetErrorCode::DeliveryTimeout,
     }));
+
+    // Even when Group 1 and Group 2 call `finish_subgroup` (`GroupEnded`), if their bytes are still
+    // blocked in QUIC flow-control (`notify_uni_stream_flushed` not yet called), Group 3 MUST still
+    // reset Group 1 (`StreamId Uni 2`)!
+    if let Some(MoqtTransportAction::OpenUniDataStream { context, .. }) = p2
+        .actions
+        .iter()
+        .find(|a| matches!(a, MoqtTransportAction::OpenUniDataStream { .. }))
+    {
+        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 3));
+    }
+    engine.finish_subgroup(video_alias, GroupId(1));
+    engine.finish_subgroup(video_alias, GroupId(2));
+    let _ = engine.poll();
+
+    let vobj3 = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(3),
+        object_id: ObjectId(0),
+        publisher_priority: PublisherPriority(96),
+        properties: vec![],
+        payload: Bytes::from_static(b"idr-g3"),
+        is_keyframe: true,
+    };
+    engine.send_subgroup_object(video_alias, &vobj3, GroupOrder::Descending);
+    let p3 = engine.poll();
+    assert_eq!(engine.groups_reset_dropped(), 2);
+    assert!(p3.actions.contains(&MoqtTransportAction::ResetStream {
+        stream_id: StreamId::new(Side::Server, Dir::Uni, 2),
+        code: StreamResetErrorCode::DeliveryTimeout,
+    }));
+
+    // Once Group 2 flushes cleanly (`notify_uni_stream_flushed`), Group 4 will NOT reset Group 3
+    if let Some(MoqtTransportAction::OpenUniDataStream { context, .. }) = p3
+        .actions
+        .iter()
+        .find(|a| matches!(a, MoqtTransportAction::OpenUniDataStream { .. }))
+    {
+        engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 4));
+    }
+    engine.notify_uni_stream_flushed(StreamId::new(Side::Server, Dir::Uni, 3));
+    engine.finish_subgroup(video_alias, GroupId(3));
+    engine.notify_uni_stream_flushed(StreamId::new(Side::Server, Dir::Uni, 4));
+
+    let vobj4 = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(4),
+        object_id: ObjectId(0),
+        publisher_priority: PublisherPriority(96),
+        properties: vec![],
+        payload: Bytes::from_static(b"idr-g4"),
+        is_keyframe: true,
+    };
+    engine.send_subgroup_object(video_alias, &vobj4, GroupOrder::Descending);
+    let _ = engine.poll();
+    assert_eq!(engine.groups_reset_dropped(), 2);
 }
 
 #[test]

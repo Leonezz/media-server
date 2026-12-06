@@ -36,7 +36,6 @@ mod tests {
     use utils::traits::reader::ReadFrom;
 
     use crate::{
-        codec_bridge::split_annexb_nalus,
         egress::{MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind},
         ingest::MoqIngestEngine,
     };
@@ -197,7 +196,7 @@ mod tests {
         annexb.extend_from_slice(&[0, 0, 1]);
         annexb.extend_from_slice(TEST_IDR_NALU);
 
-        let parts = split_annexb_nalus(&annexb);
+        let parts = codec_common::video::reader::split_nalu_by_start_codes(&annexb).unwrap();
         assert_eq!(parts.len(), 3);
 
         let mut ingest = MoqIngestEngine::new();

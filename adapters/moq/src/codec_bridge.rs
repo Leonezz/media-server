@@ -236,46 +236,6 @@ pub fn decode_audio_config_from_track(
     }
 }
 
-/// Split an Annex-B H.264 bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NALU slices,
-/// accurately preserving the final trailing NALU.
-pub fn split_annexb_nalus(bytes: &[u8]) -> Vec<Bytes> {
-    let mut out = Vec::new();
-    let len = bytes.len();
-    let mut nalu_start: Option<usize> = None;
-    let mut i = 0;
-
-    while i + 3 <= len {
-        if i + 4 <= len && bytes[i..i + 4] == [0, 0, 0, 1] {
-            if let Some(start) = nalu_start
-                && start < i
-            {
-                out.push(Bytes::copy_from_slice(&bytes[start..i]));
-            }
-            i += 4;
-            nalu_start = Some(i);
-            continue;
-        }
-        if bytes[i..i + 3] == [0, 0, 1] {
-            if let Some(start) = nalu_start
-                && start < i
-            {
-                out.push(Bytes::copy_from_slice(&bytes[start..i]));
-            }
-            i += 3;
-            nalu_start = Some(i);
-            continue;
-        }
-        i += 1;
-    }
-
-    if let Some(start) = nalu_start
-        && start < len
-    {
-        out.push(Bytes::copy_from_slice(&bytes[start..len]));
-    }
-    out
-}
-
 /// Inspect whether `bytes` begins with an Annex-B start code (`00 00 01` or `00 00 00 01`).
 #[inline]
 pub fn looks_like_annexb(bytes: &[u8]) -> bool {
@@ -296,11 +256,13 @@ pub fn parse_h264_payload_auto(
     };
 
     let raw_nalus = if use_annexb {
-        split_annexb_nalus(payload)
+        codec_common::video::reader::split_nalu_by_start_codes(payload)?
     } else {
         match codec_common::video::reader::split_nalu_by_nalu_size_length(payload, 4) {
             Ok(v) => v,
-            Err(_) if looks_like_annexb(payload) => split_annexb_nalus(payload),
+            Err(_) if looks_like_annexb(payload) => {
+                codec_common::video::reader::split_nalu_by_start_codes(payload)?
+            }
             Err(e) => return Err(MoqAdapterError::CodecCommon(e)),
         }
     };

@@ -76,6 +76,8 @@ pub enum MoqtTransportAction {
         stream_id: StreamId,
         code: StreamResetErrorCode,
     },
+    /// Cancel a queued subgroup stream open that has not yet been assigned a QUIC `StreamId`.
+    CancelPendingSubgroup { key: OutboundSubgroupKey },
     /// Send STOP_SENDING on an inbound stream.
     StopSending {
         stream_id: StreamId,
@@ -153,9 +155,11 @@ struct InboundUniState {
 
 #[derive(Debug)]
 struct ActiveOutboundSubgroup {
+    track_kind: MoqStandardTrackKind,
     stream_id: Option<StreamId>,
     pending_buf: BytesMut,
     pending_fin: bool,
+    finished: bool,
     next_expected_obj_id: ObjectId,
 }
 
@@ -208,6 +212,7 @@ pub struct MoqtSessionEngine {
     // Data plane streams
     inbound_uni: HashMap<StreamId, InboundUniState>,
     outbound_subgroups: HashMap<OutboundSubgroupKey, ActiveOutboundSubgroup>,
+    uni_stream_to_subgroup: HashMap<StreamId, OutboundSubgroupKey>,
     active_video_group_order: VecDeque<OutboundSubgroupKey>,
     pending_fetches: HashMap<RequestId, BytesMut>,
 
@@ -249,6 +254,7 @@ impl MoqtSessionEngine {
             inbound_alias_to_track: HashMap::new(),
             inbound_uni: HashMap::new(),
             outbound_subgroups: HashMap::new(),
+            uni_stream_to_subgroup: HashMap::new(),
             active_video_group_order: VecDeque::new(),
             pending_fetches: HashMap::new(),
             groups_reset_dropped: 0,
@@ -301,6 +307,8 @@ impl MoqtSessionEngine {
             OutboundUniContext::Subgroup { key, .. } => {
                 if let Some(sub) = self.outbound_subgroups.get_mut(key) {
                     sub.stream_id = Some(stream_id);
+                    self.uni_stream_to_subgroup.insert(stream_id, *key);
+                    let track_kind = sub.track_kind;
                     if !sub.pending_buf.is_empty() || sub.pending_fin {
                         let bytes = sub.pending_buf.split().freeze();
                         let fin = sub.pending_fin;
@@ -309,7 +317,7 @@ impl MoqtSessionEngine {
                             bytes,
                             fin,
                         });
-                        if fin {
+                        if fin && track_kind != MoqStandardTrackKind::Video {
                             self.remove_outbound_subgroup(key);
                         }
                     }
@@ -736,10 +744,16 @@ impl MoqtSessionEngine {
                     {
                         self.groups_reset_dropped += 1;
                         if let Some(sid) = stale.stream_id {
+                            self.uni_stream_to_subgroup.remove(&sid);
                             self.pending_actions.push(MoqtTransportAction::ResetStream {
                                 stream_id: sid,
                                 code: StreamResetErrorCode::DeliveryTimeout,
                             });
+                        } else {
+                            self.pending_actions
+                                .push(MoqtTransportAction::CancelPendingSubgroup {
+                                    key: oldest_key,
+                                });
                         }
                     }
                 }
@@ -772,9 +786,11 @@ impl MoqtSessionEngine {
                 self.outbound_subgroups.insert(
                     key,
                     ActiveOutboundSubgroup {
+                        track_kind: obj.track,
                         stream_id: None,
                         pending_buf: BytesMut::new(),
                         pending_fin: false,
+                        finished: false,
                         next_expected_obj_id: obj.object_id.next(),
                     },
                 );
@@ -820,14 +836,25 @@ impl MoqtSessionEngine {
     }
 
     /// Gracefully finish an open subgroup stream (`FIN` with `END_OF_GROUP` flag set).
+    ///
+    /// Video groups remain tracked in `active_video_group_order` until [`Self::notify_uni_stream_flushed`]
+    /// confirms all buffered bytes + `FIN` were accepted by QUIC flow control, ensuring slow consumers
+    /// whose `send_buffers` back up across GOP boundaries still trigger `RESET_STREAM` eviction.
     pub fn finish_subgroup(&mut self, track_alias: TrackAlias, group_id: GroupId) {
         let key = OutboundSubgroupKey {
             track_alias,
             group_id,
             subgroup_id: SubgroupId(0),
         };
-        if let Some(mut sub) = self.outbound_subgroups.remove(&key) {
-            self.active_video_group_order.retain(|k| *k != key);
+        let Some(sub) = self.outbound_subgroups.get_mut(&key) else {
+            return;
+        };
+        if sub.finished {
+            return;
+        }
+        sub.finished = true;
+
+        if sub.track_kind == MoqStandardTrackKind::Video {
             if let Some(sid) = sub.stream_id {
                 self.pending_actions.push(MoqtTransportAction::WriteStream {
                     stream_id: sid,
@@ -836,8 +863,30 @@ impl MoqtSessionEngine {
                 });
             } else {
                 sub.pending_fin = true;
-                self.outbound_subgroups.insert(key, sub);
             }
+        } else if let Some(sid) = sub.stream_id {
+            self.uni_stream_to_subgroup.remove(&sid);
+            self.outbound_subgroups.remove(&key);
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id: sid,
+                bytes: Bytes::new(),
+                fin: true,
+            });
+        } else {
+            sub.pending_fin = true;
+        }
+    }
+
+    /// Called by the QUIC transport driver once all queued bytes + `FIN` for `stream_id` have been
+    /// flushed into `quinn_proto::SendStream` (or the stream was closed/stopped by peer).
+    pub fn notify_uni_stream_flushed(&mut self, stream_id: StreamId) {
+        if let Some(&key) = self.uni_stream_to_subgroup.get(&stream_id)
+            && self
+                .outbound_subgroups
+                .get(&key)
+                .is_some_and(|sub| sub.finished || sub.pending_fin)
+        {
+            self.remove_outbound_subgroup(&key);
         }
     }
 
@@ -1147,7 +1196,11 @@ impl MoqtSessionEngine {
     }
 
     fn remove_outbound_subgroup(&mut self, key: &OutboundSubgroupKey) {
-        self.outbound_subgroups.remove(key);
+        if let Some(sub) = self.outbound_subgroups.remove(key)
+            && let Some(sid) = sub.stream_id
+        {
+            self.uni_stream_to_subgroup.remove(&sid);
+        }
         self.active_video_group_order.retain(|k| k != key);
     }
 

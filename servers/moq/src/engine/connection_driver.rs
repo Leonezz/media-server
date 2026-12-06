@@ -447,6 +447,14 @@ impl QuicMoqConnectionDriver {
                             .send_stream(stream_id)
                             .reset(VarInt::from_u64(code.to_code()).unwrap_or(VarInt::MAX));
                     }
+                    MoqtTransportAction::CancelPendingSubgroup { key } => {
+                        self.pending_uni_opens.retain(|item| {
+                            !matches!(
+                                item.context,
+                                OutboundUniContext::Subgroup { key: k, .. } if k == key
+                            )
+                        });
+                    }
                     MoqtTransportAction::StopSending { stream_id, code } => {
                         let _ = self
                             .conn
@@ -562,6 +570,9 @@ impl QuicMoqConnectionDriver {
                 }
                 Err(WriteError::Stopped(_) | WriteError::ClosedStream) => {
                     self.send_buffers.remove(&sid);
+                    if let Some(moqt) = &mut self.moqt {
+                        moqt.notify_uni_stream_flushed(sid);
+                    }
                     return;
                 }
             }
@@ -571,6 +582,9 @@ impl QuicMoqConnectionDriver {
             match send.finish() {
                 Ok(()) | Err(FinishError::ClosedStream | FinishError::Stopped(_)) => {
                     self.send_buffers.remove(&sid);
+                    if let Some(moqt) = &mut self.moqt {
+                        moqt.notify_uni_stream_flushed(sid);
+                    }
                 }
             }
         } else if buf.is_empty_and_no_fin() {

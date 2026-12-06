@@ -191,7 +191,7 @@ impl MoqSessionTask {
                 }
                 maybe_frame = recv_egress_frame(&mut self.egress) => {
                     if let Some(frame) = maybe_frame {
-                        self.handle_egress_media_frame(frame);
+                        self.handle_egress_media_batch(frame);
                     } else {
                         // Upstream stream ended
                         close_reason = "upstream_ended".to_owned();
@@ -921,6 +921,46 @@ impl MoqSessionTask {
             subscribed_tracks: Vec::new(),
         });
         Ok(())
+    }
+
+    fn handle_egress_media_batch(&mut self, first_frame: MediaFrame) {
+        const MAX_NORMAL_BATCH: usize = 32;
+        const LAG_FAST_FORWARD_THRESHOLD: usize = 180;
+
+        let mut batch = Vec::with_capacity(MAX_NORMAL_BATCH);
+        batch.push(first_frame);
+
+        if let Some(eg) = &mut self.egress {
+            let pending = eg.media_rx.len();
+            let drain_limit = if pending > LAG_FAST_FORWARD_THRESHOLD {
+                pending.min(2048)
+            } else {
+                pending.min(MAX_NORMAL_BATCH - 1)
+            };
+            for _ in 0..drain_limit {
+                match eg.media_rx.try_recv() {
+                    Ok(f) => batch.push(f),
+                    Err(_) => break,
+                }
+            }
+            if pending > LAG_FAST_FORWARD_THRESHOLD {
+                if let Some(last_kf_idx) = batch.iter().rposition(MediaFrame::is_video_key_frame) {
+                    let mut compacted = Vec::with_capacity(batch.len() - last_kf_idx + 4);
+                    for (idx, f) in batch.into_iter().enumerate() {
+                        if idx >= last_kf_idx || f.is_sequence_header() || f.is_metadata() {
+                            compacted.push(f);
+                        }
+                    }
+                    batch = compacted;
+                } else if pending > LAG_FAST_FORWARD_THRESHOLD * 2 {
+                    let _ = eg.control_tx.try_send(StreamControl::RequestKeyFrame);
+                }
+            }
+        }
+
+        for frame in batch {
+            self.handle_egress_media_frame(frame);
+        }
     }
 
     fn handle_egress_media_frame(&mut self, frame: MediaFrame) {

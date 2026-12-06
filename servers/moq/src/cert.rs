@@ -301,6 +301,9 @@ pub fn build_quic_server_config(
     let mut transport = TransportConfig::default();
     transport.max_concurrent_bidi_streams(VarInt::from_u32(256));
     transport.max_concurrent_uni_streams(VarInt::from_u32(1024));
+    transport.send_window(16 * 1024 * 1024);
+    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
     transport.datagram_receive_buffer_size(Some(1_048_576));
     transport.datagram_send_buffer_size(1_048_576);
     if let Ok(idle) = Duration::from_millis(cfg.idle_timeout_ms).try_into() {

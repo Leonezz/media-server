@@ -457,6 +457,8 @@ impl WebRtcSession {
             let turn_sock = self.turn_udp_v4.clone();
 
             tokio::select! {
+                biased;
+
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(SessionCommand::Packet(pkt)) => {
@@ -495,6 +497,18 @@ impl WebRtcSession {
                         }
                     }
                 }
+                _ = sleep_until_optional(next_ice_deadline) => {
+                    let now = Instant::now();
+                    let poll = self.ice.handle_timeout(now);
+                    if let Err(err) = self.process_ice_poll(now, poll).await {
+                        tracing::debug!(session_id = %self.session_id, "ice timeout error: {}", err);
+                    }
+                }
+                _ = tick.tick() => {
+                    if let Err(err) = self.on_tick().await {
+                        tracing::debug!(session_id = %self.session_id, "tick error: {}", err);
+                    }
+                }
                 stream_ev = recv_stream_event(&mut self.stream_handle) => {
                     match stream_ev {
                         StreamLoopEvent::PublishControl(Some(StreamControl::RequestKeyFrame)) => {
@@ -509,38 +523,13 @@ impl WebRtcSession {
                         }
                         StreamLoopEvent::PublishControl(_) => {}
                         StreamLoopEvent::SubscribeFrame(Some(media_frame)) => {
-                            if let Some(rid) = media_frame.video_layer() {
-                                self.update_whep_active_layer(rid);
-                            }
-                            if matches!(media_frame, MediaFrame::VideoConfig { .. }) {
-                                if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
-                                    && let Some(ref mut pkt) = self.video_packetizer
-                                {
-                                    let _ = pkt.packetize(item);
-                                }
-                            } else if self.srtp.is_some()
-                                && let Err(err) = self.send_media_frame(media_frame).await
-                            {
-                                tracing::debug!(session_id = %self.session_id, "send_media_frame error: {}", err);
-                            }
+                            self.handle_whep_egress_batch(media_frame).await;
                         }
                         StreamLoopEvent::SubscribeFrame(None) => {
                             tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
                             self.obs.close_reason = "stream_closed";
                             break;
                         }
-                    }
-                }
-                _ = sleep_until_optional(next_ice_deadline) => {
-                    let now = Instant::now();
-                    let poll = self.ice.handle_timeout(now);
-                    if let Err(err) = self.process_ice_poll(now, poll).await {
-                        tracing::debug!(session_id = %self.session_id, "ice timeout error: {}", err);
-                    }
-                }
-                _ = tick.tick() => {
-                    if let Err(err) = self.on_tick().await {
-                        tracing::debug!(session_id = %self.session_id, "tick error: {}", err);
                     }
                 }
             }
@@ -1865,7 +1854,73 @@ impl WebRtcSession {
         })
     }
 
+    async fn handle_whep_egress_batch(&mut self, first_frame: MediaFrame) {
+        const MAX_NORMAL_BATCH: usize = 16;
+        const LAG_FAST_FORWARD_THRESHOLD: usize = 180;
+
+        let mut frames = Vec::with_capacity(MAX_NORMAL_BATCH);
+        frames.push(first_frame);
+
+        let backlog = match &mut self.stream_handle {
+            StreamHandle::Subscribe(sub) => {
+                let pending = sub.media_receiver.len();
+                let drain_limit = if pending > LAG_FAST_FORWARD_THRESHOLD {
+                    pending.min(2048)
+                } else {
+                    pending.min(MAX_NORMAL_BATCH - 1)
+                };
+                for _ in 0..drain_limit {
+                    match sub.media_receiver.try_recv() {
+                        Ok(f) => frames.push(f),
+                        Err(_) => break,
+                    }
+                }
+                if pending > LAG_FAST_FORWARD_THRESHOLD {
+                    if let Some(last_kf_idx) =
+                        frames.iter().rposition(MediaFrame::is_video_key_frame)
+                    {
+                        let mut compacted = Vec::with_capacity(frames.len() - last_kf_idx + 4);
+                        for (idx, f) in frames.into_iter().enumerate() {
+                            if idx >= last_kf_idx || f.is_sequence_header() || f.is_metadata() {
+                                compacted.push(f);
+                            }
+                        }
+                        frames = compacted;
+                    } else if pending > LAG_FAST_FORWARD_THRESHOLD * 2 {
+                        let _ = sub.control_sender.try_send(StreamControl::RequestKeyFrame);
+                    }
+                }
+                pending
+            }
+            StreamHandle::Publish(_) => 0,
+        };
+        let _ = backlog;
+
+        for media_frame in frames {
+            if let Some(rid) = media_frame.video_layer() {
+                self.update_whep_active_layer(rid);
+            }
+            if matches!(media_frame, MediaFrame::VideoConfig { .. }) {
+                if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
+                    && let Some(ref mut pkt) = self.video_packetizer
+                {
+                    let _ = pkt.packetize(item);
+                }
+            } else if self.srtp.is_some()
+                && let Err(err) = self.send_media_frame(media_frame).await
+            {
+                tracing::debug!(session_id = %self.session_id, "send_media_frame error: {}", err);
+            }
+        }
+    }
+
     async fn send_media_frame(&mut self, frame: MediaFrame) -> WebRtcServerResult<()> {
+        if let MediaFrame::Audio { frame_info, .. } = &frame
+            && frame_info.codec_id != codec_common::audio::AudioCodecCommon::OPUS
+        {
+            return Ok(());
+        }
+
         let ingested_at = frame.ingested_at();
         let is_video = frame.is_video() && !frame.is_sequence_header();
         let is_keyframe = frame.is_video_key_frame();
@@ -2064,6 +2119,8 @@ impl WebRtcSession {
 
 fn bind_ephemeral_turn_udp_v4() -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     sock.set_nonblocking(true)?;
     sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).into())?;
     UdpSocket::from_std(sock.into())

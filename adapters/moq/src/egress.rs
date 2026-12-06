@@ -269,7 +269,12 @@ impl MoqEgressEngine {
                 let obj_id = self.video_next_obj;
                 self.video_next_obj = obj_id.next();
 
-                let mut avcc_bytes = Vec::with_capacity(payload.bytes_cnt(4));
+                let raw_cap_hint = match payload {
+                    codec_common::video::VideoFrameUnit::H264 { nal_units } => nal_units
+                        .iter()
+                        .fold(0usize, |acc, u| acc + u.body.len() + 8),
+                };
+                let mut avcc_bytes = Vec::with_capacity(raw_cap_hint);
                 let mut writer = io::Cursor::new(&mut avcc_bytes);
                 VideoFrameUnitAvccWriter(payload, 4).write_to(&mut writer)?;
 
