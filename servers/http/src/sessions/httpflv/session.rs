@@ -1,11 +1,15 @@
 use std::io;
 
 use byteorder::{BigEndian, WriteBytesExt};
-use codec_common::video::{H264VideoConfig, VideoConfig};
+use codec_common::{
+    audio::{AudioCodecCommon, AudioConfig},
+    video::{H264VideoConfig, VideoConfig},
+};
 use flv_formats::{header::FLVHeader, tag::flv_tag_header::FLVTagHeader};
 use num::ToPrimitive;
 use server_utils::stream_properities::StreamProperties;
 use stream_center::{
+    control::StreamControl,
     events::{EndpointInfo, StreamCenterEvent, SubscribeResponse},
     gop::MediaFrame,
     stream_center::StreamCenter,
@@ -106,15 +110,50 @@ impl HttpFlvSession {
             bytes.write_u32::<BigEndian>(0)?;
         }
 
+        // Proactively request an IDR keyframe so WebRTC/RTP publishers without a recent cached GOP
+        // emit SPS/PPS + IDR immediately for fast HTTP-FLV startup.
+        let _ = response
+            .control_sender
+            .try_send(StreamControl::RequestKeyFrame);
+
         let mut close_reason = "stream_closed";
         let mut has_video_sequence_header = !self.has_video;
         let mut has_audio_sequence_header = !self.has_audio;
+        let mut first_video_frame_flushed = false;
         loop {
             match response.media_receiver.recv().await {
                 None => {
                     break;
                 }
-                Some(frame) => {
+                Some(mut frame) => {
+                    // Legacy FLV (`video/x-flv`) does not carry Opus audio; skip Opus frames cleanly
+                    // so WebRTC WHIP (H.264 + Opus) streams can be pulled via HTTP-FLV seamlessly.
+                    match &mut frame {
+                        MediaFrame::AudioConfig { config, .. }
+                            if !self.has_audio
+                                || matches!(config.as_ref(), AudioConfig::Opus(_)) =>
+                        {
+                            has_audio_sequence_header = true;
+                            continue;
+                        }
+                        MediaFrame::Audio { frame_info, .. }
+                            if !self.has_audio || frame_info.codec_id == AudioCodecCommon::OPUS =>
+                        {
+                            continue;
+                        }
+                        MediaFrame::Metadata { metadata, .. } => {
+                            if !self.has_audio
+                                || metadata.audio_codec == Some(AudioCodecCommon::OPUS)
+                            {
+                                metadata.audio_codec = None;
+                                metadata.audio_sample_rate = None;
+                                metadata.audio_sample_size = None;
+                                metadata.audio_channels = None;
+                            }
+                        }
+                        _ => {}
+                    }
+
                     if !has_audio_sequence_header {
                         has_audio_sequence_header = frame.is_audio() && frame.is_sequence_header();
                     }
@@ -142,8 +181,12 @@ impl HttpFlvSession {
                     self.obs
                         .on_tag_written(is_video_seq, is_audio_seq, is_video, is_audio);
 
-                    if bytes.len() < self._config.chunk_size as usize {
+                    let force_initial_flush = !first_video_frame_flushed && is_coded_video;
+                    if !force_initial_flush && bytes.len() < self._config.chunk_size as usize {
                         continue;
+                    }
+                    if is_coded_video {
+                        first_video_frame_flushed = true;
                     }
 
                     let chunk_len = bytes.len() as u64;

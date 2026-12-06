@@ -19,7 +19,7 @@ use crate::{
     gop::{GopQueue, MediaFrame},
     metadata::StreamMetadata,
     mix_queue::MixQueue,
-    obs::StreamSourceObs,
+    obs::{StreamSourceObs, play_protocol_label},
     signal::StreamSignal,
     stream_center::StreamSourceDynamicInfo,
 };
@@ -69,11 +69,14 @@ pub enum ConsumeGopCache {
     GopCount(u64),
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct PlayStat {
+    pub joined_at: Instant,
     pub video_sh_sent: bool,
     pub audio_sh_sent: bool,
     pub first_key_frame_sent: bool,
+    pub first_video_ms: Option<f64>,
+    pub first_audio_ms: Option<f64>,
     pub video_frames_sent: u64,
     pub audio_frames_sent: u64,
     pub script_frames_sent: u64,
@@ -81,6 +84,25 @@ pub struct PlayStat {
     pub video_frame_send_fail_cnt: u64,
     pub audio_frame_send_fail_cnt: u64,
     pub script_frame_send_fail_cnt: u64,
+}
+
+impl Default for PlayStat {
+    fn default() -> Self {
+        Self {
+            joined_at: Instant::now(),
+            video_sh_sent: false,
+            audio_sh_sent: false,
+            first_key_frame_sent: false,
+            first_video_ms: None,
+            first_audio_ms: None,
+            video_frames_sent: 0,
+            audio_frames_sent: 0,
+            script_frames_sent: 0,
+            video_frame_send_fail_cnt: 0,
+            audio_frame_send_fail_cnt: 0,
+            script_frame_send_fail_cnt: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -268,23 +290,88 @@ impl StreamSource {
         if let Err(err) = self.gop_cache.append_frame(frame.clone()) {
             tracing::error!("append frame to gop cache failed: {:?}", err);
         }
-        self.obs
-            .on_gop_cache_updated(&self.gop_cache, &self.mix_queue, now);
+        let ingest_q_len = self.data_receiver.len();
+        let ingest_q_cap = self.data_receiver.max_capacity();
+        let sub_max_backlog = {
+            let dist = self.data_distributer.read().await;
+            dist.values()
+                .map(|h| {
+                    h.data_sender
+                        .max_capacity()
+                        .saturating_sub(h.data_sender.capacity())
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        self.obs.on_gop_cache_updated(
+            &self.gop_cache,
+            &self.mix_queue,
+            ingest_q_len,
+            ingest_q_cap,
+            sub_max_backlog,
+            now,
+        );
 
         if self.data_distributer.read().await.is_empty() {
             return Ok(());
         }
 
-        let update_stat = |stat: &mut PlayStat, frame: &MediaFrame, fail: bool| {
+        let stream_key_str = self.identifier.to_string();
+        let update_stat = |stat: &mut PlayStat,
+                           ep: &EndpointInfo,
+                           proto: &PlayProtocol,
+                           frame: &MediaFrame,
+                           fail: bool| {
             if fail {
                 StreamSourceObs::on_subscriber_send_fail();
             }
             if frame.is_video() {
                 stat.video_frame_send_fail_cnt += <bool as Into<u64>>::into(fail);
                 stat.video_frames_sent += <bool as Into<u64>>::into(!fail);
+                if !fail && !frame.is_sequence_header() && stat.first_video_ms.is_none() {
+                    let ms = (now.saturating_duration_since(stat.joined_at).as_secs_f64()
+                        * 1000.0
+                        * 10.0)
+                        .round()
+                        / 10.0;
+                    stat.first_video_ms = Some(ms);
+                    if let Some(ref sid) = ep.session_id {
+                        observability::obs_event!(
+                            info,
+                            node = %sid,
+                            stream = %stream_key_str,
+                            domain = "media",
+                            kind = "session.first_video_frame",
+                            role = "play",
+                            protocol = %play_protocol_label(proto),
+                            elapsed_ms = ms,
+                            keyframe = frame.is_video_key_frame(),
+                        );
+                    }
+                }
             } else if frame.is_audio() {
                 stat.audio_frame_send_fail_cnt += <bool as Into<u64>>::into(fail);
                 stat.audio_frames_sent += <bool as Into<u64>>::into(!fail);
+                if !fail && !frame.is_sequence_header() && stat.first_audio_ms.is_none() {
+                    let ms = (now.saturating_duration_since(stat.joined_at).as_secs_f64()
+                        * 1000.0
+                        * 10.0)
+                        .round()
+                        / 10.0;
+                    stat.first_audio_ms = Some(ms);
+                    if let Some(ref sid) = ep.session_id {
+                        observability::obs_event!(
+                            info,
+                            node = %sid,
+                            stream = %stream_key_str,
+                            domain = "media",
+                            kind = "session.first_audio_frame",
+                            role = "play",
+                            protocol = %play_protocol_label(proto),
+                            elapsed_ms = ms,
+                        );
+                    }
+                }
             } else {
                 stat.script_frame_send_fail_cnt += <bool as Into<u64>>::into(fail);
                 stat.script_frames_sent += <bool as Into<u64>>::into(!fail);
@@ -353,7 +440,13 @@ impl StreamSource {
                 if frame.is_video_key_frame() {
                     handler.stat.first_key_frame_sent = true;
                 }
-                update_stat(&mut handler.stat, &frame, res.is_err());
+                update_stat(
+                    &mut handler.stat,
+                    &handler.endpoint,
+                    &handler.play_protocol,
+                    &frame,
+                    res.is_err(),
+                );
             }
         }
 
@@ -384,7 +477,7 @@ impl StreamSource {
         update_stat: F,
     ) -> StreamCenterResult<()>
     where
-        F: Fn(&mut PlayStat, &MediaFrame, bool),
+        F: Fn(&mut PlayStat, &EndpointInfo, &PlayProtocol, &MediaFrame, bool),
     {
         let span = trace_span!(
             "new comsumer dump gop cache",
@@ -512,7 +605,13 @@ impl StreamSource {
                         err
                     );
                 }
-                update_stat(&mut handler.stat, frame, res.is_err());
+                update_stat(
+                    &mut handler.stat,
+                    &handler.endpoint,
+                    &handler.play_protocol,
+                    frame,
+                    res.is_err(),
+                );
             }
 
             handler.stat.first_key_frame_sent = true;

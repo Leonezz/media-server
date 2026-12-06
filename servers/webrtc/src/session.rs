@@ -539,6 +539,7 @@ impl WebRtcSession {
                 .map(|t| t.ssrc)
                 .unwrap_or(1);
             if let Some(twcc) = self.twcc_receiver.build_feedback(sender_ssrc, media_ssrc) {
+                self.obs.on_twcc_feedback_tx();
                 let compound = RtcpCompoundPacket::builder()
                     .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
                         twcc,
@@ -672,6 +673,7 @@ impl WebRtcSession {
             && let Some(payload) = pkt.header.get_extension_payload(twcc_id)
             && let Some(twcc_seq) = decode_transport_wide_cc(&payload)
         {
+            self.obs.on_twcc_pkt_rx();
             self.twcc_receiver.on_packet(twcc_seq, Instant::now());
         }
 

@@ -93,6 +93,9 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 hdrhistogram = { version = "7.5", default-features = false }
 schemars = "0.8"
+libc = "0.2"
+pprof = { version = "0.14", default-features = false, features = ["flamegraph"] }
+fxprof-processed-profile = "0.8"
 
 observability = { path = "observability" }
 
@@ -144,9 +147,9 @@ tracing-subscriber = { workspace = true, features = [
     "env-filter",
 ] }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
 time = { workspace = true, features = ["macros"] }
 tracing-appender = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -157,3 +160,21 @@ observability = { workspace = true }
 stun_client = { workspace = true }
 stun_server = { workspace = true }
 turn_server = { workspace = true }
+
+[features]
+default = []
+# Lightweight real-time process CPU% (user/sys) & RSS telemetry via getrusage (default off)
+cpu-stats = ["observability/cpu-stats", "yam_server/cpu-stats"]
+# On-demand SIGPROF call-stack sampling, Flamegraph SVG & per-module CPU breakdown (default off)
+cpu-profiling = ["cpu-stats", "observability/cpu-profiling", "yam_server/cpu-profiling"]
+# Optional OpenTelemetry OTLP/HTTP trace exporter to Jaeger / Grafana Tempo / OTel Collector (default off)
+otlp = ["observability/otlp", "yam_server/otlp"]
+# Convenience bundle enabling all optional observability probes & exporters
+full-observability = ["cpu-profiling", "otlp"]
+
+# Dedicated optimized profile preserving frame-friendly debug line tables for CPU flamegraphs:
+# Usage: RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --features cpu-profiling
+[profile.profiling]
+inherits = "release"
+debug = 1
+strip = false

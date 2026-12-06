@@ -1,0 +1,299 @@
+import { shortId } from '@/lib/utils';
+import type {
+  EventRecord,
+  NodeReport,
+  StreamSnapshot,
+  SubscriberEndpointSnapshot,
+  TurnAllocationSnapshot,
+} from '@/types/observability';
+import {
+  buildHttpFlvMilestones,
+  buildRtmpMilestones,
+  buildRtspMilestones,
+  buildWebRtcMilestones,
+} from './protocol-builders';
+
+export interface MilestoneStep {
+  id: string;
+  title: string;
+  detail: string;
+  status: 'done' | 'active' | 'pending' | 'error';
+  atUnixMs?: number;
+  relMs?: number;
+  costLabel?: string;
+}
+
+export interface FirstFrameTiming {
+  done: boolean;
+  relMs?: number;
+  atUnixMs?: number;
+}
+
+export function findFirstEvent(
+  events: EventRecord[],
+  predicate: (e: EventRecord) => boolean,
+): EventRecord | undefined {
+  let best: EventRecord | undefined;
+  for (const ev of events) {
+    if (!predicate(ev)) continue;
+    if (!best || ev.timestamp_unix_ms < best.timestamp_unix_ms) {
+      best = ev;
+    }
+  }
+  return best;
+}
+
+export function formatRelMs(ms: number | undefined): string | null {
+  if (ms === undefined || !Number.isFinite(ms)) return null;
+  const clamped = Math.max(0, ms);
+  if (clamped < 1000) return `+${clamped.toFixed(clamped < 10 ? 1 : 0)} ms`;
+  return `+${(clamped / 1000).toFixed(2)} s`;
+}
+
+export function mergeEntityEvents(
+  report: NodeReport,
+  globalEvents: EventRecord[],
+  parentStream?: NodeReport<StreamSnapshot> | null,
+): EventRecord[] {
+  const bySeq = new Map<number, EventRecord>();
+  for (const ev of report.recent_events) {
+    bySeq.set(ev.seq, ev);
+  }
+  for (const ev of globalEvents) {
+    if (
+      ev.node === report.meta.key ||
+      (report.meta.kind === 'stream' && ev.stream === report.meta.key)
+    ) {
+      bySeq.set(ev.seq, ev);
+    }
+  }
+  if (parentStream) {
+    for (const ev of parentStream.recent_events) {
+      if (
+        ev.kind.startsWith('stream.') &&
+        (report.meta.kind === 'stream' ||
+          String(ev.fields.session_id ?? '').includes(report.meta.key))
+      ) {
+        bySeq.set(ev.seq, ev);
+      }
+    }
+  }
+  return Array.from(bySeq.values()).sort((a, b) => a.timestamp_unix_ms - b.timestamp_unix_ms);
+}
+
+export function buildMilestoneSteps(params: {
+  report: NodeReport;
+  mergedEvents: EventRecord[];
+  parentStream?: NodeReport<StreamSnapshot> | null;
+  subscriberSnap?: SubscriberEndpointSnapshot | null;
+}): MilestoneStep[] {
+  const { report, mergedEvents, parentStream, subscriberSnap } = params;
+  const t0 = report.meta.created_unix_ms;
+  const isClosed = report.lifecycle.state === 'closed';
+  const closedAt = report.lifecycle.state === 'closed' ? report.lifecycle.closed_unix_ms : undefined;
+  const streamSnap = parentStream?.snapshot;
+
+  const firstVideoEv = findFirstEvent(
+    mergedEvents,
+    (e) => e.kind === 'session.first_video_frame' || e.kind === 'stream.first_video_frame',
+  );
+  const firstAudioEv = findFirstEvent(
+    mergedEvents,
+    (e) => e.kind === 'session.first_audio_frame' || e.kind === 'stream.first_audio_frame',
+  );
+
+  const resolveFirstVideoMs = (
+    hasVideoFrames: boolean,
+    isPublisher: boolean,
+  ): FirstFrameTiming => {
+    if (firstVideoEv) {
+      const rel =
+        typeof firstVideoEv.fields.elapsed_ms === 'number'
+          ? firstVideoEv.fields.elapsed_ms
+          : firstVideoEv.timestamp_unix_ms - t0;
+      return { done: true, relMs: rel, atUnixMs: firstVideoEv.timestamp_unix_ms };
+    }
+    if (!isPublisher && subscriberSnap?.first_video_ms !== undefined) {
+      return {
+        done: true,
+        relMs: subscriberSnap.first_video_ms,
+        atUnixMs: t0 + subscriberSnap.first_video_ms,
+      };
+    }
+    if (isPublisher && streamSnap?.first_video_frame_ms !== undefined) {
+      const base = parentStream?.meta.created_unix_ms ?? t0;
+      return {
+        done: true,
+        relMs: Math.max(0, base + streamSnap.first_video_frame_ms - t0),
+        atUnixMs: base + streamSnap.first_video_frame_ms,
+      };
+    }
+    return { done: hasVideoFrames };
+  };
+
+  const resolveFirstAudioMs = (
+    hasAudioFrames: boolean,
+    isPublisher: boolean,
+  ): FirstFrameTiming => {
+    if (firstAudioEv) {
+      const rel =
+        typeof firstAudioEv.fields.elapsed_ms === 'number'
+          ? firstAudioEv.fields.elapsed_ms
+          : firstAudioEv.timestamp_unix_ms - t0;
+      return { done: true, relMs: rel, atUnixMs: firstAudioEv.timestamp_unix_ms };
+    }
+    if (!isPublisher && subscriberSnap?.first_audio_ms !== undefined) {
+      return {
+        done: true,
+        relMs: subscriberSnap.first_audio_ms,
+        atUnixMs: t0 + subscriberSnap.first_audio_ms,
+      };
+    }
+    if (isPublisher && streamSnap?.first_audio_frame_ms !== undefined) {
+      const base = parentStream?.meta.created_unix_ms ?? t0;
+      return {
+        done: true,
+        relMs: Math.max(0, base + streamSnap.first_audio_frame_ms - t0),
+        atUnixMs: base + streamSnap.first_audio_frame_ms,
+      };
+    }
+    return { done: hasAudioFrames };
+  };
+
+  const ctx = {
+    report,
+    mergedEvents,
+    t0,
+    isClosed,
+    closedAt,
+    streamSnap,
+    subscriberSnap,
+    resolveFirstVideoMs,
+    resolveFirstAudioMs,
+  };
+
+  switch (report.meta.kind) {
+    case 'webrtc_session':
+      return buildWebRtcMilestones(ctx);
+    case 'rtmp_session':
+      return buildRtmpMilestones(ctx);
+    case 'rtsp_session':
+      return buildRtspMilestones(ctx);
+    case 'httpflv_session':
+      return buildHttpFlvMilestones(ctx);
+    case 'stream': {
+      const s = report.snapshot as StreamSnapshot;
+      const pubEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.published');
+      const vCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.video_config_updated');
+      const aCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.audio_config_updated');
+      const subEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.subscriber_joined');
+
+      return [
+        {
+          id: 'pub',
+          title: `流中枢注册开播 (${s.topology.publisher.protocol.toUpperCase()} 推流)`,
+          detail: `${s.app}/${s.stream_name} · 推流端 ${s.topology.publisher.peer_addr ?? '-'} (#${shortId(s.topology.publisher.session_id)})`,
+          status: 'done',
+          atUnixMs: pubEv?.timestamp_unix_ms ?? t0,
+          relMs: 0,
+        },
+        {
+          id: 'v-cfg',
+          title: '视频编码头解析 (SPS / PPS)',
+          detail: s.video_config
+            ? `${s.video_config.codec} ${s.video_config.profile_name} L${(s.video_config.level_idc / 10).toFixed(1)} · ${s.video_config.width}×${s.video_config.height} · ${s.video_config.bit_depth_luma}-bit`
+            : '等待视频序列头',
+          status: s.video_config ? 'done' : 'active',
+          atUnixMs: vCfgEv?.timestamp_unix_ms,
+          relMs: vCfgEv ? vCfgEv.timestamp_unix_ms - t0 : undefined,
+        },
+        {
+          id: 'a-cfg',
+          title: '音频编码头解析 (AudioSpecificConfig / Opus)',
+          detail: s.audio_config
+            ? `${s.audio_config.codec} (${s.audio_config.profile}) · ${s.audio_config.sample_rate}Hz · ${s.audio_config.channels}ch`
+            : '无音频轨或等待音频头',
+          status: s.audio_config ? 'done' : 'pending',
+          atUnixMs: aCfgEv?.timestamp_unix_ms,
+          relMs: aCfgEv ? aCfgEv.timestamp_unix_ms - t0 : undefined,
+        },
+        {
+          id: 'first-v',
+          title: '视频首帧 & 首关键帧入库 GOP 缓存',
+          detail:
+            s.first_video_frame_ms !== undefined || s.video_frames_total > 0
+              ? `累计入站 ${s.video_frames_total.toLocaleString()} 帧${s.first_keyframe_ms !== undefined ? ` · 首 IDR +${s.first_keyframe_ms.toFixed(0)}ms` : ''}`
+              : '等待视频首帧',
+          status:
+            s.first_video_frame_ms !== undefined || s.video_frames_total > 0 ? 'done' : 'active',
+          atUnixMs:
+            s.first_video_frame_ms !== undefined
+              ? t0 + s.first_video_frame_ms
+              : firstVideoEv?.timestamp_unix_ms,
+          relMs: s.first_video_frame_ms,
+        },
+        {
+          id: 'first-a',
+          title: '音频首帧入库与音画同步混排',
+          detail:
+            s.first_audio_frame_ms !== undefined || s.audio_frames_total > 0
+              ? `累计入站 ${s.audio_frames_total.toLocaleString()} 帧 · 混排队列当前 ${s.gop_and_sync.mix_queue_len} 帧`
+              : '单视频轨或等待音频首帧',
+          status:
+            s.first_audio_frame_ms !== undefined || s.audio_frames_total > 0 ? 'done' : 'pending',
+          atUnixMs:
+            s.first_audio_frame_ms !== undefined
+              ? t0 + s.first_audio_frame_ms
+              : firstAudioEv?.timestamp_unix_ms,
+          relMs: s.first_audio_frame_ms,
+        },
+        {
+          id: 'subs',
+          title: `下游拉流订阅分发 (${s.topology.subscribers.length} 路在线)`,
+          detail:
+            s.topology.subscribers.length > 0
+              ? s.topology.subscribers
+                  .map(
+                    (sub) =>
+                      `${sub.protocol.toUpperCase()}(队列${sub.queue_backlog ?? 0}/${sub.queue_capacity ?? 256})`,
+                  )
+                  .join(' · ')
+              : '等待拉流消费者接入',
+          status: s.topology.subscribers.length > 0 ? 'done' : 'pending',
+          atUnixMs: subEv?.timestamp_unix_ms,
+          relMs: subEv ? subEv.timestamp_unix_ms - t0 : undefined,
+        },
+      ];
+    }
+    case 'turn_allocation': {
+      const s = report.snapshot as TurnAllocationSnapshot;
+      return [
+        {
+          id: 'alloc',
+          title: 'TURN Allocate 分配中继地址',
+          detail: `${s.five_tuple} ──▶ Relay ${s.relayed_addr} (用户 ${s.username || '-'})`,
+          status: 'done',
+          atUnixMs: t0,
+          relMs: 0,
+        },
+        {
+          id: 'perm',
+          title: `CreatePermission 对端白名单授权 (${s.sub_tables.permitted_peer_ips.length})`,
+          detail: s.sub_tables.permitted_peer_ips.join(', ') || '等待授权 IP',
+          status: s.sub_tables.permitted_peer_ips.length > 0 ? 'done' : 'active',
+        },
+        {
+          id: 'chan',
+          title: `ChannelBind 快速通道绑定 (${s.sub_tables.channel_bindings.length})`,
+          detail:
+            s.sub_tables.channel_bindings
+              .map((c) => `0x${c.channel_number.toString(16)}→${c.peer_addr}`)
+              .join(' · ') || '使用 Send/Data Indication 或待绑定',
+          status: s.sub_tables.channel_bindings.length > 0 ? 'done' : 'pending',
+        },
+      ];
+    }
+    default:
+      return [];
+  }
+}

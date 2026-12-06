@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event_layer::EventStoreConfig;
+use crate::{cpu::CpuOverheadSnapshot, event_layer::EventStoreConfig};
 
 #[derive(Debug, Clone)]
 pub struct ObservabilityConfig {
@@ -31,6 +31,8 @@ pub struct OverviewReport {
     pub total_events_emitted: u64,
     pub recent_warn_events: usize,
     pub recent_error_events: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuOverheadSnapshot>,
 }
 
 // ============================================================================
@@ -48,6 +50,10 @@ mod imp {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
     use crate::{
+        cpu::{
+            CpuOverheadSnapshot, CpuProfileReport, CpuSampler, ObservabilityCapabilities,
+            capture_cpu_profile,
+        },
         errors::{ObservabilityError, ObservabilityResult},
         event_layer::{EventQuery, EventReceiver, EventRecord, EventRingLayer, EventStore},
         introspect::{IntrospectRegistry, Introspectable, NodeGuard, NodeReport},
@@ -63,6 +69,7 @@ mod imp {
         started_at: Instant,
         registry: Arc<IntrospectRegistry>,
         events: Arc<EventStore>,
+        cpu_sampler: CpuSampler,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -83,6 +90,7 @@ mod imp {
                     started_at: Instant::now(),
                     registry,
                     events,
+                    cpu_sampler: CpuSampler::new(),
                 })),
             };
             (hub, layer)
@@ -176,7 +184,27 @@ mod imp {
                 total_events_emitted: inner.events.total_emitted(),
                 recent_warn_events: warns,
                 recent_error_events: errors,
+                cpu: inner.cpu_sampler.sample(),
             }
+        }
+
+        pub const fn capabilities(&self) -> ObservabilityCapabilities {
+            ObservabilityCapabilities::current()
+        }
+
+        pub fn sample_cpu(&self) -> Option<CpuOverheadSnapshot> {
+            self.inner
+                .as_ref()
+                .and_then(|inner| inner.cpu_sampler.sample())
+        }
+
+        pub async fn capture_cpu_profile(
+            &self,
+            duration_secs: u64,
+            frequency_hz: u32,
+        ) -> ObservabilityResult<CpuProfileReport> {
+            let sampler = self.inner.as_ref().map(|i| &i.cpu_sampler);
+            capture_cpu_profile(sampler, duration_secs, frequency_hz).await
         }
 
         pub fn list_nodes(
@@ -221,6 +249,7 @@ mod imp {
     use std::collections::BTreeMap;
 
     use crate::{
+        cpu::{CpuOverheadSnapshot, CpuProfileReport, ObservabilityCapabilities},
         errors::{ObservabilityError, ObservabilityResult},
         event_layer::{EventQuery, EventReceiver, EventRecord, EventRingLayer},
         introspect::{Introspectable, NodeGuard, NodeReport},
@@ -276,6 +305,22 @@ mod imp {
 
         pub fn overview(&self) -> OverviewReport {
             OverviewReport::default()
+        }
+
+        pub const fn capabilities(&self) -> ObservabilityCapabilities {
+            ObservabilityCapabilities::current()
+        }
+
+        pub const fn sample_cpu(&self) -> Option<CpuOverheadSnapshot> {
+            None
+        }
+
+        pub async fn capture_cpu_profile(
+            &self,
+            _duration_secs: u64,
+            _frequency_hz: u32,
+        ) -> ObservabilityResult<CpuProfileReport> {
+            Err(ObservabilityError::ProfilingDisabled)
         }
 
         pub fn list_nodes(

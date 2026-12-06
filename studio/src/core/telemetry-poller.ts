@@ -1,0 +1,290 @@
+import { useEffect, useMemo } from 'react';
+import type {
+  EventRecord,
+  HttpFlvSessionSnapshot,
+  NodeReport,
+  RtmpSessionSnapshot,
+  RtspSessionSnapshot,
+  StreamSnapshot,
+  TurnAllocationSnapshot,
+  WebRtcSessionSnapshot,
+} from '@/types/observability';
+import { YamsApiClient } from './api-client';
+import { ringSeriesStore } from './ring-series';
+import { useStudioStore } from './store';
+
+function recordNodeMetricsToRing(tsSec: number, node: NodeReport) {
+  if (node.lifecycle.state !== 'active') return;
+  const entityKey = `${node.meta.kind}:${node.meta.key}`;
+
+  switch (node.meta.kind) {
+    case 'stream': {
+      const s = node.snapshot as StreamSnapshot;
+      ringSeriesStore.record(entityKey, tsSec, {
+        video_bitrate_kbps: s.video_bitrate_kbps,
+        video_fps: s.video_fps,
+        audio_bitrate_kbps: s.audio_bitrate_kbps,
+        audio_fps: s.audio_fps,
+        av_skew_ms: s.gop_and_sync?.av_skew_ms ?? 0,
+        mix_queue_len: s.gop_and_sync?.mix_queue_len ?? 0,
+        ingest_queue_len: s.gop_and_sync?.ingest_queue_len ?? 0,
+        sub_queue_max: s.gop_and_sync?.subscriber_queue_max_backlog ?? 0,
+        gop_ms: s.gop_and_sync?.current_gop_duration_ms ?? 0,
+        freeze_ms: s.ingest_stall?.current_freeze_ms ?? 0,
+      });
+      break;
+    }
+    case 'webrtc_session': {
+      const w = node.snapshot as WebRtcSessionSnapshot;
+      if (w.media.mode === 'whip_publish') {
+        const vTrack = w.media.tracks[0];
+        const aTrack = w.media.tracks[1];
+        ringSeriesStore.record(entityKey, tsSec, {
+          bitrate_kbps: w.media.rx_bitrate_kbps,
+          video_kbps: vTrack?.bitrate_kbps ?? 0,
+          audio_kbps: aTrack?.bitrate_kbps ?? 0,
+          loss_pct: (vTrack?.fraction_lost ?? 0) * 100,
+          jitter_ms: vTrack?.jitter_ms ?? 0,
+          rtt_ms: 0,
+          latency_ms: w.ice.bind_latency_ms ?? 0,
+          avg_latency_ms: w.ice.bind_latency_ms ?? 0,
+          freeze_ms: 0,
+        });
+      } else {
+        const vTrack = w.media.tracks[0];
+        ringSeriesStore.record(entityKey, tsSec, {
+          bitrate_kbps: w.media.tx_bitrate_kbps,
+          loss_pct: (vTrack?.peer_reported_fraction_lost ?? 0) * 100,
+          jitter_ms: 0,
+          rtt_ms: vTrack?.rtt_ms ?? 0,
+          latency_ms: w.media.pipeline_latency.p95_ms,
+          avg_latency_ms: w.media.pipeline_latency.avg_ms,
+          freeze_ms: w.media.delivery_stall.current_freeze_ms,
+        });
+      }
+      break;
+    }
+    case 'rtsp_session': {
+      const r = node.snapshot as RtspSessionSnapshot;
+      let totalKbps = 0;
+      let latencyMs = 0;
+      let lossPct = 0;
+      let freezeMs = 0;
+      for (const t of r.tracks) {
+        if (t.media.direction === 'record') {
+          totalKbps += t.media.rtp?.bitrate_kbps ?? 0;
+          lossPct = Math.max(lossPct, (t.media.rtp?.fraction_lost ?? 0) * 100);
+        } else {
+          totalKbps += t.media.rtp?.bitrate_kbps ?? 0;
+          latencyMs = Math.max(latencyMs, t.media.pipeline_latency.p95_ms);
+          lossPct = Math.max(lossPct, (t.media.rtp?.peer_reported_fraction_lost ?? 0) * 100);
+          freezeMs = Math.max(freezeMs, t.media.delivery_stall.current_freeze_ms);
+        }
+      }
+      ringSeriesStore.record(entityKey, tsSec, {
+        bitrate_kbps: totalKbps,
+        loss_pct: lossPct,
+        latency_ms: latencyMs,
+        freeze_ms: freezeMs,
+      });
+      break;
+    }
+    case 'rtmp_session': {
+      const m = node.snapshot as RtmpSessionSnapshot;
+      const isPlay = m.mode.mode === 'play';
+      ringSeriesStore.record(entityKey, tsSec, {
+        bitrate_kbps: isPlay ? m.io_tx_kbps : m.io_rx_kbps,
+        fps:
+          m.mode.mode === 'publish'
+            ? m.mode.video_fps_rx
+            : m.mode.mode === 'play'
+              ? m.mode.video_fps_tx
+              : 0,
+        latency_ms: m.mode.mode === 'play' ? m.mode.pipeline_latency.p95_ms : 0,
+        freeze_ms: m.mode.mode === 'play' ? m.mode.delivery_stall.current_freeze_ms : 0,
+      });
+      break;
+    }
+    case 'httpflv_session': {
+      const f = node.snapshot as HttpFlvSessionSnapshot;
+      ringSeriesStore.record(entityKey, tsSec, {
+        bitrate_kbps: f.tx_bitrate_kbps,
+        latency_ms: f.pipeline_latency.p95_ms,
+        freeze_ms: f.delivery_stall.current_freeze_ms,
+      });
+      break;
+    }
+    case 'turn_allocation': {
+      const t = node.snapshot as TurnAllocationSnapshot;
+      ringSeriesStore.record(entityKey, tsSec, {
+        bitrate_kbps:
+          t.client_to_peer_channel_kbps + t.client_to_peer_send_kbps + t.peer_to_client_kbps,
+        dropped_unauthorized: t.dropped_unauthorized_peer,
+      });
+      break;
+    }
+  }
+}
+
+export function useActiveApiClient(): YamsApiClient {
+  const targets = useStudioStore((s) => s.targets);
+  const activeTargetId = useStudioStore((s) => s.activeTargetId);
+  const activeTarget = useMemo(
+    () => targets.find((t) => t.id === activeTargetId) ?? targets[0],
+    [targets, activeTargetId],
+  );
+  return useMemo(() => new YamsApiClient(activeTarget.httpBaseUrl), [activeTarget.httpBaseUrl]);
+}
+
+export function useTelemetryCoordinator(): void {
+  const client = useActiveApiClient();
+  const focusedStreamKey = useStudioStore((s) => s.focusedStreamKey);
+  const setServerInfo = useStudioStore((s) => s.setServerInfo);
+  const setSseStatus = useStudioStore((s) => s.setSseStatus);
+  const ingestSnapshotBatch = useStudioStore((s) => s.ingestSnapshotBatch);
+  const setInitialEvents = useStudioStore((s) => s.setInitialEvents);
+  const pushLiveEvent = useStudioStore((s) => s.pushLiveEvent);
+
+  // 1. Initial discovery + adaptive snapshot polling (600ms when focused on a stream, 1000ms otherwise)
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootstrap = async () => {
+      try {
+        const [info, initEvents] = await Promise.all([
+          client.fetchServerInfo().catch(() => null),
+          client.fetchEvents(200).catch(() => [] as EventRecord[]),
+        ]);
+        if (cancelled) return;
+        if (info) setServerInfo(info, true, null);
+        setInitialEvents(initEvents);
+      } catch (err) {
+        if (!cancelled) {
+          setServerInfo(null, false, err instanceof Error ? err.message : String(err));
+        }
+      }
+    };
+
+    void bootstrap();
+
+    const intervalMs = focusedStreamKey ? 600 : 1000;
+    const pollOnce = async () => {
+      try {
+        const [overview, streams, sessions] = await Promise.all([
+          client.fetchOverview(),
+          client.fetchStreams(true),
+          client.fetchSessions(true),
+        ]);
+        if (cancelled) return;
+        const tsSec = Date.now() / 1000;
+        let totalInKbps = 0;
+        let activeStreamsCount = 0;
+        for (const s of streams) {
+          recordNodeMetricsToRing(tsSec, s);
+          if (s.lifecycle.state === 'active') {
+            activeStreamsCount += 1;
+            const snap = s.snapshot as StreamSnapshot;
+            totalInKbps += (snap.video_bitrate_kbps ?? 0) + (snap.audio_bitrate_kbps ?? 0);
+          }
+        }
+        let totalOutKbps = 0;
+        let activeSessionsCount = 0;
+        for (const sess of sessions) {
+          recordNodeMetricsToRing(tsSec, sess);
+          if (sess.lifecycle.state === 'active') {
+            activeSessionsCount += 1;
+            if (sess.meta.kind === 'webrtc_session') {
+              const w = sess.snapshot as WebRtcSessionSnapshot;
+              if (w.media.mode === 'whep_play') totalOutKbps += w.media.tx_bitrate_kbps;
+            } else if (sess.meta.kind === 'httpflv_session') {
+              totalOutKbps += (sess.snapshot as HttpFlvSessionSnapshot).tx_bitrate_kbps;
+            } else if (sess.meta.kind === 'rtmp_session') {
+              const m = sess.snapshot as RtmpSessionSnapshot;
+              if (m.mode.mode === 'play') totalOutKbps += m.io_tx_kbps;
+            } else if (sess.meta.kind === 'rtsp_session') {
+              const r = sess.snapshot as RtspSessionSnapshot;
+              for (const t of r.tracks) {
+                if (t.media.direction === 'play') totalOutKbps += t.media.rtp?.bitrate_kbps ?? 0;
+              }
+            }
+          }
+        }
+        ringSeriesStore.record('overview:global', tsSec, {
+          in_kbps: totalInKbps,
+          out_kbps: totalOutKbps,
+          active_streams: activeStreamsCount,
+          active_sessions: activeSessionsCount,
+          cpu_total_pct: overview.cpu?.total_cpu_pct ?? null,
+          cpu_user_pct: overview.cpu?.user_cpu_pct ?? null,
+          cpu_sys_pct: overview.cpu?.system_cpu_pct ?? null,
+          cpu_norm_pct: overview.cpu?.normalized_cpu_pct ?? null,
+          rss_mb: overview.cpu ? overview.cpu.rss_bytes / (1024 * 1024) : null,
+        });
+        ringSeriesStore.notifyTick();
+        ingestSnapshotBatch({ overview, streams, sessions });
+      } catch (err) {
+        if (!cancelled) {
+          setServerInfo(
+            useStudioStore.getState().serverInfo,
+            false,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    };
+
+    void pollOnce();
+    const timer = window.setInterval(() => void pollOnce(), intervalMs);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [client, focusedStreamKey, ingestSnapshotBatch, setInitialEvents, setServerInfo]);
+
+  // 2. Real-time SSE event subscription (`/rest/v1/events/stream`)
+  useEffect(() => {
+    let es: EventSource | null = null;
+    let reconnectTimer: number | undefined;
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed) return;
+      setSseStatus('connecting');
+      const sinceSeq = useStudioStore.getState().lastEventSeq;
+      es = new EventSource(client.eventsSseUrl(sinceSeq));
+
+      es.onopen = () => {
+        if (!disposed) setSseStatus('connected');
+      };
+
+      const onEvent = (msg: MessageEvent) => {
+        try {
+          const parsed = JSON.parse(msg.data) as EventRecord;
+          pushLiveEvent(parsed);
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      es.addEventListener('yams_event', onEvent);
+      es.onmessage = onEvent;
+
+      es.onerror = () => {
+        if (disposed) return;
+        setSseStatus('disconnected');
+        es?.close();
+        es = null;
+        reconnectTimer = window.setTimeout(connect, 2000);
+      };
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
+      es?.close();
+    };
+  }, [client, pushLiveEvent, setSseStatus]);
+}

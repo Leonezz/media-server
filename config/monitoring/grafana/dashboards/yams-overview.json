@@ -1,0 +1,110 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "percent", "min": 0 },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "yams_process_cpu_usage_percent", "legendFormat": "总 CPU %", "refId": "A" },
+        { "expr": "yams_process_cpu_user_percent", "legendFormat": "用户态 CPU %", "refId": "B" },
+        { "expr": "yams_process_cpu_system_percent", "legendFormat": "内核态 CPU %", "refId": "C" }
+      ],
+      "title": "yam_server 进程 CPU 开销 (总 / 用户态 / 内核态)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "bytes", "min": 0 },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "id": 2,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "yams_process_resident_memory_bytes", "legendFormat": "常驻内存 RSS", "refId": "A" }
+      ],
+      "title": "yam_server 物理常驻内存 (RSS)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0 },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "id": 3,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "yams_streams_active", "legendFormat": "活跃流 ({{app}})", "refId": "A" },
+        { "expr": "yams_sessions_active", "legendFormat": "会话 ({{protocol}}/{{role}})", "refId": "B" }
+      ],
+      "title": "活跃媒体流与多协议会话数",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "pps", "min": 0 },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 4,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {
+          "expr": "rate(yams_webrtc_rtcp_feedback_total[1m])",
+          "legendFormat": "RTCP {{kind}} ({{direction}})",
+          "refId": "A"
+        }
+      ],
+      "title": "WebRTC RTCP 反馈包速率 (TWCC / PLI / NACK)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "yams_prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "ms", "min": 0 },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 5,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(yams_webrtc_dtls_handshake_ms_bucket[5m]))",
+          "legendFormat": "DTLS 握手 P95",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.50, rate(yams_webrtc_dtls_handshake_ms_bucket[5m]))",
+          "legendFormat": "DTLS 握手 P50",
+          "refId": "B"
+        }
+      ],
+      "title": "WebRTC DTLS 握手延迟分位数 (P50 / P95)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["yams", "media-server", "webrtc"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timezone": "browser",
+  "title": "YAMS Media Server",
+  "uid": "yams-overview",
+  "version": 1
+}

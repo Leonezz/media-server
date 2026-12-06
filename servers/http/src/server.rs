@@ -8,11 +8,16 @@ use server_utils::{
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
 
-use crate::{config::HttpServerConfig, errors::HttpServerResult, routes};
+use crate::{
+    config::{HttpServerConfig, ServerProtocolsInfo},
+    errors::HttpServerResult,
+    routes,
+};
 
 #[derive(Clone)]
 pub struct HttpServerContext {
     pub config: HttpServerConfig,
+    pub protocols_info: ServerProtocolsInfo,
     pub stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     pub service_bus: ServiceBus,
     pub observability: ObservabilityHub,
@@ -30,9 +35,11 @@ impl HttpServer {
         stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
         service_bus: ServiceBus,
     ) -> Self {
+        let protocols_info = ServerProtocolsInfo::from_http_port(config.port);
         Self {
             context: HttpServerContext {
                 config,
+                protocols_info,
                 stream_center_event_sender,
                 service_bus,
                 observability: ObservabilityHub::noop(),
@@ -57,6 +64,11 @@ impl HttpServer {
         self
     }
 
+    pub fn with_protocols_info(mut self, protocols_info: ServerProtocolsInfo) -> Self {
+        self.context.protocols_info = protocols_info;
+        self
+    }
+
     pub fn build_router(context: HttpServerContext) -> axum::Router {
         axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
@@ -66,8 +78,23 @@ impl HttpServer {
                     .options(routes::observability::cors_preflight),
             )
             .route(
+                "/rest/v1/server-info",
+                get(routes::observability::serve_server_info)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
                 "/rest/v1/overview",
                 get(routes::observability::serve_overview)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/system/cpu",
+                get(routes::observability::serve_system_cpu)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/debug/pprof/profile",
+                get(routes::observability::serve_cpu_profile)
                     .options(routes::observability::cors_preflight),
             )
             .route(
@@ -93,6 +120,11 @@ impl HttpServer {
             .route(
                 "/rest/v1/events",
                 get(routes::observability::list_events)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
+                "/rest/v1/events/stream",
+                get(routes::observability::stream_events)
                     .options(routes::observability::cors_preflight),
             )
             .route(
@@ -122,6 +154,7 @@ impl HttpServer {
                     .options(routes::whip::cors_preflight),
             )
             .route("/webrtc/v1/{*path}", options(routes::whip::cors_preflight))
+            .layer(axum::middleware::from_fn(trace_signaling_http_requests))
             .with_state(context)
     }
 
@@ -154,4 +187,54 @@ impl HttpServer {
 
         Ok(())
     }
+}
+
+async fn trace_signaling_http_requests(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use tracing::Instrument;
+
+    let path = req.uri().path();
+    let is_traced = path.starts_with("/webrtc/")
+        || path.starts_with("/live_stream/")
+        || path.starts_with("/debug/");
+    if !is_traced || req.method() == axum::http::Method::OPTIONS {
+        return next.run(req).await;
+    }
+
+    let method = req.method().as_str().to_owned();
+    let path_owned = path.to_owned();
+    let traceparent = req
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+
+    // Extract `app/stream` from `/webrtc/v1/whip/{app}/{stream}` or `/live_stream/v1/{app}/{stream}`
+    let segs: Vec<&str> = path_owned.trim_start_matches('/').split('/').collect();
+    let stream_attr = if segs.len() >= 5 && (segs[0] == "webrtc" || segs[0] == "live_stream") {
+        format!("{}/{}", segs[3], segs[4].trim_end_matches(".flv"))
+    } else if segs.len() >= 4 && segs[0] == "live_stream" {
+        format!("{}/{}", segs[2], segs[3].trim_end_matches(".flv"))
+    } else {
+        String::new()
+    };
+
+    let span_name = format!("{method} {path_owned}");
+    let span = tracing::info_span!(
+        target: "http_server.otlp",
+        "http.request",
+        "otel.name" = %span_name,
+        "http.method" = %method,
+        "http.target" = %path_owned,
+        "stream" = %stream_attr,
+        "traceparent" = %traceparent,
+        "http.status_code" = tracing::field::Empty,
+    );
+
+    let resp = next.run(req).instrument(span.clone()).await;
+    span.record("http.status_code", resp.status().as_u16() as i64);
+    resp
 }

@@ -1,0 +1,323 @@
+import type { LatencyStats, StallStats } from './common';
+
+// ============================================================================
+// Shared RTP Track Snapshots
+// ============================================================================
+export interface RtpInboundTrackSnapshot {
+  ssrc: number;
+  payload_type?: number;
+  codec?: string;
+  clock_rate: number;
+  packets_rx: number;
+  bytes_rx: number;
+  bitrate_kbps: number;
+  fraction_lost: number;
+  cumulative_lost: number;
+  extended_max_seq: number;
+  jitter_ms: number;
+  rr_tx_count: number;
+  sr_rx_count: number;
+  nack_tx_count: number;
+  pli_tx_count: number;
+  remb_tx_bps?: number;
+}
+
+export interface RtpOutboundTrackSnapshot {
+  ssrc: number;
+  payload_type?: number;
+  codec?: string;
+  clock_rate: number;
+  packets_tx: number;
+  bytes_tx: number;
+  bitrate_kbps: number;
+  history_buffered_pkts: number;
+  sr_tx_count: number;
+  rr_rx_count: number;
+  peer_reported_fraction_lost?: number;
+  peer_reported_cumulative_lost?: number;
+  rtt_ms?: number;
+  nack_rx_count: number;
+  retransmitted_pkts: number;
+  pli_rx_count: number;
+  fir_rx_count: number;
+}
+
+// ============================================================================
+// WebRTC (`kind = "webrtc_session"`)
+// ============================================================================
+export interface WebRtcExtMapSnapshot {
+  mid?: number;
+  abs_send_time?: number;
+  transport_wide_cc?: number;
+}
+
+export interface WebRtcSignalingSnapshot {
+  etag: string;
+  dtls_setup?: string;
+  transport_cc?: boolean;
+  extmap?: WebRtcExtMapSnapshot;
+  video_mid?: string;
+  video_pt?: number;
+  video_ssrc?: number;
+  video_fmtp?: string;
+  audio_mid?: string;
+  audio_pt?: number;
+  audio_ssrc?: number;
+  audio_fmtp?: string;
+  candidate_ips: string[];
+}
+
+export interface IceLiteSnapshot {
+  local_ufrag: string;
+  remote_ufrag: string;
+  peer_addr?: string;
+  stun_rx: number;
+  stun_tx: number;
+  auth_fail: number;
+  bind_latency_ms?: number;
+}
+
+export type DtlsStageSnapshot =
+  | { stage: 'new' }
+  | { stage: 'handshaking' }
+  | {
+      stage: 'connected';
+      profile: string;
+      peer_fingerprint?: string;
+      fingerprint_verified: boolean;
+      handshake_ms: number;
+    }
+  | { stage: 'closed' };
+
+export interface SrtpSnapshot {
+  profile: string;
+  rtp_ok: number;
+  rtp_auth_fail: number;
+  rtcp_ok: number;
+  rtcp_auth_fail: number;
+}
+
+export type WebRtcMediaModeSnapshot =
+  | {
+      mode: 'whip_publish';
+      rx_bitrate_kbps: number;
+      sps_pps_updates: number;
+      twcc_pkts_rx?: number;
+      twcc_feedback_tx?: number;
+      tracks: RtpInboundTrackSnapshot[];
+    }
+  | {
+      mode: 'whep_play';
+      tx_bitrate_kbps: number;
+      pipeline_latency: LatencyStats;
+      pli_freeze_recovery: LatencyStats;
+      delivery_stall: StallStats;
+      tracks: RtpOutboundTrackSnapshot[];
+    };
+
+export interface LocalWhipStatsSnapshot {
+  sampledAtMs: number;
+  maxBitrateKbps: number;
+  captureWidth?: number;
+  captureHeight?: number;
+  captureFps?: number;
+  availableOutgoingBitrateKbps?: number;
+  rttMs?: number;
+  localCandidateType?: string;
+  encodedWidth?: number;
+  encodedHeight?: number;
+  encodeFps: number;
+  videoBitrateKbps: number;
+  targetBitrateKbps?: number;
+  qualityLimitationReason: 'none' | 'bandwidth' | 'cpu' | 'other' | string;
+  qualityLimitationDurations?: Record<string, number>;
+  qualityLimitationResolutionChanges?: number;
+  encoderImplementation?: string;
+  avgEncodeMs?: number;
+  framesEncoded: number;
+  keyFramesEncoded: number;
+  pliCount: number;
+  firCount: number;
+  nackCount: number;
+  retransmittedPacketsSent: number;
+  packetsSent: number;
+  audioBitrateKbps: number;
+  audioPacketsSent: number;
+  negotiatedTwcc: boolean;
+  offerSdp?: string;
+  answerSdp?: string;
+}
+
+export interface WebRtcSessionSnapshot {
+  role: 'whip_publish' | 'whep_play' | string;
+  stream_id: string;
+  signaling: WebRtcSignalingSnapshot;
+  ice: IceLiteSnapshot;
+  dtls: DtlsStageSnapshot;
+  srtp?: SrtpSnapshot;
+  media: WebRtcMediaModeSnapshot;
+}
+
+// ============================================================================
+// RTSP (`kind = "rtsp_session"`)
+// ============================================================================
+export type RtspStandardState = 'init' | 'ready' | 'playing' | 'recording' | 'closed';
+
+export interface RtspMethodCountersSnapshot {
+  options: number;
+  describe: number;
+  announce: number;
+  setup: number;
+  play: number;
+  record: number;
+  teardown: number;
+  errors: number;
+}
+
+export type RtspTrackTransportSnapshot =
+  | {
+      transport: 'udp';
+      client_rtp_port?: number;
+      client_rtcp_port?: number;
+      server_rtp_port?: number;
+      server_rtcp_port?: number;
+    }
+  | {
+      transport: 'tcp_interleaved';
+      rtp_channel: number;
+      rtcp_channel: number;
+    };
+
+export type RtspTrackDirectionSnapshot =
+  | {
+      direction: 'record';
+      rtp?: RtpInboundTrackSnapshot;
+      inband_config_updates: number;
+    }
+  | {
+      direction: 'play';
+      rtp?: RtpOutboundTrackSnapshot;
+      pipeline_latency: LatencyStats;
+      delivery_stall: StallStats;
+    };
+
+export interface RtspTrackSnapshot {
+  control_uri: string;
+  media_type: string;
+  codec: string;
+  payload_type: number;
+  transport: RtspTrackTransportSnapshot;
+  media: RtspTrackDirectionSnapshot;
+}
+
+export interface RtspSessionSnapshot {
+  rtsp_session_id?: string;
+  peer_addr: string;
+  stream_id?: string;
+  state: RtspStandardState;
+  methods: RtspMethodCountersSnapshot;
+  tracks: RtspTrackSnapshot[];
+}
+
+// ============================================================================
+// RTMP (`kind = "rtmp_session"`)
+// ============================================================================
+export interface RtmpHandshakeSnapshot {
+  completed: boolean;
+  handshake_ms?: number;
+}
+
+export interface RtmpChunkSnapshot {
+  in_chunk_size: number;
+  out_chunk_size: number;
+  window_ack_size?: number;
+  peer_bandwidth?: number;
+}
+
+export interface RtmpConnectSnapshot {
+  app: string;
+  tc_url: string;
+  flash_version: string;
+  object_encoding: string;
+  four_cc_list?: string[];
+}
+
+export type RtmpModeSnapshot =
+  | { mode: 'idle' }
+  | {
+      mode: 'publish';
+      stream_id: string;
+      video_sh_rx: number;
+      audio_sh_rx: number;
+      metadata_rx: number;
+      video_fps_rx: number;
+      audio_fps_rx: number;
+    }
+  | {
+      mode: 'play';
+      stream_id: string;
+      subscribe_id: string;
+      video_fps_tx: number;
+      audio_fps_tx: number;
+      pipeline_latency: LatencyStats;
+      delivery_stall: StallStats;
+    };
+
+export interface RtmpSessionSnapshot {
+  peer_addr?: string;
+  handshake: RtmpHandshakeSnapshot;
+  chunk: RtmpChunkSnapshot;
+  connect?: RtmpConnectSnapshot;
+  io_rx_kbps: number;
+  io_tx_kbps: number;
+  mode: RtmpModeSnapshot;
+}
+
+// ============================================================================
+// HTTP-FLV (`kind = "httpflv_session"`)
+// ============================================================================
+export interface HttpFlvSessionSnapshot {
+  stream_id: string;
+  subscribe_id?: string;
+  chunk_size: number;
+  has_video: boolean;
+  has_audio: boolean;
+  video_sh_sent: boolean;
+  audio_sh_sent: boolean;
+  tx_bitrate_kbps: number;
+  tx_bytes_total: number;
+  video_tags: number;
+  audio_tags: number;
+  script_tags: number;
+  pipeline_latency: LatencyStats;
+  delivery_stall: StallStats;
+  channel_closed_errors: number;
+}
+
+// ============================================================================
+// TURN (`kind = "turn_allocation"`)
+// ============================================================================
+export interface TurnChannelBindingSnapshot {
+  channel_number: number;
+  peer_addr: string;
+}
+
+export interface TurnSubTablesSnapshot {
+  permitted_peer_ips: string[];
+  channel_bindings: TurnChannelBindingSnapshot[];
+}
+
+export interface TurnAllocationSnapshot {
+  five_tuple: string;
+  relayed_addr: string;
+  username: string;
+  expiry_epoch_ms: number;
+  lifetime_remaining_s: number;
+  sub_tables: TurnSubTablesSnapshot;
+  client_to_peer_send_kbps: number;
+  client_to_peer_channel_kbps: number;
+  client_to_peer_total_bytes: number;
+  peer_to_client_kbps: number;
+  peer_to_client_total_bytes: number;
+  dropped_unauthorized_peer: number;
+}

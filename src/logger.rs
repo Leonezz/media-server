@@ -25,20 +25,28 @@ impl Default for LoggerConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct LoggerConfigFileWrapper {
+    #[serde(default)]
+    logger: LoggerConfig,
+}
+
 #[allow(dead_code)]
 pub fn read_logger_config(path: Option<String>) -> AppResult<LoggerConfig> {
-    let config_path_composed = path
-        .map(|v| v.to_owned())
-        .or_else(|| env::var("YAM_CONFIG").ok());
-    if config_path_composed.is_none() {
+    let config_path_composed = path.or_else(|| env::var("YAM_CONFIG").ok());
+    let Some(cfg_file) = config_path_composed else {
         return Err(AppError::ConfigNotFound("no config provided".to_owned()));
-    }
+    };
     let result = config::Config::builder()
-        .add_source(File::with_name(config_path_composed.unwrap().as_str()))
-        .add_source(Environment::with_prefix("yam"))
+        .add_source(File::with_name(cfg_file.as_str()))
+        .add_source(
+            Environment::with_prefix("YAM")
+                .prefix_separator("_")
+                .separator("__"),
+        )
         .build()?;
-    let config = result.try_deserialize()?;
-    Ok(config)
+    let wrapper: LoggerConfigFileWrapper = result.try_deserialize()?;
+    Ok(wrapper.logger)
 }
 
 #[allow(dead_code)]
@@ -67,6 +75,7 @@ pub fn setup_logger_with_observability(
     env_filter: String,
     config: LoggerConfig,
     event_layer: observability::EventRingLayer,
+    otlp_layer: observability::OtlpTraceLayer,
 ) {
     use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
     let log_writer =
@@ -87,7 +96,8 @@ pub fn setup_logger_with_observability(
 
     let subscriber = tracing_subscriber::registry()
         .with(fmt_layer)
-        .with(event_layer);
+        .with(event_layer)
+        .with(otlp_layer);
     tracing::dispatcher::set_global_default(Dispatch::new(subscriber)).unwrap();
 }
 
