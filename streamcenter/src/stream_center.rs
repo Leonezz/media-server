@@ -13,8 +13,8 @@ use crate::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        EndpointInfo, PublishResponse, StreamCenterEvent, StreamDescription, SubscribeResponse,
-        SubscriberInfo,
+        EndpointInfo, PublishResponse, StreamCenterEvent, StreamDescription, StreamTrackIds,
+        SubscribeResponse, SubscriberInfo,
     },
     gop::MediaFrame,
     obs::StreamCenterObs,
@@ -45,6 +45,7 @@ struct StreamSourceHandles {
     stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
     publish_protocol: PublishProtocol,
     publisher_endpoint: EndpointInfo,
+    track_ids: StreamTrackIds,
     publish_start_time: SystemTime,
     obs: StreamCenterObs,
 }
@@ -97,11 +98,17 @@ impl StreamCenter {
                 protocol,
                 stream_id,
                 endpoint,
+                track_ids,
                 context,
                 result_sender,
-            } => {
-                self.process_publish_event(protocol, stream_id, endpoint, context, result_sender)?
-            }
+            } => self.process_publish_event(
+                protocol,
+                stream_id,
+                endpoint,
+                track_ids,
+                context,
+                result_sender,
+            )?,
             StreamCenterEvent::Unpublish {
                 stream_id,
                 result_sender,
@@ -166,6 +173,7 @@ impl StreamCenter {
         let description = StreamDescription {
             publish_protocol: stream.publish_protocol.clone(),
             publisher_endpoint: stream.publisher_endpoint.clone(),
+            track_ids: stream.track_ids.clone(),
             stream_id: stream._stream_identifier.clone(),
             video_config: dynamic_info.video_config.clone(),
             has_video: dynamic_info.has_video,
@@ -191,6 +199,7 @@ impl StreamCenter {
         protocol: PublishProtocol,
         stream_id: StreamIdentifier,
         endpoint: EndpointInfo,
+        track_ids: StreamTrackIds,
         context: HashMap<String, String>,
         result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     ) -> StreamCenterResult<()> {
@@ -243,6 +252,7 @@ impl StreamCenter {
                 stream_dynamic_info: stream_source_dynamic_info,
                 publish_protocol: protocol,
                 publisher_endpoint: endpoint,
+                track_ids,
                 publish_start_time: source.publish_start_time,
                 obs: center_obs,
             },
@@ -483,6 +493,7 @@ impl StreamCenter {
                 protocol,
                 stream_id: stream_id.clone(),
                 endpoint,
+                track_ids: StreamTrackIds::default(),
                 context: context.clone(),
                 result_sender: tx,
             })

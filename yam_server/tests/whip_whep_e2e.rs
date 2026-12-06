@@ -2377,3 +2377,205 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     assert_eq!(whep_track["rtx_packets_tx"], 1);
     assert_eq!(whep_track["retransmitted_pkts"], 1);
 }
+
+#[tokio::test]
+async fn test_whip_to_whep_rfc8830_msid_passthrough_and_observability_e2e() {
+    use observability::{ObservabilityConfig, ObservabilityHub};
+
+    let (hub, _obs_layer) = ObservabilityHub::new(ObservabilityConfig::default());
+    let mut stream_center = StreamCenter::with_observability(hub.clone());
+    let sc_tx = stream_center.get_event_sender();
+    tokio::spawn(async move {
+        let _ = stream_center.run().await;
+    });
+    let service_bus = ServiceBus::new();
+
+    let webrtc_server = WebRtcServer::new(
+        WebRtcServerConfig {
+            enable: true,
+            address: "127.0.0.1".to_string(),
+            port: 0,
+            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ice_timeout_ms: 10_000,
+            ..Default::default()
+        },
+        sc_tx.clone(),
+        service_bus.clone(),
+    )
+    .unwrap()
+    .with_observability(hub.clone());
+    tokio::spawn(async move {
+        let _ = webrtc_server.run().await;
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let http_port = listener.local_addr().unwrap().port();
+    let http_server = HttpServer::new(
+        HttpServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: http_port,
+            workers: 2,
+        },
+        sc_tx,
+        service_bus,
+    )
+    .with_observability(hub);
+    tokio::spawn(async move {
+        let _ = http_server.serve_with_listener(listener).await;
+    });
+    sleep(Duration::from_millis(50)).await;
+
+    // 1. WHIP publish with multi-stream video `a=msid` + no-stream (`"-"`) audio `a=msid`
+    let whip_msid_offer = "\
+v=0\r\n\
+o=- 100 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0 1\r\n\
+a=msid-semantic: WMS obs-main obs-backup\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:pubMsidUf\r\n\
+a=ice-pwd:pubMsidPassword1234567890\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+a=rtpmap:97 rtx/90000\r\n\
+a=fmtp:97 apt=96\r\n\
+a=ssrc-group:FID 101010 202020\r\n\
+a=ssrc:101010 cname:obs-pub\r\n\
+a=ssrc:202020 cname:obs-pub\r\n\
+a=msid:obs-main cam-hd\r\n\
+a=msid:obs-backup cam-hd\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:pubMsidUf\r\n\
+a=ice-pwd:pubMsidPassword1234567890\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:1\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=fmtp:111 minptime=10;useinbandfec=1\r\n\
+a=msid:- mic-solo\r\n";
+
+    let (code, whip_head, whip_ans) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/msid_demo",
+        Some("application/sdp"),
+        whip_msid_offer,
+    )
+    .await;
+    assert_eq!(code, 201);
+    // RFC 8830 §3.2: recvonly WHIP Answer must not emit media-level `a=msid`
+    assert!(whip_ans.contains("a=msid-semantic: WMS\r\n"));
+    assert!(!whip_ans.contains("a=msid:"));
+    let whip_loc = extract_header(&whip_head, "location").unwrap();
+    let whip_id = whip_loc.rsplit('/').next().unwrap();
+
+    // 2. Client-Offer WHEP subscriber inherits publisher's exact `a=msid` bindings via StreamCenter
+    let whep_client_offer = whip_msid_offer
+        .replace("a=sendonly", "a=recvonly")
+        .replace("a=msid:obs-main cam-hd\r\n", "")
+        .replace("a=msid:obs-backup cam-hd\r\n", "")
+        .replace("a=msid:- mic-solo\r\n", "");
+    let (code, whep_head, whep_ans) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/msid_demo",
+        Some("application/sdp"),
+        &whep_client_offer,
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert!(whep_ans.contains("a=msid-semantic: WMS obs-main obs-backup\r\n"));
+    assert!(whep_ans.contains("a=msid:obs-main cam-hd\r\n"));
+    assert!(whep_ans.contains("a=msid:obs-backup cam-hd\r\n"));
+    assert!(whep_ans.contains("a=msid:- mic-solo\r\n"));
+
+    // Verify primary video SSRC carries `a=ssrc:<v_ssrc> msid:obs-main cam-hd` while RTX SSRC does NOT!
+    let fid_line = whep_ans
+        .lines()
+        .find(|l| l.starts_with("a=ssrc-group:FID "))
+        .unwrap();
+    let mut fid_parts = fid_line["a=ssrc-group:FID ".len()..].split_whitespace();
+    let whep_v_ssrc: u32 = fid_parts.next().unwrap().parse().unwrap();
+    let whep_rtx_ssrc: u32 = fid_parts.next().unwrap().parse().unwrap();
+    assert!(
+        whep_ans.contains(&format!("a=ssrc:{whep_v_ssrc} msid:obs-main cam-hd\r\n")),
+        "primary video SSRC must carry legacy-compatible RFC 5576 msid"
+    );
+    assert!(
+        !whep_ans.contains(&format!("a=ssrc:{whep_rtx_ssrc} msid:")),
+        "RTX SSRC must never carry msid"
+    );
+    let whep_loc = extract_header(&whep_head, "location").unwrap();
+    let whep_id = whep_loc.rsplit('/').next().unwrap();
+
+    // 3. Empty-POST Server-Offer WHEP subscriber also inherits upstream `a=msid` bindings
+    let (code, _, srv_offer_sdp) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/msid_demo",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert!(srv_offer_sdp.contains("a=msid-semantic: WMS obs-main obs-backup\r\n"));
+    assert!(srv_offer_sdp.contains("a=msid:obs-main cam-hd\r\n"));
+    assert!(srv_offer_sdp.contains("a=msid:obs-backup cam-hd\r\n"));
+    assert!(srv_offer_sdp.contains("a=msid:- mic-solo\r\n"));
+
+    // 4. Verify observability snapshots on both WHIP & WHEP sessions
+    for sess_id in [whip_id, whep_id] {
+        let (code, _, snap_body) = send_http_request(
+            http_port,
+            "GET",
+            &format!("/rest/v1/sessions/{sess_id}"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+        assert_eq!(
+            snap["snapshot"]["signaling"]["msid_semantic"],
+            "WMS obs-main obs-backup"
+        );
+        assert_eq!(
+            snap["snapshot"]["signaling"]["video_msid"],
+            "obs-main cam-hd, obs-backup cam-hd"
+        );
+        assert_eq!(snap["snapshot"]["signaling"]["audio_msid"], "- mic-solo");
+    }
+
+    // 5. Fallback when publisher has no `a=msid` -> sanitized `<app>-<stream_name>` stream ID
+    let (code, _, _) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whip/live/plain_cam",
+        Some("application/sdp"),
+        SAMPLE_OFFER,
+    )
+    .await;
+    assert_eq!(code, 201);
+    let (code, _, fallback_offer) = send_http_request(
+        http_port,
+        "POST",
+        "/webrtc/v1/whep/live/plain_cam",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert!(fallback_offer.contains("a=msid-semantic: WMS live-plain_cam\r\n"));
+    assert!(fallback_offer.contains("a=msid:live-plain_cam video-0\r\n"));
+    assert!(fallback_offer.contains("a=msid:live-plain_cam audio-1\r\n"));
+}

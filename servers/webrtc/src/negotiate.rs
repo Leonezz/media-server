@@ -24,7 +24,7 @@ use webrtc_formats::sdp_extension::{
     rfc8122::{Fingerprint, Setup, SetupRole},
     rfc8285::{EXTMAP_URI_ABS_SEND_TIME, EXTMAP_URI_MID, EXTMAP_URI_TRANSPORT_WIDE_CC, ExtMap},
     rfc8445::{Candidate, IceLite, IceOptions, IcePwd, IceUfrag},
-    rfc8830::Msid,
+    rfc8830::{Msid, MsidSemantic, sanitize_msid_token},
     rfc8843::{Group, Mid},
 };
 
@@ -60,6 +60,30 @@ pub struct NegotiatedTrack {
     pub codec_name: String,
     pub fmtp: Option<String>,
     pub rtx: Option<NegotiatedRtx>,
+    /// RFC 8830 `a=msid` bindings on this track (inbound remote `msid`s on WHIP, outbound local `msid`s on WHEP).
+    pub msids: Vec<Msid>,
+}
+
+impl NegotiatedTrack {
+    /// Compact display string of all negotiated `a=msid` bindings on this track (e.g. `"s1 v0, s2 v0"`).
+    pub fn msid_summary(&self) -> Option<String> {
+        if self.msids.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = self.msids.iter().map(Msid::to_value_string).collect();
+        Some(parts.join(", "))
+    }
+}
+
+/// Outgoing RFC 8830 `a=msid` configuration for WHEP (`sendonly`) sessions.
+#[derive(Debug, Clone, Default)]
+pub struct WhepMsidConfig {
+    /// Fallback `MediaStream.id` when no upstream publisher `a=msid` is present.
+    pub default_stream_id: Option<String>,
+    /// Upstream publisher's video `a=msid` bindings (passthrough for WHIP -> WHEP).
+    pub video_msids: Vec<Msid>,
+    /// Upstream publisher's audio `a=msid` bindings (passthrough for WHIP -> WHEP).
+    pub audio_msids: Vec<Msid>,
 }
 
 /// Negotiated RFC 8285 RTP header extension local IDs.
@@ -86,6 +110,7 @@ pub struct NegotiatedSession {
     pub dtls_setup: SetupRole,
     pub extmap: NegotiatedExtMap,
     pub transport_cc: bool,
+    pub msid_semantic: MsidSemantic,
     pub video: Option<NegotiatedTrack>,
     pub audio: Option<NegotiatedTrack>,
     pub answer_sdp: String,
@@ -103,6 +128,7 @@ pub struct NegotiateParams<'a> {
     pub ice_mode: IceMode,
     pub has_video: bool,
     pub has_audio: bool,
+    pub whep_msid: WhepMsidConfig,
 }
 
 pub struct WhepOfferParams<'a> {
@@ -115,6 +141,7 @@ pub struct WhepOfferParams<'a> {
     pub ice_mode: IceMode,
     pub has_video: bool,
     pub has_audio: bool,
+    pub whep_msid: WhepMsidConfig,
 }
 
 /// Build local host candidates (`UDP` + optional `ICE-TCP` `tcptype passive`) with RFC 8445 §5.1.2.1 priorities.
@@ -184,6 +211,15 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                             rtx_time_ms,
                         }
                     });
+                    let msids = match params.role {
+                        SessionRole::WhipPublish => extract_media_msids(m, remote_ssrc),
+                        SessionRole::WhepPlay => resolve_outbound_msids(
+                            &params.whep_msid.video_msids,
+                            params.whep_msid.default_stream_id.as_deref(),
+                            &cname,
+                            &format!("video-{}", mid),
+                        ),
+                    };
                     let track = NegotiatedTrack {
                         mid: mid.clone(),
                         payload_type: pt,
@@ -193,6 +229,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                         codec_name: "H264".to_string(),
                         fmtp,
                         rtx,
+                        msids,
                     };
                     negotiated_video = Some(track.clone());
                     track
@@ -201,6 +238,15 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                 .map(|(pt, fmtp)| {
                     let ssrc: u32 = rng.random_range(100_000..u32::MAX);
                     let (remote_ssrc, _) = extract_media_ssrcs(m);
+                    let msids = match params.role {
+                        SessionRole::WhipPublish => extract_media_msids(m, remote_ssrc),
+                        SessionRole::WhepPlay => resolve_outbound_msids(
+                            &params.whep_msid.audio_msids,
+                            params.whep_msid.default_stream_id.as_deref(),
+                            &cname,
+                            &format!("audio-{}", mid),
+                        ),
+                    };
                     let track = NegotiatedTrack {
                         mid: mid.clone(),
                         payload_type: pt,
@@ -210,6 +256,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                         codec_name: "opus".to_string(),
                         fmtp,
                         rtx: None,
+                        msids,
                     };
                     negotiated_audio = Some(track.clone());
                     track
@@ -277,10 +324,29 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
     if !bundle_mids.is_empty() {
         session_attrs.push(Group::bundle(bundle_mids).into_attr());
     }
-    session_attrs.push(SDPAttribute::Trivial(SDPTrivialAttribute {
-        name: "msid-semantic".to_string(),
-        value: Some(" WMS *".to_string()),
-    }));
+    let (answer_msid_semantic, session_msid_semantic) = match params.role {
+        SessionRole::WhipPublish => {
+            // RFC 8830 §3.2 & §4: `recvonly` WHIP Answer sends no media streams (`WMS` empty),
+            // while recording the publisher's advertised `MsidSemantic` (or derived WMS set) for introspection.
+            let remote_sem = offer
+                .attributes
+                .iter()
+                .find_map(|a| MsidSemantic::try_from_attr(a).ok())
+                .unwrap_or_else(|| {
+                    collect_tracks_msid_semantic(
+                        negotiated_video.as_ref(),
+                        negotiated_audio.as_ref(),
+                    )
+                });
+            (MsidSemantic::wms_empty(), remote_sem)
+        }
+        SessionRole::WhepPlay => {
+            let local_sem =
+                collect_tracks_msid_semantic(negotiated_video.as_ref(), negotiated_audio.as_ref());
+            (local_sem.clone(), local_sem)
+        }
+    };
+    session_attrs.push(answer_msid_semantic.into_attr());
 
     let answer = Sdp {
         version: 0,
@@ -318,6 +384,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
         dtls_setup,
         extmap: session_extmap,
         transport_cc: transport_cc_enabled,
+        msid_semantic: session_msid_semantic,
         video: negotiated_video,
         audio: negotiated_audio,
         answer_sdp: answer.to_string(),
@@ -355,6 +422,12 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
         bundle_mids.push(mid.clone());
         let ssrc: u32 = rng.random_range(100_000..u32::MAX - 2);
         let rtx_ssrc = ssrc.wrapping_add(1);
+        let msids = resolve_outbound_msids(
+            &params.whep_msid.video_msids,
+            params.whep_msid.default_stream_id.as_deref(),
+            &cname,
+            &format!("video-{}", mid),
+        );
         let track = NegotiatedTrack {
             mid,
             payload_type: 96,
@@ -371,6 +444,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
                 remote_ssrc: None,
                 rtx_time_ms: None,
             }),
+            msids,
         };
         media_sections.push(build_accepted_media(
             SDPMediaType::Video,
@@ -394,6 +468,12 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
         let mid = if video_track.is_some() { "1" } else { "0" }.to_owned();
         let is_first = bundle_mids.is_empty();
         bundle_mids.push(mid.clone());
+        let msids = resolve_outbound_msids(
+            &params.whep_msid.audio_msids,
+            params.whep_msid.default_stream_id.as_deref(),
+            &cname,
+            &format!("audio-{}", mid),
+        );
         let track = NegotiatedTrack {
             mid,
             payload_type: 111,
@@ -403,6 +483,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
             codec_name: "opus".to_owned(),
             fmtp: Some("minptime=10;useinbandfec=1".to_owned()),
             rtx: None,
+            msids,
         };
         media_sections.push(build_accepted_media(
             SDPMediaType::Audio,
@@ -428,10 +509,8 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
     }
     session_attrs.push(IceOptions::trickle().into_attr());
     session_attrs.push(Group::bundle(bundle_mids).into_attr());
-    session_attrs.push(SDPAttribute::Trivial(SDPTrivialAttribute {
-        name: "msid-semantic".to_string(),
-        value: Some(" WMS *".to_string()),
-    }));
+    let msid_semantic = collect_tracks_msid_semantic(video_track.as_ref(), audio_track.as_ref());
+    session_attrs.push(msid_semantic.clone().into_attr());
 
     let offer = Sdp {
         version: 0,
@@ -469,6 +548,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
         dtls_setup: SetupRole::Passive,
         extmap: default_extmap,
         transport_cc: true,
+        msid_semantic,
         video: video_track,
         audio: audio_track,
         answer_sdp: offer.to_string(),
@@ -555,6 +635,8 @@ pub fn apply_whep_answer(
     session.dtls_setup = server_setup;
     session.extmap = merged_extmap;
     session.transport_cc = twcc;
+    session.msid_semantic =
+        collect_tracks_msid_semantic(session.video.as_ref(), session.audio.as_ref());
     Ok(())
 }
 
@@ -745,6 +827,80 @@ fn match_rtx_for_pt(
     None
 }
 
+/// Extract inbound RFC 8830 `a=msid` attributes from `media`, falling back to RFC 5576
+/// `a=ssrc:<primary_ssrc> msid:...` for legacy WHIP publishers that omit media-level `a=msid`.
+fn extract_media_msids(media: &SDPMediaDescription, primary_ssrc: Option<u32>) -> Vec<Msid> {
+    let mut out = Vec::new();
+    for attr in &media.attributes {
+        if let Ok(msid) = Msid::try_from_attr(attr)
+            && !out.contains(&msid)
+        {
+            out.push(msid);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    for attr in &media.attributes {
+        if let Ok(ssrc_attr) = Ssrc::try_from_attr(attr)
+            && primary_ssrc.is_none_or(|primary| ssrc_attr.id == primary)
+            && let Some(msid) = ssrc_attr.parse_msid()
+            && !out.contains(&msid)
+        {
+            out.push(msid);
+        }
+    }
+    out
+}
+
+fn resolve_outbound_msids(
+    upstream_msids: &[Msid],
+    default_stream_id: Option<&str>,
+    cname: &str,
+    default_track_id: &str,
+) -> Vec<Msid> {
+    if !upstream_msids.is_empty() {
+        let sanitized_track = sanitize_msid_token(default_track_id, "track0");
+        let mut resolved = Vec::with_capacity(upstream_msids.len());
+        for m in upstream_msids {
+            let id = if m.is_no_stream() {
+                "-".to_owned()
+            } else {
+                sanitize_msid_token(&m.id, "yams-stream")
+            };
+            let appdata = Some(
+                m.appdata
+                    .as_deref()
+                    .map(|t| sanitize_msid_token(t, &sanitized_track))
+                    .unwrap_or_else(|| sanitized_track.clone()),
+            );
+            let candidate = Msid::new(id, appdata);
+            if !resolved.contains(&candidate) {
+                resolved.push(candidate);
+            }
+        }
+        return resolved;
+    }
+
+    let stream_id = default_stream_id
+        .map(|s| sanitize_msid_token(s, "yams-stream"))
+        .unwrap_or_else(|| sanitize_msid_token(cname, "yams-stream"));
+    let track_id = sanitize_msid_token(default_track_id, "track0");
+    vec![Msid::with_track(stream_id, track_id)]
+}
+
+fn collect_tracks_msid_semantic(
+    video: Option<&NegotiatedTrack>,
+    audio: Option<&NegotiatedTrack>,
+) -> MsidSemantic {
+    let iter = video
+        .into_iter()
+        .flat_map(|t| t.msids.iter())
+        .chain(audio.into_iter().flat_map(|t| t.msids.iter()));
+    MsidSemantic::wms_from_msids(iter)
+}
+
 /// Extract `(primary_ssrc, rtx_ssrc)` from `a=ssrc-group:FID` or standalone `a=ssrc` lines.
 fn extract_media_ssrcs(media: &SDPMediaDescription) -> (Option<u32>, Option<u32>) {
     for attr in &media.attributes {
@@ -866,22 +1022,24 @@ fn build_accepted_media(
     }
 
     if role == SessionRole::WhepPlay {
-        let track_id = match media_type {
-            SDPMediaType::Video => format!("video-{}", track.mid),
-            SDPMediaType::Audio => format!("audio-{}", track.mid),
-            _ => format!("track-{}", track.mid),
-        };
-        attrs.push(
-            Msid {
-                id: cname.to_string(),
-                appdata: Some(track_id.clone()),
-            }
-            .into_attr(),
-        );
+        for msid in &track.msids {
+            attrs.push(msid.clone().into_attr());
+        }
         if let Some(rtx) = track.rtx {
             attrs.push(SsrcGroup::fid(track.ssrc, rtx.ssrc).into_attr());
         }
         attrs.push(Ssrc::cname(track.ssrc, cname).into_attr());
+        if let Some(primary_msid) = track.msids.iter().find(|m| !m.is_no_stream())
+            && let Some(stream_id) = primary_msid.stream_id()
+        {
+            match primary_msid.track_id() {
+                Some(track_id) => {
+                    attrs.push(Ssrc::msid(track.ssrc, stream_id, track_id).into_attr())
+                }
+                None => attrs.push(Ssrc::msid_id_only(track.ssrc, stream_id).into_attr()),
+            }
+        }
+        // RFC 4588 / RFC 8830: RTX SSRC carries `cname` only (never `msid`!).
         if let Some(rtx) = track.rtx {
             attrs.push(Ssrc::cname(rtx.ssrc, cname).into_attr());
         }
@@ -1025,6 +1183,7 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
             ice_mode: IceMode::Lite,
             has_video: true,
             has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
         })
         .unwrap();
 
@@ -1072,9 +1231,15 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
             ice_mode: IceMode::Full,
             has_video: true,
             has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
         })
         .unwrap();
         assert!(!full_ans.answer_sdp.contains("a=ice-lite"));
+        assert!(
+            full_ans
+                .answer_sdp
+                .contains("a=msid-semantic: WMS yams-srvUfrag")
+        );
         assert!(full_ans.answer_sdp.contains("a=msid:yams-srvUfrag video-0"));
         assert!(full_ans.answer_sdp.contains("a=msid:yams-srvUfrag audio-1"));
         let full_v = full_ans.video.as_ref().unwrap();
@@ -1083,6 +1248,16 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
             "a=ssrc-group:FID {} {}",
             full_v.ssrc, full_rtx.ssrc
         )));
+        assert!(full_ans.answer_sdp.contains(&format!(
+            "a=ssrc:{} msid:yams-srvUfrag video-0",
+            full_v.ssrc
+        )));
+        // RTX SSRC must never carry `msid`
+        assert!(
+            !full_ans
+                .answer_sdp
+                .contains(&format!("a=ssrc:{} msid:", full_rtx.ssrc))
+        );
     }
 
     #[test]
@@ -1100,10 +1275,25 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
             ice_mode: IceMode::Lite,
             has_video: true,
             has_audio: true,
+            whep_msid: WhepMsidConfig {
+                default_stream_id: Some("live/camera:01".to_owned()),
+                video_msids: Vec::new(),
+                audio_msids: Vec::new(),
+            },
         })
         .unwrap();
         assert!(offer_sess.answer_sdp.contains("a=setup:actpass"));
         assert!(offer_sess.answer_sdp.contains("a=sendonly"));
+        assert!(
+            offer_sess
+                .answer_sdp
+                .contains("a=msid-semantic: WMS live-camera-01")
+        );
+        assert!(
+            offer_sess
+                .answer_sdp
+                .contains("a=msid:live-camera-01 video-0")
+        );
         assert!(
             offer_sess
                 .answer_sdp
@@ -1141,5 +1331,114 @@ a=inactive\r\n";
         // Client answer omitted PT 97 RTX -> gracefully downgraded to None!
         assert!(offer_sess.video.as_ref().unwrap().rtx.is_none());
         assert!(offer_sess.audio.is_none()); // rejected by port 0 in client answer
+    }
+
+    #[test]
+    fn test_rfc8830_multi_msid_no_stream_and_ssrc_fallback() {
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+        let whip_offer = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0 1\r\n\
+a=msid-semantic: WMS streamA streamB\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:ufrag1\r\n\
+a=ice-pwd:password1234567890123456\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=msid:streamA cam0\r\n\
+a=msid:streamB cam0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:ufrag1\r\n\
+a=ice-pwd:password1234567890123456\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:1\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=ssrc:777888 cname:legacy-pub\r\n\
+a=ssrc:777888 msid:- mic0\r\n";
+
+        let whip = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: whip_offer,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap();
+
+        // WHIP recvonly Answer emits empty `a=msid-semantic: WMS` and no `a=msid:` lines
+        assert!(whip.answer_sdp.contains("a=msid-semantic: WMS\r\n"));
+        assert!(!whip.answer_sdp.contains("a=msid:"));
+
+        // Inbound publisher msids (multi-msid on video + RFC 5576 ssrc fallback with "-" on audio)
+        let whip_v = whip.video.as_ref().unwrap();
+        assert_eq!(
+            whip_v.msids,
+            vec![
+                Msid::with_track("streamA", "cam0"),
+                Msid::with_track("streamB", "cam0"),
+            ]
+        );
+        let whip_a = whip.audio.as_ref().unwrap();
+        assert_eq!(whip_a.msids, vec![Msid::no_stream("mic0")]);
+        assert_eq!(
+            whip.msid_semantic.to_summary_string(),
+            "WMS streamA streamB"
+        );
+
+        // Forward those exact upstream msids into a WHEP Server-Offer
+        let whep_offer = generate_whep_offer(WhepOfferParams {
+            local_ufrag: "whepU",
+            local_pwd: "whepPassword123456789012",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig {
+                default_stream_id: Some("live-fallback".to_owned()),
+                video_msids: whip_v.msids.clone(),
+                audio_msids: whip_a.msids.clone(),
+            },
+        })
+        .unwrap();
+
+        assert!(
+            whep_offer
+                .answer_sdp
+                .contains("a=msid-semantic: WMS streamA streamB\r\n")
+        );
+        assert!(whep_offer.answer_sdp.contains("a=msid:streamA cam0\r\n"));
+        assert!(whep_offer.answer_sdp.contains("a=msid:streamB cam0\r\n"));
+        assert!(whep_offer.answer_sdp.contains("a=msid:- mic0\r\n"));
+        let whep_a = whep_offer.audio.as_ref().unwrap();
+        // No-stream ("-") audio track must NOT emit `a=ssrc:<id> msid:- ...`
+        assert!(
+            !whep_offer
+                .answer_sdp
+                .contains(&format!("a=ssrc:{} msid:", whep_a.ssrc))
+        );
     }
 }

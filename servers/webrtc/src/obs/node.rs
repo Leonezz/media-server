@@ -86,6 +86,7 @@ impl WebRtcSessionNode {
                 abs_send_time: negotiated.extmap.abs_send_time,
                 transport_wide_cc: negotiated.extmap.transport_wide_cc,
             },
+            msid_semantic: Some(negotiated.msid_semantic.to_summary_string()),
             video_mid: negotiated.video.as_ref().map(|v| v.mid.clone()),
             video_pt: negotiated.video.as_ref().map(|v| v.payload_type),
             video_ssrc: negotiated.video.as_ref().map(|v| v.ssrc),
@@ -99,10 +100,12 @@ impl WebRtcSessionNode {
                     SessionRole::WhipPublish => r.remote_ssrc.unwrap_or(r.ssrc),
                 })
             }),
+            video_msid: negotiated.video.as_ref().and_then(|v| v.msid_summary()),
             video_fmtp: negotiated.video.as_ref().and_then(|v| v.fmtp.clone()),
             audio_mid: negotiated.audio.as_ref().map(|a| a.mid.clone()),
             audio_pt: negotiated.audio.as_ref().map(|a| a.payload_type),
             audio_ssrc: negotiated.audio.as_ref().map(|a| a.ssrc),
+            audio_msid: negotiated.audio.as_ref().and_then(|a| a.msid_summary()),
             audio_fmtp: negotiated.audio.as_ref().and_then(|a| a.fmtp.clone()),
             candidate_ips,
         }

@@ -55,6 +55,16 @@ export function WebRtcSessionInspector({
             {s.signaling.video_rtx_pt !== undefined ? `+RTX(${s.signaling.video_rtx_pt})` : ''} · A:
             mid={s.signaling.audio_mid ?? '-'} PT={s.signaling.audio_pt ?? '-'}
           </div>
+          {(s.signaling.video_msid || s.signaling.audio_msid) && (
+            <div
+              className="text-[10px] text-zinc-400 truncate"
+              title={`msid-semantic=${s.signaling.msid_semantic ?? '-'} · V=${s.signaling.video_msid ?? '-'} · A=${s.signaling.audio_msid ?? '-'}`}
+            >
+              msid: {s.signaling.video_msid ? `V(${s.signaling.video_msid})` : ''}
+              {s.signaling.video_msid && s.signaling.audio_msid ? ' · ' : ''}
+              {s.signaling.audio_msid ? `A(${s.signaling.audio_msid})` : ''}
+            </div>
+          )}
           {s.signaling.video_fmtp && (
             <div className="text-[10px] text-zinc-500 truncate" title={s.signaling.video_fmtp}>
               fmtp: {s.signaling.video_fmtp}

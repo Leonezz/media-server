@@ -21,6 +21,8 @@ pub struct WebRtcSignalingSnapshot {
     pub transport_cc: bool,
     pub extmap: WebRtcExtMapSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub msid_semantic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_mid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_pt: Option<u8>,
@@ -31,6 +33,8 @@ pub struct WebRtcSignalingSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_rtx_ssrc: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_msid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_fmtp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_mid: Option<String>,
@@ -38,6 +42,8 @@ pub struct WebRtcSignalingSnapshot {
     pub audio_pt: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_msid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_fmtp: Option<String>,
     pub candidate_ips: Vec<String>,

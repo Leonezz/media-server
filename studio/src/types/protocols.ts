@@ -66,15 +66,18 @@ export interface WebRtcSignalingSnapshot {
   dtls_setup?: string;
   transport_cc?: boolean;
   extmap?: WebRtcExtMapSnapshot;
+  msid_semantic?: string;
   video_mid?: string;
   video_pt?: number;
   video_ssrc?: number;
   video_rtx_pt?: number;
   video_rtx_ssrc?: number;
+  video_msid?: string;
   video_fmtp?: string;
   audio_mid?: string;
   audio_pt?: number;
   audio_ssrc?: number;
+  audio_msid?: string;
   audio_fmtp?: string;
   candidate_ips: string[];
 }
