@@ -23,9 +23,13 @@ export interface ResolvedEndpoints {
   rtmpPort: number;
   rtspPort: number;
   webrtcUdpPort: number;
+  moqPort: number;
+  moqWebTransportUrl: string;
+  moqCertHashes: string[];
   rtmpEnabled: boolean;
   rtspEnabled: boolean;
   webrtcEnabled: boolean;
+  moqEnabled: boolean;
 }
 
 export function resolveEndpoints(
@@ -42,16 +46,24 @@ export function resolveEndpoints(
     // fallback defaults
   }
 
+  const host = target.hostOverride?.trim() || parsedHost;
+  const moqPort = info?.moq?.port || 4443;
+  const moqPath = info?.moq?.webtransport_path || '/moq';
+
   return {
-    host: target.hostOverride?.trim() || parsedHost,
+    host,
     httpBaseUrl: target.httpBaseUrl.replace(/\/+$/, ''),
     httpPort: info?.http.port || parsedHttpPort,
     rtmpPort: target.rtmpPortOverride || info?.rtmp.port || 1935,
     rtspPort: target.rtspPortOverride || info?.rtsp.port || 8554,
     webrtcUdpPort: info?.webrtc_udp.port || 8000,
+    moqPort,
+    moqWebTransportUrl: `https://${host}:${moqPort}${moqPath}`,
+    moqCertHashes: info?.moq?.cert_sha256_hashes ?? [],
     rtmpEnabled: info ? info.rtmp.enabled : true,
     rtspEnabled: info ? info.rtsp.enabled : true,
     webrtcEnabled: info ? info.webrtc_udp.enabled : true,
+    moqEnabled: info?.moq ? info.moq.enabled : true,
   };
 }
 

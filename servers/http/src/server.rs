@@ -9,7 +9,7 @@ use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
 
 use crate::{
-    config::{HttpServerConfig, ServerProtocolsInfo},
+    config::{DynamicCertHashesGetter, HttpServerConfig, ServerProtocolsInfo},
     errors::HttpServerResult,
     routes,
 };
@@ -18,6 +18,7 @@ use crate::{
 pub struct HttpServerContext {
     pub config: HttpServerConfig,
     pub protocols_info: ServerProtocolsInfo,
+    pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
     pub stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     pub service_bus: ServiceBus,
     pub observability: ObservabilityHub,
@@ -40,6 +41,7 @@ impl HttpServer {
             context: HttpServerContext {
                 config,
                 protocols_info,
+                moq_cert_hashes_getter: None,
                 stream_center_event_sender,
                 service_bus,
                 observability: ObservabilityHub::noop(),
@@ -66,6 +68,11 @@ impl HttpServer {
 
     pub fn with_protocols_info(mut self, protocols_info: ServerProtocolsInfo) -> Self {
         self.context.protocols_info = protocols_info;
+        self
+    }
+
+    pub fn with_moq_cert_hashes_getter(mut self, getter: DynamicCertHashesGetter) -> Self {
+        self.context.moq_cert_hashes_getter = Some(getter);
         self
     }
 

@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use http_server::{
     config::{
-        HttpServerConfig, MonitoringEndpointsInfo, ProtocolEndpointInfo, ServerProtocolsInfo,
+        HttpServerConfig, MonitoringEndpointsInfo, MoqEndpointInfo, ProtocolEndpointInfo,
+        ServerProtocolsInfo,
     },
     server::HttpServer,
 };
@@ -33,6 +36,41 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
     let service_bus = ServiceBus::new();
     let auth_middleware = noop_auth_middleware();
 
+    // Pre-initialize MoQ server so its bound port and ephemeral ECDSA P-256 SHA-256 cert hashes
+    // can be exposed immediately via HttpServer's `/rest/v1/server-info` endpoint.
+    let mut prepared_moq = if config.moq_server.enable {
+        let moq_cfg = moq_server::config::MoqServerConfig {
+            enable: config.moq_server.enable,
+            address: config.moq_server.address,
+            port: config.moq_server.port,
+            webtransport_path: config.moq_server.webtransport_path.clone(),
+            cert_path: config.moq_server.cert_path.clone(),
+            key_path: config.moq_server.key_path.clone(),
+            max_concurrent_sessions: config.moq_server.max_concurrent_sessions,
+            max_pending_video_groups: config.moq_server.max_pending_video_groups,
+            setup_timeout_ms: config.moq_server.setup_timeout_ms,
+            idle_timeout_ms: config.moq_server.idle_timeout_ms,
+        };
+        match moq_server::server::MoqServer::new(moq_cfg, stream_center.get_event_sender()) {
+            Ok(mut srv) => match srv.bind() {
+                Ok(_) => Some(
+                    srv.with_observability(obs_hub.clone())
+                        .with_auth(auth_middleware.clone()),
+                ),
+                Err(err) => {
+                    tracing::error!("failed to bind moq server UDP socket: {:?}", err);
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::error!("failed to initialize moq server: {:?}", err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if config.rtmp_server.enable {
         let mut rtmp_server = rtmp_server::server::RtmpServer::new(
             rtmp_server::config::RtmpServerConfig {
@@ -63,6 +101,21 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
     }
 
     if config.http_server.enable {
+        let moq_hashes_handle = prepared_moq
+            .as_ref()
+            .map(moq_server::server::MoqServer::cert_hashes_handle);
+        let moq_info = MoqEndpointInfo {
+            enabled: prepared_moq.is_some(),
+            port: prepared_moq.as_ref().map_or(
+                config.moq_server.port,
+                moq_server::server::MoqServer::bound_port,
+            ),
+            webtransport_path: config.moq_server.webtransport_path.clone(),
+            cert_sha256_hashes: moq_hashes_handle
+                .as_ref()
+                .map_or_else(Vec::new, |h| h.current_sha256_hashes()),
+        };
+
         let protocols_info = ServerProtocolsInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             http: ProtocolEndpointInfo {
@@ -81,6 +134,7 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
                 enabled: config.webrtc_server.enable,
                 port: config.webrtc_server.port,
             },
+            moq: moq_info,
             monitoring: Some(MonitoringEndpointsInfo {
                 service_name: config.observability.service_name.clone(),
                 otlp_enable: config.observability.otlp_enable,
@@ -104,6 +158,12 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
         .with_observability(obs_hub.clone())
         .with_auth(auth_middleware.clone())
         .with_ice_servers(config.webrtc_server.parsed_ice_servers());
+
+        if let Some(handle) = moq_hashes_handle {
+            http_server = http_server
+                .with_moq_cert_hashes_getter(Arc::new(move || handle.current_sha256_hashes()));
+        }
+
         tokio::spawn(async move {
             if let Err(err) = http_server.run().await {
                 tracing::error!("http server thread exit with err: {:?}", err);
@@ -118,6 +178,17 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
             tracing::info!(msg);
             println!("{}", msg);
         }
+    }
+
+    if let Some(moq_server) = prepared_moq.take() {
+        tokio::spawn(async move {
+            if let Err(err) = moq_server.run().await {
+                tracing::error!("moq server thread exit with err: {:?}", err);
+            }
+        });
+        let msg = format!("moq server is started with config: {:?}", config.moq_server);
+        tracing::info!(msg);
+        println!("{}", msg);
     }
 
     if config.rtsp_server.enable {
@@ -147,6 +218,21 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
     }
 
     if config.webrtc_server.enable {
+        let enable_ice_tcp = if config.webrtc_server.enable_tcp
+            && config.http_server.enable
+            && config.webrtc_server.port == config.http_server.port
+            && (config.webrtc_server.address == config.http_server.address
+                || config.webrtc_server.address.is_unspecified()
+                || config.http_server.address.is_unspecified())
+        {
+            tracing::warn!(
+                "disabling WebRTC ICE-TCP on port {} because http_server is bound to the same TCP port; set a distinct [webrtc_server] port (e.g. 8080) to enable ICE-TCP alongside HTTP",
+                config.webrtc_server.port
+            );
+            false
+        } else {
+            config.webrtc_server.enable_tcp
+        };
         let webrtc_cfg = webrtc_server::config::WebRtcServerConfig {
             enable: config.webrtc_server.enable,
             address: config.webrtc_server.address.to_string(),
@@ -154,7 +240,7 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
             candidate_ips: config.webrtc_server.parsed_candidate_ips(),
             announced_ips: config.webrtc_server.parsed_announced_ips(),
             ice_mode: config.webrtc_server.parsed_ice_mode(),
-            enable_tcp: config.webrtc_server.enable_tcp,
+            enable_tcp: enable_ice_tcp,
             ice_servers: config.webrtc_server.parsed_ice_servers(),
             ice_timeout_ms: config.webrtc_server.ice_timeout_ms,
         };

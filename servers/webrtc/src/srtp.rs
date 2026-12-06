@@ -211,9 +211,87 @@ impl SsrcState {
     }
 }
 
+enum CachedGcmCipher {
+    Aes128(Box<Aes128Gcm>),
+    Aes256(Box<Aes256Gcm>),
+    None,
+}
+
+impl CachedGcmCipher {
+    fn from_key(profile: SrtpProfile, key: &[u8]) -> WebRtcServerResult<Self> {
+        match profile {
+            SrtpProfile::AEAD_AES_128_GCM => {
+                let cipher = Aes128Gcm::new_from_slice(key)
+                    .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
+                Ok(Self::Aes128(Box::new(cipher)))
+            }
+            SrtpProfile::AEAD_AES_256_GCM => {
+                let cipher = Aes256Gcm::new_from_slice(key)
+                    .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
+                Ok(Self::Aes256(Box::new(cipher)))
+            }
+            _ => Ok(Self::None),
+        }
+    }
+
+    #[inline]
+    fn encrypt(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        payload: &mut [u8],
+    ) -> WebRtcServerResult<[u8; GCM_TAG_LEN]> {
+        let nonce = Nonce::from(*nonce);
+        let tag = match self {
+            Self::Aes128(cipher) => cipher
+                .encrypt_inout_detached(&nonce, aad, payload.into())
+                .map_err(|e| {
+                    WebRtcServerError::Srtp(format!("AES-128-GCM encrypt failed: {}", e))
+                })?,
+            Self::Aes256(cipher) => cipher
+                .encrypt_inout_detached(&nonce, aad, payload.into())
+                .map_err(|e| {
+                    WebRtcServerError::Srtp(format!("AES-256-GCM encrypt failed: {}", e))
+                })?,
+            Self::None => {
+                return Err(WebRtcServerError::Srtp("GCM cipher not initialized".into()));
+            }
+        };
+        let mut out = [0u8; GCM_TAG_LEN];
+        out.copy_from_slice(tag.as_slice());
+        Ok(out)
+    }
+
+    #[inline]
+    fn decrypt(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        payload: &mut [u8],
+        tag: &[u8],
+    ) -> WebRtcServerResult<()> {
+        let nonce = Nonce::from(*nonce);
+        let tag_arr: [u8; GCM_TAG_LEN] = tag
+            .try_into()
+            .map_err(|_| WebRtcServerError::Srtp("invalid GCM tag length".into()))?;
+        let tag = aes_gcm::Tag::from(tag_arr);
+        match self {
+            Self::Aes128(cipher) => cipher
+                .decrypt_inout_detached(&nonce, aad, payload.into(), &tag)
+                .map_err(|_| WebRtcServerError::Srtp("AES-128-GCM auth/decrypt failed".into())),
+            Self::Aes256(cipher) => cipher
+                .decrypt_inout_detached(&nonce, aad, payload.into(), &tag)
+                .map_err(|_| WebRtcServerError::Srtp("AES-256-GCM auth/decrypt failed".into())),
+            Self::None => Err(WebRtcServerError::Srtp("GCM cipher not initialized".into())),
+        }
+    }
+}
+
 /// Unidirectional SRTP / SRTCP context.
 pub struct SrtpContext {
     profile: SrtpProfile,
+    srtp_gcm: CachedGcmCipher,
+    srtcp_gcm: CachedGcmCipher,
     srtp_enc_key: Vec<u8>,
     srtp_auth_key: Vec<u8>,
     srtp_salt: Vec<u8>,
@@ -243,6 +321,9 @@ impl SrtpContext {
         let srtcp_enc_key = derive_key(master_key, master_salt, LABEL_SRTCP_ENC, key_len);
         let srtcp_salt = derive_key(master_key, master_salt, LABEL_SRTCP_SALT, salt_len);
 
+        let srtp_gcm = CachedGcmCipher::from_key(profile, &srtp_enc_key)?;
+        let srtcp_gcm = CachedGcmCipher::from_key(profile, &srtcp_enc_key)?;
+
         let (srtp_auth_key, srtcp_auth_key) = if profile == SrtpProfile::AES128_CM_SHA1_80 {
             (
                 derive_key(master_key, master_salt, LABEL_SRTP_AUTH, 20),
@@ -254,6 +335,8 @@ impl SrtpContext {
 
         Ok(Self {
             profile,
+            srtp_gcm,
+            srtcp_gcm,
             srtp_enc_key,
             srtp_auth_key,
             srtp_salt,
@@ -279,12 +362,10 @@ impl SrtpContext {
         match self.profile {
             SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => {
                 let nonce = build_gcm_srtp_nonce(&self.srtp_salt, ssrc, roc, seq);
-                let aad = &rtp[..header_len];
-                let mut payload = rtp[header_len..].to_vec();
-                let tag = gcm_encrypt(&self.srtp_enc_key, &nonce, aad, &mut payload)?;
                 let mut out = Vec::with_capacity(rtp.len() + GCM_TAG_LEN);
-                out.extend_from_slice(aad);
-                out.extend_from_slice(&payload);
+                out.extend_from_slice(rtp);
+                let (aad, payload) = out.split_at_mut(header_len);
+                let tag = self.srtp_gcm.encrypt(&nonce, aad, payload)?;
                 out.extend_from_slice(&tag);
                 Ok(out)
             }
@@ -331,14 +412,11 @@ impl SrtpContext {
                     return Err(WebRtcServerError::Srtp("SRTP GCM packet too short".into()));
                 }
                 let nonce = build_gcm_srtp_nonce(&self.srtp_salt, ssrc, roc, seq);
-                let aad = &srtp[..header_len];
                 let tag_start = srtp.len() - GCM_TAG_LEN;
-                let mut payload = srtp[header_len..tag_start].to_vec();
                 let tag = &srtp[tag_start..];
-                gcm_decrypt(&self.srtp_enc_key, &nonce, aad, &mut payload, tag)?;
-                let mut out = Vec::with_capacity(header_len + payload.len());
-                out.extend_from_slice(aad);
-                out.extend_from_slice(&payload);
+                let mut out = srtp[..tag_start].to_vec();
+                let (aad, payload) = out.split_at_mut(header_len);
+                self.srtp_gcm.decrypt(&nonce, aad, payload, tag)?;
                 out
             }
             SrtpProfile::AES128_CM_SHA1_80 => {
@@ -396,11 +474,9 @@ impl SrtpContext {
                 aad[..8].copy_from_slice(&rtcp[..8]);
                 aad[8..12].copy_from_slice(&e_and_index);
 
-                let mut body = rtcp[8..].to_vec();
-                let tag = gcm_encrypt(&self.srtcp_enc_key, &nonce, &aad, &mut body)?;
                 let mut out = Vec::with_capacity(rtcp.len() + GCM_TAG_LEN + 4);
-                out.extend_from_slice(&rtcp[..8]);
-                out.extend_from_slice(&body);
+                out.extend_from_slice(rtcp);
+                let tag = self.srtcp_gcm.encrypt(&nonce, &aad, &mut out[8..])?;
                 out.extend_from_slice(&tag);
                 out.extend_from_slice(&e_and_index);
                 Ok(out)
@@ -454,18 +530,15 @@ impl SrtpContext {
                     let mut aad = [0u8; 12];
                     aad[..8].copy_from_slice(&srtcp[..8]);
                     aad[8..12].copy_from_slice(e_and_index_bytes);
-                    let mut body = srtcp[8..tag_start].to_vec();
-                    gcm_decrypt(&self.srtcp_enc_key, &nonce, &aad, &mut body, tag)?;
-                    let mut out = Vec::with_capacity(8 + body.len());
-                    out.extend_from_slice(&srtcp[..8]);
-                    out.extend_from_slice(&body);
+                    let mut out = srtcp[..tag_start].to_vec();
+                    self.srtcp_gcm.decrypt(&nonce, &aad, &mut out[8..], tag)?;
                     out
                 } else {
                     let mut aad = Vec::with_capacity(tag_start + 4);
                     aad.extend_from_slice(&srtcp[..tag_start]);
                     aad.extend_from_slice(e_and_index_bytes);
                     let mut empty = Vec::new();
-                    gcm_decrypt(&self.srtcp_enc_key, &nonce, &aad, &mut empty, tag)?;
+                    self.srtcp_gcm.decrypt(&nonce, &aad, &mut empty, tag)?;
                     srtcp[..tag_start].to_vec()
                 };
 
@@ -595,70 +668,6 @@ fn build_ctr_srtcp_iv(salt: &[u8], ssrc: u32, index: u32) -> [u8; 16] {
         *i ^= *m;
     }
     iv
-}
-
-fn gcm_encrypt(
-    key: &[u8],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    payload: &mut [u8],
-) -> WebRtcServerResult<[u8; GCM_TAG_LEN]> {
-    let nonce = Nonce::from(*nonce);
-    let tag = match key.len() {
-        16 => {
-            let cipher = Aes128Gcm::new_from_slice(key)
-                .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
-            cipher
-                .encrypt_inout_detached(&nonce, aad, payload.into())
-                .map_err(|e| {
-                    WebRtcServerError::Srtp(format!("AES-128-GCM encrypt failed: {}", e))
-                })?
-        }
-        32 => {
-            let cipher = Aes256Gcm::new_from_slice(key)
-                .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
-            cipher
-                .encrypt_inout_detached(&nonce, aad, payload.into())
-                .map_err(|e| {
-                    WebRtcServerError::Srtp(format!("AES-256-GCM encrypt failed: {}", e))
-                })?
-        }
-        _ => return Err(WebRtcServerError::Srtp("invalid AES-GCM key length".into())),
-    };
-    let mut out = [0u8; GCM_TAG_LEN];
-    out.copy_from_slice(tag.as_slice());
-    Ok(out)
-}
-
-fn gcm_decrypt(
-    key: &[u8],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    payload: &mut [u8],
-    tag: &[u8],
-) -> WebRtcServerResult<()> {
-    let nonce = Nonce::from(*nonce);
-    let tag_arr: [u8; GCM_TAG_LEN] = tag
-        .try_into()
-        .map_err(|_| WebRtcServerError::Srtp("invalid GCM tag length".into()))?;
-    let tag = aes_gcm::Tag::from(tag_arr);
-    match key.len() {
-        16 => {
-            let cipher = Aes128Gcm::new_from_slice(key)
-                .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
-            cipher
-                .decrypt_inout_detached(&nonce, aad, payload.into(), &tag)
-                .map_err(|_| WebRtcServerError::Srtp("AES-128-GCM auth/decrypt failed".into()))
-        }
-        32 => {
-            let cipher = Aes256Gcm::new_from_slice(key)
-                .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
-            cipher
-                .decrypt_inout_detached(&nonce, aad, payload.into(), &tag)
-                .map_err(|_| WebRtcServerError::Srtp("AES-256-GCM auth/decrypt failed".into()))
-        }
-        _ => Err(WebRtcServerError::Srtp("invalid AES-GCM key length".into())),
-    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

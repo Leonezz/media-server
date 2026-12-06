@@ -53,6 +53,22 @@ pub struct AppCli {
     #[arg(long, env = "YAM_WEBRTC_ICE_SERVERS", value_name = "URLS")]
     pub webrtc_ice_servers: Option<String>,
 
+    /// Enable or disable Media over QUIC (MOQT + WebTransport) server (`true` / `false`)
+    #[arg(long, env = "YAM_MOQ_ENABLE", value_name = "BOOL")]
+    pub moq_enable: Option<bool>,
+
+    /// Override Media over QUIC UDP listen port (serves both WebTransport/H3 and Native QUIC)
+    #[arg(long, env = "YAM_MOQ_PORT", value_name = "MOQ_PORT")]
+    pub moq_port: Option<u16>,
+
+    /// Optional PEM certificate chain path for Media over QUIC server
+    #[arg(long, env = "YAM_MOQ_CERT_PATH", value_name = "CERT_FILE")]
+    pub moq_cert_path: Option<PathBuf>,
+
+    /// Optional PKCS#8 PEM private key path for Media over QUIC server
+    #[arg(long, env = "YAM_MOQ_KEY_PATH", value_name = "KEY_FILE")]
+    pub moq_key_path: Option<PathBuf>,
+
     /// Enable or disable OpenTelemetry OTLP trace export (`true` / `false`)
     #[arg(long, env = "YAM_OTLP_ENABLE", value_name = "BOOL")]
     pub otlp_enable: Option<bool>,

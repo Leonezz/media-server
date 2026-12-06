@@ -9,4 +9,6 @@ export * from './media/webrtc-utils';
 export * from './media/whip-client';
 export * from './media/whep-client';
 export * from './media/httpflv-client';
+export * from './media/moq-publish-client';
+export * from './media/moq-play-client';
 export * from './media/audio-meter';

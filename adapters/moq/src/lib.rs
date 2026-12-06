@@ -1,0 +1,255 @@
+//! Pure synchronous Sans-I/O media frame remuxing engines bridging `StreamCenter` [`MediaFrame`]
+//! and IETF Media over QUIC (`MSF` Catalog + `LOC` Low Overhead Media Container).
+
+pub mod codec_bridge;
+pub mod egress;
+pub mod errors;
+pub mod ingest;
+
+#[cfg(test)]
+mod tests {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+            SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_h264::{
+        avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use moq_formats::{
+        codec_id::WebCodecsCodec,
+        loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
+        msf::{
+            MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument, MsfPackaging, MsfTrack,
+            MsfTrackRole,
+        },
+        primitives::{GroupId, Location, ObjectId},
+    };
+    use stream_center::gop::MediaFrame;
+    use tokio_util::bytes::{Buf, Bytes};
+    use utils::traits::reader::ReadFrom;
+
+    use crate::{
+        egress::{MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind},
+        ingest::MoqIngestEngine,
+    };
+
+    // Baseline 64x64 H.264 SPS & PPS test vectors
+    const TEST_SPS_NALU: &[u8] = &[
+        0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x42, 0x99, 0x60,
+    ];
+    const TEST_PPS_NALU: &[u8] = &[0x68, 0xcb, 0x83, 0xcb, 0x20];
+    const TEST_IDR_NALU: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+    const TEST_NON_IDR_NALU: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
+
+    fn make_test_video_config() -> VideoConfig {
+        let sps_nalu = NalUnit::read_from(&mut Bytes::from_static(TEST_SPS_NALU).reader()).unwrap();
+        let pps_nalu = NalUnit::read_from(&mut Bytes::from_static(TEST_PPS_NALU).reader()).unwrap();
+        let sps = Sps::try_from(&sps_nalu).unwrap();
+        let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
+        VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)))
+    }
+
+    #[test]
+    fn test_egress_to_ingest_roundtrip_gop_boundaries_and_fetch_cache() {
+        let mut egress = MoqEgressEngine::new(2);
+        let mut ingest = MoqIngestEngine::new();
+
+        let vcfg = make_test_video_config();
+        let acfg = AudioConfig::Opus(OpusConfig::default());
+        let afmt = AudioFormat {
+            sample_rate: SampleRate::Hz48000,
+            sample_format: SampleFormat::S16,
+            channels: ChannelLayout::Stereo,
+        };
+
+        let idr_nal = NalUnit::read_from(&mut Bytes::from_static(TEST_IDR_NALU).reader()).unwrap();
+        let p_nal =
+            NalUnit::read_from(&mut Bytes::from_static(TEST_NON_IDR_NALU).reader()).unwrap();
+
+        let input_frames = vec![
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(vcfg),
+                layer_id: None,
+            },
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: afmt,
+                config: Box::new(acfg),
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![idr_nal.clone()],
+                },
+            },
+            MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    20_000_000,
+                ),
+                payload: Bytes::from_static(b"opus-pkt-1"),
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::CodedFrames,
+                    MediaFrameTimestamp::with_timestamp_nano(33_333_000),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![p_nal],
+                },
+            },
+            // Second GOP starts here -> GroupId(1)
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(66_666_000),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![idr_nal],
+                },
+            },
+        ];
+
+        let mut egress_events = Vec::new();
+        for f in &input_frames {
+            egress_events.extend(egress.push_frame(f).unwrap());
+        }
+
+        // Verify FETCH range query on Group 0..=1
+        let fetched = egress.fetch_range(
+            MoqStandardTrackKind::Video,
+            Location {
+                group: GroupId(0),
+                object: ObjectId(0),
+            },
+            Location {
+                group: GroupId(1),
+                object: ObjectId(0),
+            },
+        );
+        assert_eq!(fetched.len(), 3);
+        assert_eq!(fetched[0].group_id, GroupId(0));
+        assert_eq!(fetched[1].group_id, GroupId(0));
+        assert_eq!(fetched[2].group_id, GroupId(1));
+
+        // Feed all egress objects into ingest engine
+        let mut recovered = Vec::new();
+        for ev in egress_events {
+            if let MoqEgressEvent::Object(obj) = ev {
+                recovered.extend(
+                    ingest
+                        .on_media_object(
+                            obj.track.track_name(),
+                            obj.group_id,
+                            obj.object_id,
+                            &obj.properties,
+                            obj.payload,
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+
+        let video_frames: Vec<_> = recovered
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .collect();
+        let audio_frames: Vec<_> = recovered
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+            .collect();
+        assert_eq!(video_frames.len(), 3);
+        assert_eq!(audio_frames.len(), 1);
+        assert!(video_frames[0].is_video_key_frame());
+        assert!(!video_frames[1].is_video_key_frame());
+        assert!(video_frames[2].is_video_key_frame());
+        assert_eq!(video_frames[1].get_presentation_timestamp_ns(), 33_333_000);
+        assert_eq!(audio_frames[0].get_presentation_timestamp_ns(), 20_000_000);
+    }
+
+    #[test]
+    fn test_annexb_avc3_inband_sps_pps_ingest() {
+        let mut annexb = Vec::new();
+        annexb.extend_from_slice(&[0, 0, 0, 1]);
+        annexb.extend_from_slice(TEST_SPS_NALU);
+        annexb.extend_from_slice(&[0, 0, 0, 1]);
+        annexb.extend_from_slice(TEST_PPS_NALU);
+        annexb.extend_from_slice(&[0, 0, 1]);
+        annexb.extend_from_slice(TEST_IDR_NALU);
+
+        let parts = codec_common::video::reader::split_nalu_by_start_codes(&annexb).unwrap();
+        assert_eq!(parts.len(), 3);
+
+        let mut ingest = MoqIngestEngine::new();
+        let catalog = MsfCatalog {
+            version: MSF_CATALOG_VERSION,
+            generated_at: None,
+            is_complete: Some(true),
+            tracks: vec![MsfTrack {
+                namespace: None,
+                name: "video".to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: None,
+                codec: Some(WebCodecsCodec::Avc3 {
+                    profile_idc: 0x42,
+                    constraint_flags: 0xc0,
+                    level_idc: 0x1e,
+                }),
+                width: Some(64),
+                height: Some(64),
+                framerate: Some(30.0),
+                bitrate: None,
+                timescale: Some(LOC_MICROSECOND_TIMESCALE),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: vec![],
+            }],
+        };
+        let cat_bytes = MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap();
+        let cat_out = ingest.on_catalog_object(&cat_bytes).unwrap();
+        assert!(cat_out.is_empty()); // No out-of-band initData yet
+
+        let frames = ingest
+            .on_media_object(
+                "video",
+                GroupId(0),
+                ObjectId(0),
+                &[
+                    LocProperty::VideoFrameMarking(VideoFrameMarking::keyframe()),
+                    LocProperty::Timestamp(10_000),
+                ],
+                Bytes::from(annexb),
+            )
+            .unwrap();
+
+        // Should synthesize VideoConfig from in-band SPS/PPS + emit KeyFrame Video
+        assert_eq!(frames.len(), 2);
+        assert!(matches!(frames[0], MediaFrame::VideoConfig { .. }));
+        assert!(frames[1].is_video_key_frame());
+        assert_eq!(frames[1].get_presentation_timestamp_ns(), 10_000_000);
+    }
+}

@@ -101,6 +101,7 @@ mod tests {
                 enabled: true,
                 port: 8000,
             },
+            moq: Default::default(),
             monitoring: None,
         };
         let server = HttpServer::new(cfg, sc_tx, ServiceBus::new())

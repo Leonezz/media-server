@@ -39,6 +39,7 @@ pub enum PublishProtocol {
     RTMP,
     RTSP,
     WebRTC,
+    MoQ,
     Custom(String),
 }
 
@@ -48,6 +49,7 @@ pub enum PlayProtocol {
     HTTPFLV,
     RTSP,
     WebRTC,
+    MoQ,
     Custom(String),
 }
 

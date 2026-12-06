@@ -1,12 +1,14 @@
 import {
   createAudioLevelMeter,
   startHttpFlvPlay,
+  startMoqPlay,
   startWhepPlay,
   type HttpFlvPlayerHandle,
+  type MoqPlayerHandle,
   type WhepPlayerHandle,
 } from '@/core/media-clients';
 
-export type PlayProto = 'whep' | 'httpflv';
+export type PlayProto = 'whep' | 'moq' | 'httpflv';
 
 export interface ViewportSnapshot {
   playing: boolean;
@@ -30,6 +32,7 @@ export interface PersistentPlayerSession {
   stream: string;
   videoEl: HTMLVideoElement;
   whepHandle: WhepPlayerHandle | null;
+  moqHandle: MoqPlayerHandle | null;
   flvHandle: HttpFlvPlayerHandle | null;
   meterCleanup: (() => void) | null;
   statsTimer: number | null;
@@ -78,6 +81,7 @@ export function getOrCreateSession(
     stream,
     videoEl,
     whepHandle: null,
+    moqHandle: null,
     flvHandle: null,
     meterCleanup: null,
     statsTimer: null,
@@ -136,7 +140,7 @@ function startStatsLoop(sess: PersistentPlayerSession) {
       dropped = q.droppedVideoFrames;
     }
 
-    let bufferMs = sess.protocol === 'whep' ? 35 : 0;
+    let bufferMs = sess.protocol === 'whep' ? 35 : sess.protocol === 'moq' ? 40 : 0;
     if (v.buffered && v.buffered.length > 0) {
       const end = v.buffered.end(v.buffered.length - 1);
       bufferMs = Math.max(0, Math.round((end - v.currentTime) * 1000));
@@ -165,6 +169,11 @@ export async function stopPersistentSession(sess: PersistentPlayerSession) {
   if (sess.whepHandle) {
     const h = sess.whepHandle;
     sess.whepHandle = null;
+    await h.stop().catch(() => {});
+  }
+  if (sess.moqHandle) {
+    const h = sess.moqHandle;
+    sess.moqHandle = null;
     await h.stop().catch(() => {});
   }
   if (sess.flvHandle) {
@@ -292,6 +301,36 @@ export async function startPersistentSession(
           })
           .catch(() => {});
       }
+
+      window.setTimeout(() => {
+        if (sess.attempt !== myAttempt) return;
+        if (handle.stream.getAudioTracks().length > 0) {
+          sess.meterCleanup = createAudioLevelMeter(handle.stream, (l, r) => {
+            sess.state = { ...sess.state, vu: [l, r] };
+            notifySession(sess);
+          });
+        }
+      }, 350);
+    } else if (sess.protocol === 'moq') {
+      const handle = await startMoqPlay({
+        httpBaseUrl: opts.httpBaseUrl,
+        app: sess.app,
+        stream: sess.stream,
+      });
+      if (sess.attempt !== myAttempt) {
+        await handle.stop().catch(() => {});
+        return;
+      }
+      sess.moqHandle = handle;
+      vEl.srcObject = handle.stream;
+      await vEl.play().catch(() => {});
+      if (sess.attempt !== myAttempt) {
+        await stopPersistentSession(sess);
+        return;
+      }
+      sess.state = { ...sess.state, playing: true, connecting: false };
+      startStatsLoop(sess);
+      notifySession(sess);
 
       window.setTimeout(() => {
         if (sess.attempt !== myAttempt) return;

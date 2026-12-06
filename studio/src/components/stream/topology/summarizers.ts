@@ -1,6 +1,7 @@
 import { formatKbps } from '@/lib/utils';
 import type {
   HttpFlvSessionSnapshot,
+  MoqSessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
   RtspSessionSnapshot,
@@ -66,6 +67,12 @@ export function summarizePublisher(
         ? `TCP $${tr.transport.rtp_channel}/$${tr.transport.rtcp_channel}`
         : 'UDP';
     subtitle = `${rt.peer_addr} · ${mode}`;
+  } else if (pubSess?.meta.kind === 'moq_session') {
+    const m = pubSess.snapshot as MoqSessionSnapshot;
+    const underlayLabel = m.transport.underlay === 'webtransport' ? 'WT/H3' : 'QUIC';
+    subtitle = `${m.transport.peer_addr} · ${underlayLabel} · RTT ${m.transport.rtt_ms.toFixed(1)}ms`;
+    protoExtra = `轨道 ${m.tracks.length} · 丢包 ${m.transport.lost_packets}`;
+    protoExtraTone = m.transport.lost_packets > 0 ? 'warn' : 'ok';
   }
 
   const cells: MetricCell[] = [
@@ -346,6 +353,43 @@ export function summarizePlaySession(
         status: (fz > 0 ? 'err' : 'ok') as 'ok' | 'err',
         freeze: fz > 0,
         peerAddr: m.peer_addr,
+      };
+    }
+    case 'moq_session': {
+      const m = node.snapshot as MoqSessionSnapshot;
+      const fz = m.delivery_stall.current_freeze_ms;
+      const stallInfo = formatStallShort(m.delivery_stall);
+      const underlayLabel = m.transport.underlay === 'webtransport' ? 'WT/H3' : 'QUIC';
+      return {
+        badge: 'MoQ 拉流',
+        subtitle: `${m.transport.peer_addr} · ${underlayLabel} · RTT ${m.transport.rtt_ms.toFixed(1)}ms`,
+        cells: [
+          {
+            label: '下行码率 / 帧率',
+            value: `${formatKbps(m.bitrate_kbps)} · ${streamFps.toFixed(1)}fps`,
+            tone: 'accent' as const,
+          },
+          {
+            label: '转发延迟 (均 / P95)',
+            value: `${m.pipeline_latency.avg_ms.toFixed(1)} / ${m.pipeline_latency.p95_ms.toFixed(1)} ms`,
+            tone: m.pipeline_latency.p95_ms > 250 ? ('warn' as const) : ('ok' as const),
+          },
+          {
+            label: '拉流卡顿 · RESET_STREAM',
+            value: `${stallInfo.text} · 弃组${m.control.groups_reset_dropped}`,
+            tone: m.control.groups_reset_dropped > 0 ? ('warn' as const) : stallInfo.tone,
+          },
+          {
+            label: '下行队列堆积',
+            value: qStr,
+            tone: qTone,
+          },
+        ],
+        footerLeft: firstStr,
+        footerRight: `轨道:${m.tracks.length} · V:${sub.video_frames_sent}`,
+        status: (fz > 0 ? 'err' : 'ok') as 'ok' | 'err',
+        freeze: fz > 0,
+        peerAddr: m.transport.peer_addr,
       };
     }
     default:

@@ -202,9 +202,13 @@ pub fn bind_dual_stack_udp(address: &str, port: u16) -> io::Result<BoundUdpSocke
     }
 }
 
+const WEBRTC_UDP_SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
+
 fn bind_udp_v4(addr: SocketAddr) -> io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
+    let _ = sock.set_recv_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
+    let _ = sock.set_send_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     UdpSocket::from_std(sock.into())
@@ -214,6 +218,8 @@ fn bind_udp_v6_only(addr: SocketAddr) -> io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_only_v6(true)?;
     sock.set_reuse_address(true)?;
+    let _ = sock.set_recv_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
+    let _ = sock.set_send_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     UdpSocket::from_std(sock.into())

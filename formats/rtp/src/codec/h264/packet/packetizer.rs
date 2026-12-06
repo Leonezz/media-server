@@ -132,7 +132,7 @@ impl RtpH264PacketPacketizer {
         }
 
         let mut result = vec![];
-        let mut nalu_bytes = vec![];
+        let mut nalu_bytes = Vec::with_capacity(nalu.body.len() + 16);
         // always use write_to to serialize nalu
         nalu.write_to(&mut nalu_bytes)?;
         let mut cursor = std::io::Cursor::new(&nalu_bytes[1..]);
