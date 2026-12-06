@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   Handle,
@@ -28,8 +28,42 @@ interface MetricCell {
   tone?: 'default' | 'ok' | 'warn' | 'err' | 'accent';
 }
 
+type ColumnRole = 'pub' | 'hub' | 'sub';
+
+interface TopologyRatchetDims {
+  pubW: number;
+  pubH: number;
+  hubW: number;
+  hubH: number;
+  subW: number;
+  subH: number;
+}
+
+const DEFAULT_RATCHET_DIMS: TopologyRatchetDims = {
+  pubW: 296,
+  pubH: 168,
+  hubW: 388,
+  hubH: 180,
+  subW: 340,
+  subH: 168,
+};
+
+// Persist grow-only card dimensions per stream so switching routes/tabs never causes re-shrink/jitter
+const streamRatchetStore = new Map<string, TopologyRatchetDims>();
+
+function getRatchetDims(streamKey: string): TopologyRatchetDims {
+  const existing = streamRatchetStore.get(streamKey);
+  if (existing) return existing;
+  const init = { ...DEFAULT_RATCHET_DIMS };
+  streamRatchetStore.set(streamKey, init);
+  return init;
+}
+
 interface CardNodeData extends Record<string, unknown> {
   nodeKey: string;
+  columnRole: ColumnRole;
+  minWidthPx: number;
+  onMeasure?: (role: ColumnRole, widthPx: number, heightPx: number) => void;
   selected: boolean;
   badge: string;
   title: string;
@@ -40,6 +74,32 @@ interface CardNodeData extends Record<string, unknown> {
   status: 'ok' | 'warn' | 'err' | 'closed';
   turnRelayed?: boolean;
   pliThrottleFlash?: boolean;
+}
+
+function useCardSizeObserver(
+  ref: React.RefObject<HTMLDivElement | null>,
+  role: ColumnRole,
+  onMeasure?: (role: ColumnRole, widthPx: number, heightPx: number) => void,
+) {
+  const cbRef = useRef(onMeasure);
+  cbRef.current = onMeasure;
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const report = () => {
+      // Use unscaled offsetWidth/offsetHeight so ReactFlow zoom never distorts world-space coordinates
+      const w = Math.ceil(el.offsetWidth);
+      const h = Math.ceil(el.offsetHeight);
+      if (w > 0 && h > 0) {
+        cbRef.current?.(role, w, h);
+      }
+    };
+    report();
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref, role]);
 }
 
 function cellToneClass(tone: MetricCell['tone']): string {
@@ -58,6 +118,9 @@ function cellToneClass(tone: MetricCell['tone']): string {
 }
 
 function EndpointNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  useCardSizeObserver(cardRef, data.columnRole, data.onMeasure);
+
   const borderCol =
     data.status === 'err'
       ? 'border-rose-500'
@@ -69,8 +132,10 @@ function EndpointNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
 
   return (
     <div
+      ref={cardRef}
+      style={{ minWidth: data.minWidthPx }}
       className={cn(
-        'w-max min-w-[260px] rounded-lg bg-[#141418] border p-2.5 text-xs mono-num shadow-md transition relative',
+        'w-max rounded-lg bg-[#141418] border p-2.5 text-xs mono-num shadow-md relative',
         borderCol,
       )}
     >
@@ -133,10 +198,15 @@ function EndpointNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
 }
 
 function HubNodeCard({ data }: NodeProps<Node<CardNodeData>>) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  useCardSizeObserver(cardRef, data.columnRole, data.onMeasure);
+
   return (
     <div
+      ref={cardRef}
+      style={{ minWidth: data.minWidthPx }}
       className={cn(
-        'w-max min-w-[300px] rounded-xl bg-[#16161d] border-2 p-3 text-xs mono-num shadow-lg transition relative',
+        'w-max rounded-xl bg-[#16161d] border-2 p-3 text-xs mono-num shadow-lg relative',
         data.pliThrottleFlash
           ? 'border-amber-400 ring-4 ring-amber-400/25'
           : data.selected
@@ -549,6 +619,35 @@ export function StreamTopology({
   const flowHostRef = useRef<HTMLDivElement | null>(null);
 
   const streamKey = `${app}/${stream}`;
+  const [dims, setDims] = useState<TopologyRatchetDims>(() => getRatchetDims(streamKey));
+
+  useEffect(() => {
+    setDims(getRatchetDims(streamKey));
+  }, [streamKey]);
+
+  // Grow-only ratchet: once a column's card expands for longer metric strings, keep its minWidth/spacing
+  // locked so cards never shrink back & jitter, and downstream column X/Y offsets never overlap!
+  const handleCardMeasure = useCallback(
+    (role: ColumnRole, widthPx: number, heightPx: number) => {
+      setDims((prev) => {
+        const wKey = role === 'pub' ? 'pubW' : role === 'hub' ? 'hubW' : 'subW';
+        const hKey = role === 'pub' ? 'pubH' : role === 'hub' ? 'hubH' : 'subH';
+        const nextW = Math.max(prev[wKey], widthPx);
+        const nextH = Math.max(prev[hKey], heightPx);
+        if (nextW <= prev[wKey] + 1 && nextH <= prev[hKey] + 1) {
+          return prev;
+        }
+        const updated: TopologyRatchetDims = {
+          ...prev,
+          [wKey]: nextW,
+          [hKey]: nextH,
+        };
+        streamRatchetStore.set(streamKey, updated);
+        return updated;
+      });
+    },
+    [streamKey],
+  );
 
   // Detect fresh `stream.keyframe_requested` events for reverse PLI animation
   useEffect(() => {
@@ -598,9 +697,21 @@ export function StreamTopology({
           (n) => n.lifecycle.state === 'closed' && n.meta.key !== pubInfo.session_id,
         )
       : [];
-    const rowSpacing = 176;
+
+    const colGapX = 112;
+    const rowGapY = 26;
+    const topY = 24;
+    const pubX = 24;
+    const hubX = pubX + dims.pubW + colGapX;
+    const subX = hubX + dims.hubW + colGapX;
+    const rowSpacing = dims.subH + rowGapY;
+
     const totalRightCount = Math.max(1, subs.length + closedSubs.length);
-    const centerY = Math.max(40, ((totalRightCount - 1) * rowSpacing) / 2 + 24);
+    const rightTotalHeight =
+      totalRightCount * dims.subH + Math.max(0, totalRightCount - 1) * rowGapY;
+    const midY = topY + rightTotalHeight / 2;
+    const pubY = Math.max(topY, Math.round(midY - dims.pubH / 2));
+    const hubY = Math.max(topY, Math.round(midY - dims.hubH / 2));
     const streamClosed = streamReport.lifecycle.state === 'closed';
 
     // 1. Publisher Node
@@ -609,9 +720,12 @@ export function StreamTopology({
     ns.push({
       id: 'pub-node',
       type: 'endpointCard',
-      position: { x: 20, y: centerY },
+      position: { x: pubX, y: pubY },
       data: {
         nodeKey: pubNodeKey,
+        columnRole: 'pub',
+        minWidthPx: dims.pubW,
+        onMeasure: handleCardMeasure,
         selected: selectedNodeKey === pubNodeKey && pubNodeKey !== hubKey,
         badge: `${pubInfo.protocol.toUpperCase()} 推流`,
         title: `#${shortId(pubInfo.session_id)}`,
@@ -651,9 +765,12 @@ export function StreamTopology({
     ns.push({
       id: 'hub-node',
       type: 'hubCard',
-      position: { x: 430, y: centerY - 6 },
+      position: { x: hubX, y: hubY },
       data: {
         nodeKey: hubKey,
+        columnRole: 'hub',
+        minWidthPx: dims.hubW,
+        onMeasure: handleCardMeasure,
         selected: !selectedNodeKey || selectedNodeKey === hubKey,
         badge: 'StreamCenter',
         title: streamKey,
@@ -708,15 +825,18 @@ export function StreamTopology({
         : undefined;
       const nKey = sessNode ? `${sessNode.meta.kind}:${sessNode.meta.key}` : hubKey;
       const sum = summarizePlaySession(sub, sessNode, sub.protocol, s.video_fps);
-      const y = 24 + idx * rowSpacing;
+      const y = topY + idx * rowSpacing;
       const nodeId = `sub-${sub.subscribe_id}`;
 
       ns.push({
         id: nodeId,
         type: 'endpointCard',
-        position: { x: 890, y },
+        position: { x: subX, y },
         data: {
           nodeKey: nKey,
+          columnRole: 'sub',
+          minWidthPx: dims.subW,
+          onMeasure: handleCardMeasure,
           selected: selectedNodeKey === nKey && nKey !== hubKey,
           badge: sum.badge,
           title: `#${shortId(sub.session_id ?? sub.subscribe_id)}`,
@@ -744,7 +864,7 @@ export function StreamTopology({
     // 4. Optional Closed Session Nodes
     closedSubs.slice(0, 4).forEach((cNode, cIdx) => {
       const idx = subs.length + cIdx;
-      const y = 24 + idx * rowSpacing;
+      const y = topY + idx * rowSpacing;
       const nKey = `${cNode.meta.kind}:${cNode.meta.key}`;
       const nodeId = `closed-${cNode.meta.id}`;
       const reason = cNode.lifecycle.state === 'closed' ? cNode.lifecycle.reason : 'closed';
@@ -752,9 +872,12 @@ export function StreamTopology({
       ns.push({
         id: nodeId,
         type: 'endpointCard',
-        position: { x: 890, y },
+        position: { x: subX, y },
         data: {
           nodeKey: nKey,
+          columnRole: 'sub',
+          minWidthPx: dims.subW,
+          onMeasure: handleCardMeasure,
           selected: selectedNodeKey === nKey,
           badge: cNode.meta.kind.replace('_session', ''),
           title: `#${shortId(cNode.meta.key)}`,
@@ -778,6 +901,8 @@ export function StreamTopology({
 
     return { nodes: ns, edges: es };
   }, [
+    dims,
+    handleCardMeasure,
     pliFlash,
     selectedNodeKey,
     showClosed,
@@ -787,14 +912,14 @@ export function StreamTopology({
     turnRelayAddrs,
   ]);
 
-  // Fit topology cleanly after auto-sized DOM cards measure their dimensions
+  // Fit topology cleanly after auto-sized DOM cards measure or ratchet up their dimensions
   useEffect(() => {
     if (!rfInstance || nodes.length === 0) return;
     const t1 = window.setTimeout(() => {
-      void rfInstance.fitView({ padding: 0.12, duration: 150 });
+      void rfInstance.fitView({ padding: 0.11, duration: 150 });
     }, 50);
     return () => window.clearTimeout(t1);
-  }, [rfInstance, nodes.length]);
+  }, [rfInstance, nodes.length, dims]);
 
   useEffect(() => {
     const host = flowHostRef.current;
