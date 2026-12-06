@@ -28,7 +28,6 @@ members = [
     ".",
     "adapters/*",
     "codec/*",
-    "connection",
     "formats/*",
     "servers/*",
     "unifiedio",
@@ -122,10 +121,10 @@ rtmp-server = { path = "servers/rtmp" }
 rtp-session = { path = "servers/rtp" }
 rtsp-server = { path = "servers/rtsp" }
 stun-server = { path = "servers/stun" }
+turn-server = { path = "servers/turn" }
 webrtc-server = { path = "servers/webrtc" }
 server-utils = { path = "servers/utils" }
 
-connection = { path = "connection" }
 unified-io = { path = "unifiedio" }
 
 utils = { path = "utils" }

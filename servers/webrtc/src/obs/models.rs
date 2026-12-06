@@ -2,6 +2,8 @@ use observability::{LatencyStats, StallStats};
 use rtp_session::snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot};
 use serde::{Deserialize, Serialize};
 
+use crate::ice::ChecklistSnapshot;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WebRtcExtMapSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,15 +41,30 @@ pub struct WebRtcSignalingSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IceLiteSnapshot {
+    pub mode: String,
+    pub role: String,
+    pub state: String,
     pub local_ufrag: String,
     pub remote_ufrag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_pair_types: Option<String>,
+    pub nominated: bool,
     pub stun_rx: u64,
     pub stun_tx: u64,
     pub auth_fail: u64,
+    pub restart_count: u64,
+    pub tcp_tx_dropped: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_latency_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_age_ms: Option<f64>,
+    pub stun_rtt: LatencyStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checklist: Option<ChecklistSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

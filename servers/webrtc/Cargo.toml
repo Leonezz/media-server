@@ -1,6 +1,6 @@
 [package]
 name = "webrtc-server"
-description = "WebRTC WHIP/WHEP media server (single UDP port ICE-Lite, DTLS-SRTP, SRTP/SRTCP)"
+description = "WebRTC WHIP/WHEP media server (Full/Lite Sans-I/O ICE, Dual-Stack UDP & ICE-TCP, DTLS-SRTP, SRTP/SRTCP)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,9 @@ crate-type = ["lib"]
 
 [dependencies]
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
+futures = { workspace = true }
+socket2 = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -32,12 +34,15 @@ utils = { workspace = true }
 codec-common = { workspace = true }
 sdp-formats = { workspace = true }
 stun-formats = { workspace = true }
+turn-formats = { workspace = true }
 rtp-formats = { workspace = true }
 webrtc-formats = { workspace = true }
+stun-server = { workspace = true }
+turn-server = { workspace = true }
 rtp-session = { workspace = true }
 rtp-adapter = { workspace = true }
 stream-center = { workspace = true }
 server-utils = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }

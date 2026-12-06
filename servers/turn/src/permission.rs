@@ -20,12 +20,23 @@ impl Permission {
     }
 
     pub fn expired(&self) -> bool {
-        Instant::now() > self.time_to_expiry
+        self.expired_at(Instant::now())
+    }
+
+    pub fn expired_at(&self, now: Instant) -> bool {
+        now > self.time_to_expiry
+    }
+
+    pub fn expiry(&self) -> Instant {
+        self.time_to_expiry
     }
 
     pub fn refresh(&mut self) {
-        let time_to_expiry = Instant::now().checked_add(PERMISSION_LIFETIME).unwrap();
-        self.time_to_expiry = time_to_expiry;
+        self.refresh_at(Instant::now());
+    }
+
+    pub fn refresh_at(&mut self, now: Instant) {
+        self.time_to_expiry = now + PERMISSION_LIFETIME;
     }
 
     pub fn peer_ip(&self) -> IpAddr {

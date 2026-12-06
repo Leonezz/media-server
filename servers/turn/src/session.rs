@@ -1,7 +1,8 @@
+//! Lock-free single-loop TURN 5-tuple Session runner.
+
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -10,16 +11,24 @@ use iana_formats::{
     protocol_numbers::Protocol,
 };
 use observability::ObservabilityHub;
+use server_utils::auth::{
+    AuthAction, AuthCredential, AuthProtocol, AuthRequest, SharedAuthMiddleware,
+    noop_auth_middleware,
+};
 use socket2::{Domain, Type};
 use stun_formats::{
-    attributes::rfc8489::{MappedAddress, XorMappedAddress},
+    attributes::{
+        StunAttributeExt,
+        rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
+    },
     builder::MessageBuilder,
     header::{MessageClass, TransactionId},
     methods::StunMethod,
 };
+use stun_server::engine::{StunIntegrityParams, StunServerEngine, StunValidationError};
 use tokio::{
     net::UdpSocket,
-    sync::{RwLock, mpsc, oneshot},
+    sync::{mpsc, oneshot},
 };
 use turn_formats::{
     attributes::rfc8656::{
@@ -41,18 +50,41 @@ use crate::{
 
 const RESERVATION_LIFETIME: Duration = Duration::from_secs(60);
 
-#[derive(Debug)]
+const TURN_KNOWN_REQUIRED_ATTRS: &[u16] = &[
+    ChannelNumber::ATTR_TYPE,
+    Lifetime::ATTR_TYPE,
+    XorPeerAddress::ATTR_TYPE,
+    Data::ATTR_TYPE,
+    RequestedAddressFamily::ATTR_TYPE,
+    EvenPort::ATTR_TYPE,
+    RequestedTransport::ATTR_TYPE,
+    DontFragment::ATTR_TYPE,
+    ReservationToken::ATTR_TYPE,
+];
+
+enum TurnAuthOutcome {
+    Authorized {
+        signing_key: Option<Vec<u8>>,
+        username: Option<String>,
+    },
+    Reject(stun_formats::message::Message),
+    SilentDrop,
+}
+
 pub struct Session {
     local_ipv4_address: SocketAddrV4,
     local_ipv6_address: SocketAddrV6,
     fivetuple: FiveTuple,
-    message_tx: mpsc::Sender<(Message, Option<oneshot::Sender<()>>)>,
+    message_tx: mpsc::Sender<Message>,
     message_rx: mpsc::Receiver<Message>,
-
-    allocation_set: bool,
-
-    allocation_command_tx: Arc<RwLock<HashMap<AddressFamily, mpsc::Sender<AllocationCommond>>>>,
+    allocations: HashMap<AddressFamily, mpsc::Sender<AllocationCommond>>,
+    alloc_event_tx: mpsc::Sender<AllocationEvent>,
+    alloc_event_rx: mpsc::Receiver<AllocationEvent>,
+    alloc_exit_tx: mpsc::UnboundedSender<AddressFamily>,
+    alloc_exit_rx: mpsc::UnboundedReceiver<AddressFamily>,
     reservation: Option<(ReservationToken, UdpSocket, Instant)>,
+    auth: SharedAuthMiddleware,
+    authenticated_username: Option<String>,
     obs_hub: ObservabilityHub,
 }
 
@@ -63,20 +95,32 @@ impl Session {
         remote_addr: SocketAddr,
         local_ipv4_addr: SocketAddrV4,
         local_ipv6_addr: SocketAddrV6,
-        message_tx: mpsc::Sender<(Message, Option<oneshot::Sender<()>>)>,
+        message_tx: mpsc::Sender<Message>,
         message_rx: mpsc::Receiver<Message>,
     ) -> Self {
+        let (alloc_event_tx, alloc_event_rx) = mpsc::channel(512);
+        let (alloc_exit_tx, alloc_exit_rx) = mpsc::unbounded_channel();
         Self {
             fivetuple: FiveTuple::new(protocol, local_addr, remote_addr),
-            allocation_set: false,
-            allocation_command_tx: Default::default(),
+            allocations: HashMap::new(),
+            alloc_event_tx,
+            alloc_event_rx,
+            alloc_exit_tx,
+            alloc_exit_rx,
             local_ipv4_address: local_ipv4_addr,
             local_ipv6_address: local_ipv6_addr,
             message_rx,
             message_tx,
             reservation: None,
+            auth: noop_auth_middleware(),
+            authenticated_username: None,
             obs_hub: ObservabilityHub::noop(),
         }
+    }
+
+    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -86,136 +130,87 @@ impl Session {
 
     pub async fn run(mut self) -> TurnSessionResult<()> {
         let remote_addr = self.fivetuple.remote_addr();
-        while let Some(incoming) = self.message_rx.recv().await {
-            tracing::debug!("got incoming: {}", incoming);
-            let now = Instant::now();
-            if let Some((_, _, deadline)) = self.reservation
-                && now > deadline
-            {
-                let (token, _, _) = self.reservation.take().unwrap();
-                tracing::info!("reservation expired, {}", token);
-            }
-            match incoming {
-                Message::ChannelData(data) => {
-                    if self.allocation_command_tx.read().await.is_empty() {
-                        tracing::warn!(
-                            "got channel data while no allocation is set, data: {}, remote: {}",
-                            data,
-                            remote_addr
-                        );
-                        continue;
+        loop {
+            tokio::select! {
+                incoming = self.message_rx.recv() => {
+                    let Some(incoming) = incoming else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    if let Some((_, _, deadline)) = self.reservation
+                        && now > deadline
+                    {
+                        self.reservation.take();
                     }
-
-                    let guard = self.allocation_command_tx.read().await;
-                    for (family, tx) in &*guard {
-                        tx.send(AllocationCommond::ChannelData(data.clone()))
-                            .await
-                            .map_err(|err| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::BrokenPipe,
-                                    format!(
-                                        "send command to allocation failed: {}, relay ip family: {}",
-                                        err, family
-                                    ),
-                                )
-                            })?;
-                    }
-                }
-                Message::Stun(stun) => {
-                    tracing::info!("process turn message: {}", stun);
-                    let response =
-                        self.process_message(remote_addr, &stun)
-                            .await
-                            .inspect_err(|err| {
-                                tracing::error!(
-                                    "process turn message: {} failed, err: {}",
-                                    stun,
-                                    err
-                                );
-                            })?;
-                    if let Some(response) = response {
-                        tracing::info!("response for {}: {}", stun, response);
-                        if let Err(err) = self.message_tx.send((response.into(), None)).await {
-                            tracing::error!("connection reset by peer, err: {}", err);
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::ConnectionReset,
-                                "connection reset by peer",
-                            )
-                            .into());
+                    match incoming {
+                        Message::ChannelData(data) => {
+                            if self.allocations.is_empty() {
+                                continue;
+                            }
+                            for tx in self.allocations.values() {
+                                let _ = tx.send(AllocationCommond::ChannelData(data.clone())).await;
+                            }
+                        }
+                        Message::Stun(stun) => {
+                            let response = self.process_message(remote_addr, &stun).await?;
+                            if let Some(response) = response
+                                && self.message_tx.send(response.into()).await.is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        }
-        tracing::info!("session closed");
-        Ok(())
-    }
-
-    async fn allocation_event_loop(
-        mut allocation_event_rx: mpsc::Receiver<AllocationEvent>,
-        message_tx: mpsc::Sender<(Message, Option<oneshot::Sender<()>>)>,
-    ) -> TurnSessionResult<()> {
-        while let Some(event) = allocation_event_rx.recv().await {
-            let response = match event {
-                AllocationEvent::RelayedPacket {
-                    peer_addr,
-                    relay_addr,
-                    data,
-                    channel_number,
-                } => {
-                    tracing::debug!(
-                        "got relayed packet from peer: {}, relay addr: {}, channel_number: {:?}, data len: {}",
-                        peer_addr,
-                        relay_addr,
-                        channel_number,
-                        data.len()
-                    );
-                    if let Some(channel_number) = channel_number {
-                        Message::ChannelData(ChannelData::new(channel_number, data.into()))
-                    } else {
-                        let message = MessageBuilder::new()
-                            .method(methods::DATA)
-                            .indication()
-                            .transaction_id(TransactionId::new_random())
-                            .attr(&Data::new(data.into()))?
-                            .attr(&XorPeerAddress::new(peer_addr))?
-                            .build()?;
-                        Message::Stun(message)
+                Some(event) = self.alloc_event_rx.recv() => {
+                    let response = match event {
+                        AllocationEvent::RelayedPacket {
+                            peer_addr,
+                            relay_addr: _,
+                            data,
+                            channel_number,
+                        } => {
+                            if let Some(channel_number) = channel_number {
+                                Message::ChannelData(ChannelData::new(channel_number, data.into()))
+                            } else {
+                                let message = MessageBuilder::new()
+                                    .method(methods::DATA)
+                                    .indication()
+                                    .transaction_id(TransactionId::new_random())
+                                    .attr(&Data::new(data.into()))?
+                                    .attr(&XorPeerAddress::new(peer_addr))?
+                                    .build()?;
+                                Message::Stun(message)
+                            }
+                        }
+                        AllocationEvent::ICMP {
+                            source_addr: _,
+                            destination_addr,
+                            icmp_type,
+                            icmp_code,
+                            mtu,
+                        } => {
+                            let message = MessageBuilder::new()
+                                .method(methods::DATA)
+                                .indication()
+                                .transaction_id(TransactionId::new_random())
+                                .attr(&XorPeerAddress::new(destination_addr))?
+                                .attr(&Icmp::new(icmp_type, icmp_code, mtu.unwrap_or(0)))?
+                                .build()?;
+                            Message::Stun(message)
+                        }
+                    };
+                    if self.message_tx.send(response).await.is_err() {
+                        break;
                     }
                 }
-                AllocationEvent::ICMP {
-                    source_addr: _,
-                    destination_addr,
-                    icmp_type,
-                    icmp_code,
-                    mtu,
-                } => {
-                    let message = MessageBuilder::new()
-                        .method(methods::DATA)
-                        .indication()
-                        .transaction_id(TransactionId::new_random())
-                        .attr(&XorPeerAddress::new(destination_addr))?
-                        .attr(&Icmp::new(icmp_type, icmp_code, mtu.unwrap_or(0)))?
-                        .build()?;
-                    Message::Stun(message)
+                Some(exited_family) = self.alloc_exit_rx.recv() => {
+                    self.allocations.remove(&exited_family);
+                    if self.allocations.is_empty() {
+                        break;
+                    }
                 }
-            };
-            tracing::debug!("send relayed message to client: {}", response);
-            if let Err(err) = message_tx.send((response, None)).await {
-                let io_err = std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    format!(
-                        "send message to turn connection failed: {}, the connection must have been ended",
-                        err
-                    ),
-                );
-                tracing::error!("{}", io_err);
-                return Err(io_err.into());
             }
         }
-        tracing::warn!(
-            "allocation event sender has been closed, the allocation must have been ended"
-        );
         Ok(())
     }
 
@@ -248,10 +243,6 @@ impl Session {
         };
         match res {
             Err(err) => {
-                tracing::warn!(
-                    "trying to convert err into stun error response, err: {}",
-                    err
-                );
                 let response = err.into_error_response(method, *message.transaction_id())?;
                 Ok(Some(response))
             }
@@ -267,46 +258,94 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Indication) {
             return Err(TurnSessionError::ExpectIndication(message.clone()));
         }
-        debug_assert_eq!(message.message_method(), methods::SEND);
-        if !self.allocation_set {
-            tracing::warn!(
-                "got send message while no allocation is set, message: {}",
-                message
-            );
+        if self.allocations.is_empty() {
             return Ok(None);
         }
-        debug_assert!(!self.allocation_command_tx.read().await.is_empty());
         let peer_addr = message.get_attr::<XorPeerAddress>().transpose()?;
         let data = message.get_attr::<Data>().transpose()?;
         let (Some(peer_addr), Some(data)) = (peer_addr, data) else {
-            tracing::warn!("got ill formed send message: {}", message);
             return Ok(None);
         };
         let dont_fragment = message.has_attr::<DontFragment>();
         let peer = peer_addr.address();
-        tracing::debug!("send indication with peer_addr: {}", peer);
         let family = iana_formats::address_family::for_address(&peer);
-        if let Some(tx) = self.allocation_command_tx.read().await.get(&family) {
-            tx.send(AllocationCommond::Send {
-                peer_addr: peer,
-                data: data.0,
-                require_no_fragment: dont_fragment,
-            })
-            .await
-            .map_err(|err| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    format!("send command to allocation failed: {}", err),
-                )
-            })?;
-        } else {
-            tracing::warn!(
-                "got send indication but requested peer addr family is not supported, message: {}, peer: {}",
-                message,
-                peer
-            );
+        if let Some(tx) = self.allocations.get(&family) {
+            let _ = tx
+                .send(AllocationCommond::Send {
+                    peer_addr: peer,
+                    data: data.0,
+                    require_no_fragment: dont_fragment,
+                })
+                .await;
         }
         Ok(None)
+    }
+
+    async fn authenticate_turn_request(
+        &self,
+        remote_addr: SocketAddr,
+        message: &stun_formats::message::Message,
+        action: AuthAction,
+    ) -> TurnSessionResult<TurnAuthOutcome> {
+        let raw = message.encode()?;
+        let cred = StunServerEngine::extract_stun_credential(message);
+        let req_username = match &cred {
+            AuthCredential::Stun { username, .. } => username.clone(),
+            _ => None,
+        };
+
+        let auth_req = AuthRequest::new(AuthProtocol::Turn, action)
+            .with_peer_addr(Some(remote_addr))
+            .with_credential(cred);
+
+        match self.auth.authenticate_stun(&auth_req).await {
+            Err(decision) => {
+                let (_, bytes) = StunServerEngine::build_auth_rejection(
+                    message.message_method(),
+                    *message.transaction_id(),
+                    &decision,
+                );
+                let err_msg = stun_formats::message::Message::decode(&bytes)?;
+                Ok(TurnAuthOutcome::Reject(err_msg))
+            }
+            Ok(secret) => {
+                // RFC 8656 §6.2: subsequent requests on an existing allocation must use the same USERNAME
+                if secret.is_some()
+                    && let Some(ref alloc_user) = self.authenticated_username
+                    && let Some(ref req_u) = req_username
+                    && req_u != alloc_user
+                {
+                    let err_msg = MessageBuilder::new()
+                        .method(message.message_method())
+                        .error()
+                        .transaction_id(*message.transaction_id())
+                        .attr(&ErrorCode::new(
+                            turn_formats::error_codes::WRONG_CREDENTIALS,
+                        ))?
+                        .with_fingerprint()
+                        .build()?;
+                    return Ok(TurnAuthOutcome::Reject(err_msg));
+                }
+
+                let integrity = StunIntegrityParams::from_secret(req_username, secret);
+                match StunServerEngine::validate_request(
+                    &raw,
+                    &integrity,
+                    false,
+                    TURN_KNOWN_REQUIRED_ATTRS,
+                ) {
+                    Ok(v) => Ok(TurnAuthOutcome::Authorized {
+                        signing_key: v.signing_key,
+                        username: v.username,
+                    }),
+                    Err(StunValidationError::ErrorResponse { response_bytes, .. }) => {
+                        let err_msg = stun_formats::message::Message::decode(&response_bytes)?;
+                        Ok(TurnAuthOutcome::Reject(err_msg))
+                    }
+                    Err(StunValidationError::SilentDiscard(_)) => Ok(TurnAuthOutcome::SilentDrop),
+                }
+            }
+        }
     }
 
     async fn process_refresh(
@@ -317,14 +356,20 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
-        debug_assert_eq!(message.message_method(), methods::REFRESH);
-        if !self.allocation_set {
+        let signing_key = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Manage)
+            .await?
+        {
+            TurnAuthOutcome::Authorized { signing_key, .. } => signing_key,
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
+        if self.allocations.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: remote_addr,
                 local: self.fivetuple.local_addr(),
             });
         }
-        debug_assert!(!self.allocation_command_tx.read().await.is_empty());
         let lifetime = message
             .get_attr::<Lifetime>()
             .transpose()?
@@ -334,25 +379,20 @@ impl Session {
             .transpose()?
             .map(|item| item.family());
         let mut duration = None;
-        for (family, tx) in &*self.allocation_command_tx.read().await {
-            if address_family.is_none() || address_family == Some(*family) {
+        for (&family, tx) in &self.allocations {
+            if address_family.is_none() || address_family == Some(family) {
                 let (result_tx, result_rx) = oneshot::channel();
-                let command = AllocationCommond::Refresh {
+                tx.send(AllocationCommond::Refresh {
                     lifetime,
                     address_family,
                     result_tx,
-                };
-                tx.send(command).await.map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        format!("send command to allocation failed: {}", err),
-                    )
+                })
+                .await
+                .map_err(|err| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
                 })?;
                 duration = Some(result_rx.await.map_err(|err| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        format!("error recv command result from allocation: {}", err),
-                    )
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
                 })??);
             }
         }
@@ -362,14 +402,15 @@ impl Session {
             return Err(TurnSessionError::UnsupportedAddressFamily(family));
         }
         let secs = duration.unwrap_or(Duration::ZERO).as_secs() as u32;
-        Ok(Some(
-            MessageBuilder::new()
-                .method(methods::REFRESH)
-                .success()
-                .transaction_id(*message.transaction_id())
-                .attr(&Lifetime::new(secs))?
-                .build()?,
-        ))
+        let mut builder = MessageBuilder::new()
+            .method(methods::REFRESH)
+            .success()
+            .transaction_id(*message.transaction_id())
+            .attr(&Lifetime::new(secs))?;
+        if let Some(key) = signing_key {
+            builder = builder.with_integrity_key(key);
+        }
+        Ok(Some(builder.with_fingerprint().build()?))
     }
 
     async fn process_channel_binding(
@@ -380,14 +421,20 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
-        debug_assert_eq!(message.message_method(), methods::CHANNEL_BIND);
-        if !self.allocation_set {
+        let signing_key = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Manage)
+            .await?
+        {
+            TurnAuthOutcome::Authorized { signing_key, .. } => signing_key,
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
+        if self.allocations.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: remote_addr,
                 local: self.fivetuple.local_addr(),
             });
         }
-        debug_assert!(!self.allocation_command_tx.read().await.is_empty());
         let channel_number = message
             .get_attr::<ChannelNumber>()
             .transpose()?
@@ -408,32 +455,26 @@ impl Session {
             .address();
 
         let peer_family = iana_formats::address_family::for_address(&peer_addr);
-        if let Some(tx) = self.allocation_command_tx.read().await.get(&peer_family) {
+        if let Some(tx) = self.allocations.get(&peer_family) {
             let (result_tx, result_rx) = oneshot::channel();
-            let command = AllocationCommond::CreateChannelBinding {
+            tx.send(AllocationCommond::CreateChannelBinding {
                 channel_number,
                 peer_addr,
                 result_tx,
-            };
-            tx.send(command).await.map_err(|err| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    format!("send command to allocation failed: {}", err),
-                )
-            })?;
+            })
+            .await
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string()))?;
             result_rx.await.map_err(|err| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    format!("error recv command result from allocation: {}", err),
-                )
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
             })??;
-            Ok(Some(
-                MessageBuilder::new()
-                    .method(methods::CHANNEL_BIND)
-                    .success()
-                    .transaction_id(*message.transaction_id())
-                    .build()?,
-            ))
+            let mut builder = MessageBuilder::new()
+                .method(methods::CHANNEL_BIND)
+                .success()
+                .transaction_id(*message.transaction_id());
+            if let Some(key) = signing_key {
+                builder = builder.with_integrity_key(key);
+            }
+            Ok(Some(builder.with_fingerprint().build()?))
         } else {
             Err(TurnSessionError::PeerAddressFamilyNotMatch(peer_family))
         }
@@ -447,63 +488,55 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
-        debug_assert_eq!(message.message_method(), methods::CREATE_PERMISSION);
-        if !self.allocation_set {
+        let signing_key = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Manage)
+            .await?
+        {
+            TurnAuthOutcome::Authorized { signing_key, .. } => signing_key,
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
+        if self.allocations.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: remote_addr,
                 local: self.fivetuple.local_addr(),
             });
         }
-        debug_assert!(!self.allocation_command_tx.read().await.is_empty());
-
-        let address: Vec<_> = message
+        let addresses: Vec<_> = message
             .get_all_attrs::<XorPeerAddress>()
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .map(|item| item.address().ip())
             .collect();
-        if address.is_empty() {
+        if addresses.is_empty() {
             return Err(stun_formats::errors::StunMessageError::InvalidMessage(
                 "at least one XOR-PEER-ADDRESS attribute is required".into(),
             )
             .into());
         }
-        let probe_address_family = iana_formats::address_family::for_ip_address(&address[0]);
-        if let Some(tx) = self
-            .allocation_command_tx
-            .read()
-            .await
-            .get(&probe_address_family)
-        {
+        let probe_family = iana_formats::address_family::for_ip_address(&addresses[0]);
+        if let Some(tx) = self.allocations.get(&probe_family) {
             let (result_tx, result_rx) = oneshot::channel();
-            let command = AllocationCommond::CreatePermission {
-                peer_ips: address,
+            tx.send(AllocationCommond::CreatePermission {
+                peer_ips: addresses,
                 result_tx,
-            };
-            tx.send(command).await.map_err(|err| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    format!("send command to allocation failed: {}", err),
-                )
-            })?;
+            })
+            .await
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string()))?;
             result_rx.await.map_err(|err| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    format!("error recv command result from allocation: {}", err),
-                )
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
             })??;
-            Ok(Some(
-                MessageBuilder::new()
-                    .method(methods::CREATE_PERMISSION)
-                    .success()
-                    .transaction_id(*message.transaction_id())
-                    .build()?,
-            ))
+            let mut builder = MessageBuilder::new()
+                .method(methods::CREATE_PERMISSION)
+                .success()
+                .transaction_id(*message.transaction_id());
+            if let Some(key) = signing_key {
+                builder = builder.with_integrity_key(key);
+            }
+            Ok(Some(builder.with_fingerprint().build()?))
         } else {
-            Err(TurnSessionError::PeerAddressFamilyNotMatch(
-                probe_address_family,
-            ))
+            Err(TurnSessionError::PeerAddressFamilyNotMatch(probe_family))
         }
     }
 
@@ -515,7 +548,23 @@ impl Session {
         if !matches!(message.message_class(), MessageClass::Request) {
             return Err(TurnSessionError::ExpectRequest(message.clone()));
         }
-        debug_assert_eq!(message.message_method(), methods::ALLOCATE);
+        let (signing_key, auth_username) = match self
+            .authenticate_turn_request(remote_addr, message, AuthAction::Allocate)
+            .await?
+        {
+            TurnAuthOutcome::Authorized {
+                signing_key,
+                username,
+            } => (signing_key, username),
+            TurnAuthOutcome::Reject(err_msg) => return Ok(Some(err_msg)),
+            TurnAuthOutcome::SilentDrop => return Ok(None),
+        };
+        if !self.allocations.is_empty() {
+            return Err(TurnSessionError::AllocationMismatch {
+                remote: remote_addr,
+                local: self.fivetuple.local_addr(),
+            });
+        }
 
         let reservation_token = message.get_attr::<ReservationToken>().transpose()?;
         if let Some(token) = reservation_token {
@@ -532,19 +581,24 @@ impl Session {
                 .local_ipv4_addr(self.local_ipv4_address)
                 .local_ipv6_addr(self.local_ipv6_address)
                 .remote_addr(remote_addr)
+                .username(auth_username.clone())
                 .with_reservation(Some(socket))
                 .build()
                 .await?;
             let relay_addr = allocation.relayed_transport_address();
-            self.setup_allocation(allocation).await?;
-            let response = MessageBuilder::new()
+            self.authenticated_username = auth_username;
+            self.setup_allocation(allocation);
+            let mut builder = MessageBuilder::new()
                 .method(methods::ALLOCATE)
                 .success()
                 .transaction_id(*message.transaction_id())
                 .attr(&Lifetime::new(ALLOCATION_LIFETIME.as_secs() as u32))?
                 .attr(&XorRelayedAddress::new(relay_addr))?
-                .attr(&XorMappedAddress(remote_addr))?
-                .build()?;
+                .attr(&XorMappedAddress(remote_addr))?;
+            if let Some(key) = signing_key {
+                builder = builder.with_integrity_key(key);
+            }
+            let response = builder.with_fingerprint().build()?;
             return Ok(Some(response));
         }
 
@@ -571,7 +625,7 @@ impl Session {
             .unwrap_or(false);
 
         let all_address_families = [IPv4::ADDRESS_FAMILY, IPv6::ADDRESS_FAMILY];
-        let mut relay_addresses = vec![];
+        let mut relay_addresses = Vec::new();
         for family in all_address_families {
             if additional || required_address_family == family {
                 let allocation = Allocation::builder()
@@ -579,6 +633,7 @@ impl Session {
                     .local_ipv4_addr(self.local_ipv4_address)
                     .local_ipv6_addr(self.local_ipv6_address)
                     .remote_addr(remote_addr)
+                    .username(auth_username.clone())
                     .relay_address_family(Some(family))?
                     .protocol(protocol)?
                     .require_even_port(require_even_port)
@@ -586,22 +641,18 @@ impl Session {
                     .await?;
                 let relay_address = allocation.relayed_transport_address();
                 if require_reservation {
-                    debug_assert!(!additional);
-                    let max_port = relay_address.port();
-                    let reservation = self.try_make_reservation(max_port, family)?;
-
+                    let reservation = self.try_make_reservation(relay_address.port(), family)?;
                     self.reservation = Some((
                         ReservationToken::generate(),
                         reservation,
-                        Instant::now().checked_add(RESERVATION_LIFETIME).unwrap(),
+                        Instant::now() + RESERVATION_LIFETIME,
                     ));
                 }
                 relay_addresses.push(relay_address);
-                self.setup_allocation(allocation).await?;
+                self.setup_allocation(allocation);
             }
         }
-
-        debug_assert!(!relay_addresses.is_empty());
+        self.authenticated_username = auth_username;
 
         let mut response = MessageBuilder::new()
             .method(methods::ALLOCATE)
@@ -615,14 +666,17 @@ impl Session {
             response = response.attr(token)?;
         }
 
-        let response = response.attr(&XorMappedAddress(remote_addr))?.build()?;
-        Ok(Some(response))
+        let mut response = response.attr(&XorMappedAddress(remote_addr))?;
+        if let Some(key) = signing_key {
+            response = response.with_integrity_key(key);
+        }
+        Ok(Some(response.with_fingerprint().build()?))
     }
 
-    async fn setup_allocation(&mut self, allocation: Allocation) -> TurnSessionResult<()> {
+    fn setup_allocation(&mut self, allocation: Allocation) {
         let relay_address = allocation.relayed_transport_address();
         let relay_family = iana_formats::address_family::for_address(&relay_address);
-        let initial_expiry = allocation.current_expiry().await;
+        let initial_expiry = allocation.current_expiry();
         let (alloc_obs, obs_guard) = TurnAllocationObs::register(
             &self.obs_hub,
             self.fivetuple.remote_addr(),
@@ -633,36 +687,22 @@ impl Session {
         );
         let allocation = allocation.with_observability(alloc_obs);
 
-        let (command_tx, command_rx) = mpsc::channel(100);
-        let (event_tx, event_rx) = mpsc::channel(100);
-        self.allocation_command_tx
-            .write()
-            .await
-            .insert(relay_family, command_tx);
-        let command_tx_for_allocation = self.allocation_command_tx.clone();
+        let (command_tx, command_rx) = mpsc::channel(256);
+        let event_tx = self.alloc_event_tx.clone();
+        let exit_tx = self.alloc_exit_tx.clone();
+        self.allocations.insert(relay_family, command_tx);
+
         tokio::spawn(async move {
-            let reason = match allocation
-                .run(command_rx, event_tx)
-                .await
-                .inspect_err(|err| tracing::warn!("allocation exit with err: {}", err))
-            {
+            let reason = match allocation.run(command_rx, event_tx).await {
                 Ok(()) => "expired_or_closed",
-                Err(_) => "error",
+                Err(err) => {
+                    tracing::warn!("TURN allocation exited with error: {}", err);
+                    "error"
+                }
             };
-            command_tx_for_allocation
-                .write()
-                .await
-                .remove(&relay_family);
+            let _ = exit_tx.send(relay_family);
             obs_guard.close(reason);
-            tracing::info!("allocation ended");
         });
-        let message_tx_for_allocation_event = self.message_tx.clone();
-        tokio::spawn(async move {
-            let res = Self::allocation_event_loop(event_rx, message_tx_for_allocation_event).await;
-            tracing::info!("allocation event handle loop ended: {:?}", res);
-        });
-        self.allocation_set = true;
-        Ok(())
     }
 
     fn try_make_reservation(
@@ -670,7 +710,6 @@ impl Session {
         maxport: u16,
         family: AddressFamily,
     ) -> TurnSessionResult<UdpSocket> {
-        debug_assert!(maxport.is_multiple_of(2));
         let next_port = maxport + 2;
         let addr = if family == IPv4::ADDRESS_FAMILY {
             SocketAddr::new(IpAddr::V4(*self.local_ipv4_address.ip()), next_port)
@@ -691,7 +730,6 @@ impl Session {
             return Err(TurnSessionError::MakeReservationFailed(next_port));
         }
         let std_socket: std::net::UdpSocket = socket.into();
-        let udp_socket = tokio::net::UdpSocket::from_std(std_socket)?;
-        Ok(udp_socket)
+        Ok(UdpSocket::from_std(std_socket)?)
     }
 }

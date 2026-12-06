@@ -37,7 +37,19 @@ pub struct AppCli {
     #[arg(long, env = "YAM_WEBRTC_CANDIDATE_IPS", value_name = "IPS")]
     pub webrtc_candidate_ips: Option<String>,
 
-    /// Override WebRTC advertised STUN/ICE server URLs (comma-separated)
+    /// Override WebRTC NAT 1:1 public announced IPs (comma-separated)
+    #[arg(long, env = "YAM_WEBRTC_ANNOUNCED_IPS", value_name = "IPS")]
+    pub webrtc_announced_ips: Option<String>,
+
+    /// Override WebRTC ICE operating mode (`lite` or `full`)
+    #[arg(long, env = "YAM_WEBRTC_ICE_MODE", value_name = "MODE")]
+    pub webrtc_ice_mode: Option<String>,
+
+    /// Enable or disable WebRTC RFC 6544 / RFC 4571 ICE-TCP listener (`true` / `false`)
+    #[arg(long, env = "YAM_WEBRTC_ENABLE_TCP", value_name = "BOOL")]
+    pub webrtc_enable_tcp: Option<bool>,
+
+    /// Override WebRTC advertised STUN/TURN ICE server URLs (comma-separated)
     #[arg(long, env = "YAM_WEBRTC_ICE_SERVERS", value_name = "URLS")]
     pub webrtc_ice_servers: Option<String>,
 

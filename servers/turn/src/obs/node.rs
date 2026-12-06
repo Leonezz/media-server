@@ -5,11 +5,13 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use observability::{Counter, Introspectable, RateWindow, StateCell, ThrottledCell};
+use observability::{Counter, Introspectable, LatencyWindow, RateWindow, StateCell, ThrottledCell};
 
 use crate::{channel_binding::ChannelBinding, permission::Permission};
 
-use super::models::{TurnAllocationSnapshot, TurnChannelBindingSnapshot, TurnSubTablesSnapshot};
+use super::models::{
+    TurnAllocationSnapshot, TurnChannelBindingSnapshot, TurnClientSnapshot, TurnSubTablesSnapshot,
+};
 
 #[derive(Debug)]
 pub struct TurnAllocationNode {
@@ -121,6 +123,67 @@ impl Introspectable for TurnAllocationNode {
             peer_to_client_kbps: p2c_stats.kbps(),
             peer_to_client_total_bytes: p2c_stats.total,
             dropped_unauthorized_peer: self.dropped_unauthorized_peer.get(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct TurnClientNode {
+    pub server_addr: String,
+    pub username: String,
+    pub state: StateCell<String>,
+    pub relayed_addr: StateCell<String>,
+    pub mapped_addr: StateCell<String>,
+    pub expiry_instant: StateCell<Instant>,
+    pub stun_rtt: LatencyWindow,
+    pub tx_bytes: RateWindow,
+    pub rx_bytes: RateWindow,
+    pub bound_channels: ThrottledCell<Vec<TurnChannelBindingSnapshot>>,
+}
+
+impl TurnClientNode {
+    pub fn new(server_addr: String, username: String) -> Self {
+        Self {
+            server_addr,
+            username,
+            state: StateCell::with_initial("idle".to_owned()),
+            relayed_addr: StateCell::new(),
+            mapped_addr: StateCell::new(),
+            expiry_instant: StateCell::new(),
+            stun_rtt: LatencyWindow::new(),
+            tx_bytes: RateWindow::new(),
+            rx_bytes: RateWindow::new(),
+            bound_channels: ThrottledCell::new(),
+        }
+    }
+}
+
+impl Introspectable for TurnClientNode {
+    const KIND: &'static str = "turn_client";
+    type Snapshot = TurnClientSnapshot;
+
+    fn inspect(&self, now: Instant) -> Self::Snapshot {
+        let lifetime_remaining_s = self
+            .expiry_instant
+            .get_cloned()
+            .map(|exp| exp.saturating_duration_since(now).as_secs_f64())
+            .unwrap_or(0.0);
+        let tx = self.tx_bytes.snapshot(now);
+        let rx = self.rx_bytes.snapshot(now);
+
+        TurnClientSnapshot {
+            server_addr: self.server_addr.clone(),
+            username: self.username.clone(),
+            state: self.state.get_cloned().unwrap_or_else(|| "idle".to_owned()),
+            relayed_addr: self.relayed_addr.get_cloned(),
+            mapped_addr: self.mapped_addr.get_cloned(),
+            lifetime_remaining_s,
+            stun_rtt: self.stun_rtt.snapshot(),
+            tx_kbps: tx.kbps(),
+            rx_kbps: rx.kbps(),
+            tx_total_bytes: tx.total,
+            rx_total_bytes: rx.total,
+            bound_channels: self.bound_channels.get_cloned().unwrap_or_default(),
         }
     }
 }

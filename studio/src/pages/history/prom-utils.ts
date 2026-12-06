@@ -106,6 +106,26 @@ export const PROMQL_PRESETS = [
     label: 'DTLS 握手 P95 耗时',
     expr: 'histogram_quantile(0.95, rate(yams_webrtc_dtls_handshake_ms_bucket[5m]))',
   },
+  {
+    label: 'ICE 连通绑定 P95 耗时 (ms)',
+    expr: 'histogram_quantile(0.95, rate(yams_ice_bind_duration_ms_bucket[5m]))',
+  },
+  {
+    label: 'ICE STUN 探测 RTT P95 (ms)',
+    expr: 'histogram_quantile(0.95, rate(yams_ice_stun_rtt_ms_bucket[5m]))',
+  },
+  {
+    label: 'ICE 重启与保活超时计数',
+    expr: '{__name__=~"yams_ice_(restarts|consent_expirations|role_conflicts)_total"}',
+  },
+  {
+    label: 'TURN 客户端活跃中继分配数',
+    expr: 'yams_turn_client_allocations_active',
+  },
+  {
+    label: 'STUN Binding 请求吞吐速率',
+    expr: 'rate(yams_stun_requests_total[1m])',
+  },
 ];
 
 export const PALETTE = ['#10b981', '#38bdf8', '#f59e0b', '#c084fc', '#fb7185', '#22d3ee'];

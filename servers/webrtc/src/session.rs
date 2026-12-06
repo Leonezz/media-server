@@ -1,7 +1,10 @@
-//! Per-client WebRTC media session (WHIP publish or WHEP play).
+//! Per-client WebRTC media session (WHIP publish or WHEP play) driven by Sans-I/O
+//! `IceAgent` (`Lite` / `Full`), `DtlsSession`, `SrtpContextPair`, and `RtpMuxedEngine`.
 
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    future::pending,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -30,9 +33,14 @@ use rtp_session::{
     mux::{MuxedPacketOutput, RtpFeedbackEvent, RtpMuxedEngine, is_rtcp_packet},
     twcc::TwccReceiver,
 };
+use server_utils::contracts::webrtc::{
+    IceMode, WebRtcPatchPayload, WebRtcPatchSessionResponse, WebRtcSignalingError,
+};
+use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::{
     control::StreamControl,
     events::{PublishResponse, StreamCenterEvent, SubscribeResponse},
+    gop::MediaFrame,
     stream_source::StreamIdentifier,
 };
 use tokio::{
@@ -43,16 +51,17 @@ use tokio::{
 use tokio_util::bytes::Bytes;
 use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo};
 use uuid::Uuid;
-use webrtc_formats::sdp_extension::rfc8122::SetupRole;
+use webrtc_formats::sdp_extension::{rfc8122::SetupRole, rfc8840::TrickleIceSdpFrag};
 
 use crate::{
     demux::{DemuxKind, demux_packet},
     dtls::DtlsSession,
     errors::{WebRtcServerError, WebRtcServerResult},
-    ice::IceLiteAgent,
-    negotiate::{NegotiatedSession, SessionRole},
+    ice::{IceAgent, IceEvent, IcePoll, SelectedPair},
+    negotiate::{NegotiatedSession, SessionRole, apply_whep_answer},
     obs::WebRtcSessionObs,
     srtp::SrtpContextPair,
+    transport::{BoundUdpSockets, PeerTransport, TransportId},
 };
 
 const WEBRTC_MTU: usize = 1200;
@@ -60,30 +69,46 @@ const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// Target maximum bitrate advertised via RTCP REMB to WHIP publishers (4 Mbps).
 const DEFAULT_WHIP_REMB_BITRATE_BPS: u64 = 4_000_000;
 
-/// Incoming UDP packet delivered from `WebRtcServer` to a specific `WebRtcSession`.
+/// Incoming UDP or ICE-TCP packet delivered from `WebRtcServer` to a specific `WebRtcSession`.
 #[derive(Debug)]
-pub struct IncomingUdpPacket {
+pub struct IncomingPacket {
+    pub transport_id: TransportId,
     pub src_addr: SocketAddr,
+    pub tcp_tx: Option<mpsc::Sender<Bytes>>,
     pub data: Vec<u8>,
 }
 
 /// Control messages sent from `WebRtcServer` to a running `WebRtcSession`.
 #[derive(Debug)]
 pub enum SessionCommand {
-    Packet(IncomingUdpPacket),
+    Packet(IncomingPacket),
+    Patch {
+        if_match: Option<String>,
+        payload: WebRtcPatchPayload,
+        responder: oneshot::Sender<Result<WebRtcPatchSessionResponse, WebRtcSignalingError>>,
+    },
     Close,
 }
 
-/// Notification sent by `WebRtcSession` back to `WebRtcServer` on peer address binding or exit.
+/// Notification sent by `WebRtcSession` back to `WebRtcServer` for routing table maintenance.
 #[derive(Debug)]
 pub enum SessionNotify {
     PeerAddrBound {
         session_id: String,
         peer_addr: SocketAddr,
     },
+    UfragRotated {
+        session_id: String,
+        new_ufrag: String,
+    },
+    UfragRetired {
+        session_id: String,
+        old_ufrag: String,
+    },
     Closed {
         session_id: String,
-        local_ufrag: String,
+        session_tag: u32,
+        ufrags: Vec<String>,
         peer_addr: Option<SocketAddr>,
     },
 }
@@ -97,16 +122,22 @@ pub struct WebRtcSession {
     session_id: String,
     stream_id: StreamIdentifier,
     role: SessionRole,
-    ice: IceLiteAgent,
+    ice: IceAgent,
+    cert_for_reinit: DtlsCertificate,
     dtls: DtlsSession,
     srtp: Option<SrtpContextPair>,
     negotiated: NegotiatedSession,
-    udp_socket: Arc<UdpSocket>,
+    udp_sockets: BoundUdpSockets,
+    /// Dedicated per-session ephemeral UDP socket used only for `Client <-> TURN Server` legs
+    /// in `IceMode::Full`, avoiding `437 Allocation Mismatch` across concurrent sessions.
+    turn_udp_v4: Option<Arc<UdpSocket>>,
+    tcp_senders: HashMap<u64, mpsc::Sender<Bytes>>,
+    active_transport: Option<PeerTransport>,
+    bound_udp_peer: Option<SocketAddr>,
     stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
     notify_tx: mpsc::UnboundedSender<SessionNotify>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     stream_handle: StreamHandle,
-    idle_timeout: Duration,
 
     // RTP/RTCP state
     mux_engine: RtpMuxedEngine,
@@ -133,22 +164,26 @@ impl WebRtcSession {
     pub fn new(
         session_id: String,
         stream_id: StreamIdentifier,
-        ice: IceLiteAgent,
+        ice: IceAgent,
         cert: DtlsCertificate,
         negotiated: NegotiatedSession,
-        udp_socket: Arc<UdpSocket>,
+        udp_sockets: BoundUdpSockets,
         stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
         notify_tx: mpsc::UnboundedSender<SessionNotify>,
         cmd_rx: mpsc::Receiver<SessionCommand>,
         stream_handle: StreamHandle,
-        idle_timeout: Duration,
         obs: WebRtcSessionObs,
     ) -> WebRtcServerResult<Self> {
         let dtls = match negotiated.dtls_setup {
-            SetupRole::Active => DtlsSession::new_client(cert)?,
-            _ => DtlsSession::new_server(cert)?,
+            SetupRole::Active => DtlsSession::new_client(cert.clone())?,
+            _ => DtlsSession::new_server(cert.clone())?,
         };
         let role = negotiated.role;
+        let turn_udp_v4 = if ice.has_turn_servers() {
+            bind_ephemeral_turn_udp_v4().ok().map(Arc::new)
+        } else {
+            None
+        };
 
         let mut mux_engine = RtpMuxedEngine::new();
         let mut video_packetizer = None;
@@ -195,17 +230,15 @@ impl WebRtcSession {
             use codec_common::audio::{
                 AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
             };
-            let _ = pub_resp
-                .frame_sender
-                .try_send(stream_center::gop::MediaFrame::AudioConfig {
-                    timestamp_nano: 0,
-                    audio_format: AudioFormat {
-                        sample_rate: SampleRate::Hz48000,
-                        sample_format: SampleFormat::S16,
-                        channels: ChannelLayout::Stereo,
-                    },
-                    config: Box::new(AudioConfig::Opus(OpusConfig::default())),
-                });
+            let _ = pub_resp.frame_sender.try_send(MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz48000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Stereo,
+                },
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            });
         }
 
         Ok(Self {
@@ -213,15 +246,19 @@ impl WebRtcSession {
             stream_id,
             role,
             ice,
+            cert_for_reinit: cert,
             dtls,
             srtp: None,
             negotiated,
-            udp_socket,
+            udp_sockets,
+            turn_udp_v4,
+            tcp_senders: HashMap::new(),
+            active_transport: None,
+            bound_udp_peer: None,
             stream_center_tx,
             notify_tx,
             cmd_rx,
             stream_handle,
-            idle_timeout,
             mux_engine,
             twcc_receiver: TwccReceiver::new(),
             outbound_twcc_seq: 0,
@@ -250,169 +287,559 @@ impl WebRtcSession {
     pub async fn run(mut self) {
         self.obs.on_session_start();
 
-        let mut last_activity = Instant::now();
-        let mut tick = time::interval(Duration::from_millis(100));
+        if !self.closed {
+            let now = Instant::now();
+            let gather_poll = self.ice.start_gathering(now);
+            let _ = self.process_ice_poll(now, gather_poll).await;
 
-        loop {
-            match &mut self.stream_handle {
-                StreamHandle::Publish(pub_resp) => {
-                    tokio::select! {
-                        cmd = self.cmd_rx.recv() => {
-                            match cmd {
-                                Some(SessionCommand::Packet(pkt)) => {
-                                    last_activity = Instant::now();
-                                    if let Err(err) = self.handle_udp(pkt).await {
-                                        tracing::warn!(session_id = %self.session_id, "handle_udp error: {}", err);
-                                    }
-                                }
-                                Some(SessionCommand::Close) => {
-                                    self.obs.close_reason = "client_delete";
-                                    break;
-                                }
-                                None => {
-                                    self.obs.close_reason = "server_shutdown";
-                                    break;
-                                }
+            if !self.negotiated.remote_candidates.is_empty() {
+                let initial_cands = self.negotiated.remote_candidates.clone();
+                let cand_poll = self.ice.add_remote_candidates(now, &initial_cands);
+                let _ = self.process_ice_poll(now, cand_poll).await;
+            }
+        }
+
+        let mut tick = time::interval(Duration::from_millis(100));
+        let mut turn_buf = if self.turn_udp_v4.is_some() {
+            vec![0u8; 65536]
+        } else {
+            Vec::new()
+        };
+
+        while !self.closed {
+            let next_ice_deadline = self.ice.next_timeout();
+            let turn_sock = self.turn_udp_v4.clone();
+
+            tokio::select! {
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(SessionCommand::Packet(pkt)) => {
+                            if let Err(err) = self.handle_inbound_packet(pkt).await {
+                                tracing::warn!(session_id = %self.session_id, "packet handling error: {}", err);
                             }
                         }
-                        ctrl = pub_resp.control_receiver.recv() => {
-                            if let Some(StreamControl::RequestKeyFrame) = ctrl
-                                && let Err(err) = self.send_pli_to_publisher().await
-                            {
+                        Some(SessionCommand::Patch { if_match, payload, responder }) => {
+                            let res = self.handle_patch(if_match, payload).await;
+                            let _ = responder.send(res);
+                        }
+                        Some(SessionCommand::Close) => {
+                            self.obs.close_reason = "client_delete";
+                            break;
+                        }
+                        None => {
+                            self.obs.close_reason = "server_shutdown";
+                            break;
+                        }
+                    }
+                }
+                turn_recv = recv_optional_udp(turn_sock.as_deref(), &mut turn_buf) => {
+                    if let Ok((n, src_addr)) = turn_recv {
+                        let pkt = IncomingPacket {
+                            transport_id: TransportId::UdpV4,
+                            src_addr,
+                            tcp_tx: None,
+                            data: turn_buf[..n].to_vec(),
+                        };
+                        if let Err(err) = self.handle_inbound_packet(pkt).await {
+                            tracing::debug!(session_id = %self.session_id, "turn packet error: {}", err);
+                        }
+                    }
+                }
+                stream_ev = recv_stream_event(&mut self.stream_handle) => {
+                    match stream_ev {
+                        StreamLoopEvent::PublishControl(Some(StreamControl::RequestKeyFrame)) => {
+                            if let Err(err) = self.send_pli_to_publisher().await {
                                 tracing::debug!(session_id = %self.session_id, "send PLI failed: {}", err);
                             }
                         }
-                        _ = tick.tick() => {
-                            if last_activity.elapsed() > self.idle_timeout {
-                                tracing::info!(session_id = %self.session_id, "WHIP session idle timeout");
-                                self.obs.close_reason = "idle_timeout";
-                                break;
+                        StreamLoopEvent::PublishControl(_) => {}
+                        StreamLoopEvent::SubscribeFrame(Some(media_frame)) => {
+                            if matches!(media_frame, MediaFrame::VideoConfig { .. }) {
+                                if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
+                                    && let Some(ref mut pkt) = self.video_packetizer
+                                {
+                                    let _ = pkt.packetize(item);
+                                }
+                            } else if self.srtp.is_some()
+                                && let Err(err) = self.send_media_frame(media_frame).await
+                            {
+                                tracing::debug!(session_id = %self.session_id, "send_media_frame error: {}", err);
                             }
-                            if let Err(err) = self.on_tick().await {
-                                tracing::debug!(session_id = %self.session_id, "tick error: {}", err);
-                            }
+                        }
+                        StreamLoopEvent::SubscribeFrame(None) => {
+                            tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
+                            self.obs.close_reason = "stream_closed";
+                            break;
                         }
                     }
                 }
-                StreamHandle::Subscribe(sub_resp) => {
-                    tokio::select! {
-                        cmd = self.cmd_rx.recv() => {
-                            match cmd {
-                                Some(SessionCommand::Packet(pkt)) => {
-                                    last_activity = Instant::now();
-                                    if let Err(err) = self.handle_udp(pkt).await {
-                                        tracing::warn!(session_id = %self.session_id, "handle_udp error: {}", err);
-                                    }
-                                }
-                                Some(SessionCommand::Close) => {
-                                    self.obs.close_reason = "client_delete";
-                                    break;
-                                }
-                                None => {
-                                    self.obs.close_reason = "server_shutdown";
-                                    break;
-                                }
-                            }
-                        }
-                        frame = sub_resp.media_receiver.recv() => {
-                            match frame {
-                                Some(media_frame) => {
-                                    if matches!(media_frame, stream_center::gop::MediaFrame::VideoConfig { .. }) {
-                                        if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
-                                            && let Some(ref mut pkt) = self.video_packetizer
-                                        {
-                                            let _ = pkt.packetize(item);
-                                        }
-                                    } else if self.srtp.is_some()
-                                        && let Err(err) = self.send_media_frame(media_frame).await
-                                    {
-                                        tracing::debug!(session_id = %self.session_id, "send_media_frame error: {}", err);
-                                    }
-                                }
-                                None => {
-                                    tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
-                                    self.obs.close_reason = "stream_closed";
-                                    break;
-                                }
-                            }
-                        }
-                        _ = tick.tick() => {
-                            if last_activity.elapsed() > self.idle_timeout {
-                                tracing::info!(session_id = %self.session_id, "WHEP session idle timeout");
-                                self.obs.close_reason = "idle_timeout";
-                                break;
-                            }
-                            if let Err(err) = self.on_tick().await {
-                                tracing::debug!(session_id = %self.session_id, "tick error: {}", err);
-                            }
-                        }
+                _ = sleep_until_optional(next_ice_deadline) => {
+                    let now = Instant::now();
+                    let poll = self.ice.handle_timeout(now);
+                    if let Err(err) = self.process_ice_poll(now, poll).await {
+                        tracing::debug!(session_id = %self.session_id, "ice timeout error: {}", err);
                     }
                 }
-            }
-
-            if self.closed {
-                break;
+                _ = tick.tick() => {
+                    if let Err(err) = self.on_tick().await {
+                        tracing::debug!(session_id = %self.session_id, "tick error: {}", err);
+                    }
+                }
             }
         }
 
         self.cleanup().await;
     }
 
-    async fn handle_udp(&mut self, pkt: IncomingUdpPacket) -> WebRtcServerResult<()> {
+    async fn handle_inbound_packet(&mut self, pkt: IncomingPacket) -> WebRtcServerResult<()> {
+        if let (TransportId::Tcp(conn_id), Some(tx)) = (pkt.transport_id, pkt.tcp_tx) {
+            self.tcp_senders.insert(conn_id, tx);
+        }
+
+        // Packets arriving from a configured TURN server in Full-ICE mode may be STUN/TURN
+        // responses, DATA indications, or raw ChannelData (`0x40..=0x7F`); feed through IceAgent first.
+        if self.ice.is_turn_server(pkt.src_addr) {
+            let now = Instant::now();
+            let out = self
+                .ice
+                .handle_packet(now, pkt.transport_id, pkt.src_addr, &pkt.data);
+            self.obs.on_stun_rx(now, &self.ice);
+            self.process_ice_poll(now, out.poll).await?;
+            for (_relay_idx, peer_addr, inner) in out.unwrapped_turn_packets {
+                self.dispatch_non_stun_payload(&inner, Some(peer_addr))
+                    .await?;
+            }
+            return Ok(());
+        }
+
         match demux_packet(&pkt.data) {
             DemuxKind::Stun => {
-                self.obs.on_stun_rx();
-                let prev_addr = self.ice.peer_addr;
-                let res = self.ice.handle_stun_packet(&pkt.data, pkt.src_addr)?;
-                if self.ice.last_auth_failed {
-                    self.obs.on_ice_auth_failed(pkt.src_addr);
-                }
-                if let Some(resp) = res {
-                    self.obs.on_stun_tx();
-                    let _ = self.udp_socket.send_to(&resp, pkt.src_addr).await;
-                }
-                if self.ice.peer_addr != prev_addr
-                    && let Some(peer_addr) = self.ice.peer_addr
-                {
-                    self.obs.on_ice_peer_bound(prev_addr, peer_addr);
-                    let _ = self.notify_tx.send(SessionNotify::PeerAddrBound {
-                        session_id: self.session_id.clone(),
-                        peer_addr,
-                    });
-                    // When server acts as DTLS client (a=setup:active), initiate ClientHello
-                    // immediately once the peer address is bound via ICE.
-                    if prev_addr.is_none() && !self.dtls.is_server() && !self.dtls.is_connected() {
-                        let poll = self.dtls.handle_timeout(Instant::now())?;
-                        self.process_dtls_poll(poll, peer_addr).await?;
-                    }
+                let now = Instant::now();
+                let out = self
+                    .ice
+                    .handle_packet(now, pkt.transport_id, pkt.src_addr, &pkt.data);
+                self.obs.on_stun_rx(now, &self.ice);
+                self.process_ice_poll(now, out.poll).await?;
+                for (_relay_idx, peer_addr, inner) in out.unwrapped_turn_packets {
+                    self.dispatch_non_stun_payload(&inner, Some(peer_addr))
+                        .await?;
                 }
             }
-            DemuxKind::Dtls => {
-                self.obs.on_dtls_packet_rx();
-                let poll = self.dtls.handle_packet(&pkt.data)?;
-                self.process_dtls_poll(poll, pkt.src_addr).await?;
-            }
-            DemuxKind::RtpOrRtcp => {
-                if self.srtp.is_none() {
-                    return Ok(());
-                }
-                self.handle_srtp_or_srtcp(&pkt.data).await?;
+            DemuxKind::Dtls | DemuxKind::RtpOrRtcp => {
+                self.dispatch_non_stun_payload(&pkt.data, Some(pkt.src_addr))
+                    .await?;
             }
             DemuxKind::Unknown => {}
         }
         Ok(())
     }
 
+    async fn dispatch_non_stun_payload(
+        &mut self,
+        data: &[u8],
+        fallback_peer_addr: Option<SocketAddr>,
+    ) -> WebRtcServerResult<()> {
+        match demux_packet(data) {
+            DemuxKind::Dtls => {
+                self.obs.on_dtls_packet_rx();
+                let poll = self.dtls.handle_packet(data)?;
+                self.process_dtls_poll(poll, fallback_peer_addr).await?;
+            }
+            DemuxKind::RtpOrRtcp => {
+                if self.srtp.is_none() {
+                    return Ok(());
+                }
+                self.handle_srtp_or_srtcp(data).await?;
+            }
+            DemuxKind::Stun | DemuxKind::Unknown => {}
+        }
+        Ok(())
+    }
+
+    async fn process_ice_poll(&mut self, now: Instant, poll: IcePoll) -> WebRtcServerResult<()> {
+        if !poll.transmits.is_empty() {
+            self.obs.on_stun_tx(poll.transmits.len());
+            for tx in &poll.transmits {
+                self.send_ice_transmit(tx.transport_id, tx.dst, &tx.bytes)
+                    .await;
+            }
+        }
+
+        self.obs.on_ice_events(now, &self.ice, &poll.events);
+
+        let mut newly_bound_first_time = false;
+        for ev in poll.events {
+            match ev {
+                IceEvent::SelectedPairUpdated { prev, current } => {
+                    if prev.is_none() {
+                        newly_bound_first_time = true;
+                    }
+                    self.install_selected_pair(&current);
+                }
+                IceEvent::PreviousUfragRetired(old_ufrag) => {
+                    let _ = self.notify_tx.send(SessionNotify::UfragRetired {
+                        session_id: self.session_id.clone(),
+                        old_ufrag,
+                    });
+                }
+                IceEvent::EstablishTimedOut => {
+                    tracing::info!(session_id = %self.session_id, "ICE connectivity establishment timed out");
+                    self.obs.close_reason = "ice_connect_timeout";
+                    self.closed = true;
+                }
+                IceEvent::ConsentExpired => {
+                    tracing::info!(session_id = %self.session_id, "ICE RFC 7675 consent freshness expired");
+                    self.obs.close_reason = "ice_consent_expired";
+                    self.closed = true;
+                }
+                _ => {}
+            }
+        }
+
+        // When server acts as DTLS client (`a=setup:active`), initiate ClientHello immediately
+        // once the first candidate pair becomes selected.
+        if newly_bound_first_time && !self.dtls.is_server() && !self.dtls.is_connected() {
+            let dtls_poll = self.dtls.handle_timeout(Instant::now())?;
+            self.process_dtls_poll(dtls_poll, self.ice.peer_addr())
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    fn install_selected_pair(&mut self, sel: &SelectedPair) {
+        let transport = match sel.transport_id {
+            TransportId::UdpV4 | TransportId::UdpV6 => self
+                .udp_sockets
+                .socket_for(sel.peer_addr)
+                .cloned()
+                .map(|socket| PeerTransport::Udp {
+                    id: sel.transport_id,
+                    socket,
+                    peer_addr: sel.peer_addr,
+                }),
+            TransportId::Tcp(conn_id) => {
+                self.tcp_senders
+                    .get(&conn_id)
+                    .cloned()
+                    .map(|tx| PeerTransport::Tcp {
+                        id: sel.transport_id,
+                        peer_addr: sel.peer_addr,
+                        tx,
+                    })
+            }
+            TransportId::TurnRelay(relay_index) => self
+                .ice
+                .turn_relay_endpoint(relay_index)
+                .and_then(|(_base_tid, turn_server_addr)| {
+                    let sock = self
+                        .turn_socket_for(turn_server_addr)
+                        .or_else(|| self.udp_sockets.socket_for(turn_server_addr))
+                        .cloned()?;
+                    Some(PeerTransport::TurnRelay {
+                        relay_index,
+                        socket: sock,
+                        turn_server_addr,
+                        peer_addr: sel.peer_addr,
+                    })
+                }),
+        };
+
+        if let Some(tp) = transport {
+            if matches!(tp, PeerTransport::Udp { .. }) && self.bound_udp_peer != Some(sel.peer_addr)
+            {
+                self.bound_udp_peer = Some(sel.peer_addr);
+                let _ = self.notify_tx.send(SessionNotify::PeerAddrBound {
+                    session_id: self.session_id.clone(),
+                    peer_addr: sel.peer_addr,
+                });
+            }
+            self.active_transport = Some(tp);
+        }
+    }
+
+    fn turn_socket_for(&self, dst: SocketAddr) -> Option<&Arc<UdpSocket>> {
+        if dst.is_ipv4() && self.ice.is_turn_server(dst) {
+            self.turn_udp_v4.as_ref()
+        } else {
+            None
+        }
+    }
+
+    async fn send_ice_transmit(&self, transport_id: TransportId, dst: SocketAddr, bytes: &[u8]) {
+        match transport_id {
+            TransportId::UdpV4 | TransportId::UdpV6 => {
+                if let Some(sock) = self
+                    .turn_socket_for(dst)
+                    .or_else(|| self.udp_sockets.socket_for(dst))
+                {
+                    let _ = sock.send_to(bytes, dst).await;
+                }
+            }
+            TransportId::Tcp(conn_id) => {
+                if let Some(tx) = self.tcp_senders.get(&conn_id) {
+                    let _ = tx.send(Bytes::copy_from_slice(bytes)).await;
+                }
+            }
+            TransportId::TurnRelay(_) => {
+                if let Some(sock) = self
+                    .turn_socket_for(dst)
+                    .or_else(|| self.udp_sockets.socket_for(dst))
+                {
+                    let _ = sock.send_to(bytes, dst).await;
+                }
+            }
+        }
+    }
+
+    async fn send_control_bytes(&mut self, payload: &[u8], fallback_peer_addr: Option<SocketAddr>) {
+        if let Some(tp) = self.active_transport.clone() {
+            match tp {
+                PeerTransport::TurnRelay {
+                    relay_index,
+                    socket,
+                    turn_server_addr,
+                    peer_addr,
+                } => {
+                    if let Some((_tid, _srv, pkts)) =
+                        self.ice
+                            .wrap_turn_payload(Instant::now(), relay_index, peer_addr, payload)
+                    {
+                        for pkt in pkts {
+                            let _ = socket.send_to(&pkt, turn_server_addr).await;
+                        }
+                    }
+                }
+                other => {
+                    other.send_control_raw(payload).await;
+                }
+            }
+        } else if let Some(addr) = fallback_peer_addr
+            && let Some(sock) = self.udp_sockets.socket_for(addr)
+        {
+            let _ = sock.send_to(payload, addr).await;
+        }
+    }
+
+    async fn send_media_bytes(&mut self, payload: &[u8]) {
+        let Some(tp) = self.active_transport.clone() else {
+            return;
+        };
+        match tp {
+            PeerTransport::TurnRelay {
+                relay_index,
+                socket,
+                turn_server_addr,
+                peer_addr,
+            } => {
+                if let Some((_tid, _srv, pkts)) =
+                    self.ice
+                        .wrap_turn_payload(Instant::now(), relay_index, peer_addr, payload)
+                {
+                    for pkt in pkts {
+                        let _ = socket.send_to(&pkt, turn_server_addr).await;
+                    }
+                }
+            }
+            other => {
+                if !other.send_media_raw(payload).await {
+                    self.obs.on_tcp_tx_dropped();
+                }
+            }
+        }
+    }
+
+    async fn handle_patch(
+        &mut self,
+        if_match: Option<String>,
+        payload: WebRtcPatchPayload,
+    ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
+        let now = Instant::now();
+        let normalized_if_match = if_match
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s == "*" {
+                    "*".to_owned()
+                } else {
+                    s.trim_matches('"').to_owned()
+                }
+            });
+
+        match payload {
+            WebRtcPatchPayload::TrickleIceSdpFrag(body) => {
+                let frag =
+                    TrickleIceSdpFrag::parse(&body).map_err(WebRtcSignalingError::BadRequest)?;
+
+                let cur_rem_ufrag = self.negotiated.remote_ufrag.as_str();
+                let cur_rem_pwd = self.negotiated.remote_pwd.as_str();
+
+                let ufrag_changed = frag
+                    .ice_ufrag
+                    .as_deref()
+                    .is_some_and(|u| !cur_rem_ufrag.is_empty() && u != cur_rem_ufrag);
+                let pwd_changed = frag
+                    .ice_pwd
+                    .as_deref()
+                    .is_some_and(|p| !cur_rem_pwd.is_empty() && p != cur_rem_pwd);
+
+                if ufrag_changed != pwd_changed {
+                    return Err(WebRtcSignalingError::BadRequest(
+                        "ICE restart requires both updated ice-ufrag and ice-pwd".into(),
+                    ));
+                }
+
+                if ufrag_changed && pwd_changed {
+                    // RFC 9725 §4.2.2: ICE Restart MUST carry an explicit matching ETag in `If-Match`.
+                    match normalized_if_match.as_deref() {
+                        None => {
+                            return Err(WebRtcSignalingError::PreconditionRequired(
+                                "ICE restart requires If-Match header".into(),
+                            ));
+                        }
+                        Some("*") => {
+                            return Err(WebRtcSignalingError::PreconditionFailed(
+                                "wildcard If-Match is not allowed for ICE restart".into(),
+                            ));
+                        }
+                        Some(tag) if tag != self.ice.local_ufrag() => {
+                            return Err(WebRtcSignalingError::PreconditionFailed(
+                                "ETag mismatch".into(),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+
+                    let new_rem_ufrag = frag.ice_ufrag.expect("checked Some");
+                    let new_rem_pwd = frag.ice_pwd.expect("checked Some");
+                    let old_local_ufrag = self.ice.local_ufrag().to_owned();
+
+                    let (new_creds, poll) = self.ice.restart_ice(
+                        now,
+                        new_rem_ufrag.clone(),
+                        new_rem_pwd.clone(),
+                        &frag.candidates,
+                    );
+                    self.negotiated.remote_ufrag = new_rem_ufrag;
+                    self.negotiated.remote_pwd = new_rem_pwd;
+
+                    let _ = self.notify_tx.send(SessionNotify::UfragRotated {
+                        session_id: self.session_id.clone(),
+                        new_ufrag: new_creds.ufrag.clone(),
+                    });
+                    self.obs.on_ice_restarted(
+                        &old_local_ufrag,
+                        &new_creds.ufrag,
+                        &self.negotiated.remote_ufrag,
+                    );
+                    self.obs
+                        .on_signaling_updated(&new_creds.ufrag, &self.negotiated);
+                    let _ = self.process_ice_poll(now, poll).await;
+
+                    let mid = self
+                        .negotiated
+                        .video
+                        .as_ref()
+                        .map(|v| v.mid.clone())
+                        .or_else(|| self.negotiated.audio.as_ref().map(|a| a.mid.clone()))
+                        .or(frag.mid)
+                        .unwrap_or_else(|| "0".to_owned());
+                    let resp_frag = TrickleIceSdpFrag {
+                        ice_ufrag: Some(new_creds.ufrag.clone()),
+                        ice_pwd: Some(new_creds.pwd),
+                        mid: Some(mid),
+                        candidates: self.ice.local_candidates().cloned().collect(),
+                        end_of_candidates: self.ice.mode() == IceMode::Lite,
+                    };
+
+                    Ok(WebRtcPatchSessionResponse::IceRestart {
+                        sdpfrag: resp_frag.to_sdpfrag_string(),
+                        new_etag: new_creds.ufrag,
+                    })
+                } else {
+                    // Trickle ICE candidate update (`204 No Content`)
+                    if let Some(ref tag) = normalized_if_match
+                        && tag != "*"
+                        && tag != self.ice.local_ufrag()
+                    {
+                        return Err(WebRtcSignalingError::PreconditionFailed(
+                            "ETag mismatch".into(),
+                        ));
+                    }
+
+                    if !frag.candidates.is_empty() {
+                        let poll = self.ice.add_remote_candidates(now, &frag.candidates);
+                        let _ = self.process_ice_poll(now, poll).await;
+                    }
+                    Ok(WebRtcPatchSessionResponse::NoContent)
+                }
+            }
+            WebRtcPatchPayload::AnswerSdp(answer_sdp) => {
+                if self.role != SessionRole::WhepPlay || !self.negotiated.remote_ufrag.is_empty() {
+                    return Err(WebRtcSignalingError::BadRequest(
+                        "session does not expect an SDP answer".into(),
+                    ));
+                }
+                if let Some(ref tag) = normalized_if_match
+                    && tag != "*"
+                    && tag != self.ice.local_ufrag()
+                {
+                    return Err(WebRtcSignalingError::PreconditionFailed(
+                        "ETag mismatch".into(),
+                    ));
+                }
+
+                apply_whep_answer(&mut self.negotiated, &answer_sdp)
+                    .map_err(|e| WebRtcSignalingError::BadRequest(e.to_string()))?;
+
+                self.ice.set_remote_credentials(
+                    self.negotiated.remote_ufrag.clone(),
+                    self.negotiated.remote_pwd.clone(),
+                );
+                if self.negotiated.video.is_none() {
+                    self.video_packetizer = None;
+                }
+                if self.negotiated.audio.is_none() {
+                    self.audio_packetizer = None;
+                }
+                if self.negotiated.dtls_setup == SetupRole::Active && self.dtls.is_server() {
+                    self.dtls = DtlsSession::new_client(self.cert_for_reinit.clone())
+                        .map_err(|e| WebRtcSignalingError::Internal(e.to_string()))?;
+                }
+                self.obs
+                    .on_signaling_updated(self.ice.local_ufrag(), &self.negotiated);
+
+                if !self.negotiated.remote_candidates.is_empty() {
+                    let cands = self.negotiated.remote_candidates.clone();
+                    let poll = self.ice.add_remote_candidates(now, &cands);
+                    let _ = self.process_ice_poll(now, poll).await;
+                }
+                if !self.dtls.is_server()
+                    && !self.dtls.is_connected()
+                    && self.active_transport.is_some()
+                    && let Ok(dtls_poll) = self.dtls.handle_timeout(now)
+                {
+                    let _ = self
+                        .process_dtls_poll(dtls_poll, self.ice.peer_addr())
+                        .await;
+                }
+
+                Ok(WebRtcPatchSessionResponse::NoContent)
+            }
+        }
+    }
+
     async fn process_dtls_poll(
         &mut self,
         poll: crate::dtls::DtlsPollResult,
-        peer_addr: SocketAddr,
+        fallback_peer_addr: Option<SocketAddr>,
     ) -> WebRtcServerResult<()> {
         if let Some(ref peer_fp) = poll.peer_fingerprint {
             self.verify_peer_fingerprint(peer_fp)?;
         }
         for out in poll.outgoing_packets {
-            let _ = self.udp_socket.send_to(&out, peer_addr).await;
+            self.send_control_bytes(&out, fallback_peer_addr).await;
         }
         if poll.closed {
             tracing::info!(
@@ -504,11 +931,9 @@ impl WebRtcSession {
     }
 
     async fn on_tick(&mut self) -> WebRtcServerResult<()> {
-        if !self.dtls.is_connected()
-            && let Some(peer_addr) = self.ice.peer_addr
-        {
+        if !self.dtls.is_connected() && self.active_transport.is_some() {
             let poll = self.dtls.handle_timeout(Instant::now())?;
-            self.process_dtls_poll(poll, peer_addr).await?;
+            self.process_dtls_poll(poll, self.ice.peer_addr()).await?;
         }
 
         if self.role == SessionRole::WhipPublish
@@ -819,24 +1244,15 @@ impl WebRtcSession {
         self.send_rtcp_compound(&compound).await
     }
 
-    async fn send_media_frame(
-        &mut self,
-        frame: stream_center::gop::MediaFrame,
-    ) -> WebRtcServerResult<()> {
+    async fn send_media_frame(&mut self, frame: MediaFrame) -> WebRtcServerResult<()> {
         let ingested_at = frame.ingested_at();
         let is_video = frame.is_video() && !frame.is_sequence_header();
         let is_keyframe = frame.is_video_key_frame();
 
         let ts_ms = match &frame {
-            stream_center::gop::MediaFrame::Video { frame_info, .. } => {
-                frame_info.timestamp.pts_ms()
-            }
-            stream_center::gop::MediaFrame::Audio { frame_info, .. } => {
-                frame_info.timestamp_nano / 1_000_000
-            }
-            stream_center::gop::MediaFrame::VideoConfig { timestamp_nano, .. } => {
-                timestamp_nano / 1_000_000
-            }
+            MediaFrame::Video { frame_info, .. } => frame_info.timestamp.pts_ms(),
+            MediaFrame::Audio { frame_info, .. } => frame_info.timestamp_nano / 1_000_000,
+            MediaFrame::VideoConfig { timestamp_nano, .. } => timestamp_nano / 1_000_000,
             _ => return Ok(()),
         };
 
@@ -942,19 +1358,21 @@ impl WebRtcSession {
         pkt: &RtpTrivialPacket,
         record_history: bool,
     ) -> WebRtcServerResult<()> {
-        let Some(peer_addr) = self.ice.peer_addr else {
+        if self.active_transport.is_none() {
             return Ok(());
-        };
+        }
         if record_history {
             self.mux_engine.on_outgoing_rtp(pkt, SystemTime::now());
         }
         let mut raw = Vec::with_capacity(pkt.get_packet_bytes_count());
         pkt.write_to(&mut raw)?;
-        if let Some(ref mut srtp) = self.srtp {
-            let protected = srtp.outbound.protect_rtp(&raw)?;
-            self.obs.on_srtp_protect_rtp(protected.len());
-            let _ = self.udp_socket.send_to(&protected, peer_addr).await;
-        }
+        let protected = if let Some(ref mut srtp) = self.srtp {
+            srtp.outbound.protect_rtp(&raw)?
+        } else {
+            return Ok(());
+        };
+        self.obs.on_srtp_protect_rtp(protected.len());
+        self.send_media_bytes(&protected).await;
         Ok(())
     }
 
@@ -962,15 +1380,17 @@ impl WebRtcSession {
         &mut self,
         compound: &RtcpCompoundPacket,
     ) -> WebRtcServerResult<()> {
-        let Some(peer_addr) = self.ice.peer_addr else {
+        if self.active_transport.is_none() {
             return Ok(());
-        };
+        }
         let mut raw = Vec::new();
         compound.write_to(&mut raw)?;
-        if let Some(ref mut srtp) = self.srtp {
-            let protected = srtp.outbound.protect_rtcp(&raw)?;
-            let _ = self.udp_socket.send_to(&protected, peer_addr).await;
-        }
+        let protected = if let Some(ref mut srtp) = self.srtp {
+            srtp.outbound.protect_rtcp(&raw)?
+        } else {
+            return Ok(());
+        };
+        self.send_control_bytes(&protected, None).await;
         Ok(())
     }
 
@@ -1002,38 +1422,82 @@ impl WebRtcSession {
         }
         let _ = self.notify_tx.send(SessionNotify::Closed {
             session_id: self.session_id.clone(),
-            local_ufrag: self.ice.local_ufrag.clone(),
-            peer_addr: self.ice.peer_addr,
+            session_tag: self.ice.session_tag(),
+            ufrags: self.ice.active_local_ufrags(),
+            peer_addr: self.bound_udp_peer,
         });
+    }
+}
+
+fn bind_ephemeral_turn_udp_v4() -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+async fn recv_optional_udp(
+    sock: Option<&UdpSocket>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match sock {
+        Some(s) => s.recv_from(buf).await,
+        None => pending().await,
+    }
+}
+
+enum StreamLoopEvent {
+    PublishControl(Option<StreamControl>),
+    SubscribeFrame(Option<MediaFrame>),
+}
+
+async fn recv_stream_event(handle: &mut StreamHandle) -> StreamLoopEvent {
+    match handle {
+        StreamHandle::Publish(pub_resp) => {
+            StreamLoopEvent::PublishControl(pub_resp.control_receiver.recv().await)
+        }
+        StreamHandle::Subscribe(sub_resp) => {
+            StreamLoopEvent::SubscribeFrame(sub_resp.media_receiver.recv().await)
+        }
+    }
+}
+
+async fn sleep_until_optional(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => time::sleep_until(time::Instant::from_std(d)).await,
+        None => pending().await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cert::ServerCertificate, dtls::DtlsPollResult};
+    use crate::{
+        cert::ServerCertificate,
+        dtls::DtlsPollResult,
+        ice::{IceAgentConfig, IceRole},
+    };
 
-    async fn build_test_session(
+    fn build_test_session(
         server_cert: &ServerCertificate,
         remote_fingerprint: Option<String>,
         dtls_setup: SetupRole,
     ) -> (
         WebRtcSession,
-        Arc<UdpSocket>,
         SocketAddr,
         mpsc::Sender<SessionCommand>,
         mpsc::UnboundedReceiver<SessionNotify>,
     ) {
-        let server_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let peer_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let peer_addr = peer_sock.local_addr().unwrap();
+        let peer_addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let mut ice = IceAgent::new(Instant::now(), IceAgentConfig::default());
+        ice.set_remote_credentials("remoteUfrag".into(), "remotePassword1234567890".into());
 
-        let ice = IceLiteAgent::new("remoteUfrag".into(), "remotePassword1234567890".into());
         let negotiated = NegotiatedSession {
             role: SessionRole::WhipPublish,
             remote_ufrag: "remoteUfrag".into(),
             remote_pwd: "remotePassword1234567890".into(),
             remote_fingerprint,
+            remote_candidates: Vec::new(),
             dtls_setup,
             extmap: Default::default(),
             transport_cc: false,
@@ -1054,7 +1518,9 @@ mod tests {
             &hub,
             "test-session".into(),
             "live/test".into(),
-            ice.local_ufrag.clone(),
+            IceMode::Lite,
+            IceRole::Controlled,
+            ice.local_ufrag().to_owned(),
             &negotiated,
             &[],
             0,
@@ -1069,7 +1535,11 @@ mod tests {
             ice,
             server_cert.dtls_cert.clone(),
             negotiated,
-            server_sock,
+            BoundUdpSockets {
+                v4: None,
+                v6: None,
+                port: 0,
+            },
             sc_tx,
             notify_tx,
             cmd_rx,
@@ -1077,12 +1547,11 @@ mod tests {
                 frame_sender: frame_tx,
                 control_receiver: ctrl_rx,
             }),
-            Duration::from_secs(5),
             obs,
         )
         .unwrap();
 
-        (session, peer_sock, peer_addr, cmd_tx, notify_rx)
+        (session, peer_addr, cmd_tx, notify_rx)
     }
 
     #[tokio::test]
@@ -1091,13 +1560,11 @@ mod tests {
         let client_cert = ServerCertificate::generate().unwrap();
         let wrong_cert = ServerCertificate::generate().unwrap();
 
-        // Expect wrong_cert's fingerprint, but peer presents client_cert
-        let (mut session, _peer_sock, peer_addr, _cmd_tx, _notify_rx) = build_test_session(
+        let (mut session, peer_addr, _cmd_tx, _notify_rx) = build_test_session(
             &server_cert,
             Some(wrong_cert.sha256_fingerprint.clone()),
             SetupRole::Passive,
-        )
-        .await;
+        );
 
         let mut peer_dtls = DtlsSession::new_client(client_cert.dtls_cert.clone()).unwrap();
         let mut to_server = peer_dtls
@@ -1111,7 +1578,7 @@ mod tests {
             for pkt in to_server.drain(..) {
                 let poll = session.dtls.handle_packet(&pkt).unwrap();
                 let out = poll.outgoing_packets.clone();
-                if let Err(err) = session.process_dtls_poll(poll, peer_addr).await {
+                if let Err(err) = session.process_dtls_poll(poll, Some(peer_addr)).await {
                     mismatch_err = Some(err);
                     break 'handshake;
                 }
@@ -1137,17 +1604,19 @@ mod tests {
     #[tokio::test]
     async fn test_dtls_close_notify_terminates_session() {
         let server_cert = ServerCertificate::generate().unwrap();
-        let (mut session, _peer_sock, peer_addr, _cmd_tx, mut notify_rx) =
-            build_test_session(&server_cert, None, SetupRole::Passive).await;
+        let (mut session, peer_addr, _cmd_tx, mut notify_rx) =
+            build_test_session(&server_cert, None, SetupRole::Passive);
 
         let poll = DtlsPollResult {
             closed: true,
             ..Default::default()
         };
-        session.process_dtls_poll(poll, peer_addr).await.unwrap();
+        session
+            .process_dtls_poll(poll, Some(peer_addr))
+            .await
+            .unwrap();
         assert!(session.closed);
 
-        // Verify `run()` exits immediately and sends `SessionNotify::Closed`
         let handle = tokio::spawn(session.run());
         let notify = time::timeout(Duration::from_secs(1), notify_rx.recv())
             .await
@@ -1162,23 +1631,20 @@ mod tests {
         let server_cert = ServerCertificate::generate().unwrap();
         let peer_cert = ServerCertificate::generate().unwrap();
 
-        // Offer had a=setup:passive -> negotiated.dtls_setup == SetupRole::Active (server is DTLS client)
-        let (mut session, _peer_sock, peer_addr, _cmd_tx, _notify_rx) = build_test_session(
+        let (mut session, peer_addr, _cmd_tx, _notify_rx) = build_test_session(
             &server_cert,
             Some(peer_cert.sha256_fingerprint.clone()),
             SetupRole::Active,
-        )
-        .await;
+        );
         assert!(!session.dtls.is_server());
 
         let mut peer_dtls = DtlsSession::new_server(peer_cert.dtls_cert.clone()).unwrap();
         let mut peer_keys = None;
 
-        // Trigger initial ClientHello from active server session
         let init_poll = session.dtls.handle_timeout(Instant::now()).unwrap();
         let mut to_peer = init_poll.outgoing_packets.clone();
         session
-            .process_dtls_poll(init_poll, peer_addr)
+            .process_dtls_poll(init_poll, Some(peer_addr))
             .await
             .unwrap();
 
@@ -1194,7 +1660,10 @@ mod tests {
             for pkt in to_session.drain(..) {
                 let poll = session.dtls.handle_packet(&pkt).unwrap();
                 let out = poll.outgoing_packets.clone();
-                session.process_dtls_poll(poll, peer_addr).await.unwrap();
+                session
+                    .process_dtls_poll(poll, Some(peer_addr))
+                    .await
+                    .unwrap();
                 to_peer.extend(out);
             }
             if session.srtp.is_some() && peer_keys.is_some() {
@@ -1206,7 +1675,6 @@ mod tests {
         assert!(!session.closed);
         assert!(session.srtp.is_some());
 
-        // Verify SRTP key direction matches: peer (DTLS server) encrypts -> session (DTLS client) decrypts
         let (km, profile) = peer_keys.expect("peer exported SRTP keys");
         let mut peer_srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
         let sample_rtp = vec![

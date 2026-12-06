@@ -6,7 +6,9 @@ import type {
   RtmpSessionSnapshot,
   RtspSessionSnapshot,
   StreamSnapshot,
+  StunServerSnapshot,
   TurnAllocationSnapshot,
+  TurnClientSnapshot,
   WebRtcSessionSnapshot,
 } from '@/types/observability';
 import { YamsApiClient } from './api-client';
@@ -36,6 +38,8 @@ function recordNodeMetricsToRing(tsSec: number, node: NodeReport) {
     }
     case 'webrtc_session': {
       const w = node.snapshot as WebRtcSessionSnapshot;
+      const stunRttMs =
+        w.ice.stun_rtt && w.ice.stun_rtt.count > 0 ? w.ice.stun_rtt.avg_ms : 0;
       if (w.media.mode === 'whip_publish') {
         const vTrack = w.media.tracks[0];
         const aTrack = w.media.tracks[1];
@@ -45,9 +49,10 @@ function recordNodeMetricsToRing(tsSec: number, node: NodeReport) {
           audio_kbps: aTrack?.bitrate_kbps ?? 0,
           loss_pct: (vTrack?.fraction_lost ?? 0) * 100,
           jitter_ms: vTrack?.jitter_ms ?? 0,
-          rtt_ms: 0,
+          rtt_ms: stunRttMs,
           latency_ms: w.ice.bind_latency_ms ?? 0,
           avg_latency_ms: w.ice.bind_latency_ms ?? 0,
+          consent_age_ms: w.ice.consent_age_ms ?? 0,
           freeze_ms: 0,
         });
       } else {
@@ -56,9 +61,10 @@ function recordNodeMetricsToRing(tsSec: number, node: NodeReport) {
           bitrate_kbps: w.media.tx_bitrate_kbps,
           loss_pct: (vTrack?.peer_reported_fraction_lost ?? 0) * 100,
           jitter_ms: 0,
-          rtt_ms: vTrack?.rtt_ms ?? 0,
+          rtt_ms: vTrack?.rtt_ms ?? stunRttMs,
           latency_ms: w.media.pipeline_latency.p95_ms,
           avg_latency_ms: w.media.pipeline_latency.avg_ms,
+          consent_age_ms: w.ice.consent_age_ms ?? 0,
           freeze_ms: w.media.delivery_stall.current_freeze_ms,
         });
       }
@@ -120,6 +126,22 @@ function recordNodeMetricsToRing(tsSec: number, node: NodeReport) {
         bitrate_kbps:
           t.client_to_peer_channel_kbps + t.client_to_peer_send_kbps + t.peer_to_client_kbps,
         dropped_unauthorized: t.dropped_unauthorized_peer,
+      });
+      break;
+    }
+    case 'turn_client': {
+      const tc = node.snapshot as TurnClientSnapshot;
+      ringSeriesStore.record(entityKey, tsSec, {
+        bitrate_kbps: tc.tx_kbps + tc.rx_kbps,
+        rtt_ms: tc.stun_rtt.avg_ms,
+      });
+      break;
+    }
+    case 'stun_server': {
+      const st = node.snapshot as StunServerSnapshot;
+      ringSeriesStore.record(entityKey, tsSec, {
+        bitrate_kbps: st.rx_kbps + st.tx_kbps,
+        binding_ok: st.binding_ok,
       });
       break;
     }
@@ -192,7 +214,9 @@ export function useTelemetryCoordinator(): void {
         for (const sess of sessions) {
           recordNodeMetricsToRing(tsSec, sess);
           if (sess.lifecycle.state === 'active') {
-            activeSessionsCount += 1;
+            if (sess.meta.kind !== 'stun_server') {
+              activeSessionsCount += 1;
+            }
             if (sess.meta.kind === 'webrtc_session') {
               const w = sess.snapshot as WebRtcSessionSnapshot;
               if (w.media.mode === 'whep_play') totalOutKbps += w.media.tx_bitrate_kbps;

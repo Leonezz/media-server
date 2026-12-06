@@ -7,17 +7,22 @@ use std::{
 
 use observability::{NodeGuard, ObservabilityHub};
 use rtp_session::mux::RtpMuxedEngine;
+use server_utils::contracts::webrtc::IceMode;
 
 use crate::{
     demux::DemuxKind,
+    ice::{IceAgent, IceEvent, IceRole},
     negotiate::{NegotiatedSession, SessionRole},
 };
 
-use super::{models::DtlsStageSnapshot, node::WebRtcSessionNode};
+use super::{
+    models::DtlsStageSnapshot,
+    node::{IcePeerCell, WebRtcSessionNode},
+};
 
 const TRACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Server-level UDP dispatch anomaly probe for `WebRtcServer`.
+/// Server-level dispatch anomaly probe for `WebRtcServer`.
 pub struct WebRtcServerObs;
 
 impl WebRtcServerObs {
@@ -57,6 +62,7 @@ pub struct WebRtcSessionObs {
     session_id: String,
     stream_key: String,
     role: SessionRole,
+    candidate_ips: Vec<String>,
     guard: Option<NodeGuard<WebRtcSessionNode>>,
     created_at: Instant,
     dtls_started_at: Option<Instant>,
@@ -65,10 +71,13 @@ pub struct WebRtcSessionObs {
 }
 
 impl WebRtcSessionObs {
+    #[allow(clippy::too_many_arguments)]
     pub fn register(
         hub: &ObservabilityHub,
         session_id: String,
         stream_key: String,
+        ice_mode: IceMode,
+        initial_ice_role: IceRole,
         local_ufrag: String,
         negotiated: &NegotiatedSession,
         candidate_ips: &[IpAddr],
@@ -76,7 +85,7 @@ impl WebRtcSessionObs {
     ) -> Self {
         let role = negotiated.role;
         let role_label = WebRtcSessionNode::role_label(role);
-        let formatted_candidates = candidate_ips
+        let formatted_candidates: Vec<String> = candidate_ips
             .iter()
             .map(|ip| format!("{ip}:{udp_port}"))
             .collect();
@@ -84,14 +93,17 @@ impl WebRtcSessionObs {
         let mut labels = BTreeMap::new();
         labels.insert("role".to_owned(), role_label.to_owned());
         labels.insert("stream".to_owned(), stream_key.clone());
+        labels.insert("ice_mode".to_owned(), ice_mode.as_str().to_owned());
         let guard = hub.register(
             &session_id,
             labels,
             WebRtcSessionNode::new(
                 stream_key.clone(),
+                ice_mode,
+                initial_ice_role,
                 local_ufrag,
                 negotiated,
-                formatted_candidates,
+                formatted_candidates.clone(),
             ),
         );
 
@@ -99,6 +111,7 @@ impl WebRtcSessionObs {
             session_id,
             stream_key,
             role,
+            candidate_ips: formatted_candidates,
             guard: Some(guard),
             created_at: Instant::now(),
             dtls_started_at: None,
@@ -122,59 +135,193 @@ impl WebRtcSessionObs {
     }
 
     #[inline]
-    pub fn on_stun_rx(&self) {
+    pub fn on_stun_rx(&self, now: Instant, ice: &IceAgent) {
         if let Some(n) = self.node() {
             n.stun_rx.inc();
+            if ice.consent_age(now).is_some() {
+                n.last_consent_at.set(now);
+            }
         }
     }
 
     #[inline]
-    pub fn on_stun_tx(&self) {
-        if let Some(n) = self.node() {
-            n.stun_tx.inc();
+    pub fn on_stun_tx(&self, count: usize) {
+        if count > 0
+            && let Some(n) = self.node()
+        {
+            for _ in 0..count {
+                n.stun_tx.inc();
+            }
         }
     }
 
-    pub fn on_ice_auth_failed(&self, src_addr: SocketAddr) {
+    #[inline]
+    pub fn on_tcp_tx_dropped(&self) {
         if let Some(n) = self.node() {
-            n.stun_auth_fail.inc();
+            n.tcp_tx_dropped.inc();
         }
-        observability::counter!("yams.webrtc.ice_auth_failures_total").increment(1);
+        observability::counter!("yams.webrtc.tcp_tx_dropped_total").increment(1);
+    }
+
+    pub fn on_signaling_updated(&self, etag: &str, negotiated: &NegotiatedSession) {
+        if let Some(n) = self.node() {
+            n.local_ufrag.set(etag.to_owned());
+            n.remote_ufrag.set(negotiated.remote_ufrag.clone());
+            n.signaling.set(WebRtcSessionNode::build_signaling_snapshot(
+                etag.to_owned(),
+                negotiated,
+                self.candidate_ips.clone(),
+            ));
+        }
+    }
+
+    pub fn on_ice_restarted(&self, old_ufrag: &str, new_ufrag: &str, remote_ufrag: &str) {
+        if let Some(n) = self.node() {
+            n.ice_restarts.inc();
+            n.local_ufrag.set(new_ufrag.to_owned());
+            n.remote_ufrag.set(remote_ufrag.to_owned());
+        }
+        observability::counter!("yams.ice.restarts_total").increment(1);
         observability::obs_event!(
-            warn,
+            info,
             node = %self.session_id,
             stream = %self.stream_key,
             domain = "webrtc",
-            kind = "ice.auth_failed",
-            src = %src_addr,
+            kind = "ice.restarted",
+            old_ufrag = %old_ufrag,
+            new_ufrag = %new_ufrag,
         );
     }
 
-    pub fn on_ice_peer_bound(&self, prev_addr: Option<SocketAddr>, peer_addr: SocketAddr) {
-        let bind_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
-        if let Some(n) = self.node() {
-            n.ice_peer.set((peer_addr.to_string(), bind_ms));
+    pub fn on_ice_events(&self, now: Instant, ice: &IceAgent, events: &[IceEvent]) {
+        for ev in events {
+            match ev {
+                IceEvent::LocalCandidateGathered(cand) => {
+                    observability::obs_event!(
+                        info,
+                        node = %self.session_id,
+                        stream = %self.stream_key,
+                        domain = "webrtc",
+                        kind = "ice.candidate_gathered",
+                        cand_type = %cand.candidate_type,
+                        addr = %cand.connection_address,
+                        port = cand.port as u64,
+                    );
+                }
+                IceEvent::SelectedPairUpdated { prev, current } => {
+                    let bind_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
+                    let pair_types = format!("{}->{}", current.local_type, current.remote_type);
+                    let transport_label = current.transport_id.protocol_label().to_owned();
+                    if let Some(n) = self.node() {
+                        n.ice_peer.set(IcePeerCell {
+                            peer_addr: current.peer_addr.to_string(),
+                            transport: transport_label.clone(),
+                            pair_types: pair_types.clone(),
+                            nominated: current.nominated,
+                            bind_ms,
+                        });
+                    }
+                    observability::histogram!(
+                        "yams.ice.bind_duration_ms",
+                        "mode" => ice.mode().as_str(),
+                        "transport" => current.transport_id.protocol_label()
+                    )
+                    .record(bind_ms);
+                    if let Some(old) = prev {
+                        observability::obs_event!(
+                            info,
+                            node = %self.session_id,
+                            stream = %self.stream_key,
+                            domain = "webrtc",
+                            kind = "ice.peer_migrated",
+                            old_peer = %old.peer_addr,
+                            new_peer = %current.peer_addr,
+                            nominated = current.nominated,
+                            pair_types = %pair_types,
+                        );
+                    } else {
+                        observability::obs_event!(
+                            info,
+                            node = %self.session_id,
+                            stream = %self.stream_key,
+                            domain = "webrtc",
+                            kind = "ice.peer_bound",
+                            peer = %current.peer_addr,
+                            transport = %transport_label,
+                            nominated = current.nominated,
+                            bind_ms = bind_ms,
+                        );
+                    }
+                }
+                IceEvent::StateChanged(st) => {
+                    if let Some(n) = self.node() {
+                        n.ice_state.set(st.as_str().to_owned());
+                    }
+                }
+                IceEvent::RoleConflictFlipped(new_role) => {
+                    if let Some(n) = self.node() {
+                        n.ice_role.set(new_role.as_str().to_owned());
+                    }
+                    observability::counter!("yams.ice.role_conflicts_total").increment(1);
+                    observability::obs_event!(
+                        info,
+                        node = %self.session_id,
+                        stream = %self.stream_key,
+                        domain = "webrtc",
+                        kind = "ice.role_conflict_flipped",
+                        new_role = %new_role.as_str(),
+                    );
+                }
+                IceEvent::StunRttSample(rtt) => {
+                    if let Some(n) = self.node() {
+                        n.stun_rtt.record(*rtt);
+                    }
+                    observability::histogram!("yams.ice.stun_rtt_ms")
+                        .record(rtt.as_secs_f64() * 1000.0);
+                }
+                IceEvent::AuthFailed { src_addr, .. } => {
+                    if let Some(n) = self.node() {
+                        n.stun_auth_fail.inc();
+                    }
+                    observability::counter!("yams.webrtc.ice_auth_failures_total").increment(1);
+                    observability::obs_event!(
+                        warn,
+                        node = %self.session_id,
+                        stream = %self.stream_key,
+                        domain = "webrtc",
+                        kind = "ice.auth_failed",
+                        src = %src_addr,
+                    );
+                }
+                IceEvent::ConsentExpired => {
+                    observability::counter!("yams.ice.consent_expirations_total").increment(1);
+                    observability::obs_event!(
+                        warn,
+                        node = %self.session_id,
+                        stream = %self.stream_key,
+                        domain = "webrtc",
+                        kind = "ice.consent_expired",
+                    );
+                }
+                IceEvent::EstablishTimedOut => {
+                    observability::obs_event!(
+                        warn,
+                        node = %self.session_id,
+                        stream = %self.stream_key,
+                        domain = "webrtc",
+                        kind = "ice.establish_timeout",
+                    );
+                }
+                IceEvent::PreviousUfragRetired(_) => {}
+            }
         }
-        if let Some(old) = prev_addr {
-            observability::obs_event!(
-                info,
-                node = %self.session_id,
-                stream = %self.stream_key,
-                domain = "webrtc",
-                kind = "ice.peer_migrated",
-                old_peer = %old,
-                new_peer = %peer_addr,
-            );
-        } else {
-            observability::obs_event!(
-                info,
-                node = %self.session_id,
-                stream = %self.stream_key,
-                domain = "webrtc",
-                kind = "ice.peer_bound",
-                peer = %peer_addr,
-                bind_ms = bind_ms,
-            );
+
+        if let Some(n) = self.node()
+            && ice.mode() == IceMode::Full
+        {
+            n.checklist.sample_at(now, TRACK_SAMPLE_INTERVAL, || {
+                ice.checklist_snapshot().unwrap_or_default()
+            });
         }
     }
 

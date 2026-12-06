@@ -152,6 +152,10 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
             address: config.webrtc_server.address.to_string(),
             port: config.webrtc_server.port,
             candidate_ips: config.webrtc_server.parsed_candidate_ips(),
+            announced_ips: config.webrtc_server.parsed_announced_ips(),
+            ice_mode: config.webrtc_server.parsed_ice_mode(),
+            enable_tcp: config.webrtc_server.enable_tcp,
+            ice_servers: config.webrtc_server.parsed_ice_servers(),
             ice_timeout_ms: config.webrtc_server.ice_timeout_ms,
         };
         match webrtc_server::server::WebRtcServer::new(

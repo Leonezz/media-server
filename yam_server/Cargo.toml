@@ -32,6 +32,11 @@ server-utils = { workspace = true }
 stream-center = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
+iana-formats = { workspace = true }
 serde_json = { workspace = true }
 stun-formats = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
+turn-server = { workspace = true }
+webrtc-formats = { workspace = true }

@@ -28,6 +28,11 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
   const s = report.snapshot as WebRtcSessionSnapshot;
   const isPub = s.role === 'whip_publish';
   const iceEv = findFirstEvent(mergedEvents, (e) => e.kind === 'ice.peer_bound');
+  const patchEv = findFirstEvent(mergedEvents, (e) => e.kind === 'signaling.patched');
+  const restartEv = findFirstEvent(mergedEvents, (e) => e.kind === 'ice.restarted');
+  const migratedEv = findFirstEvent(mergedEvents, (e) => e.kind === 'ice.peer_migrated');
+  const roleFlipEv = findFirstEvent(mergedEvents, (e) => e.kind === 'ice.role_conflict_flipped');
+  const consentExpEv = findFirstEvent(mergedEvents, (e) => e.kind === 'ice.consent_expired');
   const dtlsEv = findFirstEvent(mergedEvents, (e) => e.kind === 'dtls.connected');
   const pliEv = findFirstEvent(
     mergedEvents,
@@ -74,11 +79,21 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
     },
     {
       id: 'ice',
-      title: 'ICE-Lite STUN 连通性校验与地址绑定',
+      title:
+        s.ice.mode === 'full'
+          ? 'Full ICE 候选连通性探测与路径提名'
+          : 'ICE-Lite STUN 连通性校验与地址绑定',
       detail: iceDone
-        ? `对端 ${s.ice.peer_addr} · ufrag ${s.ice.remote_ufrag}→${s.ice.local_ufrag} · STUN 收/发 ${s.ice.stun_rx}/${s.ice.stun_tx}`
-        : '等待客户端 STUN Binding Request',
-      status: s.ice.auth_fail > 0 && !iceDone ? 'error' : iceDone ? 'done' : 'active',
+        ? `对端 ${s.ice.peer_addr} (${(s.ice.selected_transport ?? 'udp').toUpperCase()}${s.ice.selected_pair_types ? ` · ${s.ice.selected_pair_types}` : ''}${s.ice.nominated ? ' ★' : ''}) · ufrag ${s.ice.remote_ufrag}→${s.ice.local_ufrag} · STUN 收/发 ${s.ice.stun_rx}/${s.ice.stun_tx}`
+        : s.ice.mode === 'full'
+          ? `状态 ${s.ice.state ?? 'checking'} · 等待候选对连通提名`
+          : '等待客户端 STUN Binding Request',
+      status:
+        s.ice.state === 'failed' || (s.ice.auth_fail > 0 && !iceDone)
+          ? 'error'
+          : iceDone
+            ? 'done'
+            : 'active',
       atUnixMs: iceEv?.timestamp_unix_ms ?? (iceRelMs !== undefined ? t0 + iceRelMs : undefined),
       relMs: iceRelMs,
       costLabel:
@@ -136,6 +151,56 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
     },
   ];
 
+  if (patchEv) {
+    list.push({
+      id: 'sig-patch',
+      title: 'HTTP PATCH Trickle ICE / SDP 增量更新',
+      detail: `事件 ${patchEv.kind} (×${patchEv.occurrences})`,
+      status: 'done',
+      atUnixMs: patchEv.timestamp_unix_ms,
+      relMs: patchEv.timestamp_unix_ms - t0,
+    });
+  }
+  if (roleFlipEv) {
+    list.push({
+      id: 'ice-role-flip',
+      title: 'ICE 487 Role Conflict 角色自动翻转',
+      detail: `当前角色切换为 ${s.ice.role ?? String(roleFlipEv.fields.new_role ?? '-')}`,
+      status: 'done',
+      atUnixMs: roleFlipEv.timestamp_unix_ms,
+      relMs: roleFlipEv.timestamp_unix_ms - t0,
+    });
+  }
+  if (restartEv || (s.ice.restart_count ?? 0) > 0) {
+    list.push({
+      id: 'ice-restart',
+      title: `零中断 ICE Restart 凭据平滑轮换 (×${s.ice.restart_count ?? restartEv?.occurrences ?? 1})`,
+      detail: `当前新 ufrag "${s.ice.local_ufrag}"`,
+      status: 'done',
+      atUnixMs: restartEv?.timestamp_unix_ms,
+      relMs: restartEv ? restartEv.timestamp_unix_ms - t0 : undefined,
+    });
+  }
+  if (migratedEv) {
+    list.push({
+      id: 'ice-migrated',
+      title: 'ICE 传输路径无缝迁移 (Peer Migration)',
+      detail: `当前选定对端 ${s.ice.peer_addr ?? '-'} (${s.ice.selected_pair_types ?? '-'})`,
+      status: 'done',
+      atUnixMs: migratedEv.timestamp_unix_ms,
+      relMs: migratedEv.timestamp_unix_ms - t0,
+    });
+  }
+  if (consentExpEv) {
+    list.push({
+      id: 'ice-consent-exp',
+      title: 'RFC 7675 ICE Consent 保活超时断开',
+      detail: '连续 30s 未收到有效 STUN 连通性响应/请求，终止媒体发送',
+      status: 'error',
+      atUnixMs: consentExpEv.timestamp_unix_ms,
+      relMs: consentExpEv.timestamp_unix_ms - t0,
+    });
+  }
   if (pliEv) {
     list.push({
       id: 'pli',

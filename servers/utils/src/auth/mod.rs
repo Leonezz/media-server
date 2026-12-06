@@ -1,5 +1,5 @@
 //! Protocol-agnostic authentication middleware shared across all media server protocols
-//! (RTMP, RTSP, HTTP-FLV, WebRTC WHIP/WHEP, and resource management endpoints).
+//! (RTMP, RTSP, HTTP-FLV, WebRTC WHIP/WHEP, STUN, TURN, and resource management endpoints).
 
 use std::{collections::HashMap, fmt::Debug, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
@@ -12,6 +12,8 @@ pub enum AuthProtocol {
     Whip,
     Whep,
     WebRtcResource,
+    Stun,
+    Turn,
     Other(String),
 }
 
@@ -22,6 +24,8 @@ pub enum AuthAction {
     Play,
     Describe,
     Manage,
+    Bind,
+    Allocate,
 }
 
 /// Credential extracted from protocol headers, query parameters, or handshake metadata.
@@ -40,6 +44,12 @@ pub enum AuthCredential {
     RawAuthorization(String),
     /// Token passed via query parameter (e.g. `?token=...` in RTMP / HTTP-FLV / RTSP).
     QueryToken(String),
+    /// STUN/TURN request attributes (`USERNAME`, `REALM`, `NONCE`) per RFC 8489 §10.
+    Stun {
+        username: Option<String>,
+        realm: Option<String>,
+        nonce: Option<String>,
+    },
 }
 
 impl AuthCredential {
@@ -168,6 +178,31 @@ impl AuthDecision {
         }
     }
 
+    /// Construct an RFC 8489 §10.2 STUN/TURN `401 Unauthorized` challenge carrying `REALM` and `NONCE`.
+    pub fn stun_challenge(
+        reason: impl Into<String>,
+        realm: impl Into<String>,
+        nonce: impl Into<String>,
+    ) -> Self {
+        Self::Unauthorized {
+            reason: reason.into(),
+            challenge: Some(format!("{}:{}", realm.into(), nonce.into())),
+        }
+    }
+
+    /// Extract `(realm, nonce)` if `challenge` was formatted as `"<realm>:<nonce>"`.
+    pub fn stun_realm_nonce(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Unauthorized {
+                challenge: Some(ch),
+                ..
+            } => ch
+                .split_once(':')
+                .filter(|(r, n)| !r.is_empty() && !n.is_empty()),
+            _ => None,
+        }
+    }
+
     pub fn forbidden(reason: impl Into<String>) -> Self {
         Self::Forbidden {
             reason: reason.into(),
@@ -175,12 +210,73 @@ impl AuthDecision {
     }
 }
 
+/// RFC 8489 §10 cryptographic credential material returned by [`AuthMiddleware::authenticate_stun`]
+/// when STUN/TURN `MESSAGE-INTEGRITY` verification and response signing are required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StunSecret {
+    /// RFC 8489 §10.1 short-term credential (`password` bytes).
+    ShortTerm { password: Vec<u8> },
+    /// RFC 8489 §10.2 long-term credential (`integrity_key = MD5(username:realm:password)`).
+    LongTerm {
+        realm: String,
+        nonce: String,
+        integrity_key: Vec<u8>,
+    },
+}
+
+impl StunSecret {
+    pub fn short_term(password: impl Into<Vec<u8>>) -> Self {
+        Self::ShortTerm {
+            password: password.into(),
+        }
+    }
+
+    pub fn long_term_from_password(
+        username: &str,
+        realm: impl Into<String>,
+        nonce: impl Into<String>,
+        password: &str,
+    ) -> Self {
+        let realm = realm.into();
+        let nonce = nonce.into();
+        let input = format!("{}:{}:{}", username, realm, password);
+        let integrity_key = utils::crypto::hash::md5_hash(input.as_bytes()).to_vec();
+        Self::LongTerm {
+            realm,
+            nonce,
+            integrity_key,
+        }
+    }
+}
+
 pub type AuthFuture<'a> = Pin<Box<dyn Future<Output = AuthDecision> + Send + 'a>>;
+pub type StunAuthFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<StunSecret>, AuthDecision>> + Send + 'a>>;
 pub type SharedAuthMiddleware = Arc<dyn AuthMiddleware>;
 
 /// Generic authentication middleware trait applicable across all server protocols.
 pub trait AuthMiddleware: Send + Sync + Debug {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest) -> AuthFuture<'a>;
+
+    /// Authenticate an incoming STUN or TURN request and optionally return the
+    /// [`StunSecret`] needed to verify `MESSAGE-INTEGRITY` and sign responses.
+    ///
+    /// - `Ok(None)`: Request is authorized without `MESSAGE-INTEGRITY` (open STUN/TURN).
+    /// - `Ok(Some(secret))`: Request must pass RFC 8489 §10.1 / §10.2 `MESSAGE-INTEGRITY`
+    ///   verification using `secret`, and responses will be signed with that key.
+    /// - `Err(decision)`: Reject immediately (`Unauthorized` -> STUN 401 with optional
+    ///   `"realm:nonce"` challenge, `Forbidden` -> STUN/TURN 403).
+    ///
+    /// By default, delegates to [`Self::authenticate`] so existing middlewares (such as
+    /// [`NoopAuthMiddleware`] or IP/ACL middlewares) work across STUN/TURN automatically.
+    fn authenticate_stun<'a>(&'a self, request: &'a AuthRequest) -> StunAuthFuture<'a> {
+        Box::pin(async move {
+            match self.authenticate(request).await {
+                AuthDecision::Allow => Ok(None),
+                denied => Err(denied),
+            }
+        })
+    }
 }
 
 /// Default no-op authentication middleware that allows all requests.

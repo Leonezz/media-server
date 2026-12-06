@@ -1,176 +1,141 @@
-use connection::connection::Outgoing;
-use futures::{FutureExt, select};
-use std::net::SocketAddr;
-use std::sync::Arc;
-use stun_formats::message::Message;
-use tokio::sync::{
-    RwLock,
-    mpsc::{Receiver, Sender, channel},
+//! Thin single-loop Tokio STUN Client built directly on Sans-I/O [`StunTransactionPool`].
+
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
 };
 
+use futures::{SinkExt, StreamExt};
+use stun_formats::message::{Message, MessageFramed};
+use tokio::net::{TcpSocket, UdpSocket};
+use tokio_util::codec::Framed;
+use utils::net::protocol::Protocol;
+
 use crate::{
-    agent::{Agent, AgentCommand, AgentEvent},
     errors::{STUNSessionError, STUNSessionResult},
+    tx_pool::{CompletedStunTx, StunTransactionPool, StunTxConfig, StunTxTimeoutEvent},
 };
 
 #[derive(Debug, Clone)]
-pub enum STUNClientResult {
-    Response(Message),
-    Error(String),
+pub struct StunClient {
+    protocol: Protocol,
+    local_addr: SocketAddr,
+    tx_config: StunTxConfig,
 }
 
-pub struct STUNClient {
-    message_tx: tokio::sync::mpsc::Sender<Outgoing<Message>>,
-    agent_command_tx: Arc<Sender<AgentCommand>>,
-    close_tx: Sender<()>,
-}
-
-impl STUNClient {
-    pub async fn new(
-        message_tx: tokio::sync::mpsc::Sender<Outgoing<Message>>,
-        message_rx: tokio::sync::mpsc::Receiver<Message>,
-        local_addr: SocketAddr,
-        result_tx: Sender<STUNClientResult>,
-    ) -> Self {
-        let (agent_command_tx, agent_command_rx) = channel(100);
-        let (agent_event_tx, agent_event_rx) = channel(100);
-        let (close_tx, close_rx) = channel(10);
-        let result_tx = Arc::new(result_tx);
-
-        tokio::spawn(Self::run_observe(
-            message_tx.clone(),
-            Arc::new(RwLock::new(agent_event_rx)),
-            result_tx.clone(),
-        ));
-
-        let agent_command_tx = Arc::new(agent_command_tx);
-        let agent = Agent::new(agent_command_rx, agent_event_tx);
-        tokio::spawn(async {
-            let _ = agent.run().await.inspect_err(|err| {
-                tracing::error!("agent ended with error: {}", err);
-            });
-        });
-
-        tokio::spawn(Self::run_read(
-            close_rx,
-            message_rx,
-            local_addr,
-            Arc::clone(&agent_command_tx),
-            result_tx.clone(),
-        ));
+impl StunClient {
+    pub fn new(protocol: Protocol, local_addr: SocketAddr) -> Self {
         Self {
-            message_tx,
-            agent_command_tx,
-            close_tx,
+            protocol,
+            local_addr,
+            tx_config: StunTxConfig::default(),
         }
     }
 
-    pub async fn send(&self, request: Message) -> STUNSessionResult<()> {
-        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
-        self.message_tx
-            .send((request.clone(), Some(flush_tx)))
-            .await
-            .map_err(|err| {
-                STUNSessionError::ChannelError(format!("error sending message to socket: {}", err))
-            })?;
-        flush_rx.await.map_err(|err| {
-            STUNSessionError::ChannelError(format!("error waiting for flush ack: {}", err))
-        })?;
-        self.agent_command_tx
-            .send(AgentCommand::SendRequest(request))
-            .await
-            .map_err(|err| STUNSessionError::ChannelError(format!("{}", err)))?;
-        Ok(())
+    pub fn with_tx_config(mut self, tx_config: StunTxConfig) -> Self {
+        self.tx_config = tx_config;
+        self
     }
 
-    pub async fn close(&self) -> STUNSessionResult<()> {
-        self.close_tx.send(()).await.map_err(|err| {
-            STUNSessionError::ChannelError(format!("error sending close single: {}", err))
-        })?;
-        Ok(())
+    /// Execute a single STUN request-response transaction against `server_addr`.
+    pub async fn request(
+        &self,
+        server_addr: SocketAddr,
+        request: Message,
+    ) -> STUNSessionResult<CompletedStunTx<()>> {
+        match self.protocol {
+            Protocol::Udp => self.request_udp(server_addr, request).await,
+            Protocol::Tcp => self.request_tcp(server_addr, request).await,
+        }
     }
 
-    async fn run_observe(
-        message_tx: tokio::sync::mpsc::Sender<Outgoing<Message>>,
-        agent_event_rx: Arc<RwLock<Receiver<AgentEvent>>>,
-        result_tx: Arc<Sender<STUNClientResult>>,
-    ) {
+    async fn request_udp(
+        &self,
+        server_addr: SocketAddr,
+        request: Message,
+    ) -> STUNSessionResult<CompletedStunTx<()>> {
+        let socket = UdpSocket::bind(self.local_addr).await?;
+        let tx_id = *request.transaction_id();
+        let raw = request.encode()?;
+
+        let mut pool = StunTransactionPool::new(self.tx_config);
+        let initial = pool.start_request(Instant::now(), tx_id, server_addr, raw, false, ());
+        socket.send_to(&initial.bytes, initial.dst).await?;
+
+        let mut recv_buf = vec![0u8; 4096];
         loop {
-            let res = agent_event_rx.write().await.recv().await;
-            if let Some(res) = res {
-                match res {
-                    AgentEvent::Retransmit(message) => {
-                        if let Err(err) = message_tx.send((message, None)).await {
-                            let _ = result_tx
-                                .send(STUNClientResult::Error(format!(
-                                    "error sending retransmit message: {}",
-                                    err
-                                )))
-                                .await
-                                .inspect_err(|err| {
-                                    tracing::error!("error send error event to observer: {}", err);
-                                });
-                        }
-                    }
-                    AgentEvent::OutgoingMessage(message) => {
-                        tracing::info!("got message: {:?}", message);
-                        let _ = result_tx
-                            .send(STUNClientResult::Response(message))
-                            .await
-                            .inspect_err(|err| {
-                                tracing::error!("error sending response to observer: {}", err);
-                            });
-                    }
-                    AgentEvent::Timeout(message) => {
-                        tracing::info!("message timeout: {:?}", message);
-                        let _ = result_tx
-                            .send(STUNClientResult::Error("timeout".to_string()))
-                            .await
-                            .inspect_err(|err| {
-                                tracing::error!("error sending timeout to observer: {}", err);
-                            });
+            let next_deadline = pool
+                .next_timeout()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+
+            tokio::select! {
+                recv = socket.recv_from(&mut recv_buf) => {
+                    let (n, src_addr) = recv?;
+                    if let Ok(msg) = Message::decode(&recv_buf[..n])
+                        && let Some(done) = pool.on_response(Instant::now(), src_addr, msg)
+                    {
+                        return Ok(done);
                     }
                 }
-            } else {
-                return;
+                _ = tokio::time::sleep_until(next_deadline.into()) => {
+                    for ev in pool.handle_timeout(Instant::now()) {
+                        match ev {
+                            StunTxTimeoutEvent::Retransmit(transmit) => {
+                                socket.send_to(&transmit.bytes, transmit.dst).await?;
+                            }
+                            StunTxTimeoutEvent::TimedOut { .. } => {
+                                return Err(STUNSessionError::Timeout);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    async fn run_read(
-        mut close_rx: Receiver<()>,
-        mut message_rx: tokio::sync::mpsc::Receiver<Message>,
-        local_addr: SocketAddr,
-        agent_command_tx: Arc<Sender<AgentCommand>>,
-        result_tx: Arc<Sender<STUNClientResult>>,
-    ) {
+    async fn request_tcp(
+        &self,
+        server_addr: SocketAddr,
+        request: Message,
+    ) -> STUNSessionResult<CompletedStunTx<()>> {
+        let tcp_socket = if self.local_addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        tcp_socket.set_reuseaddr(true)?;
+        if self.local_addr.port() != 0 || !self.local_addr.ip().is_unspecified() {
+            tcp_socket.bind(self.local_addr)?;
+        }
+        let stream = tcp_socket.connect(server_addr).await?;
+        let _ = stream.set_nodelay(true);
+        let mut framed = Framed::new(stream, MessageFramed);
+
+        let tx_id = *request.transaction_id();
+        let raw = request.encode()?;
+        let mut pool = StunTransactionPool::new(self.tx_config);
+        let _ = pool.start_request(Instant::now(), tx_id, server_addr, raw, true, ());
+        framed.send(request).await?;
+
+        let deadline = pool
+            .next_timeout()
+            .unwrap_or_else(|| Instant::now() + self.tx_config.reliable_timeout);
+
         loop {
-            select! {
-                res = message_rx.recv().fuse() => {
-                    let error = match res {
-                        Some(message) => {
-                            if let Err(err) = agent_command_tx
-                                .send(AgentCommand::IncomingMessage((message.clone(), local_addr)))
-                                .await
-                            {
-                                Some(STUNClientResult::Error(format!(
-                                    "error processing message: {:?}, err: {}",
-                                    message, err
-                                )))
-                            } else {
-                                None
+            tokio::select! {
+                frame = framed.next() => {
+                    match frame {
+                        Some(Ok(msg)) => {
+                            if let Some(done) = pool.on_response(Instant::now(), server_addr, msg) {
+                                return Ok(done);
                             }
                         }
-                        None => None,
-                    };
-                    if let Some(err) = error {
-                        let _ = result_tx.send(err).await.inspect_err(|err| {
-                            tracing::error!("error sending resut to observer: {}", err);
-                        });
+                        Some(Err(err)) => return Err(err.into()),
+                        None => return Err(STUNSessionError::Timeout),
                     }
                 }
-                _ = close_rx.recv().fuse() => {
-                    return;
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(STUNSessionError::Timeout);
                 }
             }
         }

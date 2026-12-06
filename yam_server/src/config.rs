@@ -3,7 +3,7 @@ use std::{env, net::IpAddr, path::PathBuf};
 use config::{Config, ConfigError, Environment, File};
 use observability::normalize_otlp_traces_endpoint;
 use serde::Deserialize;
-use server_utils::contracts::webrtc::IceServerConfig;
+use server_utils::contracts::webrtc::{IceMode, IceServerConfig};
 
 use crate::{
     cli::AppCli,
@@ -74,6 +74,12 @@ pub(crate) struct WebRtcServer {
     pub(crate) port: u16,
     #[serde(default = "default_webrtc_candidate_ips")]
     pub(crate) candidate_ips: String,
+    #[serde(default)]
+    pub(crate) announced_ips: String,
+    #[serde(default = "default_webrtc_ice_mode")]
+    pub(crate) ice_mode: String,
+    #[serde(default = "default_webrtc_enable_tcp")]
+    pub(crate) enable_tcp: bool,
     #[serde(default = "default_webrtc_ice_timeout_ms")]
     pub(crate) ice_timeout_ms: u64,
     #[serde(default)]
@@ -92,6 +98,14 @@ fn default_webrtc_candidate_ips() -> String {
     "auto".to_string()
 }
 
+fn default_webrtc_ice_mode() -> String {
+    "lite".to_string()
+}
+
+fn default_webrtc_enable_tcp() -> bool {
+    true
+}
+
 fn default_webrtc_ice_timeout_ms() -> u64 {
     30_000
 }
@@ -103,6 +117,9 @@ impl Default for WebRtcServer {
             address: default_webrtc_address(),
             port: default_webrtc_port(),
             candidate_ips: default_webrtc_candidate_ips(),
+            announced_ips: String::new(),
+            ice_mode: default_webrtc_ice_mode(),
+            enable_tcp: default_webrtc_enable_tcp(),
             ice_timeout_ms: default_webrtc_ice_timeout_ms(),
             ice_servers: String::new(),
         }
@@ -113,10 +130,17 @@ impl WebRtcServer {
     pub(crate) fn parsed_ice_servers(&self) -> Vec<IceServerConfig> {
         self.ice_servers
             .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(IceServerConfig::stun)
+            .filter_map(IceServerConfig::parse_entry)
             .collect()
+    }
+    pub(crate) fn parsed_announced_ips(&self) -> Vec<IpAddr> {
+        self.announced_ips
+            .split(',')
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .collect()
+    }
+    pub(crate) fn parsed_ice_mode(&self) -> IceMode {
+        self.ice_mode.parse::<IceMode>().unwrap_or_default()
     }
     pub(crate) fn parsed_candidate_ips(&self) -> Vec<IpAddr> {
         let trimmed = self.candidate_ips.trim();
@@ -258,6 +282,15 @@ impl AppConfig {
         {
             self.webrtc_server.candidate_ips = ips;
         }
+        if let Some(ips) = cli_args.webrtc_announced_ips {
+            self.webrtc_server.announced_ips = ips;
+        }
+        if let Some(mode) = cli_args.webrtc_ice_mode.filter(|s| !s.trim().is_empty()) {
+            self.webrtc_server.ice_mode = mode;
+        }
+        if let Some(enable_tcp) = cli_args.webrtc_enable_tcp {
+            self.webrtc_server.enable_tcp = enable_tcp;
+        }
         if let Some(servers) = cli_args.webrtc_ice_servers {
             self.webrtc_server.ice_servers = servers;
         }
@@ -296,6 +329,10 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> AppResult<()> {
+        self.webrtc_server
+            .ice_mode
+            .parse::<IceMode>()
+            .map_err(|msg| AppError::ConfigError(ConfigError::Message(msg)))?;
         Ok(())
     }
 }

@@ -72,7 +72,7 @@ export function OverviewPage() {
   const activeSessionCount = useMemo(() => {
     if (!overview) return 0;
     return Object.entries(overview.active_nodes_by_kind)
-      .filter(([k]) => k !== 'stream')
+      .filter(([k]) => k !== 'stream' && k !== 'stun_server')
       .reduce((acc, [, v]) => acc + v, 0);
   }, [overview]);
 
@@ -141,7 +141,11 @@ export function OverviewPage() {
           { label: 'RTMP', count: byKind.rtmp_session ?? 0, color: '#fb923c' },
           { label: 'RTSP', count: byKind.rtsp_session ?? 0, color: '#a78bfa' },
           { label: 'HTTP-FLV', count: byKind.httpflv_session ?? 0, color: '#2dd4bf' },
-          { label: 'TURN', count: byKind.turn_allocation ?? 0, color: '#e879f9' },
+          {
+            label: 'TURN',
+            count: (byKind.turn_allocation ?? 0) + (byKind.turn_client ?? 0),
+            color: '#e879f9',
+          },
         ];
         const totalProto = Math.max(1, protoCounts.reduce((a, b) => a + b.count, 0));
 

@@ -1,13 +1,15 @@
-//! TURN Allocation runtime introspection (`TurnAllocationNode`, `KIND = "turn_allocation"`),
-//! derived from RFC 8656 (Allocations, Permissions, ChannelBindings, Send/Data Indications, ChannelData).
+//! TURN Server Allocation (`KIND = "turn_allocation"`) and TURN Client (`KIND = "turn_client"`)
+//! runtime introspection, structured events, and low-cardinality Prometheus metrics.
 
 mod models;
 mod node;
 mod probe;
 
-pub use models::{TurnAllocationSnapshot, TurnChannelBindingSnapshot, TurnSubTablesSnapshot};
-pub use node::TurnAllocationNode;
-pub use probe::{TurnAllocationGuard, TurnAllocationObs};
+pub use models::{
+    TurnAllocationSnapshot, TurnChannelBindingSnapshot, TurnClientSnapshot, TurnSubTablesSnapshot,
+};
+pub use node::{TurnAllocationNode, TurnClientNode};
+pub use probe::{TurnAllocationGuard, TurnAllocationObs, TurnClientObs};
 
 #[cfg(test)]
 mod tests {

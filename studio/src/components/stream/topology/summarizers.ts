@@ -46,7 +46,13 @@ export function summarizePublisher(
     const vTrack = w.media.mode === 'whip_publish' ? w.media.tracks[0] : undefined;
     const lossPct = (vTrack?.fraction_lost ?? 0) * 100;
     const jitter = vTrack?.jitter_ms ?? 0;
-    subtitle = `${w.ice.peer_addr ?? 'ICE'} · ${w.signaling.transport_cc ? 'TWCC' : 'REMB'}`;
+    const trTag =
+      w.ice.selected_transport && w.ice.selected_transport !== 'udp'
+        ? ` · ${w.ice.selected_transport === 'turn_relay' ? 'TURN' : w.ice.selected_transport.toUpperCase()}`
+        : w.ice.mode === 'full'
+          ? ' · Full-ICE'
+          : '';
+    subtitle = `${w.ice.peer_addr ?? 'ICE'}${trTag} · ${w.signaling.transport_cc ? 'TWCC' : 'REMB'}`;
     protoExtra = `丢包 ${lossPct.toFixed(1)}% · 抖动 ${jitter.toFixed(1)}ms`;
     protoExtraTone = lossPct >= 2 ? 'warn' : 'ok';
   } else if (pubSess?.meta.kind === 'rtmp_session') {
@@ -172,13 +178,19 @@ export function summarizePlaySession(
       const loss = playMedia
         ? Math.max(0, ...playMedia.tracks.map((t) => (t.peer_reported_fraction_lost ?? 0) * 100))
         : 0;
-      const rtt = playMedia ? playMedia.tracks[0]?.rtt_ms : undefined;
+      const rtt =
+        (playMedia ? playMedia.tracks[0]?.rtt_ms : undefined) ??
+        (w.ice.stun_rtt && w.ice.stun_rtt.count > 0 ? w.ice.stun_rtt.avg_ms : undefined);
       const avgLat = playMedia ? playMedia.pipeline_latency.avg_ms : 0;
       const p95Lat = playMedia ? playMedia.pipeline_latency.p95_ms : 0;
+      const trTag =
+        w.ice.selected_transport && w.ice.selected_transport !== 'udp'
+          ? ` (${w.ice.selected_transport === 'turn_relay' ? 'TURN' : w.ice.selected_transport.toUpperCase()})`
+          : '';
 
       return {
         badge: 'WHEP 拉流',
-        subtitle: `${w.ice.peer_addr ?? 'ICE 协商中'}${rtt !== undefined ? ` · RTT ${rtt.toFixed(1)}ms` : ''}`,
+        subtitle: `${w.ice.peer_addr ?? 'ICE 协商中'}${trTag}${rtt !== undefined ? ` · RTT ${rtt.toFixed(1)}ms` : ''}`,
         cells: [
           {
             label: '下行码率 / 帧率',

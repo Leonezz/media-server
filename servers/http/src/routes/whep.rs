@@ -14,7 +14,7 @@ use crate::{
     routes::{
         observability::WebRtcSignalingObs,
         whip::{
-            RawSdpBody, build_error_response, build_sdp_created_response, check_webrtc_auth,
+            OptionalSdpBody, build_error_response, build_sdp_created_response, check_webrtc_auth,
             extract_auth_credential, map_signaling_error,
         },
     },
@@ -27,7 +27,7 @@ pub(crate) async fn serve_path(
     Path((app, stream)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-    RawSdpBody(offer_sdp): RawSdpBody,
+    OptionalSdpBody(offer_sdp): OptionalSdpBody,
 ) -> Response {
     handle_whep(ctx, app, stream, params, headers, offer_sdp).await
 }
@@ -37,7 +37,7 @@ pub(crate) async fn serve_query(
     State(ctx): State<HttpServerContext>,
     Query(mut params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-    RawSdpBody(offer_sdp): RawSdpBody,
+    OptionalSdpBody(offer_sdp): OptionalSdpBody,
 ) -> Response {
     let Some(app) = params.remove("app") else {
         return build_error_response(
@@ -60,7 +60,7 @@ async fn handle_whep(
     stream_name: String,
     query_params: HashMap<String, String>,
     headers: HeaderMap,
-    offer_sdp: String,
+    offer_sdp: Option<String>,
 ) -> Response {
     let auth_req = AuthRequest::new(AuthProtocol::Whep, AuthAction::Play)
         .with_stream(app.clone(), stream_name.clone())
@@ -85,12 +85,7 @@ async fn handle_whep(
                 &resp.session_id,
                 &resp.etag,
             );
-            build_sdp_created_response(
-                &resp.session_id,
-                &resp.etag,
-                resp.answer_sdp,
-                &ctx.ice_servers,
-            )
+            build_sdp_created_response(&resp.session_id, &resp.etag, resp.sdp, &ctx.ice_servers)
         }
         Ok(Err(err)) => {
             let (status, msg) = map_signaling_error(err);
