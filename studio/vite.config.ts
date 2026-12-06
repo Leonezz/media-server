@@ -78,4 +78,33 @@ export default defineConfig({
     port: 4173,
     host: '127.0.0.1',
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('@xyflow')) return 'vendor-xyflow';
+          if (id.includes('mpegts.js')) return 'vendor-mpegts';
+          if (id.includes('uplot')) return 'vendor-uplot';
+          if (
+            id.includes('@radix-ui') ||
+            id.includes('lucide-react') ||
+            id.includes('cmdk')
+          ) {
+            return 'vendor-ui';
+          }
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('react-router') ||
+            id.includes('zustand') ||
+            id.includes('scheduler')
+          ) {
+            return 'vendor-react';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });

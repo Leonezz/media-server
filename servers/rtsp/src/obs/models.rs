@@ -1,0 +1,102 @@
+use observability::{LatencyStats, StallStats};
+use rtp_session::snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot};
+use rtsp_formats::header::transport::TransportHeader;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtspStandardState {
+    Init,
+    Ready,
+    Playing,
+    Recording,
+    Closed,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RtspMethodCountersSnapshot {
+    pub options: u64,
+    pub describe: u64,
+    pub announce: u64,
+    pub setup: u64,
+    pub play: u64,
+    pub record: u64,
+    pub teardown: u64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum RtspTrackTransportSnapshot {
+    Udp {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_rtp_port: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_rtcp_port: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server_rtp_port: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server_rtcp_port: Option<u16>,
+    },
+    TcpInterleaved {
+        rtp_channel: u8,
+        rtcp_channel: u8,
+    },
+}
+
+impl RtspTrackTransportSnapshot {
+    pub fn from_transport_header(th: &TransportHeader) -> Self {
+        if th.profile.is_some_and(|p| p.is_tcp()) || th.interleaved.is_some() {
+            let (rtp_channel, rtcp_channel) = th.interleaved.unwrap_or((0, 1));
+            Self::TcpInterleaved {
+                rtp_channel,
+                rtcp_channel,
+            }
+        } else {
+            Self::Udp {
+                client_rtp_port: th.client_port.map(|(r, _)| r),
+                client_rtcp_port: th.client_port.map(|(_, c)| c),
+                server_rtp_port: th.server_port.map(|(r, _)| r),
+                server_rtcp_port: th.server_port.map(|(_, c)| c),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "direction", rename_all = "snake_case")]
+pub enum RtspTrackDirectionSnapshot {
+    Record {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rtp: Option<RtpInboundTrackSnapshot>,
+        inband_config_updates: u64,
+    },
+    Play {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rtp: Option<RtpOutboundTrackSnapshot>,
+        pipeline_latency: LatencyStats,
+        delivery_stall: StallStats,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RtspTrackSnapshot {
+    pub control_uri: String,
+    pub media_type: String,
+    pub codec: String,
+    pub payload_type: u8,
+    pub transport: RtspTrackTransportSnapshot,
+    pub media: RtspTrackDirectionSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RtspSessionSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtsp_session_id: Option<String>,
+    pub peer_addr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+    pub state: RtspStandardState,
+    pub methods: RtspMethodCountersSnapshot,
+    pub tracks: Vec<RtspTrackSnapshot>,
+}

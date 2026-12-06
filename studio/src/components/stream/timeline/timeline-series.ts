@@ -1,0 +1,391 @@
+import { ringSeriesStore } from '@/core/ring-series';
+import type { EventRecord } from '@/types/observability';
+
+export type TimelineLens = 'overview' | 'throughput' | 'transport' | 'queues';
+
+export interface SeriesSpec {
+  key: string;
+  label: string;
+  unit: string;
+  scale: string;
+  stroke: string;
+  fill?: string;
+  dash?: number[];
+  width?: number;
+  values: (number | null)[];
+}
+
+export interface TimelineBundle {
+  ts: number[];
+  inFreeze: (number | null)[];
+  specs: SeriesSpec[];
+}
+
+export interface TaggedStreamEvent {
+  ev: EventRecord;
+  sec: number;
+  tag: { text: string; color: string } | null;
+  pct: number;
+}
+
+export function alignToTimestamps(
+  baseTs: number[],
+  srcTs: number[],
+  srcVals: (number | null)[] | undefined,
+): (number | null)[] {
+  if (!srcVals || srcTs.length === 0 || baseTs.length === 0) {
+    return baseTs.map(() => null);
+  }
+  let j = 0;
+  return baseTs.map((t) => {
+    while (j + 1 < srcTs.length && Math.abs(srcTs[j + 1] - t) <= Math.abs(srcTs[j] - t)) {
+      j += 1;
+    }
+    return Math.abs(srcTs[j] - t) < 1.8 ? (srcVals[j] ?? null) : null;
+  });
+}
+
+export function summarizeEventTag(ev: EventRecord): { text: string; color: string } | null {
+  switch (ev.kind) {
+    case 'stream.video_config_updated': {
+      const w = ev.fields.width;
+      const h = ev.fields.height;
+      return { text: w && h ? `SPS ${w}×${h}` : 'SPS更新', color: '#38bdf8' };
+    }
+    case 'stream.first_video_frame':
+      return { text: 'V首帧', color: '#22d3ee' };
+    case 'stream.first_audio_frame':
+      return { text: 'A首帧', color: '#a78bfa' };
+    case 'dtls.connected':
+      return { text: 'DTLS✓', color: '#38bdf8' };
+    case 'rtmp.handshake_done':
+      return { text: 'RTMP握手', color: '#fb923c' };
+    case 'stream.published':
+      return { text: '开播', color: '#10b981' };
+    case 'stream.unpublished':
+      return { text: '停播', color: '#f43f5e' };
+    case 'stream.subscriber_joined':
+      return { text: `+${String(ev.fields.protocol ?? 'sub').toUpperCase()}`, color: '#34d399' };
+    case 'stream.subscriber_left':
+      return { text: '-拉流离开', color: '#a1a1aa' };
+    case 'rtcp.pli_sent':
+      return { text: 'PLI→推流', color: '#f59e0b' };
+    case 'dtls.fingerprint_mismatch':
+    case 'srtp.auth_failed':
+    case 'ice.auth_failed':
+      return { text: ev.kind, color: '#f43f5e' };
+    default:
+      if (ev.level === 'error') return { text: ev.kind, color: '#f43f5e' };
+      return null;
+  }
+}
+
+export function computeStats(vals: (number | null)[]) {
+  let count = 0;
+  let sum = 0;
+  let max = -Infinity;
+  let last: number | null = null;
+  for (const v of vals) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      count += 1;
+      sum += v;
+      if (v > max) max = v;
+      last = v;
+    }
+  }
+  return {
+    last,
+    avg: count > 0 ? sum / count : null,
+    max: count > 0 ? max : null,
+  };
+}
+
+export function computeXBounds(
+  ts: number[],
+  zoomRange: [number, number] | null,
+): [number, number] {
+  if (zoomRange !== null) {
+    return [zoomRange[0], Math.max(zoomRange[0] + 0.5, zoomRange[1])];
+  }
+  if (ts.length === 0) {
+    const now = Date.now() / 1000;
+    return [now - 10, now];
+  }
+  if (ts.length === 1) {
+    return [ts[0] - 4, ts[0] + 1];
+  }
+  const minT = ts[0];
+  const maxT = ts[ts.length - 1];
+  if (maxT - minT < 4) {
+    return [maxT - 4, maxT + 0.2];
+  }
+  return [minT, maxT];
+}
+
+export function measureChartHost(host: HTMLElement): { width: number; height: number } {
+  return {
+    width: Math.max(320, Math.floor(host.clientWidth - 12)),
+    height: Math.max(116, Math.floor(host.clientHeight - 6)),
+  };
+}
+
+export function buildTimelineBundle(opts: {
+  streamKey: string;
+  windowSec: number;
+  lens: TimelineLens;
+  activeSessionKey: string | null;
+  whipSessionKey: string | null;
+}): TimelineBundle {
+  const { streamKey, windowSec, lens, activeSessionKey, whipSessionKey } = opts;
+  const streamRing = ringSeriesStore.get(`stream:${streamKey}`);
+  const base = streamRing
+    ? streamRing.exportSeries(windowSec)
+    : { timestamps: [], metrics: {} };
+
+  const ts = base.timestamps;
+  const inVideoKbps = base.metrics.video_bitrate_kbps ?? [];
+  const inAudioKbps = base.metrics.audio_bitrate_kbps ?? [];
+  const inFps = base.metrics.video_fps ?? [];
+  const avSkew = base.metrics.av_skew_ms ?? [];
+  const inFreeze = base.metrics.freeze_ms ?? [];
+  const inQueueLen = base.metrics.ingest_queue_len ?? [];
+  const mixQueueLen = base.metrics.mix_queue_len ?? [];
+  const subQueueMax = base.metrics.sub_queue_max ?? [];
+
+  const sRing = activeSessionKey ? ringSeriesStore.get(activeSessionKey) : undefined;
+  const sExp = sRing ? sRing.exportSeries(windowSec) : { timestamps: [], metrics: {} };
+  const sessBitrate = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.bitrate_kbps);
+  const sessP95 = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.latency_ms);
+  const sessAvgLat = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.avg_latency_ms);
+  const sessRtt = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.rtt_ms);
+  const sessLoss = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.loss_pct);
+
+  const wRing = whipSessionKey ? ringSeriesStore.get(whipSessionKey) : undefined;
+  const wExp = wRing ? wRing.exportSeries(windowSec) : { timestamps: [], metrics: {} };
+  const pubJitter = alignToTimestamps(ts, wExp.timestamps, wExp.metrics.jitter_ms);
+
+  const lRing = ringSeriesStore.get(`local_whip:${streamKey}`);
+  const lExp = lRing ? lRing.exportSeries(windowSec) : { timestamps: [], metrics: {} };
+  const localTargetKbps = alignToTimestamps(ts, lExp.timestamps, lExp.metrics.target_kbps);
+  const localBweKbps = alignToTimestamps(ts, lExp.timestamps, lExp.metrics.bwe_kbps);
+  const localEncFps = alignToTimestamps(ts, lExp.timestamps, lExp.metrics.encode_fps);
+
+  let specs: SeriesSpec[];
+  if (lens === 'throughput') {
+    specs = [
+      {
+        key: 'in_v_kbps',
+        label: '入站视频',
+        unit: 'kbps',
+        scale: 'kbps',
+        stroke: '#10b981',
+        fill: 'rgba(16, 185, 129, 0.12)',
+        width: 1.9,
+        values: inVideoKbps,
+      },
+      {
+        key: 'in_a_kbps',
+        label: '入站音频',
+        unit: 'kbps',
+        scale: 'kbps',
+        stroke: '#a78bfa',
+        width: 1.4,
+        values: inAudioKbps,
+      },
+      {
+        key: 'local_bwe',
+        label: 'GCC带宽估计',
+        unit: 'kbps',
+        scale: 'kbps',
+        stroke: '#34d399',
+        dash: [5, 3],
+        width: 1.5,
+        values: localBweKbps,
+      },
+      {
+        key: 'local_target',
+        label: '编码目标',
+        unit: 'kbps',
+        scale: 'kbps',
+        stroke: '#22d3ee',
+        dash: [2, 2],
+        width: 1.5,
+        values: localTargetKbps,
+      },
+      {
+        key: 'in_fps',
+        label: '入站帧率',
+        unit: 'fps',
+        scale: 'right',
+        stroke: '#f59e0b',
+        width: 1.7,
+        values: inFps,
+      },
+      {
+        key: 'enc_fps',
+        label: '本地编码FPS',
+        unit: 'fps',
+        scale: 'right',
+        stroke: '#fb7185',
+        dash: [3, 3],
+        width: 1.4,
+        values: localEncFps,
+      },
+    ];
+  } else if (lens === 'queues') {
+    specs = [
+      {
+        key: 'in_queue',
+        label: '入站通道队列',
+        unit: '帧',
+        scale: 'frames',
+        stroke: '#38bdf8',
+        fill: 'rgba(56, 189, 248, 0.12)',
+        width: 1.8,
+        values: inQueueLen,
+      },
+      {
+        key: 'mix_queue',
+        label: '音画混排队列',
+        unit: '帧',
+        scale: 'frames',
+        stroke: '#10b981',
+        width: 1.7,
+        values: mixQueueLen,
+      },
+      {
+        key: 'sub_queue_max',
+        label: '下游订阅最大堆积',
+        unit: '帧',
+        scale: 'frames',
+        stroke: '#f59e0b',
+        fill: 'rgba(245, 158, 11, 0.10)',
+        width: 1.8,
+        values: subQueueMax,
+      },
+      {
+        key: 'av_skew_q',
+        label: '音画偏移',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#c084fc',
+        dash: [4, 3],
+        width: 1.4,
+        values: avSkew,
+      },
+    ];
+  } else if (lens === 'transport') {
+    specs = [
+      {
+        key: 'sess_p95',
+        label: '转发延迟P95',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#c084fc',
+        fill: 'rgba(192, 132, 252, 0.10)',
+        width: 1.8,
+        values: sessP95,
+      },
+      {
+        key: 'sess_avg',
+        label: '转发均值',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#818cf8',
+        dash: [3, 2],
+        width: 1.4,
+        values: sessAvgLat,
+      },
+      {
+        key: 'pub_jitter',
+        label: '入站RTP抖动',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#f59e0b',
+        width: 1.6,
+        values: pubJitter,
+      },
+      {
+        key: 'sess_rtt',
+        label: '会话RTT',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#22d3ee',
+        width: 1.5,
+        values: sessRtt,
+      },
+      {
+        key: 'av_skew',
+        label: '音画偏移',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#38bdf8',
+        dash: [4, 3],
+        width: 1.5,
+        values: avSkew,
+      },
+      {
+        key: 'loss_pct',
+        label: '丢包率',
+        unit: '%',
+        scale: 'pct',
+        stroke: '#f43f5e',
+        width: 1.8,
+        values: sessLoss,
+      },
+    ];
+  } else {
+    specs = [
+      {
+        key: 'in_v_kbps',
+        label: '推流视频',
+        unit: 'kbps',
+        scale: 'kbps',
+        stroke: '#10b981',
+        fill: 'rgba(16, 185, 129, 0.10)',
+        width: 1.9,
+        values: inVideoKbps,
+      },
+      {
+        key: 'sess_kbps',
+        label: '会话码率',
+        unit: 'kbps',
+        scale: 'kbps',
+        stroke: '#f59e0b',
+        width: 1.7,
+        values: sessBitrate,
+      },
+      {
+        key: 'local_target',
+        label: '本地目标',
+        unit: 'kbps',
+        scale: 'kbps',
+        stroke: '#22d3ee',
+        dash: [2, 2],
+        width: 1.4,
+        values: localTargetKbps,
+      },
+      {
+        key: 'av_skew',
+        label: '音画偏移',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#38bdf8',
+        dash: [4, 3],
+        width: 1.5,
+        values: avSkew,
+      },
+      {
+        key: 'sess_p95',
+        label: '转发P95',
+        unit: 'ms',
+        scale: 'ms',
+        stroke: '#c084fc',
+        width: 1.5,
+        values: sessP95,
+      },
+    ];
+  }
+
+  return { ts, inFreeze, specs };
+}

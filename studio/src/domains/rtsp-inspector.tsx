@@ -1,0 +1,90 @@
+import type { NodeReport, RtspSessionSnapshot } from '@/types/observability';
+import { cn } from '@/lib/utils';
+import { LatencyCard, StallBar } from '@/components/shared/TelemetryWidgets';
+import { RtpInboundTrackPanel, RtpOutboundTrackPanel } from '@/components/shared/RtpTrackPanel';
+
+export function RtspSessionInspector({ report }: { report: NodeReport<RtspSessionSnapshot> }) {
+  const s = report.snapshot;
+  const states = ['init', 'ready', s.state === 'recording' ? 'recording' : 'playing', 'closed'];
+
+  return (
+    <div className="space-y-3.5 text-xs">
+      <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 mono-num">
+            {states.map((st, idx) => (
+              <div key={st} className="flex items-center gap-1.5">
+                {idx > 0 && <span className="text-zinc-600">→</span>}
+                <span
+                  className={cn(
+                    'px-2 py-0.5 rounded uppercase text-[11px]',
+                    s.state === st
+                      ? 'bg-violet-500/25 text-violet-200 border border-violet-500/40 font-semibold'
+                      : 'bg-zinc-900 text-zinc-500',
+                  )}
+                >
+                  {st}
+                </span>
+              </div>
+            ))}
+          </div>
+          <span className="text-[11px] text-zinc-400 mono-num">
+            Session: {s.rtsp_session_id ?? '-'} · Peer: {s.peer_addr}
+          </span>
+        </div>
+
+        <div className="pt-2 border-t border-zinc-900 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-400 mono-num">
+          <span>OPTIONS:{s.methods.options}</span>
+          <span>DESCRIBE:{s.methods.describe}</span>
+          <span>ANNOUNCE:{s.methods.announce}</span>
+          <span>SETUP:{s.methods.setup}</span>
+          <span>PLAY:{s.methods.play}</span>
+          <span>RECORD:{s.methods.record}</span>
+          <span>TEARDOWN:{s.methods.teardown}</span>
+          <span className={s.methods.errors > 0 ? 'text-rose-400 font-semibold' : 'text-emerald-400'}>
+            错误:{s.methods.errors}
+          </span>
+        </div>
+      </div>
+
+      {s.tracks.length === 0 ? (
+        <div className="p-4 rounded-lg bg-zinc-950/80 border border-zinc-800 text-zinc-500 text-center">
+          尚未建立 SETUP 媒体轨道
+        </div>
+      ) : (
+        s.tracks.map((tr, i) => (
+          <div
+            key={`${tr.control_uri}-${i}`}
+            className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 mono-num">
+              <span className="font-semibold text-zinc-100">
+                Track {i} · {tr.media_type} / {tr.codec} (PT {tr.payload_type})
+              </span>
+              <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-violet-300 text-[11px]">
+                {tr.transport.transport === 'tcp_interleaved'
+                  ? `TCP Interleaved $${tr.transport.rtp_channel} / $${tr.transport.rtcp_channel}`
+                  : `UDP 客户端 ${tr.transport.client_rtp_port ?? '-'}/${tr.transport.client_rtcp_port ?? '-'} ↔ 服务端 ${tr.transport.server_rtp_port ?? '-'}`}
+              </span>
+            </div>
+
+            {tr.media.direction === 'record' ? (
+              <>
+                <div className="text-[11px] text-zinc-400 mono-num">
+                  control: {tr.control_uri} · 带内配置更新: {tr.media.inband_config_updates}
+                </div>
+                {tr.media.rtp && <RtpInboundTrackPanel track={tr.media.rtp} />}
+              </>
+            ) : (
+              <>
+                <LatencyCard stats={tr.media.pipeline_latency} />
+                <StallBar label="轨道卡顿" stall={tr.media.delivery_stall} />
+                {tr.media.rtp && <RtpOutboundTrackPanel track={tr.media.rtp} />}
+              </>
+            )}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}

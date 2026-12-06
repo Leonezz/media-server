@@ -42,6 +42,7 @@ otlp = [
     "dep:url",
     "dep:sha2",
     "dep:rand",
+    "tokio/macros",
     "tokio/net",
     "tokio/io-util",
     "tokio/time",

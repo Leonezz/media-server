@@ -3,88 +3,29 @@ import {
   Check,
   Copy,
   Cpu,
-  Download,
   ExternalLink,
   Flame,
   Maximize2,
   Minimize2,
   Play,
-  Search,
 } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
-import { InteractiveSeriesChart } from '@/components/shared/TelemetryWidgets';
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
 import { useActiveApiClient } from '@/core/telemetry-poller';
 import type { CpuProfileReport } from '@/types/observability';
 import { cn, formatTimeClock } from '@/lib/utils';
-
-const BUILD_CMD =
-  'RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --features cpu-profiling';
-
-const FIREFOX_PROFILER_ORIGIN = 'https://profiler.firefox.com';
-const FIREFOX_PROFILER_EMBED_URL = 'https://profiler.firefox.com/from-post-message/';
-
-const MODULE_COLORS: Record<string, string> = {
-  crypto: '#f43f5e',
-  webrtc: '#38bdf8',
-  rtp: '#22d3ee',
-  rtsp: '#a78bfa',
-  rtmp: '#fb923c',
-  http: '#2dd4bf',
-  streamcenter: '#10b981',
-  codec: '#f59e0b',
-  ice_turn: '#e879f9',
-  observability: '#818cf8',
-  tokio: '#60a5fa',
-  sys: '#71717a',
-};
-
-/**
- * Performs the official Firefox Profiler `/from-post-message/` handshake
- * (`ready:request` -> `ready:response` -> `inject-profile`) against an iframe or popup window.
- */
-function injectFirefoxProfileToWindow(
-  targetWin: Window,
-  profile: Record<string, unknown>,
-  onDone?: () => void,
-): () => void {
-  let injected = false;
-  let attempts = 0;
-
-  const onMessage = (ev: MessageEvent) => {
-    if (ev.origin !== FIREFOX_PROFILER_ORIGIN) return;
-    if (ev.source !== targetWin) return;
-    if (ev.data && ev.data.name === 'ready:response' && !injected) {
-      injected = true;
-      window.clearInterval(pollTimer);
-      window.removeEventListener('message', onMessage);
-      targetWin.postMessage({ name: 'inject-profile', profile }, FIREFOX_PROFILER_ORIGIN);
-      onDone?.();
-    }
-  };
-
-  window.addEventListener('message', onMessage);
-
-  const pollTimer = window.setInterval(() => {
-    if (injected || attempts > 80) {
-      window.clearInterval(pollTimer);
-      window.removeEventListener('message', onMessage);
-      return;
-    }
-    attempts += 1;
-    try {
-      targetWin.postMessage({ name: 'ready:request' }, FIREFOX_PROFILER_ORIGIN);
-    } catch {
-      // target still navigating
-    }
-  }, 150);
-
-  return () => {
-    window.clearInterval(pollTimer);
-    window.removeEventListener('message', onMessage);
-  };
-}
+import { CpuOverheadCards } from './profiler/CpuOverheadCards';
+import {
+  BUILD_CMD,
+  FIREFOX_PROFILER_EMBED_URL,
+  injectFirefoxProfileToWindow,
+} from './profiler/firefox-bridge';
+import {
+  ProfilerBreakdownView,
+  ProfilerExportBar,
+  ProfilerFunctionsTable,
+} from './profiler/ProfilerReportViews';
 
 export function CpuProfilerPanel() {
   const client = useActiveApiClient();
@@ -105,7 +46,6 @@ export function CpuProfilerPanel() {
   const [fullscreen, setFullscreen] = useState(false);
   const [fxReady, setFxReady] = useState(false);
   const [fxIframeNonce, setFxIframeNonce] = useState(0);
-  const [fnFilter, setFnFilter] = useState('');
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const fxIframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -114,7 +54,6 @@ export function CpuProfilerPanel() {
     return ringSeriesStore.subscribe(() => setRingTick((v) => v + 1));
   }, []);
 
-  // ESC exits fullscreen flamegraph/profiler modal
   useEffect(() => {
     if (!fullscreen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -124,8 +63,6 @@ export function CpuProfilerPanel() {
     return () => window.removeEventListener('keydown', onKey);
   }, [fullscreen]);
 
-  // Create real `image/svg+xml` Blob URL so Inferno's fluid SVG (`width="100%"` + `<![CDATA[...]]>`)
-  // stretches across 100% of the viewport width instead of collapsing to HTML's 300px fallback.
   const svgBlobUrl = useMemo(() => {
     if (!report?.flamegraph_svg) return null;
     const blob = new Blob([report.flamegraph_svg], { type: 'image/svg+xml;charset=utf-8' });
@@ -138,7 +75,6 @@ export function CpuProfilerPanel() {
     };
   }, [svgBlobUrl]);
 
-  // Inject captured profile into embedded Firefox Profiler iframe via `postMessage`
   useEffect(() => {
     if (subView !== 'firefox' || !report?.firefox_profile) return;
     const iframeEl = fxIframeRef.current;
@@ -170,6 +106,7 @@ export function CpuProfilerPanel() {
   const globalSeries = useMemo(() => {
     const gRing = ringSeriesStore.get('overview:global');
     return gRing ? gRing.exportSeries(300) : { timestamps: [], metrics: {} };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [overview, ringSeriesStore.version]);
 
   const totalThroughputMbps = useMemo(() => {
@@ -206,114 +143,8 @@ export function CpuProfilerPanel() {
     }
   };
 
-  const downloadBlob = (filename: string, content: string, mime: string) => {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const filteredFunctions = useMemo(() => {
-    if (!report) return [];
-    const q = fnFilter.trim().toLowerCase();
-    if (!q) return report.top_functions;
-    return report.top_functions.filter(
-      (f) => f.symbol.toLowerCase().includes(q) || f.module.toLowerCase().includes(q),
-    );
-  }, [fnFilter, report]);
-
-  const userShareWidth =
-    cpuSnap && cpuSnap.total_cpu_pct > 0
-      ? Math.min(100, (cpuSnap.user_cpu_pct / cpuSnap.total_cpu_pct) * 100)
-      : 50;
-
-  const renderExportButtons = () => {
-    if (!report || report.idle) return null;
-    const ts = report.captured_at_unix_ms;
-    return (
-      <div className="flex flex-wrap items-center gap-1.5">
-        {report.firefox_profile && (
-          <>
-            <Button
-              size="xs"
-              variant="secondary"
-              onClick={openInFirefoxProfilerTab}
-              title="在新浏览器标签页打开 profiler.firefox.com 并通过 postMessage 自动注入当前剖析数据"
-            >
-              <ExternalLink className="w-3 h-3 text-orange-300" />
-              <span>在 Firefox Profiler 打开</span>
-            </Button>
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() =>
-                downloadBlob(
-                  `yams-firefox-profile-${ts}.json`,
-                  JSON.stringify(report.firefox_profile),
-                  'application/json',
-                )
-              }
-              title="导出 Mozilla Firefox Profiler 原生 Processed Profile JSON 文件"
-            >
-              <Download className="w-3 h-3 text-orange-300" />
-              <span>导出 Firefox JSON</span>
-            </Button>
-          </>
-        )}
-
-        {report.flamegraph_svg && (
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() =>
-              downloadBlob(
-                `yams-flamegraph-${ts}.svg`,
-                report.flamegraph_svg,
-                'image/svg+xml;charset=utf-8',
-              )
-            }
-          >
-            <Download className="w-3 h-3 text-emerald-300" />
-            <span>导出 SVG 火焰图</span>
-          </Button>
-        )}
-
-        <Button
-          size="xs"
-          variant="outline"
-          onClick={() =>
-            downloadBlob(`yams-stacks-${ts}.folded`, report.folded_stacks, 'text/plain;charset=utf-8')
-          }
-          title="兼容 Speedscope (speedscope.app) / Grafana Pyroscope / FlameGraph"
-        >
-          <Download className="w-3 h-3 text-sky-300" />
-          <span>导出 Folded 栈</span>
-        </Button>
-
-        <Button
-          size="xs"
-          variant="outline"
-          onClick={() =>
-            downloadBlob(
-              `yams-cpu-report-${ts}.json`,
-              JSON.stringify(report, null, 2),
-              'application/json',
-            )
-          }
-        >
-          <Download className="w-3 h-3" />
-          <span>导出完整报告</span>
-        </Button>
-      </div>
-    );
-  };
-
   return (
     <div className="space-y-3.5 text-xs">
-      {/* 1. Feature Flag & Compile-Time Capability Header */}
       <div className="p-3.5 rounded-xl bg-[#111114] border border-zinc-800/90 flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -367,117 +198,13 @@ export function CpuProfilerPanel() {
         </div>
       </div>
 
-      {/* 2. Real-Time Process CPU & Memory Overhead Cards */}
-      {cpuSnap ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          <div className="p-3 rounded-xl bg-[#111114] border border-zinc-800/90">
-            <div className="text-[11px] text-zinc-400">进程总 CPU 开销</div>
-            <div className="text-lg font-bold text-emerald-400 mono-num mt-0.5">
-              {cpuSnap.total_cpu_pct.toFixed(1)}%
-            </div>
-            <div className="text-[10px] text-zinc-500 mono-num mt-0.5">
-              整机归一 {cpuSnap.normalized_cpu_pct.toFixed(2)}% ({cpuSnap.logical_cores} 核)
-            </div>
-          </div>
+      <CpuOverheadCards
+        cpuSnap={cpuSnap}
+        activeStreamsCount={activeStreamsCount}
+        totalThroughputMbps={totalThroughputMbps}
+        globalSeries={globalSeries}
+      />
 
-          <div className="p-3 rounded-xl bg-[#111114] border border-zinc-800/90">
-            <div className="text-[11px] text-zinc-400">用户态 vs 内核态</div>
-            <div className="text-sm font-bold text-zinc-100 mono-num mt-1 flex items-center justify-between">
-              <span className="text-sky-300">U {cpuSnap.user_cpu_pct.toFixed(1)}%</span>
-              <span className="text-amber-300">S {cpuSnap.system_cpu_pct.toFixed(1)}%</span>
-            </div>
-            <div className="h-1.5 rounded-full bg-zinc-900 overflow-hidden flex mt-1.5">
-              <div style={{ width: `${userShareWidth}%` }} className="bg-sky-400 h-full" />
-              <div style={{ width: `${100 - userShareWidth}%` }} className="bg-amber-400 h-full" />
-            </div>
-          </div>
-
-          <div className="p-3 rounded-xl bg-[#111114] border border-zinc-800/90">
-            <div className="text-[11px] text-zinc-400">单路流均摊 CPU</div>
-            <div className="text-lg font-bold text-zinc-100 mono-num mt-0.5">
-              {activeStreamsCount > 0
-                ? `${(cpuSnap.total_cpu_pct / activeStreamsCount).toFixed(2)}%`
-                : '-'}
-            </div>
-            <div className="text-[10px] text-zinc-500 mono-num mt-0.5">
-              当前活跃 {activeStreamsCount} 路流
-            </div>
-          </div>
-
-          <div className="p-3 rounded-xl bg-[#111114] border border-zinc-800/90">
-            <div className="text-[11px] text-zinc-400">百兆吞吐 CPU 成本</div>
-            <div className="text-lg font-bold text-cyan-300 mono-num mt-0.5">
-              {totalThroughputMbps >= 0.1
-                ? `${((cpuSnap.total_cpu_pct / totalThroughputMbps) * 100).toFixed(1)}%`
-                : '-'}
-            </div>
-            <div className="text-[10px] text-zinc-500 mono-num mt-0.5">
-              每 100Mbps · 当前 {totalThroughputMbps.toFixed(2)} Mbps
-            </div>
-          </div>
-
-          <div className="p-3 rounded-xl bg-[#111114] border border-zinc-800/90">
-            <div className="text-[11px] text-zinc-400">常驻内存 RSS / 线程</div>
-            <div className="text-lg font-bold text-purple-300 mono-num mt-0.5">
-              {(cpuSnap.rss_bytes / (1024 * 1024)).toFixed(1)} MiB
-            </div>
-            <div className="text-[10px] text-zinc-500 mono-num mt-0.5">
-              峰值 {(cpuSnap.peak_rss_bytes / (1024 * 1024)).toFixed(1)}M ·{' '}
-              {cpuSnap.thread_count > 0 ? `${cpuSnap.thread_count} 线程` : '多线程'}
-            </div>
-          </div>
-
-          <div className="p-3 rounded-xl bg-[#111114] border border-zinc-800/90">
-            <div className="text-[11px] text-zinc-400">OS 上下文切换</div>
-            <div className="text-lg font-bold text-zinc-100 mono-num mt-0.5">
-              {Math.round(cpuSnap.voluntary_csw_per_sec)}/s
-            </div>
-            <div className="text-[10px] text-zinc-500 mono-num mt-0.5">
-              抢占切换 {cpuSnap.involuntary_csw_per_sec.toFixed(1)}/s
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="p-4 rounded-xl bg-zinc-950/70 border border-dashed border-zinc-800 text-zinc-400">
-          当前连接的 `yam_server` 实例未开启 `cpu-stats` / `cpu-profiling` 编译选项。请使用上方命令重新编译启动。
-        </div>
-      )}
-
-      {/* 3. Real-Time CPU Overhead Time-Series Chart */}
-      {cpuSnap && (
-        <InteractiveSeriesChart
-          title="进程 CPU 开销实时曲线 — 用户态 (编码/SRTP) vs 内核态 (UDP/TCP 系统调用)"
-          timestamps={globalSeries.timestamps}
-          height={132}
-          series={[
-            {
-              key: 'cpu_total',
-              label: '总 CPU',
-              color: '#10b981',
-              unit: '%',
-              values: globalSeries.metrics.cpu_total_pct ?? [],
-              area: true,
-            },
-            {
-              key: 'cpu_user',
-              label: '用户态 CPU',
-              color: '#38bdf8',
-              unit: '%',
-              values: globalSeries.metrics.cpu_user_pct ?? [],
-            },
-            {
-              key: 'cpu_sys',
-              label: '内核态 CPU',
-              color: '#f59e0b',
-              unit: '%',
-              values: globalSeries.metrics.cpu_sys_pct ?? [],
-              dashed: true,
-            },
-          ]}
-        />
-      )}
-
-      {/* 4. On-Demand Profiler Workbench (Supports Normal & Fullscreen Modal Layout) */}
       <div
         className={cn(
           'rounded-xl bg-[#111114] border border-zinc-800/90 space-y-3',
@@ -587,7 +314,6 @@ export function CpuProfilerPanel() {
 
         {report && (
           <div className={cn('space-y-3 pt-1', fullscreen && 'flex-1 flex flex-col min-h-0')}>
-            {/* Summary Strip + Export Bar + Sub-View Switcher */}
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800/80 shrink-0">
               <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400 mono-num">
                 <span>采集: {formatTimeClock(report.captured_at_unix_ms)}</span>
@@ -602,7 +328,7 @@ export function CpuProfilerPanel() {
                 )}
               </div>
 
-              {renderExportButtons()}
+              <ProfilerExportBar report={report} onOpenFirefoxTab={openInFirefoxProfilerTab} />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
@@ -688,113 +414,9 @@ export function CpuProfilerPanel() {
                   />
                 )}
 
-                {subView === 'breakdown' && (
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 overflow-y-auto">
-                    {/* Module Attribution */}
-                    <div className="lg:col-span-7 p-3.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2.5">
-                      <div className="font-semibold text-zinc-200">
-                        YAMS 子系统 / 协议栈 CPU 占比归因
-                      </div>
-                      <div className="space-y-2 mono-num">
-                        {report.module_breakdown.map((m) => {
-                          const color = MODULE_COLORS[m.module] ?? '#38bdf8';
-                          return (
-                            <div key={m.module} className="space-y-1">
-                              <div className="flex items-center justify-between text-[11px]">
-                                <span className="text-zinc-200 font-sans">{m.label}</span>
-                                <span className="text-zinc-300">
-                                  <b>{m.pct.toFixed(1)}%</b>{' '}
-                                  <span className="text-zinc-500">({m.samples} samples)</span>
-                                </span>
-                              </div>
-                              <div className="h-2 rounded-full bg-zinc-900 overflow-hidden">
-                                <div
-                                  style={{
-                                    width: `${Math.max(1.5, m.pct)}%`,
-                                    backgroundColor: color,
-                                  }}
-                                  className="h-full rounded-full"
-                                />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
+                {subView === 'breakdown' && <ProfilerBreakdownView report={report} />}
 
-                    {/* Worker Thread Load Balance */}
-                    <div className="lg:col-span-5 p-3.5 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2.5">
-                      <div className="font-semibold text-zinc-200">
-                        Tokio 工作线程 CPU 负载分布
-                      </div>
-                      <div className="space-y-2 mono-num">
-                        {report.thread_breakdown.slice(0, 12).map((t) => (
-                          <div key={t.thread_name} className="space-y-1">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="text-sky-300 truncate">{t.thread_name}</span>
-                              <span className="text-zinc-300">
-                                <b>{t.pct.toFixed(1)}%</b>{' '}
-                                <span className="text-zinc-500">({t.samples})</span>
-                              </span>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-zinc-900 overflow-hidden">
-                              <div
-                                style={{ width: `${Math.max(1.5, t.pct)}%` }}
-                                className="h-full rounded-full bg-sky-500/75"
-                              />
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {subView === 'functions' && (
-                  <div className="space-y-2 overflow-y-auto">
-                    <div className="relative w-80 max-w-full">
-                      <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        value={fnFilter}
-                        onChange={(e) => setFnFilter(e.target.value)}
-                        placeholder="过滤函数名或子系统 (如 aes, srtp, h264, session)…"
-                        className="w-full h-7 pl-8 pr-2.5 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-200 mono-num focus:outline-none focus:border-sky-500"
-                      />
-                    </div>
-                    <div className="rounded-lg border border-zinc-800 overflow-hidden">
-                      <table className="w-full text-left border-collapse text-[11px] mono-num">
-                        <thead>
-                          <tr className="bg-zinc-950 text-zinc-400 border-b border-zinc-800">
-                            <th className="py-2 px-2.5 w-24">Self CPU</th>
-                            <th className="py-2 px-2.5 w-28">含子调用 Cum%</th>
-                            <th className="py-2 px-2.5 w-24">归属模块</th>
-                            <th className="py-2 px-2.5">Rust / 系统函数符号</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-zinc-800/70 bg-zinc-950/50">
-                          {filteredFunctions.map((fn) => (
-                            <tr key={fn.symbol} className="hover:bg-zinc-900/60">
-                              <td className="py-1.5 px-2.5 text-orange-300 font-semibold">
-                                {fn.self_pct.toFixed(1)}%{' '}
-                                <span className="text-zinc-500 font-normal">({fn.self_samples})</span>
-                              </td>
-                              <td className="py-1.5 px-2.5 text-sky-300">
-                                {fn.cumulative_pct.toFixed(1)}%{' '}
-                                <span className="text-zinc-500">({fn.cumulative_samples})</span>
-                              </td>
-                              <td className="py-1.5 px-2.5">
-                                <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-[10px] text-zinc-300">
-                                  {fn.module}
-                                </span>
-                              </td>
-                              <td className="py-1.5 px-2.5 text-zinc-200 break-all">{fn.symbol}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
+                {subView === 'functions' && <ProfilerFunctionsTable report={report} />}
               </>
             )}
           </div>
