@@ -24,6 +24,16 @@ pub struct EndpointInfo {
     pub peer_addr: Option<SocketAddr>,
 }
 
+/// Optional MediaStream / Track identification metadata carried from an upstream publisher
+/// (such as WebRTC RFC 8830 `a=msid`) to downstream subscribers.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamTrackIds {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_msids: Vec<(String, Option<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_msids: Vec<(String, Option<String>)>,
+}
+
 impl EndpointInfo {
     pub fn new(session_id: Option<String>, peer_addr: Option<SocketAddr>) -> Self {
         Self {
@@ -48,6 +58,7 @@ pub enum StreamCenterEvent {
         protocol: PublishProtocol,
         stream_id: StreamIdentifier,
         endpoint: EndpointInfo,
+        track_ids: StreamTrackIds,
         context: HashMap<String, String>,
         result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     },
@@ -106,6 +117,7 @@ impl From<&SubscribeHandler> for SubscriberInfo {
 pub struct StreamDescription {
     pub publish_protocol: PublishProtocol,
     pub publisher_endpoint: EndpointInfo,
+    pub track_ids: StreamTrackIds,
     pub stream_id: StreamIdentifier,
     pub video_config: Option<VideoConfig>,
     pub has_video: bool,

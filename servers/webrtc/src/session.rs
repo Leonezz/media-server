@@ -1647,6 +1647,7 @@ mod tests {
             dtls_setup,
             extmap: Default::default(),
             transport_cc: false,
+            msid_semantic: webrtc_formats::sdp_extension::rfc8830::MsidSemantic::wms_empty(),
             video: None,
             audio: None,
             answer_sdp: String::new(),

@@ -23,7 +23,7 @@ use server_utils::{
 };
 use stream_center::{
     errors::StreamCenterError,
-    events::{EndpointInfo, StreamCenterEvent},
+    events::{EndpointInfo, StreamCenterEvent, StreamTrackIds},
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
 use stun_server::tx_pool::extract_transaction_tag;
@@ -34,7 +34,7 @@ use tokio::{
 };
 use tokio_util::{bytes::Bytes, codec::Framed};
 use uuid::Uuid;
-use webrtc_formats::rfc4571::Rfc4571Framed;
+use webrtc_formats::{rfc4571::Rfc4571Framed, sdp_extension::rfc8830::Msid};
 
 use crate::{
     cert::ServerCertificate,
@@ -43,7 +43,8 @@ use crate::{
     errors::{WebRtcServerError, WebRtcServerResult},
     ice::{IceAgent, IceAgentConfig, IceRole, extract_local_ufrag},
     negotiate::{
-        NegotiateParams, SessionRole, WhepOfferParams, generate_whep_offer, negotiate_sdp,
+        NegotiateParams, SessionRole, WhepMsidConfig, WhepOfferParams, generate_whep_offer,
+        negotiate_sdp,
     },
     obs::{WebRtcServerObs, WebRtcSessionObs},
     session::{IncomingPacket, SessionCommand, SessionNotify, StreamHandle, WebRtcSession},
@@ -386,6 +387,7 @@ impl WebRtcServer {
             ice_mode: self.config.ice_mode,
             has_video: true,
             has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
         })?;
         ice.set_remote_credentials(
             negotiated.remote_ufrag.clone(),
@@ -393,6 +395,28 @@ impl WebRtcServer {
         );
 
         let session_id = Uuid::new_v4().to_string();
+        let track_ids = StreamTrackIds {
+            video_msids: negotiated
+                .video
+                .as_ref()
+                .map(|t| {
+                    t.msids
+                        .iter()
+                        .map(|m| (m.id.clone(), m.appdata.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            audio_msids: negotiated
+                .audio
+                .as_ref()
+                .map(|t| {
+                    t.msids
+                        .iter()
+                        .map(|m| (m.id.clone(), m.appdata.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
 
         let (res_tx, res_rx) = oneshot::channel();
         self.stream_center_tx
@@ -400,6 +424,7 @@ impl WebRtcServer {
                 protocol: PublishProtocol::WebRTC,
                 stream_id: stream_id.clone(),
                 endpoint: EndpointInfo::new(Some(session_id.clone()), None),
+                track_ids,
                 context: req.query_params,
                 result_sender: res_tx,
             })
@@ -537,6 +562,22 @@ impl WebRtcServer {
             (desc.has_video, desc.has_audio)
         };
 
+        let whep_msid = WhepMsidConfig {
+            default_stream_id: Some(format!("{}-{}", stream_id.app, stream_id.stream_name)),
+            video_msids: desc
+                .track_ids
+                .video_msids
+                .into_iter()
+                .map(|(id, appdata)| Msid::new(id, appdata))
+                .collect(),
+            audio_msids: desc
+                .track_ids
+                .audio_msids
+                .into_iter()
+                .map(|(id, appdata)| Msid::new(id, appdata))
+                .collect(),
+        };
+
         let negotiated = match req.offer_sdp.as_deref() {
             Some(offer_sdp) => negotiate_sdp(NegotiateParams {
                 role: SessionRole::WhepPlay,
@@ -550,6 +591,7 @@ impl WebRtcServer {
                 ice_mode: self.config.ice_mode,
                 has_video,
                 has_audio,
+                whep_msid,
             })?,
             None => generate_whep_offer(WhepOfferParams {
                 local_ufrag: ice.local_ufrag(),
@@ -561,6 +603,7 @@ impl WebRtcServer {
                 ice_mode: self.config.ice_mode,
                 has_video,
                 has_audio,
+                whep_msid,
             })?,
         };
 

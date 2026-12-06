@@ -7,6 +7,8 @@ use sdp_formats::{
     errors::SDPError,
 };
 
+use super::rfc8830::Msid;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ssrc {
     pub id: u32,
@@ -29,6 +31,22 @@ impl Ssrc {
             attribute: "msid".to_owned(),
             value: Some(format!("{} {}", stream_id, track_id)),
         }
+    }
+
+    pub fn msid_id_only(id: u32, stream_id: &str) -> Self {
+        Self {
+            id,
+            attribute: "msid".to_owned(),
+            value: Some(stream_id.to_owned()),
+        }
+    }
+
+    /// Parse `a=ssrc:<id> msid:<stream_id>[ <track_id>]` into an RFC 8830 [`Msid`].
+    pub fn parse_msid(&self) -> Option<Msid> {
+        if !self.attribute.eq_ignore_ascii_case("msid") {
+            return None;
+        }
+        self.value.as_deref()?.parse().ok()
     }
 }
 
