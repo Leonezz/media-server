@@ -153,6 +153,13 @@ impl HttpServer {
                     .patch(routes::whip::patch_resource)
                     .options(routes::whip::cors_preflight),
             )
+            .route(
+                "/webrtc/v1/resource/{session_id}/layer",
+                post(routes::whep::select_layer)
+                    .patch(routes::whep::select_layer)
+                    .delete(routes::whep::reset_layer)
+                    .options(routes::whip::cors_preflight),
+            )
             .route("/webrtc/v1/{*path}", options(routes::whip::cors_preflight))
             .layer(axum::middleware::from_fn(trace_signaling_http_requests))
             .with_state(context)

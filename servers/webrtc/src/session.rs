@@ -35,11 +35,13 @@ use rtp_session::{
     twcc::TwccReceiver,
 };
 use server_utils::contracts::webrtc::{
-    IceMode, WebRtcPatchPayload, WebRtcPatchSessionResponse, WebRtcSignalingError,
+    IceMode, WebRtcPatchPayload, WebRtcPatchSessionResponse, WebRtcSelectLayerResponse,
+    WebRtcSignalingError,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::{
     control::StreamControl,
+    errors::StreamCenterError,
     events::{PublishResponse, StreamCenterEvent, SubscribeResponse},
     gop::MediaFrame,
     stream_source::StreamIdentifier,
@@ -62,7 +64,7 @@ use crate::{
     errors::{WebRtcServerError, WebRtcServerResult},
     ice::{IceAgent, IceEvent, IcePoll, SelectedPair},
     negotiate::{NegotiatedSession, SessionRole, apply_whep_answer},
-    obs::WebRtcSessionObs,
+    obs::{SimulcastLayerSample, WebRtcSessionObs},
     srtp::SrtpContextPair,
     transport::{BoundUdpSockets, PeerTransport, TransportId},
 };
@@ -89,6 +91,10 @@ pub enum SessionCommand {
         if_match: Option<String>,
         payload: WebRtcPatchPayload,
         responder: oneshot::Sender<Result<WebRtcPatchSessionResponse, WebRtcSignalingError>>,
+    },
+    SelectLayer {
+        encoding_id: Option<String>,
+        responder: oneshot::Sender<Result<WebRtcSelectLayerResponse, WebRtcSignalingError>>,
     },
     Close,
 }
@@ -121,6 +127,57 @@ pub enum StreamHandle {
     Subscribe(SubscribeResponse),
 }
 
+struct InboundVideoLayer {
+    /// `None` for single-layer WHIP streams; `Some(rid)` for Simulcast streams.
+    layer_id: Option<String>,
+    rid: String,
+    paused: bool,
+    local_rx_ssrc: u32,
+    primary_ssrc: Option<u32>,
+    rtx_ssrc: Option<u32>,
+    pkt_sequencer: RtpTrivialSequencer,
+    gap_watchdog: SequencerGapWatchdog,
+    h264_sequencer: RtpH264Sequencer,
+    /// `(rtp_timestamp_base, epoch_offset_ns)` anchored to `session_media_epoch`.
+    ts_anchor: Option<(u32, u64)>,
+    last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+impl InboundVideoLayer {
+    fn new(
+        layer_id: Option<String>,
+        rid: String,
+        paused: bool,
+        local_rx_ssrc: u32,
+        primary_ssrc: Option<u32>,
+        rtx_ssrc: Option<u32>,
+        (width, height): (Option<u32>, Option<u32>),
+    ) -> Self {
+        Self {
+            layer_id,
+            rid,
+            paused,
+            local_rx_ssrc,
+            primary_ssrc,
+            rtx_ssrc,
+            pkt_sequencer: RtpTrivialSequencer::new_realtime(128),
+            gap_watchdog: SequencerGapWatchdog::new(Duration::from_millis(200)),
+            h264_sequencer: RtpH264Sequencer::new(
+                PacketizationMode::NonInterleaved,
+                Default::default(),
+                None,
+                None,
+            ),
+            ts_anchor: None,
+            last_sps_pps: None,
+            width,
+            height,
+        }
+    }
+}
+
 pub struct WebRtcSession {
     session_id: String,
     stream_id: StreamIdentifier,
@@ -146,18 +203,20 @@ pub struct WebRtcSession {
     mux_engine: RtpMuxedEngine,
     twcc_receiver: TwccReceiver,
     outbound_twcc_seq: u16,
-    video_pkt_sequencer: RtpTrivialSequencer,
-    video_gap_watchdog: SequencerGapWatchdog,
-    video_sequencer: RtpH264Sequencer,
+    video_layers: Vec<InboundVideoLayer>,
     audio_sequencer: RtpOpusSequencer,
-    video_ts_base: Option<u32>,
-    audio_ts_base: Option<u32>,
+    session_media_epoch: Option<Instant>,
+    audio_ts_anchor: Option<(u32, u64)>,
     remote_video_ssrc: Option<u32>,
     remote_audio_ssrc: Option<u32>,
     initial_remb_sent: bool,
-    last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
     video_packetizer: Option<RtpH264PacketPacketizer>,
     audio_packetizer: Option<RtpOpusPacketizer>,
+    whep_available_layers: Vec<String>,
+    whep_active_layer: Option<String>,
+    whep_target_layer: Option<String>,
+    whep_layer_switches: u64,
+    last_whep_video_ts_ms: Option<u64>,
     srtp_ready_notified: bool,
     dtls_fingerprint_verified: bool,
     closed: bool,
@@ -194,6 +253,7 @@ impl WebRtcSession {
         let mut mux_engine = RtpMuxedEngine::new();
         let mut video_packetizer = None;
         let mut audio_packetizer = None;
+        let mut video_layers = Vec::new();
         let remote_video_ssrc = negotiated.video.as_ref().and_then(|v| v.remote_ssrc);
         let remote_audio_ssrc = negotiated.audio.as_ref().and_then(|a| a.remote_ssrc);
 
@@ -201,12 +261,57 @@ impl WebRtcSession {
             mux_engine.add_track(v.ssrc, 90_000, 2_000_000, Some("yams-video".into()), 512);
             mux_engine.set_track_codec(v.ssrc, v.payload_type, "H264");
             if role == SessionRole::WhipPublish {
-                if let Some(rem_v) = v.remote_ssrc {
-                    mux_engine.add_track(rem_v, 90_000, 2_000_000, None, 256);
-                    mux_engine.set_track_codec(rem_v, v.payload_type, "H264");
-                }
-                if let Some(rtx) = v.rtx {
-                    mux_engine.configure_inbound_rtx(v.ssrc, rtx.payload_type, rtx.remote_ssrc);
+                if v.simulcast_layers.is_empty() {
+                    if let Some(rem_v) = v.remote_ssrc {
+                        mux_engine.add_track(rem_v, 90_000, 2_000_000, None, 256);
+                        mux_engine.set_track_codec(rem_v, v.payload_type, "H264");
+                    }
+                    if let Some(rtx) = v.rtx {
+                        mux_engine.configure_inbound_rtx(v.ssrc, rtx.payload_type, rtx.remote_ssrc);
+                    }
+                    video_layers.push(InboundVideoLayer::new(
+                        None,
+                        "main".to_owned(),
+                        false,
+                        v.ssrc,
+                        v.remote_ssrc,
+                        v.rtx.and_then(|r| r.remote_ssrc),
+                        (None, None),
+                    ));
+                } else {
+                    for (idx, sim_layer) in v.simulcast_layers.iter().enumerate() {
+                        let local_rx_ssrc = v.ssrc.wrapping_add((idx as u32) * 2);
+                        if idx > 0 {
+                            mux_engine.add_track(
+                                local_rx_ssrc,
+                                90_000,
+                                2_000_000,
+                                Some(format!("yams-video-{}", sim_layer.rid)),
+                                256,
+                            );
+                            mux_engine.set_track_codec(local_rx_ssrc, v.payload_type, "H264");
+                        }
+                        if let Some(rem_v) = sim_layer.ssrc {
+                            mux_engine.add_track(rem_v, 90_000, 2_000_000, None, 256);
+                            mux_engine.set_track_codec(rem_v, v.payload_type, "H264");
+                        }
+                        if let Some(rtx) = v.rtx {
+                            mux_engine.configure_inbound_rtx(
+                                local_rx_ssrc,
+                                rtx.payload_type,
+                                sim_layer.rtx_ssrc,
+                            );
+                        }
+                        video_layers.push(InboundVideoLayer::new(
+                            Some(sim_layer.rid.clone()),
+                            sim_layer.rid.clone(),
+                            sim_layer.paused,
+                            local_rx_ssrc,
+                            sim_layer.ssrc,
+                            sim_layer.rtx_ssrc,
+                            (sim_layer.max_width, sim_layer.max_height),
+                        ));
+                    }
                 }
             } else if role == SessionRole::WhepPlay {
                 if let Some(rtx) = v.rtx {
@@ -266,6 +371,22 @@ impl WebRtcSession {
             });
         }
 
+        let (whep_available_layers, whep_initial_target) = match &stream_handle {
+            StreamHandle::Subscribe(sub) => {
+                (sub.available_layers.clone(), sub.selected_layer.clone())
+            }
+            StreamHandle::Publish(_) => (Vec::new(), None),
+        };
+        if role == SessionRole::WhepPlay && !whep_available_layers.is_empty() {
+            obs.on_whep_layer_state(
+                whep_available_layers.clone(),
+                None,
+                whep_initial_target.clone(),
+                0,
+                false,
+            );
+        }
+
         Ok(Self {
             session_id,
             stream_id,
@@ -287,23 +408,20 @@ impl WebRtcSession {
             mux_engine,
             twcc_receiver: TwccReceiver::new(),
             outbound_twcc_seq: 0,
-            video_pkt_sequencer: RtpTrivialSequencer::new_realtime(128),
-            video_gap_watchdog: SequencerGapWatchdog::new(Duration::from_millis(200)),
-            video_sequencer: RtpH264Sequencer::new(
-                PacketizationMode::NonInterleaved,
-                Default::default(),
-                None,
-                None,
-            ),
+            video_layers,
             audio_sequencer: RtpOpusSequencer::new(256, 1),
-            video_ts_base: None,
-            audio_ts_base: None,
+            session_media_epoch: None,
+            audio_ts_anchor: None,
             remote_video_ssrc,
             remote_audio_ssrc,
             initial_remb_sent: false,
-            last_sps_pps: None,
             video_packetizer,
             audio_packetizer,
+            whep_available_layers,
+            whep_active_layer: None,
+            whep_target_layer: whep_initial_target,
+            whep_layer_switches: 0,
+            last_whep_video_ts_ms: None,
             srtp_ready_notified: false,
             dtls_fingerprint_verified: false,
             closed: false,
@@ -350,6 +468,10 @@ impl WebRtcSession {
                             let res = self.handle_patch(if_match, payload).await;
                             let _ = responder.send(res);
                         }
+                        Some(SessionCommand::SelectLayer { encoding_id, responder }) => {
+                            let res = self.handle_select_layer(encoding_id).await;
+                            let _ = responder.send(res);
+                        }
                         Some(SessionCommand::Close) => {
                             self.obs.close_reason = "client_delete";
                             break;
@@ -376,12 +498,20 @@ impl WebRtcSession {
                 stream_ev = recv_stream_event(&mut self.stream_handle) => {
                     match stream_ev {
                         StreamLoopEvent::PublishControl(Some(StreamControl::RequestKeyFrame)) => {
-                            if let Err(err) = self.send_pli_to_publisher().await {
+                            if let Err(err) = self.send_pli_to_publisher(None).await {
                                 tracing::debug!(session_id = %self.session_id, "send PLI failed: {}", err);
+                            }
+                        }
+                        StreamLoopEvent::PublishControl(Some(StreamControl::RequestLayerKeyFrame { layer_id })) => {
+                            if let Err(err) = self.send_pli_to_publisher(Some(&layer_id)).await {
+                                tracing::debug!(session_id = %self.session_id, "send layer PLI failed: {}", err);
                             }
                         }
                         StreamLoopEvent::PublishControl(_) => {}
                         StreamLoopEvent::SubscribeFrame(Some(media_frame)) => {
+                            if let Some(rid) = media_frame.video_layer() {
+                                self.update_whep_active_layer(rid);
+                            }
                             if matches!(media_frame, MediaFrame::VideoConfig { .. }) {
                                 if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(media_frame)
                                     && let Some(ref mut pkt) = self.video_packetizer
@@ -978,19 +1108,30 @@ impl WebRtcSession {
         }
 
         if self.role == SessionRole::WhipPublish {
-            self.maybe_send_video_nack(now).await?;
-            let timed_out_pkts = self
-                .video_gap_watchdog
-                .observe_and_poll(now, &mut self.video_pkt_sequencer);
-            if !timed_out_pkts.is_empty() {
-                self.feed_video_sequencer(timed_out_pkts);
+            self.maybe_send_all_video_nacks(now).await?;
+            let layer_cnt = self.video_layers.len();
+            for idx in 0..layer_cnt {
+                let timed_out_pkts = {
+                    let layer = &mut self.video_layers[idx];
+                    layer
+                        .gap_watchdog
+                        .observe_and_poll(now, &mut layer.pkt_sequencer)
+                };
+                if !timed_out_pkts.is_empty() {
+                    self.feed_layer_sequencer(now, idx, timed_out_pkts);
+                }
             }
         }
 
         if self.role == SessionRole::WhipPublish
             && self.srtp.is_some()
             && self.negotiated.transport_cc
-            && let Some(media_ssrc) = self.remote_video_ssrc.or(self.remote_audio_ssrc)
+            && let Some(media_ssrc) = self
+                .video_layers
+                .iter()
+                .find_map(|l| l.primary_ssrc)
+                .or(self.remote_video_ssrc)
+                .or(self.remote_audio_ssrc)
         {
             let sender_ssrc = self
                 .negotiated
@@ -1015,40 +1156,87 @@ impl WebRtcSession {
             self.send_periodic_rtcp_reports().await?;
         }
 
+        self.refresh_obs_tracks();
+        Ok(())
+    }
+
+    fn build_simulcast_obs_samples(&self) -> Vec<SimulcastLayerSample> {
+        if self.video_layers.iter().all(|l| l.layer_id.is_none()) {
+            return Vec::new();
+        }
+        self.video_layers
+            .iter()
+            .map(|l| SimulcastLayerSample {
+                rid: l.rid.clone(),
+                paused: l.paused,
+                local_rx_ssrc: l.local_rx_ssrc,
+                remote_ssrc: l.primary_ssrc,
+                remote_rtx_ssrc: l.rtx_ssrc,
+                width: l.width,
+                height: l.height,
+            })
+            .collect()
+    }
+
+    fn refresh_obs_tracks(&self) {
+        let samples = self.build_simulcast_obs_samples();
         self.obs.sample_tracks(
             &self.mux_engine,
             &self.negotiated,
             self.remote_video_ssrc,
             self.remote_audio_ssrc,
+            &samples,
         );
+    }
+
+    async fn maybe_send_all_video_nacks(&mut self, now: Instant) -> WebRtcServerResult<()> {
+        if self.role != SessionRole::WhipPublish || self.srtp.is_none() {
+            return Ok(());
+        }
+        let layer_cnt = self.video_layers.len();
+        for idx in 0..layer_cnt {
+            self.maybe_send_layer_nack(now, idx).await?;
+        }
         Ok(())
     }
 
-    async fn maybe_send_video_nack(&mut self, now: Instant) -> WebRtcServerResult<()> {
-        if self.role == SessionRole::WhipPublish
-            && self.srtp.is_some()
-            && let (Some(media_ssrc), Some(local_v)) =
-                (self.remote_video_ssrc, self.negotiated.video.as_ref())
-        {
-            let (maybe_nack, abandoned) =
-                self.mux_engine.poll_nack_at(local_v.ssrc, media_ssrc, now);
-            if !abandoned.is_empty() {
-                let mut released = self.video_pkt_sequencer.mark_abandoned(&abandoned);
-                released.extend(
-                    self.video_gap_watchdog
-                        .observe_and_poll(now, &mut self.video_pkt_sequencer),
+    async fn maybe_send_layer_nack(
+        &mut self,
+        now: Instant,
+        layer_idx: usize,
+    ) -> WebRtcServerResult<()> {
+        if self.role != SessionRole::WhipPublish || self.srtp.is_none() {
+            return Ok(());
+        }
+        let Some((local_rx_ssrc, media_ssrc)) = self
+            .video_layers
+            .get(layer_idx)
+            .and_then(|l| l.primary_ssrc.map(|ms| (l.local_rx_ssrc, ms)))
+        else {
+            return Ok(());
+        };
+        let (maybe_nack, abandoned) = self.mux_engine.poll_nack_at(local_rx_ssrc, media_ssrc, now);
+        if !abandoned.is_empty() {
+            let released = {
+                let layer = &mut self.video_layers[layer_idx];
+                let mut out = layer.pkt_sequencer.mark_abandoned(&abandoned);
+                out.extend(
+                    layer
+                        .gap_watchdog
+                        .observe_and_poll(now, &mut layer.pkt_sequencer),
                 );
-                self.feed_video_sequencer(released);
-            }
-            if let Some(nack) = maybe_nack {
-                self.obs.on_nack_tx();
-                let compound = RtcpCompoundPacket::builder()
-                    .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
-                        nack,
-                    )))
-                    .build()?;
-                self.send_rtcp_compound(&compound).await?;
-            }
+                out
+            };
+            self.feed_layer_sequencer(now, layer_idx, released);
+        }
+        if let Some(nack) = maybe_nack {
+            self.obs.on_nack_tx();
+            let compound = RtcpCompoundPacket::builder()
+                .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
+                    nack,
+                )))
+                .build()?;
+            self.send_rtcp_compound(&compound).await?;
         }
         Ok(())
     }
@@ -1057,21 +1245,41 @@ impl WebRtcSession {
         let now = SystemTime::now();
         match self.role {
             SessionRole::WhipPublish => {
-                if let Some(ref local_v) = self.negotiated.video {
+                if let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
+                    let active_media_ssrcs: Vec<u32> = self
+                        .video_layers
+                        .iter()
+                        .filter_map(|l| l.primary_ssrc)
+                        .collect();
                     let mut extra = Vec::new();
-                    if let Some(media_ssrc) = self.remote_video_ssrc {
+                    if !active_media_ssrcs.is_empty() {
                         let remb = RtpMuxedEngine::build_remb(
-                            local_v.ssrc,
+                            local_v_ssrc,
                             DEFAULT_WHIP_REMB_BITRATE_BPS,
-                            vec![media_ssrc],
+                            active_media_ssrcs,
                         );
                         extra.push(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(remb)));
                     }
                     if let Some(compound) =
                         self.mux_engine
-                            .build_rtcp_report(local_v.ssrc, now, extra)?
+                            .build_rtcp_report(local_v_ssrc, now, extra)?
                     {
                         self.send_rtcp_compound(&compound).await?;
+                    }
+                    let extra_rx_ssrcs: Vec<u32> = self
+                        .video_layers
+                        .iter()
+                        .skip(1)
+                        .filter(|l| l.primary_ssrc.is_some())
+                        .map(|l| l.local_rx_ssrc)
+                        .collect();
+                    for rx_ssrc in extra_rx_ssrcs {
+                        if let Some(compound) =
+                            self.mux_engine
+                                .build_rtcp_report(rx_ssrc, now, Vec::new())?
+                        {
+                            self.send_rtcp_compound(&compound).await?;
+                        }
                     }
                 }
                 if let Some(ref local_a) = self.negotiated.audio
@@ -1142,12 +1350,7 @@ impl WebRtcSession {
             MuxedPacketOutput::Rtp(rtp_pkt) => {
                 if self.role == SessionRole::WhipPublish {
                     self.handle_incoming_whip_rtp(rtp_pkt).await;
-                    self.obs.sample_tracks(
-                        &self.mux_engine,
-                        &self.negotiated,
-                        self.remote_video_ssrc,
-                        self.remote_audio_ssrc,
-                    );
+                    self.refresh_obs_tracks();
                 }
             }
             MuxedPacketOutput::Rtcp {
@@ -1156,25 +1359,113 @@ impl WebRtcSession {
                 for ev in feedback_events {
                     self.handle_rtcp_feedback(ev).await?;
                 }
-                self.obs.sample_tracks(
-                    &self.mux_engine,
-                    &self.negotiated,
-                    self.remote_video_ssrc,
-                    self.remote_audio_ssrc,
-                );
+                self.refresh_obs_tracks();
             }
             MuxedPacketOutput::Incomplete => {}
         }
         Ok(())
     }
 
+    fn resolve_rtx_layer_index(
+        &mut self,
+        ssrc: u32,
+        repaired_rid: Option<&str>,
+        rtx_pt: u8,
+    ) -> Option<usize> {
+        if let Some(idx) = self
+            .video_layers
+            .iter()
+            .position(|l| l.rtx_ssrc == Some(ssrc))
+        {
+            return Some(idx);
+        }
+        if let Some(rid) = repaired_rid
+            && let Some(idx) = self.video_layers.iter().position(|l| l.rid == rid)
+        {
+            let local_rx_ssrc = self.video_layers[idx].local_rx_ssrc;
+            self.video_layers[idx].rtx_ssrc = Some(ssrc);
+            self.mux_engine
+                .configure_inbound_rtx(local_rx_ssrc, rtx_pt, Some(ssrc));
+            return Some(idx);
+        }
+        if self.video_layers.len() == 1 && self.video_layers[0].layer_id.is_none() {
+            let local_rx_ssrc = self.video_layers[0].local_rx_ssrc;
+            self.video_layers[0].rtx_ssrc = Some(ssrc);
+            self.mux_engine
+                .configure_inbound_rtx(local_rx_ssrc, rtx_pt, Some(ssrc));
+            return Some(0);
+        }
+        None
+    }
+
+    fn resolve_primary_layer_index(&mut self, ssrc: u32, rid_ext: Option<&str>) -> Option<usize> {
+        if let Some(idx) = self
+            .video_layers
+            .iter()
+            .position(|l| l.primary_ssrc == Some(ssrc))
+        {
+            return Some(idx);
+        }
+        if let Some(rid) = rid_ext {
+            if let Some(idx) = self.video_layers.iter().position(|l| l.rid == rid) {
+                self.video_layers[idx].primary_ssrc = Some(ssrc);
+                self.video_layers[idx].paused = false;
+                return Some(idx);
+            }
+            if let Some(ref v) = self.negotiated.video {
+                let new_idx = self.video_layers.len();
+                let local_rx_ssrc = v.ssrc.wrapping_add((new_idx as u32) * 2);
+                self.mux_engine.add_track(
+                    local_rx_ssrc,
+                    90_000,
+                    2_000_000,
+                    Some(format!("yams-video-{}", rid)),
+                    256,
+                );
+                self.mux_engine
+                    .set_track_codec(local_rx_ssrc, v.payload_type, "H264");
+                if let Some(rtx) = v.rtx {
+                    self.mux_engine
+                        .configure_inbound_rtx(local_rx_ssrc, rtx.payload_type, None);
+                }
+                self.video_layers.push(InboundVideoLayer::new(
+                    Some(rid.to_owned()),
+                    rid.to_owned(),
+                    false,
+                    local_rx_ssrc,
+                    Some(ssrc),
+                    None,
+                    (None, None),
+                ));
+                return Some(new_idx);
+            }
+        }
+        if self.video_layers.len() == 1 && self.video_layers[0].layer_id.is_none() {
+            self.video_layers[0].primary_ssrc = Some(ssrc);
+            return Some(0);
+        }
+        let unbound_active: Vec<usize> = self
+            .video_layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (l.primary_ssrc.is_none() && !l.paused).then_some(i))
+            .collect();
+        if unbound_active.len() == 1 {
+            let idx = unbound_active[0];
+            self.video_layers[idx].primary_ssrc = Some(ssrc);
+            return Some(idx);
+        }
+        None
+    }
+
     async fn handle_incoming_whip_rtp(&mut self, pkt: RtpTrivialPacket) {
+        let now_inst = Instant::now();
         if let Some(twcc_id) = self.negotiated.extmap.transport_wide_cc
             && let Some(payload) = pkt.header.get_extension_payload(twcc_id)
             && let Some(twcc_seq) = decode_transport_wide_cc(&payload)
         {
             self.obs.on_twcc_pkt_rx();
-            self.twcc_receiver.on_packet(twcc_seq, Instant::now());
+            self.twcc_receiver.on_packet(twcc_seq, now_inst);
         }
 
         let header_mid = self
@@ -1183,40 +1474,72 @@ impl WebRtcSession {
             .mid
             .and_then(|mid_id| pkt.header.get_extension_payload(mid_id))
             .and_then(|bytes| std::str::from_utf8(&bytes).ok().map(str::to_owned));
+        let header_rid = self
+            .negotiated
+            .extmap
+            .rtp_stream_id
+            .and_then(|id| pkt.header.get_extension_payload(id))
+            .and_then(|bytes| {
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(|s| s.trim_end_matches('\0').to_owned())
+            })
+            .filter(|s| !s.is_empty());
+        let header_repaired_rid = self
+            .negotiated
+            .extmap
+            .repaired_rtp_stream_id
+            .and_then(|id| pkt.header.get_extension_payload(id))
+            .and_then(|bytes| {
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(|s| s.trim_end_matches('\0').to_owned())
+            })
+            .filter(|s| !s.is_empty());
 
         let pt = pkt.header.payload_type;
         let ssrc = pkt.header.ssrc;
         let ts = pkt.header.timestamp;
 
         // 1. Check RFC 4588 video RTX stream BEFORE `mid` primary video demux so RTX packets
-        // (and BWE pure-padding probes on `rtx_ssrc`) never pollute `remote_video_ssrc` or H.264 NAL assembly.
-        if let Some((local_v_ssrc, video_pt, rtx)) = self
+        // (and BWE pure-padding probes on `rtx_ssrc`) never pollute primary SSRCs or H.264 NAL assembly.
+        if let Some((video_pt, rtx)) = self
             .negotiated
             .video
             .as_ref()
-            .and_then(|v| v.rtx.map(|r| (v.ssrc, v.payload_type, r)))
-            && (pt == rtx.payload_type || rtx.remote_ssrc == Some(ssrc))
+            .and_then(|v| v.rtx.map(|r| (v.payload_type, r)))
+            && (pt == rtx.payload_type
+                || header_repaired_rid.is_some()
+                || self.video_layers.iter().any(|l| l.rtx_ssrc == Some(ssrc)))
         {
-            match self.mux_engine.process_inbound_rtx(
-                local_v_ssrc,
-                self.remote_video_ssrc,
-                video_pt,
-                &pkt,
-                SystemTime::now(),
-            ) {
-                InboundRtxResult::PaddingProbe => {
-                    self.obs.on_rtx_rx(true);
-                }
-                InboundRtxResult::Malformed => {}
-                InboundRtxResult::Recovered {
-                    packet: recovered_pkt,
-                    ..
-                } => {
-                    self.obs.on_rtx_rx(false);
-                    let _ = self
-                        .video_ts_base
-                        .get_or_insert(recovered_pkt.header.timestamp);
-                    self.push_video_rtp_packet(Instant::now(), recovered_pkt);
+            if let Some(layer_idx) =
+                self.resolve_rtx_layer_index(ssrc, header_repaired_rid.as_deref(), rtx.payload_type)
+            {
+                let local_rx_ssrc = self.video_layers[layer_idx].local_rx_ssrc;
+                let primary_ssrc = self.video_layers[layer_idx].primary_ssrc;
+                match self.mux_engine.process_inbound_rtx(
+                    local_rx_ssrc,
+                    primary_ssrc,
+                    video_pt,
+                    &pkt,
+                    SystemTime::now(),
+                ) {
+                    InboundRtxResult::PaddingProbe => {
+                        self.obs.on_rtx_rx(true);
+                    }
+                    InboundRtxResult::Malformed => {}
+                    InboundRtxResult::Recovered {
+                        packet: recovered_pkt,
+                        ..
+                    } => {
+                        self.obs.on_rtx_rx(false);
+                        self.ensure_layer_ts_anchor(
+                            now_inst,
+                            layer_idx,
+                            recovered_pkt.header.timestamp,
+                        );
+                        self.push_layer_rtp_packet(now_inst, layer_idx, recovered_pkt);
+                    }
                 }
             }
             return;
@@ -1231,11 +1554,17 @@ impl WebRtcSession {
             });
 
         if is_video && let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
-            let now_inst = Instant::now();
-            self.mux_engine
-                .record_remote_rtp_for_receiver(local_v_ssrc, &pkt, SystemTime::now());
-            if self.remote_video_ssrc != Some(ssrc) {
+            let Some(layer_idx) = self.resolve_primary_layer_index(ssrc, header_rid.as_deref())
+            else {
+                return;
+            };
+            let local_rx_ssrc = self.video_layers[layer_idx].local_rx_ssrc;
+            if self.remote_video_ssrc.is_none() || layer_idx == 0 {
                 self.remote_video_ssrc = Some(ssrc);
+            }
+            self.mux_engine
+                .record_remote_rtp_for_receiver(local_rx_ssrc, &pkt, SystemTime::now());
+            if !self.mux_engine.has_track(ssrc) {
                 self.mux_engine
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
                 self.mux_engine.set_track_codec(ssrc, pt, "H264");
@@ -1252,10 +1581,15 @@ impl WebRtcSession {
                 self.initial_remb_sent = true;
                 self.mux_engine
                     .record_remb_sent(local_v_ssrc, DEFAULT_WHIP_REMB_BITRATE_BPS);
+                let active_ssrcs: Vec<u32> = self
+                    .video_layers
+                    .iter()
+                    .filter_map(|l| l.primary_ssrc)
+                    .collect();
                 let remb = RtpMuxedEngine::build_remb(
                     local_v_ssrc,
                     DEFAULT_WHIP_REMB_BITRATE_BPS,
-                    vec![ssrc],
+                    active_ssrcs,
                 );
                 if let Ok(compound) = RtcpCompoundPacket::builder()
                     .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(remb)))
@@ -1264,11 +1598,11 @@ impl WebRtcSession {
                     let _ = self.send_rtcp_compound(&compound).await;
                 }
             }
-            let _ = self.video_ts_base.get_or_insert(ts);
+            self.ensure_layer_ts_anchor(now_inst, layer_idx, ts);
             if self.mux_engine.has_pending_loss(ssrc) {
-                let _ = self.maybe_send_video_nack(now_inst).await;
+                let _ = self.maybe_send_layer_nack(now_inst, layer_idx).await;
             }
-            self.push_video_rtp_packet(now_inst, pkt);
+            self.push_layer_rtp_packet(now_inst, layer_idx, pkt);
         } else if is_audio
             && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
         {
@@ -1277,14 +1611,24 @@ impl WebRtcSession {
             }
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, SystemTime::now());
-            let base = *self.audio_ts_base.get_or_insert(ts);
+            let epoch = *self.session_media_epoch.get_or_insert(now_inst);
+            let (base, anchor_offset_ns) = *self.audio_ts_anchor.get_or_insert_with(|| {
+                (
+                    ts,
+                    now_inst.saturating_duration_since(epoch).as_nanos() as u64,
+                )
+            });
             if let Ok(()) = self.audio_sequencer.enqueue(pkt) {
                 for item in self.audio_sequencer.try_dump() {
-                    let frame = rtp_adapter::rtp_buffer_item_to_media_frame(
+                    let mut frame = rtp_adapter::rtp_buffer_item_to_media_frame(
                         item,
                         base,
                         OPUS_RTP_CLOCK_RATE,
                     );
+                    if anchor_offset_ns > 0 {
+                        let shifted = frame.get_presentation_timestamp_ns() + anchor_offset_ns;
+                        frame.set_presentation_timestamp_ns(shifted);
+                    }
                     if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
                         let _ = pub_resp.frame_sender.try_send(frame);
                     }
@@ -1293,40 +1637,89 @@ impl WebRtcSession {
         }
     }
 
-    fn push_video_rtp_packet(&mut self, now: Instant, pkt: RtpTrivialPacket) {
-        let _ = self.video_pkt_sequencer.enqueue(pkt);
-        let mut ordered = self.video_pkt_sequencer.try_dump();
-        ordered.extend(
-            self.video_gap_watchdog
-                .observe_and_poll(now, &mut self.video_pkt_sequencer),
-        );
-        self.feed_video_sequencer(ordered);
+    fn ensure_layer_ts_anchor(
+        &mut self,
+        now: Instant,
+        layer_idx: usize,
+        rtp_ts: u32,
+    ) -> (u32, u64) {
+        let epoch = *self.session_media_epoch.get_or_insert(now);
+        let offset_ns = now.saturating_duration_since(epoch).as_nanos() as u64;
+        *self.video_layers[layer_idx]
+            .ts_anchor
+            .get_or_insert((rtp_ts, offset_ns))
     }
 
-    fn feed_video_sequencer(&mut self, packets: Vec<RtpTrivialPacket>) {
+    fn push_layer_rtp_packet(&mut self, now: Instant, layer_idx: usize, pkt: RtpTrivialPacket) {
+        let ordered = {
+            let layer = &mut self.video_layers[layer_idx];
+            let _ = layer.pkt_sequencer.enqueue(pkt);
+            let mut out = layer.pkt_sequencer.try_dump();
+            out.extend(
+                layer
+                    .gap_watchdog
+                    .observe_and_poll(now, &mut layer.pkt_sequencer),
+            );
+            out
+        };
+        self.feed_layer_sequencer(now, layer_idx, ordered);
+    }
+
+    fn feed_layer_sequencer(
+        &mut self,
+        now: Instant,
+        layer_idx: usize,
+        packets: Vec<RtpTrivialPacket>,
+    ) {
         for pkt in packets {
-            let base = *self.video_ts_base.get_or_insert(pkt.header.timestamp);
-            if let Ok(()) = self.video_sequencer.enqueue(pkt) {
-                for item in self.video_sequencer.try_dump() {
-                    if let Some((sps_bytes, pps_bytes, config_frame)) =
-                        rtp_adapter::extract_h264_video_config(&item)
+            let (base, anchor_offset_ns) =
+                self.ensure_layer_ts_anchor(now, layer_idx, pkt.header.timestamp);
+            let layer_tag = self.video_layers[layer_idx].layer_id.clone();
+            let items = {
+                let layer = &mut self.video_layers[layer_idx];
+                if layer.h264_sequencer.enqueue(pkt).is_ok() {
+                    layer.h264_sequencer.try_dump()
+                } else {
+                    Vec::new()
+                }
+            };
+            for item in items {
+                if let Some((sps_bytes, pps_bytes, config_frame)) =
+                    rtp_adapter::extract_h264_video_config(&item)
+                {
+                    if let MediaFrame::VideoConfig { ref config, .. } = config_frame
+                        && let Some((w, h)) = config.dimensions()
                     {
-                        let changed = self.last_sps_pps.as_ref().is_none_or(|(s, p)| {
+                        self.video_layers[layer_idx].width = Some(w);
+                        self.video_layers[layer_idx].height = Some(h);
+                    }
+                    let changed = self.video_layers[layer_idx]
+                        .last_sps_pps
+                        .as_ref()
+                        .is_none_or(|(s, p)| {
                             s.as_slice() != sps_bytes.as_slice()
                                 || p.as_slice() != pps_bytes.as_slice()
                         });
-                        if changed {
-                            self.last_sps_pps = Some((sps_bytes, pps_bytes));
-                            self.obs.on_sps_pps_updated();
-                            if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
-                                let _ = pub_resp.frame_sender.try_send(config_frame);
-                            }
+                    if changed {
+                        self.video_layers[layer_idx].last_sps_pps = Some((sps_bytes, pps_bytes));
+                        self.obs.on_sps_pps_updated();
+                        if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
+                            let _ = pub_resp
+                                .frame_sender
+                                .try_send(config_frame.with_video_layer(layer_tag.clone()));
                         }
                     }
-                    let frame = rtp_adapter::rtp_buffer_item_to_media_frame(item, base, 90_000);
-                    if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
-                        let _ = pub_resp.frame_sender.try_send(frame);
-                    }
+                }
+                let mut frame = rtp_adapter::rtp_buffer_item_to_media_frame(item, base, 90_000)
+                    .with_video_layer(layer_tag.clone());
+                if anchor_offset_ns > 0 {
+                    let shifted_pts = frame.get_presentation_timestamp_ns() + anchor_offset_ns;
+                    let shifted_dts = frame.get_decode_timestamp_ns() + anchor_offset_ns;
+                    frame.set_presentation_timestamp_ns(shifted_pts);
+                    frame.set_decode_timestamp_ns(shifted_dts);
+                }
+                if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
+                    let _ = pub_resp.frame_sender.try_send(frame);
                 }
             }
         }
@@ -1371,21 +1764,105 @@ impl WebRtcSession {
         Ok(())
     }
 
-    async fn send_pli_to_publisher(&mut self) -> WebRtcServerResult<()> {
+    async fn send_pli_to_publisher(
+        &mut self,
+        target_layer: Option<&str>,
+    ) -> WebRtcServerResult<()> {
         if self.srtp.is_none() {
             return Ok(());
         }
-        let Some(media_ssrc) = self.remote_video_ssrc else {
-            return Ok(());
+        let targets: Vec<(u32, u32)> = self
+            .video_layers
+            .iter()
+            .filter(|l| target_layer.is_none_or(|rid| l.rid == rid))
+            .filter_map(|l| l.primary_ssrc.map(|ms| (l.local_rx_ssrc, ms)))
+            .collect();
+        for (sender_ssrc, media_ssrc) in targets {
+            self.mux_engine.record_pli_sent(sender_ssrc);
+            self.obs.on_pli_tx(media_ssrc);
+            let pli = RtpMuxedEngine::build_pli(sender_ssrc, media_ssrc);
+            let compound = RtcpCompoundPacket::builder()
+                .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
+                .build()?;
+            self.send_rtcp_compound(&compound).await?;
+        }
+        Ok(())
+    }
+
+    fn update_whep_active_layer(&mut self, rid: &str) {
+        if self.whep_active_layer.as_deref() == Some(rid) {
+            return;
+        }
+        let switched = self.whep_active_layer.is_some();
+        if switched {
+            self.whep_layer_switches += 1;
+        }
+        self.whep_active_layer = Some(rid.to_owned());
+        if !self.whep_available_layers.iter().any(|l| l == rid) {
+            self.whep_available_layers.push(rid.to_owned());
+        }
+        self.obs.on_whep_layer_state(
+            self.whep_available_layers.clone(),
+            self.whep_active_layer.clone(),
+            self.whep_target_layer.clone(),
+            self.whep_layer_switches,
+            switched,
+        );
+    }
+
+    async fn handle_select_layer(
+        &mut self,
+        encoding_id: Option<String>,
+    ) -> Result<WebRtcSelectLayerResponse, WebRtcSignalingError> {
+        let StreamHandle::Subscribe(ref sub) = self.stream_handle else {
+            return Err(WebRtcSignalingError::BadRequest(
+                "layer selection is only supported on WHEP playback sessions".into(),
+            ));
         };
-        let sender_ssrc = self.negotiated.video.as_ref().map(|v| v.ssrc).unwrap_or(1);
-        self.mux_engine.record_pli_sent(sender_ssrc);
-        self.obs.on_pli_tx(media_ssrc);
-        let pli = RtpMuxedEngine::build_pli(sender_ssrc, media_ssrc);
-        let compound = RtcpCompoundPacket::builder()
-            .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
-            .build()?;
-        self.send_rtcp_compound(&compound).await
+        let subscribe_id = sub.subscribe_id;
+        let (tx, rx) = oneshot::channel();
+        self.stream_center_tx
+            .send(StreamCenterEvent::SelectLayer {
+                stream_id: self.stream_id.clone(),
+                subscribe_id,
+                target_layer: encoding_id,
+                result_sender: tx,
+            })
+            .map_err(|_| WebRtcSignalingError::Internal("stream center channel closed".into()))?;
+        let res = rx
+            .await
+            .map_err(|_| WebRtcSignalingError::Internal("stream center dropped response".into()))?
+            .map_err(|err| match err {
+                StreamCenterError::InvalidLayer(l) => {
+                    WebRtcSignalingError::BadRequest(format!("invalid simulcast encodingId: {l}"))
+                }
+                StreamCenterError::StreamNotFound(id) => {
+                    WebRtcSignalingError::NotFound(format!("stream not found: {id}"))
+                }
+                StreamCenterError::SubscriberNotFound(id) => {
+                    WebRtcSignalingError::NotFound(format!("subscriber not found: {id}"))
+                }
+                other => WebRtcSignalingError::Internal(other.to_string()),
+            })?;
+
+        self.whep_available_layers = res.available_layers.clone();
+        if let Some(ref active) = res.active_layer {
+            self.whep_active_layer = Some(active.clone());
+        }
+        self.whep_target_layer = res.target_layer.clone();
+        self.obs.on_whep_layer_state(
+            self.whep_available_layers.clone(),
+            self.whep_active_layer.clone(),
+            self.whep_target_layer.clone(),
+            self.whep_layer_switches,
+            false,
+        );
+        Ok(WebRtcSelectLayerResponse {
+            active_layer: self.whep_active_layer.clone(),
+            target_layer: self.whep_target_layer.clone(),
+            available_layers: self.whep_available_layers.clone(),
+            switch_count: self.whep_layer_switches,
+        })
     }
 
     async fn send_media_frame(&mut self, frame: MediaFrame) -> WebRtcServerResult<()> {
@@ -1393,12 +1870,20 @@ impl WebRtcSession {
         let is_video = frame.is_video() && !frame.is_sequence_header();
         let is_keyframe = frame.is_video_key_frame();
 
-        let ts_ms = match &frame {
+        let mut ts_ms = match &frame {
             MediaFrame::Video { frame_info, .. } => frame_info.timestamp.pts_ms(),
             MediaFrame::Audio { frame_info, .. } => frame_info.timestamp_nano / 1_000_000,
             MediaFrame::VideoConfig { timestamp_nano, .. } => timestamp_nano / 1_000_000,
             _ => return Ok(()),
         };
+        if is_video {
+            if let Some(prev) = self.last_whep_video_ts_ms
+                && ts_ms <= prev
+            {
+                ts_ms = prev + 1;
+            }
+            self.last_whep_video_ts_ms = Some(ts_ms);
+        }
 
         let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(frame) else {
             return Ok(());
@@ -1541,11 +2026,13 @@ impl WebRtcSession {
     }
 
     async fn cleanup(&mut self) {
+        let samples = self.build_simulcast_obs_samples();
         self.obs.close(
             &self.mux_engine,
             &self.negotiated,
             self.remote_video_ssrc,
             self.remote_audio_ssrc,
+            &samples,
         );
 
         match &self.stream_handle {

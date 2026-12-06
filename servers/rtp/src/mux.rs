@@ -174,6 +174,10 @@ impl RtpMuxedEngine {
         );
     }
 
+    pub fn has_track(&self, ssrc: u32) -> bool {
+        self.tracks.contains_key(&ssrc)
+    }
+
     pub fn set_track_codec(&mut self, ssrc: u32, payload_type: u8, codec: impl Into<String>) {
         if let Some(track) = self.tracks.get_mut(&ssrc) {
             track.payload_type = Some(payload_type);

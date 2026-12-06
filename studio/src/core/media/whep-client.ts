@@ -1,21 +1,51 @@
 import { preferH264OnTransceiver, waitIceGatheringComplete } from './webrtc-utils';
 
+export interface WhepLayerSelectionInfo {
+  active_layer?: string;
+  target_layer?: string;
+  available_layers: string[];
+  switch_count: number;
+}
+
 export interface WhepPlayerHandle {
   pc: RTCPeerConnection;
   stream: MediaStream;
   sessionId: string | null;
+  hasSimulcast: boolean;
+  selectLayer: (encodingId: string | null) => Promise<WhepLayerSelectionInfo | null>;
   stop: () => Promise<void>;
+}
+
+export async function selectWhepSessionLayer(
+  httpBaseUrl: string,
+  sessionId: string,
+  encodingId: string | null,
+): Promise<WhepLayerSelectionInfo> {
+  const url = `${httpBaseUrl.replace(/\/+$/, '')}/webrtc/v1/resource/${encodeURIComponent(sessionId)}/layer`;
+  const res =
+    encodingId === null
+      ? await fetch(url, { method: 'DELETE' })
+      : await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ encodingId }),
+        });
+  if (!res.ok) {
+    throw new Error(`Layer select ${res.status}: ${await res.text()}`);
+  }
+  return (await res.json()) as WhepLayerSelectionInfo;
 }
 
 export async function startWhepPlay(opts: {
   httpBaseUrl: string;
   app: string;
   stream: string;
+  layer?: string;
   videoOnly?: boolean;
   audioOnly?: boolean;
   onStateChange?: (state: string) => void;
 }): Promise<WhepPlayerHandle> {
-  const { httpBaseUrl, app, stream, videoOnly, audioOnly, onStateChange } = opts;
+  const { httpBaseUrl, app, stream, layer, videoOnly, audioOnly, onStateChange } = opts;
   const pc = new RTCPeerConnection();
   const remoteStream = new MediaStream();
 
@@ -38,7 +68,8 @@ export async function startWhepPlay(opts: {
   await pc.setLocalDescription(offer);
   await waitIceGatheringComplete(pc, 1800);
 
-  const endpoint = `${httpBaseUrl.replace(/\/+$/, '')}/webrtc/v1/whep/${encodeURIComponent(app)}/${encodeURIComponent(stream)}`;
+  const query = layer ? `?layer=${encodeURIComponent(layer)}` : '';
+  const endpoint = `${httpBaseUrl.replace(/\/+$/, '')}/webrtc/v1/whep/${encodeURIComponent(app)}/${encodeURIComponent(stream)}${query}`;
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/sdp' },
@@ -52,6 +83,8 @@ export async function startWhepPlay(opts: {
 
   const answerSdp = await res.text();
   const locationHdr = res.headers.get('Location');
+  const linkHdr = res.headers.get('Link') ?? '';
+  const hasSimulcast = linkHdr.includes('urn:ietf:params:whep:ext:core:layer');
   const resourceUrl = locationHdr
     ? locationHdr.startsWith('http')
       ? locationHdr
@@ -66,6 +99,11 @@ export async function startWhepPlay(opts: {
     pc,
     stream: remoteStream,
     sessionId,
+    hasSimulcast,
+    selectLayer: async (encodingId: string | null) => {
+      if (!sessionId) return null;
+      return selectWhepSessionLayer(httpBaseUrl, sessionId, encodingId);
+    },
     stop: async () => {
       if (stopped) return;
       stopped = true;

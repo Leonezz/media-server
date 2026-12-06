@@ -59,6 +59,19 @@ export interface WebRtcExtMapSnapshot {
   mid?: number;
   abs_send_time?: number;
   transport_wide_cc?: number;
+  rtp_stream_id?: number;
+  repaired_rtp_stream_id?: number;
+}
+
+export interface SimulcastLayerSnapshot {
+  rid: string;
+  paused: boolean;
+  ssrc?: number;
+  rtx_ssrc?: number;
+  width?: number;
+  height?: number;
+  bitrate_kbps: number;
+  packets_rx: number;
 }
 
 export interface WebRtcSignalingSnapshot {
@@ -67,6 +80,7 @@ export interface WebRtcSignalingSnapshot {
   transport_cc?: boolean;
   extmap?: WebRtcExtMapSnapshot;
   msid_semantic?: string;
+  simulcast_rids?: string[];
   video_mid?: string;
   video_pt?: number;
   video_ssrc?: number;
@@ -147,6 +161,7 @@ export type WebRtcMediaModeSnapshot =
       sps_pps_updates: number;
       twcc_pkts_rx?: number;
       twcc_feedback_tx?: number;
+      simulcast_layers?: SimulcastLayerSnapshot[];
       tracks: RtpInboundTrackSnapshot[];
     }
   | {
@@ -155,6 +170,10 @@ export type WebRtcMediaModeSnapshot =
       pipeline_latency: LatencyStats;
       pli_freeze_recovery: LatencyStats;
       delivery_stall: StallStats;
+      available_layers?: string[];
+      active_layer?: string;
+      target_layer?: string;
+      layer_switches?: number;
       tracks: RtpOutboundTrackSnapshot[];
     };
 

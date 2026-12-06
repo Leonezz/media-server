@@ -1,10 +1,14 @@
+import { useMemo, useState } from 'react';
 import type { NodeReport, WebRtcSessionSnapshot } from '@/types/observability';
 import { formatKbps, cn } from '@/lib/utils';
 import { InteractiveSeriesChart, LatencyCard, StallBar } from '@/components/shared/TelemetryWidgets';
 import { RtpInboundTrackPanel, RtpOutboundTrackPanel } from '@/components/shared/RtpTrackPanel';
 import { LocalWhipPublisherPanel } from '@/components/shared/LocalWhipPublisherPanel';
 import { useBrowserPublishStore } from '@/components/drawer/browser-publish-store';
+import { resolveEndpoints } from '@/core/api-client';
+import { selectWhepSessionLayer } from '@/core/media-clients';
 import { ringSeriesStore } from '@/core/ring-series';
+import { useStudioStore } from '@/core/store';
 
 export function WebRtcSessionInspector({
   report,
@@ -15,6 +19,29 @@ export function WebRtcSessionInspector({
   const dtlsOk = s.dtls.stage === 'connected';
   const srtpFail = (s.srtp?.rtp_auth_fail ?? 0) + (s.srtp?.rtcp_auth_fail ?? 0);
   const pubState = useBrowserPublishStore();
+  const targets = useStudioStore((st) => st.targets);
+  const activeTargetId = useStudioStore((st) => st.activeTargetId);
+  const serverInfo = useStudioStore((st) => st.serverInfo);
+  const endpoints = useMemo(() => {
+    const activeTarget = targets.find((t) => t.id === activeTargetId) ?? targets[0];
+    return resolveEndpoints(activeTarget, serverInfo);
+  }, [activeTargetId, serverInfo, targets]);
+
+  const [layerBusy, setLayerBusy] = useState(false);
+  const [layerErr, setLayerErr] = useState<string | null>(null);
+
+  const handleSelectWhepLayer = async (encodingId: string | null) => {
+    setLayerBusy(true);
+    setLayerErr(null);
+    try {
+      await selectWhepSessionLayer(endpoints.httpBaseUrl, report.meta.key, encodingId);
+    } catch (err) {
+      setLayerErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLayerBusy(false);
+    }
+  };
+
   const isLocalWhipSession =
     s.role === 'whip_publish' &&
     pubState.active &&
@@ -31,20 +58,27 @@ export function WebRtcSessionInspector({
             <span className="font-sans font-semibold text-emerald-400">
               1. 信令 ({s.role === 'whip_publish' ? 'WHIP 推流' : 'WHEP 拉流'})
             </span>
-            {s.signaling.transport_cc !== undefined && (
-              <span
-                className={cn(
-                  'px-1.5 py-0.5 rounded text-[10px] border',
-                  s.signaling.transport_cc
-                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-                )}
-              >
-                {s.signaling.transport_cc
-                  ? `TWCC ext=#${s.signaling.extmap?.transport_wide_cc ?? '-'}`
-                  : '仅 REMB'}
-              </span>
-            )}
+            <div className="flex items-center gap-1">
+              {s.signaling.simulcast_rids && s.signaling.simulcast_rids.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] border bg-sky-500/15 text-sky-300 border-sky-500/30">
+                  Simulcast({s.signaling.simulcast_rids.join('/')})
+                </span>
+              )}
+              {s.signaling.transport_cc !== undefined && (
+                <span
+                  className={cn(
+                    'px-1.5 py-0.5 rounded text-[10px] border',
+                    s.signaling.transport_cc
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+                  )}
+                >
+                  {s.signaling.transport_cc
+                    ? `TWCC ext=#${s.signaling.extmap?.transport_wide_cc ?? '-'}`
+                    : '仅 REMB'}
+                </span>
+              )}
+            </div>
           </div>
           <div className="text-zinc-200">
             ETag: "{s.signaling.etag}"
@@ -288,6 +322,66 @@ export function WebRtcSessionInspector({
               · 带内 SPS/PPS 更新: {s.media.sps_pps_updates}
             </span>
           </div>
+          {s.media.simulcast_layers && s.media.simulcast_layers.length > 0 && (
+            <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2 mono-num">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-sans font-semibold text-sky-300">
+                  Simulcast 入站分层状态 ({s.media.simulcast_layers.length} layers)
+                </span>
+                {s.signaling.extmap?.rtp_stream_id !== undefined && (
+                  <span className="text-[10px] text-zinc-400">
+                    RID ext=#{s.signaling.extmap.rtp_stream_id}
+                    {s.signaling.extmap.repaired_rtp_stream_id !== undefined
+                      ? ` · RepairedRID ext=#${s.signaling.extmap.repaired_rtp_stream_id}`
+                      : ''}
+                  </span>
+                )}
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px] text-left">
+                  <thead className="text-zinc-500 border-b border-zinc-800/80">
+                    <tr>
+                      <th className="py-1 pr-2">RID</th>
+                      <th className="py-1 pr-2">SSRC / RTX</th>
+                      <th className="py-1 pr-2">分辨率</th>
+                      <th className="py-1 pr-2">实收码率</th>
+                      <th className="py-1 pr-2">收包数</th>
+                      <th className="py-1">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-900">
+                    {s.media.simulcast_layers.map((layer) => (
+                      <tr key={layer.rid}>
+                        <td className="py-1 pr-2 font-semibold text-sky-300">{layer.rid}</td>
+                        <td className="py-1 pr-2 text-zinc-300">
+                          {layer.ssrc ?? '-'}
+                          {layer.rtx_ssrc ? ` / ${layer.rtx_ssrc}` : ''}
+                        </td>
+                        <td className="py-1 pr-2 text-zinc-200">
+                          {layer.width && layer.height ? `${layer.width}×${layer.height}` : '-'}
+                        </td>
+                        <td className="py-1 pr-2 text-emerald-300">
+                          {formatKbps(layer.bitrate_kbps)}
+                        </td>
+                        <td className="py-1 pr-2 text-zinc-300">
+                          {layer.packets_rx.toLocaleString()}
+                        </td>
+                        <td className="py-1">
+                          {layer.packets_rx > 0 ? (
+                            <span className="text-emerald-400">● 活跃</span>
+                          ) : layer.paused ? (
+                            <span className="text-amber-300">~Paused</span>
+                          ) : (
+                            <span className="text-zinc-500">待首包</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
           {(() => {
             const sRing = ringSeriesStore.get(`webrtc_session:${report.meta.key}`);
             const sExp = sRing ? sRing.exportSeries(300) : { timestamps: [], metrics: {} };
@@ -350,6 +444,70 @@ export function WebRtcSessionInspector({
         </div>
       ) : (
         <div className="space-y-3">
+          {((s.media.available_layers && s.media.available_layers.length > 0) ||
+            s.media.active_layer) && (
+            <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2 mono-num">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-sans font-semibold text-sky-300">
+                  Simulcast 下行选层控制 (WHEP Layer Selection)
+                </span>
+                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                  <span>
+                    当前层:{' '}
+                    <b className="text-emerald-300">{s.media.active_layer ?? '-'}</b>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    目标层:{' '}
+                    <b className="text-sky-300">{s.media.target_layer ?? 'Auto'}</b>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    切层次数: <b className="text-zinc-200">{s.media.layer_switches ?? 0}</b>
+                  </span>
+                </div>
+              </div>
+              {(() => {
+                const availLayers = s.media.available_layers;
+                const targetLayer = s.media.target_layer;
+                if (!availLayers || availLayers.length === 0) return null;
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={layerBusy}
+                      onClick={() => void handleSelectWhepLayer(null)}
+                      className={cn(
+                        'px-2.5 py-1 rounded text-[11px] border cursor-pointer transition-colors',
+                        !targetLayer
+                          ? 'bg-sky-500/20 text-sky-200 border-sky-500/50 font-semibold'
+                          : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500',
+                      )}
+                    >
+                      Auto (最高活跃层)
+                    </button>
+                    {availLayers.map((rid) => (
+                      <button
+                        key={rid}
+                        type="button"
+                        disabled={layerBusy}
+                        onClick={() => void handleSelectWhepLayer(rid)}
+                        className={cn(
+                          'px-2.5 py-1 rounded text-[11px] border cursor-pointer transition-colors',
+                          targetLayer === rid
+                            ? 'bg-sky-500/20 text-sky-200 border-sky-500/50 font-semibold'
+                            : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500',
+                        )}
+                      >
+                        层 {rid}
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
+              {layerErr && <div className="text-[11px] text-rose-400">{layerErr}</div>}
+            </div>
+          )}
           {(() => {
             const sRing = ringSeriesStore.get(`webrtc_session:${report.meta.key}`);
             const sExp = sRing ? sRing.exportSeries(300) : { timestamps: [], metrics: {} };

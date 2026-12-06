@@ -234,6 +234,7 @@ impl HttpFlvSession {
         if let MediaFrame::VideoConfig {
             timestamp_nano: _,
             config,
+            ..
         } = &frame
         {
             self.nalu_length_size = match config.as_ref() {

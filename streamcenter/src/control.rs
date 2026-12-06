@@ -36,6 +36,8 @@ impl fmt::Debug for OpaqueControl {
 pub enum StreamControl {
     /// Cross-protocol minimum common semantics (e.g., WHEP requesting an IDR frame from WHIP/RTSP).
     RequestKeyFrame,
+    /// Targeted keyframe request for a specific Simulcast `rid` layer.
+    RequestLayerKeyFrame { layer_id: String },
     /// Protocol-domain-specific control payload understood only by the originating/receiving domain.
     Opaque(OpaqueControl),
 }

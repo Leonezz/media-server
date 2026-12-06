@@ -16,9 +16,20 @@ use crate::{
 };
 
 use super::{
-    models::DtlsStageSnapshot,
-    node::{IcePeerCell, WebRtcSessionNode},
+    models::{DtlsStageSnapshot, SimulcastLayerSnapshot},
+    node::{IcePeerCell, WebRtcSessionNode, WhepLayerStateCell},
 };
+
+#[derive(Debug, Clone)]
+pub struct SimulcastLayerSample {
+    pub rid: String,
+    pub paused: bool,
+    pub local_rx_ssrc: u32,
+    pub remote_ssrc: Option<u32>,
+    pub remote_rtx_ssrc: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
 
 const TRACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -593,7 +604,28 @@ impl WebRtcSessionObs {
                     .record(now.saturating_duration_since(pli_start));
             }
         }
-        self.sample_tracks(mux, neg, None, None);
+        self.sample_tracks(mux, neg, None, None, &[]);
+    }
+
+    pub fn on_whep_layer_state(
+        &self,
+        available_layers: Vec<String>,
+        active_layer: Option<String>,
+        target_layer: Option<String>,
+        layer_switches: u64,
+        switched: bool,
+    ) {
+        if switched {
+            observability::counter!("yams.webrtc.simulcast_layer_switches_total").increment(1);
+        }
+        if let Some(n) = self.node() {
+            n.whep_layer_state.set(WhepLayerStateCell {
+                available_layers,
+                active_layer,
+                target_layer,
+                layer_switches,
+            });
+        }
     }
 
     pub fn sample_tracks(
@@ -602,6 +634,7 @@ impl WebRtcSessionObs {
         neg: &NegotiatedSession,
         rem_v: Option<u32>,
         rem_a: Option<u32>,
+        sim_layers: &[SimulcastLayerSample],
     ) {
         let Some(n) = self.node() else {
             return;
@@ -609,9 +642,46 @@ impl WebRtcSessionObs {
         let now = Instant::now();
         match self.role {
             SessionRole::WhipPublish => {
+                if !sim_layers.is_empty() {
+                    n.simulcast_layers
+                        .sample_at(now, TRACK_SAMPLE_INTERVAL, || {
+                            sim_layers
+                                .iter()
+                                .map(|layer| {
+                                    let snap = mux.inspect_inbound_track(
+                                        layer.local_rx_ssrc,
+                                        layer.remote_ssrc,
+                                        now,
+                                    );
+                                    SimulcastLayerSnapshot {
+                                        rid: layer.rid.clone(),
+                                        paused: layer.paused && layer.remote_ssrc.is_none(),
+                                        ssrc: layer.remote_ssrc,
+                                        rtx_ssrc: layer.remote_rtx_ssrc,
+                                        width: layer.width,
+                                        height: layer.height,
+                                        bitrate_kbps: snap.as_ref().map_or(0.0, |s| s.bitrate_kbps),
+                                        packets_rx: snap.as_ref().map_or(0, |s| s.packets_rx),
+                                    }
+                                })
+                                .collect()
+                        });
+                }
                 n.inbound_tracks.sample_at(now, TRACK_SAMPLE_INTERVAL, || {
                     let mut tracks = Vec::new();
-                    if let Some(ref v) = neg.video
+                    if !sim_layers.is_empty() {
+                        for layer in sim_layers {
+                            if layer.remote_ssrc.is_some()
+                                && let Some(snap) = mux.inspect_inbound_track(
+                                    layer.local_rx_ssrc,
+                                    layer.remote_ssrc,
+                                    now,
+                                )
+                            {
+                                tracks.push(snap);
+                            }
+                        }
+                    } else if let Some(ref v) = neg.video
                         && let Some(snap) = mux.inspect_inbound_track(v.ssrc, rem_v, now)
                     {
                         tracks.push(snap);
@@ -649,6 +719,7 @@ impl WebRtcSessionObs {
         neg: &NegotiatedSession,
         rem_v: Option<u32>,
         rem_a: Option<u32>,
+        sim_layers: &[SimulcastLayerSample],
     ) {
         let role_label = WebRtcSessionNode::role_label(self.role);
         observability::gauge!(
@@ -657,7 +728,7 @@ impl WebRtcSessionObs {
             "role" => role_label
         )
         .decrement(1.0);
-        self.sample_tracks(mux, neg, rem_v, rem_a);
+        self.sample_tracks(mux, neg, rem_v, rem_a, sim_layers);
         observability::obs_event!(
             info,
             node = %self.session_id,

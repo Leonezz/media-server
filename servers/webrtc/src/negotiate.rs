@@ -19,13 +19,18 @@ use sdp_formats::{
 use server_utils::contracts::webrtc::IceMode;
 use webrtc_formats::sdp_extension::{
     rfc4585::RtcpFb,
-    rfc5576::{Ssrc, SsrcGroup},
+    rfc5576::{Ssrc, SsrcGroup, SsrcGroupSemantics},
     rfc5761::{RtcpMux, RtcpRsize},
     rfc8122::{Fingerprint, Setup, SetupRole},
-    rfc8285::{EXTMAP_URI_ABS_SEND_TIME, EXTMAP_URI_MID, EXTMAP_URI_TRANSPORT_WIDE_CC, ExtMap},
+    rfc8285::{
+        EXTMAP_URI_ABS_SEND_TIME, EXTMAP_URI_MID, EXTMAP_URI_REPAIRED_RTP_STREAM_ID,
+        EXTMAP_URI_RTP_STREAM_ID, EXTMAP_URI_TRANSPORT_WIDE_CC, ExtMap,
+    },
     rfc8445::{Candidate, IceLite, IceOptions, IcePwd, IceUfrag},
     rfc8830::{Msid, MsidSemantic, sanitize_msid_token},
     rfc8843::{Group, Mid},
+    rfc8851::{Rid, RidDirection},
+    rfc8853::Simulcast,
 };
 
 use crate::errors::{WebRtcServerError, WebRtcServerResult};
@@ -50,6 +55,18 @@ pub struct NegotiatedRtx {
     pub rtx_time_ms: Option<u32>,
 }
 
+/// Negotiated Simulcast layer metadata on a WHIP ingress video track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedSimulcastLayer {
+    pub rid: String,
+    pub paused: bool,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub max_br: Option<u64>,
+    pub ssrc: Option<u32>,
+    pub rtx_ssrc: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NegotiatedTrack {
     pub mid: String,
@@ -62,6 +79,12 @@ pub struct NegotiatedTrack {
     pub rtx: Option<NegotiatedRtx>,
     /// RFC 8830 `a=msid` bindings on this track (inbound remote `msid`s on WHIP, outbound local `msid`s on WHEP).
     pub msids: Vec<Msid>,
+    /// Offer's `a=rid` lines (when Simulcast is negotiated on WHIP).
+    pub rids: Vec<Rid>,
+    /// Offer's `a=simulcast` attribute (flipped to `recv` in WHIP Answer).
+    pub simulcast: Option<Simulcast>,
+    /// Ordered Simulcast layers negotiated on this track (empty for single-layer streams).
+    pub simulcast_layers: Vec<NegotiatedSimulcastLayer>,
 }
 
 impl NegotiatedTrack {
@@ -92,11 +115,17 @@ pub struct NegotiatedExtMap {
     pub mid: Option<u8>,
     pub abs_send_time: Option<u8>,
     pub transport_wide_cc: Option<u8>,
+    pub rtp_stream_id: Option<u8>,
+    pub repaired_rtp_stream_id: Option<u8>,
 }
 
 impl NegotiatedExtMap {
     pub fn is_empty(&self) -> bool {
-        self.mid.is_none() && self.abs_send_time.is_none() && self.transport_wide_cc.is_none()
+        self.mid.is_none()
+            && self.abs_send_time.is_none()
+            && self.transport_wide_cc.is_none()
+            && self.rtp_stream_id.is_none()
+            && self.repaired_rtp_stream_id.is_none()
     }
 }
 
@@ -220,6 +249,12 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                             &format!("video-{}", mid),
                         ),
                     };
+                    let (rids, simulcast, simulcast_layers) =
+                        if params.role == SessionRole::WhipPublish {
+                            extract_simulcast_info(m)
+                        } else {
+                            (Vec::new(), None, Vec::new())
+                        };
                     let track = NegotiatedTrack {
                         mid: mid.clone(),
                         payload_type: pt,
@@ -230,6 +265,9 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                         fmtp,
                         rtx,
                         msids,
+                        rids,
+                        simulcast,
+                        simulcast_layers,
                     };
                     negotiated_video = Some(track.clone());
                     track
@@ -257,6 +295,9 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                         fmtp,
                         rtx: None,
                         msids,
+                        rids: Vec::new(),
+                        simulcast: None,
+                        simulcast_layers: Vec::new(),
                     };
                     negotiated_audio = Some(track.clone());
                     track
@@ -277,6 +318,12 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
             }
             if session_extmap.transport_wide_cc.is_none() {
                 session_extmap.transport_wide_cc = media_extmap.transport_wide_cc;
+            }
+            if session_extmap.rtp_stream_id.is_none() {
+                session_extmap.rtp_stream_id = media_extmap.rtp_stream_id;
+            }
+            if session_extmap.repaired_rtp_stream_id.is_none() {
+                session_extmap.repaired_rtp_stream_id = media_extmap.repaired_rtp_stream_id;
             }
             let media_twcc = media_extmap.transport_wide_cc.is_some()
                 && offer_supports_transport_cc(m, track.payload_type);
@@ -409,6 +456,8 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
         mid: Some(1),
         abs_send_time: Some(3),
         transport_wide_cc: Some(5),
+        rtp_stream_id: None,
+        repaired_rtp_stream_id: None,
     };
 
     let mut media_sections = Vec::new();
@@ -445,6 +494,9 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
                 rtx_time_ms: None,
             }),
             msids,
+            rids: Vec::new(),
+            simulcast: None,
+            simulcast_layers: Vec::new(),
         };
         media_sections.push(build_accepted_media(
             SDPMediaType::Video,
@@ -484,6 +536,9 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
             fmtp: Some("minptime=10;useinbandfec=1".to_owned()),
             rtx: None,
             msids,
+            rids: Vec::new(),
+            simulcast: None,
+            simulcast_layers: Vec::new(),
         };
         media_sections.push(build_accepted_media(
             SDPMediaType::Audio,
@@ -710,6 +765,8 @@ fn extract_extmap(
                 EXTMAP_URI_MID => out.mid = Some(id),
                 EXTMAP_URI_ABS_SEND_TIME => out.abs_send_time = Some(id),
                 EXTMAP_URI_TRANSPORT_WIDE_CC => out.transport_wide_cc = Some(id),
+                EXTMAP_URI_RTP_STREAM_ID => out.rtp_stream_id = Some(id),
+                EXTMAP_URI_REPAIRED_RTP_STREAM_ID => out.repaired_rtp_stream_id = Some(id),
                 _ => {}
             }
         }
@@ -901,6 +958,82 @@ fn collect_tracks_msid_semantic(
     MsidSemantic::wms_from_msids(iter)
 }
 
+/// Extract RFC 8851/8853 Simulcast layers (`a=rid` + `a=simulcast`) or legacy RFC 5576
+/// `a=ssrc-group:SIM` layers from a WHIP Offer `m=video` section.
+fn extract_simulcast_info(
+    media: &SDPMediaDescription,
+) -> (Vec<Rid>, Option<Simulcast>, Vec<NegotiatedSimulcastLayer>) {
+    let rids: Vec<Rid> = media
+        .attributes
+        .iter()
+        .filter_map(|a| Rid::try_from_attr(a).ok())
+        .filter(|r| r.direction == RidDirection::Send)
+        .collect();
+    let simulcast = media
+        .attributes
+        .iter()
+        .find_map(|a| Simulcast::try_from_attr(a).ok());
+
+    let fid_pairs: Vec<(u32, u32)> = media
+        .attributes
+        .iter()
+        .filter_map(|a| SsrcGroup::try_from_attr(a).ok())
+        .filter_map(|g| g.fid_pair())
+        .collect();
+    let sim_ssrcs: Vec<u32> = media
+        .attributes
+        .iter()
+        .filter_map(|a| SsrcGroup::try_from_attr(a).ok())
+        .find(|g| g.semantics == SsrcGroupSemantics::Sim)
+        .map(|g| g.ssrcs)
+        .unwrap_or_default();
+
+    let mut layers = Vec::new();
+    if let Some(ref sc) = simulcast {
+        for (idx, alt) in sc.primary_send_layers().into_iter().enumerate() {
+            let rid_meta = rids.iter().find(|r| r.id == alt.rid);
+            let ssrc = sim_ssrcs.get(idx).copied();
+            let rtx_ssrc = ssrc.and_then(|s| {
+                fid_pairs
+                    .iter()
+                    .find_map(|&(prim, rtx)| (prim == s).then_some(rtx))
+            });
+            layers.push(NegotiatedSimulcastLayer {
+                rid: alt.rid.clone(),
+                paused: alt.paused,
+                max_width: rid_meta.and_then(Rid::max_width),
+                max_height: rid_meta.and_then(Rid::max_height),
+                max_br: rid_meta.and_then(Rid::max_br),
+                ssrc,
+                rtx_ssrc,
+            });
+        }
+    } else if sim_ssrcs.len() >= 2 {
+        // Legacy `a=ssrc-group:SIM s1 s2 s3` fallback without `a=simulcast`
+        const DEFAULT_NAMES: [&str; 3] = ["h", "m", "l"];
+        for (idx, &ssrc) in sim_ssrcs.iter().enumerate() {
+            let rid = DEFAULT_NAMES
+                .get(idx)
+                .map(|s| (*s).to_owned())
+                .unwrap_or_else(|| format!("layer{}", idx));
+            let rtx_ssrc = fid_pairs
+                .iter()
+                .find_map(|&(prim, rtx)| (prim == ssrc).then_some(rtx));
+            layers.push(NegotiatedSimulcastLayer {
+                rid,
+                paused: false,
+                max_width: None,
+                max_height: None,
+                max_br: None,
+                ssrc: Some(ssrc),
+                rtx_ssrc,
+            });
+        }
+    }
+
+    (rids, simulcast, layers)
+}
+
 /// Extract `(primary_ssrc, rtx_ssrc)` from `a=ssrc-group:FID` or standalone `a=ssrc` lines.
 fn extract_media_ssrcs(media: &SDPMediaDescription) -> (Option<u32>, Option<u32>) {
     for attr in &media.attributes {
@@ -956,6 +1089,14 @@ fn build_accepted_media(
     if let Some(id) = extmap.transport_wide_cc {
         attrs.push(ExtMap::new(id as u16, EXTMAP_URI_TRANSPORT_WIDE_CC).into_attr());
     }
+    if role == SessionRole::WhipPublish && matches!(media_type, SDPMediaType::Video) {
+        if let Some(id) = extmap.rtp_stream_id {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_RTP_STREAM_ID).into_attr());
+        }
+        if let Some(id) = extmap.repaired_rtp_stream_id {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_REPAIRED_RTP_STREAM_ID).into_attr());
+        }
+    }
 
     match role {
         SessionRole::WhipPublish => {
@@ -1000,6 +1141,16 @@ fn build_accepted_media(
                 fmt: rtx.payload_type,
                 params: rtx_fmtp.to_string(),
             }));
+        }
+        if role == SessionRole::WhipPublish {
+            for rid in &track.rids {
+                // Strip payload-type restrictions from flipped Answer `a=rid:<id> recv` if needed,
+                // or flip directly while preserving valid restriction parameters.
+                attrs.push(Rid::recv(&rid.id).into_attr());
+            }
+            if let Some(ref sc) = track.simulcast {
+                attrs.push(sc.flipped().into_attr());
+            }
         }
     } else {
         attrs.push(SDPAttribute::RtpMap(RtpMap {
@@ -1440,5 +1591,77 @@ a=ssrc:777888 msid:- mic0\r\n";
                 .answer_sdp
                 .contains(&format!("a=ssrc:{} msid:", whep_a.ssrc))
         );
+    }
+
+    #[test]
+    fn test_negotiate_whip_simulcast_rfc8851_rfc8853_and_sim_fallback() {
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+        let sim_offer = "\
+v=0\r\n\
+o=- 77 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:simUf\r\n\
+a=ice-pwd:simPassword1234567890123\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n\
+a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+a=rtpmap:97 rtx/90000\r\n\
+a=fmtp:97 apt=96\r\n\
+a=rid:h send max-width=1280;max-height=720;max-br=2500000\r\n\
+a=rid:m send max-width=640;max-height=360;max-br=800000\r\n\
+a=rid:l send max-width=320;max-height=180;max-br=250000\r\n\
+a=simulcast:send h;m;~l\r\n";
+
+        let whip = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: sim_offer,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap();
+
+        assert_eq!(whip.extmap.rtp_stream_id, Some(10));
+        assert_eq!(whip.extmap.repaired_rtp_stream_id, Some(11));
+        assert!(
+            whip.answer_sdp
+                .contains("a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n")
+        );
+        assert!(
+            whip.answer_sdp
+                .contains("a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\n")
+        );
+        assert!(whip.answer_sdp.contains("a=rid:h recv\r\n"));
+        assert!(whip.answer_sdp.contains("a=rid:m recv\r\n"));
+        assert!(whip.answer_sdp.contains("a=rid:l recv\r\n"));
+        assert!(whip.answer_sdp.contains("a=simulcast:recv h;m;~l\r\n"));
+
+        let layers = &whip.video.as_ref().unwrap().simulcast_layers;
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[0].rid, "h");
+        assert_eq!(layers[0].max_width, Some(1280));
+        assert!(!layers[0].paused);
+        assert_eq!(layers[2].rid, "l");
+        assert!(layers[2].paused);
     }
 }

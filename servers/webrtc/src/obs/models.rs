@@ -12,6 +12,26 @@ pub struct WebRtcExtMapSnapshot {
     pub abs_send_time: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport_wide_cc: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtp_stream_id: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repaired_rtp_stream_id: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimulcastLayerSnapshot {
+    pub rid: String,
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtx_ssrc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub bitrate_kbps: f64,
+    pub packets_rx: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +42,8 @@ pub struct WebRtcSignalingSnapshot {
     pub extmap: WebRtcExtMapSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msid_semantic: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulcast_rids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_mid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +131,8 @@ pub enum WebRtcMediaModeSnapshot {
         sps_pps_updates: u64,
         twcc_pkts_rx: u64,
         twcc_feedback_tx: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        simulcast_layers: Vec<SimulcastLayerSnapshot>,
         tracks: Vec<RtpInboundTrackSnapshot>,
     },
     WhepPlay {
@@ -116,6 +140,14 @@ pub enum WebRtcMediaModeSnapshot {
         pipeline_latency: LatencyStats,
         pli_freeze_recovery: LatencyStats,
         delivery_stall: StallStats,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        available_layers: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_layer: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_layer: Option<String>,
+        #[serde(default)]
+        layer_switches: u64,
         tracks: Vec<RtpOutboundTrackSnapshot>,
     },
 }

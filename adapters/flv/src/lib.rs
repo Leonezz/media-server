@@ -178,6 +178,7 @@ pub fn media_frame_to_flv_tag(
         MediaFrame::VideoConfig {
             timestamp_nano,
             config,
+            ..
         } => {
             let frame_info = VideoFrameInfo::new(
                 config.as_ref().into(),
@@ -425,6 +426,7 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                             .and_then(|v| v.checked_mul(1_000_000))
                             .unwrap(),
                         config: Box::new(video_config),
+                        layer_id: None,
                     })
                 }
                 VideoPacketType::MPEG2TSSequenceStart => Err(FlvAdapterError::RemuxFailed(

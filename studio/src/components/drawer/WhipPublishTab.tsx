@@ -26,6 +26,7 @@ export function WhipPublishTab({
   const [sourceKind, setSourceKind] = useState<'test' | 'camera' | 'screen' | 'file'>('test');
   const [resPreset, setResPreset] = useState<WhipResPreset>('720p30');
   const [maxKbps, setMaxKbps] = useState<number>(1500);
+  const [simulcast, setSimulcast] = useState<boolean>(false);
   const [localFile, setLocalFile] = useState<File | null>(null);
   const [whipError, setWhipError] = useState<string | null>(null);
   const [whipBusy, setWhipBusy] = useState(false);
@@ -92,6 +93,7 @@ export function WhipPublishTab({
         stream,
         mediaStream: rawStream,
         maxBitrateKbps: maxKbps,
+        simulcast,
         onStateChange: (st) => {
           useBrowserPublishStore.getState().setPublish({ stateLabel: st });
         },
@@ -234,6 +236,30 @@ export function WhipPublishTab({
           </select>
         </div>
       </div>
+
+      <label
+        className={cn(
+          'flex items-center justify-between gap-2 px-3 py-2 rounded-md border text-xs select-none',
+          simulcast
+            ? 'border-sky-500/50 bg-sky-500/10 text-zinc-100'
+            : 'border-zinc-800 bg-zinc-950/60 text-zinc-300',
+          pubState.active ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
+        )}
+      >
+        <div>
+          <div className="font-semibold">Simulcast 三层编码 (h / m / l)</div>
+          <div className="text-[10px] text-zinc-400 mono-num">
+            1× / ½× / ¼× 分辨率同时上行 (RFC 8851 / 8853)，支持 WHEP 零卡顿无缝切层
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          checked={simulcast}
+          disabled={pubState.active}
+          onChange={(e) => setSimulcast(e.target.checked)}
+          className="h-4 w-4 accent-sky-500"
+        />
+      </label>
 
       {pubState.active && pubState.localStats && (
         <LocalWhipPublisherPanel stats={pubState.localStats} compact />

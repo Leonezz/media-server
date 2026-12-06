@@ -12,6 +12,7 @@ pub enum MediaFrame {
     VideoConfig {
         timestamp_nano: u64,
         config: Box<VideoConfig>,
+        layer_id: Option<String>,
     },
     Video {
         frame_info: VideoFrameInfo,
@@ -239,6 +240,25 @@ impl MediaFrame {
             Self::Audio { payload, .. } => payload.len(),
             _ => 0,
         }
+    }
+
+    #[inline]
+    pub fn video_layer(&self) -> Option<&str> {
+        match self {
+            Self::Video { frame_info, .. } => frame_info.layer_id.as_deref(),
+            Self::VideoConfig { layer_id, .. } => layer_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn with_video_layer(mut self, layer: Option<String>) -> Self {
+        match &mut self {
+            Self::Video { frame_info, .. } => frame_info.layer_id = layer,
+            Self::VideoConfig { layer_id, .. } => *layer_id = layer,
+            _ => {}
+        }
+        self
     }
 }
 
@@ -510,6 +530,7 @@ impl GopQueue {
             MediaFrame::VideoConfig {
                 timestamp_nano: _,
                 config,
+                ..
             } => {
                 self.video_config = Some(*config.clone());
                 is_sequence_header = true;

@@ -15,6 +15,11 @@ pub const EXTMAP_URI_ABS_SEND_TIME: &str =
 /// `draft-holmer-rmcat-transport-wide-cc-extensions-01` RTP header extension URI.
 pub const EXTMAP_URI_TRANSPORT_WIDE_CC: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+/// RFC 8852 §4.1: `RtpStreamId` (`rid`) SDES RTP header extension URI for primary Simulcast packets.
+pub const EXTMAP_URI_RTP_STREAM_ID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
+/// RFC 8852 §4.2: `RepairedRtpStreamId` SDES RTP header extension URI for Simulcast RTX packets.
+pub const EXTMAP_URI_REPAIRED_RTP_STREAM_ID: &str =
+    "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtMap {

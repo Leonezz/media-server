@@ -265,6 +265,7 @@ impl RtmpSession {
                         if let MediaFrame::VideoConfig {
                             timestamp_nano: _,
                             config,
+                            ..
                         } = message
                         {
                             match config.as_ref() {
@@ -579,6 +580,7 @@ impl RtmpSession {
             if let MediaFrame::VideoConfig {
                 timestamp_nano: _,
                 config,
+                ..
             } = item
             {
                 match config.as_ref() {
