@@ -1239,12 +1239,16 @@ impl RtspRequestHandler for RtspSession {
                 });
             match video_config {
                 codec_common::video::VideoConfig::H264(h264_config) => {
-                    let mut video_fmtp: RtpH264Fmtp = RtpH264FmtpBuilder::from(&h264_config)
-                        .packetization_mode(PacketizationMode::NonInterleaved)
-                        .build();
+                    let mut video_fmtp: RtpH264Fmtp =
+                        RtpH264FmtpBuilder::from(h264_config.as_ref())
+                            .packetization_mode(PacketizationMode::NonInterleaved)
+                            .build();
                     video_fmtp.fmt = payload_type;
                     let fmtp = FormatParameters::from(video_fmtp);
                     video_sdp = video_sdp.fmtp(fmtp);
+                }
+                codec_common::video::VideoConfig::Vp8(_) => {
+                    // RFC 7741 §6.1: `max-fr` and `max-fs` are optional receiver capability hints.
                 }
             }
             sdp_builder = sdp_builder.media_description(video_sdp.build());

@@ -8,7 +8,6 @@ use ::stream_center::{
     events::{EndpointInfo, StreamCenterEvent},
     stream_source::StreamIdentifier,
 };
-use codec_common::video::{H264VideoConfig, VideoConfig};
 use flv_formats::tag::{
     FLVTag,
     flv_tag_body::FLVTagBodyWithFilter,
@@ -269,24 +268,8 @@ impl RtmpSession {
                 }
                 _len => {
                     for message in &messages {
-                        if let MediaFrame::VideoConfig {
-                            timestamp_nano: _,
-                            config,
-                            ..
-                        } = message
-                        {
-                            match config.as_ref() {
-                                VideoConfig::H264(H264VideoConfig {
-                                    sps: _,
-                                    pps: _,
-                                    sps_ext: _,
-                                    avc_decoder_configuration_record,
-                                }) => {
-                                    self.video_nalu_size_length = avc_decoder_configuration_record
-                                        .as_ref()
-                                        .map(|v| v.length_size_minus_one.checked_add(1).unwrap());
-                                }
-                            }
+                        if let MediaFrame::VideoConfig { config, .. } = message {
+                            self.video_nalu_size_length = config.nalu_length_size();
                         }
                         let ingested_at = message.ingested_at();
                         let is_coded_video = message.is_video() && !message.is_sequence_header();
@@ -583,27 +566,8 @@ impl RtmpSession {
             )?);
         }
         for item in &result {
-            if let MediaFrame::VideoConfig {
-                timestamp_nano: _,
-                config,
-                ..
-            } = item
-            {
-                match config.as_ref() {
-                    VideoConfig::H264(H264VideoConfig {
-                        sps: _,
-                        pps: _,
-                        sps_ext: _,
-                        avc_decoder_configuration_record,
-                    }) => {
-                        if let Some(record) = avc_decoder_configuration_record {
-                            self.video_nalu_size_length =
-                                Some(record.length_size_minus_one.checked_add(1).unwrap());
-                        } else {
-                            unimplemented!()
-                        }
-                    }
-                }
+            if let MediaFrame::VideoConfig { config, .. } = item {
+                self.video_nalu_size_length = config.nalu_length_size();
             }
         }
         Ok(result)

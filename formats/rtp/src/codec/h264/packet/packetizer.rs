@@ -337,20 +337,20 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
         item: crate::packet::packetizer::RtpPacketizerItem,
     ) -> Result<(), RtpError> {
         match item {
-            crate::packet::packetizer::RtpPacketizerItem::Video(video_item) => match video_item {
-                crate::packet::packetizer::RtpPacketizerVideoItem::H264(h264_item) => {
-                    for nalu in h264_item.nalus {
-                        if matches!(nalu.header.nal_unit_type, NALUType::SPS) {
-                            self.sps_nalu = Some(nalu);
-                        } else if matches!(nalu.header.nal_unit_type, NALUType::PPS) {
-                            self.pps_nalu = Some(nalu);
-                        } else {
-                            self.nal_units.push(nalu);
-                        }
+            crate::packet::packetizer::RtpPacketizerItem::Video(
+                crate::packet::packetizer::RtpPacketizerVideoItem::H264(h264_item),
+            ) => {
+                for nalu in h264_item.nalus {
+                    if matches!(nalu.header.nal_unit_type, NALUType::SPS) {
+                        self.sps_nalu = Some(nalu);
+                    } else if matches!(nalu.header.nal_unit_type, NALUType::PPS) {
+                        self.pps_nalu = Some(nalu);
+                    } else {
+                        self.nal_units.push(nalu);
                     }
-                    Ok(())
                 }
-            },
+                Ok(())
+            }
             _ => {
                 debug_assert!(false, "only h264 video item is supported");
                 Err(RtpError::H264PacketizationFailed(

@@ -1,7 +1,4 @@
-use codec_common::{
-    audio::{AudioCodecCommon, AudioConfig},
-    video::{H264VideoConfig, VideoConfig},
-};
+use codec_common::audio::{AudioCodecCommon, AudioConfig};
 use flv_formats::header::FLVHeader;
 use server_utils::stream_properities::StreamProperties;
 use stream_center::{
@@ -221,22 +218,8 @@ impl HttpFlvSession {
         frame: MediaFrame,
         bytes_buffer: &mut BytesMut,
     ) -> HttpFlvSessionResult<()> {
-        if let MediaFrame::VideoConfig {
-            timestamp_nano: _,
-            config,
-            ..
-        } = &frame
-        {
-            self.nalu_length_size = match config.as_ref() {
-                VideoConfig::H264(H264VideoConfig {
-                    sps: _,
-                    pps: _,
-                    sps_ext: _,
-                    avc_decoder_configuration_record,
-                }) => avc_decoder_configuration_record
-                    .as_ref()
-                    .map(|v| v.length_size_minus_one.checked_add(1).unwrap()),
-            }
+        if let MediaFrame::VideoConfig { config, .. } = &frame {
+            self.nalu_length_size = config.nalu_length_size();
         }
         let tag = flv_adapter::media_frame_to_flv_tag(&frame, self.nalu_length_size.unwrap_or(4))?;
         let mut writer = ByteWriter::new(bytes_buffer);

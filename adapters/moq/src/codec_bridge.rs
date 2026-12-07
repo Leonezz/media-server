@@ -1,7 +1,7 @@
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
     audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
-    video::{H264VideoConfig, VideoConfig},
+    video::{H264VideoConfig, VideoConfig, Vp8VideoConfig},
 };
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
@@ -11,6 +11,7 @@ use codec_h264::{
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use codec_opus::head::OpusHead;
+use codec_vp8::vpcc::VpCodecConfigurationRecord;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfPackaging, MsfStreamMapping, MsfTrack, MsfTrackRole},
@@ -72,7 +73,7 @@ pub fn build_video_msf_track(
     height_override: Option<u32>,
     framerate: Option<f64>,
     bitrate: Option<u64>,
-) -> MoqAdapterResult<(MsfTrack, Bytes)> {
+) -> MoqAdapterResult<(MsfTrack, Option<Bytes>)> {
     match cfg {
         VideoConfig::H264(h264) => {
             let (codec, raw_avcc, sps_w, sps_h) = encode_h264_config(h264)?;
@@ -97,7 +98,36 @@ pub fn build_video_msf_track(
                 depends: Vec::new(),
             }
             .with_init_data_bytes(&raw_avcc);
-            Ok((track, Bytes::from(raw_avcc)))
+            Ok((track, Some(Bytes::from(raw_avcc))))
+        }
+        VideoConfig::Vp8(vp8) => {
+            let mut track = MsfTrack {
+                namespace: None,
+                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: Some(MsfStreamMapping::Group),
+                codec: Some(WebCodecsCodec::Vp8),
+                width: width_override.or(vp8.width),
+                height: height_override.or(vp8.height),
+                framerate,
+                bitrate,
+                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            };
+            if vp8.vpcc != VpCodecConfigurationRecord::vp8_default() {
+                let raw = vp8.vpcc.into_full_box().encode_to_bytes()?;
+                track = track.with_init_data_bytes(&raw);
+                Ok((track, Some(raw)))
+            } else {
+                Ok((track, None))
+            }
         }
     }
 }
@@ -170,12 +200,40 @@ pub fn build_audio_msf_track(
     }
 }
 
-/// Decode a [`VideoConfig`] from an [`MsfTrack`] descriptor's `initData` if present.
+/// Decode a [`VideoConfig`] from an [`MsfTrack`] descriptor if sufficient codec / `initData` metadata is present.
 pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Option<VideoConfig>> {
-    let Some(raw) = track.decoded_init_data()? else {
-        return Ok(None);
-    };
-    decode_avcc_video_config(&raw).map(Some)
+    match &track.codec {
+        Some(WebCodecsCodec::Vp8) => {
+            let vpcc = match track.decoded_init_data()? {
+                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw)?,
+                None => VpCodecConfigurationRecord::vp8_default(),
+            };
+            Ok(Some(VideoConfig::Vp8(Vp8VideoConfig {
+                width: track.width,
+                height: track.height,
+                vpcc,
+            })))
+        }
+        _ => {
+            let Some(raw) = track.decoded_init_data()? else {
+                return Ok(None);
+            };
+            decode_avcc_video_config(&raw).map(Some)
+        }
+    }
+}
+
+pub fn decode_inline_loc_video_config(
+    codec: &WebCodecsCodec,
+    raw: &[u8],
+) -> MoqAdapterResult<VideoConfig> {
+    match codec {
+        WebCodecsCodec::Vp8 => {
+            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(raw)?;
+            Ok(VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc)))
+        }
+        _ => decode_avcc_video_config(raw),
+    }
 }
 
 pub fn decode_avcc_video_config(raw: &[u8]) -> MoqAdapterResult<VideoConfig> {

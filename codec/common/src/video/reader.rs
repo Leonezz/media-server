@@ -41,6 +41,10 @@ pub fn parse_nal_units_zero_copy(
             let nal_units = parse_to_avc_nal_units(nalu_bytes)?;
             Ok(VideoFrameUnit::H264 { nal_units })
         }
+        VideoCodecCommon::VP8 => {
+            codec_vp8::frame::Vp8FrameHeader::inspect(&bytes)?;
+            Ok(VideoFrameUnit::Vp8 { frame: bytes })
+        }
         _ => Err(CodecCommonError::InvalidCodecId(0)),
     }
 }

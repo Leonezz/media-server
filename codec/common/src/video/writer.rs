@@ -36,6 +36,9 @@ impl WireEncodeWith<NaluPackaging> for VideoFrameUnit {
                     }
                 }
             },
+            Self::Vp8 { frame } => {
+                writer.write_slice(frame);
+            }
         }
         Ok(())
     }

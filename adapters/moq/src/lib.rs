@@ -284,4 +284,77 @@ mod tests {
             _ => panic!("expected OpusConfig"),
         }
     }
+
+    #[test]
+    fn test_moq_vp8_egress_and_ingest_roundtrip() {
+        let mut egress = MoqEgressEngine::new(2);
+        let mut ingest = MoqIngestEngine::new();
+
+        // 1280x720 VP8 keyframe + interframe
+        let vp8_kf = Bytes::from_static(&[
+            0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x00, 0x05, 0xD0, 0x02, 0x11, 0x22,
+        ]);
+        let vp8_inter = Bytes::from_static(&[0x31, 0x00, 0x00, 0xAA, 0xBB]);
+
+        let mut events = Vec::new();
+        events.extend(
+            egress
+                .push_frame(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::VP8,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_nano(0),
+                    ),
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: vp8_kf.clone(),
+                    },
+                })
+                .unwrap(),
+        );
+        events.extend(
+            egress
+                .push_frame(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::VP8,
+                        FrameType::CodedFrames,
+                        MediaFrameTimestamp::with_timestamp_nano(33_333_000),
+                    ),
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: vp8_inter.clone(),
+                    },
+                })
+                .unwrap(),
+        );
+
+        let mut out_frames = Vec::new();
+        for ev in events {
+            if let MoqEgressEvent::Object(obj) = ev {
+                out_frames.extend(
+                    ingest
+                        .on_media_object(
+                            obj.track.track_name(),
+                            obj.group_id,
+                            obj.object_id,
+                            &obj.properties,
+                            obj.payload,
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+
+        assert!(out_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::VideoConfig { config, .. }
+                if matches!(config.as_ref(), VideoConfig::Vp8(c) if c.width == Some(1280) && c.height == Some(720))
+        )));
+        let vids: Vec<_> = out_frames
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .collect();
+        assert_eq!(vids.len(), 2);
+        assert!(vids[0].is_video_key_frame());
+        assert!(!vids[1].is_video_key_frame());
+        assert_eq!(vids[0].video_codec_id(), Some(VideoCodecCommon::VP8));
+    }
 }

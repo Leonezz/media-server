@@ -18,3 +18,4 @@ wire-codec = { workspace = true }
 codec-h264 = { workspace = true }
 codec-aac = { workspace = true }
 codec-opus = { workspace = true }
+codec-vp8 = { workspace = true }

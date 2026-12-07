@@ -1,0 +1,328 @@
+//! RFC 7741 §4.2 VP8 RTP Payload Descriptor parser and encoder.
+//!
+//! ```text
+//!      0 1 2 3 4 5 6 7
+//!     +-+-+-+-+-+-+-+-+
+//!     |X|R|N|S|R| PID | (REQUIRED)
+//!     +-+-+-+-+-+-+-+-+
+//! X:  |I|L|T|K| RSV   | (OPTIONAL)
+//!     +-+-+-+-+-+-+-+-+
+//! I:  |M| PictureID   | (OPTIONAL: 7-bit if M=0, 15-bit if M=1)
+//!     +-+-+-+-+-+-+-+-+
+//!     |   PictureID   |
+//!     +-+-+-+-+-+-+-+-+
+//! L:  |   TL0PICIDX   | (OPTIONAL: 8-bit)
+//!     +-+-+-+-+-+-+-+-+
+//! T/K:|TID|Y| KEYIDX  | (OPTIONAL: 2-bit TID, 1-bit Y, 5-bit KEYIDX)
+//!     +-+-+-+-+-+-+-+-+
+//! ```
+
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+
+use crate::errors::RtpError;
+
+/// Validated 3-bit VP8 partition index (`PID` in `0..=7`, RFC 7741 §4.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Vp8PartitionIndex(u8);
+
+impl Vp8PartitionIndex {
+    pub const P0: Self = Self(0);
+
+    pub fn try_new(pid: u8) -> Result<Self, RtpError> {
+        if pid > 7 {
+            return Err(RtpError::Vp8SequenceFailed(format!(
+                "VP8 partition index {pid} out of 3-bit range 0..=7"
+            )));
+        }
+        Ok(Self(pid))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// RFC 7741 §4.2 `PictureID` extension (`7-bit` when `M = 0`, `15-bit` when `M = 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Vp8PictureId {
+    /// `M = 0`: 7-bit PictureID (`0..=127`).
+    SevenBit(u8),
+    /// `M = 1`: 15-bit PictureID (`0..=32_767`).
+    FifteenBit(u16),
+}
+
+impl Vp8PictureId {
+    pub fn try_seven_bit(id: u8) -> Result<Self, RtpError> {
+        if id > 0x7F {
+            return Err(RtpError::Vp8SequenceFailed(format!(
+                "7-bit VP8 PictureID {id} exceeds 127"
+            )));
+        }
+        Ok(Self::SevenBit(id))
+    }
+
+    pub fn try_fifteen_bit(id: u16) -> Result<Self, RtpError> {
+        if id > 0x7FFF {
+            return Err(RtpError::Vp8SequenceFailed(format!(
+                "15-bit VP8 PictureID {id} exceeds 32767"
+            )));
+        }
+        Ok(Self::FifteenBit(id))
+    }
+
+    #[inline]
+    pub const fn value(self) -> u16 {
+        match self {
+            Self::SevenBit(v) => v as u16,
+            Self::FifteenBit(v) => v,
+        }
+    }
+
+    #[inline]
+    pub const fn encoded_len(self) -> usize {
+        match self {
+            Self::SevenBit(_) => 1,
+            Self::FifteenBit(_) => 2,
+        }
+    }
+}
+
+/// Validated 2-bit temporal layer index (`TID` in `0..=3`) and layer-sync flag (`Y`, RFC 7741 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Vp8TemporalLayerIndex {
+    tid: u8,
+    pub layer_sync: bool,
+}
+
+impl Vp8TemporalLayerIndex {
+    pub fn try_new(tid: u8, layer_sync: bool) -> Result<Self, RtpError> {
+        if tid > 3 {
+            return Err(RtpError::Vp8SequenceFailed(format!(
+                "VP8 temporal layer TID {tid} exceeds 2-bit range 0..=3"
+            )));
+        }
+        Ok(Self { tid, layer_sync })
+    }
+
+    #[inline]
+    pub const fn tid(self) -> u8 {
+        self.tid
+    }
+}
+
+/// Validated 5-bit keyframe index (`KEYIDX` in `0..=31`, RFC 7741 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Vp8KeyIndex(u8);
+
+impl Vp8KeyIndex {
+    pub fn try_new(idx: u8) -> Result<Self, RtpError> {
+        if idx > 0x1F {
+            return Err(RtpError::Vp8SequenceFailed(format!(
+                "VP8 KEYIDX {idx} exceeds 5-bit range 0..=31"
+            )));
+        }
+        Ok(Self(idx))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Concrete `T/K` extension byte contents (`T=1`, `K=1`, or both; `T=0 && K=0` is represented by `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Vp8TemporalKeyField {
+    TemporalOnly(Vp8TemporalLayerIndex),
+    KeyIdxOnly(Vp8KeyIndex),
+    TemporalAndKeyIdx(Vp8TemporalLayerIndex, Vp8KeyIndex),
+}
+
+impl Vp8TemporalKeyField {
+    #[inline]
+    pub const fn flags(self) -> (bool, bool) {
+        match self {
+            Self::TemporalOnly(_) => (true, false),
+            Self::KeyIdxOnly(_) => (false, true),
+            Self::TemporalAndKeyIdx(_, _) => (true, true),
+        }
+    }
+
+    #[inline]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::TemporalOnly(t) => (t.tid << 6) | ((t.layer_sync as u8) << 5),
+            Self::KeyIdxOnly(k) => k.0,
+            Self::TemporalAndKeyIdx(t, k) => (t.tid << 6) | ((t.layer_sync as u8) << 5) | k.0,
+        }
+    }
+}
+
+/// Normative RFC 7741 §4.2 VP8 RTP Payload Descriptor (`1..=6` octets).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Vp8PayloadDescriptor {
+    /// `N`: Non-reference frame (`true` => frame may be discarded without affecting other frames).
+    pub non_reference: bool,
+    /// `S`: Start of VP8 partition (`true` when the first payload octet is the start of partition `PID`).
+    pub start_of_partition: bool,
+    /// `PID`: Partition index (`0..=7`).
+    pub partition_index: Vp8PartitionIndex,
+    /// `I`: Optional 7-bit or 15-bit PictureID.
+    pub picture_id: Option<Vp8PictureId>,
+    /// `L`: Optional 8-bit temporal level zero index (`TL0PICIDX`).
+    pub tl0_pic_idx: Option<u8>,
+    /// `T`/`K`: Optional temporal layer ID (`TID` + `Y`) and/or 5-bit `KEYIDX`.
+    pub temporal_key: Option<Vp8TemporalKeyField>,
+}
+
+impl Vp8PayloadDescriptor {
+    #[inline]
+    pub const fn has_extensions(&self) -> bool {
+        self.picture_id.is_some() || self.tl0_pic_idx.is_some() || self.temporal_key.is_some()
+    }
+
+    #[inline]
+    pub const fn is_start_of_frame(&self) -> bool {
+        self.start_of_partition && self.partition_index.get() == 0
+    }
+
+    pub const fn encoded_len(&self) -> usize {
+        if !self.has_extensions() {
+            return 1;
+        }
+        let mut len = 2; // byte 0 + X byte
+        if let Some(pid) = self.picture_id {
+            len += pid.encoded_len();
+        }
+        if self.tl0_pic_idx.is_some() {
+            len += 1;
+        }
+        if self.temporal_key.is_some() {
+            len += 1;
+        }
+        len
+    }
+}
+
+impl WireDecode for Vp8PayloadDescriptor {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        if !reader.has_remaining() {
+            return Err(RtpError::EmptyPayload);
+        }
+        let b0 = reader.read_u8()?;
+        let has_x = (b0 & 0x80) != 0;
+        let non_reference = (b0 & 0x20) != 0;
+        let start_of_partition = (b0 & 0x10) != 0;
+        let partition_index = Vp8PartitionIndex(b0 & 0x07);
+
+        if !has_x {
+            return Ok(Self {
+                non_reference,
+                start_of_partition,
+                partition_index,
+                picture_id: None,
+                tl0_pic_idx: None,
+                temporal_key: None,
+            });
+        }
+
+        let x = reader.read_u8()?;
+        let has_i = (x & 0x80) != 0;
+        let has_l = (x & 0x40) != 0;
+        let has_t = (x & 0x20) != 0;
+        let has_k = (x & 0x10) != 0;
+
+        let picture_id = if has_i {
+            let p0 = reader.read_u8()?;
+            if (p0 & 0x80) != 0 {
+                let p1 = reader.read_u8()?;
+                let id15 = (u16::from(p0 & 0x7F) << 8) | u16::from(p1);
+                Some(Vp8PictureId::FifteenBit(id15))
+            } else {
+                Some(Vp8PictureId::SevenBit(p0 & 0x7F))
+            }
+        } else {
+            None
+        };
+
+        let tl0_pic_idx = if has_l { Some(reader.read_u8()?) } else { None };
+
+        let temporal_key = if has_t || has_k {
+            let tk = reader.read_u8()?;
+            let t_info = Vp8TemporalLayerIndex {
+                tid: (tk >> 6) & 0x03,
+                layer_sync: (tk & 0x20) != 0,
+            };
+            let k_info = Vp8KeyIndex(tk & 0x1F);
+            match (has_t, has_k) {
+                (true, false) => Some(Vp8TemporalKeyField::TemporalOnly(t_info)),
+                (false, true) => Some(Vp8TemporalKeyField::KeyIdxOnly(k_info)),
+                (true, true) => Some(Vp8TemporalKeyField::TemporalAndKeyIdx(t_info, k_info)),
+                (false, false) => unreachable!(),
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            non_reference,
+            start_of_partition,
+            partition_index,
+            picture_id,
+            tl0_pic_idx,
+            temporal_key,
+        })
+    }
+}
+
+impl WireEncode for Vp8PayloadDescriptor {
+    type Error = RtpError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let has_x = self.has_extensions();
+        let b0 = ((has_x as u8) << 7)
+            | ((self.non_reference as u8) << 5)
+            | ((self.start_of_partition as u8) << 4)
+            | (self.partition_index.get() & 0x07);
+        writer.write_u8(b0);
+
+        if !has_x {
+            return Ok(());
+        }
+
+        let (has_t, has_k) = self.temporal_key.map_or((false, false), |tk| tk.flags());
+        let x = ((self.picture_id.is_some() as u8) << 7)
+            | ((self.tl0_pic_idx.is_some() as u8) << 6)
+            | ((has_t as u8) << 5)
+            | ((has_k as u8) << 4);
+        writer.write_u8(x);
+
+        if let Some(pid) = self.picture_id {
+            match pid {
+                Vp8PictureId::SevenBit(id) => writer.write_u8(id & 0x7F),
+                Vp8PictureId::FifteenBit(id) => {
+                    writer.write_u8(0x80 | ((id >> 8) as u8 & 0x7F));
+                    writer.write_u8((id & 0xFF) as u8);
+                }
+            }
+        }
+
+        if let Some(tl0) = self.tl0_pic_idx {
+            writer.write_u8(tl0);
+        }
+
+        if let Some(tk) = self.temporal_key {
+            writer.write_u8(tk.to_byte());
+        }
+
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
+    }
+}

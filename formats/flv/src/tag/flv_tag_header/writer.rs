@@ -63,9 +63,7 @@ impl WireEncode for FLVTagBodyWithFilter {
             FLVTagBody::Video { header, body } => {
                 match header {
                     VideoTagHeader::Legacy(header) => header.encode(writer)?,
-                    VideoTagHeader::Enhanced(_ex_header) => {
-                        todo!()
-                    }
+                    VideoTagHeader::Enhanced(ex_header) => ex_header.encode(writer)?,
                 }
                 writer.write_slice(body);
             }
@@ -90,7 +88,7 @@ impl WireEncode for FLVTagBodyWithFilter {
             FLVTagBody::Video { header, body } => {
                 let h_len = match header {
                     VideoTagHeader::Legacy(h) => h.encoded_size_hint(),
-                    VideoTagHeader::Enhanced(_) => 8,
+                    VideoTagHeader::Enhanced(h) => h.encoded_size_hint(),
                 };
                 h_len + body.len()
             }

@@ -1,12 +1,13 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
-    video::{H264VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
 };
 use rtp_formats::packet::{
     packetizer::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpPacketizerVideoItem,
         RtpTrivialPacketizerAACItem, RtpTrivialPacketizerH264Item, RtpTrivialPacketizerOpusItem,
+        RtpTrivialPacketizerVp8Item,
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
@@ -21,6 +22,11 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
         } => match payload {
             VideoFrameUnit::H264 { nal_units } => Some(RtpPacketizerItem::Video(
                 RtpPacketizerVideoItem::H264(RtpTrivialPacketizerH264Item { nalus: nal_units }),
+            )),
+            VideoFrameUnit::Vp8 { frame } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Vp8(RtpTrivialPacketizerVp8Item {
+                    frames: vec![frame],
+                }),
             )),
         },
         MediaFrame::Audio {
@@ -44,22 +50,21 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
             config,
             ..
         } => match *config {
-            VideoConfig::H264(H264VideoConfig {
-                sps,
-                pps,
-                sps_ext: _,
-                avc_decoder_configuration_record: _,
-            }) => {
+            VideoConfig::H264(h264_cfg) => {
                 let mut nal_units = Vec::new();
-                if let Some(sps) = sps {
+                if let Some(sps) = h264_cfg.sps {
                     nal_units.push((&sps).into());
                 }
-                if let Some(pps) = pps {
+                if let Some(pps) = h264_cfg.pps {
                     nal_units.push((&pps).into());
                 }
                 Some(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
                     RtpTrivialPacketizerH264Item { nalus: nal_units },
                 )))
+            }
+            VideoConfig::Vp8(_) => {
+                // VP8 carries sequence dimensions in-band inside every keyframe header (RFC 6386 §9.1).
+                None
             }
         },
         MediaFrame::AudioConfig {
@@ -142,16 +147,24 @@ pub fn rtp_buffer_item_to_media_frame(
                     payload: VideoFrameUnit::H264 { nal_units },
                 }
             }
+            RtpBufferVideoItem::Vp8(vp8) => MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    if vp8.is_keyframe {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                ),
+                payload: VideoFrameUnit::Vp8 { frame: vp8.frame },
+            },
         },
     }
 }
 
 /// Extract an H.264 `MediaFrame::VideoConfig` from an in-band `RtpBufferItem` that carries
-/// both SPS and PPS NAL units (e.g., WebRTC WHIP or RTSP streams without `sprop-parameter-sets`,
-/// or mid-stream resolution changes).
-///
-/// Returns `(sps_raw_bytes, pps_raw_bytes, MediaFrame::VideoConfig)` so callers can deduplicate
-/// and only emit to `StreamCenter` on the first keyframe or when SPS/PPS actually change.
+/// both SPS and PPS NAL units.
 pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u8>, MediaFrame)> {
     let RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) = item else {
         return None;
@@ -179,4 +192,39 @@ pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u
         layer_id: None,
     };
     Some((sps_bytes, pps_bytes, config_frame))
+}
+
+/// Unified codec-agnostic in-band `MediaFrame::VideoConfig` extractor for RTP ingest
+/// (WebRTC WHIP and RTSP `ANNOUNCE`).
+///
+/// Returns `(dedup_signature_bytes, MediaFrame::VideoConfig)` whenever an incoming keyframe or
+/// parameter-set unit carries sequence configuration (H.264 SPS+PPS, VP8 keyframe dimensions, etc.).
+pub fn extract_inband_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, MediaFrame)> {
+    match item {
+        RtpBufferItem::Video(RtpBufferVideoItem::H264(_)) => {
+            let (sps_bytes, pps_bytes, cfg_frame) = extract_h264_video_config(item)?;
+            let mut sig = Vec::with_capacity(4 + sps_bytes.len() + pps_bytes.len());
+            sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
+            sig.extend_from_slice(&sps_bytes);
+            sig.extend_from_slice(&pps_bytes);
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Vp8(vp8)) => {
+            let kf = vp8.keyframe_header.as_ref()?;
+            let cfg = Vp8VideoConfig::from_keyframe_header(kf);
+            let mut sig = Vec::with_capacity(16);
+            sig.extend_from_slice(&cfg.width.unwrap_or(0).to_be_bytes());
+            sig.extend_from_slice(&cfg.height.unwrap_or(0).to_be_bytes());
+            if let Ok(vpcc_bytes) = cfg.vpcc.encode_to_vec() {
+                sig.extend_from_slice(&vpcc_bytes);
+            }
+            let cfg_frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(cfg)),
+                layer_id: None,
+            };
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Audio(_) => None,
+    }
 }

@@ -54,6 +54,19 @@ impl WebCodecsCodec {
         matches!(self, Self::Avc1 { .. } | Self::Avc3 { .. })
     }
 
+    pub const fn is_video(&self) -> bool {
+        matches!(
+            self,
+            Self::Avc1 { .. }
+                | Self::Avc3 { .. }
+                | Self::Hvc1(_)
+                | Self::Hev1(_)
+                | Self::Vp8
+                | Self::Vp09(_)
+                | Self::Av01(_)
+        )
+    }
+
     pub const fn is_avc3_inband(&self) -> bool {
         matches!(self, Self::Avc3 { .. })
     }

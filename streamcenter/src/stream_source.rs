@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use codec_common::video::{H264VideoConfig, VideoCodecCommon};
+use codec_common::video::VideoCodecCommon;
 use tokio::sync::{RwLock, mpsc};
 use tracing::trace_span;
 use utils::traits::buffer::GenericSequencer;
@@ -605,17 +605,9 @@ impl StreamSource {
                 .as_ref()
                 .map(|(v, fmt)| (v.into(), *fmt));
             if let Some((video_codec, video_height, video_width)) =
-                self.gop_cache.video_config.as_ref().map(|v| match v {
-                    codec_common::video::VideoConfig::H264(H264VideoConfig {
-                        sps,
-                        pps: _,
-                        sps_ext: _,
-                        avc_decoder_configuration_record: _,
-                    }) => (
-                        VideoCodecCommon::AVC,
-                        sps.as_ref().map_or(0, |v| v.get_video_height() as u32),
-                        sps.as_ref().map_or(0, |v| v.get_video_width() as u32),
-                    ),
+                self.gop_cache.video_config.as_ref().map(|v| {
+                    let (w, h) = v.dimensions().unwrap_or((0, 0));
+                    (VideoCodecCommon::from(v), h, w)
                 })
                 && let Some((audio_codec, audio_fmt)) = audio_info
             {

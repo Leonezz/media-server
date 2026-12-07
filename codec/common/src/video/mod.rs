@@ -1,11 +1,18 @@
 pub mod reader;
 pub mod writer;
-use crate::{FrameType, MediaFrameTimestamp};
+
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
 };
+use codec_vp8::{
+    frame::{Vp8FrameHeader, Vp8KeyFrameHeader},
+    vpcc::VpCodecConfigurationRecord,
+};
+use tokio_util::bytes::Bytes;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::{FrameType, MediaFrameTimestamp};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodecCommon {
     SorensonH263,
     ScreenVideo,
@@ -76,21 +83,71 @@ pub struct H264VideoConfig {
         Option<codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Vp8VideoConfig {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub vpcc: VpCodecConfigurationRecord,
+}
+
+impl Vp8VideoConfig {
+    pub fn from_keyframe_header(kf: &Vp8KeyFrameHeader) -> Self {
+        let (w, h) = kf.display_dimensions();
+        Self {
+            width: Some(w),
+            height: Some(h),
+            vpcc: VpCodecConfigurationRecord::vp8_default(),
+        }
+    }
+
+    pub const fn from_vpcc(vpcc: VpCodecConfigurationRecord) -> Self {
+        Self {
+            width: None,
+            height: None,
+            vpcc,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VideoConfig {
-    H264(H264VideoConfig),
-    // TODO
+    H264(Box<H264VideoConfig>),
+    Vp8(Vp8VideoConfig),
 }
 
 impl VideoConfig {
     /// Extract `(width, height)` from codec sequence parameters when available.
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         match self {
-            Self::H264(H264VideoConfig { sps: Some(sps), .. }) => {
-                Some((sps.get_video_width() as u32, sps.get_video_height() as u32))
-            }
-            Self::H264(_) => None,
+            Self::H264(cfg) => cfg
+                .sps
+                .as_ref()
+                .map(|sps| (sps.get_video_width() as u32, sps.get_video_height() as u32)),
+            Self::Vp8(Vp8VideoConfig {
+                width: Some(w),
+                height: Some(h),
+                ..
+            }) => Some((*w, *h)),
+            Self::Vp8(_) => None,
         }
+    }
+
+    /// Return the length-prefixed NALU size field byte width (`1`, `2`, or `4`) for NALU-based
+    /// codecs (H.264 / HEVC), or `None` for frame-based codecs (VP8 / VP9 / AV1).
+    pub fn nalu_length_size(&self) -> Option<u8> {
+        match self {
+            Self::H264(cfg) => cfg
+                .avc_decoder_configuration_record
+                .as_ref()
+                .and_then(|rec| rec.length_size_minus_one.checked_add(1)),
+            Self::Vp8(_) => None,
+        }
+    }
+}
+
+impl From<H264VideoConfig> for VideoConfig {
+    fn from(value: H264VideoConfig) -> Self {
+        Self::H264(Box::new(value))
     }
 }
 
@@ -105,7 +162,7 @@ impl From<AvcDecoderConfigurationRecord> for VideoConfig {
             .first()
             .map(|v| v.parameter_set.clone());
 
-        VideoConfig::H264(H264VideoConfig {
+        Self::from(H264VideoConfig {
             sps,
             pps,
             sps_ext: value
@@ -119,11 +176,17 @@ impl From<AvcDecoderConfigurationRecord> for VideoConfig {
     }
 }
 
+impl From<Vp8VideoConfig> for VideoConfig {
+    fn from(value: Vp8VideoConfig) -> Self {
+        Self::Vp8(value)
+    }
+}
+
 impl From<&VideoConfig> for VideoCodecCommon {
     fn from(value: &VideoConfig) -> Self {
         match value {
-            VideoConfig::H264 { .. } => VideoCodecCommon::AVC,
-            // TODO
+            VideoConfig::H264(_) => VideoCodecCommon::AVC,
+            VideoConfig::Vp8(_) => VideoCodecCommon::VP8,
         }
     }
 }
@@ -133,13 +196,16 @@ pub enum VideoFrameUnit {
     H264 {
         nal_units: Vec<codec_h264::nalu::NalUnit>,
     },
-    // TODO
+    Vp8 {
+        frame: Bytes,
+    },
 }
 
 impl VideoFrameUnit {
     pub fn units_cnt(&self) -> usize {
         match self {
             Self::H264 { nal_units } => nal_units.len(),
+            Self::Vp8 { .. } => 1,
         }
     }
 
@@ -148,10 +214,11 @@ impl VideoFrameUnit {
             Self::H264 { nal_units } => nal_units
                 .iter()
                 .map(|item| item.encoded_len())
-                .sum::<usize>(),
+                .sum::<usize>()
+                .checked_add(nal_units.len().checked_mul(delimiter_size).unwrap())
+                .unwrap(),
+            Self::Vp8 { frame } => frame.len(),
         }
-        .checked_add(self.units_cnt().checked_mul(delimiter_size).unwrap())
-        .unwrap()
     }
 
     pub fn has_idr(&self) -> bool {
@@ -159,6 +226,7 @@ impl VideoFrameUnit {
             Self::H264 { nal_units } => nal_units
                 .iter()
                 .any(|v| matches!(v.header.nal_unit_type, NALUType::IDRSlice)),
+            Self::Vp8 { frame } => Vp8FrameHeader::inspect(frame).is_ok_and(|h| h.is_keyframe()),
         }
     }
 }

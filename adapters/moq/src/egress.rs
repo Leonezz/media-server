@@ -1,6 +1,10 @@
 use std::{collections::VecDeque, num::NonZeroU64};
 
-use codec_common::{audio::AudioConfig, video::VideoConfig};
+use codec_common::{
+    audio::AudioConfig,
+    video::{VideoConfig, VideoFrameUnit, Vp8VideoConfig},
+};
+use codec_vp8::frame::Vp8FrameHeader;
 use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument},
@@ -231,6 +235,19 @@ impl MoqEgressEngine {
                 frame_info,
                 payload,
             } => {
+                if self.video_config.is_none()
+                    && let VideoFrameUnit::Vp8 { frame: vp8_raw } = payload
+                {
+                    let cfg = Vp8FrameHeader::inspect(vp8_raw)
+                        .ok()
+                        .and_then(|h| h.keyframe().map(Vp8VideoConfig::from_keyframe_header))
+                        .unwrap_or_default();
+                    self.video_config = Some(VideoConfig::Vp8(cfg));
+                    if let Some(cat_evs) = self.rebuild_catalog()? {
+                        out.extend(cat_evs);
+                    }
+                }
+
                 let is_key = frame.is_video_key_frame();
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
@@ -390,7 +407,7 @@ impl MoqEgressEngine {
                 .and_then(|m| m.video_data_rate)
                 .map(|kbps| (kbps * 1000.0) as u64);
             let (vtrack, extradata) = build_video_msf_track(vcfg, w, h, fps, br)?;
-            self.video_extradata = Some(extradata);
+            self.video_extradata = extradata;
             tracks.push(vtrack);
         }
         if let Some(acfg) = &self.audio_config {

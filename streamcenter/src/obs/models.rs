@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 
-use codec_common::{
-    audio::AudioConfig,
-    video::{H264VideoConfig, VideoConfig},
-};
+use codec_common::{audio::AudioConfig, video::VideoConfig};
 use observability::StallStats;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -133,7 +130,9 @@ pub struct VideoConfigSnapshot {
 impl VideoConfigSnapshot {
     pub fn from_video_config(cfg: &VideoConfig, update_count: u64) -> Self {
         match cfg {
-            VideoConfig::H264(H264VideoConfig { sps, pps, .. }) => {
+            VideoConfig::H264(h264_cfg) => {
+                let sps = &h264_cfg.sps;
+                let pps = &h264_cfg.pps;
                 if let Some(sps) = sps {
                     let profile_name = h264_profile_name(sps.profile_idc, sps.constraint_set1_flag);
                     let fps_from_sps = sps
@@ -179,6 +178,20 @@ impl VideoConfigSnapshot {
                     }
                 }
             }
+            VideoConfig::Vp8(vp8) => Self {
+                codec: "VP8".to_owned(),
+                profile_idc: vp8.vpcc.profile,
+                profile_name: format!("Profile {}", vp8.vpcc.profile),
+                level_idc: vp8.vpcc.level,
+                chroma_format: Some(format!("{:?}", vp8.vpcc.chroma_subsampling)),
+                bit_depth_luma: vp8.vpcc.bit_depth.as_u8(),
+                width: u64::from(vp8.width.unwrap_or(0)),
+                height: u64::from(vp8.height.unwrap_or(0)),
+                fps_from_sps: None,
+                sps_bits: 0,
+                pps_present: false,
+                update_count,
+            },
         }
     }
 }

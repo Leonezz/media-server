@@ -1,0 +1,16 @@
+[package]
+name = "codec-vp8"
+description = "Normative VP8 bitstream parser/encoder (RFC 6386) and ISO-BMFF/Enhanced-FLV VPCodecConfigurationRecord (vpcC)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+
+wire-codec = { workspace = true }
