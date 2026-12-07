@@ -872,7 +872,7 @@ impl RtmpSession {
                 let stream_name = match &request.optional_arguments {
                     None => None,
                     Some(v) => match v {
-                        Either::Left(amf_any) => amf_any.try_as_str().map_or_else(|| None, Some),
+                        Either::Left(amf_any) => amf_any.try_as_str(),
                         Either::Right(_map) => None,
                     },
                 };

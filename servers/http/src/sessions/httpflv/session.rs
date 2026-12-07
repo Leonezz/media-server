@@ -138,15 +138,14 @@ impl HttpFlvSession {
                         {
                             continue;
                         }
-                        MediaFrame::Metadata { metadata, .. } => {
+                        MediaFrame::Metadata { metadata, .. }
                             if !self.has_audio
-                                || metadata.audio_codec == Some(AudioCodecCommon::OPUS)
-                            {
-                                metadata.audio_codec = None;
-                                metadata.audio_sample_rate = None;
-                                metadata.audio_sample_size = None;
-                                metadata.audio_channels = None;
-                            }
+                                || metadata.audio_codec == Some(AudioCodecCommon::OPUS) =>
+                        {
+                            metadata.audio_codec = None;
+                            metadata.audio_sample_rate = None;
+                            metadata.audio_sample_size = None;
+                            metadata.audio_channels = None;
                         }
                         _ => {}
                     }

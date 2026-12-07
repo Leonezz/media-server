@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Auto-format staged Rust files before commit.
+# Enable once per clone with: git config core.hooksPath .githooks
+set -euo pipefail
+
+if [ -d "$HOME/.cargo/bin" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED_RS=()
+while IFS= read -r -d '' file; do
+    STAGED_RS+=("$file")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs')
+
+if [ "${#STAGED_RS[@]}" -eq 0 ]; then
+    exit 0
+fi
+
+echo "[pre-commit] Formatting staged Rust files..."
+
+# Fast path: when no .rs file has unstaged working-tree edits, run `cargo fmt --all`
+# and re-stage formatted Rust files.
+if git diff --quiet -- '*.rs'; then
+    cargo fmt --all
+    git add -- "${STAGED_RS[@]}"
+    git add -u -- '*.rs'
+    exit 0
+fi
+
+# Safe path when unstaged .rs edits exist: format only staged content so unrelated
+# unstaged WIP files and unstaged partial hunks (`git add -p`) remain untouched.
+for file in "${STAGED_RS[@]}"; do
+    if git diff --quiet -- "$file"; then
+        tmp_file="$(mktemp)"
+        if rustfmt --edition 2024 --style-edition 2024 --emit stdout < "$file" > "$tmp_file"; then
+            if ! cmp -s "$file" "$tmp_file"; then
+                cat "$tmp_file" > "$file"
+                git add -- "$file"
+            fi
+            rm -f "$tmp_file"
+        else
+            rm -f "$tmp_file"
+            exit 1
+        fi
+    else
+        index_info="$(git ls-files --stage -- "$file")"
+        mode="${index_info%% *}"
+        formatted_file="$(mktemp)"
+        if git show ":$file" | rustfmt --edition 2024 --style-edition 2024 --emit stdout > "$formatted_file"; then
+            new_blob="$(git hash-object -w "$formatted_file")"
+            rm -f "$formatted_file"
+            git update-index --cacheinfo "$mode" "$new_blob" "$file"
+        else
+            rm -f "$formatted_file"
+            exit 1
+        fi
+    fi
+done

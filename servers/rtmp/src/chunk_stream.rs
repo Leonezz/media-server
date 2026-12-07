@@ -288,9 +288,8 @@ impl RtmpChunkStream {
             },
         }
 
-        if window_ack_size.is_some() {
-            self.chunk_writer
-                .write_window_ack_size_message(window_ack_size.expect("this cannot be none"))?;
+        if let Some(size) = window_ack_size {
+            self.chunk_writer.write_window_ack_size_message(size)?;
             self.flush_chunk().await?;
         }
         Ok(())

@@ -13,7 +13,7 @@ mod imp {
     use crate::{
         cpu::{
             classifier::classify_symbol_module,
-            firefox::build_firefox_profile_json,
+            firefox::{PerThreadStacks, build_firefox_profile_json},
             models::{CpuFunctionHotspot, CpuModuleShare, CpuOverheadSnapshot, CpuThreadShare},
         },
         errors::{ObservabilityError, ObservabilityResult},
@@ -118,8 +118,7 @@ mod imp {
             let mut thread_counts: HashMap<String, u64> = HashMap::new();
             let mut folded_lines: Vec<String> = Vec::with_capacity(report.data.len());
             let mut merged_svg_counts: HashMap<String, u64> = HashMap::new();
-            let mut per_thread_stacks: HashMap<(u32, String), Vec<(Vec<String>, u64)>> =
-                HashMap::new();
+            let mut per_thread_stacks: PerThreadStacks = HashMap::new();
 
             for (frames, raw_count) in &report.data {
                 if *raw_count <= 0 {
@@ -233,7 +232,7 @@ mod imp {
                     pct: pct_of(samples),
                 })
                 .collect();
-            module_breakdown.sort_by(|a, b| b.samples.cmp(&a.samples));
+            module_breakdown.sort_by_key(|a| std::cmp::Reverse(a.samples));
 
             let mut top_functions: Vec<CpuFunctionHotspot> = fn_cum
                 .into_iter()
@@ -269,7 +268,7 @@ mod imp {
                     pct: pct_of(samples),
                 })
                 .collect();
-            thread_breakdown.sort_by(|a, b| b.samples.cmp(&a.samples));
+            thread_breakdown.sort_by_key(|a| std::cmp::Reverse(a.samples));
 
             let mut fg_opts = pprof::flamegraph::Options::default();
             fg_opts.title =

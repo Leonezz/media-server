@@ -154,10 +154,11 @@ impl From<&HashMap<String, String>> for ParsedContext {
         Self {
             video_only: value.contains_key("videoOnly"),
             audio_only: value.contains_key("audioOnly"),
-            backtrack_gop_cnt: value.get("backtraceGopCnt").map_or_else(
-                || ConsumeGopCache::GopCount(1),
-                |s| ConsumeGopCache::GopCount(s.parse().unwrap_or(0)),
-            ),
+            backtrack_gop_cnt: value
+                .get("backtraceGopCnt")
+                .map_or(ConsumeGopCache::GopCount(1), |s| {
+                    ConsumeGopCache::GopCount(s.parse().unwrap_or(0))
+                }),
             preferred_layer,
         }
     }

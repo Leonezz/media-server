@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Run Clippy check across the workspace before pushing (aligned with .github/workflows/lint.yml).
+# Enable once per clone with: git config core.hooksPath .githooks
+set -euo pipefail
+
+if [ -d "$HOME/.cargo/bin" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+ZERO_OID="0000000000000000000000000000000000000000"
+has_refs=0
+has_non_delete=0
+
+if [ ! -t 0 ]; then
+    while read -r _local_ref local_oid _remote_ref _remote_oid; do
+        [ -z "${local_oid:-}" ] && continue
+        has_refs=1
+        if [ "$local_oid" != "$ZERO_OID" ]; then
+            has_non_delete=1
+        fi
+    done
+fi
+
+# Skip clippy when only deleting remote branches/tags
+if [ "$has_refs" -eq 1 ] && [ "$has_non_delete" -eq 0 ]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+echo "[pre-push] Running cargo clippy --workspace -- -D warnings..."
+if ! cargo clippy --workspace -- -D warnings; then
+    echo "[pre-push] Clippy check failed. Fix the issues above, or bypass temporarily with 'git push --no-verify'." >&2
+    exit 1
+fi

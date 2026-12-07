@@ -355,7 +355,7 @@ impl RtcpContext {
             }
 
             const M: u64 = 5;
-            if is_sender
+            !(is_sender
                 && tc
                     .duration_since(
                         p.get_latest_packet_sent_timestamp()
@@ -363,12 +363,7 @@ impl RtcpContext {
                     )
                     .unwrap()
                     .as_millis()
-                    .gt(&t.to_u128().unwrap().checked_mul(M.into()).unwrap())
-            {
-                return false;
-            }
-
-            true
+                    .gt(&t.to_u128().unwrap().checked_mul(M.into()).unwrap()))
         });
     }
 

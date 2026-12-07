@@ -136,17 +136,13 @@ impl RtpMpeg4Fmtp {
     }
 
     pub fn guess_has_au_headers(&self) -> bool {
-        if self.size_length.is_none()
-            && self.index_length.is_none()
-            && self.index_delta_length.is_none()
-            && self.cts_delta_length.is_none()
-            && self.dts_delta_length.is_none()
-            && self.stream_state_indication.is_none()
-            && self.random_access_indication.is_none()
-        {
-            return false;
-        }
-        true
+        self.size_length.is_some()
+            || self.index_length.is_some()
+            || self.index_delta_length.is_some()
+            || self.cts_delta_length.is_some()
+            || self.dts_delta_length.is_some()
+            || self.stream_state_indication.is_some()
+            || self.random_access_indication.is_some()
     }
 
     pub fn validate(&self) -> RtpMpeg4Result<()> {

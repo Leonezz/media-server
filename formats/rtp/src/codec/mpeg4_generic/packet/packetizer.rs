@@ -158,7 +158,7 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
                 .div_ceil(8);
 
         self.au_index = 0;
-        let access_units: Vec<_> = self.access_units.drain(..).collect();
+        let access_units = std::mem::take(&mut self.access_units);
         for au in access_units {
             if au.len() + fragmented_packet_extra_size + self.rtp_header.encoded_len()
                 > self.mtu.to_usize().expect("integer overflow usize")
