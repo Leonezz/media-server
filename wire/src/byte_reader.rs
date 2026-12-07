@@ -2,6 +2,23 @@ use tokio_util::bytes::{Buf, Bytes};
 
 use crate::errors::{WireCodecError, WireCodecResult};
 
+/// Maximum 62-bit integer value representable by RFC 9000 §16 variable-length encoding.
+pub const QUIC_VARINT_MAX: u64 = (1 << 62) - 1;
+
+/// Encoded byte width (`1`, `2`, `4`, or `8`) of an RFC 9000 §16 variable-length integer.
+#[inline]
+pub const fn quic_varint_len(val: u64) -> usize {
+    if val < (1 << 6) {
+        1
+    } else if val < (1 << 14) {
+        2
+    } else if val < (1 << 30) {
+        4
+    } else {
+        8
+    }
+}
+
 /// Zero-panic, zero-copy-capable binary wire reader over any [`Buf`] + [`Clone`] source
 /// (primarily [`Bytes`] in production pipelines and `&[u8]` in unit tests / slice parsers).
 #[derive(Debug, Clone)]
@@ -261,6 +278,39 @@ impl<B: Buf + Clone> ByteReader<B> {
             }
         }
         Err(WireCodecError::VarIntOverflow("uleb128"))
+    }
+
+    /// Peek an RFC 9000 §16 62-bit QUIC variable-length integer (`(value, encoded_byte_len)`)
+    /// without advancing the reader.
+    pub fn peek_quic_varint(&self) -> WireCodecResult<(u64, usize)> {
+        let first = self.peek_u8()?;
+        let len = 1usize << (first >> 6);
+        let val = match len {
+            1 => u64::from(first & 0x3F),
+            2 => u64::from(u16::from_be_bytes(self.peek_array::<2>()?) & 0x3FFF),
+            4 => u64::from(u32::from_be_bytes(self.peek_array::<4>()?) & 0x3FFF_FFFF),
+            8 => u64::from_be_bytes(self.peek_array::<8>()?) & 0x3FFF_FFFF_FFFF_FFFF,
+            _ => unreachable!(),
+        };
+        Ok((val, len))
+    }
+
+    /// Non-blocking RFC 9000 §16 62-bit QUIC variable-length integer read:
+    /// returns `None` without advancing `self` if fewer bytes than required are remaining.
+    #[inline]
+    pub fn try_read_quic_varint(&mut self) -> Option<u64> {
+        let (val, len) = self.peek_quic_varint().ok()?;
+        self.buf.advance(len);
+        Some(val)
+    }
+
+    /// Read an RFC 9000 §16 62-bit QUIC variable-length integer (`vi64`).
+    /// Leaves the reader cursor unadvanced if the multi-byte integer is truncated.
+    #[inline]
+    pub fn read_quic_varint(&mut self) -> WireCodecResult<u64> {
+        let (val, len) = self.peek_quic_varint()?;
+        self.buf.advance(len);
+        Ok(val)
     }
 
     /// Slice `len` bytes out as [`Bytes`] (O(1) zero-copy when `B = Bytes`).

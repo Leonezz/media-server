@@ -44,7 +44,6 @@ use moq_formats::{
         },
         params::{GroupOrder, SetupOption},
     },
-    varint::QuicVarInt,
     webtransport::{
         H3Frame, H3UniStreamType, qpack::HeaderField, write_wt_bi_header, write_wt_uni_header,
     },
@@ -73,8 +72,8 @@ use tokio::{
     sync::oneshot,
     time::timeout,
 };
-use tokio_util::bytes::{Bytes, BytesMut};
-use wire_codec::WireDecode;
+use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireEncodeWith};
 
 const TEST_SPS_NALU: &[u8] = &[
     0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
@@ -252,14 +251,13 @@ impl TestQuicMoqClient {
         }
 
         // Send MOQT SETUP (and H3 Extended CONNECT if WebTransport)
-        let mut setup_bytes = BytesMut::new();
-        ControlStreamMessage::Setup(SetupMessage {
+        let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
             options: vec![
                 SetupOption::Path(path.to_owned()),
                 SetupOption::MoqtImplementation("yams-e2e-client".to_owned()),
             ],
         })
-        .encode(&mut setup_bytes)
+        .encode_to_bytes()
         .unwrap();
 
         let ctrl_sid = if client.is_webtransport {
@@ -272,8 +270,7 @@ impl TestQuicMoqClient {
 
             let connect_bi = client.conn.streams().open(Dir::Bi).unwrap();
             client.wt_connect_sid = Some(connect_bi);
-            let mut h3_req = BytesMut::new();
-            H3Frame::Headers(vec![
+            let h3_req = H3Frame::Headers(vec![
                 HeaderField::new(":method", "CONNECT"),
                 HeaderField::new(":protocol", "webtransport"),
                 HeaderField::new(":scheme", "https"),
@@ -281,13 +278,13 @@ impl TestQuicMoqClient {
                 HeaderField::new(":path", path),
                 HeaderField::new("wt-available-protocols", "\"moqt-23\""),
             ])
-            .encode(&mut h3_req)
+            .encode_to_bytes()
             .unwrap();
             client.conn.send_stream(connect_bi).write(&h3_req).unwrap();
 
             let wt_ctrl = client.conn.streams().open(Dir::Bi).unwrap();
             let mut framed = BytesMut::new();
-            write_wt_bi_header(u64::from(connect_bi), &mut framed).unwrap();
+            write_wt_bi_header(u64::from(connect_bi), &mut ByteWriter::new(&mut framed)).unwrap();
             framed.extend_from_slice(&setup_bytes);
             client.conn.send_stream(wt_ctrl).write(&framed).unwrap();
             wt_ctrl
@@ -415,7 +412,7 @@ impl TestQuicMoqClient {
         let sid = self.conn.streams().open(Dir::Bi).unwrap();
         if let Some(wt_sid) = self.wt_connect_sid {
             let mut hdr = BytesMut::new();
-            write_wt_bi_header(u64::from(wt_sid), &mut hdr).unwrap();
+            write_wt_bi_header(u64::from(wt_sid), &mut ByteWriter::new(&mut hdr)).unwrap();
             self.conn.send_stream(sid).write(&hdr).unwrap();
         }
         sid
@@ -425,7 +422,7 @@ impl TestQuicMoqClient {
         let sid = self.conn.streams().open(Dir::Uni).unwrap();
         if let Some(wt_sid) = self.wt_connect_sid {
             let mut hdr = BytesMut::new();
-            write_wt_uni_header(u64::from(wt_sid), &mut hdr).unwrap();
+            write_wt_uni_header(u64::from(wt_sid), &mut ByteWriter::new(&mut hdr)).unwrap();
             self.conn.send_stream(sid).write(&hdr).unwrap();
         }
         sid
@@ -436,8 +433,7 @@ impl TestQuicMoqClient {
         msg: RequestStreamMessage,
     ) -> (StreamId, RequestStreamMessage) {
         let sid = self.open_moqt_bi();
-        let mut raw = BytesMut::new();
-        msg.encode(&mut raw).unwrap();
+        let raw = msg.encode_to_bytes().unwrap();
         self.conn.send_stream(sid).write(&raw).unwrap();
 
         loop {
@@ -461,32 +457,35 @@ impl TestQuicMoqClient {
         let sid = self.open_moqt_uni();
         let mut buf = BytesMut::new();
         let has_props = objects.iter().any(|(_, p, _)| !p.is_empty());
-        SubgroupHeader {
-            track_alias: alias,
-            group_id,
-            subgroup_id_mode: SubgroupIdMode::Zero,
-            publisher_priority: Some(prio),
-            has_properties: has_props,
-            end_of_group_on_fin: finish,
-        }
-        .encode(&mut buf)
-        .unwrap();
-
-        let mut prev_id: Option<u64> = None;
-        for (oid, props, payload) in objects {
-            let delta = match prev_id {
-                None => *oid,
-                Some(p) => oid - p - 1,
-            };
-            prev_id = Some(*oid);
-            SubgroupObjectRecord {
-                object_id_delta: delta,
-                properties: props.clone(),
-                status: ObjectStatus::Normal,
-                payload: payload.clone(),
+        {
+            let mut writer = ByteWriter::new(&mut buf);
+            SubgroupHeader {
+                track_alias: alias,
+                group_id,
+                subgroup_id_mode: SubgroupIdMode::Zero,
+                publisher_priority: Some(prio),
+                has_properties: has_props,
+                end_of_group_on_fin: finish,
             }
-            .encode(has_props, &mut buf)
+            .encode(&mut writer)
             .unwrap();
+
+            let mut prev_id: Option<u64> = None;
+            for (oid, props, payload) in objects {
+                let delta = match prev_id {
+                    None => *oid,
+                    Some(p) => oid - p - 1,
+                };
+                prev_id = Some(*oid);
+                SubgroupObjectRecord {
+                    object_id_delta: delta,
+                    properties: props.clone(),
+                    status: ObjectStatus::Normal,
+                    payload: payload.clone(),
+                }
+                .encode_with(&mut writer, has_props)
+                .unwrap();
+            }
         }
 
         let mut ss = self.conn.send_stream(sid);
@@ -513,15 +512,18 @@ fn collect_decoded_uni_streams(client: &TestQuicMoqClient) -> DecodedUniStreams 
         }
         let mut slice = raw_buf.clone();
         if client.is_webtransport {
-            let Some(stype) = QuicVarInt::try_read_buf(&mut slice) else {
+            let mut peek = ByteReader::from_slice(&slice[..]);
+            let start_len = peek.remaining();
+            let Some(stype) = peek.try_read_quic_varint() else {
                 continue;
             };
-            if H3UniStreamType::from_wire(stype.value()) != H3UniStreamType::WebTransport {
+            if H3UniStreamType::from_wire(stype) != H3UniStreamType::WebTransport {
                 continue;
             }
-            let Some(_wt_sid) = QuicVarInt::try_read_buf(&mut slice) else {
+            let Some(_wt_sid) = peek.try_read_quic_varint() else {
                 continue;
             };
+            slice.advance(start_len - peek.remaining());
         }
         let Ok(Some(hdr)) = UniStreamHeader::try_decode(&mut slice) else {
             continue;

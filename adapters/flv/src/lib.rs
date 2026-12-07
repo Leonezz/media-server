@@ -109,10 +109,16 @@ pub fn media_frame_to_flv_tag(
                 amf_formats::amf0::string("onMetaData"),
                 amf_formats::amf0::Value::ECMAArray((&on_meta_data).into()),
             ];
+            let data_size = value
+                .iter()
+                .map(amf_formats::amf0::Value::encoded_len)
+                .sum::<usize>()
+                .to_u32()
+                .unwrap();
             Ok(FLVTag {
                 tag_header: flv_formats::tag::flv_tag_header::FLVTagHeader {
                     tag_type: FLVTagType::Script,
-                    data_size: 0,
+                    data_size,
                     timestamp: flv_dts_ms,
                     filter_enabled: false,
                 },

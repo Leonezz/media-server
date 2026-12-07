@@ -1,15 +1,12 @@
 pub mod header_names;
 pub mod transport;
-use std::{
-    fmt,
-    io::{self, Read},
-    str::FromStr,
-};
+use std::{fmt, str::FromStr};
 
 use tokio_util::bytes::Buf;
 use transport::TransportHeader;
+use wire_codec::{ByteReader, WireDecode};
 
-use crate::{consts::common::CRLF_STR, errors::RtspMessageError, util::TextReader};
+use crate::{consts::common::CRLF_STR, errors::RtspMessageError, util::try_read_line};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtspHeader {
@@ -329,16 +326,17 @@ impl fmt::Display for RtspHeaders {
 }
 
 impl RtspHeaders {
-    pub fn try_parse_cursor<R: AsRef<[u8]>>(
-        reader: &mut io::Cursor<R>,
+    /// Non-destructively attempt to decode an RTSP header block terminated by an empty line (`\r\n` / `\n`).
+    pub fn try_decode<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
     ) -> Result<Option<Self>, RtspMessageError> {
         if !reader.has_remaining() {
             return Ok(None);
         }
-        let mut text_reader = TextReader::new(reader.by_ref());
-        let mut headers = vec![];
+        let mut forked = reader.fork();
+        let mut headers = Vec::new();
         loop {
-            let Some(line) = text_reader.try_read_line()? else {
+            let Some(line) = try_read_line(&mut forked)? else {
                 return Ok(None);
             };
 
@@ -346,27 +344,28 @@ impl RtspHeaders {
             if trimmed_line.is_empty() {
                 break;
             }
-            let parts: Vec<_> = trimmed_line.split(':').collect();
-            if parts.len() < 2 {
+            let Some((raw_key, raw_value)) = trimmed_line.split_once(':') else {
                 return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
                     "invalid header line: {}",
                     line
                 )));
-            }
+            };
 
-            let key = parts[0].parse()?;
-            let value = parts[1..].join(":");
-            headers.push((key, value.trim().to_owned()));
+            let key = raw_key.parse()?;
+            headers.push((key, raw_value.trim().to_owned()));
         }
 
+        *reader = forked;
         Ok(Some(Self(headers)))
     }
+}
 
-    pub fn try_parse_from_slice(buf: &[u8]) -> Result<Option<(Self, usize)>, RtspMessageError> {
-        let mut cursor = io::Cursor::new(buf);
-        let Some(headers) = Self::try_parse_cursor(&mut cursor)? else {
-            return Ok(None);
-        };
-        Ok(Some((headers, cursor.position() as usize)))
+impl WireDecode for RtspHeaders {
+    type Error = RtspMessageError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::try_decode(reader)?.ok_or_else(|| {
+            RtspMessageError::InvalidRtspMessageFormat("the message headers are incomplete".into())
+        })
     }
 }

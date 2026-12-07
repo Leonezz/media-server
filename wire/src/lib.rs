@@ -12,7 +12,7 @@ pub mod traits;
 
 pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
 pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
-pub use byte_reader::ByteReader;
+pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
 pub use byte_writer::{ByteWriter, U8Slot, U16BeSlot, U24BeSlot, U32BeSlot};
 pub use errors::{WireCodecError, WireCodecResult};
 pub use nalu::NaluPackaging;
@@ -264,5 +264,46 @@ mod tests {
         assert_eq!(split.len(), 2);
         assert_eq!(&split[0][..], &[0x67, 0x42]);
         assert_eq!(&split[1][..], &[0x65, 0x11, 0x22]);
+    }
+
+    #[test]
+    fn test_quic_varint_rfc9000_boundaries_and_overflow() {
+        let cases = [
+            (0u64, 1usize),
+            (63, 1),
+            (64, 2),
+            (16_383, 2),
+            (16_384, 4),
+            ((1 << 30) - 1, 4),
+            (1 << 30, 8),
+            (QUIC_VARINT_MAX, 8),
+        ];
+        for (val, expected_len) in cases {
+            assert_eq!(quic_varint_len(val), expected_len);
+            let mut buf = BytesMut::new();
+            let mut w = ByteWriter::new(&mut buf);
+            w.write_quic_varint(val).unwrap();
+            assert_eq!(buf.len(), expected_len);
+
+            // Truncated buffer leaves reader cursor unadvanced
+            let mut partial = ByteReader::from_slice(&buf[..expected_len - 1]);
+            assert_eq!(partial.try_read_quic_varint(), None);
+            assert_eq!(partial.remaining(), expected_len - 1);
+            assert!(partial.read_quic_varint().is_err());
+            assert_eq!(partial.remaining(), expected_len - 1);
+
+            let mut full = ByteReader::from_slice(&buf[..]);
+            assert_eq!(full.peek_quic_varint().unwrap(), (val, expected_len));
+            assert_eq!(full.remaining(), expected_len);
+            assert_eq!(full.read_quic_varint().unwrap(), val);
+            assert!(full.is_empty());
+        }
+
+        let mut buf = BytesMut::new();
+        let mut w = ByteWriter::new(&mut buf);
+        assert!(matches!(
+            w.write_quic_varint(QUIC_VARINT_MAX + 1),
+            Err(WireCodecError::VarIntOverflow("quic_varint"))
+        ));
     }
 }

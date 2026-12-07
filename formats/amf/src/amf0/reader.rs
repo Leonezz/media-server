@@ -1,209 +1,142 @@
 use core::time;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode};
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
 
 use crate::errors::{AmfError, AmfResult};
 
 use super::{Value, amf0_marker, amf3};
 
-#[derive(Debug)]
-struct Amf0Referenceable {
+/// Object reference table maintained across nested/sequential AMF0 values.
+#[derive(Debug, Default)]
+pub struct Amf0DecodeContext {
     objects: Vec<Value>,
 }
 
-#[derive(Debug)]
-pub struct Reader<'a, B> {
-    inner: &'a mut ByteReader<B>,
-    referenceable: Amf0Referenceable,
+fn read_utf8<B: Buf + Clone>(reader: &mut ByteReader<B>, len: usize) -> AmfResult<String> {
+    let buffer = reader.read_vec(len)?;
+    Ok(String::from_utf8(buffer)?)
 }
 
-impl<'a, B> Reader<'a, B> {
-    pub fn into_inner(self) -> &'a mut ByteReader<B> {
-        self.inner
-    }
-
-    pub fn inner(&self) -> &ByteReader<B> {
-        self.inner
-    }
-
-    pub fn inner_mut(&mut self) -> &mut ByteReader<B> {
-        self.inner
-    }
-}
-
-impl<'a, B: Buf + Clone> Reader<'a, B> {
-    pub fn new(inner: &'a mut ByteReader<B>) -> Self {
-        Self {
-            inner,
-            referenceable: Amf0Referenceable {
-                objects: Vec::new(),
-            },
+fn read_key_value_pairs<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    ctx: &mut Amf0DecodeContext,
+) -> AmfResult<Vec<(String, Value)>> {
+    let mut result: Vec<(String, Value)> = Vec::new();
+    loop {
+        let len: u16 = reader.read_u16_be()?;
+        let key = read_utf8(reader, len as usize)?;
+        let value = Value::decode_with(reader, &mut *ctx)?;
+        if matches!(value, Value::ObjectEnd) {
+            break;
         }
+        result.push((key, value));
     }
+    Ok(result)
+}
 
-    pub fn read(&mut self) -> AmfResult<Value> {
-        let marker = self.inner.read_u8()?;
+fn read_and_record_referenceable<B: Buf + Clone, F>(
+    reader: &mut ByteReader<B>,
+    ctx: &mut Amf0DecodeContext,
+    f: F,
+) -> AmfResult<Value>
+where
+    F: FnOnce(&mut ByteReader<B>, &mut Amf0DecodeContext) -> AmfResult<Value>,
+{
+    let len = ctx.objects.len();
+    ctx.objects.push(Value::Null);
+    let result = f(reader, ctx)?;
+    ctx.objects[len] = result.clone();
+    Ok(result)
+}
 
+impl WireDecodeWith<&mut Amf0DecodeContext> for Value {
+    type Error = AmfError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        ctx: &mut Amf0DecodeContext,
+    ) -> Result<Self, Self::Error> {
+        let marker = reader.read_u8()?;
         match marker {
-            amf0_marker::NUMBER => self.read_number(),
-            amf0_marker::BOOLEAN => self.read_boolean(),
-            amf0_marker::STRING => self.read_string(),
-            amf0_marker::OBJECT => self.read_anonymous_object(),
+            amf0_marker::NUMBER => Ok(Value::Number(reader.read_f64_be()?)),
+            amf0_marker::BOOLEAN => Ok(Value::Boolean(reader.read_u8()? != 0)),
+            amf0_marker::STRING => {
+                let len = reader.read_u16_be()? as usize;
+                read_utf8(reader, len).map(Value::String)
+            }
+            amf0_marker::OBJECT => read_and_record_referenceable(reader, ctx, |r, c| {
+                let entries = read_key_value_pairs(r, c)?;
+                Ok(Value::Object {
+                    name: None,
+                    entries,
+                })
+            }),
             amf0_marker::MOVIECLIP => Err(AmfError::Unsupported { marker }),
             amf0_marker::NULL => Ok(Value::Null),
             amf0_marker::UNDEFINED => Ok(Value::Undefined),
-            amf0_marker::REFERENCE => self.read_reference(),
-            amf0_marker::ECMA_ARRAY => self.read_ecma_array(),
+            amf0_marker::REFERENCE => {
+                let index = reader.read_u16_be()? as usize;
+                ctx.objects
+                    .get(index)
+                    .ok_or(AmfError::OutOfRangeReference { index })
+                    .and_then(|v| match *v {
+                        Value::Null => Err(AmfError::CircularReference { index }),
+                        _ => Ok(v.clone()),
+                    })
+            }
+            amf0_marker::ECMA_ARRAY => read_and_record_referenceable(reader, ctx, |r, c| {
+                let _len = r.read_u32_be()? as usize;
+                let pairs = read_key_value_pairs(r, c)?;
+                Ok(Value::ECMAArray(pairs))
+            }),
             amf0_marker::OBJECT_END => Ok(Value::ObjectEnd),
-            amf0_marker::STRICT_ARRAY => self.read_strict_array(),
-            amf0_marker::DATE => self.read_date(),
-            amf0_marker::LONG_STRING => self.read_long_string(),
-            amf0_marker::UNSUPPORTED => Err(AmfError::Unsupported { marker }),
-            amf0_marker::RECORDSET => Err(AmfError::Unsupported { marker }),
-            amf0_marker::XML_DOCUMENT => self.read_xml_document(),
-            amf0_marker::TYPED_OBJECT => self.read_typed_object(),
-            amf0_marker::AVMPLUS_OBJECT => self.read_avm_plus(),
+            amf0_marker::STRICT_ARRAY => read_and_record_referenceable(reader, ctx, |r, c| {
+                let len = r.read_u32_be()? as usize;
+                let values = (0..len)
+                    .map(|_| Value::decode_with(r, &mut *c))
+                    .collect::<AmfResult<_>>()?;
+                Ok(Value::StrictArray(values))
+            }),
+            amf0_marker::DATE => {
+                let timestamp = reader.read_f64_be()?;
+                if !(timestamp.is_finite() && timestamp.is_sign_positive()) {
+                    return Err(AmfError::InvalidDate {
+                        milliseconds: timestamp,
+                    });
+                }
+                let time_zone = reader.read_i16_be()?;
+                if time_zone != 0x0000 {
+                    return Err(AmfError::UnexpectedTimeZone { offset: time_zone });
+                }
+                Ok(Value::Date {
+                    time_zone,
+                    millis_timestamp: time::Duration::from_millis(timestamp as u64),
+                })
+            }
+            amf0_marker::LONG_STRING => {
+                let len = reader.read_u32_be()? as usize;
+                read_utf8(reader, len).map(Value::String)
+            }
+            amf0_marker::UNSUPPORTED | amf0_marker::RECORDSET => {
+                Err(AmfError::Unsupported { marker })
+            }
+            amf0_marker::XML_DOCUMENT => {
+                let len = reader.read_u32_be()? as usize;
+                read_utf8(reader, len).map(Value::XMLDocument)
+            }
+            amf0_marker::TYPED_OBJECT => read_and_record_referenceable(reader, ctx, |r, c| {
+                let name_len = r.read_u16_be()? as usize;
+                let name = read_utf8(r, name_len)?;
+                let entries = read_key_value_pairs(r, c)?;
+                Ok(Value::Object {
+                    name: Some(name),
+                    entries,
+                })
+            }),
+            amf0_marker::AVMPLUS_OBJECT => Ok(Value::AVMPlus(amf3::Value::decode(reader)?)),
             _ => Err(AmfError::Unknown { marker }),
         }
-    }
-
-    pub fn read_all(&mut self) -> AmfResult<Vec<Value>> {
-        let mut result = Vec::new();
-        while self.inner.has_remaining() {
-            let Ok(value) = self.read() else {
-                break;
-            };
-            result.push(value);
-        }
-        Ok(result)
-    }
-
-    pub fn read_number(&mut self) -> AmfResult<Value> {
-        let number = self.inner.read_f64_be()?;
-        Ok(Value::Number(number))
-    }
-
-    pub fn read_boolean(&mut self) -> AmfResult<Value> {
-        let bool = self.inner.read_u8()?;
-        Ok(Value::Boolean(bool != 0))
-    }
-
-    fn read_utf8_inner(&mut self, len: usize) -> AmfResult<String> {
-        let buffer = self.inner.read_vec(len)?;
-        Ok(String::from_utf8(buffer)?)
-    }
-
-    pub fn read_string(&mut self) -> AmfResult<Value> {
-        let len = self.inner.read_u16_be()?;
-        self.read_utf8_inner(len as usize).map(Value::String)
-    }
-
-    pub fn read_long_string(&mut self) -> AmfResult<Value> {
-        let len = self.inner.read_u32_be()?;
-        self.read_utf8_inner(len as usize).map(Value::String)
-    }
-
-    fn read_key_value_pairs_inner(&mut self) -> AmfResult<Vec<(String, Value)>> {
-        let mut result: Vec<(String, Value)> = Vec::new();
-        loop {
-            let len: u16 = self.inner.read_u16_be()?;
-            let key = self.read_utf8_inner(len as usize)?;
-            let value = self.read()?;
-            if matches!(value, Value::ObjectEnd) {
-                break;
-            }
-            result.push((key, value));
-        }
-        Ok(result)
-    }
-
-    pub fn read_anonymous_object(&mut self) -> AmfResult<Value> {
-        self.read_and_record_referenceable_inner(|this| {
-            let pairs = this.read_key_value_pairs_inner()?;
-            Ok(Value::Object {
-                name: None,
-                entries: pairs,
-            })
-        })
-    }
-
-    pub fn read_reference(&mut self) -> AmfResult<Value> {
-        let index = self.inner.read_u16_be()? as usize;
-        self.referenceable
-            .objects
-            .get(index)
-            .ok_or(AmfError::OutOfRangeReference { index })
-            .and_then(|v| match *v {
-                Value::Null => Err(AmfError::CircularReference { index }),
-                _ => Ok(v.clone()),
-            })
-    }
-
-    pub fn read_ecma_array(&mut self) -> AmfResult<Value> {
-        self.read_and_record_referenceable_inner(|this| {
-            let _len = this.inner.read_u32_be()? as usize;
-            let pairs = this.read_key_value_pairs_inner()?;
-            Ok(Value::ECMAArray(pairs))
-        })
-    }
-
-    pub fn read_strict_array(&mut self) -> AmfResult<Value> {
-        self.read_and_record_referenceable_inner(|this| {
-            let len = this.inner.read_u32_be()? as usize;
-            let values = (0..len).map(|_| this.read()).collect::<AmfResult<_>>()?;
-            Ok(Value::StrictArray(values))
-        })
-    }
-
-    pub fn read_date(&mut self) -> AmfResult<Value> {
-        let timestamp = self.inner.read_f64_be()?;
-        if !(timestamp.is_finite() && timestamp.is_sign_positive()) {
-            return Err(AmfError::InvalidDate {
-                milliseconds: timestamp,
-            });
-        }
-        let time_zone = self.inner.read_i16_be()?;
-        if time_zone != 0x0000 {
-            return Err(AmfError::UnexpectedTimeZone { offset: time_zone });
-        }
-        Ok(Value::Date {
-            time_zone,
-            millis_timestamp: time::Duration::from_millis(timestamp as u64),
-        })
-    }
-
-    pub fn read_xml_document(&mut self) -> AmfResult<Value> {
-        let len = self.inner.read_u32_be()?;
-        self.read_utf8_inner(len as usize).map(Value::XMLDocument)
-    }
-
-    pub fn read_typed_object(&mut self) -> AmfResult<Value> {
-        self.read_and_record_referenceable_inner(|this| {
-            let name_len = this.inner.read_u16_be()?;
-            let name = this.read_utf8_inner(name_len as usize)?;
-            let pairs = this.read_key_value_pairs_inner()?;
-            Ok(Value::Object {
-                name: Some(name),
-                entries: pairs,
-            })
-        })
-    }
-
-    pub fn read_avm_plus(&mut self) -> AmfResult<Value> {
-        let result = amf3::Reader::new(self.inner).read()?;
-        Ok(Value::AVMPlus(result))
-    }
-
-    fn read_and_record_referenceable_inner<F>(&mut self, f: F) -> AmfResult<Value>
-    where
-        F: FnOnce(&mut Self) -> AmfResult<Value>,
-    {
-        let len = self.referenceable.objects.len();
-        self.referenceable.objects.push(Value::Null);
-        let result = f(self)?;
-        self.referenceable.objects[len] = result.clone();
-        Ok(result)
     }
 }
 
@@ -211,7 +144,8 @@ impl WireDecode for Value {
     type Error = AmfError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        Reader::new(reader).read()
+        let mut ctx = Amf0DecodeContext::default();
+        Self::decode_with(reader, &mut ctx)
     }
 }
 
@@ -219,7 +153,7 @@ impl WireDecode for Value {
 mod tests {
     use core::time;
 
-    use wire_codec::{ByteReader, WireCodecError};
+    use wire_codec::{WireCodecError, WireDecode};
 
     use crate::{
         amf0::{Value, amf0_marker},
@@ -227,13 +161,10 @@ mod tests {
         errors::AmfError,
     };
 
-    use super::Reader;
-
     macro_rules! decode {
         ($file:expr) => {{
             let data = include_bytes!($file);
-            let mut br = ByteReader::from_slice(&data[..]);
-            Reader::new(&mut br).read()
+            Value::decode_from_slice(&data[..])
         }};
     }
 

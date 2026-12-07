@@ -1,13 +1,14 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     primitives::{GroupId, Location, PublisherPriority, RequestId, SubscriberPriority},
     transport::kvp::{RawKeyValuePair, RawParamValue, decode_counted_kvps, encode_counted_kvps},
-    varint::QuicVarInt,
+    varint::{QuicVarInt, read_varint_u64, write_varint_u64},
 };
 
 /// Normative `AUTHORIZATION_TOKEN` alias mode (`draft-ietf-moq-transport` §9.2.1.1).
@@ -28,49 +29,28 @@ pub enum AuthToken {
 }
 
 impl AuthToken {
+    #[inline]
     pub fn to_bytes(&self) -> MoqFormatResult<Bytes> {
-        let mut buf = BytesMut::with_capacity(32);
-        match self {
-            Self::Delete { alias } => {
-                QuicVarInt(0x0).write_buf(&mut buf)?;
-                QuicVarInt::new(*alias)?.write_buf(&mut buf)?;
-            }
-            Self::Register {
-                alias,
-                token_type,
-                token_value,
-            } => {
-                QuicVarInt(0x1).write_buf(&mut buf)?;
-                QuicVarInt::new(*alias)?.write_buf(&mut buf)?;
-                QuicVarInt::new(*token_type)?.write_buf(&mut buf)?;
-                buf.put_slice(token_value);
-            }
-            Self::UseAlias { alias } => {
-                QuicVarInt(0x2).write_buf(&mut buf)?;
-                QuicVarInt::new(*alias)?.write_buf(&mut buf)?;
-            }
-            Self::UseValue {
-                token_type,
-                token_value,
-            } => {
-                QuicVarInt(0x3).write_buf(&mut buf)?;
-                QuicVarInt::new(*token_type)?.write_buf(&mut buf)?;
-                buf.put_slice(token_value);
-            }
-        }
-        Ok(buf.freeze())
+        self.encode_to_bytes()
     }
 
-    pub fn from_bytes(mut raw: Bytes) -> MoqFormatResult<Self> {
-        let alias_type = QuicVarInt::read_buf(&mut raw, "auth_token.alias_type")
-            .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias_type".to_owned()))?
-            .0;
+    #[inline]
+    pub fn from_bytes(raw: Bytes) -> MoqFormatResult<Self> {
+        Self::decode_from_bytes(raw)
+    }
+}
+
+impl WireDecode for AuthToken {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let alias_type = read_varint_u64(reader, "auth_token.alias_type")
+            .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias_type".to_owned()))?;
         match alias_type {
             0x0 => {
-                let alias = QuicVarInt::read_buf(&mut raw, "auth_token.alias")
-                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?
-                    .0;
-                if raw.has_remaining() {
+                let alias = read_varint_u64(reader, "auth_token.alias")
+                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
+                if reader.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
                         "trailing bytes in DELETE token".to_owned(),
                     ));
@@ -78,25 +58,22 @@ impl AuthToken {
                 Ok(Self::Delete { alias })
             }
             0x1 => {
-                let alias = QuicVarInt::read_buf(&mut raw, "auth_token.alias")
-                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?
-                    .0;
-                let token_type = QuicVarInt::read_buf(&mut raw, "auth_token.token_type")
-                    .map_err(|_| {
+                let alias = read_varint_u64(reader, "auth_token.alias")
+                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
+                let token_type =
+                    read_varint_u64(reader, "auth_token.token_type").map_err(|_| {
                         MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
-                    })?
-                    .0;
+                    })?;
                 Ok(Self::Register {
                     alias,
                     token_type,
-                    token_value: raw,
+                    token_value: reader.read_remaining_bytes(),
                 })
             }
             0x2 => {
-                let alias = QuicVarInt::read_buf(&mut raw, "auth_token.alias")
-                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?
-                    .0;
-                if raw.has_remaining() {
+                let alias = read_varint_u64(reader, "auth_token.alias")
+                    .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
+                if reader.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
                         "trailing bytes in USE_ALIAS token".to_owned(),
                     ));
@@ -104,19 +81,75 @@ impl AuthToken {
                 Ok(Self::UseAlias { alias })
             }
             0x3 => {
-                let token_type = QuicVarInt::read_buf(&mut raw, "auth_token.token_type")
-                    .map_err(|_| {
+                let token_type =
+                    read_varint_u64(reader, "auth_token.token_type").map_err(|_| {
                         MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
-                    })?
-                    .0;
+                    })?;
                 Ok(Self::UseValue {
                     token_type,
-                    token_value: raw,
+                    token_value: reader.read_remaining_bytes(),
                 })
             }
             other => Err(MoqFormatError::MalformedAuthToken(format!(
                 "unknown alias_type {other:#x}"
             ))),
+        }
+    }
+}
+
+impl WireEncode for AuthToken {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        match self {
+            Self::Delete { alias } => {
+                write_varint_u64(writer, 0x0)?;
+                write_varint_u64(writer, *alias)?;
+            }
+            Self::Register {
+                alias,
+                token_type,
+                token_value,
+            } => {
+                write_varint_u64(writer, 0x1)?;
+                write_varint_u64(writer, *alias)?;
+                write_varint_u64(writer, *token_type)?;
+                writer.write_slice(token_value);
+            }
+            Self::UseAlias { alias } => {
+                write_varint_u64(writer, 0x2)?;
+                write_varint_u64(writer, *alias)?;
+            }
+            Self::UseValue {
+                token_type,
+                token_value,
+            } => {
+                write_varint_u64(writer, 0x3)?;
+                write_varint_u64(writer, *token_type)?;
+                writer.write_slice(token_value);
+            }
+        }
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        match self {
+            Self::Delete { alias } | Self::UseAlias { alias } => {
+                1 + QuicVarInt::encoded_len(*alias)
+            }
+            Self::Register {
+                alias,
+                token_type,
+                token_value,
+            } => {
+                1 + QuicVarInt::encoded_len(*alias)
+                    + QuicVarInt::encoded_len(*token_type)
+                    + token_value.len()
+            }
+            Self::UseValue {
+                token_type,
+                token_value,
+            } => 1 + QuicVarInt::encoded_len(*token_type) + token_value.len(),
         }
     }
 }
@@ -225,16 +258,16 @@ impl SetupOption {
         }
     }
 
-    pub fn encode_list<B: BufMut>(opts: &[Self], buf: &mut B) -> MoqFormatResult<()> {
+    pub fn encode_list(opts: &[Self], writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
         let mut raw = Vec::with_capacity(opts.len());
         for opt in opts {
             raw.push(opt.to_raw()?);
         }
-        encode_counted_kvps(&raw, buf)
+        encode_counted_kvps(&raw, writer)
     }
 
-    pub fn decode_list(buf: &mut Bytes) -> MoqFormatResult<Vec<Self>> {
-        let raw = decode_counted_kvps(buf, "setup_options")?;
+    pub fn decode_list<B: Buf + Clone>(reader: &mut ByteReader<B>) -> MoqFormatResult<Vec<Self>> {
+        let raw = decode_counted_kvps(reader, "setup_options")?;
         raw.into_iter().map(Self::from_raw).collect()
     }
 }
@@ -292,36 +325,38 @@ impl SubscriptionFilter {
     pub const FILTER_ABSOLUTE_START: u64 = 0x3;
     pub const FILTER_ABSOLUTE_RANGE: u64 = 0x4;
 
-    pub fn write_buf<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
-        match self {
-            Self::NextGroupStart => QuicVarInt(Self::FILTER_NEXT_GROUP_START).write_buf(buf)?,
-            Self::LatestObject => QuicVarInt(Self::FILTER_LATEST_OBJECT).write_buf(buf)?,
-            Self::AbsoluteStart { start } => {
-                QuicVarInt(Self::FILTER_ABSOLUTE_START).write_buf(buf)?;
-                start.write_buf(buf)?;
-            }
-            Self::AbsoluteRange { start, end_group } => {
-                QuicVarInt(Self::FILTER_ABSOLUTE_RANGE).write_buf(buf)?;
-                start.write_buf(buf)?;
-                QuicVarInt::new(end_group.0)?.write_buf(buf)?;
-            }
-        }
-        Ok(())
+    #[inline]
+    pub fn to_bytes(&self) -> MoqFormatResult<Bytes> {
+        self.encode_to_bytes()
     }
 
-    pub fn read_buf(buf: &mut Bytes) -> MoqFormatResult<Self> {
-        let kind = QuicVarInt::read_buf(buf, "subscription_filter.type")?.0;
+    pub fn from_bytes(raw: Bytes) -> MoqFormatResult<Self> {
+        let mut reader = ByteReader::from_bytes(raw);
+        let filter = Self::decode(&mut reader)?;
+        if reader.has_remaining() {
+            return Err(MoqFormatError::ProtocolViolation(
+                "trailing bytes in SUBSCRIPTION_FILTER parameter".to_owned(),
+            ));
+        }
+        Ok(filter)
+    }
+}
+
+impl WireDecode for SubscriptionFilter {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let kind = read_varint_u64(reader, "subscription_filter.type")?;
         match kind {
             Self::FILTER_NEXT_GROUP_START => Ok(Self::NextGroupStart),
             Self::FILTER_LATEST_OBJECT => Ok(Self::LatestObject),
             Self::FILTER_ABSOLUTE_START => {
-                let start = Location::read_buf(buf, "subscription_filter.start")?;
+                let start = Location::decode(reader)?;
                 Ok(Self::AbsoluteStart { start })
             }
             Self::FILTER_ABSOLUTE_RANGE => {
-                let start = Location::read_buf(buf, "subscription_filter.start")?;
-                let end_group =
-                    GroupId(QuicVarInt::read_buf(buf, "subscription_filter.end_group")?.0);
+                let start = Location::decode(reader)?;
+                let end_group = GroupId(read_varint_u64(reader, "subscription_filter.end_group")?);
                 if end_group < start.group {
                     return Err(MoqFormatError::ProtocolViolation(format!(
                         "AbsoluteRange end_group {} < start.group {}",
@@ -335,21 +370,35 @@ impl SubscriptionFilter {
             ))),
         }
     }
+}
 
-    pub fn to_bytes(&self) -> MoqFormatResult<Bytes> {
-        let mut buf = BytesMut::with_capacity(16);
-        self.write_buf(&mut buf)?;
-        Ok(buf.freeze())
+impl WireEncode for SubscriptionFilter {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        match self {
+            Self::NextGroupStart => write_varint_u64(writer, Self::FILTER_NEXT_GROUP_START),
+            Self::LatestObject => write_varint_u64(writer, Self::FILTER_LATEST_OBJECT),
+            Self::AbsoluteStart { start } => {
+                write_varint_u64(writer, Self::FILTER_ABSOLUTE_START)?;
+                start.encode(writer)
+            }
+            Self::AbsoluteRange { start, end_group } => {
+                write_varint_u64(writer, Self::FILTER_ABSOLUTE_RANGE)?;
+                start.encode(writer)?;
+                write_varint_u64(writer, end_group.0)
+            }
+        }
     }
 
-    pub fn from_bytes(mut raw: Bytes) -> MoqFormatResult<Self> {
-        let filter = Self::read_buf(&mut raw)?;
-        if raw.has_remaining() {
-            return Err(MoqFormatError::ProtocolViolation(
-                "trailing bytes in SUBSCRIPTION_FILTER parameter".to_owned(),
-            ));
+    fn encoded_size_hint(&self) -> usize {
+        match self {
+            Self::NextGroupStart | Self::LatestObject => 1,
+            Self::AbsoluteStart { start } => 1 + start.encoded_len(),
+            Self::AbsoluteRange { start, end_group } => {
+                1 + start.encoded_len() + QuicVarInt::encoded_len(end_group.0)
+            }
         }
-        Ok(filter)
     }
 }
 
@@ -460,16 +509,16 @@ impl MessageParameter {
         }
     }
 
-    pub fn encode_list<B: BufMut>(params: &[Self], buf: &mut B) -> MoqFormatResult<()> {
+    pub fn encode_list(params: &[Self], writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
         let mut raw = Vec::with_capacity(params.len());
         for p in params {
             raw.push(p.to_raw()?);
         }
-        encode_counted_kvps(&raw, buf)
+        encode_counted_kvps(&raw, writer)
     }
 
-    pub fn decode_list(buf: &mut Bytes) -> MoqFormatResult<Vec<Self>> {
-        let raw = decode_counted_kvps(buf, "message_parameters")?;
+    pub fn decode_list<B: Buf + Clone>(reader: &mut ByteReader<B>) -> MoqFormatResult<Vec<Self>> {
+        let raw = decode_counted_kvps(reader, "message_parameters")?;
         raw.into_iter().map(Self::from_raw).collect()
     }
 }

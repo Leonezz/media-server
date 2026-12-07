@@ -2,7 +2,7 @@
 use core::time;
 
 use tokio_util::bytes::Buf;
-use wire_codec::ByteReader;
+use wire_codec::{ByteReader, WireDecodeWith};
 
 mod reader;
 mod reader_test;
@@ -11,7 +11,7 @@ mod writer_test;
 
 use crate::errors::AmfResult;
 
-pub use self::reader::Reader;
+pub use self::reader::Amf3DecodeContext;
 
 /// @see: 3.1 Overview
 mod amf3_marker {
@@ -105,7 +105,19 @@ pub struct Amf3Trait {
 
 impl Value {
     pub fn read_all<B: Buf + Clone>(reader: &mut ByteReader<B>) -> AmfResult<Vec<Self>> {
-        Reader::new(reader).read_all()
+        let mut ctx = Amf3DecodeContext::default();
+        let mut result = Vec::new();
+        while reader.has_remaining() {
+            let forked = reader.fork();
+            match Self::decode_with(reader, &mut ctx) {
+                Ok(value) => result.push(value),
+                Err(_) => {
+                    *reader = forked;
+                    break;
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn try_as_str(&self) -> Option<&str> {

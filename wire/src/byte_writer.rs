@@ -1,6 +1,9 @@
 use tokio_util::bytes::{BufMut, BytesMut};
 
-use crate::errors::{WireCodecError, WireCodecResult};
+use crate::{
+    byte_reader::QUIC_VARINT_MAX,
+    errors::{WireCodecError, WireCodecResult},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct U8Slot(usize);
@@ -214,6 +217,24 @@ impl<'a> ByteWriter<'a> {
                 break;
             }
         }
+    }
+
+    /// Write an RFC 9000 §16 62-bit QUIC variable-length integer (`1`, `2`, `4`, or `8` bytes).
+    #[inline]
+    pub fn write_quic_varint(&mut self, val: u64) -> WireCodecResult<()> {
+        if val > QUIC_VARINT_MAX {
+            return Err(WireCodecError::VarIntOverflow("quic_varint"));
+        }
+        if val < (1 << 6) {
+            self.buf.put_u8(val as u8);
+        } else if val < (1 << 14) {
+            self.buf.put_u16(0x4000 | (val as u16));
+        } else if val < (1 << 30) {
+            self.buf.put_u32(0x8000_0000 | (val as u32));
+        } else {
+            self.buf.put_u64(0xC000_0000_0000_0000 | val);
+        }
+        Ok(())
     }
 
     #[inline]

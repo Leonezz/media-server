@@ -58,6 +58,14 @@ impl WireEncode for Value {
             Value::AMF3Value(v) => v.encode(writer),
         }
     }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        match self {
+            Value::AMF0Value(v) => v.encoded_len(),
+            Value::AMF3Value(v) => v.encoded_len(),
+        }
+    }
 }
 
 impl Value {

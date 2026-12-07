@@ -9,10 +9,10 @@ use std::collections::HashMap;
 
 use aes::{Aes128, Aes256};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce, aead::AeadInOut};
-use byteorder::{BigEndian, ByteOrder};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use dimpl::SrtpProfile;
 use utils::crypto::hmac::sha1_hmac;
+use wire_codec::ByteReader;
 
 use crate::errors::{WebRtcServerError, WebRtcServerResult};
 
@@ -351,9 +351,7 @@ impl SrtpContext {
 
     /// Encrypt a plaintext RTP packet into SRTP.
     pub fn protect_rtp(&mut self, rtp: &[u8]) -> WebRtcServerResult<Vec<u8>> {
-        let header_len = parse_rtp_header_len(rtp)?;
-        let seq = BigEndian::read_u16(&rtp[2..4]);
-        let ssrc = BigEndian::read_u32(&rtp[8..12]);
+        let (header_len, seq, ssrc) = parse_rtp_header_meta(rtp)?;
 
         let state = self.ssrc_states.entry(ssrc).or_default();
         let roc = state.estimate_roc(seq).unwrap_or(state.roc);
@@ -390,9 +388,7 @@ impl SrtpContext {
 
     /// Decrypt and authenticate an SRTP packet into plaintext RTP.
     pub fn unprotect_rtp(&mut self, srtp: &[u8]) -> WebRtcServerResult<Vec<u8>> {
-        let header_len = parse_rtp_header_len(srtp)?;
-        let seq = BigEndian::read_u16(&srtp[2..4]);
-        let ssrc = BigEndian::read_u32(&srtp[8..12]);
+        let (header_len, seq, ssrc) = parse_rtp_header_meta(srtp)?;
 
         let (roc, index) = {
             let state = self.ssrc_states.entry(ssrc).or_default();
@@ -462,7 +458,7 @@ impl SrtpContext {
                 "RTCP packet shorter than 8 bytes".into(),
             ));
         }
-        let ssrc = BigEndian::read_u32(&rtcp[4..8]);
+        let ssrc = ByteReader::from_slice(&rtcp[4..8]).read_u32_be().unwrap();
         let index = self.srtcp_index & 0x7FFF_FFFF;
         self.srtcp_index = self.srtcp_index.wrapping_add(1) & 0x7FFF_FFFF;
         let e_and_index = (SRTCP_E_FLAG | index).to_be_bytes();
@@ -503,7 +499,7 @@ impl SrtpContext {
         if srtcp.len() < 12 {
             return Err(WebRtcServerError::Srtp("SRTCP packet too short".into()));
         }
-        let ssrc = BigEndian::read_u32(&srtcp[4..8]);
+        let ssrc = ByteReader::from_slice(&srtcp[4..8]).read_u32_be().unwrap();
 
         match self.profile {
             SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => {
@@ -512,7 +508,9 @@ impl SrtpContext {
                 }
                 let idx_start = srtcp.len() - 4;
                 let e_and_index_bytes = &srtcp[idx_start..];
-                let e_and_index = BigEndian::read_u32(e_and_index_bytes);
+                let e_and_index = ByteReader::from_slice(e_and_index_bytes)
+                    .read_u32_be()
+                    .unwrap();
                 let encrypted = (e_and_index & SRTCP_E_FLAG) != 0;
                 let index = e_and_index & 0x7FFF_FFFF;
 
@@ -556,7 +554,9 @@ impl SrtpContext {
                 }
                 let tag_start = srtcp.len() - SHA1_80_TAG_LEN;
                 let idx_start = tag_start - 4;
-                let e_and_index = BigEndian::read_u32(&srtcp[idx_start..tag_start]);
+                let e_and_index = ByteReader::from_slice(&srtcp[idx_start..tag_start])
+                    .read_u32_be()
+                    .unwrap();
                 let encrypted = (e_and_index & SRTCP_E_FLAG) != 0;
                 let index = e_and_index & 0x7FFF_FFFF;
 
@@ -595,33 +595,36 @@ impl SrtpContext {
     }
 }
 
-fn parse_rtp_header_len(rtp: &[u8]) -> WebRtcServerResult<usize> {
-    if rtp.len() < 12 {
+fn parse_rtp_header_meta(rtp: &[u8]) -> WebRtcServerResult<(usize, u16, u32)> {
+    let mut reader = ByteReader::from_slice(rtp);
+    if reader.remaining() < 12 {
         return Err(WebRtcServerError::Srtp(
             "RTP packet shorter than 12 bytes".into(),
         ));
     }
-    let cc = (rtp[0] & 0x0F) as usize;
-    let has_ext = (rtp[0] & 0x10) != 0;
-    let mut offset = 12 + cc * 4;
-    if rtp.len() < offset {
-        return Err(WebRtcServerError::Srtp("RTP CSRC list truncated".into()));
-    }
+    let b0 = reader.read_u8().unwrap();
+    let _b1 = reader.read_u8().unwrap();
+    let seq = reader.read_u16_be().unwrap();
+    let _ts = reader.read_u32_be().unwrap();
+    let ssrc = reader.read_u32_be().unwrap();
+    let cc = (b0 & 0x0F) as usize;
+    let has_ext = (b0 & 0x10) != 0;
+    reader
+        .advance(cc * 4)
+        .map_err(|_| WebRtcServerError::Srtp("RTP CSRC list truncated".into()))?;
     if has_ext {
-        if rtp.len() < offset + 4 {
-            return Err(WebRtcServerError::Srtp(
-                "RTP header extension truncated".into(),
-            ));
-        }
-        let ext_words = BigEndian::read_u16(&rtp[offset + 2..offset + 4]) as usize;
-        offset += 4 + ext_words * 4;
-        if rtp.len() < offset {
-            return Err(WebRtcServerError::Srtp(
-                "RTP header extension payload truncated".into(),
-            ));
-        }
+        let _ext_profile = reader
+            .read_u16_be()
+            .map_err(|_| WebRtcServerError::Srtp("RTP header extension truncated".into()))?;
+        let ext_words = reader
+            .read_u16_be()
+            .map_err(|_| WebRtcServerError::Srtp("RTP header extension truncated".into()))?
+            as usize;
+        reader.advance(ext_words * 4).map_err(|_| {
+            WebRtcServerError::Srtp("RTP header extension payload truncated".into())
+        })?;
     }
-    Ok(offset)
+    Ok((rtp.len() - reader.remaining(), seq, ssrc))
 }
 
 fn build_gcm_srtp_nonce(salt: &[u8], ssrc: u32, roc: u32, seq: u16) -> [u8; 12] {
@@ -693,7 +696,7 @@ mod tests {
             0x12, 0x34, 0x56, 0x78, // SSRC
             0x65, 0x88, 0x84, 0x21, 0xde, 0xad, 0xbe, 0xef, // payload
         ];
-        BigEndian::write_u16(&mut pkt[2..4], seq);
+        pkt[2..4].copy_from_slice(&seq.to_be_bytes());
         pkt
     }
 

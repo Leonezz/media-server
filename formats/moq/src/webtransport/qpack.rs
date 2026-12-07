@@ -1,7 +1,8 @@
 //! RFC 9204 QPACK zero-dynamic-table (`MAX_TABLE_CAPACITY = 0`) encoder/decoder
 //! with RFC 7541 Appendix B canonical Huffman decoding for HTTP/3 Extended CONNECT.
 
-use tokio_util::bytes::{Buf, BufMut};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter};
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
 
@@ -20,8 +21,12 @@ impl HeaderField {
     }
 }
 
-/// Read an RFC 7541 §5.1 prefix integer from `slice`.
-fn read_prefix_int(slice: &mut &[u8], prefix_bits: u8, first_byte: u8) -> MoqFormatResult<u64> {
+/// Read an RFC 7541 §5.1 prefix integer from `reader`.
+fn read_prefix_int<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    prefix_bits: u8,
+    first_byte: u8,
+) -> MoqFormatResult<u64> {
     let mask = ((1u16 << prefix_bits) - 1) as u8;
     let mut value = u64::from(first_byte & mask);
     if value < u64::from(mask) {
@@ -29,13 +34,9 @@ fn read_prefix_int(slice: &mut &[u8], prefix_bits: u8, first_byte: u8) -> MoqFor
     }
     let mut shift = 0u32;
     loop {
-        if slice.is_empty() {
-            return Err(MoqFormatError::WebTransportFraming(
-                "truncated QPACK prefix integer".to_owned(),
-            ));
-        }
-        let b = slice[0];
-        slice.advance(1);
+        let b = reader.read_u8().map_err(|_| {
+            MoqFormatError::WebTransportFraming("truncated QPACK prefix integer".to_owned())
+        })?;
         value = value
             .checked_add(u64::from(b & 0x7F) << shift)
             .ok_or_else(|| {
@@ -53,44 +54,36 @@ fn read_prefix_int(slice: &mut &[u8], prefix_bits: u8, first_byte: u8) -> MoqFor
     }
 }
 
-fn write_prefix_int<B: BufMut>(buf: &mut B, prefix_bits: u8, flags: u8, mut value: u64) {
+fn write_prefix_int(writer: &mut ByteWriter<'_>, prefix_bits: u8, flags: u8, mut value: u64) {
     let mask = (1u64 << prefix_bits) - 1;
     if value < mask {
-        buf.put_u8(flags | (value as u8));
+        writer.write_u8(flags | (value as u8));
         return;
     }
-    buf.put_u8(flags | (mask as u8));
+    writer.write_u8(flags | (mask as u8));
     value -= mask;
     while value >= 128 {
-        buf.put_u8(((value & 0x7F) as u8) | 0x80);
+        writer.write_u8(((value & 0x7F) as u8) | 0x80);
         value >>= 7;
     }
-    buf.put_u8(value as u8);
+    writer.write_u8(value as u8);
 }
 
-fn read_qpack_string(
-    slice: &mut &[u8],
+fn read_qpack_string<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
     huffman_bit_mask: u8,
     len_prefix_bits: u8,
 ) -> MoqFormatResult<String> {
-    if slice.is_empty() {
-        return Err(MoqFormatError::WebTransportFraming(
-            "truncated QPACK string header".to_owned(),
-        ));
-    }
-    let first = slice[0];
-    slice.advance(1);
+    let first = reader.read_u8().map_err(|_| {
+        MoqFormatError::WebTransportFraming("truncated QPACK string header".to_owned())
+    })?;
     let is_huffman = (first & huffman_bit_mask) != 0;
-    let len = read_prefix_int(slice, len_prefix_bits, first)? as usize;
-    if slice.len() < len {
-        return Err(MoqFormatError::WebTransportFraming(
-            "truncated QPACK string body".to_owned(),
-        ));
-    }
-    let raw = &slice[..len];
-    slice.advance(len);
+    let len = read_prefix_int(reader, len_prefix_bits, first)? as usize;
+    let raw = reader.read_bytes(len).map_err(|_| {
+        MoqFormatError::WebTransportFraming("truncated QPACK string body".to_owned())
+    })?;
     let bytes = if is_huffman {
-        huffman_decode(raw)?
+        huffman_decode(&raw)?
     } else {
         raw.to_vec()
     };
@@ -99,95 +92,92 @@ fn read_qpack_string(
     })
 }
 
-fn write_literal_plain_str<B: BufMut>(buf: &mut B, flags: u8, len_prefix_bits: u8, s: &str) {
+fn write_literal_plain_str(writer: &mut ByteWriter<'_>, flags: u8, len_prefix_bits: u8, s: &str) {
     let bytes = s.as_bytes();
-    write_prefix_int(buf, len_prefix_bits, flags, bytes.len() as u64);
-    buf.put_slice(bytes);
+    write_prefix_int(writer, len_prefix_bits, flags, bytes.len() as u64);
+    writer.write_slice(bytes);
 }
 
 /// Encode a stateless QPACK Field Section (`Required Insert Count = 0`, `Base = 0`).
-pub fn encode_qpack_headers<B: BufMut>(headers: &[HeaderField], buf: &mut B) {
+pub fn encode_qpack_headers(headers: &[HeaderField], writer: &mut ByteWriter<'_>) {
     // Prefix: Required Insert Count = 0, Delta Base = 0
-    buf.put_u8(0x00);
-    buf.put_u8(0x00);
+    writer.write_u8(0x00);
+    writer.write_u8(0x00);
 
     for h in headers {
         if h.name == ":status" && h.value == "200" {
             // Static table index 25 (:status = 200): 0b11_011001 = 0xD9
-            buf.put_u8(0xC0 | 25);
+            writer.write_u8(0xC0 | 25);
         } else if h.name == ":method" && h.value == "CONNECT" {
             // Static table index 15 (:method = CONNECT): 0b11_001111 = 0xCF
-            buf.put_u8(0xC0 | 15);
+            writer.write_u8(0xC0 | 15);
         } else if h.name == ":scheme" && h.value == "https" {
             // Static table index 23 (:scheme = https): 0b11_010111 = 0xD7
-            buf.put_u8(0xC0 | 23);
+            writer.write_u8(0xC0 | 23);
         } else {
             // Literal Field Line With Literal Name (`0b001_0_0_xxx`, N=0, H_name=0, 3-bit name len)
             let lower_name = h.name.to_ascii_lowercase();
-            write_literal_plain_str(buf, 0x20, 3, &lower_name);
-            write_literal_plain_str(buf, 0x00, 7, &h.value);
+            write_literal_plain_str(writer, 0x20, 3, &lower_name);
+            write_literal_plain_str(writer, 0x00, 7, &h.value);
         }
     }
 }
 
 /// Decode a stateless QPACK Field Section (`Required Insert Count == 0`).
-pub fn decode_qpack_headers(mut slice: &[u8]) -> MoqFormatResult<Vec<HeaderField>> {
-    if slice.len() < 2 {
+pub fn decode_qpack_headers<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+) -> MoqFormatResult<Vec<HeaderField>> {
+    if reader.remaining() < 2 {
         return Err(MoqFormatError::WebTransportFraming(
             "QPACK header block shorter than 2-byte prefix".to_owned(),
         ));
     }
-    let b0 = slice[0];
-    slice.advance(1);
-    let req_insert_count = read_prefix_int(&mut slice, 8, b0)?;
+    let b0 = reader.read_u8()?;
+    let req_insert_count = read_prefix_int(reader, 8, b0)?;
     if req_insert_count != 0 {
         return Err(MoqFormatError::WebTransportFraming(format!(
             "dynamic QPACK table disallowed (Required Insert Count = {req_insert_count})"
         )));
     }
-    if slice.is_empty() {
-        return Err(MoqFormatError::WebTransportFraming(
-            "missing QPACK Delta Base byte".to_owned(),
-        ));
-    }
-    let b1 = slice[0];
-    slice.advance(1);
-    let _delta_base = read_prefix_int(&mut slice, 7, b1)?;
+    let b1 = reader.read_u8().map_err(|_| {
+        MoqFormatError::WebTransportFraming("missing QPACK Delta Base byte".to_owned())
+    })?;
+    let _delta_base = read_prefix_int(reader, 7, b1)?;
 
     let mut out = Vec::new();
-    while !slice.is_empty() {
-        let first = slice[0];
+    while reader.has_remaining() {
+        let first = reader.peek_u8()?;
         if (first & 0x80) != 0 {
             // Indexed Field Line: `1_T_xxxxxx`
-            slice.advance(1);
+            reader.advance(1)?;
             if (first & 0x40) == 0 {
                 return Err(MoqFormatError::WebTransportFraming(
                     "dynamic table reference in Indexed Field Line".to_owned(),
                 ));
             }
-            let idx = read_prefix_int(&mut slice, 6, first)? as usize;
+            let idx = read_prefix_int(reader, 6, first)? as usize;
             let (name, val) = static_table_entry(idx).ok_or_else(|| {
                 MoqFormatError::WebTransportFraming(format!("invalid QPACK static index {idx}"))
             })?;
             out.push(HeaderField::new(name, val));
         } else if (first & 0x40) != 0 {
             // Literal Field Line With Name Reference: `01_N_T_xxxx`
-            slice.advance(1);
+            reader.advance(1)?;
             if (first & 0x10) == 0 {
                 return Err(MoqFormatError::WebTransportFraming(
                     "dynamic table reference in Literal With Name Reference".to_owned(),
                 ));
             }
-            let idx = read_prefix_int(&mut slice, 4, first)? as usize;
+            let idx = read_prefix_int(reader, 4, first)? as usize;
             let (name, _) = static_table_entry(idx).ok_or_else(|| {
                 MoqFormatError::WebTransportFraming(format!("invalid QPACK static index {idx}"))
             })?;
-            let val = read_qpack_string(&mut slice, 0x80, 7)?;
+            let val = read_qpack_string(reader, 0x80, 7)?;
             out.push(HeaderField::new(name, val));
         } else if (first & 0x20) != 0 {
             // Literal Field Line With Literal Name: `001_N_H_xxx`
-            let name = read_qpack_string(&mut slice, 0x08, 3)?;
-            let val = read_qpack_string(&mut slice, 0x80, 7)?;
+            let name = read_qpack_string(reader, 0x08, 3)?;
+            let val = read_qpack_string(reader, 0x80, 7)?;
             out.push(HeaderField::new(name, val));
         } else {
             return Err(MoqFormatError::WebTransportFraming(format!(

@@ -7,7 +7,12 @@ mod tests {
     use crate::amf3::Value;
 
     macro_rules! encode {
-        ($value:expr) => {{ ($value).encode_to_vec().unwrap() }};
+        ($value:expr) => {{
+            let v = &$value;
+            let bytes = v.encode_to_vec().unwrap();
+            assert_eq!(bytes.len(), v.encoded_len());
+            bytes
+        }};
     }
 
     #[test]

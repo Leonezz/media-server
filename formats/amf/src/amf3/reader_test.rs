@@ -2,15 +2,14 @@
 mod tests {
     use core::time;
 
-    use wire_codec::{ByteReader, WireCodecError};
+    use wire_codec::{WireCodecError, WireDecode};
 
-    use crate::{amf3::Reader, amf3::Value, errors::AmfError};
+    use crate::{amf3::Value, errors::AmfError};
 
     macro_rules! decode {
         ($file:expr) => {{
             let data = include_bytes!($file);
-            let mut br = ByteReader::from_slice(&data[..]);
-            Reader::new(&mut br).read()
+            Value::decode_from_slice(&data[..])
         }};
     }
 

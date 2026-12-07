@@ -19,7 +19,6 @@ thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v4"] }
 rand = { workspace = true }
-byteorder = { workspace = true }
 time = { workspace = true }
 
 dimpl = { workspace = true }

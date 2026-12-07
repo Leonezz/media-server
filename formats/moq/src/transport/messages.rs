@@ -1,6 +1,12 @@
 use std::time::Duration;
 
-use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio_util::{
+    bytes::{Buf, Bytes, BytesMut},
+    codec::Decoder,
+};
+use wire_codec::{
+    ByteReader, ByteWriter, FramedWireCodec, WireCodecError, WireDecode, WireEncode, WireFrame,
+};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
@@ -12,7 +18,7 @@ use crate::{
         kvp::{decode_single_stream_kvps, encode_single_stream_kvps},
         params::{GroupOrder, MessageParameter, SetupOption, SubscriptionFilter},
     },
-    varint::{QuicVarInt, read_varint_string, write_varint_str},
+    varint::{read_varint_string, read_varint_u64, write_varint_str, write_varint_u64},
 };
 
 // ============================================================================
@@ -36,62 +42,55 @@ pub const MSG_PUBLISH: u64 = 0x1D;
 pub const MSG_PUBLISH_OK: u64 = 0x1E;
 pub const MSG_SETUP: u64 = 0x2F00;
 
-/// Encode a MOQT control or request-stream message using `Type (vi64) + Length (u16 BE) + Payload`.
-pub fn encode_framed_message<F, B>(msg_type: u64, buf: &mut B, write_body: F) -> MoqFormatResult<()>
+/// Single-pass MOQT message encoder (`Type (vi64) + Length (u16 BE) + Payload`) using
+/// [`ByteWriter`] backpatching slots without an intermediate payload buffer.
+pub fn encode_framed_message<F>(
+    msg_type: u64,
+    writer: &mut ByteWriter<'_>,
+    write_body: F,
+) -> MoqFormatResult<()>
 where
-    B: BufMut,
-    F: FnOnce(&mut BytesMut) -> MoqFormatResult<()>,
+    F: FnOnce(&mut ByteWriter<'_>) -> MoqFormatResult<()>,
 {
-    let mut payload = BytesMut::with_capacity(64);
-    write_body(&mut payload)?;
-    let len =
-        u16::try_from(payload.len()).map_err(|_| MoqFormatError::MessageTooLarge(payload.len()))?;
-    QuicVarInt::new(msg_type)?.write_buf(buf)?;
-    buf.put_u16(len);
-    buf.put_slice(&payload);
+    write_varint_u64(writer, msg_type)?;
+    let slot = writer.reserve_u16_be();
+    write_body(writer)?;
+    writer.finish_u16_be(slot).map_err(|e| match e {
+        WireCodecError::LengthOverflow { value, .. } => MoqFormatError::MessageTooLarge(value),
+        other => MoqFormatError::Wire(other),
+    })?;
     Ok(())
 }
 
-/// Non-blocking frame extractor for Sans-I/O stream buffers.
+/// Non-destructively peek the total wire byte length of a `Type (vi64) + Length (u16 BE) + Payload`
+/// MOQT message once its header is buffered.
+#[inline]
+fn peek_moqt_framed_len(buf: &[u8]) -> Option<usize> {
+    let mut peek = ByteReader::from_slice(buf);
+    let _msg_type = peek.try_read_quic_varint()?;
+    let payload_len = peek.read_u16_be().ok()? as usize;
+    let header_len = buf.len() - peek.remaining();
+    Some(header_len + payload_len)
+}
+
+/// Non-blocking raw frame extractor for Sans-I/O stream buffers.
 /// Returns `Ok(None)` if `buf` does not yet hold a complete `Type (vi64) + Length (16) + Payload`.
 pub fn try_extract_raw_frame(buf: &mut BytesMut) -> MoqFormatResult<Option<(u64, Bytes)>> {
-    let mut peek = CursorSlice {
-        slice: buf.as_ref(),
-        pos: 0,
-    };
-    let Some(msg_type) = QuicVarInt::try_read_buf(&mut peek) else {
+    let mut peek = ByteReader::from_slice(&buf[..]);
+    let Some(msg_type) = peek.try_read_quic_varint() else {
         return Ok(None);
     };
-    if peek.remaining() < 2 {
+    let Ok(payload_len_u16) = peek.read_u16_be() else {
         return Ok(None);
-    }
-    let payload_len = peek.get_u16() as usize;
+    };
+    let payload_len = payload_len_u16 as usize;
     if peek.remaining() < payload_len {
         return Ok(None);
     }
-    let header_len = peek.pos;
+    let header_len = buf.len() - peek.remaining();
     buf.advance(header_len);
     let payload = buf.split_to(payload_len).freeze();
-    Ok(Some((msg_type.0, payload)))
-}
-
-struct CursorSlice<'a> {
-    slice: &'a [u8],
-    pos: usize,
-}
-
-impl Buf for CursorSlice<'_> {
-    fn remaining(&self) -> usize {
-        self.slice.len().saturating_sub(self.pos)
-    }
-
-    fn chunk(&self) -> &[u8] {
-        &self.slice[self.pos..]
-    }
-
-    fn advance(&mut self, cnt: usize) {
-        self.pos += cnt;
-    }
+    Ok(Some((msg_type, payload)))
 }
 
 // ============================================================================
@@ -142,35 +141,56 @@ pub enum ControlStreamMessage {
 }
 
 impl ControlStreamMessage {
-    pub fn encode<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
+    #[inline]
+    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
+        FramedWireCodec::<Self>::new().decode(buf)
+    }
+}
+
+impl WireEncode for ControlStreamMessage {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
-            Self::Setup(setup) => encode_framed_message(MSG_SETUP, buf, |body| {
+            Self::Setup(setup) => encode_framed_message(MSG_SETUP, writer, |body| {
                 let mut raw = Vec::with_capacity(setup.options.len());
                 for opt in &setup.options {
                     raw.push(opt.to_raw()?);
                 }
                 encode_single_stream_kvps(&raw, body)
             }),
-            Self::Goaway(goaway) => encode_framed_message(MSG_GOAWAY, buf, |body| {
+            Self::Goaway(goaway) => encode_framed_message(MSG_GOAWAY, writer, |body| {
                 write_varint_str(body, &goaway.new_session_uri)?;
                 if let Some(d) = goaway.timeout {
-                    QuicVarInt::new(d.as_millis() as u64)?.write_buf(body)?;
+                    write_varint_u64(body, d.as_millis() as u64)?;
                 }
                 Ok(())
             }),
-            Self::MaxRequestId(id) => encode_framed_message(MSG_MAX_REQUEST_ID, buf, |body| {
-                QuicVarInt::new(id.0)?.write_buf(body)
+            Self::MaxRequestId(id) => encode_framed_message(MSG_MAX_REQUEST_ID, writer, |body| {
+                write_varint_u64(body, id.0)
             }),
-            Self::RequestsBlocked(id) => encode_framed_message(MSG_REQUESTS_BLOCKED, buf, |body| {
-                QuicVarInt::new(id.0)?.write_buf(body)
-            }),
+            Self::RequestsBlocked(id) => {
+                encode_framed_message(MSG_REQUESTS_BLOCKED, writer, |body| {
+                    write_varint_u64(body, id.0)
+                })
+            }
         }
     }
+}
 
-    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        let Some((msg_type, mut payload)) = try_extract_raw_frame(buf)? else {
-            return Ok(None);
-        };
+impl WireDecode for ControlStreamMessage {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let msg_type = read_varint_u64(reader, "control.message_type")?;
+        let payload_len = reader
+            .read_u16_be()
+            .map_err(|_| MoqFormatError::UnexpectedEof("control.message_length"))?
+            as usize;
+        let mut payload = reader
+            .split_sub_reader(payload_len)
+            .map_err(|_| MoqFormatError::UnexpectedEof("control.message_payload"))?;
+
         let msg = match msg_type {
             MSG_SETUP => {
                 let raw_kvps = decode_single_stream_kvps(&mut payload, "setup.options")?;
@@ -183,9 +203,10 @@ impl ControlStreamMessage {
             MSG_GOAWAY => {
                 let new_session_uri = read_varint_string(&mut payload, "goaway.new_session_uri")?;
                 let timeout = if payload.has_remaining() {
-                    Some(Duration::from_millis(
-                        QuicVarInt::read_buf(&mut payload, "goaway.timeout")?.0,
-                    ))
+                    Some(Duration::from_millis(read_varint_u64(
+                        &mut payload,
+                        "goaway.timeout",
+                    )?))
                 } else {
                     None
                 };
@@ -195,11 +216,11 @@ impl ControlStreamMessage {
                 })
             }
             MSG_MAX_REQUEST_ID => {
-                let id = RequestId(QuicVarInt::read_buf(&mut payload, "max_request_id")?.0);
+                let id = RequestId(read_varint_u64(&mut payload, "max_request_id")?);
                 Self::MaxRequestId(id)
             }
             MSG_REQUESTS_BLOCKED => {
-                let id = RequestId(QuicVarInt::read_buf(&mut payload, "requests_blocked")?.0);
+                let id = RequestId(read_varint_u64(&mut payload, "requests_blocked")?);
                 Self::RequestsBlocked(id)
             }
             other => {
@@ -208,13 +229,21 @@ impl ControlStreamMessage {
                 )));
             }
         };
+
         if payload.has_remaining() {
             return Err(MoqFormatError::ProtocolViolation(format!(
                 "trailing {} bytes in control message {msg_type:#x}",
                 payload.remaining()
             )));
         }
-        Ok(Some(msg))
+        Ok(msg)
+    }
+}
+
+impl WireFrame for ControlStreamMessage {
+    #[inline]
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        Ok(peek_moqt_framed_len(buf))
     }
 }
 
@@ -426,130 +455,149 @@ impl RequestStreamMessage {
         )
     }
 
-    pub fn encode<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
+    #[inline]
+    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
+        FramedWireCodec::<Self>::new().decode(buf)
+    }
+}
+
+impl WireEncode for RequestStreamMessage {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
-            Self::Subscribe(m) => encode_framed_message(MSG_SUBSCRIBE, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                m.track.write_buf(body)?;
+            Self::Subscribe(m) => encode_framed_message(MSG_SUBSCRIBE, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                m.track.encode(body)?;
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::SubscribeOk(m) => encode_framed_message(MSG_SUBSCRIBE_OK, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                QuicVarInt::new(m.track_alias.0)?.write_buf(body)?;
+            Self::SubscribeOk(m) => encode_framed_message(MSG_SUBSCRIBE_OK, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                write_varint_u64(body, m.track_alias.0)?;
                 MessageParameter::encode_list(&m.parameters, body)
             }),
             Self::PublishNamespace(m) => {
-                encode_framed_message(MSG_PUBLISH_NAMESPACE, buf, |body| {
-                    QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                    m.namespace.write_buf(body)?;
+                encode_framed_message(MSG_PUBLISH_NAMESPACE, writer, |body| {
+                    write_varint_u64(body, m.request_id.0)?;
+                    m.namespace.encode(body)?;
                     MessageParameter::encode_list(&m.parameters, body)
                 })
             }
             Self::SubscribeNamespace(m) => {
-                encode_framed_message(MSG_SUBSCRIBE_NAMESPACE, buf, |body| {
-                    QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                    m.namespace_prefix.write_buf(body)?;
+                encode_framed_message(MSG_SUBSCRIBE_NAMESPACE, writer, |body| {
+                    write_varint_u64(body, m.request_id.0)?;
+                    m.namespace_prefix.encode(body)?;
                     MessageParameter::encode_list(&m.parameters, body)
                 })
             }
-            Self::Publish(m) => encode_framed_message(MSG_PUBLISH, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                m.track.write_buf(body)?;
-                QuicVarInt::new(m.track_alias.0)?.write_buf(body)?;
-                QuicVarInt::new(m.group_order.to_wire())?.write_buf(body)?;
+            Self::Publish(m) => encode_framed_message(MSG_PUBLISH, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                m.track.encode(body)?;
+                write_varint_u64(body, m.track_alias.0)?;
+                write_varint_u64(body, m.group_order.to_wire())?;
                 match m.largest_location {
                     Some(loc) => {
-                        body.put_u8(1);
-                        loc.write_buf(body)?;
+                        body.write_u8(1);
+                        loc.encode(body)?;
                     }
-                    None => body.put_u8(0),
+                    None => body.write_u8(0),
                 }
-                body.put_u8(u8::from(m.forward));
+                body.write_u8(u8::from(m.forward));
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::PublishOk(m) => encode_framed_message(MSG_PUBLISH_OK, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                body.put_u8(u8::from(m.forward));
-                body.put_u8(m.subscriber_priority.0);
-                QuicVarInt::new(m.group_order.to_wire())?.write_buf(body)?;
-                m.filter.write_buf(body)?;
+            Self::PublishOk(m) => encode_framed_message(MSG_PUBLISH_OK, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                body.write_u8(u8::from(m.forward));
+                body.write_u8(m.subscriber_priority.0);
+                write_varint_u64(body, m.group_order.to_wire())?;
+                m.filter.encode(body)?;
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::PublishDone(m) => encode_framed_message(MSG_PUBLISH_DONE, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                QuicVarInt::new(m.status_code.to_code())?.write_buf(body)?;
-                QuicVarInt::new(m.stream_count)?.write_buf(body)?;
+            Self::PublishDone(m) => encode_framed_message(MSG_PUBLISH_DONE, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                write_varint_u64(body, m.status_code.to_code())?;
+                write_varint_u64(body, m.stream_count)?;
                 write_varint_str(body, &m.reason_phrase)
             }),
-            Self::Fetch(m) => encode_framed_message(MSG_FETCH, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                body.put_u8(m.subscriber_priority.0);
-                QuicVarInt::new(m.group_order.to_wire())?.write_buf(body)?;
+            Self::Fetch(m) => encode_framed_message(MSG_FETCH, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                body.write_u8(m.subscriber_priority.0);
+                write_varint_u64(body, m.group_order.to_wire())?;
                 match &m.mode {
                     FetchMode::Standalone { track, start, end } => {
-                        QuicVarInt(0x1).write_buf(body)?;
-                        track.write_buf(body)?;
-                        start.write_buf(body)?;
-                        end.write_buf(body)?;
+                        write_varint_u64(body, 0x1)?;
+                        track.encode(body)?;
+                        start.encode(body)?;
+                        end.encode(body)?;
                     }
                     FetchMode::RelativeJoining {
                         joining_request_id,
                         joining_start_offset,
                     } => {
-                        QuicVarInt(0x2).write_buf(body)?;
-                        QuicVarInt::new(joining_request_id.0)?.write_buf(body)?;
-                        QuicVarInt::new(*joining_start_offset)?.write_buf(body)?;
+                        write_varint_u64(body, 0x2)?;
+                        write_varint_u64(body, joining_request_id.0)?;
+                        write_varint_u64(body, *joining_start_offset)?;
                     }
                     FetchMode::AbsoluteJoining {
                         joining_request_id,
                         joining_start_group,
                     } => {
-                        QuicVarInt(0x3).write_buf(body)?;
-                        QuicVarInt::new(joining_request_id.0)?.write_buf(body)?;
-                        QuicVarInt::new(joining_start_group.0)?.write_buf(body)?;
+                        write_varint_u64(body, 0x3)?;
+                        write_varint_u64(body, joining_request_id.0)?;
+                        write_varint_u64(body, joining_start_group.0)?;
                     }
                 }
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::FetchOk(m) => encode_framed_message(MSG_FETCH_OK, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                QuicVarInt::new(m.group_order.to_wire())?.write_buf(body)?;
-                body.put_u8(u8::from(m.end_of_track));
-                m.end_location.write_buf(body)?;
+            Self::FetchOk(m) => encode_framed_message(MSG_FETCH_OK, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                write_varint_u64(body, m.group_order.to_wire())?;
+                body.write_u8(u8::from(m.end_of_track));
+                m.end_location.encode(body)?;
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::TrackStatus(m) => encode_framed_message(MSG_TRACK_STATUS, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                m.track.write_buf(body)?;
+            Self::TrackStatus(m) => encode_framed_message(MSG_TRACK_STATUS, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                m.track.encode(body)?;
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::RequestUpdate(m) => encode_framed_message(MSG_REQUEST_UPDATE, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
+            Self::RequestUpdate(m) => encode_framed_message(MSG_REQUEST_UPDATE, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::RequestOk(m) => encode_framed_message(MSG_REQUEST_OK, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
+            Self::RequestOk(m) => encode_framed_message(MSG_REQUEST_OK, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
                 MessageParameter::encode_list(&m.parameters, body)
             }),
-            Self::RequestError(m) => encode_framed_message(MSG_REQUEST_ERROR, buf, |body| {
-                QuicVarInt::new(m.request_id.0)?.write_buf(body)?;
-                QuicVarInt::new(m.error_code.to_code())?.write_buf(body)?;
+            Self::RequestError(m) => encode_framed_message(MSG_REQUEST_ERROR, writer, |body| {
+                write_varint_u64(body, m.request_id.0)?;
+                write_varint_u64(body, m.error_code.to_code())?;
                 let retry_wire = m.retry_interval_ms.map_or(0, |ms| ms.saturating_add(1));
-                QuicVarInt::new(retry_wire)?.write_buf(body)?;
+                write_varint_u64(body, retry_wire)?;
                 write_varint_str(body, &m.reason_phrase)
             }),
         }
     }
+}
 
-    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        let Some((msg_type, mut payload)) = try_extract_raw_frame(buf)? else {
-            return Ok(None);
-        };
+impl WireDecode for RequestStreamMessage {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let msg_type = read_varint_u64(reader, "request.message_type")?;
+        let payload_len = reader
+            .read_u16_be()
+            .map_err(|_| MoqFormatError::UnexpectedEof("request.message_length"))?
+            as usize;
+        let mut payload = reader
+            .split_sub_reader(payload_len)
+            .map_err(|_| MoqFormatError::UnexpectedEof("request.message_payload"))?;
         let p = &mut payload;
+
         let msg = match msg_type {
             MSG_SUBSCRIBE => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "subscribe.request_id")?.0);
-                let track = FullTrackName::read_buf(p)?;
+                let request_id = RequestId(read_varint_u64(p, "subscribe.request_id")?);
+                let track = FullTrackName::decode(p)?;
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::Subscribe(SubscribeRequest {
                     request_id,
@@ -558,9 +606,8 @@ impl RequestStreamMessage {
                 })
             }
             MSG_SUBSCRIBE_OK => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "subscribe_ok.request_id")?.0);
-                let track_alias =
-                    TrackAlias(QuicVarInt::read_buf(p, "subscribe_ok.track_alias")?.0);
+                let request_id = RequestId(read_varint_u64(p, "subscribe_ok.request_id")?);
+                let track_alias = TrackAlias(read_varint_u64(p, "subscribe_ok.track_alias")?);
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::SubscribeOk(SubscribeOkMessage {
                     request_id,
@@ -569,9 +616,8 @@ impl RequestStreamMessage {
                 })
             }
             MSG_PUBLISH_NAMESPACE => {
-                let request_id =
-                    RequestId(QuicVarInt::read_buf(p, "publish_namespace.request_id")?.0);
-                let namespace = TrackNamespace::read_buf(p)?;
+                let request_id = RequestId(read_varint_u64(p, "publish_namespace.request_id")?);
+                let namespace = TrackNamespace::decode(p)?;
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::PublishNamespace(PublishNamespaceRequest {
                     request_id,
@@ -580,9 +626,8 @@ impl RequestStreamMessage {
                 })
             }
             MSG_SUBSCRIBE_NAMESPACE => {
-                let request_id =
-                    RequestId(QuicVarInt::read_buf(p, "subscribe_namespace.request_id")?.0);
-                let namespace_prefix = TrackNamespace::read_buf(p)?;
+                let request_id = RequestId(read_varint_u64(p, "subscribe_namespace.request_id")?);
+                let namespace_prefix = TrackNamespace::decode(p)?;
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::SubscribeNamespace(SubscribeNamespaceRequest {
                     request_id,
@@ -591,17 +636,14 @@ impl RequestStreamMessage {
                 })
             }
             MSG_PUBLISH => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "publish.request_id")?.0);
-                let track = FullTrackName::read_buf(p)?;
-                let track_alias = TrackAlias(QuicVarInt::read_buf(p, "publish.track_alias")?.0);
+                let request_id = RequestId(read_varint_u64(p, "publish.request_id")?);
+                let track = FullTrackName::decode(p)?;
+                let track_alias = TrackAlias(read_varint_u64(p, "publish.track_alias")?);
                 let group_order =
-                    GroupOrder::from_wire(QuicVarInt::read_buf(p, "publish.group_order")?.0)?;
-                if p.remaining() < 1 {
-                    return Err(MoqFormatError::UnexpectedEof("publish.content_exists"));
-                }
+                    GroupOrder::from_wire(read_varint_u64(p, "publish.group_order")?)?;
                 let content_exists = read_bool_u8(p, "publish.content_exists")?;
                 let largest_location = if content_exists {
-                    Some(Location::read_buf(p, "publish.largest_location")?)
+                    Some(Location::decode(p)?)
                 } else {
                     None
                 };
@@ -618,15 +660,15 @@ impl RequestStreamMessage {
                 })
             }
             MSG_PUBLISH_OK => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "publish_ok.request_id")?.0);
+                let request_id = RequestId(read_varint_u64(p, "publish_ok.request_id")?);
                 let forward = read_bool_u8(p, "publish_ok.forward")?;
-                if p.remaining() < 1 {
-                    return Err(MoqFormatError::UnexpectedEof("publish_ok.priority"));
-                }
-                let subscriber_priority = SubscriberPriority(p.get_u8());
+                let subscriber_priority = SubscriberPriority(
+                    p.read_u8()
+                        .map_err(|_| MoqFormatError::UnexpectedEof("publish_ok.priority"))?,
+                );
                 let group_order =
-                    GroupOrder::from_wire(QuicVarInt::read_buf(p, "publish_ok.group_order")?.0)?;
-                let filter = SubscriptionFilter::read_buf(p)?;
+                    GroupOrder::from_wire(read_varint_u64(p, "publish_ok.group_order")?)?;
+                let filter = SubscriptionFilter::decode(p)?;
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::PublishOk(PublishOkMessage {
                     request_id,
@@ -638,10 +680,10 @@ impl RequestStreamMessage {
                 })
             }
             MSG_PUBLISH_DONE => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "publish_done.request_id")?.0);
+                let request_id = RequestId(read_varint_u64(p, "publish_done.request_id")?);
                 let status_code =
-                    RequestErrorCode::from_code(QuicVarInt::read_buf(p, "publish_done.status")?.0);
-                let stream_count = QuicVarInt::read_buf(p, "publish_done.stream_count")?.0;
+                    RequestErrorCode::from_code(read_varint_u64(p, "publish_done.status")?);
+                let stream_count = read_varint_u64(p, "publish_done.stream_count")?;
                 let reason_phrase = read_varint_string(p, "publish_done.reason")?;
                 Self::PublishDone(PublishDoneMessage {
                     request_id,
@@ -651,36 +693,32 @@ impl RequestStreamMessage {
                 })
             }
             MSG_FETCH => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "fetch.request_id")?.0);
-                if p.remaining() < 1 {
-                    return Err(MoqFormatError::UnexpectedEof("fetch.priority"));
-                }
-                let subscriber_priority = SubscriberPriority(p.get_u8());
-                let group_order =
-                    GroupOrder::from_wire(QuicVarInt::read_buf(p, "fetch.group_order")?.0)?;
-                let fetch_type = QuicVarInt::read_buf(p, "fetch.type")?.0;
+                let request_id = RequestId(read_varint_u64(p, "fetch.request_id")?);
+                let subscriber_priority = SubscriberPriority(
+                    p.read_u8()
+                        .map_err(|_| MoqFormatError::UnexpectedEof("fetch.priority"))?,
+                );
+                let group_order = GroupOrder::from_wire(read_varint_u64(p, "fetch.group_order")?)?;
+                let fetch_type = read_varint_u64(p, "fetch.type")?;
                 let mode = match fetch_type {
                     0x1 => {
-                        let track = FullTrackName::read_buf(p)?;
-                        let start = Location::read_buf(p, "fetch.start")?;
-                        let end = Location::read_buf(p, "fetch.end")?;
+                        let track = FullTrackName::decode(p)?;
+                        let start = Location::decode(p)?;
+                        let end = Location::decode(p)?;
                         FetchMode::Standalone { track, start, end }
                     }
                     0x2 => {
-                        let joining_request_id =
-                            RequestId(QuicVarInt::read_buf(p, "fetch.joining_id")?.0);
-                        let joining_start_offset =
-                            QuicVarInt::read_buf(p, "fetch.joining_offset")?.0;
+                        let joining_request_id = RequestId(read_varint_u64(p, "fetch.joining_id")?);
+                        let joining_start_offset = read_varint_u64(p, "fetch.joining_offset")?;
                         FetchMode::RelativeJoining {
                             joining_request_id,
                             joining_start_offset,
                         }
                     }
                     0x3 => {
-                        let joining_request_id =
-                            RequestId(QuicVarInt::read_buf(p, "fetch.joining_id")?.0);
+                        let joining_request_id = RequestId(read_varint_u64(p, "fetch.joining_id")?);
                         let joining_start_group =
-                            GroupId(QuicVarInt::read_buf(p, "fetch.joining_group")?.0);
+                            GroupId(read_varint_u64(p, "fetch.joining_group")?);
                         FetchMode::AbsoluteJoining {
                             joining_request_id,
                             joining_start_group,
@@ -702,11 +740,11 @@ impl RequestStreamMessage {
                 })
             }
             MSG_FETCH_OK => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "fetch_ok.request_id")?.0);
+                let request_id = RequestId(read_varint_u64(p, "fetch_ok.request_id")?);
                 let group_order =
-                    GroupOrder::from_wire(QuicVarInt::read_buf(p, "fetch_ok.group_order")?.0)?;
+                    GroupOrder::from_wire(read_varint_u64(p, "fetch_ok.group_order")?)?;
                 let end_of_track = read_bool_u8(p, "fetch_ok.end_of_track")?;
-                let end_location = Location::read_buf(p, "fetch_ok.end_location")?;
+                let end_location = Location::decode(p)?;
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::FetchOk(FetchOkMessage {
                     request_id,
@@ -717,8 +755,8 @@ impl RequestStreamMessage {
                 })
             }
             MSG_TRACK_STATUS => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "track_status.request_id")?.0);
-                let track = FullTrackName::read_buf(p)?;
+                let request_id = RequestId(read_varint_u64(p, "track_status.request_id")?);
+                let track = FullTrackName::decode(p)?;
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::TrackStatus(TrackStatusRequest {
                     request_id,
@@ -727,7 +765,7 @@ impl RequestStreamMessage {
                 })
             }
             MSG_REQUEST_UPDATE => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "request_update.request_id")?.0);
+                let request_id = RequestId(read_varint_u64(p, "request_update.request_id")?);
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::RequestUpdate(RequestUpdateMessage {
                     request_id,
@@ -735,7 +773,7 @@ impl RequestStreamMessage {
                 })
             }
             MSG_REQUEST_OK => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "request_ok.request_id")?.0);
+                let request_id = RequestId(read_varint_u64(p, "request_ok.request_id")?);
                 let parameters = MessageParameter::decode_list(p)?;
                 Self::RequestOk(RequestOkMessage {
                     request_id,
@@ -743,10 +781,10 @@ impl RequestStreamMessage {
                 })
             }
             MSG_REQUEST_ERROR => {
-                let request_id = RequestId(QuicVarInt::read_buf(p, "request_error.request_id")?.0);
+                let request_id = RequestId(read_varint_u64(p, "request_error.request_id")?);
                 let error_code =
-                    RequestErrorCode::from_code(QuicVarInt::read_buf(p, "request_error.code")?.0);
-                let retry_wire = QuicVarInt::read_buf(p, "request_error.retry_interval")?.0;
+                    RequestErrorCode::from_code(read_varint_u64(p, "request_error.code")?);
+                let retry_wire = read_varint_u64(p, "request_error.retry_interval")?;
                 let retry_interval_ms = retry_wire.checked_sub(1);
                 let reason_phrase = read_varint_string(p, "request_error.reason")?;
                 Self::RequestError(RequestErrorMessage {
@@ -762,21 +800,32 @@ impl RequestStreamMessage {
                 )));
             }
         };
+
         if p.has_remaining() {
             return Err(MoqFormatError::ProtocolViolation(format!(
                 "trailing {} bytes in request message {msg_type:#x}",
                 p.remaining()
             )));
         }
-        Ok(Some(msg))
+        Ok(msg)
     }
 }
 
-fn read_bool_u8(buf: &mut Bytes, field: &'static str) -> MoqFormatResult<bool> {
-    if !buf.has_remaining() {
-        return Err(MoqFormatError::UnexpectedEof(field));
+impl WireFrame for RequestStreamMessage {
+    #[inline]
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        Ok(peek_moqt_framed_len(buf))
     }
-    match buf.get_u8() {
+}
+
+fn read_bool_u8<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    field: &'static str,
+) -> MoqFormatResult<bool> {
+    let b = reader
+        .read_u8()
+        .map_err(|_| MoqFormatError::UnexpectedEof(field))?;
+    match b {
         0 => Ok(false),
         1 => Ok(true),
         other => Err(MoqFormatError::ProtocolViolation(format!(
@@ -787,10 +836,8 @@ fn read_bool_u8(buf: &mut Bytes, field: &'static str) -> MoqFormatResult<bool> {
 
 /// Helper used by `SETUP` where options span the entire payload without a leading count varint.
 pub fn encode_setup_for_test(opts: &[SetupOption]) -> MoqFormatResult<Bytes> {
-    let mut b = BytesMut::new();
     ControlStreamMessage::Setup(SetupMessage {
         options: opts.to_vec(),
     })
-    .encode(&mut b)?;
-    Ok(b.freeze())
+    .encode_to_bytes()
 }

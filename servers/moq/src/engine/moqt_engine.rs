@@ -26,6 +26,7 @@ use moq_formats::{
 };
 use quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
+use wire_codec::{ByteWriter, WireDecode, WireEncode, WireEncodeWith};
 
 /// Default initial `MAX_REQUEST_ID` credit granted to peers (`128` client requests: even IDs `0..=254`).
 const INITIAL_MAX_CLIENT_REQUEST_ID: u64 = 256;
@@ -494,7 +495,7 @@ impl MoqtSessionEngine {
         if self.closed || !self.setup_completed {
             return;
         }
-        match ObjectDatagram::decode(data) {
+        match ObjectDatagram::decode_from_bytes(data) {
             Ok(dgram) => {
                 if let Some(track) = self.inbound_alias_to_track.get(&dgram.track_alias).cloned() {
                     self.pending_events.push(MoqtSessionEvent::InboundObject {
@@ -522,15 +523,14 @@ impl MoqtSessionEngine {
         let Some(&stream_id) = self.req_id_to_stream.get(&request_id) else {
             return;
         };
-        let mut buf = BytesMut::with_capacity(16);
         let msg = RequestStreamMessage::RequestOk(RequestOkMessage {
             request_id,
             parameters: Vec::new(),
         });
-        if msg.encode(&mut buf).is_ok() {
+        if let Ok(bytes) = msg.encode_to_bytes() {
             self.pending_actions.push(MoqtTransportAction::WriteStream {
                 stream_id,
-                bytes: buf.freeze(),
+                bytes,
                 fin: false,
             });
         }
@@ -554,7 +554,6 @@ impl MoqtSessionEngine {
         let Some(&stream_id) = self.req_id_to_stream.get(&request_id) else {
             return;
         };
-        let mut buf = BytesMut::with_capacity(32);
         let msg =
             RequestStreamMessage::PublishOk(moq_formats::transport::messages::PublishOkMessage {
                 request_id,
@@ -564,10 +563,10 @@ impl MoqtSessionEngine {
                 filter: SubscriptionFilter::LatestObject,
                 parameters: Vec::new(),
             });
-        if msg.encode(&mut buf).is_ok() {
+        if let Ok(bytes) = msg.encode_to_bytes() {
             self.pending_actions.push(MoqtTransportAction::WriteStream {
                 stream_id,
-                bytes: buf.freeze(),
+                bytes,
                 fin: false,
             });
         }
@@ -595,12 +594,11 @@ impl MoqtSessionEngine {
                 MessageParameter::SubscriptionFilter(SubscriptionFilter::LatestObject),
             ],
         });
-        let mut buf = BytesMut::with_capacity(64);
-        req.encode(&mut buf).ok()?;
+        let initial_bytes = req.encode_to_bytes().ok()?;
         self.pending_actions
             .push(MoqtTransportAction::OpenBiRequestStream {
                 request_id: req_id,
-                initial_bytes: buf.freeze(),
+                initial_bytes,
             });
         Some(req_id)
     }
@@ -622,16 +620,15 @@ impl MoqtSessionEngine {
             });
 
         if let Some(&stream_id) = self.req_id_to_stream.get(&request_id) {
-            let mut buf = BytesMut::with_capacity(32);
             let ok = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
                 request_id,
                 track_alias: alias,
                 parameters: vec![MessageParameter::PublisherPriority(default_priority)],
             });
-            if ok.encode(&mut buf).is_ok() {
+            if let Ok(bytes) = ok.encode_to_bytes() {
                 self.pending_actions.push(MoqtTransportAction::WriteStream {
                     stream_id,
-                    bytes: buf.freeze(),
+                    bytes,
                     fin: false,
                 });
             }
@@ -649,17 +646,16 @@ impl MoqtSessionEngine {
         let Some(stream_id) = self.req_id_to_stream.remove(&request_id) else {
             return;
         };
-        let mut buf = BytesMut::with_capacity(64);
         let err = RequestStreamMessage::RequestError(RequestErrorMessage {
             request_id,
             error_code,
             retry_interval_ms: None,
             reason_phrase: reason.into(),
         });
-        if err.encode(&mut buf).is_ok() {
+        if let Ok(bytes) = err.encode_to_bytes() {
             self.pending_actions.push(MoqtTransportAction::WriteStream {
                 stream_id,
-                bytes: buf.freeze(),
+                bytes,
                 fin: true,
             });
         }
@@ -674,7 +670,6 @@ impl MoqtSessionEngine {
         objects: &[PackagedMoqObject],
     ) {
         if let Some(&req_stream) = self.req_id_to_stream.get(&request_id) {
-            let mut ok_buf = BytesMut::with_capacity(32);
             let ok =
                 RequestStreamMessage::FetchOk(moq_formats::transport::messages::FetchOkMessage {
                     request_id,
@@ -683,28 +678,31 @@ impl MoqtSessionEngine {
                     end_location,
                     parameters: Vec::new(),
                 });
-            if ok.encode(&mut ok_buf).is_ok() {
+            if let Ok(bytes) = ok.encode_to_bytes() {
                 self.pending_actions.push(MoqtTransportAction::WriteStream {
                     stream_id: req_stream,
-                    bytes: ok_buf.freeze(),
+                    bytes,
                     fin: true,
                 });
             }
         }
 
         let mut data_buf = BytesMut::with_capacity(256);
-        let _ = FetchHeader { request_id }.encode(&mut data_buf);
-        for obj in objects {
-            let rec = FetchObjectRecord {
-                group_id: obj.group_id,
-                subgroup_id: SubgroupId(0),
-                object_id: obj.object_id,
-                publisher_priority: obj.publisher_priority,
-                properties: obj.properties.clone(),
-                status: ObjectStatus::Normal,
-                payload: obj.payload.clone(),
-            };
-            let _ = rec.encode(&mut data_buf);
+        {
+            let mut writer = ByteWriter::new(&mut data_buf);
+            let _ = FetchHeader { request_id }.encode(&mut writer);
+            for obj in objects {
+                let rec = FetchObjectRecord {
+                    group_id: obj.group_id,
+                    subgroup_id: SubgroupId(0),
+                    object_id: obj.object_id,
+                    publisher_priority: obj.publisher_priority,
+                    properties: obj.properties.clone(),
+                    status: ObjectStatus::Normal,
+                    payload: obj.payload.clone(),
+                };
+                let _ = rec.encode(&mut writer);
+            }
         }
 
         self.pending_actions
@@ -771,14 +769,17 @@ impl MoqtSessionEngine {
             };
 
             let mut init_buf = BytesMut::with_capacity(32 + obj.payload.len());
-            let _ = hdr.encode(&mut init_buf);
-            let rec = SubgroupObjectRecord {
-                object_id_delta: obj.object_id.0,
-                properties: obj.properties.clone(),
-                status: ObjectStatus::Normal,
-                payload: obj.payload.clone(),
-            };
-            let _ = rec.encode(true, &mut init_buf);
+            {
+                let mut writer = ByteWriter::new(&mut init_buf);
+                let _ = hdr.encode(&mut writer);
+                let rec = SubgroupObjectRecord {
+                    object_id_delta: obj.object_id.0,
+                    properties: obj.properties.clone(),
+                    status: ObjectStatus::Normal,
+                    payload: obj.payload.clone(),
+                };
+                let _ = rec.encode_with(&mut writer, true);
+            }
 
             // Catalog groups contain a single independent snapshot -> close stream immediately with FIN
             let fin_immediately = obj.track == MoqStandardTrackKind::Catalog;
@@ -822,7 +823,7 @@ impl MoqtSessionEngine {
             payload: obj.payload.clone(),
         };
         let mut obj_buf = BytesMut::with_capacity(24 + obj.payload.len());
-        let _ = rec.encode(true, &mut obj_buf);
+        let _ = rec.encode_with(&mut ByteWriter::new(&mut obj_buf), true);
 
         if let Some(sid) = sub.stream_id {
             self.pending_actions.push(MoqtTransportAction::WriteStream {
@@ -940,13 +941,12 @@ impl MoqtSessionEngine {
                                 ),
                             ],
                         });
-                        let mut reply = BytesMut::with_capacity(64);
-                        if server_setup.encode(&mut reply).is_ok()
+                        if let Ok(bytes) = server_setup.encode_to_bytes()
                             && let Some(ctrl_sid) = self.control_stream
                         {
                             self.pending_actions.push(MoqtTransportAction::WriteStream {
                                 stream_id: ctrl_sid,
-                                bytes: reply.freeze(),
+                                bytes,
                                 fin: false,
                             });
                         }
@@ -1057,15 +1057,14 @@ impl MoqtSessionEngine {
                 // Replenish MAX_REQUEST_ID credit proactively
                 if self.requests_rx.is_multiple_of(32) {
                     self.max_client_request_id = self.max_client_request_id.saturating_add(64);
-                    let mut mbuf = BytesMut::with_capacity(16);
-                    if ControlStreamMessage::MaxRequestId(RequestId(self.max_client_request_id))
-                        .encode(&mut mbuf)
-                        .is_ok()
+                    if let Ok(bytes) =
+                        ControlStreamMessage::MaxRequestId(RequestId(self.max_client_request_id))
+                            .encode_to_bytes()
                         && let Some(ctrl) = self.control_stream
                     {
                         self.pending_actions.push(MoqtTransportAction::WriteStream {
                             stream_id: ctrl,
-                            bytes: mbuf.freeze(),
+                            bytes,
                             fin: false,
                         });
                     }

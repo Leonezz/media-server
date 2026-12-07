@@ -1,8 +1,8 @@
 use tokio_util::{
-    bytes::{Buf, BytesMut},
+    bytes::BytesMut,
     codec::{Decoder, Encoder},
 };
-use wire_codec::{ByteWriter, WireEncode};
+use wire_codec::FramedWireCodec;
 
 use crate::errors::RtspMessageError;
 
@@ -15,7 +15,7 @@ impl Encoder<RtspResponse> for RtspResponseFramed {
     type Error = RtspMessageError;
 
     fn encode(&mut self, item: RtspResponse, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        item.encode(&mut ByteWriter::new(dst))
+        FramedWireCodec::<RtspResponse>::new().encode(item, dst)
     }
 }
 
@@ -24,10 +24,6 @@ impl Decoder for RtspResponseFramed {
     type Item = RtspResponse;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        let Some((res, consumed)) = RtspResponse::try_parse_from_slice(&src[..])? else {
-            return Ok(None);
-        };
-        src.advance(consumed);
-        Ok(Some(res))
+        FramedWireCodec::<RtspResponse>::new().decode(src)
     }
 }

@@ -9,7 +9,7 @@ impl WireEncode for EncryptionTagHeader {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.write_u8(self.num_filters);
-        amf_formats::amf0::Value::write_string(writer, &self.filter_name)?;
+        amf_formats::amf0::string(&self.filter_name).encode(writer)?;
         writer.write_u24_be(self.length)?;
         Ok(())
     }

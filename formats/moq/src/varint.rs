@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, BufMut, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireFrame};
+use tokio_util::bytes::{Buf, Bytes};
+pub use wire_codec::QUIC_VARINT_MAX;
+use wire_codec::{
+    ByteReader, ByteWriter, WireCodecError, WireDecode, WireEncode, WireFrame, quic_varint_len,
+};
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
-
-/// Maximum 62-bit integer value representable by RFC 9000 §16 variable-length encoding.
-pub const QUIC_VARINT_MAX: u64 = (1 << 62) - 1;
 
 /// RFC 9000 §16 62-bit variable-length integer (`vi64` in MOQT specifications).
 #[derive(
@@ -38,58 +38,13 @@ impl QuicVarInt {
 
     #[inline]
     pub const fn encoded_len(value: u64) -> usize {
-        if value < (1 << 6) {
-            1
-        } else if value < (1 << 14) {
-            2
-        } else if value < (1 << 30) {
-            4
-        } else {
-            8
-        }
+        quic_varint_len(value)
     }
 
-    pub fn write_buf<B: BufMut>(self, buf: &mut B) -> MoqFormatResult<()> {
-        let v = self.0;
-        if v > QUIC_VARINT_MAX {
-            return Err(MoqFormatError::VarIntOverflow(v));
-        }
-        if v < (1 << 6) {
-            buf.put_u8(v as u8);
-        } else if v < (1 << 14) {
-            buf.put_u16(0x4000 | (v as u16));
-        } else if v < (1 << 30) {
-            buf.put_u32(0x8000_0000 | (v as u32));
-        } else {
-            buf.put_u64(0xC000_0000_0000_0000 | v);
-        }
-        Ok(())
-    }
-
-    /// Non-blocking slice/cursor read returning `Ok(None)` if buffer has insufficient bytes.
-    pub fn try_read_buf<B: Buf>(buf: &mut B) -> Option<Self> {
-        if !buf.has_remaining() {
-            return None;
-        }
-        let chunk = buf.chunk();
-        let first = chunk[0];
-        let tag = first >> 6;
-        let len = 1usize << tag;
-        if buf.remaining() < len {
-            return None;
-        }
-        let val = match len {
-            1 => u64::from(buf.get_u8() & 0x3F),
-            2 => u64::from(buf.get_u16() & 0x3FFF),
-            4 => u64::from(buf.get_u32() & 0x3FFF_FFFF),
-            8 => buf.get_u64() & 0x3FFF_FFFF_FFFF_FFFF,
-            _ => unreachable!(),
-        };
-        Some(Self(val))
-    }
-
-    pub fn read_buf<B: Buf>(buf: &mut B, ctx: &'static str) -> MoqFormatResult<Self> {
-        Self::try_read_buf(buf).ok_or(MoqFormatError::UnexpectedEof(ctx))
+    /// Non-blocking lookahead read returning `None` without advancing `reader` if insufficient bytes remain.
+    #[inline]
+    pub fn try_read<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Option<Self> {
+        reader.try_read_quic_varint().map(Self)
     }
 }
 
@@ -128,34 +83,28 @@ impl From<QuicVarInt> for u64 {
 impl WireDecode for QuicVarInt {
     type Error = MoqFormatError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let first = reader.peek_u8()?;
-        let len = 1usize << (first >> 6);
-        reader.ensure_remaining(len)?;
-        let val = match len {
-            1 => u64::from(reader.read_u8()? & 0x3F),
-            2 => u64::from(reader.read_u16_be()? & 0x3FFF),
-            4 => u64::from(reader.read_u32_be()? & 0x3FFF_FFFF),
-            8 => reader.read_u64_be()? & 0x3FFF_FFFF_FFFF_FFFF,
-            _ => unreachable!(),
-        };
-        Ok(Self(val))
+        Ok(Self(reader.read_quic_varint()?))
     }
 }
 
 impl WireEncode for QuicVarInt {
     type Error = MoqFormatError;
 
+    #[inline]
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.write_buf(writer.inner_mut())
+        write_varint_u64(writer, self.0)
     }
 
+    #[inline]
     fn encoded_size_hint(&self) -> usize {
         Self::encoded_len(self.0)
     }
 }
 
 impl WireFrame for QuicVarInt {
+    #[inline]
     fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
         if buf.is_empty() {
             return Ok(None);
@@ -164,34 +113,63 @@ impl WireFrame for QuicVarInt {
     }
 }
 
-/// Write a `vi64` length-prefixed byte slice.
-pub fn write_varint_bytes<B: BufMut>(buf: &mut B, bytes: &[u8]) -> MoqFormatResult<()> {
-    QuicVarInt::new(bytes.len() as u64)?.write_buf(buf)?;
-    buf.put_slice(bytes);
+/// Write a validated 62-bit `vi64` into `writer`.
+#[inline]
+pub fn write_varint_u64(writer: &mut ByteWriter<'_>, val: u64) -> MoqFormatResult<()> {
+    if val > QUIC_VARINT_MAX {
+        return Err(MoqFormatError::VarIntOverflow(val));
+    }
+    writer.write_quic_varint(val)?;
     Ok(())
 }
 
-/// Read a `vi64` length-prefixed [`Bytes`] from a [`Bytes`] cursor without copying when possible.
-pub fn read_varint_bytes(buf: &mut Bytes, ctx: &'static str) -> MoqFormatResult<Bytes> {
-    let len = QuicVarInt::read_buf(buf, ctx)?.0 as usize;
-    if buf.remaining() < len {
-        return Err(MoqFormatError::UnexpectedEof(ctx));
-    }
-    Ok(buf.split_to(len))
+/// Read a 62-bit `vi64` from `reader`, tagging EOF errors with `ctx`.
+#[inline]
+pub fn read_varint_u64<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    ctx: &'static str,
+) -> MoqFormatResult<u64> {
+    reader.read_quic_varint().map_err(|e| match e {
+        WireCodecError::UnexpectedEof { .. } => MoqFormatError::UnexpectedEof(ctx),
+        other => MoqFormatError::Wire(other),
+    })
+}
+
+/// Write a `vi64` length-prefixed byte slice.
+#[inline]
+pub fn write_varint_bytes(writer: &mut ByteWriter<'_>, bytes: &[u8]) -> MoqFormatResult<()> {
+    write_varint_u64(writer, bytes.len() as u64)?;
+    writer.write_slice(bytes);
+    Ok(())
+}
+
+/// Read a `vi64` length-prefixed [`Bytes`] from `reader` (zero-copy when `B = Bytes`).
+pub fn read_varint_bytes<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    ctx: &'static str,
+) -> MoqFormatResult<Bytes> {
+    let len = read_varint_u64(reader, ctx)? as usize;
+    reader
+        .read_bytes(len)
+        .map_err(|_| MoqFormatError::UnexpectedEof(ctx))
 }
 
 /// Write a `vi64` length-prefixed UTF-8 string.
-pub fn write_varint_str<B: BufMut>(buf: &mut B, s: &str) -> MoqFormatResult<()> {
-    write_varint_bytes(buf, s.as_bytes())
+#[inline]
+pub fn write_varint_str(writer: &mut ByteWriter<'_>, s: &str) -> MoqFormatResult<()> {
+    write_varint_bytes(writer, s.as_bytes())
 }
 
 /// Read a `vi64` length-prefixed UTF-8 string.
-pub fn read_varint_string(buf: &mut Bytes, field: &'static str) -> MoqFormatResult<String> {
-    let raw = read_varint_bytes(buf, field)?;
+pub fn read_varint_string<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+    field: &'static str,
+) -> MoqFormatResult<String> {
+    let raw = read_varint_bytes(reader, field)?;
     String::from_utf8(raw.to_vec()).map_err(|source| MoqFormatError::InvalidUtf8 { field, source })
 }
 
 #[inline]
-pub fn varint_bytes_encoded_len(bytes: &[u8]) -> usize {
+pub const fn varint_bytes_encoded_len(bytes: &[u8]) -> usize {
     QuicVarInt::encoded_len(bytes.len() as u64) + bytes.len()
 }

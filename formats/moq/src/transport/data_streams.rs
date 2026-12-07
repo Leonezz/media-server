@@ -1,11 +1,18 @@
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio_util::{
+    bytes::{Buf, Bytes, BytesMut},
+    codec::Decoder,
+};
+use wire_codec::{
+    ByteReader, ByteWriter, DEFAULT_MAX_WIRE_FRAME_LEN, FramedWireCodec, WireCodecError,
+    WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame,
+};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     loc::LocProperty,
     primitives::{GroupId, ObjectId, PublisherPriority, RequestId, SubgroupId, TrackAlias},
-    varint::QuicVarInt,
+    varint::{QuicVarInt, read_varint_u64, write_varint_u64},
 };
 
 /// Unidirectional Fetch stream header type identifier (`0x05`).
@@ -71,18 +78,33 @@ impl SubgroupHeader {
             SubgroupIdMode::Explicit(id) => id,
         }
     }
+}
 
-    pub fn encode<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
-        QuicVarInt::new(self.type_flags())?.write_buf(buf)?;
-        QuicVarInt::new(self.track_alias.0)?.write_buf(buf)?;
-        QuicVarInt::new(self.group_id.0)?.write_buf(buf)?;
+impl WireEncode for SubgroupHeader {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        write_varint_u64(writer, self.type_flags())?;
+        write_varint_u64(writer, self.track_alias.0)?;
+        write_varint_u64(writer, self.group_id.0)?;
         if let SubgroupIdMode::Explicit(sub_id) = self.subgroup_id_mode {
-            QuicVarInt::new(sub_id.0)?.write_buf(buf)?;
+            write_varint_u64(writer, sub_id.0)?;
         }
         if let Some(prio) = self.publisher_priority {
-            buf.put_u8(prio.0);
+            writer.write_u8(prio.0);
         }
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        QuicVarInt::encoded_len(self.type_flags())
+            + QuicVarInt::encoded_len(self.track_alias.0)
+            + QuicVarInt::encoded_len(self.group_id.0)
+            + match self.subgroup_id_mode {
+                SubgroupIdMode::Explicit(sub_id) => QuicVarInt::encoded_len(sub_id.0),
+                _ => 0,
+            }
+            + usize::from(self.publisher_priority.is_some())
     }
 }
 
@@ -92,10 +114,16 @@ pub struct FetchHeader {
     pub request_id: RequestId,
 }
 
-impl FetchHeader {
-    pub fn encode<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
-        QuicVarInt(STREAM_TYPE_FETCH_HEADER).write_buf(buf)?;
-        QuicVarInt::new(self.request_id.0)?.write_buf(buf)
+impl WireEncode for FetchHeader {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        write_varint_u64(writer, STREAM_TYPE_FETCH_HEADER)?;
+        write_varint_u64(writer, self.request_id.0)
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        1 + QuicVarInt::encoded_len(self.request_id.0)
     }
 }
 
@@ -108,24 +136,40 @@ pub enum UniStreamHeader {
 
 impl UniStreamHeader {
     /// Non-blocking stream header parser for Sans-I/O buffers; leaves `buf` untouched if incomplete.
+    #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        let mut slice = buf.as_ref();
-        let start_len = slice.len();
+        FramedWireCodec::<Self>::new().decode(buf)
+    }
+}
 
-        let Some(stream_type) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let raw_type = stream_type.0;
+impl WireEncode for UniStreamHeader {
+    type Error = MoqFormatError;
 
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        match self {
+            Self::Subgroup(h) => h.encode(writer),
+            Self::Fetch(h) => h.encode(writer),
+        }
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        match self {
+            Self::Subgroup(h) => h.encoded_size_hint(),
+            Self::Fetch(h) => h.encoded_size_hint(),
+        }
+    }
+}
+
+impl WireDecode for UniStreamHeader {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let raw_type = read_varint_u64(reader, "uni_stream.type")?;
         if raw_type == STREAM_TYPE_FETCH_HEADER {
-            let Some(req_id) = QuicVarInt::try_read_buf(&mut slice) else {
-                return Ok(None);
-            };
-            let consumed = start_len - slice.len();
-            buf.advance(consumed);
-            return Ok(Some(Self::Fetch(FetchHeader {
-                request_id: RequestId(req_id.0),
-            })));
+            let req_id = read_varint_u64(reader, "fetch_header.request_id")?;
+            return Ok(Self::Fetch(FetchHeader {
+                request_id: RequestId(req_id),
+            }));
         }
 
         if (raw_type & SubgroupHeader::BIT_SUBGROUP_MARKER) != 0 {
@@ -140,45 +184,76 @@ impl UniStreamHeader {
                     "reserved SUBGROUP_ID_MODE 0b11 in SUBGROUP_HEADER {raw_type:#x}"
                 )));
             }
-            let Some(track_alias) = QuicVarInt::try_read_buf(&mut slice) else {
-                return Ok(None);
-            };
-            let Some(group_id) = QuicVarInt::try_read_buf(&mut slice) else {
-                return Ok(None);
-            };
+            let track_alias = read_varint_u64(reader, "subgroup_header.track_alias")?;
+            let group_id = read_varint_u64(reader, "subgroup_header.group_id")?;
             let subgroup_id_mode = match mode_bits {
                 0b00 => SubgroupIdMode::Zero,
                 0b01 => SubgroupIdMode::FirstObjectId,
                 0b10 => {
-                    let Some(sub_id) = QuicVarInt::try_read_buf(&mut slice) else {
-                        return Ok(None);
-                    };
-                    SubgroupIdMode::Explicit(SubgroupId(sub_id.0))
+                    let sub_id = read_varint_u64(reader, "subgroup_header.subgroup_id")?;
+                    SubgroupIdMode::Explicit(SubgroupId(sub_id))
                 }
                 _ => unreachable!(),
             };
             let publisher_priority = if (raw_type & SubgroupHeader::BIT_DEFAULT_PRIORITY) != 0 {
                 None
             } else {
-                if slice.is_empty() {
-                    return Ok(None);
-                }
-                let p = slice[0];
-                slice.advance(1);
+                let p = reader
+                    .read_u8()
+                    .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_header.priority"))?;
                 Some(PublisherPriority(p))
             };
-            let consumed = start_len - slice.len();
-            buf.advance(consumed);
-            return Ok(Some(Self::Subgroup(SubgroupHeader {
-                track_alias: TrackAlias(track_alias.0),
-                group_id: GroupId(group_id.0),
+            return Ok(Self::Subgroup(SubgroupHeader {
+                track_alias: TrackAlias(track_alias),
+                group_id: GroupId(group_id),
                 subgroup_id_mode,
                 publisher_priority,
                 has_properties: (raw_type & SubgroupHeader::BIT_PROPERTIES) != 0,
                 end_of_group_on_fin: (raw_type & SubgroupHeader::BIT_END_OF_GROUP) != 0,
-            })));
+            }));
         }
 
+        Err(MoqFormatError::ProtocolViolation(format!(
+            "unknown MOQT unidirectional stream type {raw_type:#x}"
+        )))
+    }
+}
+
+impl WireFrame for UniStreamHeader {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        let mut peek = ByteReader::from_slice(buf);
+        let Some(raw_type) = peek.try_read_quic_varint() else {
+            return Ok(None);
+        };
+        if raw_type == STREAM_TYPE_FETCH_HEADER {
+            if peek.try_read_quic_varint().is_none() {
+                return Ok(None);
+            }
+            return Ok(Some(buf.len() - peek.remaining()));
+        }
+        if (raw_type & SubgroupHeader::BIT_SUBGROUP_MARKER) != 0 {
+            if (raw_type & !SubgroupHeader::KNOWN_BITS_MASK) != 0 {
+                return Err(MoqFormatError::ProtocolViolation(format!(
+                    "reserved bits set in SUBGROUP_HEADER type {raw_type:#x}"
+                )));
+            }
+            let mode_bits = (raw_type & SubgroupHeader::MASK_SUBGROUP_ID_MODE) >> 1;
+            if mode_bits == 0b11 {
+                return Err(MoqFormatError::ProtocolViolation(format!(
+                    "reserved SUBGROUP_ID_MODE 0b11 in SUBGROUP_HEADER {raw_type:#x}"
+                )));
+            }
+            if peek.try_read_quic_varint().is_none() || peek.try_read_quic_varint().is_none() {
+                return Ok(None);
+            }
+            if mode_bits == 0b10 && peek.try_read_quic_varint().is_none() {
+                return Ok(None);
+            }
+            if (raw_type & SubgroupHeader::BIT_DEFAULT_PRIORITY) == 0 && peek.advance(1).is_err() {
+                return Ok(None);
+            }
+            return Ok(Some(buf.len() - peek.remaining()));
+        }
         Err(MoqFormatError::ProtocolViolation(format!(
             "unknown MOQT unidirectional stream type {raw_type:#x}"
         )))
@@ -232,95 +307,117 @@ pub struct SubgroupObjectRecord {
 }
 
 impl SubgroupObjectRecord {
-    pub fn encode<B: BufMut>(&self, has_properties: bool, buf: &mut B) -> MoqFormatResult<()> {
+    pub fn peek_frame_len_with(has_properties: bool, buf: &[u8]) -> MoqFormatResult<Option<usize>> {
+        let mut peek = ByteReader::from_slice(buf);
+        if peek.try_read_quic_varint().is_none() {
+            return Ok(None);
+        }
+        if has_properties {
+            let Some(prop_len) = peek.try_read_quic_varint() else {
+                return Ok(None);
+            };
+            if peek.advance(prop_len as usize).is_err() {
+                return Ok(None);
+            }
+        }
+        let Some(payload_len_u64) = peek.try_read_quic_varint() else {
+            return Ok(None);
+        };
+        let payload_len = payload_len_u64 as usize;
+        if payload_len == 0 {
+            if peek.try_read_quic_varint().is_none() {
+                return Ok(None);
+            }
+            Ok(Some(buf.len() - peek.remaining()))
+        } else {
+            let header_len = buf.len() - peek.remaining();
+            Ok(Some(header_len + payload_len))
+        }
+    }
+
+    /// Non-blocking Subgroup Object parser for incremental stream buffers.
+    pub fn try_decode(has_properties: bool, buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let Some(frame_len) = Self::peek_frame_len_with(has_properties, &buf[..])? else {
+            return Ok(None);
+        };
+        if frame_len > DEFAULT_MAX_WIRE_FRAME_LEN {
+            return Err(MoqFormatError::Wire(WireCodecError::LengthOverflow {
+                value: frame_len,
+                max: DEFAULT_MAX_WIRE_FRAME_LEN,
+            }));
+        }
+        if buf.len() < frame_len {
+            buf.reserve(frame_len - buf.len());
+            return Ok(None);
+        }
+        let raw = buf.split_to(frame_len).freeze();
+        Self::decode_with_from_bytes(raw, has_properties).map(Some)
+    }
+}
+
+impl WireEncodeWith<bool> for SubgroupObjectRecord {
+    type Error = MoqFormatError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        has_properties: bool,
+    ) -> Result<(), Self::Error> {
         if !self.payload.is_empty() && self.status != ObjectStatus::Normal {
             return Err(MoqFormatError::ProtocolViolation(
                 "non-empty object payload must have ObjectStatus::Normal".to_owned(),
             ));
         }
-        QuicVarInt::new(self.object_id_delta)?.write_buf(buf)?;
+        write_varint_u64(writer, self.object_id_delta)?;
         if has_properties {
-            LocProperty::encode_object_properties(&self.properties, buf)?;
+            LocProperty::encode_object_properties(&self.properties, writer)?;
         }
-        QuicVarInt::new(self.payload.len() as u64)?.write_buf(buf)?;
+        write_varint_u64(writer, self.payload.len() as u64)?;
         if self.payload.is_empty() {
-            QuicVarInt::new(self.status.to_wire())?.write_buf(buf)?;
+            write_varint_u64(writer, self.status.to_wire())?;
         } else {
-            buf.put_slice(&self.payload);
+            writer.write_slice(&self.payload);
         }
         Ok(())
     }
+}
 
-    /// Non-blocking Subgroup Object parser for incremental stream buffers.
-    pub fn try_decode(has_properties: bool, buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        let mut slice = buf.as_ref();
-        let start_len = slice.len();
+impl WireDecodeWith<bool> for SubgroupObjectRecord {
+    type Error = MoqFormatError;
 
-        let Some(id_delta) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-
-        let prop_bytes_slice: Option<&[u8]> = if has_properties {
-            let Some(prop_len_vi) = QuicVarInt::try_read_buf(&mut slice) else {
-                return Ok(None);
-            };
-            let prop_len = prop_len_vi.0 as usize;
-            if slice.len() < prop_len {
-                return Ok(None);
-            }
-            let p = &slice[..prop_len];
-            slice.advance(prop_len);
-            Some(p)
-        } else {
-            None
-        };
-
-        let Some(payload_len_vi) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let payload_len = payload_len_vi.0 as usize;
-
-        let status = if payload_len == 0 {
-            let Some(st) = QuicVarInt::try_read_buf(&mut slice) else {
-                return Ok(None);
-            };
-            ObjectStatus::from_wire(st.0)?
-        } else {
-            if slice.len() < payload_len {
-                return Ok(None);
-            }
-            slice.advance(payload_len);
-            ObjectStatus::Normal
-        };
-
-        // Parse LOC properties only after verifying complete frame availability.
-        let properties = if let Some(raw_prop_body) = prop_bytes_slice {
-            let mut tmp = BytesMut::with_capacity(
-                QuicVarInt::encoded_len(raw_prop_body.len() as u64) + raw_prop_body.len(),
-            );
-            QuicVarInt::new(raw_prop_body.len() as u64)?.write_buf(&mut tmp)?;
-            tmp.put_slice(raw_prop_body);
-            let mut prop_bytes = tmp.freeze();
-            LocProperty::decode_object_properties(&mut prop_bytes)?
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        has_properties: bool,
+    ) -> Result<Self, Self::Error> {
+        let object_id_delta = read_varint_u64(reader, "subgroup_object.id_delta")?;
+        let properties = if has_properties {
+            let prop_len = read_varint_u64(reader, "subgroup_object.prop_len")? as usize;
+            let mut prop_reader = reader
+                .split_sub_reader(prop_len)
+                .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_object.properties"))?;
+            LocProperty::decode_object_properties_body(&mut prop_reader)?
         } else {
             Vec::new()
         };
-
-        let total_consumed = start_len - slice.len();
-        let header_consumed = total_consumed - payload_len;
-        buf.advance(header_consumed);
-        let payload = if payload_len > 0 {
-            buf.split_to(payload_len).freeze()
+        let payload_len = read_varint_u64(reader, "subgroup_object.payload_len")? as usize;
+        let (status, payload) = if payload_len == 0 {
+            let st = ObjectStatus::from_wire(read_varint_u64(reader, "subgroup_object.status")?)?;
+            (st, Bytes::new())
         } else {
-            Bytes::new()
+            let data = reader
+                .read_bytes(payload_len)
+                .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_object.payload"))?;
+            (ObjectStatus::Normal, data)
         };
-
-        Ok(Some(Self {
-            object_id_delta: id_delta.0,
+        Ok(Self {
+            object_id_delta,
             properties,
             status,
             payload,
-        }))
+        })
     }
 }
 
@@ -337,91 +434,103 @@ pub struct FetchObjectRecord {
 }
 
 impl FetchObjectRecord {
-    pub fn encode<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
-        QuicVarInt::new(self.group_id.0)?.write_buf(buf)?;
-        QuicVarInt::new(self.subgroup_id.0)?.write_buf(buf)?;
-        QuicVarInt::new(self.object_id.0)?.write_buf(buf)?;
-        buf.put_u8(self.publisher_priority.0);
-        LocProperty::encode_object_properties(&self.properties, buf)?;
-        QuicVarInt::new(self.payload.len() as u64)?.write_buf(buf)?;
+    #[inline]
+    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
+        FramedWireCodec::<Self>::new().decode(buf)
+    }
+}
+
+impl WireEncode for FetchObjectRecord {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        write_varint_u64(writer, self.group_id.0)?;
+        write_varint_u64(writer, self.subgroup_id.0)?;
+        write_varint_u64(writer, self.object_id.0)?;
+        writer.write_u8(self.publisher_priority.0);
+        LocProperty::encode_object_properties(&self.properties, writer)?;
+        write_varint_u64(writer, self.payload.len() as u64)?;
         if self.payload.is_empty() {
-            QuicVarInt::new(self.status.to_wire())?.write_buf(buf)?;
+            write_varint_u64(writer, self.status.to_wire())?;
         } else {
-            buf.put_slice(&self.payload);
+            writer.write_slice(&self.payload);
         }
         Ok(())
     }
+}
 
-    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        let mut slice = buf.as_ref();
-        let start_len = slice.len();
+impl WireDecode for FetchObjectRecord {
+    type Error = MoqFormatError;
 
-        let Some(group_id) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let Some(subgroup_id) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let Some(object_id) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        if slice.is_empty() {
-            return Ok(None);
-        }
-        let prio = PublisherPriority(slice[0]);
-        slice.advance(1);
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let group_id = GroupId(read_varint_u64(reader, "fetch_object.group_id")?);
+        let subgroup_id = SubgroupId(read_varint_u64(reader, "fetch_object.subgroup_id")?);
+        let object_id = ObjectId(read_varint_u64(reader, "fetch_object.object_id")?);
+        let publisher_priority = PublisherPriority(
+            reader
+                .read_u8()
+                .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.priority"))?,
+        );
+        let prop_len = read_varint_u64(reader, "fetch_object.prop_len")? as usize;
+        let mut prop_reader = reader
+            .split_sub_reader(prop_len)
+            .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.properties"))?;
+        let properties = LocProperty::decode_object_properties_body(&mut prop_reader)?;
 
-        let Some(prop_len_vi) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let prop_len = prop_len_vi.0 as usize;
-        if slice.len() < prop_len {
-            return Ok(None);
-        }
-        let raw_prop_body = &slice[..prop_len];
-        slice.advance(prop_len);
-
-        let Some(payload_len_vi) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let payload_len = payload_len_vi.0 as usize;
-
-        let status = if payload_len == 0 {
-            let Some(st) = QuicVarInt::try_read_buf(&mut slice) else {
-                return Ok(None);
-            };
-            ObjectStatus::from_wire(st.0)?
+        let payload_len = read_varint_u64(reader, "fetch_object.payload_len")? as usize;
+        let (status, payload) = if payload_len == 0 {
+            let st = ObjectStatus::from_wire(read_varint_u64(reader, "fetch_object.status")?)?;
+            (st, Bytes::new())
         } else {
-            if slice.len() < payload_len {
-                return Ok(None);
-            }
-            slice.advance(payload_len);
-            ObjectStatus::Normal
+            let data = reader
+                .read_bytes(payload_len)
+                .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.payload"))?;
+            (ObjectStatus::Normal, data)
         };
 
-        let mut tmp = BytesMut::with_capacity(QuicVarInt::encoded_len(prop_len as u64) + prop_len);
-        QuicVarInt::new(prop_len as u64)?.write_buf(&mut tmp)?;
-        tmp.put_slice(raw_prop_body);
-        let mut prop_bytes = tmp.freeze();
-        let properties = LocProperty::decode_object_properties(&mut prop_bytes)?;
-
-        let total_consumed = start_len - slice.len();
-        buf.advance(total_consumed - payload_len);
-        let payload = if payload_len > 0 {
-            buf.split_to(payload_len).freeze()
-        } else {
-            Bytes::new()
-        };
-
-        Ok(Some(Self {
-            group_id: GroupId(group_id.0),
-            subgroup_id: SubgroupId(subgroup_id.0),
-            object_id: ObjectId(object_id.0),
-            publisher_priority: prio,
+        Ok(Self {
+            group_id,
+            subgroup_id,
+            object_id,
+            publisher_priority,
             properties,
             status,
             payload,
-        }))
+        })
+    }
+}
+
+impl WireFrame for FetchObjectRecord {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        let mut peek = ByteReader::from_slice(buf);
+        if peek.try_read_quic_varint().is_none()
+            || peek.try_read_quic_varint().is_none()
+            || peek.try_read_quic_varint().is_none()
+        {
+            return Ok(None);
+        }
+        if peek.advance(1).is_err() {
+            return Ok(None);
+        }
+        let Some(prop_len) = peek.try_read_quic_varint() else {
+            return Ok(None);
+        };
+        if peek.advance(prop_len as usize).is_err() {
+            return Ok(None);
+        }
+        let Some(payload_len_u64) = peek.try_read_quic_varint() else {
+            return Ok(None);
+        };
+        let payload_len = payload_len_u64 as usize;
+        if payload_len == 0 {
+            if peek.try_read_quic_varint().is_none() {
+                return Ok(None);
+            }
+            Ok(Some(buf.len() - peek.remaining()))
+        } else {
+            let header_len = buf.len() - peek.remaining();
+            Ok(Some(header_len + payload_len))
+        }
     }
 }
 
@@ -444,8 +553,12 @@ impl ObjectDatagram {
     pub const BIT_ZERO_OBJECT_ID: u64 = 0x04;
     pub const BIT_DEFAULT_PRIORITY: u64 = 0x08;
     pub const BIT_STATUS_MODE: u64 = 0x20;
+}
 
-    pub fn encode<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
+impl WireEncode for ObjectDatagram {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let is_status = self.payload.is_empty() && self.status != ObjectStatus::Normal;
         let mut flags = 0u64;
         if !self.properties.is_empty() {
@@ -464,67 +577,69 @@ impl ObjectDatagram {
             flags |= Self::BIT_STATUS_MODE;
         }
 
-        QuicVarInt::new(flags)?.write_buf(buf)?;
-        QuicVarInt::new(self.track_alias.0)?.write_buf(buf)?;
-        QuicVarInt::new(self.group_id.0)?.write_buf(buf)?;
+        write_varint_u64(writer, flags)?;
+        write_varint_u64(writer, self.track_alias.0)?;
+        write_varint_u64(writer, self.group_id.0)?;
         if let Some(obj_id) = self.object_id
             && obj_id.0 != 0
         {
-            QuicVarInt::new(obj_id.0)?.write_buf(buf)?;
+            write_varint_u64(writer, obj_id.0)?;
         }
         if let Some(prio) = self.publisher_priority {
-            buf.put_u8(prio.0);
+            writer.write_u8(prio.0);
         }
         if !self.properties.is_empty() {
-            LocProperty::encode_object_properties(&self.properties, buf)?;
+            LocProperty::encode_object_properties(&self.properties, writer)?;
         }
         if is_status {
-            QuicVarInt::new(self.status.to_wire())?.write_buf(buf)?;
+            write_varint_u64(writer, self.status.to_wire())?;
         } else {
-            buf.put_slice(&self.payload);
+            writer.write_slice(&self.payload);
         }
         Ok(())
     }
+}
 
-    pub fn decode(mut buf: Bytes) -> MoqFormatResult<Self> {
-        let flags = QuicVarInt::read_buf(&mut buf, "datagram.flags")?.0;
+impl WireDecode for ObjectDatagram {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let flags = read_varint_u64(reader, "datagram.flags")?;
         if (flags & 0x10) != 0 || (flags & !0x2F) != 0 {
             return Err(MoqFormatError::ProtocolViolation(format!(
                 "invalid OBJECT_DATAGRAM flags {flags:#x}"
             )));
         }
-        let track_alias = TrackAlias(QuicVarInt::read_buf(&mut buf, "datagram.track_alias")?.0);
-        let group_id = GroupId(QuicVarInt::read_buf(&mut buf, "datagram.group_id")?.0);
+        let track_alias = TrackAlias(read_varint_u64(reader, "datagram.track_alias")?);
+        let group_id = GroupId(read_varint_u64(reader, "datagram.group_id")?);
         let object_id = if (flags & Self::BIT_ZERO_OBJECT_ID) != 0 {
             Some(ObjectId(0))
         } else {
-            Some(ObjectId(
-                QuicVarInt::read_buf(&mut buf, "datagram.object_id")?.0,
-            ))
+            Some(ObjectId(read_varint_u64(reader, "datagram.object_id")?))
         };
         let publisher_priority = if (flags & Self::BIT_DEFAULT_PRIORITY) != 0 {
             None
         } else {
-            if !buf.has_remaining() {
-                return Err(MoqFormatError::UnexpectedEof("datagram.priority"));
-            }
-            Some(PublisherPriority(buf.get_u8()))
+            let p = reader
+                .read_u8()
+                .map_err(|_| MoqFormatError::UnexpectedEof("datagram.priority"))?;
+            Some(PublisherPriority(p))
         };
         let properties = if (flags & Self::BIT_PROPERTIES) != 0 {
-            LocProperty::decode_object_properties(&mut buf)?
+            LocProperty::decode_object_properties(reader)?
         } else {
             Vec::new()
         };
         let (status, payload) = if (flags & Self::BIT_STATUS_MODE) != 0 {
-            let st = ObjectStatus::from_wire(QuicVarInt::read_buf(&mut buf, "datagram.status")?.0)?;
-            if buf.has_remaining() {
+            let st = ObjectStatus::from_wire(read_varint_u64(reader, "datagram.status")?)?;
+            if reader.has_remaining() {
                 return Err(MoqFormatError::ProtocolViolation(
                     "trailing bytes in status OBJECT_DATAGRAM".to_owned(),
                 ));
             }
             (st, Bytes::new())
         } else {
-            (ObjectStatus::Normal, buf)
+            (ObjectStatus::Normal, reader.read_remaining_bytes())
         };
 
         Ok(Self {

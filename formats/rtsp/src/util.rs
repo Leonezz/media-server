@@ -1,84 +1,42 @@
-use std::io;
+use tokio_util::bytes::Buf;
+use wire_codec::ByteReader;
 
-use crate::consts::common::{CR, CRLF_STR, LF};
+use crate::{
+    consts::common::{CR, LF},
+    errors::RtspMessageError,
+};
 
-pub struct TextReader<R: io::BufRead> {
-    inner: R,
-}
-
-#[allow(unused)]
-impl<R: io::BufRead> TextReader<R> {
-    pub fn new(inner: R) -> Self {
-        Self { inner }
-    }
-
-    pub fn read_line(&mut self) -> io::Result<Option<String>> {
-        let mut line = String::new();
-        let len = self.inner.read_line(&mut line)?;
-        if len == 0 {
-            return Ok(None);
-        }
-        Ok(Some(line))
-    }
-
-    pub fn try_read_line(&mut self) -> io::Result<Option<String>> {
-        if !self.inner.fill_buf()?.contains(&LF) {
-            return Ok(None);
-        }
-        self.read_line()
-    }
-
-    pub fn expect(&mut self, expected: &[u8]) -> io::Result<bool> {
-        let mut real = vec![0; expected.len()];
-        self.inner.read_exact(&mut real)?;
-        Ok(real.eq(expected))
-    }
-
-    pub fn read_all(&mut self) -> io::Result<String> {
-        let mut all = String::new();
-        self.inner.read_to_string(&mut all)?;
-        Ok(all)
-    }
-
-    pub fn skip_all(&mut self, skip: &[u8]) -> io::Result<usize> {
-        let mut skipped = 0;
-        loop {
-            let buf = self.inner.fill_buf()?;
-            if buf.starts_with(skip) {
-                self.inner.consume(skip.len());
-                skipped += skip.len();
-                continue;
-            }
+/// Non-destructively scan `reader` for `\n` (`0x0A`) and consume through `\n`,
+/// returning `Ok(None)` without mutating `reader` if a complete line has not arrived yet.
+pub(crate) fn try_read_line<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+) -> Result<Option<String>, RtspMessageError> {
+    let mut scan = reader.fork();
+    let mut line_len = 0usize;
+    let mut found = false;
+    while scan.has_remaining() {
+        let chunk = scan.inner().chunk();
+        if let Some(pos) = chunk.iter().position(|&b| b == LF) {
+            line_len += pos + 1;
+            found = true;
             break;
         }
-        Ok(skipped)
+        let n = chunk.len();
+        line_len += n;
+        scan.advance(n)?;
     }
+    if !found {
+        return Ok(None);
+    }
+    let bytes = reader.read_bytes(line_len)?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
 
-    pub fn skip_empty_lines(&mut self) -> io::Result<usize> {
-        let mut skipped = 0;
-        loop {
-            let mut skipped_this_round = 0;
-            skipped_this_round += self.skip_all(CRLF_STR.as_bytes())?;
-            skipped_this_round += self.skip_all(&[CR])?;
-            skipped_this_round += self.skip_all(&[LF])?;
-            if skipped_this_round == 0 {
-                break;
-            }
-            skipped += skipped_this_round;
-        }
-        Ok(skipped)
+pub(crate) fn skip_empty_lines<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+) -> Result<(), RtspMessageError> {
+    while matches!(reader.peek_u8(), Ok(CR | LF)) {
+        reader.advance(1)?;
     }
-
-    pub fn read_exact(&mut self, len: usize) -> io::Result<String> {
-        let mut result = vec![0_u8; len];
-        self.inner.read_exact(&mut result)?;
-        Ok(String::from_utf8_lossy(&result).to_string())
-    }
-
-    pub fn try_read_exact(&mut self, len: usize) -> io::Result<Option<String>> {
-        if len == 0 || self.inner.fill_buf()?.len() < len {
-            return Ok(None);
-        }
-        self.read_exact(len).map(Some)
-    }
+    Ok(())
 }
