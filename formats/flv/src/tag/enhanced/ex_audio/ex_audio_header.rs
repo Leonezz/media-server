@@ -45,6 +45,18 @@ impl TryFrom<AudioPacketType> for FrameType {
     }
 }
 
+impl TryFrom<FrameType> for AudioPacketType {
+    type Error = FLVError;
+    fn try_from(value: FrameType) -> Result<Self, Self::Error> {
+        match value {
+            FrameType::SequenceStart => Ok(Self::SequenceStart),
+            FrameType::CodedFrames => Ok(Self::CodedFrames),
+            FrameType::SequenceEnd => Ok(Self::SequenceEnd),
+            _ => Err(FLVError::UnknownAudioPacketType(255)),
+        }
+    }
+}
+
 impl From<AudioPacketType> for u8 {
     fn from(value: AudioPacketType) -> Self {
         value as u8
@@ -191,4 +203,60 @@ pub struct ExAudioTagHeader {
     pub track_type: Option<AvMultiTrackType>,
 
     pub tracks: HashMap<u8, AudioTrackInfo>,
+}
+
+impl ExAudioTagHeader {
+    /// SoundFormat nibble value (`9`) signaling an Enhanced RTMP v2 `ExAudioTagHeader`.
+    pub const SOUND_FORMAT_EX_HEADER: u8 = 9;
+
+    pub fn single_track(
+        packet_type: AudioPacketType,
+        codec: AudioFourCC,
+        timestamp_nano: Option<u32>,
+    ) -> Self {
+        let mut tracks = HashMap::with_capacity(1);
+        tracks.insert(0, AudioTrackInfo { codec });
+        Self {
+            packet_type,
+            packet_mod_ex: AudioModEx { timestamp_nano },
+            track_type: None,
+            tracks,
+        }
+    }
+
+    pub fn encoded_len(&self) -> Result<usize, FLVError> {
+        let mod_ex_len = if self.packet_mod_ex.timestamp_nano.is_some() {
+            // 1 byte ModEx size (`2` => 3 bytes) + 3 bytes u24_be + 1 byte (ModExType | next_packet_type)
+            5
+        } else {
+            0
+        };
+        let track_len = match self.track_type {
+            None => {
+                if !self.tracks.contains_key(&0) {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExAudioTagHeader single-track mode requires track_id 0".to_owned(),
+                    ));
+                }
+                // 1 initial header byte + 4-byte FourCC
+                5
+            }
+            Some(AvMultiTrackType::OneTrack) => {
+                if self.tracks.len() != 1 {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExAudioTagHeader OneTrack mode requires exactly 1 track".to_owned(),
+                    ));
+                }
+                // 1 initial byte + 1 multitrack byte + 4-byte FourCC + 1 track_id byte
+                7
+            }
+            Some(other) => {
+                return Err(FLVError::InconsistentHeader(format!(
+                    "ExAudioTagHeader multi-track mode {:?} requires per-track payload framing",
+                    other
+                )));
+            }
+        };
+        Ok(mod_ex_len + track_len)
+    }
 }

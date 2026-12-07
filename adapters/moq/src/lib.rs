@@ -253,4 +253,35 @@ mod tests {
         assert!(frames[1].is_video_key_frame());
         assert_eq!(frames[1].get_presentation_timestamp_ns(), 10_000_000);
     }
+
+    #[test]
+    fn test_moq_multichannel_opus_head_init_data_roundtrip() {
+        let surround_opus = AudioConfig::Opus(OpusConfig {
+            sample_rate: SampleRate::Hz48000,
+            channels: ChannelLayout::Channels(6),
+            pre_skip: 384,
+            output_gain: codec_opus::head::Q7_8Db::from_raw(256),
+            channel_mapping: None,
+            inband_fec: true,
+            dtx: false,
+        });
+        let (track, raw_opt) =
+            crate::codec_bridge::build_audio_msf_track(&surround_opus, Some(256_000)).unwrap();
+        assert!(raw_opt.is_some());
+        assert!(track.init_data.is_some());
+
+        let (fmt, decoded_cfg) = crate::codec_bridge::decode_audio_config_from_track(&track)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fmt.channels, ChannelLayout::Channels(6));
+        match decoded_cfg {
+            AudioConfig::Opus(c) => {
+                assert_eq!(c.pre_skip, 384);
+                assert_eq!(c.output_gain, codec_opus::head::Q7_8Db::from_raw(256));
+                assert_eq!(c.channels, ChannelLayout::Channels(6));
+                assert!(c.channel_mapping.is_some());
+            }
+            _ => panic!("expected OpusConfig"),
+        }
+    }
 }

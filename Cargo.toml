@@ -103,6 +103,7 @@ observability = { path = "observability" }
 codec-aac = { path = "codec/aac" }
 codec-common = { path = "codec/common" }
 codec-h264 = { path = "codec/h264" }
+codec-opus = { path = "codec/opus" }
 
 debug-tools = { path = "debug_tools" }
 

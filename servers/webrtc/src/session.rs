@@ -16,7 +16,7 @@ use rtp_formats::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::packetization_mode::PacketizationMode,
         },
-        opus::{OPUS_RTP_CLOCK_RATE, RtpOpusPacketizer, RtpOpusSequencer},
+        opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
     },
     header::{
         RtpHeaderBuilder, RtpHeaderExtension, RtpHeaderExtensionEntry, decode_transport_wide_cc,
@@ -353,20 +353,23 @@ impl WebRtcSession {
         }
 
         if role == SessionRole::WhipPublish
-            && negotiated.audio.is_some()
+            && let Some(ref a) = negotiated.audio
             && let StreamHandle::Publish(ref pub_resp) = stream_handle
         {
-            use codec_common::audio::{
-                AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
-            };
+            use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
+            let opus_cfg = a
+                .fmtp
+                .as_deref()
+                .and_then(|s| s.parse::<RtpOpusFmtp>().ok())
+                .map_or_else(OpusConfig::default, |f| f.to_opus_config());
             let _ = pub_resp.frame_sender.try_send(MediaFrame::AudioConfig {
                 timestamp_nano: 0,
                 audio_format: AudioFormat {
-                    sample_rate: SampleRate::Hz48000,
+                    sample_rate: opus_cfg.sample_rate,
                     sample_format: SampleFormat::S16,
-                    channels: ChannelLayout::Stereo,
+                    channels: opus_cfg.channels,
                 },
-                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+                config: Box::new(AudioConfig::Opus(opus_cfg)),
             });
         }
 

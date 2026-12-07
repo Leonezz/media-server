@@ -1,0 +1,16 @@
+[package]
+name = "codec-opus"
+description = "Normative Opus bitstream, TOC/packet framing (RFC 6716), OpusHead/OpusTags (RFC 7845), and ISO BMFF dOps codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+
+wire-codec = { workspace = true }

@@ -16,6 +16,7 @@ use rtp_formats::{
             rfc6184::RtpH264Fmtp,
         },
         mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp,
+        opus::RtpOpusFmtp,
     },
     payload_types::rtp_payload_type::{
         audio_get_rtp_clockrate, audio_get_rtp_encoding_name, get_audio_rtp_payload_type,
@@ -1185,6 +1186,8 @@ impl RtspRequestHandler for RtspSession {
         {
             let codec_id = (&audio_config).into();
             let payload_type = get_audio_rtp_payload_type(codec_id).unwrap();
+            let encoding_params =
+                (codec_id == codec_common::audio::AudioCodecCommon::OPUS).then_some(2);
             let mut audio_sdp = SdpMediaBuilder::new()
                 .media_type(SDPMediaType::Audio)
                 .port(0.into())
@@ -1195,7 +1198,7 @@ impl RtspRequestHandler for RtspSession {
                     payload_type,
                     encoding_name: audio_get_rtp_encoding_name(codec_id).unwrap().to_string(),
                     clock_rate: audio_get_rtp_clockrate(codec_id).unwrap().to_u64().unwrap(),
-                    encoding_params: None,
+                    encoding_params,
                 });
             match audio_config {
                 AudioConfig::AAC(aac_config) => {
@@ -1206,8 +1209,13 @@ impl RtspRequestHandler for RtspSession {
                     };
                     audio_sdp = audio_sdp.fmtp(fmtp);
                 }
-                AudioConfig::Opus(_) => {
-                    tracing::warn!("opus sdp fmtp generation is not yet implemented for rtsp");
+                AudioConfig::Opus(opus_config) => {
+                    let audio_fmtp = RtpOpusFmtp::from(&opus_config);
+                    let fmtp = FormatParameters {
+                        fmt: payload_type,
+                        params: audio_fmtp.to_string(),
+                    };
+                    audio_sdp = audio_sdp.fmtp(fmtp);
                 }
             }
             sdp_builder = sdp_builder.media_description(audio_sdp.build());
