@@ -10,6 +10,7 @@ use codec_h264::{
     pps::Pps,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
+use codec_opus::head::OpusHead;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfPackaging, MsfStreamMapping, MsfTrack, MsfTrackRole},
@@ -138,7 +139,7 @@ pub fn build_audio_msf_track(
             Ok((track, Some(raw)))
         }
         AudioConfig::Opus(opus) => {
-            let track = MsfTrack {
+            let mut track = MsfTrack {
                 namespace: None,
                 name: FullTrackName::AUDIO_TRACK_NAME.to_owned(),
                 packaging: MsfPackaging::Loc,
@@ -158,7 +159,13 @@ pub fn build_audio_msf_track(
                 alt_group: None,
                 depends: Vec::new(),
             };
-            Ok((track, None))
+            if opus.requires_extradata() {
+                let raw = opus.to_opus_head()?.encode_to_bytes()?;
+                track = track.with_init_data_bytes(&raw);
+                Ok((track, Some(raw)))
+            } else {
+                Ok((track, None))
+            }
         }
     }
 }
@@ -185,6 +192,12 @@ pub fn decode_audio_config_from_track(
     };
     match codec {
         WebCodecsCodec::Opus => {
+            if let Some(raw) = track.decoded_init_data()? {
+                let head = OpusHead::decode_from_slice(&raw)?;
+                let cfg = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
+                let fmt = cfg.audio_format()?;
+                return Ok(Some((fmt, cfg)));
+            }
             let sample_rate = track
                 .samplerate
                 .map_or(SampleRate::Hz48000, SampleRate::from_hz);

@@ -3,16 +3,23 @@ pub mod errors;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    audio::{AudioConfig, AudioFrameInfo},
+    audio::{
+        AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+        SampleFormat, SampleRate,
+    },
     video::{H264VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
+use codec_opus::{head::OpusHead, toc::OpusToc};
 use errors::{FlvAdapterError, FlvAdapterResult};
 use flv_formats::tag::{
     FLVTag,
-    audio_tag_header::LegacyAudioTagHeader,
+    audio_tag_header::{AudioTagHeader, LegacyAudioTagHeader},
     audio_tag_header_info::AudioTagHeaderWithoutMultiTrack,
-    enhanced::ex_video::ex_video_header::VideoPacketType,
+    enhanced::{
+        ex_audio::ex_audio_header::{AudioFourCC, AudioPacketType, ExAudioTagHeader},
+        ex_video::ex_video_header::VideoPacketType,
+    },
     flv_tag_body::FLVTagBody,
     flv_tag_header::FLVTagType,
     on_meta_data::OnMetaData,
@@ -80,12 +87,26 @@ pub fn media_frame_to_flv_tag(
         } => {
             let span = debug_span!("audio", ?frame_info);
             let _enter = span.enter();
-            let legacy_header: LegacyAudioTagHeader = frame_info.try_into()?;
+            let (audio_header, header_len) = match LegacyAudioTagHeader::try_from(frame_info) {
+                Ok(legacy_header) => {
+                    let len = legacy_header.encoded_len();
+                    (AudioTagHeader::Legacy(legacy_header), len)
+                }
+                Err(_) => {
+                    let sub_ms_nano = (frame_info.timestamp_nano % 1_000_000) as u32;
+                    let ex_header = ExAudioTagHeader::single_track(
+                        frame_info.frame_type.try_into()?,
+                        frame_info.codec_id.try_into()?,
+                        (sub_ms_nano > 0).then_some(sub_ms_nano),
+                    );
+                    let len = ex_header.encoded_len()?;
+                    (AudioTagHeader::Enhanced(ex_header), len)
+                }
+            };
             Ok(FLVTag {
                 tag_header: flv_formats::tag::flv_tag_header::FLVTagHeader {
                     tag_type: FLVTagType::Audio,
-                    data_size: legacy_header
-                        .encoded_len()
+                    data_size: header_len
                         .checked_add(payload.len())
                         .and_then(|v| v.to_u32())
                         .unwrap(),
@@ -95,9 +116,7 @@ pub fn media_frame_to_flv_tag(
                 body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
                     filter: None,
                     body: flv_formats::tag::flv_tag_body::FLVTagBody::Audio {
-                        header: flv_formats::tag::audio_tag_header::AudioTagHeader::Legacy(
-                            legacy_header,
-                        ),
+                        header: audio_header,
                         body: payload.clone(),
                     },
                 },
@@ -240,9 +259,9 @@ pub fn media_frame_to_flv_tag(
             );
             let span = debug_span!("audio_config", ?frame_info);
             let _enter = span.enter();
-            let legacy_header: LegacyAudioTagHeader = (&frame_info).try_into()?;
             match config.as_ref() {
                 AudioConfig::AAC(config) => {
+                    let legacy_header: LegacyAudioTagHeader = (&frame_info).try_into()?;
                     let bytes = config.to_bytes()?;
                     Ok(FLVTag {
                         tag_header: flv_formats::tag::flv_tag_header::FLVTagHeader {
@@ -258,17 +277,40 @@ pub fn media_frame_to_flv_tag(
                         body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
                             filter: None,
                             body: flv_formats::tag::flv_tag_body::FLVTagBody::Audio {
-                                header: flv_formats::tag::audio_tag_header::AudioTagHeader::Legacy(
-                                    legacy_header,
-                                ),
+                                header: AudioTagHeader::Legacy(legacy_header),
                                 body: bytes,
                             },
                         },
                     })
                 }
-                AudioConfig::Opus(_) => Err(FlvAdapterError::RemuxFailed(
-                    "opus audio config is not supported in legacy flv tag".to_string(),
-                )),
+                AudioConfig::Opus(opus) => {
+                    let sub_ms_nano = (*timestamp_nano % 1_000_000) as u32;
+                    let ex_header = ExAudioTagHeader::single_track(
+                        AudioPacketType::SequenceStart,
+                        AudioFourCC::OPUS,
+                        (sub_ms_nano > 0).then_some(sub_ms_nano),
+                    );
+                    let head_bytes = opus.to_opus_head()?.encode_to_bytes()?;
+                    Ok(FLVTag {
+                        tag_header: flv_formats::tag::flv_tag_header::FLVTagHeader {
+                            tag_type: FLVTagType::Audio,
+                            data_size: ex_header
+                                .encoded_len()?
+                                .checked_add(head_bytes.len())
+                                .and_then(|v| v.to_u32())
+                                .unwrap(),
+                            timestamp: flv_dts_ms,
+                            filter_enabled: false,
+                        },
+                        body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
+                            filter: None,
+                            body: flv_formats::tag::flv_tag_body::FLVTagBody::Audio {
+                                header: AudioTagHeader::Enhanced(ex_header),
+                                body: head_bytes,
+                            },
+                        },
+                    })
+                }
             }
         }
     }
@@ -292,43 +334,59 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                 timestamp_nano=tag_header_info.timestamp_nano.unwrap_or(0),
             );
             let _ = span.enter();
+            let (sample_rate, sample_format, channels) = match tag_header_info.legacy_info {
+                Some(legacy) => (
+                    legacy.sound_rate.into(),
+                    legacy.sound_size.into(),
+                    legacy.sound_type.into(),
+                ),
+                None if tag_header_info.codec_id == AudioCodecCommon::OPUS => {
+                    let ch = body.first().map_or(ChannelLayout::Stereo, |&b| {
+                        ChannelLayout::from_count(OpusToc::from_byte(b).channels())
+                    });
+                    (SampleRate::Hz48000, SampleFormat::S16, ch)
+                }
+                None => (
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                ),
+            };
+            let ts_nano = tag
+                .tag_header
+                .timestamp
+                .to_u64()
+                .and_then(|v| v.checked_mul(1_000_000))
+                .and_then(|v| {
+                    v.checked_add(
+                        tag_header_info
+                            .timestamp_nano
+                            .unwrap_or(0)
+                            .to_u64()
+                            .unwrap(),
+                    )
+                })
+                .unwrap();
             let frame_info = AudioFrameInfo::new(
                 tag_header_info.codec_id,
                 tag_header_info.packet_type.try_into()?,
-                tag_header_info
-                    .legacy_info
-                    .unwrap_or_default()
-                    .sound_rate
-                    .into(),
-                tag_header_info
-                    .legacy_info
-                    .unwrap_or_default()
-                    .sound_size
-                    .into(),
-                tag_header_info
-                    .legacy_info
-                    .unwrap_or_default()
-                    .sound_type
-                    .into(),
-                tag.tag_header
-                    .timestamp
-                    .to_u64()
-                    .and_then(|v| v.checked_mul(1_000_000))
-                    .and_then(|v| {
-                        v.checked_add(
-                            tag_header_info
-                                .timestamp_nano
-                                .unwrap_or(0)
-                                .to_u64()
-                                .unwrap(),
-                        )
-                    })
-                    .unwrap(),
+                sample_rate,
+                sample_format,
+                channels,
+                ts_nano,
             );
             if frame_info.frame_type == FrameType::SequenceStart {
-                let audio_config = match frame_info.codec_id {
-                    codec_common::audio::AudioCodecCommon::AAC => {
-                        AudioConfig::from(AudioSpecificConfig::parse(&body)?)
+                let (audio_format, audio_config) = match frame_info.codec_id {
+                    AudioCodecCommon::AAC => {
+                        let asc = AudioSpecificConfig::parse(&body)?;
+                        let fmt = AudioFormat::try_from(&asc).unwrap_or(frame_info.format);
+                        (fmt, AudioConfig::from(asc))
+                    }
+                    AudioCodecCommon::OPUS => {
+                        let head = OpusHead::decode_from_bytes(body)?;
+                        let cfg = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
+                        let fmt = cfg.audio_format()?;
+                        (fmt, cfg)
                     }
                     other => {
                         return Err(FlvAdapterError::RemuxFailed(format!(
@@ -339,8 +397,8 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                 };
                 tracing::debug!("got audio config: {:?}", audio_config);
                 return Ok(MediaFrame::AudioConfig {
-                    timestamp_nano: 0,
-                    audio_format: frame_info.format,
+                    timestamp_nano: ts_nano,
+                    audio_format,
                     config: Box::new(audio_config),
                 });
             }
@@ -462,5 +520,95 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_util::bytes::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn test_enhanced_flv_opus_sequence_header_and_coded_frame_wire_roundtrip() {
+        let opus_cfg = OpusConfig {
+            sample_rate: SampleRate::Hz48000,
+            channels: ChannelLayout::Channels(6),
+            pre_skip: 312,
+            output_gain: -128,
+            channel_mapping: None,
+            inband_fec: true,
+            dtx: false,
+        };
+        let cfg_frame = MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: AudioFormat {
+                sample_rate: SampleRate::Hz48000,
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::Channels(6),
+            },
+            config: Box::new(AudioConfig::Opus(opus_cfg)),
+        };
+
+        let flv_cfg_tag = media_frame_to_flv_tag(&cfg_frame, 4).unwrap();
+        let cfg_wire = flv_cfg_tag.encode_to_bytes().unwrap();
+        assert_eq!(
+            cfg_wire.len(),
+            11 + flv_cfg_tag.tag_header.data_size as usize
+        );
+
+        let parsed_cfg_tag = FLVTag::decode_from_bytes(cfg_wire).unwrap();
+        let MediaFrame::AudioConfig {
+            audio_format,
+            config,
+            ..
+        } = flv_tag_to_media_frame(parsed_cfg_tag, 4).unwrap()
+        else {
+            panic!("expected AudioConfig");
+        };
+        assert_eq!(audio_format.sample_rate, SampleRate::Hz48000);
+        assert_eq!(audio_format.channels, ChannelLayout::Channels(6));
+        match *config {
+            AudioConfig::Opus(ref c) => {
+                assert_eq!(c.pre_skip, 312);
+                assert_eq!(c.output_gain, -128);
+                assert_eq!(c.channels, ChannelLayout::Channels(6));
+                assert!(c.channel_mapping.is_some());
+            }
+            _ => panic!("expected Opus config"),
+        }
+
+        // Coded Opus frame with sub-millisecond timestamp (`22_500_000` ns = 22ms + 500_000ns ModEx)
+        let audio_frame = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                22_500_000,
+            ),
+            payload: Bytes::from_static(&[0xFC, 0x11, 0x22, 0x33]),
+        };
+        let flv_aud_tag = media_frame_to_flv_tag(&audio_frame, 4).unwrap();
+        let aud_wire = flv_aud_tag.encode_to_bytes().unwrap();
+        assert_eq!(
+            aud_wire.len(),
+            11 + flv_aud_tag.tag_header.data_size as usize
+        );
+
+        let parsed_aud_tag = FLVTag::decode_from_bytes(aud_wire).unwrap();
+        let MediaFrame::Audio {
+            frame_info,
+            payload,
+        } = flv_tag_to_media_frame(parsed_aud_tag, 4).unwrap()
+        else {
+            panic!("expected Audio frame");
+        };
+        assert_eq!(frame_info.codec_id, AudioCodecCommon::OPUS);
+        assert_eq!(frame_info.format.sample_rate, SampleRate::Hz48000);
+        assert_eq!(frame_info.format.channels, ChannelLayout::Stereo);
+        assert_eq!(frame_info.timestamp_nano, 22_500_000);
+        assert_eq!(&payload[..], &[0xFC, 0x11, 0x22, 0x33]);
     }
 }

@@ -269,6 +269,8 @@ pub struct OpusConfig {
     pub sample_rate: SampleRate,
     pub channels: ChannelLayout,
     pub pre_skip: u16,
+    pub output_gain: i16,
+    pub channel_mapping: Option<codec_opus::head::OpusChannelMapping>,
     pub inband_fec: bool,
     pub dtx: bool,
 }
@@ -278,10 +280,84 @@ impl Default for OpusConfig {
         Self {
             sample_rate: SampleRate::Hz48000,
             channels: ChannelLayout::Stereo,
-            pre_skip: 0,
+            pre_skip: codec_opus::head::DEFAULT_OPUS_PRE_SKIP,
+            output_gain: 0,
+            channel_mapping: None,
             inband_fec: true,
             dtx: false,
         }
+    }
+}
+
+impl OpusConfig {
+    /// Convert this [`OpusConfig`] into a normative RFC 7845 §5.1 [`codec_opus::head::OpusHead`].
+    pub fn to_opus_head(&self) -> CodecCommonResult<codec_opus::head::OpusHead> {
+        let ch = self.channels.count();
+        let mut head = if let Some(mapping) = &self.channel_mapping {
+            codec_opus::head::OpusHead {
+                version: codec_opus::head::OPUS_HEAD_VERSION,
+                output_channel_count: ch,
+                pre_skip: self.pre_skip,
+                input_sample_rate: self.sample_rate.as_hz(),
+                output_gain: self.output_gain,
+                channel_mapping: mapping.clone(),
+            }
+        } else {
+            codec_opus::head::OpusHead::with_channels_and_sample_rate(
+                ch,
+                self.sample_rate.as_hz(),
+                self.pre_skip,
+            )?
+        };
+        head.output_gain = self.output_gain;
+        head.validate()?;
+        Ok(head)
+    }
+
+    /// Construct an [`OpusConfig`] from an RFC 7845 §5.1 [`codec_opus::head::OpusHead`].
+    ///
+    /// Per RFC 7587 / RFC 7845, Opus always decodes at the canonical 48 kHz clock rate even when
+    /// `input_sample_rate` is `0` (unspecified) or records a lower original capture rate.
+    pub fn from_opus_head(head: &codec_opus::head::OpusHead) -> Self {
+        let sample_rate = if head.input_sample_rate == 0 {
+            SampleRate::Hz48000
+        } else {
+            SampleRate::from_hz(head.input_sample_rate)
+        };
+        let channel_mapping = match &head.channel_mapping {
+            codec_opus::head::OpusChannelMapping::Family0 => None,
+            other => Some(other.clone()),
+        };
+        Self {
+            sample_rate,
+            channels: ChannelLayout::from_count(head.output_channel_count),
+            pre_skip: head.pre_skip,
+            output_gain: head.output_gain,
+            channel_mapping,
+            inband_fec: true,
+            dtx: false,
+        }
+    }
+
+    /// Returns `true` when an out-of-band `OpusHead` descriptor carries non-default metadata
+    /// (multichannel mapping `family != 0`, non-zero `output_gain`, or custom `pre_skip`).
+    pub fn requires_extradata(&self) -> bool {
+        self.channels.count() > 2
+            || self.channel_mapping.is_some()
+            || self.output_gain != 0
+            || (self.pre_skip != 0 && self.pre_skip != codec_opus::head::DEFAULT_OPUS_PRE_SKIP)
+    }
+}
+
+impl From<codec_opus::head::OpusHead> for OpusConfig {
+    fn from(head: codec_opus::head::OpusHead) -> Self {
+        Self::from_opus_head(&head)
+    }
+}
+
+impl From<codec_opus::head::OpusHead> for AudioConfig {
+    fn from(head: codec_opus::head::OpusHead) -> Self {
+        Self::Opus(OpusConfig::from_opus_head(&head))
     }
 }
 
@@ -371,5 +447,10 @@ mod tests {
         assert_eq!(fmt.sample_rate, SampleRate::Hz48000);
         assert_eq!(fmt.channels, ChannelLayout::Stereo);
         assert_eq!(fmt.sample_format.bit_depth(), 16);
+
+        let raw = wire_codec::WireEncode::encode_to_bytes(&opus).unwrap();
+        assert_eq!(&raw[..8], b"OpusHead");
+        let parsed = AudioConfig::decode_opus_head(&raw).unwrap();
+        assert!(matches!(parsed, AudioConfig::Opus(ref c) if c.channels == ChannelLayout::Stereo));
     }
 }

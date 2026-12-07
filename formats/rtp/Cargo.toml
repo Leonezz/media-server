@@ -19,6 +19,7 @@ utils = { workspace = true }
 wire-codec = { workspace = true }
 codec-h264 = { workspace = true }
 codec-aac = { workspace = true }
+codec-opus = { workspace = true }
 codec-common = { workspace = true }
 itertools = { workspace = true }
 base64 = { workspace = true }

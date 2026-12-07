@@ -4,6 +4,7 @@ use crate::{
     obs::RtspTrackObs,
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use rtp_formats::{
     codec::{
@@ -17,6 +18,7 @@ use rtp_formats::{
             },
             parameters::rfc3640::RtpMpeg4Fmtp,
         },
+        opus::{RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
     },
     packet::{
         RtpTrivialPacket,
@@ -381,6 +383,11 @@ impl RtspMediaSession {
                 let packetizer = RtpMpeg4GenericPacketPacketizer::new(1400, aac_fmtp, ssrc);
                 Ok(Box::new(packetizer))
             }
+            "opus" => {
+                let _opus_fmtp: RtpOpusFmtp = fmtp.params.parse()?;
+                let packetizer = RtpOpusPacketizer::with_ssrc_and_payload_type(ssrc, fmtp.fmt);
+                Ok(Box::new(packetizer))
+            }
             _ => {
                 tracing::warn!("unknown encoding_name: {}", encoding_name);
                 Err(RtspServerError::InvalidEncodingName(encoding_name))
@@ -449,6 +456,20 @@ impl RtspMediaSession {
                 } else {
                     Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
                         "get mpeg4-generic format but not for audio: {}",
+                        media_type
+                    )))
+                }
+            }
+            "opus" => {
+                if matches!(media_type, SDPMediaType::Audio) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpOpusFmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpOpusSequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got opus format for non-audio media: {}",
                         media_type
                     )))
                 }
@@ -717,7 +738,30 @@ impl RtspMediaSession {
                 if first_rtp_timestamp.is_none() && !ready_packets.is_empty() {
                     *first_rtp_timestamp = Some(ready_packets[0].get_presentation_timestamp_ms());
                     // time to send audio/video configs
-                    if let Some(fmtp) = fmtp {
+                    if rtpmap.encoding_name.eq_ignore_ascii_case("opus") {
+                        let opus_cfg = match fmtp {
+                            Some(f) => f.params.parse::<RtpOpusFmtp>()?.to_opus_config(),
+                            None => OpusConfig::default(),
+                        };
+                        let opus_sequence_header = MediaFrame::AudioConfig {
+                            timestamp_nano: 0,
+                            audio_format: AudioFormat {
+                                sample_rate: opus_cfg.sample_rate,
+                                sample_format: SampleFormat::S16,
+                                channels: opus_cfg.channels,
+                            },
+                            config: Box::new(AudioConfig::Opus(opus_cfg)),
+                        };
+                        media_frame_sender
+                            .send(opus_sequence_header)
+                            .await
+                            .map_err(|err| {
+                                RtspServerError::IoError(io::Error::other(format!(
+                                    "channel send opus sequence header to stream center failed: {}",
+                                    err
+                                )))
+                            })?;
+                    } else if let Some(fmtp) = fmtp {
                         match rtpmap.encoding_name.to_lowercase().as_str() {
                             "h264" => {
                                 let h264_fmtp: RtpH264Fmtp = fmtp.try_into()?;

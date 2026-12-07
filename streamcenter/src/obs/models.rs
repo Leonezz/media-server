@@ -233,7 +233,10 @@ impl AudioConfigSnapshot {
                 sample_rate,
                 channels,
                 bit_depth,
-                profile: format!("Opus(fec={},dtx={})", opus.inband_fec, opus.dtx),
+                profile: format!(
+                    "Opus(pre_skip={},fec={},dtx={})",
+                    opus.pre_skip, opus.inband_fec, opus.dtx
+                ),
                 update_count,
             },
         }

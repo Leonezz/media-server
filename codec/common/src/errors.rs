@@ -15,6 +15,8 @@ pub enum CodecCommonError {
     InvalidNaluSizeLengthMinueOne(u8),
     #[error("parse h264 nalu failed: {0}")]
     ParseH264NaluFailed(#[from] codec_h264::errors::H264CodecError),
+    #[error("opus codec error: {0}")]
+    OpusCodec(#[from] codec_opus::errors::OpusCodecError),
     #[error("write audio config failed: {0:?}, {1}")]
     WriteAudioConfigFailed(Box<AudioConfig>, String),
     #[error("invalid sampling frequency index: {0}")]

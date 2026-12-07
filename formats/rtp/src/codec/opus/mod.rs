@@ -1,11 +1,14 @@
 //! RFC 7587 RTP Payload Format for the Opus Speech and Audio Codec.
 
+pub mod parameters;
+
+use codec_opus::packet::OpusPacketSummary;
 use tokio_util::bytes::Bytes;
 use utils::traits::buffer::GenericSequencer;
 
 use crate::{
     errors::RtpError,
-    header::RtpHeader,
+    header::{RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
         packetizer::{
@@ -14,14 +17,26 @@ use crate::{
         },
         sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer, RtpTrivialSequencer},
     },
+    payload_types::rtp_payload_type::OPUS_AUDIO,
 };
 
+pub use parameters::RtpOpusFmtp;
+
 pub const OPUS_RTP_CLOCK_RATE: u64 = 48_000;
+/// Default 20 ms frame duration (`960` samples @ 48 kHz) used when packetizing non-RFC6716 test payloads.
+const DEFAULT_OPUS_PACKET_SAMPLES_48K: u32 = 960;
 
 #[derive(Debug, Clone)]
 pub struct RtpOpusBufferItem {
     pub rtp_header: RtpHeader,
     pub payload: Bytes,
+}
+
+impl RtpOpusBufferItem {
+    /// Inspect the RFC 6716 TOC & packet framing header of this Opus RTP payload in O(1).
+    pub fn inspect_packet(&self) -> Option<OpusPacketSummary> {
+        OpusPacketSummary::inspect(&self.payload).ok()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +58,19 @@ impl RtpOpusPacketizer {
             frame_timestamp_ms: 0,
             pending_packets: Vec::new(),
         }
+    }
+
+    pub fn with_ssrc_and_payload_type(ssrc: u32, payload_type: u8) -> Self {
+        let header = RtpHeaderBuilder::new()
+            .version(2)
+            .payload_type(payload_type)
+            .ssrc(ssrc)
+            .build();
+        Self::new(header)
+    }
+
+    pub fn with_ssrc(ssrc: u32) -> Self {
+        Self::with_ssrc_and_payload_type(ssrc, OPUS_AUDIO)
     }
 }
 
@@ -79,7 +107,7 @@ impl RtpTrivialPacketPacketizer for RtpOpusPacketizer {
         };
 
         let base_wc = self.base_wallclock_ms.unwrap_or(self.frame_timestamp_ms);
-        let rtp_ts = wallclock_to_rtp_timestamp(
+        let mut rtp_ts = wallclock_to_rtp_timestamp(
             self.frame_timestamp_ms,
             base_wc,
             self.base_rtp_ts as u64,
@@ -90,11 +118,16 @@ impl RtpTrivialPacketPacketizer for RtpOpusPacketizer {
             if frame.is_empty() {
                 continue;
             }
+            // RFC 7587 §4.2: advance RTP timestamp by each packet's 48 kHz decoded sample count
+            // when multiple Opus packets are queued in a single batch.
+            let samples_48k = OpusPacketSummary::inspect(&frame)
+                .map_or(DEFAULT_OPUS_PACKET_SAMPLES_48K, |s| s.total_samples_48k());
             let mut hdr = self.header.clone();
             hdr.timestamp = rtp_ts;
             hdr.marker = false;
             self.header.sequence_number = self.header.sequence_number.wrapping_add(1);
             self.pending_packets.push(RtpTrivialPacket::new(hdr, frame));
+            rtp_ts = rtp_ts.wrapping_add(samples_48k);
         }
         Ok(())
     }
@@ -137,11 +170,13 @@ impl RtpBufferedSequencer for RtpOpusSequencer {
 
 #[cfg(test)]
 mod tests {
+    use codec_common::audio::{ChannelLayout, OpusConfig};
+
     use super::*;
     use crate::{header::RtpHeaderBuilder, packet::packetizer::RtpTrivialPacketizerOpusItem};
 
     #[test]
-    fn test_opus_packetize_and_sequence_roundtrip() {
+    fn test_opus_packetize_multi_frame_timestamp_advancement_and_sequence_roundtrip() {
         let header = RtpHeaderBuilder::new()
             .payload_type(111)
             .sequence_number(10)
@@ -152,20 +187,17 @@ mod tests {
         let mut packetizer = RtpOpusPacketizer::new(header);
         let mut sequencer = RtpOpusSequencer::new(32, 1);
 
+        // Two packets in a single batch:
+        // - Packet 0: 0xF4 (`config=30` Fullband CELT 10ms = 480 samples, stereo, Code 0)
+        // - Packet 1: 0xFC (`config=31` Fullband CELT 20ms = 960 samples, stereo, Code 0)
         packetizer.set_frame_timestamp(100);
         packetizer
             .packetize(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Opus(
                 RtpTrivialPacketizerOpusItem {
-                    frames: vec![Bytes::from_static(&[0xFC, 0x01, 0x02])],
-                },
-            )))
-            .unwrap();
-
-        packetizer.set_frame_timestamp(120);
-        packetizer
-            .packetize(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Opus(
-                RtpTrivialPacketizerOpusItem {
-                    frames: vec![Bytes::from_static(&[0xFC, 0x03, 0x04])],
+                    frames: vec![
+                        Bytes::from_static(&[0xF4, 0x01, 0x02]),
+                        Bytes::from_static(&[0xFC, 0x03, 0x04]),
+                    ],
                 },
             )))
             .unwrap();
@@ -173,22 +205,54 @@ mod tests {
         let packets = packetizer.build().unwrap();
         assert_eq!(packets.len(), 2);
         assert_eq!(packets[0].header.sequence_number, 10);
+        assert_eq!(packets[0].header.timestamp, 1000);
         assert_eq!(packets[1].header.sequence_number, 11);
-        // 20ms at 48kHz = 960 ticks
-        assert_eq!(
-            packets[1]
-                .header
-                .timestamp
-                .wrapping_sub(packets[0].header.timestamp),
-            960
-        );
+        // Advanced by exact 10ms = 480 ticks from packet 0's RFC 6716 TOC!
+        assert_eq!(packets[1].header.timestamp, 1480);
 
         for pkt in packets {
             sequencer.enqueue(pkt).unwrap();
         }
         let items = sequencer.try_dump();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].get_sequence_number(), 10);
-        assert_eq!(items[1].get_sequence_number(), 11);
+        let RtpBufferItem::Audio(RtpBufferAudioItem::Opus(ref first)) = items[0] else {
+            panic!("expected opus item");
+        };
+        assert_eq!(first.inspect_packet().unwrap().total_samples_48k(), 480);
+    }
+
+    #[test]
+    fn test_rfc7587_opus_fmtp_parse_display_and_config_conversion() {
+        let parsed: RtpOpusFmtp =
+            "minptime=10;useinbandfec=1;usedtx=1;stereo=1;sprop-stereo=1;maxaveragebitrate=64000;x-custom=foo"
+                .parse()
+                .unwrap();
+        assert_eq!(parsed.minptime, Some(10));
+        assert_eq!(parsed.useinbandfec, Some(true));
+        assert_eq!(parsed.usedtx, Some(true));
+        assert_eq!(parsed.stereo, Some(true));
+        assert_eq!(parsed.sprop_stereo, Some(true));
+        assert_eq!(parsed.maxaveragebitrate, Some(64_000));
+
+        let cfg = parsed.to_opus_config();
+        assert_eq!(cfg.channels, ChannelLayout::Stereo);
+        assert!(cfg.inband_fec);
+        assert!(cfg.dtx);
+
+        let roundtrip: RtpOpusFmtp = parsed.to_string().parse().unwrap();
+        assert_eq!(roundtrip, parsed);
+
+        let mono_cfg = OpusConfig {
+            channels: ChannelLayout::Mono,
+            inband_fec: false,
+            dtx: false,
+            ..Default::default()
+        };
+        let mono_fmtp = RtpOpusFmtp::from(&mono_cfg);
+        assert_eq!(mono_fmtp.to_string(), "minptime=10;useinbandfec=0");
+
+        // Reject out-of-range bitrate & non-binary flag
+        assert!("maxaveragebitrate=999999".parse::<RtpOpusFmtp>().is_err());
+        assert!("useinbandfec=2".parse::<RtpOpusFmtp>().is_err());
     }
 }

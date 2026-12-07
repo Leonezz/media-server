@@ -58,6 +58,8 @@ pub enum RtpError {
     InvalidRtcpFeedback(String),
     #[error("opus packetization failed: {0}")]
     OpusPacketizationFailed(String),
+    #[error("invalid opus sdp fmtp parameters: {0}")]
+    OpusFmtpError(String),
 }
 
 pub type RtpResult<T> = Result<T, RtpError>;

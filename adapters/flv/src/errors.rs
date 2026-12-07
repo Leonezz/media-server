@@ -11,6 +11,10 @@ pub enum FlvAdapterError {
     H264Codec(#[from] codec_h264::errors::H264CodecError),
     #[error("parse aac codec elements failed: {0}")]
     AacCodec(#[from] codec_aac::errors::AACCodecError),
+    #[error("parse opus codec elements failed: {0}")]
+    OpusCodec(#[from] codec_opus::errors::OpusCodecError),
+    #[error("codec common error: {0}")]
+    CodecCommon(#[from] codec_common::errors::CodecCommonError),
     #[error("remux failed: {0}")]
     RemuxFailed(String),
 }

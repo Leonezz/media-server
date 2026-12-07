@@ -19,10 +19,16 @@ impl WireEncode for AudioConfig {
                 writer.write_slice(&bytes);
                 Ok(())
             }
-            Self::Opus(_) => Err(CodecCommonError::WriteAudioConfigFailed(
-                Box::new(self.clone()),
-                "opus config raw serialization is not supported".to_string(),
-            )),
+            Self::Opus(config) => {
+                let head = config.to_opus_head().map_err(|err| {
+                    CodecCommonError::WriteAudioConfigFailed(
+                        Box::new(self.clone()),
+                        format!("{}", err),
+                    )
+                })?;
+                head.encode(writer)?;
+                Ok(())
+            }
         }
     }
 }
