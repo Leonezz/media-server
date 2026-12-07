@@ -90,14 +90,14 @@ impl RtmpChunkStream {
                     {
                         self.process_protocol_control_message(protocol_control)
                             .await?;
-                        return Ok(None);
+                        continue;
                     }
 
                     return Ok(Some(chunk_message));
                 }
                 Ok(None) => {}
                 Err(ChunkMessageError::IncompleteChunk) => {
-                    return Ok(None);
+                    continue;
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -125,12 +125,11 @@ impl RtmpChunkStream {
                     if len == 0 {
                         if self.read_buffer.is_empty() {
                             return Ok(None);
-                        } else {
-                            return Err(RtmpServerError::Io(io::Error::new(
-                                io::ErrorKind::ConnectionReset,
-                                "connect reset by peer",
-                            )));
                         }
+                        return Err(RtmpServerError::Io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "connection closed by peer with incomplete chunk",
+                        )));
                     }
                 }
                 Ok(Err(err)) => {
