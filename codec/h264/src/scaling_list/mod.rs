@@ -6,14 +6,15 @@ use crate::errors::{H264CodecError, H264CodecResult};
 
 #[derive(Debug, Clone)]
 pub struct SeqScalingMatrix {
-    pub(crate) seq_scaling_list_present_flag: [bool; 12],
-    pub scaling_list_4x4: [ScalingListRaw<16>; 6],
+    pub(crate) seq_scaling_list_present_flag: [bool; 12], // u(1)
+    /// if seq_scaling_list_present_flag[i]
+    pub scaling_list_4x4: [ScalingListRaw<16>; 6], // TODO-
     pub scaling_list_8x8: [ScalingListRaw<64>; 6],
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScalingListRaw<const C: usize> {
-    pub(crate) delta_scale: [Option<i64>; C],
+    pub(crate) delta_scale: [Option<i64>; C], // for write only
     pub scale: [i64; C],
 }
 

@@ -23,3 +23,4 @@ codec-h264 = { workspace = true }
 moq-formats = { workspace = true }
 stream-center = { workspace = true }
 utils = { workspace = true }
+wire-codec = { workspace = true }

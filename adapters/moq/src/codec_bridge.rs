@@ -248,22 +248,26 @@ pub fn parse_h264_payload_auto(
     payload: &[u8],
     prefer_annexb: bool,
 ) -> MoqAdapterResult<ParsedH264ObjectPayload> {
+    let payload_bytes = tokio_util::bytes::Bytes::copy_from_slice(payload);
+    let split_avcc4 = || {
+        let mut reader = wire_codec::ByteReader::from_bytes(payload_bytes.clone());
+        wire_codec::nalu::split_length_prefixed_nalus(&mut reader, 4)
+    };
     let use_annexb = if prefer_annexb {
         looks_like_annexb(payload)
     } else {
-        looks_like_annexb(payload)
-            && codec_common::video::reader::split_nalu_by_nalu_size_length(payload, 4).is_err()
+        looks_like_annexb(payload) && split_avcc4().is_err()
     };
 
     let raw_nalus = if use_annexb {
-        codec_common::video::reader::split_nalu_by_start_codes(payload)?
+        wire_codec::nalu::split_annexb_nalus(payload_bytes)
     } else {
-        match codec_common::video::reader::split_nalu_by_nalu_size_length(payload, 4) {
+        match split_avcc4() {
             Ok(v) => v,
             Err(_) if looks_like_annexb(payload) => {
-                codec_common::video::reader::split_nalu_by_start_codes(payload)?
+                wire_codec::nalu::split_annexb_nalus(payload_bytes)
             }
-            Err(e) => return Err(MoqAdapterError::CodecCommon(e)),
+            Err(e) => return Err(MoqAdapterError::Wire(e)),
         }
     };
 

@@ -196,7 +196,9 @@ mod tests {
         annexb.extend_from_slice(&[0, 0, 1]);
         annexb.extend_from_slice(TEST_IDR_NALU);
 
-        let parts = codec_common::video::reader::split_nalu_by_start_codes(&annexb).unwrap();
+        let parts = wire_codec::nalu::split_annexb_nalus(
+            tokio_util::bytes::Bytes::copy_from_slice(&annexb),
+        );
         assert_eq!(parts.len(), 3);
 
         let mut ingest = MoqIngestEngine::new();
