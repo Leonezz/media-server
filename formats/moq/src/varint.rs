@@ -1,12 +1,6 @@
-use std::io::{self, Cursor};
-
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    reader::{ReadFrom, TryReadFrom},
-    writer::WriteTo,
-};
+use tokio_util::bytes::{Buf, BufMut, Bytes};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireFrame};
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
 
@@ -131,55 +125,42 @@ impl From<QuicVarInt> for u64 {
     }
 }
 
-impl DynamicSizedPacket for QuicVarInt {
-    #[inline]
-    fn get_packet_bytes_count(&self) -> usize {
-        Self::encoded_len(self.0)
-    }
-}
-
-impl<R: io::Read> ReadFrom<R> for QuicVarInt {
+impl WireDecode for QuicVarInt {
     type Error = MoqFormatError;
 
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let mut first = [0u8; 1];
-        reader.read_exact(&mut first)?;
-        let tag = first[0] >> 6;
-        let len = 1usize << tag;
-        let mut val = u64::from(first[0] & 0x3F);
-        if len > 1 {
-            let mut tail = [0u8; 7];
-            reader.read_exact(&mut tail[..len - 1])?;
-            for &b in &tail[..len - 1] {
-                val = (val << 8) | u64::from(b);
-            }
-        }
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let first = reader.peek_u8()?;
+        let len = 1usize << (first >> 6);
+        reader.ensure_remaining(len)?;
+        let val = match len {
+            1 => u64::from(reader.read_u8()? & 0x3F),
+            2 => u64::from(reader.read_u16_be()? & 0x3FFF),
+            4 => u64::from(reader.read_u32_be()? & 0x3FFF_FFFF),
+            8 => reader.read_u64_be()? & 0x3FFF_FFFF_FFFF_FFFF,
+            _ => unreachable!(),
+        };
         Ok(Self(val))
     }
 }
 
-impl<R: AsRef<[u8]>> TryReadFrom<R> for QuicVarInt {
+impl WireEncode for QuicVarInt {
     type Error = MoqFormatError;
 
-    fn try_read_from(reader: &mut Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        let pos = reader.position();
-        if let Some(v) = Self::try_read_buf(reader) {
-            Ok(Some(v))
-        } else {
-            reader.set_position(pos);
-            Ok(None)
-        }
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.write_buf(writer.inner_mut())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        Self::encoded_len(self.0)
     }
 }
 
-impl<W: io::Write> WriteTo<W> for QuicVarInt {
-    type Error = MoqFormatError;
-
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let mut buf = BytesMut::with_capacity(8);
-        self.write_buf(&mut buf)?;
-        writer.write_all(&buf)?;
-        Ok(())
+impl WireFrame for QuicVarInt {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(1usize << (buf[0] >> 6)))
     }
 }
 

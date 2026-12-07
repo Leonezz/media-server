@@ -1,7 +1,3 @@
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedBitsPacket, fixed_packet::FixedBitwisePacket,
-};
-
 use super::{
     audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex,
     celp_header::{
@@ -27,17 +23,6 @@ pub struct ErScCelpHeader {
     pub sampling_frequency_index: SamplingFrequencyIndex,
 }
 
-impl DynamicSizedBitsPacket for ErScCelpHeader {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // ExcitationMode
-        1 + // SampleRateMode
-        1 + // FineRateControl
-        1 + // SilenceCompression
-        self.rpe_configuration.map_or(0, |_|3) +
-        self.excitation_mode_mpe.as_ref().map_or(0, |_| MPEExciationMode::bits_count())
-    }
-}
-
 /// @see: Table 3.23 — Syntax of ErrorResilientCelpSpecificConfig ()
 #[derive(Debug, Clone)]
 pub struct ErrorResilientCelpSpecificConfig {
@@ -52,14 +37,4 @@ pub struct ErrorResilientCelpSpecificConfig {
     pub celp_brs_id: Option<u8>, // 2 bits
                                  //   }
                                  // }
-}
-
-impl DynamicSizedBitsPacket for ErrorResilientCelpSpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // is_base_layer
-        self.er_sc_celp_header.as_ref().map_or(0, |item| item.get_packet_bits_count()) +
-        self.is_bws_layer.map_or(0, |_| 1) +
-        self.celp_bw_senh_header.map_or(0, |_| CelpBWSenhHeader::bits_count()) +
-        self.celp_brs_id.map_or(0, |_| 2)
-    }
 }

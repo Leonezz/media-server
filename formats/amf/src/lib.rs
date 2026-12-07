@@ -1,10 +1,9 @@
-use std::{collections::HashMap, io};
+use std::collections::HashMap;
+
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
 
 use errors::{AmfError, AmfResult};
-use utils::traits::{
-    reader::{ReadFrom, ReadRemainingFrom},
-    writer::WriteTo,
-};
 
 pub mod amf0;
 pub mod amf3;
@@ -36,24 +35,45 @@ pub enum Version {
     Amf3 = 3,
 }
 
-impl<R: io::Read> ReadRemainingFrom<Version, R> for Value {
+impl WireDecodeWith<Version> for Value {
     type Error = AmfError;
-    fn read_remaining_from(header: Version, reader: &mut R) -> Result<Self, Self::Error> {
-        match header {
-            Version::Amf0 => amf0::Value::read_from(reader).map(Value::AMF0Value),
-            Version::Amf3 => amf3::Value::read_from(reader).map(Value::AMF3Value),
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: Version,
+    ) -> Result<Self, Self::Error> {
+        match version {
+            Version::Amf0 => amf0::Value::decode(reader).map(Value::AMF0Value),
+            Version::Amf3 => amf3::Value::decode(reader).map(Value::AMF3Value),
+        }
+    }
+}
+
+impl WireEncode for Value {
+    type Error = AmfError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        match self {
+            Value::AMF0Value(v) => v.encode(writer),
+            Value::AMF3Value(v) => v.encode(writer),
         }
     }
 }
 
 impl Value {
-    pub fn read_string<R: io::Read>(reader: &mut R, version: Version) -> AmfResult<Option<String>> {
-        let value = Value::read_remaining_from(version, reader)?;
+    pub fn read_string<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: Version,
+    ) -> AmfResult<Option<String>> {
+        let value = Value::decode_with(reader, version)?;
         Ok(value.try_as_str().map(|v| v.to_owned()))
     }
 
-    pub fn read_null<R: io::Read>(reader: &mut R, version: Version) -> AmfResult<Option<()>> {
-        let value = Value::read_remaining_from(version, reader)?;
+    pub fn read_null<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: Version,
+    ) -> AmfResult<Option<()>> {
+        let value = Value::decode_with(reader, version)?;
         match value {
             Value::AMF0Value(value) => {
                 if matches!(value, amf0::Value::Null) {
@@ -72,90 +92,87 @@ impl Value {
         }
     }
 
-    pub fn read_number<R: io::Read>(reader: &mut R, version: Version) -> AmfResult<Option<f64>> {
-        let value = Value::read_remaining_from(version, reader)?;
+    pub fn read_number<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: Version,
+    ) -> AmfResult<Option<f64>> {
+        let value = Value::decode_with(reader, version)?;
         Ok(value.try_as_f64())
     }
 
-    pub fn read_object<R: io::Read>(
-        reader: &mut R,
+    pub fn read_object<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         version: Version,
     ) -> AmfResult<Option<HashMap<String, Value>>> {
-        let value = Value::read_remaining_from(version, reader)?;
+        let value = Value::decode_with(reader, version)?;
         match value.try_into_pairs() {
             Ok(iter) => Ok(Some(iter.collect::<HashMap<String, Value>>())),
             _ => Ok(None),
         }
     }
 
-    pub fn read_bool<R: io::Read>(reader: &mut R, version: Version) -> AmfResult<Option<bool>> {
-        let value = Value::read_remaining_from(version, reader)?;
+    pub fn read_bool<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: Version,
+    ) -> AmfResult<Option<bool>> {
+        let value = Value::decode_with(reader, version)?;
         Ok(value.try_as_bool())
     }
 
-    pub fn read_all<R>(reader: R, version: Version) -> AmfResult<Vec<Self>>
-    where
-        R: io::Read,
-    {
+    pub fn read_all<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: Version,
+    ) -> AmfResult<Vec<Self>> {
         match version {
             Version::Amf0 => Ok(amf0::Value::read_all(reader)?
-                .iter()
-                .map(|v| Value::from(v.clone()))
+                .into_iter()
+                .map(Value::from)
                 .collect()),
             Version::Amf3 => Ok(amf3::Value::read_all(reader)?
-                .iter()
-                .map(|v| Value::from(v.clone()))
+                .into_iter()
+                .map(Value::from)
                 .collect()),
         }
     }
 
-    pub fn write_str<W>(value: &str, writer: &mut W, version: Version) -> AmfResult<()>
-    where
-        W: io::Write,
-    {
+    pub fn write_str(value: &str, writer: &mut ByteWriter<'_>, version: Version) -> AmfResult<()> {
         let value = match version {
             Version::Amf0 => Value::AMF0Value(amf0::Value::String(value.to_string())),
             Version::Amf3 => Value::AMF3Value(amf3::Value::String(value.to_string())),
         };
-        Value::write_to(&value, writer)
+        value.encode(writer)
     }
 
-    pub fn write_bool<W>(value: bool, writer: &mut W, version: Version) -> AmfResult<()>
-    where
-        W: io::Write,
-    {
+    pub fn write_bool(value: bool, writer: &mut ByteWriter<'_>, version: Version) -> AmfResult<()> {
         let value = match version {
             Version::Amf0 => Value::AMF0Value(amf0::Value::Boolean(value)),
             Version::Amf3 => Value::AMF3Value(amf3::Value::Boolean(value)),
         };
-        Value::write_to(&value, writer)
+        value.encode(writer)
     }
 
-    pub fn write_number<W: io::Write, T: Into<f64>>(
+    pub fn write_number<T: Into<f64>>(
         value: T,
-        writer: &mut W,
+        writer: &mut ByteWriter<'_>,
         version: Version,
     ) -> AmfResult<()> {
         let value = match version {
             Version::Amf0 => Value::AMF0Value(amf0::Value::Number(value.into())),
             Version::Amf3 => Value::AMF3Value(amf3::Value::Double(value.into())),
         };
-        Value::write_to(&value, writer)
+        value.encode(writer)
     }
 
-    pub fn write_null<W>(writer: &mut W, version: Version) -> AmfResult<()>
-    where
-        W: io::Write,
-    {
+    pub fn write_null(writer: &mut ByteWriter<'_>, version: Version) -> AmfResult<()> {
         match version {
-            Version::Amf0 => Value::write_to(&Value::AMF0Value(amf0::Value::Null), writer),
-            Version::Amf3 => Value::write_to(&Value::AMF3Value(amf3::Value::Null), writer),
+            Version::Amf0 => Value::AMF0Value(amf0::Value::Null).encode(writer),
+            Version::Amf3 => Value::AMF3Value(amf3::Value::Null).encode(writer),
         }
     }
 
-    pub fn write_nullable_object<W: io::Write, T: Into<HashMap<String, Value>>>(
+    pub fn write_nullable_object<T: Into<HashMap<String, Value>>>(
         value: Option<T>,
-        writer: &mut W,
+        writer: &mut ByteWriter<'_>,
         version: Version,
     ) -> AmfResult<()> {
         match value {
@@ -165,16 +182,12 @@ impl Value {
         Ok(())
     }
 
-    pub fn write_key_value_pairs<W>(
+    pub fn write_key_value_pairs(
         value: HashMap<String, Value>,
-        writer: &mut W,
+        writer: &mut ByteWriter<'_>,
         version: Version,
-    ) -> AmfResult<()>
-    where
-        W: io::Write,
-    {
+    ) -> AmfResult<()> {
         if version == Version::Amf0 {
-            // we can write any value with amf0
             let mut pairs: Vec<(String, amf0::Value)> = Vec::new();
             for (k, v) in value {
                 match v {
@@ -183,13 +196,11 @@ impl Value {
                 }
             }
 
-            Value::write_to(
-                &Value::AMF0Value(amf0::Value::Object {
-                    name: None,
-                    entries: pairs,
-                }),
-                writer,
-            )
+            Value::AMF0Value(amf0::Value::Object {
+                name: None,
+                entries: pairs,
+            })
+            .encode(writer)
         } else {
             let mut all_v3 = true;
             for v in value.values() {
@@ -198,27 +209,22 @@ impl Value {
                 }
             }
 
-            let mut pairs: Vec<(String, amf3::Value)> = Vec::new();
-            for (k, v) in &value {
-                if let Value::AMF3Value(v3_value) = v {
-                    pairs.push((k.clone(), v3_value.clone()));
-                } else {
-                    unreachable!("object should be full of v3 value");
-                }
-            }
-
             if all_v3 {
-                // if all values are amf3, amf3 could work
-                Value::write_to(
-                    &Value::AMF3Value(amf3::Value::Object {
-                        name: None,
-                        sealed_fields_count: 0,
-                        entries: pairs,
-                    }),
-                    writer,
-                )
+                let mut pairs: Vec<(String, amf3::Value)> = Vec::new();
+                for (k, v) in &value {
+                    if let Value::AMF3Value(v3_value) = v {
+                        pairs.push((k.clone(), v3_value.clone()));
+                    } else {
+                        unreachable!("object should be full of v3 value");
+                    }
+                }
+                Value::AMF3Value(amf3::Value::Object {
+                    name: None,
+                    sealed_fields_count: 0,
+                    entries: pairs,
+                })
+                .encode(writer)
             } else {
-                // otherwise we go back to amf0
                 Value::write_key_value_pairs(value, writer, Version::Amf0)
             }
         }
@@ -274,6 +280,7 @@ where
 {
     Box::new(iter)
 }
+
 /// Makes a `String` value.
 pub fn string<T>(t: T, version: Version) -> Value
 where
@@ -295,6 +302,7 @@ where
         Version::Amf3 => Value::AMF3Value(amf3::number(t)),
     }
 }
+
 /// Makes a `Bool` value.
 pub fn bool<T>(t: T, version: Version) -> Value
 where
@@ -347,16 +355,6 @@ impl AmfComplexObject for HashMap<String, Value> {
         match self.get(key).cloned() {
             Some(v) => v.try_into_pairs().ok(),
             None => None,
-        }
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for Value {
-    type Error = AmfError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        match self {
-            Value::AMF0Value(v) => v.write_to(writer),
-            Value::AMF3Value(v) => v.write_to(writer),
         }
     }
 }

@@ -2,18 +2,12 @@
 //! - Transport Layer Feedback (PT=205): Generic NACK (FMT=1)
 //! - Payload-Specific Feedback (PT=206): PLI (FMT=1), FIR (FMT=4)
 
-use std::io::{self, Read};
-
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use tokio_util::bytes::Bytes;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket, fixed_packet::FixedPacket, reader::ReadRemainingFrom,
-    writer::WriteTo,
-};
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
 
 use crate::{
     errors::RtpError,
-    util::padding::{rtp_get_padding_size, rtp_make_padding_bytes, rtp_need_padding},
+    util::padding::{rtp_get_padding_size, rtp_need_padding, rtp_write_padding},
 };
 
 use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
@@ -120,43 +114,38 @@ impl RtcpNackPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpNackPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count() + 8 + self.entries.len() * 4
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN + 8 + self.entries.len() * 4
     }
 
     fn get_header(&self) -> RtcpCommonHeader {
         let mut header = self.header;
         header.payload_type = RtcpPayloadType::TransportLayerFeedback;
         header.count = RTPFB_FMT_NACK;
-        header.length = (self.get_packet_bytes_count() / 4).saturating_sub(1) as u16;
+        header.length = (self.encoded_len() / 4).saturating_sub(1) as u16;
         header
     }
 }
 
-impl DynamicSizedPacket for RtcpNackPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw = self.get_packet_bytes_count_without_padding();
-        raw + rtp_get_padding_size(raw)
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for RtcpNackPacket {
+impl WireEncode for RtcpNackPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.get_header().write_to(writer)?;
-        writer.write_u32::<BigEndian>(self.sender_ssrc)?;
-        writer.write_u32::<BigEndian>(self.media_ssrc)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let raw = self.raw_encoded_len();
+        self.get_header().encode(writer)?;
+        writer.write_u32_be(self.sender_ssrc);
+        writer.write_u32_be(self.media_ssrc);
         for entry in &self.entries {
-            writer.write_u16::<BigEndian>(entry.pid)?;
-            writer.write_u16::<BigEndian>(entry.blp)?;
+            writer.write_u16_be(entry.pid);
+            writer.write_u16_be(entry.blp);
         }
-        let raw = self.get_packet_bytes_count_without_padding();
-        if rtp_need_padding(raw)
-            && let Some(pad) = rtp_make_padding_bytes(rtp_get_padding_size(raw))
-        {
-            writer.write_all(&pad)?;
-        }
+        rtp_write_padding(writer, raw);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -186,8 +175,8 @@ impl RtcpPliPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpPliPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count() + 8
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN + 8
     }
 
     fn get_header(&self) -> RtcpCommonHeader {
@@ -199,19 +188,19 @@ impl RtcpPacketSizeTrait for RtcpPliPacket {
     }
 }
 
-impl DynamicSizedPacket for RtcpPliPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        self.get_packet_bytes_count_without_padding()
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for RtcpPliPacket {
+impl WireEncode for RtcpPliPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.get_header().write_to(writer)?;
-        writer.write_u32::<BigEndian>(self.sender_ssrc)?;
-        writer.write_u32::<BigEndian>(self.media_ssrc)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.get_header().encode(writer)?;
+        writer.write_u32_be(self.sender_ssrc);
+        writer.write_u32_be(self.media_ssrc);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -251,38 +240,37 @@ impl RtcpFirPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpFirPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count() + 8 + self.entries.len() * 8
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN + 8 + self.entries.len() * 8
     }
 
     fn get_header(&self) -> RtcpCommonHeader {
         let mut header = self.header;
         header.payload_type = RtcpPayloadType::PayloadSpecificFeedback;
         header.count = PSFB_FMT_FIR;
-        header.length = (self.get_packet_bytes_count() / 4).saturating_sub(1) as u16;
+        header.length = (self.encoded_len() / 4).saturating_sub(1) as u16;
         header
     }
 }
 
-impl DynamicSizedPacket for RtcpFirPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw = self.get_packet_bytes_count_without_padding();
-        raw + rtp_get_padding_size(raw)
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for RtcpFirPacket {
+impl WireEncode for RtcpFirPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.get_header().write_to(writer)?;
-        writer.write_u32::<BigEndian>(self.sender_ssrc)?;
-        writer.write_u32::<BigEndian>(self.media_ssrc)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.get_header().encode(writer)?;
+        writer.write_u32_be(self.sender_ssrc);
+        writer.write_u32_be(self.media_ssrc);
         for entry in &self.entries {
-            writer.write_u32::<BigEndian>(entry.ssrc)?;
-            writer.write_u8(entry.seq_nr)?;
-            writer.write_all(&[0, 0, 0])?;
+            writer.write_u32_be(entry.ssrc);
+            writer.write_u8(entry.seq_nr);
+            writer.write_zeros(3);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -334,42 +322,41 @@ impl RtcpRembPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpRembPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count() + 8 + 8 + self.ssrcs.len() * 4
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN + 8 + 8 + self.ssrcs.len() * 4
     }
 
     fn get_header(&self) -> RtcpCommonHeader {
         let mut header = self.header;
         header.payload_type = RtcpPayloadType::PayloadSpecificFeedback;
         header.count = PSFB_FMT_REMB;
-        header.length = (self.get_packet_bytes_count() / 4).saturating_sub(1) as u16;
+        header.length = (self.encoded_len() / 4).saturating_sub(1) as u16;
         header
     }
 }
 
-impl DynamicSizedPacket for RtcpRembPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw = self.get_packet_bytes_count_without_padding();
-        raw + rtp_get_padding_size(raw)
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for RtcpRembPacket {
+impl WireEncode for RtcpRembPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.get_header().write_to(writer)?;
-        writer.write_u32::<BigEndian>(self.sender_ssrc)?;
-        writer.write_u32::<BigEndian>(self.media_ssrc)?;
-        writer.write_all(REMB_UNIQUE_ID)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.get_header().encode(writer)?;
+        writer.write_u32_be(self.sender_ssrc);
+        writer.write_u32_be(self.media_ssrc);
+        writer.write_slice(REMB_UNIQUE_ID);
         let (exp, mantissa) = Self::encode_bitrate(self.bitrate_bps);
-        writer.write_u8(self.ssrcs.len() as u8)?;
-        writer.write_u8((exp << 2) | ((mantissa >> 16) as u8 & 0x03))?;
-        writer.write_u8(((mantissa >> 8) & 0xFF) as u8)?;
-        writer.write_u8((mantissa & 0xFF) as u8)?;
+        writer.write_u8(self.ssrcs.len() as u8);
+        writer.write_u8((exp << 2) | ((mantissa >> 16) as u8 & 0x03));
+        writer.write_u8(((mantissa >> 8) & 0xFF) as u8);
+        writer.write_u8((mantissa & 0xFF) as u8);
         for &ssrc in &self.ssrcs {
-            writer.write_u32::<BigEndian>(ssrc)?;
+            writer.write_u32_be(ssrc);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -506,23 +493,15 @@ impl RtcpTwccPacket {
                 fci_bytes.len()
             )));
         }
-        let mut cursor = io::Cursor::new(fci_bytes);
-        let base_sequence_number = cursor.read_u16::<BigEndian>()?;
-        let packet_status_count = cursor.read_u16::<BigEndian>()? as usize;
-        let b0 = cursor.read_u8()? as u32;
-        let b1 = cursor.read_u8()? as u32;
-        let b2 = cursor.read_u8()? as u32;
-        let raw_rt = (b0 << 16) | (b1 << 8) | b2;
-        let reference_time = if (raw_rt & 0x0080_0000) != 0 {
-            (raw_rt | 0xFF00_0000) as i32
-        } else {
-            raw_rt as i32
-        };
-        let feedback_packet_count = cursor.read_u8()?;
+        let mut reader = ByteReader::from_slice(fci_bytes);
+        let base_sequence_number = reader.read_u16_be()?;
+        let packet_status_count = reader.read_u16_be()? as usize;
+        let reference_time = reader.read_i24_be()?;
+        let feedback_packet_count = reader.read_u8()?;
 
         let mut symbols = Vec::with_capacity(packet_status_count);
         while symbols.len() < packet_status_count {
-            let chunk = cursor.read_u16::<BigEndian>().map_err(|_| {
+            let chunk = reader.read_u16_be().map_err(|_| {
                 RtpError::InvalidRtcpFeedback("truncated twcc packet status chunk".into())
             })?;
             let remaining = packet_status_count - symbols.len();
@@ -554,13 +533,13 @@ impl RtcpTwccPacket {
             match sym {
                 0 => statuses.push(TwccPacketStatus::NotReceived),
                 1 => {
-                    let d = cursor.read_u8().map_err(|_| {
+                    let d = reader.read_u8().map_err(|_| {
                         RtpError::InvalidRtcpFeedback("truncated twcc small delta".into())
                     })?;
                     statuses.push(TwccPacketStatus::ReceivedSmallDelta(d));
                 }
                 2 => {
-                    let d = cursor.read_i16::<BigEndian>().map_err(|_| {
+                    let d = reader.read_i16_be().map_err(|_| {
                         RtpError::InvalidRtcpFeedback("truncated twcc large delta".into())
                     })?;
                     statuses.push(TwccPacketStatus::ReceivedLargeOrNegativeDelta(d));
@@ -587,37 +566,31 @@ impl RtcpTwccPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpTwccPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
+    fn raw_encoded_len(&self) -> usize {
         let chunks_len = Self::encode_chunks(&self.statuses).len() * 2;
         let deltas_len: usize = self.statuses.iter().map(|s| s.delta_bytes()).sum();
-        RtcpCommonHeader::bytes_count() + 8 + 8 + chunks_len + deltas_len
+        RtcpCommonHeader::LEN + 8 + 8 + chunks_len + deltas_len
     }
 
     fn get_header(&self) -> RtcpCommonHeader {
-        let raw = self.get_packet_bytes_count_without_padding();
+        let raw = self.raw_encoded_len();
         let mut header = self.header;
         header.version = 2;
         header.padding = rtp_need_padding(raw);
         header.payload_type = RtcpPayloadType::TransportLayerFeedback;
         header.count = RTPFB_FMT_TWCC;
-        header.length = (self.get_packet_bytes_count() / 4).saturating_sub(1) as u16;
+        header.length = (self.encoded_len() / 4).saturating_sub(1) as u16;
         header
     }
 }
 
-impl DynamicSizedPacket for RtcpTwccPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw = self.get_packet_bytes_count_without_padding();
-        raw + rtp_get_padding_size(raw)
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for RtcpTwccPacket {
+impl WireEncode for RtcpTwccPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let chunks = Self::encode_chunks(&self.statuses);
         let deltas_len: usize = self.statuses.iter().map(|s| s.delta_bytes()).sum();
-        let raw = RtcpCommonHeader::bytes_count() + 8 + 8 + chunks.len() * 2 + deltas_len;
+        let raw = RtcpCommonHeader::LEN + 8 + 8 + chunks.len() * 2 + deltas_len;
 
         let mut header = self.header;
         header.version = 2;
@@ -625,34 +598,32 @@ impl<W: io::Write> WriteTo<W> for RtcpTwccPacket {
         header.payload_type = RtcpPayloadType::TransportLayerFeedback;
         header.count = RTPFB_FMT_TWCC;
         header.length = ((raw + rtp_get_padding_size(raw)) / 4).saturating_sub(1) as u16;
-        header.write_to(writer)?;
+        header.encode(writer)?;
 
-        writer.write_u32::<BigEndian>(self.sender_ssrc)?;
-        writer.write_u32::<BigEndian>(self.media_ssrc)?;
-        writer.write_u16::<BigEndian>(self.base_sequence_number)?;
-        writer.write_u16::<BigEndian>(self.statuses.len() as u16)?;
-        let rt = self.reference_time & 0x00FF_FFFF;
-        writer.write_u8(((rt >> 16) & 0xFF) as u8)?;
-        writer.write_u8(((rt >> 8) & 0xFF) as u8)?;
-        writer.write_u8((rt & 0xFF) as u8)?;
-        writer.write_u8(self.feedback_packet_count)?;
+        writer.write_u32_be(self.sender_ssrc);
+        writer.write_u32_be(self.media_ssrc);
+        writer.write_u16_be(self.base_sequence_number);
+        writer.write_u16_be(self.statuses.len() as u16);
+        writer.write_i24_be(self.reference_time)?;
+        writer.write_u8(self.feedback_packet_count);
 
         for chunk in chunks {
-            writer.write_u16::<BigEndian>(chunk)?;
+            writer.write_u16_be(chunk);
         }
         for st in &self.statuses {
             match *st {
                 TwccPacketStatus::NotReceived => {}
-                TwccPacketStatus::ReceivedSmallDelta(d) => writer.write_u8(d)?,
-                TwccPacketStatus::ReceivedLargeOrNegativeDelta(d) => {
-                    writer.write_i16::<BigEndian>(d)?;
-                }
+                TwccPacketStatus::ReceivedSmallDelta(d) => writer.write_u8(d),
+                TwccPacketStatus::ReceivedLargeOrNegativeDelta(d) => writer.write_i16_be(d),
             }
         }
-        if let Some(pad) = rtp_make_padding_bytes(raw) {
-            writer.write_all(&pad)?;
-        }
+        rtp_write_padding(writer, raw);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -697,14 +668,14 @@ impl RtcpFeedbackPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpFeedbackPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
+    fn raw_encoded_len(&self) -> usize {
         match self {
-            Self::Nack(p) => p.get_packet_bytes_count_without_padding(),
-            Self::Twcc(p) => p.get_packet_bytes_count_without_padding(),
-            Self::Pli(p) => p.get_packet_bytes_count_without_padding(),
-            Self::Fir(p) => p.get_packet_bytes_count_without_padding(),
-            Self::Remb(p) => p.get_packet_bytes_count_without_padding(),
-            Self::Unknown { fci, .. } => RtcpCommonHeader::bytes_count() + 8 + fci.len(),
+            Self::Nack(p) => p.raw_encoded_len(),
+            Self::Twcc(p) => p.raw_encoded_len(),
+            Self::Pli(p) => p.raw_encoded_len(),
+            Self::Fir(p) => p.raw_encoded_len(),
+            Self::Remb(p) => p.raw_encoded_len(),
+            Self::Unknown { fci, .. } => RtcpCommonHeader::LEN + 8 + fci.len(),
         }
     }
 
@@ -720,20 +691,16 @@ impl RtcpPacketSizeTrait for RtcpFeedbackPacket {
     }
 }
 
-impl DynamicSizedPacket for RtcpFeedbackPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw = self.get_packet_bytes_count_without_padding();
-        raw + rtp_get_padding_size(raw)
-    }
-}
-
-impl<R: Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpFeedbackPacket {
+impl WireDecodeWith<RtcpCommonHeader> for RtcpFeedbackPacket {
     type Error = RtpError;
-    fn read_remaining_from(header: RtcpCommonHeader, reader: &mut R) -> Result<Self, Self::Error> {
-        let sender_ssrc = reader.read_u32::<BigEndian>()?;
-        let media_ssrc = reader.read_u32::<BigEndian>()?;
-        let mut fci_bytes = Vec::new();
-        reader.read_to_end(&mut fci_bytes)?;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        let sender_ssrc = reader.read_u32_be()?;
+        let media_ssrc = reader.read_u32_be()?;
+        let fci_bytes = reader.read_remaining_bytes();
 
         match (header.payload_type, header.count) {
             (RtcpPayloadType::TransportLayerFeedback, RTPFB_FMT_NACK) => {
@@ -744,10 +711,10 @@ impl<R: Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpFeedbackPacket {
                     )));
                 }
                 let mut entries = Vec::with_capacity(fci_bytes.len() / 4);
-                let mut cursor = io::Cursor::new(&fci_bytes);
+                let mut fci_reader = ByteReader::from_slice(&fci_bytes);
                 for _ in 0..(fci_bytes.len() / 4) {
-                    let pid = cursor.read_u16::<BigEndian>()?;
-                    let blp = cursor.read_u16::<BigEndian>()?;
+                    let pid = fci_reader.read_u16_be()?;
+                    let blp = fci_reader.read_u16_be()?;
                     entries.push(NackEntry { pid, blp });
                 }
                 Ok(Self::Nack(RtcpNackPacket {
@@ -775,12 +742,11 @@ impl<R: Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpFeedbackPacket {
                     )));
                 }
                 let mut entries = Vec::with_capacity(fci_bytes.len() / 8);
-                let mut cursor = io::Cursor::new(&fci_bytes);
+                let mut fci_reader = ByteReader::from_slice(&fci_bytes);
                 for _ in 0..(fci_bytes.len() / 8) {
-                    let ssrc = cursor.read_u32::<BigEndian>()?;
-                    let seq_nr = cursor.read_u8()?;
-                    let mut _reserved = [0u8; 3];
-                    cursor.read_exact(&mut _reserved)?;
+                    let ssrc = fci_reader.read_u32_be()?;
+                    let seq_nr = fci_reader.read_u8()?;
+                    fci_reader.advance(3)?;
                     entries.push(FirEntry { ssrc, seq_nr });
                 }
                 Ok(Self::Fir(RtcpFirPacket {
@@ -800,12 +766,12 @@ impl<R: Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpFeedbackPacket {
                     | (fci_bytes[7] as u32);
                 let bitrate_bps = RtcpRembPacket::decode_bitrate(exp, mantissa);
                 let mut ssrcs = Vec::with_capacity(num_ssrcs);
-                let mut cursor = io::Cursor::new(&fci_bytes[8..]);
+                let mut fci_reader = ByteReader::from_slice(&fci_bytes[8..]);
                 for _ in 0..num_ssrcs {
-                    if (cursor.position() as usize) + 4 > fci_bytes.len() - 8 {
+                    if fci_reader.remaining() < 4 {
                         break;
                     }
-                    ssrcs.push(cursor.read_u32::<BigEndian>()?);
+                    ssrcs.push(fci_reader.read_u32_be()?);
                 }
                 Ok(Self::Remb(RtcpRembPacket {
                     header,
@@ -819,49 +785,51 @@ impl<R: Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpFeedbackPacket {
                 header,
                 sender_ssrc,
                 media_ssrc,
-                fci: Bytes::from(fci_bytes),
+                fci: fci_bytes,
             }),
         }
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtcpFeedbackPacket {
+impl WireEncode for RtcpFeedbackPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
-            Self::Nack(p) => p.write_to(writer),
-            Self::Twcc(p) => p.write_to(writer),
-            Self::Pli(p) => p.write_to(writer),
-            Self::Fir(p) => p.write_to(writer),
-            Self::Remb(p) => p.write_to(writer),
+            Self::Nack(p) => p.encode(writer),
+            Self::Twcc(p) => p.encode(writer),
+            Self::Pli(p) => p.encode(writer),
+            Self::Fir(p) => p.encode(writer),
+            Self::Remb(p) => p.encode(writer),
             Self::Unknown {
                 header,
                 sender_ssrc,
                 media_ssrc,
                 fci,
             } => {
-                header.write_to(writer)?;
-                writer.write_u32::<BigEndian>(*sender_ssrc)?;
-                writer.write_u32::<BigEndian>(*media_ssrc)?;
-                writer.write_all(fci)?;
-                let raw = self.get_packet_bytes_count_without_padding();
-                if rtp_need_padding(raw)
-                    && let Some(pad) = rtp_make_padding_bytes(rtp_get_padding_size(raw))
-                {
-                    writer.write_all(&pad)?;
-                }
+                let raw = self.raw_encoded_len();
+                header.encode(writer)?;
+                writer.write_u32_be(*sender_ssrc);
+                writer.write_u32_be(*media_ssrc);
+                writer.write_slice(fci);
+                rtp_write_padding(writer, raw);
                 Ok(())
             }
         }
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use wire_codec::WireDecode;
+
     use super::*;
     use crate::rtcp::RtcpPacket;
-    use std::io::Cursor;
-    use utils::traits::reader::{TryReadFrom, TryReadRemainingFrom};
 
     #[test]
     fn test_nack_entry_pack_and_expand() {
@@ -885,13 +853,8 @@ mod tests {
             0x3333_4444,
             NackEntry::from_sequence_numbers(&[500, 502, 505]),
         )));
-        let mut buf = Vec::new();
-        nack.write_to(&mut buf).unwrap();
-        let mut cur = Cursor::new(&buf);
-        let hdr = RtcpCommonHeader::try_read_from(&mut cur).unwrap().unwrap();
-        let decoded = RtcpPacket::try_read_remaining_from(hdr, &mut cur)
-            .unwrap()
-            .unwrap();
+        let buf = nack.encode_to_bytes().unwrap();
+        let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
         match decoded {
             RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(p)) => {
                 assert_eq!(p.sender_ssrc, 0x1111_2222);
@@ -905,13 +868,8 @@ mod tests {
             0xAAAA_BBBB,
             0xCCCC_DDDD,
         )));
-        buf.clear();
-        pli.write_to(&mut buf).unwrap();
-        let mut cur = Cursor::new(&buf);
-        let hdr = RtcpCommonHeader::try_read_from(&mut cur).unwrap().unwrap();
-        let decoded = RtcpPacket::try_read_remaining_from(hdr, &mut cur)
-            .unwrap()
-            .unwrap();
+        let buf = pli.encode_to_bytes().unwrap();
+        let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
         match decoded {
             RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(p)) => {
                 assert_eq!(p.sender_ssrc, 0xAAAA_BBBB);
@@ -928,13 +886,8 @@ mod tests {
                 seq_nr: 7,
             }],
         )));
-        buf.clear();
-        fir.write_to(&mut buf).unwrap();
-        let mut cur = Cursor::new(&buf);
-        let hdr = RtcpCommonHeader::try_read_from(&mut cur).unwrap().unwrap();
-        let decoded = RtcpPacket::try_read_remaining_from(hdr, &mut cur)
-            .unwrap()
-            .unwrap();
+        let buf = fir.encode_to_bytes().unwrap();
+        let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
         match decoded {
             RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Fir(p)) => {
                 assert_eq!(p.entries.len(), 1);
@@ -948,13 +901,8 @@ mod tests {
             4_000_000,
             vec![0xABCD_EF01],
         )));
-        buf.clear();
-        remb.write_to(&mut buf).unwrap();
-        let mut cur = Cursor::new(&buf);
-        let hdr = RtcpCommonHeader::try_read_from(&mut cur).unwrap().unwrap();
-        let decoded = RtcpPacket::try_read_remaining_from(hdr, &mut cur)
-            .unwrap()
-            .unwrap();
+        let buf = remb.encode_to_bytes().unwrap();
+        let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
         match decoded {
             RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(p)) => {
                 assert_eq!(p.sender_ssrc, 0x1234_5678);
@@ -968,45 +916,31 @@ mod tests {
 
     #[test]
     fn test_twcc_feedback_roundtrip_all_chunk_types_and_padding() {
-        // Mix of: long run of small deltas (Run Length), mixed 1-bit status vector,
-        // and 2-bit status vector with negative/large deltas, plus non-4-byte-aligned length.
         let mut statuses = Vec::new();
-        // 16 consecutive small deltas -> Run Length Chunk
         for i in 0..16u8 {
             statuses.push(TwccPacketStatus::ReceivedSmallDelta(i * 2));
         }
-        // Mixed NotReceived + ReceivedSmallDelta -> 1-bit Status Vector Chunk
         statuses.push(TwccPacketStatus::NotReceived);
         statuses.push(TwccPacketStatus::ReceivedSmallDelta(4));
         statuses.push(TwccPacketStatus::NotReceived);
         statuses.push(TwccPacketStatus::ReceivedSmallDelta(8));
-        // Mixed with negative/large delta -> 2-bit Status Vector Chunk
         statuses.push(TwccPacketStatus::ReceivedLargeOrNegativeDelta(-40));
         statuses.push(TwccPacketStatus::ReceivedLargeOrNegativeDelta(400));
         statuses.push(TwccPacketStatus::NotReceived);
         statuses.push(TwccPacketStatus::ReceivedSmallDelta(12));
 
-        let twcc_pkt = RtcpTwccPacket::new(
-            0x1111_2222,
-            0x3333_4444,
-            65530,
-            -12345, // negative 24-bit signed reference time
-            7,
-            statuses.clone(),
-        );
+        let twcc_pkt =
+            RtcpTwccPacket::new(0x1111_2222, 0x3333_4444, 65530, -12345, 7, statuses.clone());
         let rtcp = RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc_pkt));
-        let mut buf = Vec::new();
-        rtcp.write_to(&mut buf).unwrap();
+        let buf = rtcp.encode_to_bytes().unwrap();
         assert_eq!(buf.len() % 4, 0, "RTCP packet must be 32-bit aligned");
 
-        let mut cur = Cursor::new(&buf);
-        let hdr = RtcpCommonHeader::try_read_from(&mut cur).unwrap().unwrap();
+        let mut reader = ByteReader::from_bytes(buf);
+        let hdr = RtcpCommonHeader::decode(&mut reader).unwrap();
         assert_eq!(hdr.payload_type, RtcpPayloadType::TransportLayerFeedback);
         assert_eq!(hdr.count, RTPFB_FMT_TWCC);
 
-        let decoded = RtcpPacket::try_read_remaining_from(hdr, &mut cur)
-            .unwrap()
-            .unwrap();
+        let decoded = RtcpPacket::decode_with(&mut reader, hdr).unwrap();
         match decoded {
             RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(p)) => {
                 assert_eq!(p.sender_ssrc, 0x1111_2222);

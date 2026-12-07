@@ -32,8 +32,8 @@ mod tests {
         primitives::{GroupId, Location, ObjectId},
     };
     use stream_center::gop::MediaFrame;
-    use tokio_util::bytes::{Buf, Bytes};
-    use utils::traits::reader::ReadFrom;
+    use tokio_util::bytes::Bytes;
+    use wire_codec::WireDecode;
 
     use crate::{
         egress::{MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind},
@@ -50,8 +50,8 @@ mod tests {
     const TEST_NON_IDR_NALU: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
     fn make_test_video_config() -> VideoConfig {
-        let sps_nalu = NalUnit::read_from(&mut Bytes::from_static(TEST_SPS_NALU).reader()).unwrap();
-        let pps_nalu = NalUnit::read_from(&mut Bytes::from_static(TEST_PPS_NALU).reader()).unwrap();
+        let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+        let pps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_PPS_NALU)).unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
         let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
         VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)))
@@ -70,9 +70,8 @@ mod tests {
             channels: ChannelLayout::Stereo,
         };
 
-        let idr_nal = NalUnit::read_from(&mut Bytes::from_static(TEST_IDR_NALU).reader()).unwrap();
-        let p_nal =
-            NalUnit::read_from(&mut Bytes::from_static(TEST_NON_IDR_NALU).reader()).unwrap();
+        let idr_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+        let p_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
 
         let input_frames = vec![
             MediaFrame::VideoConfig {

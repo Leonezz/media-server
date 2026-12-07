@@ -2,11 +2,14 @@ use std::io;
 
 use thiserror::Error;
 use url::Url;
+use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum RtspMessageError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("format error: {0}")]
     FormatError(#[from] std::fmt::Error),
     #[error("Unknown method: {0:?}")]

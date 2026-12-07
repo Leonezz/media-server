@@ -3,13 +3,13 @@
 
 use std::{
     collections::HashMap,
-    io::Cursor,
     time::{Duration, Instant, SystemTime},
 };
 
 use observability::RateWindow;
 use rtp_formats::{
     codec::rtx::{RtxUnwrapOutcome, unwrap_rtx_packet, wrap_rtx_packet},
+    header::RtpHeader,
     packet::RtpTrivialPacket,
     rtcp::{
         RtcpPacket,
@@ -17,7 +17,7 @@ use rtp_formats::{
         feedback::{RtcpFeedbackPacket, RtcpNackPacket, RtcpPliPacket, RtcpRembPacket},
     },
 };
-use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, reader::TryReadFrom};
+use wire_codec::{WireDecode, WireFrame};
 
 use crate::{
     errors::RtpSessionResult,
@@ -248,7 +248,7 @@ impl RtpMuxedEngine {
         if let Some(track) = self.tracks.get_mut(&packet.header.ssrc) {
             track.rtcp_context.on_rtp_packet_sent(packet, now);
             track.history.record(packet.clone());
-            track.tx_bytes.add(packet.get_packet_bytes_count() as u64);
+            track.tx_bytes.add(packet.encoded_len() as u64);
         }
     }
 
@@ -260,7 +260,7 @@ impl RtpMuxedEngine {
         rtx_packet: &RtpTrivialPacket,
         now: SystemTime,
     ) {
-        let pkt_bytes = rtx_packet.get_packet_bytes_count() as u64;
+        let pkt_bytes = rtx_packet.encoded_len() as u64;
         if let Some(rtx_track) = self.tracks.get_mut(&rtx_packet.header.ssrc) {
             rtx_track.rtcp_context.on_rtp_packet_sent(rtx_packet, now);
             rtx_track.tx_bytes.add(pkt_bytes);
@@ -284,7 +284,7 @@ impl RtpMuxedEngine {
         rtx_packet: &RtpTrivialPacket,
         now: SystemTime,
     ) -> InboundRtxResult {
-        let pkt_bytes = rtx_packet.get_packet_bytes_count() as u64;
+        let pkt_bytes = rtx_packet.encoded_len() as u64;
         let rtx_ssrc = rtx_packet.header.ssrc;
 
         // Track RTX SSRC in its own auxiliary RTCP receiver context if needed
@@ -386,11 +386,14 @@ impl RtpMuxedEngine {
         data: &[u8],
         now: SystemTime,
     ) -> RtpSessionResult<MuxedPacketOutput> {
-        let mut cursor = Cursor::new(data);
         if is_rtcp_packet(data) {
-            let Some(compound) = RtcpCompoundPacket::try_read_from(&mut cursor)? else {
+            let Some(frame_len) = RtcpCompoundPacket::peek_frame_len(data)? else {
                 return Ok(MuxedPacketOutput::Incomplete);
             };
+            if data.len() < frame_len {
+                return Ok(MuxedPacketOutput::Incomplete);
+            }
+            let compound = RtcpCompoundPacket::decode_from_slice(&data[..frame_len])?;
             let mut feedback_events = Vec::new();
             for pkt in compound.packets() {
                 match pkt {
@@ -463,9 +466,13 @@ impl RtpMuxedEngine {
                 feedback_events,
             })
         } else {
-            let Some(packet) = RtpTrivialPacket::try_read_from(&mut cursor)? else {
+            let Some(hdr_len) = RtpHeader::peek_header_len(data) else {
                 return Ok(MuxedPacketOutput::Incomplete);
             };
+            if data.len() < hdr_len {
+                return Ok(MuxedPacketOutput::Incomplete);
+            }
+            let packet = RtpTrivialPacket::decode_from_slice(data)?;
             if let Some(track) = self.tracks.get_mut(&packet.header.ssrc) {
                 track.rtcp_context.on_rtp_packet_received(&packet, now);
                 let _ = track
@@ -584,7 +591,7 @@ impl RtpMuxedEngine {
     ) {
         if let Some(track) = self.tracks.get_mut(&local_ssrc) {
             track.rtcp_context.on_rtp_packet_received(packet, now);
-            track.rx_bytes.add(packet.get_packet_bytes_count() as u64);
+            track.rx_bytes.add(packet.encoded_len() as u64);
         }
     }
 
@@ -676,7 +683,7 @@ mod tests {
         },
     };
     use tokio_util::bytes::Bytes;
-    use utils::traits::writer::WriteTo;
+    use wire_codec::WireEncode;
 
     #[test]
     fn test_rfc5761_demux() {
@@ -756,8 +763,7 @@ mod tests {
             .packet(pli)
             .build()
             .unwrap();
-        let mut bytes = Vec::new();
-        compound.write_to(&mut bytes).unwrap();
+        let bytes = compound.encode_to_bytes().unwrap();
 
         let out = engine.on_incoming_packet(&bytes, rr_recv_time).unwrap();
         match out {

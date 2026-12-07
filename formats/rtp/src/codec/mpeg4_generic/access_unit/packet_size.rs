@@ -1,27 +1,26 @@
-use super::{AccessUnit, AccessUnitFragment, AccessUnitSection};
-use crate::codec::mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp;
 use tokio_util::either::Either;
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
-impl DynamicSizedPacket for AccessUnit {
-    fn get_packet_bytes_count(&self) -> usize {
+use super::{AccessUnit, AccessUnitFragment, AccessUnitSection};
+
+impl AccessUnit {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
         self.body.len()
     }
 }
 
-impl DynamicSizedPacket for AccessUnitFragment {
-    fn get_packet_bytes_count(&self) -> usize {
+impl AccessUnitFragment {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
         self.body.len()
     }
 }
-pub struct AccessUnitSectionBytesCountWrapper<'a>(pub &'a AccessUnitSection, pub &'a RtpMpeg4Fmtp);
-impl<'a> DynamicSizedPacket for AccessUnitSectionBytesCountWrapper<'a> {
-    fn get_packet_bytes_count(&self) -> usize {
-        match &self.0.access_units_or_fragment {
-            Either::Left(aus) => aus
-                .iter()
-                .fold(0, |prev, au| au.get_packet_bytes_count() + prev),
-            Either::Right(frag) => frag.get_packet_bytes_count(),
+
+impl AccessUnitSection {
+    pub fn encoded_len(&self) -> usize {
+        match &self.access_units_or_fragment {
+            Either::Left(aus) => aus.iter().map(|au| au.encoded_len()).sum(),
+            Either::Right(frag) => frag.encoded_len(),
         }
     }
 }

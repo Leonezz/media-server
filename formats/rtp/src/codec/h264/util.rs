@@ -1,102 +1,103 @@
-use super::errors::RtpH264Result;
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use codec_h264::nalu::NalUnit;
+use codec_h264::{errors::H264CodecError, nalu::NalUnit, nalu_header::NaluHeader};
 use num::ToPrimitive;
-use std::io::{self, Cursor, Read};
 use tokio_util::bytes::Buf;
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
-use utils::traits::reader::ReadExactFrom;
-use utils::traits::writer::WriteTo;
+use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
 
-fn read_aggregated_nal_units<
-    R: io::Read,
-    Res,
-    F: Fn(&mut Cursor<&Vec<u8>>) -> RtpH264Result<Res>,
->(
-    mut reader: R,
-    func: F,
-) -> RtpH264Result<Vec<Res>> {
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    let mut cursor = Cursor::new(&bytes);
+use super::errors::RtpH264Result;
+
+pub fn read_aggregated_trivial_nal_units<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
+) -> RtpH264Result<Vec<NalUnit>> {
     let mut result = Vec::new();
-    while cursor.has_remaining() {
-        let res = func(cursor.by_ref())?;
-        result.push(res);
+    while reader.has_remaining() {
+        let nal_size = reader.read_u16_be()? as usize;
+        if nal_size == 0 {
+            return Err(H264CodecError::SyntaxError(
+                "empty NALU in STAP aggregation packet".to_owned(),
+            )
+            .into());
+        }
+        let header: NaluHeader = reader.read_u8()?.try_into()?;
+        let nal_unit = NalUnit::decode_with(reader, (header, nal_size - 1))?;
+        result.push(nal_unit);
     }
     Ok(result)
 }
 
-pub fn read_aggregated_trivial_nal_units<R: io::Read>(reader: R) -> RtpH264Result<Vec<NalUnit>> {
-    let nal_reader = |reader: &mut Cursor<&Vec<u8>>| -> RtpH264Result<NalUnit> {
-        let nal_size = reader.read_u16::<BigEndian>()?;
-        let nal_unit = NalUnit::read_exact_from(nal_size as usize, reader)?;
-        Ok(nal_unit)
-    };
-
-    read_aggregated_nal_units(reader, nal_reader)
-}
-
-pub fn read_aggregated_mtap16_nal_units<R: io::Read>(
-    reader: R,
+pub fn read_aggregated_mtap16_nal_units<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
 ) -> RtpH264Result<Vec<(NalUnit, u8, u16)>> {
-    let nal_reader = |reader: &mut Cursor<&Vec<u8>>| -> RtpH264Result<(NalUnit, u8, u16)> {
-        let nal_size = reader.read_u16::<BigEndian>()?;
+    let mut result = Vec::new();
+    while reader.has_remaining() {
+        let nal_size = reader.read_u16_be()? as usize;
+        if nal_size < 4 {
+            return Err(H264CodecError::SyntaxError(format!(
+                "invalid MTAP16 nal_size: {nal_size}"
+            ))
+            .into());
+        }
         let decode_order_number_diff = reader.read_u8()?;
-        let timestamp_offset = reader.read_u16::<BigEndian>()?;
-        let nal_unit = NalUnit::read_exact_from((nal_size - 3) as usize, reader)?;
-        Ok((nal_unit, decode_order_number_diff, timestamp_offset))
-    };
-
-    read_aggregated_nal_units(reader, nal_reader)
+        let timestamp_offset = reader.read_u16_be()?;
+        let header: NaluHeader = reader.read_u8()?.try_into()?;
+        let nal_unit = NalUnit::decode_with(reader, (header, nal_size - 4))?;
+        result.push((nal_unit, decode_order_number_diff, timestamp_offset));
+    }
+    Ok(result)
 }
 
-pub fn read_aggregated_mtap24_nal_units<R: io::Read>(
-    reader: R,
+pub fn read_aggregated_mtap24_nal_units<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
 ) -> RtpH264Result<Vec<(NalUnit, u8, u32)>> {
-    let nal_reader = |reader: &mut Cursor<&Vec<u8>>| -> RtpH264Result<(NalUnit, u8, u32)> {
-        let nal_size = reader.read_u16::<BigEndian>()?;
+    let mut result = Vec::new();
+    while reader.has_remaining() {
+        let nal_size = reader.read_u16_be()? as usize;
+        if nal_size < 5 {
+            return Err(H264CodecError::SyntaxError(format!(
+                "invalid MTAP24 nal_size: {nal_size}"
+            ))
+            .into());
+        }
         let decode_order_number_diff = reader.read_u8()?;
-        let timestamp_offset = reader.read_u24::<BigEndian>()?;
-        let nal_unit = NalUnit::read_exact_from((nal_size - 4) as usize, reader)?;
-        Ok((nal_unit, decode_order_number_diff, timestamp_offset))
-    };
-
-    read_aggregated_nal_units(reader, nal_reader)
+        let timestamp_offset = reader.read_u24_be()?;
+        let header: NaluHeader = reader.read_u8()?.try_into()?;
+        let nal_unit = NalUnit::decode_with(reader, (header, nal_size - 5))?;
+        result.push((nal_unit, decode_order_number_diff, timestamp_offset));
+    }
+    Ok(result)
 }
 
-pub fn write_aggregated_stap_nal_unit<W: io::Write>(
-    writer: &mut W,
+pub fn write_aggregated_stap_nal_unit(
+    writer: &mut ByteWriter<'_>,
     nal_unit: &NalUnit,
 ) -> RtpH264Result<()> {
-    writer.write_u16::<BigEndian>(nal_unit.get_packet_bytes_count().to_u16().unwrap())?;
-    nal_unit.write_to(writer)?;
+    writer.write_u16_be(nal_unit.encoded_len().to_u16().unwrap());
+    nal_unit.encode(writer)?;
     Ok(())
 }
 
-pub fn write_aggregated_mtap16_nal_unit<W: io::Write>(
-    writer: &mut W,
+pub fn write_aggregated_mtap16_nal_unit(
+    writer: &mut ByteWriter<'_>,
     nal_unit: &NalUnit,
     decode_order_number_diff: u8,
     timestamp_offset: u16,
 ) -> RtpH264Result<()> {
-    writer.write_u16::<BigEndian>(nal_unit.get_packet_bytes_count() as u16 + 1 + 2)?;
-    writer.write_u8(decode_order_number_diff)?;
-    writer.write_u16::<BigEndian>(timestamp_offset)?;
-    nal_unit.write_to(writer)?;
+    writer.write_u16_be(nal_unit.encoded_len() as u16 + 1 + 2);
+    writer.write_u8(decode_order_number_diff);
+    writer.write_u16_be(timestamp_offset);
+    nal_unit.encode(writer)?;
     Ok(())
 }
 
-pub fn write_aggregated_mtap24_nal_unit<W: io::Write>(
-    writer: &mut W,
+pub fn write_aggregated_mtap24_nal_unit(
+    writer: &mut ByteWriter<'_>,
     nal_unit: &NalUnit,
     decode_order_number_diff: u8,
     timestamp_offset: u32,
 ) -> RtpH264Result<()> {
-    writer.write_u16::<BigEndian>(nal_unit.get_packet_bytes_count() as u16 + 1 + 3)?;
-    writer.write_u8(decode_order_number_diff)?;
-    writer.write_u24::<BigEndian>(timestamp_offset)?;
-    nal_unit.write_to(writer)?;
+    writer.write_u16_be(nal_unit.encoded_len() as u16 + 1 + 3);
+    writer.write_u8(decode_order_number_diff);
+    writer.write_u24_be(timestamp_offset)?;
+    nal_unit.encode(writer)?;
     Ok(())
 }
 

@@ -1,14 +1,10 @@
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use num::ToPrimitive;
-use std::io;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket, fixed_packet::FixedPacket, reader::ReadRemainingFrom,
-    writer::WriteTo,
-};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
 
 use crate::{
     errors::{RtpError, RtpResult},
-    util::padding::{rtp_get_padding_size, rtp_make_padding_bytes, rtp_need_padding},
+    util::padding::{rtp_need_padding, rtp_write_padding},
 };
 
 use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
@@ -27,7 +23,6 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 /// (opt) |     length    |             reason for leaving              ...
 ///       +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-
 #[derive(Debug, Default, Clone)]
 pub struct RtcpByePacket {
     pub header: RtcpCommonHeader,
@@ -41,34 +36,32 @@ impl RtcpByePacket {
     }
 }
 
-impl DynamicSizedPacket for RtcpByePacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw_bytes_count = self.get_packet_bytes_count_without_padding();
-        raw_bytes_count + rtp_get_padding_size(raw_bytes_count)
-    }
-}
-
 impl RtcpPacketSizeTrait for RtcpByePacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count() // header
-          + self.ssrc_list.len() * 4 // ssrc list
-          + self.leave_reason.as_ref().map_or_else(|| 0, |v| v.len() + 1) // reason for leaving and reason length
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN
+            + self.ssrc_list.len() * 4
+            + self.leave_reason.as_ref().map_or(0, |v| v.len() + 1)
     }
+
     fn get_header(&self) -> RtcpCommonHeader {
-        let raw_size = self.get_packet_bytes_count_without_padding();
+        let raw_size = self.raw_encoded_len();
         RtcpCommonHeader {
             version: 2,
             padding: rtp_need_padding(raw_size),
             count: self.ssrc_list.len() as u8,
             payload_type: RtcpPayloadType::Bye,
-            length: (self.get_packet_bytes_count() / 4 - 1) as u16,
+            length: (self.encoded_len() / 4 - 1) as u16,
         }
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpByePacket {
+impl WireDecodeWith<RtcpCommonHeader> for RtcpByePacket {
     type Error = RtpError;
-    fn read_remaining_from(header: RtcpCommonHeader, reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::Bye {
             return Err(RtpError::WrongPayloadType(format!(
                 "expect bye payload type got {:?} instead",
@@ -77,22 +70,23 @@ impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpByePacket {
         }
         let mut ssrc_list = Vec::with_capacity(header.count as usize);
         for _ in 0..header.count {
-            ssrc_list.push(reader.read_u32::<BigEndian>()?);
+            ssrc_list.push(reader.read_u32_be()?);
         }
 
-        let length = reader.read_u8()?;
-        let mut buffer = vec![0_u8; length as usize];
-        reader.read_exact(&mut buffer)?;
-        let leave_reason = if !buffer.is_empty() {
-            Some(String::from_utf8(buffer).unwrap())
+        let leave_reason = if reader.has_remaining() {
+            let length = reader.read_u8()? as usize;
+            let reason = if length > 0 {
+                Some(reader.read_utf8(length)?)
+            } else {
+                None
+            };
+            if reader.has_remaining() {
+                reader.advance(reader.remaining())?;
+            }
+            reason
         } else {
             None
         };
-
-        let padding_bytes = rtp_get_padding_size(length as usize);
-        if padding_bytes != 0 {
-            reader.read_exact(&mut vec![0_u8; padding_bytes])?;
-        }
 
         Ok(Self {
             header,
@@ -102,25 +96,26 @@ impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpByePacket {
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtcpByePacket {
+impl WireEncode for RtcpByePacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.get_header().write_to(writer)?;
-        self.ssrc_list
-            .iter()
-            .try_for_each(|ssrc| writer.write_u32::<BigEndian>(*ssrc))?;
 
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let raw_size = self.raw_encoded_len();
+        self.get_header().encode(writer)?;
+        for &ssrc in &self.ssrc_list {
+            writer.write_u32_be(ssrc);
+        }
         if let Some(buffer) = &self.leave_reason {
-            let length = buffer.len();
-            writer.write_u8(length.to_u8().unwrap())?;
-            writer.write_all(buffer.as_bytes())?;
+            writer.write_u8(buffer.len().to_u8().unwrap());
+            writer.write_slice(buffer.as_bytes());
         }
-
-        if let Some(buffer) = rtp_make_padding_bytes(self.get_packet_bytes_count_without_padding())
-        {
-            writer.write_all(&buffer)?;
-        }
+        rtp_write_padding(writer, raw_size);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -147,17 +142,16 @@ impl RtcpByePacketBuilder {
         self
     }
 
-    pub fn build(self) -> RtpResult<RtcpByePacket> {
+    pub fn build(mut self) -> RtpResult<RtcpByePacket> {
         if self.0.ssrc_list.len() > 31 {
             return Err(RtpError::TooManyCSRC);
         }
-
         if let Some(reason) = &self.0.leave_reason
             && reason.len() > 255
         {
             return Err(RtpError::ByeReasonTooLarge(reason.clone()));
         }
-
+        self.0.header = self.0.get_header();
         Ok(self.0)
     }
 }

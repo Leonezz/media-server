@@ -1,6 +1,4 @@
-use bitstream_io::BitWrite;
-use num::ToPrimitive;
-use utils::traits::writer::BitwiseWriteTo;
+use wire_codec::{BitEncode, BitWrite};
 
 use crate::errors::AACCodecError;
 
@@ -18,278 +16,279 @@ use super::{
     write_data_with_length,
 };
 
-impl<W: BitWrite> BitwiseWriteTo<W> for StructuredAudioSpecificConfig {
+impl BitEncode for StructuredAudioSpecificConfig {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        let len = self.chunks.len();
         for (i, item) in self.chunks.iter().enumerate() {
-            writer.write::<3, u8>(item.chunk_type())?;
-            item.write_to(writer)?;
-            writer.write_bit(i != self.chunks.len())?;
+            writer.write_bits(3, item.chunk_type() as u64)?;
+            item.encode_bits(writer)?;
+            writer.write_bit(i + 1 < len);
         }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for OrchToken {
+impl BitEncode for OrchToken {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<8, u8>(self.content.get_token())?;
-        self.content.write_to(writer)?;
-        Ok(())
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(8, self.content.get_token() as u64)?;
+        self.content.encode_bits(writer)
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for OrchTokenContent {
+impl BitEncode for OrchTokenContent {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         match self {
-            Self::Sym(sym) => {
-                writer.write::<16, u16>(*sym)?;
-                Ok(())
-            }
-            Self::ValF32(f32) => {
-                writer.write::<32, u32>(u32::from_be_bytes(f32.to_be_bytes()))?;
-                Ok(())
-            }
-            Self::ValU32(val) => {
-                writer.write::<32, u32>(*val)?;
-                Ok(())
-            }
-            Self::String(DataWithLength { length: _, data }) => {
-                writer.write::<8, u8>(data.len().to_u8().unwrap())?;
+            Self::Sym(sym) => writer.write_bits(16, *sym as u64)?,
+            Self::ValF32(val) => writer.write_bits(32, val.to_bits() as u64)?,
+            Self::ValU32(val) => writer.write_bits(32, *val as u64)?,
+            Self::String(DataWithLength { data, .. }) => {
+                writer.write_bits(8, data.len() as u64)?;
                 writer.write_bytes(data)?;
-                Ok(())
             }
-            Self::ValU8(val) => {
-                writer.write::<8, u8>(*val)?;
-                Ok(())
-            }
-            Self::End => Ok(()),
+            Self::ValU8(val) => writer.write_bits(8, *val as u64)?,
+            Self::End => {}
         }
-    }
-}
-
-impl<W: BitWrite> BitwiseWriteTo<W> for EventTime {
-    type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_bit(self.use_if_late)?;
-        writer.write::<32, u32>(u32::from_be_bytes(self.time.to_be_bytes()))?;
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for ScoreLine {
+impl BitEncode for EventTime {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bit(self.use_if_late);
+        writer.write_bits(32, self.time.to_bits() as u64)?;
+        Ok(())
+    }
+}
+
+impl BitEncode for ScoreLine {
+    type Error = AACCodecError;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         if let Some(time) = self.event_time.as_ref() {
-            writer.write_bit(true)?;
-            time.write_to(writer)?;
+            writer.write_bit(true);
+            time.encode_bits(writer)?;
         } else {
-            writer.write_bit(false)?;
+            writer.write_bit(false);
         }
-        writer.write_bit(self.high_priority)?;
-        writer.write::<3, u8>(self.event.get_type())?;
-        self.event.write_to(writer)?;
-        Ok(())
+        writer.write_bit(self.high_priority);
+        writer.write_bits(3, self.event.get_type() as u64)?;
+        self.event.encode_bits(writer)
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for Event {
+impl BitEncode for Event {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         match self {
-            Self::Inst(inst) => inst.write_to(writer),
-            Self::Control(control) => control.write_to(writer),
-            Self::Table(table) => table.write_to(writer),
+            Self::Inst(inst) => inst.encode_bits(writer),
+            Self::Control(control) => control.encode_bits(writer),
+            Self::Table(table) => table.encode_bits(writer),
             Self::End() => Ok(()),
             Self::Tempo { tempo } => {
-                writer.write::<32, u32>(u32::from_be_bytes(tempo.to_be_bytes()))?;
+                writer.write_bits(32, tempo.to_bits() as u64)?;
                 Ok(())
             }
         }
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for TableEventContent {
+impl BitEncode for TableEventContent {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<8, u8>(self.tgen)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(8, self.tgen as u64)?;
         if let Some(table_sym) = self.table_sym {
-            writer.write_bit(true)?;
-            writer.write::<16, u16>(table_sym)?;
+            writer.write_bit(true);
+            writer.write_bits(16, table_sym as u64)?;
         } else {
-            writer.write_bit(false)?;
+            writer.write_bit(false);
         }
-        writer.write::<16, u16>(self.num_pf)?;
+        writer.write_bits(16, self.num_pf as u64)?;
         if self.tgen == 0x7D {
-            writer.write::<32, u32>(u32::from_be_bytes(self.size.unwrap().to_be_bytes()))?;
-            self.ft
-                .as_ref()
-                .unwrap()
-                .iter()
-                .try_for_each(|item| writer.write::<16, u16>(*item))?;
-        } else {
-            self.pf.as_ref().unwrap().iter().try_for_each(|item| {
-                writer.write::<32, u32>(u32::from_be_bytes(item.to_be_bytes()))
-            })?;
+            writer.write_bits(32, self.size.unwrap_or(0.0).to_bits() as u64)?;
+            if let Some(ft) = self.ft.as_ref() {
+                for &item in ft {
+                    writer.write_bits(16, item as u64)?;
+                }
+            }
+        } else if let Some(pf) = self.pf.as_ref() {
+            for &item in pf {
+                writer.write_bits(32, item.to_bits() as u64)?;
+            }
         }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for TableEvent {
+impl BitEncode for TableEvent {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<16, u16>(self.tname)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(16, self.tname as u64)?;
         if let Some(content) = self.content.as_ref() {
-            writer.write_bit(false)?;
-            content.write_to(writer)?;
+            writer.write_bit(false);
+            content.encode_bits(writer)?;
         } else {
-            writer.write_bit(true)?;
+            writer.write_bit(true);
         }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for ControlEvent {
+impl BitEncode for ControlEvent {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         if let Some(label) = self.label {
-            writer.write_bit(true)?;
-            writer.write::<16, u16>(label)?;
+            writer.write_bit(true);
+            writer.write_bits(16, label as u64)?;
         } else {
-            writer.write_bit(false)?;
+            writer.write_bit(false);
         }
-        writer.write::<16, u16>(self.varsym)?;
-        writer.write::<32, u32>(u32::from_be_bytes(self.value.to_be_bytes()))?;
+        writer.write_bits(16, self.varsym as u64)?;
+        writer.write_bits(32, self.value.to_bits() as u64)?;
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for InstrEvent {
+impl BitEncode for InstrEvent {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         if let Some(label) = self.label {
-            writer.write_bit(true)?;
-            writer.write::<16, u16>(label)?;
+            writer.write_bit(true);
+            writer.write_bits(16, label as u64)?;
         } else {
-            writer.write_bit(false)?;
+            writer.write_bit(false);
         }
-        writer.write::<16, u16>(self.iname_sym)?;
-        writer.write::<32, u32>(u32::from_be_bytes(self.dur.to_be_bytes()))?;
-        writer.write::<8, u8>(self.pf.len().to_u8().unwrap())?;
-        self.pf
-            .iter()
-            .try_for_each(|item| writer.write::<32, u32>(u32::from_be_bytes(item.to_be_bytes())))?;
+        writer.write_bits(16, self.iname_sym as u64)?;
+        writer.write_bits(32, self.dur.to_bits() as u64)?;
+        writer.write_bits(8, self.pf.len() as u64)?;
+        for &item in &self.pf {
+            writer.write_bits(32, item.to_bits() as u64)?;
+        }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for ScoreFile {
+impl BitEncode for ScoreFile {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         write_data_with_length(self, 20, writer)
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for MidiFile {
+impl BitEncode for MidiFile {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<32, u32>(self.data.len().to_u32().unwrap())?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(32, self.data.len() as u64)?;
         writer.write_bytes(&self.data)?;
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SampleLoop {
+impl BitEncode for SampleLoop {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<24, u32>(self.loopstart)?;
-        writer.write::<24, u32>(self.loopend)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(24, self.loopstart as u64)?;
+        writer.write_bits(24, self.loopend as u64)?;
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for Sample {
+impl BitEncode for Sample {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<16, u16>(self.sample_name_sym)?;
-        writer.write::<24, u32>(self.length)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(16, self.sample_name_sym as u64)?;
+        writer.write_bits(24, self.length as u64)?;
         if let Some(srate) = self.srate {
-            writer.write_bit(true)?;
-            writer.write::<17, u32>(srate)?;
+            writer.write_bit(true);
+            writer.write_bits(17, srate as u64)?;
         } else {
-            writer.write_bit(false)?;
+            writer.write_bit(false);
         }
         if let Some(lp) = self.sample_loop.as_ref() {
-            writer.write_bit(true)?;
-            lp.write_to(writer)?;
+            writer.write_bit(true);
+            lp.encode_bits(writer)?;
         } else {
-            writer.write_bit(false)?;
+            writer.write_bit(false);
         }
         if let Some(base) = self.basecps {
-            writer.write_bit(true)?;
-            writer.write::<32, u32>(u32::from_be_bytes(base.to_be_bytes()))?;
+            writer.write_bit(true);
+            writer.write_bits(32, base.to_bits() as u64)?;
         } else {
-            writer.write_bit(false)?;
+            writer.write_bit(false);
         }
-        writer.write_bit(self.float_sample)?;
+        writer.write_bit(self.float_sample);
         if self.float_sample {
-            self.float_sample_data
-                .as_ref()
-                .unwrap()
-                .iter()
-                .try_for_each(|item| {
-                    writer.write::<32, u32>(u32::from_be_bytes(item.to_be_bytes()))
-                })?;
-        } else {
-            self.sample_data
-                .as_ref()
-                .unwrap()
-                .iter()
-                .try_for_each(|item| writer.write::<16, i16>(*item))?;
+            if let Some(data) = self.float_sample_data.as_ref() {
+                for &item in data {
+                    writer.write_bits(32, item.to_bits() as u64)?;
+                }
+            }
+        } else if let Some(data) = self.sample_data.as_ref() {
+            for &item in data {
+                writer.write_signed(16, item as i64)?;
+            }
         }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for Sbf {
+impl BitEncode for Sbf {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<32, u32>(self.length)?;
-        self.data
-            .iter()
-            .try_for_each(|item| writer.write::<8, i8>(*item))?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(32, self.length as u64)?;
+        for &item in &self.data {
+            writer.write_signed(8, item as i64)?;
+        }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SymbolName {
+impl BitEncode for SymbolName {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<4, u8>(self.length)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(4, self.length as u64)?;
         writer.write_bytes(&self.name)?;
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SymbolTable {
+impl BitEncode for SymbolTable {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         write_data_with_length(self, 16, writer)
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for StructuredAudioSpecificConfigChunk {
+impl BitEncode for StructuredAudioSpecificConfigChunk {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         match self {
-            Self::Orc(orc) => orc.write_to(writer),
-            Self::Score(score) => score.write_to(writer),
-            Self::SMF(smf) => smf.write_to(writer),
-            Self::Samp(samp) => samp.write_to(writer),
-            Self::SampleBank(sb) => sb.write_to(writer),
-            Self::Sym(sym) => sym.write_to(writer),
+            Self::Orc(orc) => orc.encode_bits(writer),
+            Self::Score(score) => score.encode_bits(writer),
+            Self::SMF(smf) => smf.encode_bits(writer),
+            Self::Samp(samp) => samp.encode_bits(writer),
+            Self::SampleBank(sb) => sb.encode_bits(writer),
+            Self::Sym(sym) => sym.encode_bits(writer),
         }
     }
 }

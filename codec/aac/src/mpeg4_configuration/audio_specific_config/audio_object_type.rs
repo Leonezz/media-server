@@ -1,7 +1,5 @@
 //!!! @see: Table 1.1 – Audio Object Type definition based on Tools/Modules
 
-use utils::traits::dynamic_sized_packet::DynamicSizedBitsPacket;
-
 use crate::errors::AACCodecError;
 
 #[repr(u8)]
@@ -47,16 +45,6 @@ pub enum AudioObjectType {
     ERAACELD = 39,
     SMRSimple = 40,
     SMRMain = 41,
-}
-
-impl DynamicSizedBitsPacket for AudioObjectType {
-    fn get_packet_bits_count(&self) -> usize {
-        let value: u8 = (*self).into();
-        if value < 31 {
-            return 5;
-        }
-        11
-    }
 }
 
 impl From<AudioObjectType> for u8 {

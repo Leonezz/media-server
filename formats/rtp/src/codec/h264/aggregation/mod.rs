@@ -1,14 +1,9 @@
-use super::errors::RtpH264Error;
-use byteorder::WriteBytesExt;
 use mtap::{Mtap16Format, Mtap24Format};
 use stap::{StapAFormat, StapBFormat};
-use std::io;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    fixed_packet::FixedPacket,
-    reader::{ReadFrom, ReadRemainingFrom},
-    writer::WriteTo,
-};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+
+use super::errors::RtpH264Error;
 
 pub mod mtap;
 pub mod stap;
@@ -31,6 +26,7 @@ impl From<AggregationPacketType> for u8 {
 
 impl TryFrom<u8> for AggregationPacketType {
     type Error = RtpH264Error;
+
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value & 0x1F {
             24 => Ok(Self::STAPA),
@@ -49,14 +45,13 @@ pub struct AggregatedHeader {
     pub aggregate_type: AggregationPacketType, // 5 bits
 }
 
-impl FixedPacket for AggregatedHeader {
-    fn bytes_count() -> usize {
-        1
-    }
+impl AggregatedHeader {
+    pub const LEN: usize = 1;
 }
 
 impl TryFrom<u8> for AggregatedHeader {
     type Error = RtpH264Error;
+
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         let forbidden_zero_bit = ((value >> 7) & 0b1) == 0b1;
         assert!(!forbidden_zero_bit);
@@ -73,7 +68,7 @@ impl TryFrom<u8> for AggregatedHeader {
 impl From<AggregatedHeader> for u8 {
     fn from(value: AggregatedHeader) -> Self {
         assert!(!value.forbidden_zero_bit);
-        (value.nal_ref_idc << 5) | (Into::<u8>::into(value.aggregate_type))
+        (value.nal_ref_idc << 5) | u8::from(value.aggregate_type)
     }
 }
 
@@ -91,51 +86,55 @@ pub struct AggregationNalUnits {
     pub payload: AggregatedPayload,
 }
 
-impl<R: io::Read> ReadRemainingFrom<AggregatedHeader, R> for AggregationNalUnits {
-    type Error = RtpH264Error;
-    fn read_remaining_from(header: AggregatedHeader, reader: &mut R) -> Result<Self, Self::Error> {
-        match header.aggregate_type {
-            AggregationPacketType::STAPA => Ok(Self {
-                header,
-                payload: AggregatedPayload::StapA(StapAFormat::read_from(reader)?),
-            }),
-            AggregationPacketType::STAPB => Ok(Self {
-                header,
-                payload: AggregatedPayload::StapB(StapBFormat::read_from(reader)?),
-            }),
-            AggregationPacketType::MTAP16 => Ok(Self {
-                header,
-                payload: AggregatedPayload::Mtap16(Mtap16Format::read_from(reader)?),
-            }),
-            AggregationPacketType::MTAP24 => Ok(Self {
-                header,
-                payload: AggregatedPayload::Mtap24(Mtap24Format::read_from(reader)?),
-            }),
-        }
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for AggregationNalUnits {
-    type Error = RtpH264Error;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u8(self.header.into())?;
-        match &self.payload {
-            AggregatedPayload::StapA(packet) => packet.write_to(writer),
-            AggregatedPayload::StapB(packet) => packet.write_to(writer),
-            AggregatedPayload::Mtap16(packet) => packet.write_to(writer),
-            AggregatedPayload::Mtap24(packet) => packet.write_to(writer),
-        }
-    }
-}
-
-impl DynamicSizedPacket for AggregationNalUnits {
-    fn get_packet_bytes_count(&self) -> usize {
-        AggregatedHeader::bytes_count()
+impl AggregationNalUnits {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        AggregatedHeader::LEN
             + match &self.payload {
-                AggregatedPayload::StapA(packet) => packet.get_packet_bytes_count(),
-                AggregatedPayload::StapB(packet) => packet.get_packet_bytes_count(),
-                AggregatedPayload::Mtap16(packet) => packet.get_packet_bytes_count(),
-                AggregatedPayload::Mtap24(packet) => packet.get_packet_bytes_count(),
+                AggregatedPayload::StapA(packet) => packet.encoded_len(),
+                AggregatedPayload::StapB(packet) => packet.encoded_len(),
+                AggregatedPayload::Mtap16(packet) => packet.encoded_len(),
+                AggregatedPayload::Mtap24(packet) => packet.encoded_len(),
             }
+    }
+}
+
+impl WireDecodeWith<AggregatedHeader> for AggregationNalUnits {
+    type Error = RtpH264Error;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: AggregatedHeader,
+    ) -> Result<Self, Self::Error> {
+        let payload = match header.aggregate_type {
+            AggregationPacketType::STAPA => AggregatedPayload::StapA(StapAFormat::decode(reader)?),
+            AggregationPacketType::STAPB => AggregatedPayload::StapB(StapBFormat::decode(reader)?),
+            AggregationPacketType::MTAP16 => {
+                AggregatedPayload::Mtap16(Mtap16Format::decode(reader)?)
+            }
+            AggregationPacketType::MTAP24 => {
+                AggregatedPayload::Mtap24(Mtap24Format::decode(reader)?)
+            }
+        };
+        Ok(Self { header, payload })
+    }
+}
+
+impl WireEncode for AggregationNalUnits {
+    type Error = RtpH264Error;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u8(self.header.into());
+        match &self.payload {
+            AggregatedPayload::StapA(packet) => packet.encode(writer),
+            AggregatedPayload::StapB(packet) => packet.encode(writer),
+            AggregatedPayload::Mtap16(packet) => packet.encode(writer),
+            AggregatedPayload::Mtap24(packet) => packet.encode(writer),
+        }
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }

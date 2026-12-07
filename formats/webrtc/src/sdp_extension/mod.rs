@@ -25,8 +25,6 @@ mod tests {
         rfc8843::{Group, Mid},
     };
     use sdp_formats::session::{SDPAttrManager, Sdp};
-    use std::io::Cursor;
-    use utils::traits::reader::ReadFrom;
 
     #[test]
     fn test_parse_realistic_webrtc_offer_sdp() {
@@ -61,7 +59,7 @@ a=sendonly\r\n\
 a=rtcp-mux\r\n\
 a=rtpmap:111 opus/48000/2\r\n\
 ";
-        let sdp = Sdp::read_from(&mut Cursor::new(raw_sdp.as_bytes())).unwrap();
+        let sdp = Sdp::parse(raw_sdp).unwrap();
 
         let group = sdp.get_extension_attr::<Group>().unwrap();
         assert!(group.is_bundle());

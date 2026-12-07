@@ -1,5 +1,3 @@
-use utils::traits::fixed_packet::FixedPacket;
-
 use crate::errors::FLVError;
 
 pub mod reader;
@@ -21,6 +19,7 @@ impl From<FLVTagType> for u8 {
 
 impl TryFrom<u8> for FLVTagType {
     type Error = FLVError;
+
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             8 => Ok(FLVTagType::Audio),
@@ -40,8 +39,6 @@ pub struct FLVTagHeader {
     // stream_id: u32, // always 0
 }
 
-impl FixedPacket for FLVTagHeader {
-    fn bytes_count() -> usize {
-        11
-    }
+impl FLVTagHeader {
+    pub const LEN: usize = 11;
 }

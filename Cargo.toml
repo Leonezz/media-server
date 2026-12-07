@@ -62,7 +62,6 @@ serde = "1.0.229"
 serde_json = "1.0.154"
 config = "0.15.27"
 byteorder = "1.5.1"
-bitstream-io = "4.10.0"
 num = "0.4.3"
 uuid = "1.29.3"
 hmac = "0.12.1"
@@ -103,7 +102,6 @@ rustls-pki-types = "1"
 observability = { path = "observability" }
 
 codec-aac = { path = "codec/aac" }
-codec-bitstream = { path = "codec/bitstream" }
 codec-common = { path = "codec/common" }
 codec-h264 = { path = "codec/h264" }
 

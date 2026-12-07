@@ -1,6 +1,8 @@
 //! @see: [Action Message Format -- AMF 3](https://rtmp.veriskope.com/pdf/amf3-file-format-spec.pdf)
 use core::time;
-use std::io::{self};
+
+use tokio_util::bytes::Buf;
+use wire_codec::ByteReader;
 
 mod reader;
 mod reader_test;
@@ -102,10 +104,7 @@ pub struct Amf3Trait {
 }
 
 impl Value {
-    pub fn read_all<R>(reader: R) -> AmfResult<Vec<Self>>
-    where
-        R: io::Read,
-    {
+    pub fn read_all<B: Buf + Clone>(reader: &mut ByteReader<B>) -> AmfResult<Vec<Self>> {
         Reader::new(reader).read_all()
     }
 

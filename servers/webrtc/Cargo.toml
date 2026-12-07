@@ -43,6 +43,7 @@ rtp-session = { workspace = true }
 rtp-adapter = { workspace = true }
 stream-center = { workspace = true }
 server-utils = { workspace = true }
+wire-codec = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -22,11 +22,7 @@ use codec_h264::nalu::NalUnit;
 use codec_h264::nalu_type::NALUType;
 use num::ToPrimitive;
 use std::cmp;
-use std::io::Read;
-use tokio_util::bytes::{Buf, Bytes};
 use utils::random::{random_u16, random_u32};
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
-use utils::traits::writer::WriteTo;
 
 const DEFAULT_MTU: usize = 1455;
 
@@ -114,7 +110,7 @@ impl RtpH264PacketPacketizer {
                 return Err(RtpH264Error::InvalidPacketizationMode(format!(
                     "cannot packetize nalu {:?} of size {} in single nalu mode",
                     item.header,
-                    item.get_packet_bytes_count()
+                    item.encoded_len()
                 )));
             } else {
                 result.extend(self.packetize_fragmented_nalu(item)?);
@@ -124,26 +120,22 @@ impl RtpH264PacketPacketizer {
     }
 
     fn packetize_fragmented_nalu(&self, nalu: NalUnit) -> RtpH264Result<Vec<RtpH264NalUnit>> {
-        let max_fragment_size =
-            self.mtu as isize - 2 - self.header.get_packet_bytes_count() as isize; // indicator + fu_header
+        let max_fragment_size = self.mtu as isize - 2 - self.header.encoded_len() as isize; // indicator + fu_header
 
         if max_fragment_size <= 0 {
             return Err(RtpH264Error::InvalidMTU(self.mtu));
         }
 
-        let mut result = vec![];
-        let mut nalu_bytes = Vec::with_capacity(nalu.body.len() + 16);
-        // always use write_to to serialize nalu
-        nalu.write_to(&mut nalu_bytes)?;
-        let mut cursor = std::io::Cursor::new(&nalu_bytes[1..]);
+        let max_frag = max_fragment_size as usize;
+        let body_len = nalu.body.len();
+        let mut result = Vec::with_capacity(body_len.div_ceil(max_frag));
+        let mut offset = 0usize;
         let mut start_fragment = true;
-        while cursor.has_remaining() {
-            let current_fragment_size =
-                std::cmp::min(max_fragment_size as usize, cursor.remaining());
-            let mut fragment_bytes = vec![0; current_fragment_size];
-            cursor.read_exact(&mut fragment_bytes)?;
-
-            let is_end = !cursor.has_remaining();
+        while offset < body_len {
+            let end = (offset + max_frag).min(body_len);
+            let fragment_payload = nalu.body.slice(offset..end);
+            offset = end;
+            let is_end = offset == body_len;
             result.push(RtpH264NalUnit::Fragmented(FragmentedUnit::FuA(FUAPacket {
                 indicator: FuIndicator {
                     forbidden_zero_bit: false,
@@ -156,7 +148,7 @@ impl RtpH264PacketPacketizer {
                     reserved_bit: false,
                     nalu_type: nalu.header.nal_unit_type.into(),
                 },
-                payload: Bytes::from(fragment_bytes),
+                payload: fragment_payload,
             })));
 
             start_fragment = false;
@@ -173,21 +165,19 @@ impl RtpH264PacketPacketizer {
     }
 
     fn single_nalu_check_mtu_with_length(&self, nalu: &NalUnit) -> bool {
-        nalu.get_packet_bytes_count() + self.header.get_packet_bytes_count() <= self.mtu
+        nalu.encoded_len() + self.header.encoded_len() <= self.mtu
     }
 
     fn aggreated_check_mtu_with_length(&self, nalu_total_size: usize, nalu_cnt: usize) -> bool {
         nalu_total_size
-            + self.header.get_packet_bytes_count()
+            + self.header.encoded_len()
             + 1 // stap-a nal hdr
             + nalu_cnt * 2
             <= self.mtu
     }
 
     fn aggreated_check_mtu(&self, nalus: &[NalUnit]) -> bool {
-        let nalu_bytes_length = nalus
-            .iter()
-            .fold(0, |prev, item| prev + item.get_packet_bytes_count());
+        let nalu_bytes_length = nalus.iter().map(|item| item.encoded_len()).sum();
         self.aggreated_check_mtu_with_length(nalu_bytes_length, nalus.len())
     }
 
@@ -226,7 +216,7 @@ impl RtpH264PacketPacketizer {
         let (mut start_idx, mut total_size) = (0, 0);
         let nalus: Vec<_> = self.nal_units.drain(..).collect();
         for (idx, nalu) in nalus.iter().enumerate() {
-            let nalu_size = nalu.get_packet_bytes_count();
+            let nalu_size = nalu.encoded_len();
 
             // Check if this NALU fits if we add it
             let nalu_cnt = idx - start_idx + 1;

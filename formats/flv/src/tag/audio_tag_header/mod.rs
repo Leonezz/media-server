@@ -5,7 +5,6 @@ use codec_common::{
     FrameType,
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
 };
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 use crate::errors::FLVError;
 
@@ -262,12 +261,14 @@ pub struct LegacyAudioTagHeader {
     pub aac_packet_type: Option<AACPacketType>,
 }
 
-impl DynamicSizedPacket for LegacyAudioTagHeader {
-    fn get_packet_bytes_count(&self) -> usize {
+impl LegacyAudioTagHeader {
+    #[inline]
+    pub const fn encoded_len(&self) -> usize {
         if matches!(self.sound_format, SoundFormat::AAC) && self.aac_packet_type.is_some() {
-            return 2;
+            2
+        } else {
+            1
         }
-        1
     }
 }
 

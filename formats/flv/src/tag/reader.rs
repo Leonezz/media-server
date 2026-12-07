@@ -1,19 +1,16 @@
-use num::ToPrimitive;
 use tokio_util::bytes::Buf;
-use utils::traits::reader::{ReadFrom, ReadRemainingFrom, TryReadFrom};
-
-use std::io::{self, Cursor, Read};
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith, WireFrame};
 
 use crate::errors::FLVError;
 
-use super::{FLVTag, FLVTagBodyWithFilter, FLVTagHeader};
+use super::{FLVTag, FLVTagBodyWithFilter, FLVTagHeader, flv_tag_header::FLVTagType};
 
-impl<R: io::Read> ReadFrom<R> for FLVTag {
+impl WireDecode for FLVTag {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let tag_header = FLVTagHeader::read_from(reader)?;
 
-        let tag_body = FLVTagBodyWithFilter::read_remaining_from(&tag_header, reader)?;
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let tag_header = FLVTagHeader::decode(reader)?;
+        let tag_body = FLVTagBodyWithFilter::decode_with(reader, &tag_header)?;
         Ok(FLVTag {
             tag_header,
             body_with_filter: tag_body,
@@ -21,20 +18,13 @@ impl<R: io::Read> ReadFrom<R> for FLVTag {
     }
 }
 
-impl<R: AsRef<[u8]>> TryReadFrom<R> for FLVTag {
-    type Error = FLVError;
-    fn try_read_from(reader: &mut Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        let tag_header = FLVTagHeader::try_read_from(reader.by_ref())?;
-        if tag_header.is_none() {
+impl WireFrame for FLVTag {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        if buf.len() < FLVTagHeader::LEN {
             return Ok(None);
         }
-        let tag_header = tag_header.unwrap();
-        if reader.remaining() < tag_header.data_size.to_usize().unwrap() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            body_with_filter: FLVTagBodyWithFilter::read_remaining_from(&tag_header, reader)?,
-            tag_header,
-        }))
+        let _tag_type: FLVTagType = (buf[0] & 0b1_1111).try_into()?;
+        let data_size = ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | (buf[3] as usize);
+        Ok(Some(FLVTagHeader::LEN + data_size))
     }
 }

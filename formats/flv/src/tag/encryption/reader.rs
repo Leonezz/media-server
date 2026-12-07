@@ -1,17 +1,16 @@
-use byteorder::{BigEndian, ReadBytesExt};
-use utils::traits::reader::ReadFrom;
-
-use std::io;
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecode};
 
 use crate::errors::FLVError;
 
 use super::{EncryptionFilterParams, EncryptionTagHeader, SelectiveEncryptionFilterParams};
 
-impl<R: io::Read> ReadFrom<R> for EncryptionTagHeader {
+impl WireDecode for EncryptionTagHeader {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         let num_filters = reader.read_u8()?;
-        let name = amf_formats::amf0::Value::read_from(reader)?;
+        let name = amf_formats::amf0::Value::decode(reader)?;
         let filter_name = match name {
             amf_formats::amf0::Value::String(str) => str,
             _ => {
@@ -22,7 +21,7 @@ impl<R: io::Read> ReadFrom<R> for EncryptionTagHeader {
             }
         };
 
-        let length = reader.read_u24::<BigEndian>()?;
+        let length = reader.read_u24_be()?;
         Ok(EncryptionTagHeader {
             num_filters,
             filter_name,
@@ -31,23 +30,23 @@ impl<R: io::Read> ReadFrom<R> for EncryptionTagHeader {
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for EncryptionFilterParams {
+impl WireDecode for EncryptionFilterParams {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let mut iv = [0; 16];
-        reader.read_exact(&mut iv)?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let iv = reader.read_array::<16>()?;
         Ok(Self { iv })
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for SelectiveEncryptionFilterParams {
+impl WireDecode for SelectiveEncryptionFilterParams {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         let byte = reader.read_u8()?;
         let au = ((byte >> 7) & 0b1) != 0;
         if au {
-            let mut iv: [u8; 16] = [0; 16];
-            reader.read_exact(&mut iv)?;
+            let iv = reader.read_array::<16>()?;
             return Ok(Self { iv: Some(iv) });
         }
         Ok(SelectiveEncryptionFilterParams { iv: None })

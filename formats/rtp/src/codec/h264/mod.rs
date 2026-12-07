@@ -5,18 +5,15 @@ pub mod packet;
 pub mod paramters;
 pub mod single_nalu;
 pub(crate) mod util;
-use crate::codec::h264::{aggregation::AggregatedHeader, fragmented::FUHeader};
+
 use aggregation::AggregationNalUnits;
-use byteorder::ReadBytesExt;
 use errors::RtpH264Error;
 use fragmented::{FragmentedUnit, FuIndicator};
 use single_nalu::SingleNalUnit;
-use std::io;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    reader::{ReadFrom, ReadRemainingFrom},
-    writer::WriteTo,
-};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+
+use crate::codec::h264::{aggregation::AggregatedHeader, fragmented::FUHeader};
 
 #[derive(Debug, Clone, Copy)]
 pub enum PayloadStructureType {
@@ -37,13 +34,14 @@ impl From<PayloadStructureType> for u8 {
 
 impl TryFrom<u8> for PayloadStructureType {
     type Error = RtpH264Error;
+
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value & 0x1F {
             v if (1..=23).contains(&v) => Ok(Self::SingleNALUPacket(value)),
             v if (24..=27).contains(&v) => {
                 Ok(Self::AggregationPacket(AggregatedHeader::try_from(value)?))
             }
-            v if v == 28 || v == 29 => Ok(Self::FragmentationUnit(value.try_into().unwrap())),
+            v if v == 28 || v == 29 => Ok(Self::FragmentationUnit(value.try_into()?)),
             _ => Err(RtpH264Error::InvalidH264PacketType(value)),
         }
     }
@@ -81,46 +79,50 @@ impl RtpH264NalUnit {
             _ => None,
         }
     }
+
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::SingleNalu(packet) => packet.encoded_len(),
+            Self::Aggregated(packet) => packet.encoded_len(),
+            Self::Fragmented(packet) => packet.encoded_len(),
+        }
+    }
 }
 
-impl<R: io::Read> ReadFrom<R> for RtpH264NalUnit {
+impl WireDecode for RtpH264NalUnit {
     type Error = RtpH264Error;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         let first_byte = reader.read_u8()?;
         let payload_structure: PayloadStructureType = first_byte.try_into()?;
-        let packet: RtpH264NalUnit = match payload_structure {
-            PayloadStructureType::SingleNALUPacket(header) => {
-                RtpH264NalUnit::SingleNalu(SingleNalUnit::read_remaining_from(header, reader)?)
-            }
-            PayloadStructureType::AggregationPacket(header) => RtpH264NalUnit::Aggregated(
-                AggregationNalUnits::read_remaining_from(header, reader)?,
-            ),
-            PayloadStructureType::FragmentationUnit(header) => {
-                RtpH264NalUnit::Fragmented(FragmentedUnit::read_remaining_from(header, reader)?)
-            }
-        };
-
-        Ok(packet)
+        match payload_structure {
+            PayloadStructureType::SingleNALUPacket(header) => Ok(Self::SingleNalu(
+                SingleNalUnit::decode_with(reader, header)?,
+            )),
+            PayloadStructureType::AggregationPacket(header) => Ok(Self::Aggregated(
+                AggregationNalUnits::decode_with(reader, header)?,
+            )),
+            PayloadStructureType::FragmentationUnit(header) => Ok(Self::Fragmented(
+                FragmentedUnit::decode_with(reader, header)?,
+            )),
+        }
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtpH264NalUnit {
+impl WireEncode for RtpH264NalUnit {
     type Error = RtpH264Error;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        match &self {
-            RtpH264NalUnit::SingleNalu(packet) => packet.write_to(writer),
-            RtpH264NalUnit::Aggregated(packet) => packet.write_to(writer),
-            RtpH264NalUnit::Fragmented(packet) => packet.write_to(writer),
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        match self {
+            Self::SingleNalu(packet) => packet.encode(writer),
+            Self::Aggregated(packet) => packet.encode(writer),
+            Self::Fragmented(packet) => packet.encode(writer),
         }
     }
-}
 
-impl DynamicSizedPacket for RtpH264NalUnit {
-    fn get_packet_bytes_count(&self) -> usize {
-        match &self {
-            RtpH264NalUnit::SingleNalu(packet) => packet.get_packet_bytes_count(),
-            RtpH264NalUnit::Aggregated(packet) => packet.get_packet_bytes_count(),
-            RtpH264NalUnit::Fragmented(packet) => packet.get_packet_bytes_count(),
-        }
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }

@@ -12,7 +12,6 @@ use codec_h264::{
 };
 use num::ToPrimitive;
 use sdp_formats::{attributes::extension::SdpAttributeExtension, errors::SDPError};
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 #[derive(Debug, Clone)]
 pub struct SpropParameterSets {
@@ -129,10 +128,7 @@ impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
                 .map(|p| {
                     let nalu: NalUnit = p.into();
                     ParameterSetInAvcDecoderConfigurationRecord {
-                        sequence_parameter_set_length: nalu
-                            .get_packet_bytes_count()
-                            .to_u16()
-                            .unwrap(),
+                        sequence_parameter_set_length: nalu.encoded_len().to_u16().unwrap(),
                         parameter_set: p.clone(),
                     }
                 })
@@ -143,10 +139,7 @@ impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
                 .map(|p| {
                     let nalu: NalUnit = p.into();
                     ParameterSetInAvcDecoderConfigurationRecord {
-                        sequence_parameter_set_length: nalu
-                            .get_packet_bytes_count()
-                            .to_u16()
-                            .unwrap(),
+                        sequence_parameter_set_length: nalu.encoded_len().to_u16().unwrap(),
                         parameter_set: p.clone(),
                     }
                 })

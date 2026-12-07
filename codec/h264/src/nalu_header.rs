@@ -1,5 +1,4 @@
 use tokio_util::bytes::Buf;
-use utils::traits::fixed_packet::FixedPacket;
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
@@ -65,13 +64,6 @@ impl WireEncode for NaluHeader {
 
     #[inline]
     fn encoded_size_hint(&self) -> usize {
-        1
-    }
-}
-
-impl FixedPacket for NaluHeader {
-    #[inline]
-    fn bytes_count() -> usize {
         1
     }
 }

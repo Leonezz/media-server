@@ -1,6 +1,3 @@
-use std::io;
-
-use utils::traits::writer::WriteTo;
 use wire_codec::{
     ByteWriter, NaluPackaging, WireEncode, WireEncodeWith, nalu::write_annexb_start_code,
 };
@@ -74,31 +71,5 @@ impl WireEncode for VideoFrameUnit {
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         self.bytes_cnt(3)
-    }
-}
-
-// Temporary legacy compatibility shims (removed in PR-2)
-impl<W: io::Write> WriteTo<W> for VideoFrameUnit {
-    type Error = CodecCommonError;
-
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let bytes = self.encode_to_bytes()?;
-        writer.write_all(&bytes)?;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct VideoFrameUnitAvccWriter<'a>(pub &'a VideoFrameUnit, pub u8);
-
-impl<'a, W: io::Write> WriteTo<W> for VideoFrameUnitAvccWriter<'a> {
-    type Error = CodecCommonError;
-
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let bytes = self
-            .0
-            .encode_with_to_bytes(NaluPackaging::LengthPrefixed { len_bytes: self.1 })?;
-        writer.write_all(&bytes)?;
-        Ok(())
     }
 }

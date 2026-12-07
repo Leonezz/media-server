@@ -2,15 +2,12 @@
 mod tests {
     use core::time;
 
-    use crate::amf3::{self, Value};
-    use utils::traits::writer::WriteTo;
+    use wire_codec::{WireDecode, WireEncode};
+
+    use crate::amf3::Value;
+
     macro_rules! encode {
-        ($value:expr) => {{
-            let mut buf = Vec::new();
-            let res = (&$value).write_to(&mut buf);
-            assert!(res.is_ok());
-            buf
-        }};
+        ($value:expr) => {{ ($value).encode_to_vec().unwrap() }};
     }
 
     #[test]
@@ -162,9 +159,8 @@ mod tests {
             ],
         };
 
-        let mut buf: Vec<u8> = Vec::new();
-        let _ = value.write_to(&mut buf);
-        assert_eq!(amf3::Reader::new(&mut &buf[..]).read().unwrap(), value);
+        let buf = value.encode_to_vec().unwrap();
+        assert_eq!(Value::decode_from_slice(&buf).unwrap(), value);
     }
 
     #[test]
@@ -281,7 +277,7 @@ mod tests {
         };
         let buf = encode!(value);
 
-        assert_eq!(amf3::Reader::new(&mut &buf[..]).read().unwrap(), value);
+        assert_eq!(Value::decode_from_slice(&buf).unwrap(), value);
     }
 
     #[test]
@@ -307,7 +303,7 @@ mod tests {
             ],
         };
         let buf = encode!(value);
-        assert_eq!(amf3::Reader::new(&mut &buf[..]).read().unwrap(), value);
+        assert_eq!(Value::decode_from_slice(&buf).unwrap(), value);
 
         assert_eq!(
             encode!(Value::Dictionary {

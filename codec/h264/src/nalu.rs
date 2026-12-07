@@ -1,7 +1,6 @@
 use std::fmt;
 
 use tokio_util::bytes::Bytes;
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 use crate::nalu_header::NaluHeader;
 
@@ -34,12 +33,5 @@ impl fmt::Debug for NalUnit {
             self.header,
             self.body.len()
         )
-    }
-}
-
-impl DynamicSizedPacket for NalUnit {
-    #[inline]
-    fn get_packet_bytes_count(&self) -> usize {
-        self.encoded_len()
     }
 }

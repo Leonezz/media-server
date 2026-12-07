@@ -17,4 +17,4 @@ codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 rtp-formats = { workspace = true }
 stream-center = { workspace = true }
-utils = { workspace = true }
+wire-codec = { workspace = true }

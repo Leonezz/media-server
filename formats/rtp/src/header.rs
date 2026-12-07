@@ -1,17 +1,8 @@
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use std::{
-    io::{self, Cursor},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use tokio_util::bytes::{Buf, Bytes};
-use utils::{
-    system::time::get_timestamp_ms,
-    traits::{
-        dynamic_sized_packet::DynamicSizedPacket,
-        reader::{ReadFrom, TryReadFrom},
-        writer::WriteTo,
-    },
-};
+use utils::system::time::get_timestamp_ms;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::errors::{RtpError, RtpResult};
 
@@ -268,168 +259,149 @@ impl RtpHeader {
         self.extension = true;
         self.header_extension = Some(ext);
     }
-}
 
-impl DynamicSizedPacket for RtpHeaderExtension {
-    fn get_packet_bytes_count(&self) -> usize {
-        2 // profile defined
-          + 2 // length
-          + self.bytes.len() // payload
+    pub const MIN_LEN: usize = 12;
+
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        Self::MIN_LEN
+            + self.csrc_list.len() * 4
+            + self
+                .header_extension
+                .as_ref()
+                .map_or(0, |ex| ex.encoded_len())
+    }
+
+    /// Non-destructively inspect `buf` and return the complete `RtpHeader` byte length
+    /// (including CSRC list and optional RFC 3550 / RFC 8285 header extension), or `None`
+    /// if `buf` does not yet contain the full RTP header.
+    pub fn peek_header_len(buf: &[u8]) -> Option<usize> {
+        if buf.len() < Self::MIN_LEN {
+            return None;
+        }
+        let cc = (buf[0] & 0x0F) as usize;
+        let has_ext = (buf[0] & 0x10) != 0;
+        let base_len = Self::MIN_LEN + cc * 4;
+        if !has_ext {
+            return (buf.len() >= base_len).then_some(base_len);
+        }
+        if buf.len() < base_len + 4 {
+            return None;
+        }
+        let ext_words = u16::from_be_bytes([buf[base_len + 2], buf[base_len + 3]]) as usize;
+        let total = base_len + 4 + ext_words * 4;
+        (buf.len() >= total).then_some(total)
     }
 }
 
-impl DynamicSizedPacket for RtpHeader {
-    fn get_packet_bytes_count(&self) -> usize {
-        4 // first line header
-          + 4 // timestamp
-          + 4 // ssrc
-          + self.csrc_list.len() * 4 // csrc
-          + if let Some(ex) = &self.header_extension {
-            ex.get_packet_bytes_count()
-          } else {
-            0
-          }
+impl RtpHeaderExtension {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        4 + self.bytes.len()
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for RtpHeader {
+impl WireDecode for RtpHeaderExtension {
     type Error = RtpError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let first_byte = reader.read_u8()?;
-        let version = (first_byte >> 6) & 0b11;
-        let padding = ((first_byte >> 5) & 0b1) == 0b1;
-        let extension = ((first_byte >> 4) & 0b1) == 0b1;
-        let csrc_count = first_byte & 0b1111;
 
-        let second_byte = reader.read_u8()?;
-        let marker = ((second_byte >> 7) & 0b1) == 0b1;
-        let payload_type = second_byte & 0b0111_1111;
-
-        let sequence_number = reader.read_u16::<BigEndian>()?;
-        let timestamp = reader.read_u32::<BigEndian>()?;
-        let ssrc = reader.read_u32::<BigEndian>()?;
-
-        let mut csrc_list = Vec::with_capacity(csrc_count as usize);
-        for _ in 0..csrc_count {
-            csrc_list.push(reader.read_u32::<BigEndian>()?);
-        }
-
-        Ok(Self {
-            version,
-            padding,
-            extension,
-            csrc_count,
-            marker,
-            payload_type,
-            sequence_number,
-            timestamp,
-            ssrc,
-            csrc_list,
-            header_extension: if !extension {
-                None
-            } else {
-                Some(RtpHeaderExtension::read_from(reader)?)
-            },
-        })
-    }
-}
-
-impl<R: AsRef<[u8]>> TryReadFrom<R> for RtpHeader {
-    type Error = RtpError;
-    fn try_read_from(reader: &mut Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        if reader.remaining() < 12 {
-            return Ok(None);
-        }
-        let first_byte = reader.read_u8()?;
-        let version = (first_byte >> 6) & 0b11;
-        let padding = ((first_byte >> 5) & 0b1) == 0b1;
-        let extension = ((first_byte >> 4) & 0b1) == 0b1;
-        let csrc_count = first_byte & 0b1111;
-
-        let second_byte = reader.read_u8()?;
-        let marker = ((second_byte >> 7) & 0b1) == 0b1;
-        let payload_type = second_byte & 0b0111_1111;
-
-        let sequence_number = reader.read_u16::<BigEndian>()?;
-        let timestamp = reader.read_u32::<BigEndian>()?;
-        let ssrc = reader.read_u32::<BigEndian>()?;
-
-        if reader.remaining() < (csrc_count * 4) as usize {
-            return Ok(None);
-        }
-
-        let mut csrc_list = Vec::with_capacity(csrc_count as usize);
-        for _ in 0..csrc_count {
-            csrc_list.push(reader.read_u32::<BigEndian>()?);
-        }
-
-        Ok(Some(Self {
-            version,
-            padding,
-            extension,
-            csrc_count,
-            marker,
-            payload_type,
-            sequence_number,
-            timestamp,
-            ssrc,
-            csrc_list,
-            header_extension: if !extension {
-                None
-            } else {
-                Some(RtpHeaderExtension::read_from(reader)?)
-            },
-        }))
-    }
-}
-
-impl<R: io::Read> ReadFrom<R> for RtpHeaderExtension {
-    type Error = RtpError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let profile_defined = reader.read_u16::<BigEndian>()?;
-        let length = reader.read_u16::<BigEndian>()?;
-        let mut bytes = vec![0; (length as usize) * 4];
-        reader.read_exact(&mut bytes)?;
-
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let profile_defined = reader.read_u16_be()?;
+        let length = reader.read_u16_be()?;
+        let bytes = reader.read_bytes((length as usize) * 4)?;
         Ok(Self {
             profile_defined,
             length,
-            bytes: Bytes::from(bytes),
+            bytes,
         })
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtpHeader {
+impl WireEncode for RtpHeaderExtension {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u16_be(self.profile_defined);
+        writer.write_u16_be(self.length);
+        writer.write_slice(&self.bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
+    }
+}
+
+impl WireDecode for RtpHeader {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let first_byte = reader.read_u8()?;
+        let version = (first_byte >> 6) & 0b11;
+        let padding = ((first_byte >> 5) & 0b1) == 0b1;
+        let extension = ((first_byte >> 4) & 0b1) == 0b1;
+        let csrc_count = first_byte & 0b1111;
+
+        let second_byte = reader.read_u8()?;
+        let marker = ((second_byte >> 7) & 0b1) == 0b1;
+        let payload_type = second_byte & 0b0111_1111;
+
+        let sequence_number = reader.read_u16_be()?;
+        let timestamp = reader.read_u32_be()?;
+        let ssrc = reader.read_u32_be()?;
+
+        let mut csrc_list = Vec::with_capacity(csrc_count as usize);
+        for _ in 0..csrc_count {
+            csrc_list.push(reader.read_u32_be()?);
+        }
+
+        let header_extension = if extension {
+            Some(RtpHeaderExtension::decode(reader)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            version,
+            padding,
+            extension,
+            csrc_count,
+            marker,
+            payload_type,
+            sequence_number,
+            timestamp,
+            ssrc,
+            csrc_list,
+            header_extension,
+        })
+    }
+}
+
+impl WireEncode for RtpHeader {
+    type Error = RtpError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let first_byte = ((self.version & 0b11) << 6)
             | ((self.padding as u8) << 5)
             | ((self.extension as u8) << 4)
             | (self.csrc_count & 0b1111);
-        writer.write_u8(first_byte)?;
-        writer.write_u8(((self.marker as u8) << 7) | (self.payload_type & 0b0111_1111))?;
-        writer.write_u16::<BigEndian>(self.sequence_number)?;
-        writer.write_u32::<BigEndian>(self.timestamp)?;
-        writer.write_u32::<BigEndian>(self.ssrc)?;
-        for csrc in &self.csrc_list {
-            writer.write_u32::<BigEndian>(*csrc)?;
+        writer.write_u8(first_byte);
+        writer.write_u8(((self.marker as u8) << 7) | (self.payload_type & 0b0111_1111));
+        writer.write_u16_be(self.sequence_number);
+        writer.write_u32_be(self.timestamp);
+        writer.write_u32_be(self.ssrc);
+        for &csrc in &self.csrc_list {
+            writer.write_u32_be(csrc);
         }
-
         if let Some(header_extension) = &self.header_extension {
-            header_extension.write_to(writer)?;
+            header_extension.encode(writer)?;
         }
-
         Ok(())
     }
-}
 
-impl<W: io::Write> WriteTo<W> for RtpHeaderExtension {
-    type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u16::<BigEndian>(self.profile_defined)?;
-        writer.write_u16::<BigEndian>(self.length)?;
-        writer.write_all(&self.bytes)?;
-        Ok(())
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -526,11 +498,11 @@ mod tests {
             .extension(ext)
             .build();
 
-        let mut buf = Vec::new();
-        header.write_to(&mut buf).unwrap();
-        assert_eq!(buf.len(), header.get_packet_bytes_count());
+        let buf = header.encode_to_bytes().unwrap();
+        assert_eq!(buf.len(), header.encoded_len());
+        assert_eq!(RtpHeader::peek_header_len(&buf), Some(buf.len()));
 
-        let parsed = RtpHeader::read_from(&mut Cursor::new(&buf)).unwrap();
+        let parsed = RtpHeader::decode_from_bytes(buf).unwrap();
         assert_eq!(parsed.payload_type, 96);
         assert!(parsed.marker);
         assert!(parsed.extension);
@@ -578,9 +550,8 @@ mod tests {
             .build();
         header.set_extension(ext);
 
-        let mut wire = Vec::new();
-        header.write_to(&mut wire).unwrap();
-        let decoded = RtpHeader::read_from(&mut Cursor::new(&wire)).unwrap();
+        let wire = header.encode_to_bytes().unwrap();
+        let decoded = RtpHeader::decode_from_bytes(wire).unwrap();
         assert_eq!(
             decoded.get_extension_payload(1).as_deref(),
             Some(b"video".as_slice())

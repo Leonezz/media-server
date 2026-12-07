@@ -1,22 +1,23 @@
-use super::{AccessUnit, AccessUnitFragment, AccessUnitSection};
+use num::ToPrimitive;
+use tokio_util::{
+    bytes::{Buf, BytesMut},
+    either::Either,
+};
+use wire_codec::{ByteReader, WireDecodeWith};
+
 use crate::codec::mpeg4_generic::{
     au_header::AuHeader, errors::RtpMpeg4Error, parameters::rfc3640::RtpMpeg4Fmtp,
 };
-use num::ToPrimitive;
-use std::io::{self, Read};
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    either::Either,
-};
-use utils::traits::reader::ReadRemainingFrom;
 
-impl<R: io::Read> ReadRemainingFrom<(&AuHeader, u32, &RtpMpeg4Fmtp), R> for AccessUnit {
+use super::{AccessUnit, AccessUnitFragment, AccessUnitSection};
+
+impl WireDecodeWith<(&AuHeader, u32, &RtpMpeg4Fmtp)> for AccessUnit {
     type Error = RtpMpeg4Error;
-    fn read_remaining_from(
-        header: (&AuHeader, u32, &RtpMpeg4Fmtp),
-        reader: &mut R,
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        (au_header, timestamp, param): (&AuHeader, u32, &RtpMpeg4Fmtp),
     ) -> Result<Self, Self::Error> {
-        let (au_header, timestamp, param) = header;
         let bytes_cnt: usize = au_header
             .au_size
             .unwrap_or(param.constant_size.unwrap_or(0))
@@ -26,11 +27,10 @@ impl<R: io::Read> ReadRemainingFrom<(&AuHeader, u32, &RtpMpeg4Fmtp), R> for Acce
             return Err(RtpMpeg4Error::AccessUnitEmpty);
         }
 
-        let mut bytes = vec![0; bytes_cnt];
-        reader.read_exact(&mut bytes)?;
+        let body = reader.read_bytes(bytes_cnt)?;
         Ok(Self {
             header: au_header.clone(),
-            body: Bytes::from_owner(bytes),
+            body,
             presentation_timestamp_ms: timestamp
                 .checked_add(
                     au_header
@@ -61,19 +61,19 @@ impl<R: io::Read> ReadRemainingFrom<(&AuHeader, u32, &RtpMpeg4Fmtp), R> for Acce
     }
 }
 
-impl<R: AsRef<[u8]>> ReadRemainingFrom<(u32, &AuHeader), io::Cursor<R>> for AccessUnitFragment {
+impl WireDecodeWith<(u32, &AuHeader)> for AccessUnitFragment {
     type Error = RtpMpeg4Error;
-    fn read_remaining_from(
-        header: (u32, &AuHeader),
-        reader: &mut io::Cursor<R>,
-    ) -> Result<Self, Self::Error> {
-        let (timestamp, au_header) = header;
 
-        let mut bytes = BytesMut::zeroed(reader.remaining());
-        reader.read_exact(&mut bytes)?;
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        (timestamp, au_header): (u32, &AuHeader),
+    ) -> Result<Self, Self::Error> {
+        let rem = reader.read_remaining_bytes();
+        let mut body = BytesMut::with_capacity(rem.len());
+        body.extend_from_slice(&rem);
         Ok(Self {
             header: au_header.clone(),
-            body: bytes,
+            body,
             timestamp: timestamp
                 .checked_add(
                     au_header
@@ -87,15 +87,13 @@ impl<R: AsRef<[u8]>> ReadRemainingFrom<(u32, &AuHeader), io::Cursor<R>> for Acce
     }
 }
 
-impl<R: AsRef<[u8]>> ReadRemainingFrom<(&Vec<AuHeader>, u32, bool, &RtpMpeg4Fmtp), io::Cursor<R>>
-    for AccessUnitSection
-{
+impl WireDecodeWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSection {
     type Error = RtpMpeg4Error;
-    fn read_remaining_from(
-        header: (&Vec<AuHeader>, u32, bool, &RtpMpeg4Fmtp),
-        reader: &mut io::Cursor<R>,
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        (au_headers, mut timestamp, is_fragment, params): (&[AuHeader], u32, bool, &RtpMpeg4Fmtp),
     ) -> Result<Self, Self::Error> {
-        let (au_headers, mut timestamp, is_fragment, params) = header;
         if au_headers.is_empty() {
             return Err(RtpMpeg4Error::AccessUnitEmpty);
         }
@@ -109,17 +107,16 @@ impl<R: AsRef<[u8]>> ReadRemainingFrom<(&Vec<AuHeader>, u32, bool, &RtpMpeg4Fmtp
                     .expect("au_size overflow usize")
         {
             return Ok(AccessUnitSection {
-                access_units_or_fragment: Either::Right(AccessUnitFragment::read_remaining_from(
-                    (timestamp, &au_headers[0]),
+                access_units_or_fragment: Either::Right(AccessUnitFragment::decode_with(
                     reader,
+                    (timestamp, &au_headers[0]),
                 )?),
             });
         }
 
-        let mut aus = vec![];
+        let mut aus = Vec::with_capacity(au_headers.len());
         for au_header in au_headers {
-            let au =
-                AccessUnit::read_remaining_from((au_header, timestamp, params), reader.by_ref())?;
+            let au = AccessUnit::decode_with(reader, (au_header, timestamp, params))?;
             timestamp = au.presentation_timestamp_ms;
             aus.push(au);
         }

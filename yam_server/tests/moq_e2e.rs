@@ -73,8 +73,8 @@ use tokio::{
     sync::oneshot,
     time::timeout,
 };
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
-use utils::traits::reader::ReadFrom;
+use tokio_util::bytes::{Bytes, BytesMut};
+use wire_codec::WireDecode;
 
 const TEST_SPS_NALU: &[u8] = &[
     0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
@@ -85,8 +85,8 @@ const TEST_IDR_NALU: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
 const TEST_NON_IDR_NALU: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
 fn make_test_video_config() -> VideoConfig {
-    let sps_nalu = NalUnit::read_from(&mut Bytes::from_static(TEST_SPS_NALU).reader()).unwrap();
-    let pps_nalu = NalUnit::read_from(&mut Bytes::from_static(TEST_PPS_NALU).reader()).unwrap();
+    let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_PPS_NALU)).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
     VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)))
@@ -1026,8 +1026,8 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         sample_format: SampleFormat::S16,
         channels: ChannelLayout::Stereo,
     };
-    let idr_nal = NalUnit::read_from(&mut Bytes::from_static(TEST_IDR_NALU).reader()).unwrap();
-    let p_nal = NalUnit::read_from(&mut Bytes::from_static(TEST_NON_IDR_NALU).reader()).unwrap();
+    let idr_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let p_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
 
     pub_resp
         .frame_sender

@@ -5,12 +5,10 @@ use crate::{
     header::RtpHeader,
 };
 use codec_h264::nalu::NalUnit;
-use std::{
-    collections::HashMap,
-    io::{self, Read},
-};
+use std::collections::HashMap;
 use tokio_util::bytes::{BufMut, BytesMut};
-use utils::traits::{buffer::GenericFragmentComposer, reader::ReadFrom};
+use utils::traits::buffer::GenericFragmentComposer;
+use wire_codec::WireDecode;
 
 pub struct FragmentItem {
     fragment: BytesMut,
@@ -118,8 +116,7 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
                 self.nal_fragments.remove(&item.rtp_header.timestamp)
             {
                 // happy path, gather fragmentation and try to parse as nalu
-                let mut reader = io::Cursor::new(fragmentation_buffer.fragment.as_ref());
-                let nalu = NalUnit::read_from(reader.by_ref())?;
+                let nalu = NalUnit::decode_from_bytes(fragmentation_buffer.fragment.freeze())?;
                 let don = fragmentation_buffer.don;
                 let item =
                     RtpH264BufferItem::new(vec![nalu], item.rtp_header, don, None, None, None);

@@ -1,11 +1,7 @@
-use std::{
-    collections::HashMap,
-    io::{self, Cursor},
-};
+use std::collections::HashMap;
 
-use byteorder::{BigEndian, ReadBytesExt};
-use num::ToPrimitive;
-use utils::traits::reader::ReadRemainingFrom;
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecodeWith};
 
 use crate::{
     errors::FLVError,
@@ -22,35 +18,37 @@ use crate::{
 
 use super::ex_video_header::ExVideoTagHeader;
 
-impl<R: io::Read> ReadRemainingFrom<u8, R> for ExVideoTagHeader {
+impl WireDecodeWith<u8> for ExVideoTagHeader {
     type Error = FLVError;
-    fn read_remaining_from(header: u8, reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: u8,
+    ) -> Result<Self, Self::Error> {
         assert!(((header >> 7) & 0b1) == 0b1);
         let video_frame_type: FrameTypeFLV = ((header >> 4) & 0b111).try_into()?;
         let mut video_packet_type: VideoPacketType = (header & 0b1111).try_into()?;
         let mut timestamp_nano = None;
         while video_packet_type == VideoPacketType::ModEx {
-            let mut mod_ex_data_size: u32 = reader.read_u8()? as u32 + 1;
+            let mut mod_ex_data_size: usize = reader.read_u8()? as usize + 1;
             if mod_ex_data_size == 256 {
-                mod_ex_data_size = reader.read_u16::<BigEndian>()? as u32 + 1;
+                mod_ex_data_size = reader.read_u16_be()? as usize + 1;
             }
-            let mut mod_ex_data = vec![0_u8; mod_ex_data_size as usize];
-            reader.read_exact(&mut mod_ex_data)?;
-            let mut cursor = Cursor::new(&mut mod_ex_data);
+            let mut mod_ex_reader = reader.split_sub_reader(mod_ex_data_size)?;
 
             let byte = reader.read_u8()?;
             let video_packet_mod_ex_type: VideoPacketModExType =
                 ((byte >> 4) & 0b1111).try_into()?;
-            video_packet_type = (byte & 0b11111).try_into()?;
+            video_packet_type = (byte & 0b1111).try_into()?;
 
             if video_packet_mod_ex_type == VideoPacketModExType::TimestampOffsetNano {
-                timestamp_nano = Some(cursor.read_u24::<BigEndian>()?);
+                timestamp_nano = Some(mod_ex_reader.read_u24_be()?);
             }
         }
 
         let mut video_command: Option<VideoCommand> = None;
         let mut video_multi_track_type: Option<AvMultiTrackType> = None;
-        let mut video_four_cc: VideoFourCC = VideoFourCC::HEVC; // this default value will never be used
+        let mut video_four_cc: VideoFourCC = VideoFourCC::HEVC;
 
         if video_packet_type != VideoPacketType::Metadata
             && video_frame_type == FrameTypeFLV::CommandFrame
@@ -65,10 +63,10 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExVideoTagHeader {
             assert!(video_packet_type != VideoPacketType::Multitrack);
 
             if video_multi_track_type.unwrap() != AvMultiTrackType::ManyTracksManyCodecs {
-                video_four_cc = reader.read_u32::<BigEndian>()?.try_into()?;
+                video_four_cc = reader.read_u32_be()?.try_into()?;
             }
         } else {
-            video_four_cc = reader.read_u32::<BigEndian>()?.try_into()?;
+            video_four_cc = reader.read_u32_be()?.try_into()?;
         }
 
         let mut tracks: HashMap<u8, VideoTrackInfo> = HashMap::new();
@@ -78,12 +76,12 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExVideoTagHeader {
                 None => (0_u8, None),
                 Some(multi_track_type) => {
                     if multi_track_type == AvMultiTrackType::ManyTracksManyCodecs {
-                        video_four_cc = reader.read_u32::<BigEndian>()?.try_into()?;
+                        video_four_cc = reader.read_u32_be()?.try_into()?;
                     }
                     let id = reader.read_u8()?;
                     let mut size = None;
                     if multi_track_type != AvMultiTrackType::OneTrack {
-                        size = Some(reader.read_u24::<BigEndian>()?);
+                        size = Some(reader.read_u24_be()? as usize);
                     }
                     (id, size)
                 }
@@ -91,10 +89,9 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExVideoTagHeader {
 
             let mut composition_time = None;
             if video_packet_type == VideoPacketType::CodedFrames
-                && video_four_cc == VideoFourCC::AVC
-                || video_four_cc == VideoFourCC::HEVC
+                && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
             {
-                composition_time = Some(reader.read_u24::<BigEndian>()?);
+                composition_time = Some(reader.read_u24_be()?);
             }
 
             tracks.insert(
@@ -110,8 +107,7 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExVideoTagHeader {
                     break;
                 }
                 Some(size) => {
-                    let mut buf = vec![0; size.to_usize().unwrap()];
-                    reader.read_exact(&mut buf)?;
+                    reader.advance(size)?;
                 }
             }
         }

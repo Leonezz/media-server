@@ -1,14 +1,8 @@
-use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
-use std::{
-    cmp::min,
-    collections::HashMap,
-    io::{Cursor, Read},
-};
-use tokio_util::bytes::{Buf, BytesMut};
-use utils::{
-    system::time::get_timestamp_ns,
-    traits::reader::{ReadFrom, ReadRemainingFrom},
-};
+use std::{cmp::min, collections::HashMap};
+
+use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use utils::system::time::get_timestamp_ns;
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
 
 use crate::{
     chunk::errors::ChunkMessageError,
@@ -17,9 +11,9 @@ use crate::{
 };
 
 use super::{
-    ChunkBasicHeader, ChunkBasicHeaderType, ChunkMessage, ChunkMessageCommonHeader,
-    ChunkMessageHeaderType0, ChunkMessageHeaderType1, ChunkMessageHeaderType2, ChunkMessageType,
-    Csid, RtmpChunkMessageBody, RuntimeStat, consts::MAX_TIMESTAMP, errors::ChunkMessageResult,
+    ChunkBasicHeader, ChunkMessage, ChunkMessageCommonHeader, ChunkMessageHeaderType0,
+    ChunkMessageHeaderType1, ChunkMessageHeaderType2, ChunkMessageType, Csid, RtmpChunkMessageBody,
+    RuntimeStat, consts::MAX_TIMESTAMP, errors::ChunkMessageResult,
 };
 
 #[derive(Debug, Default)]
@@ -110,11 +104,16 @@ impl Reader {
 
     pub fn read(
         &mut self,
-        reader: &mut Cursor<&BytesMut>,
+        src: &mut BytesMut,
         c2s: bool,
     ) -> ChunkMessageResult<Option<ChunkMessage>> {
-        let Some(staged) = self.stage_common_header(reader)? else {
-            return Ok(None);
+        let (staged, header_len) = {
+            let mut lookahead = ByteReader::from_slice(&src[..]);
+            let Some(staged) = self.stage_common_header(&mut lookahead)? else {
+                return Ok(None);
+            };
+            let header_len = src.len() - lookahead.remaining();
+            (staged, header_len)
         };
 
         let csid = staged.basic_header.chunk_stream_id;
@@ -128,14 +127,14 @@ impl Reader {
         };
 
         let bytes_need = min(self.chunk_size, rem_before);
-        // Do NOT mutate `self.context` until the full chunk body is available in `reader`;
+        // Do NOT mutate `self.context` or advance `src` until the full chunk body is available;
         // otherwise partial TCP reads re-parse the same chunk header and inflate timestamps!
-        if reader.remaining() < bytes_need {
+        if src.len() < header_len + bytes_need {
             return Ok(None);
         }
 
-        let mut chunk_bytes = vec![0; bytes_need];
-        reader.read_exact(&mut chunk_bytes)?;
+        src.advance(header_len);
+        let chunk_slice = src.split_to(bytes_need);
 
         let ctx = self.context.entry(csid).or_default();
         ctx.timestamp = staged.timestamp;
@@ -146,49 +145,40 @@ impl Reader {
         ctx.message_type_id = staged.message_type_id;
         ctx.message_stream_id = staged.message_stream_id;
 
-        if staged.reset_incomplete_chunk || ctx.incomplete_chunk.is_none() {
-            ctx.incomplete_chunk = Some(ChunkPayload {
-                payload: BytesMut::with_capacity(staged.message_length as usize),
-                total_length: staged.message_length as usize,
-                remaining_length: staged.message_length as usize,
-            });
-        }
-
-        let chunk = ctx.incomplete_chunk.as_mut().expect("this cannot be none");
-        chunk.remaining_length -= bytes_need;
-        chunk.payload.extend_from_slice(&chunk_bytes);
-
-        let mut bytes_read: u32 = match staged.basic_header.header_type {
-            ChunkBasicHeaderType::Type1 => 1,
-            ChunkBasicHeaderType::Type2 => 2,
-            ChunkBasicHeaderType::Type3 => 3,
-        };
-        bytes_read += match staged.basic_header.fmt {
-            0 => 11,
-            1 => 7,
-            2 => 3,
-            _ => 0,
-        };
-        if staged.extended_timestamp_enabled {
-            bytes_read += 4;
-        }
-        bytes_read = bytes_read.saturating_add(bytes_need as u32);
-
+        let bytes_read = (header_len + bytes_need) as u32;
         if self.bytes_received.saturating_add(bytes_read) > 0xF000_0000 {
             self.bytes_received = bytes_read;
         } else {
             self.bytes_received += bytes_read;
         }
 
-        if chunk.remaining_length > 0 {
-            return Err(ChunkMessageError::IncompleteChunk);
-        }
+        let is_fresh = staged.reset_incomplete_chunk || ctx.incomplete_chunk.is_none();
+        let bytes: Bytes = if is_fresh && bytes_need == staged.message_length as usize {
+            ctx.incomplete_chunk = None;
+            chunk_slice.freeze()
+        } else {
+            if is_fresh {
+                ctx.incomplete_chunk = Some(ChunkPayload {
+                    payload: BytesMut::with_capacity(staged.message_length as usize),
+                    total_length: staged.message_length as usize,
+                    remaining_length: staged.message_length as usize,
+                });
+            }
 
-        let bytes = ctx
-            .incomplete_chunk
-            .take()
-            .expect("this cannot be none")
-            .payload;
+            let chunk = ctx.incomplete_chunk.as_mut().expect("this cannot be none");
+            chunk.remaining_length -= bytes_need;
+            chunk.payload.extend_from_slice(&chunk_slice);
+
+            if chunk.remaining_length > 0 {
+                return Err(ChunkMessageError::IncompleteChunk);
+            }
+
+            ctx.incomplete_chunk
+                .take()
+                .expect("this cannot be none")
+                .payload
+                .freeze()
+        };
 
         let common_header = ChunkMessageCommonHeader {
             basic_header: staged.basic_header,
@@ -206,14 +196,14 @@ impl Reader {
         let message_body = match common_header.message_type_id.try_into()? {
             ChunkMessageType::ProtocolControl(message_type) => {
                 RtmpChunkMessageBody::ProtocolControl(
-                    protocol_control::ProtocolControlMessage::read_remaining_from(
+                    protocol_control::ProtocolControlMessage::decode_with_from_bytes(
+                        bytes,
                         message_type,
-                        &mut bytes.reader(),
                     )?,
                 )
             }
             ChunkMessageType::UserControl => RtmpChunkMessageBody::UserControl(
-                user_control::UserControlEvent::read_from(&mut bytes.reader())?,
+                user_control::UserControlEvent::decode_from_bytes(bytes)?,
             ),
             ChunkMessageType::RtmpUserMessage(message_type) => {
                 let amf_version = match message_type {
@@ -223,9 +213,9 @@ impl Reader {
                     _ => amf_formats::Version::Amf0,
                 };
                 RtmpChunkMessageBody::RtmpUserMessage(Box::new(
-                    message::RtmpUserMessageBody::read_remaining_from(
+                    message::RtmpUserMessageBody::decode_with_from_bytes(
+                        bytes,
                         (amf_version, c2s, &common_header),
-                        &mut bytes.reader(),
                     )?,
                 ))
             }
@@ -237,9 +227,9 @@ impl Reader {
         }))
     }
 
-    fn stage_common_header(
+    fn stage_common_header<B: Buf + Clone>(
         &self,
-        reader: &mut Cursor<&BytesMut>,
+        reader: &mut ByteReader<B>,
     ) -> ChunkMessageResult<Option<StagedHeaderState>> {
         let Some(basic_header) = self.read_basic_header(reader)? else {
             return Ok(None);
@@ -323,8 +313,6 @@ impl Reader {
                 };
                 let is_continuation = prev_ctx.incomplete_chunk.is_some();
                 if is_continuation {
-                    // Continuation chunk of a multi-chunk message: keep the current message's
-                    // timestamp unchanged instead of re-adding `timestamp_delta` per chunk!
                     StagedHeaderState {
                         basic_header,
                         timestamp: prev_ctx.timestamp,
@@ -337,7 +325,6 @@ impl Reader {
                         reset_incomplete_chunk: false,
                     }
                 } else {
-                    // First chunk of a new message sharing previous header parameters (RTMP 5.3.1.2.4)
                     let (ts, delta) = if let Some(ext) = extended_timestamp {
                         if prev_ctx.header_was_absolute {
                             (ext as u64, 0)
@@ -368,9 +355,9 @@ impl Reader {
         Ok(Some(staged))
     }
 
-    fn read_basic_header(
+    fn read_basic_header<B: Buf + Clone>(
         &self,
-        reader: &mut Cursor<&BytesMut>,
+        reader: &mut ByteReader<B>,
     ) -> ChunkMessageResult<Option<ChunkBasicHeader>> {
         if !reader.has_remaining() {
             return Ok(None);
@@ -379,7 +366,7 @@ impl Reader {
         let first_byte = reader.read_u8()?;
 
         let fmt = (first_byte >> 6) & 0b11;
-        let maybe_csid = (first_byte & 0b00111111) as u32;
+        let maybe_csid = (first_byte & 0b0011_1111) as u32;
         match maybe_csid {
             0 => {
                 if !reader.has_remaining() {
@@ -415,9 +402,9 @@ impl Reader {
         }
     }
 
-    fn read_message_header(
+    fn read_message_header<B: Buf + Clone>(
         &self,
-        reader: &mut Cursor<&BytesMut>,
+        reader: &mut ByteReader<B>,
         fmt: u8,
         prev_extended_ts: bool,
     ) -> ChunkMessageResult<Option<ParsedChunkHeader>> {
@@ -426,16 +413,16 @@ impl Reader {
                 if reader.remaining() < 11 {
                     return Ok(None);
                 }
-                let raw_ts = reader.read_u24::<BigEndian>()?;
-                let message_length = reader.read_u24::<BigEndian>()?;
+                let raw_ts = reader.read_u24_be()?;
+                let message_length = reader.read_u24_be()?;
                 let message_type_id = reader.read_u8()?;
-                let message_stream_id = reader.read_u32::<LittleEndian>()?;
+                let message_stream_id = reader.read_u32_le()?;
                 let ext = raw_ts >= MAX_TIMESTAMP;
                 let timestamp = if ext {
                     if reader.remaining() < 4 {
                         return Ok(None);
                     }
-                    reader.read_u32::<BigEndian>()?
+                    reader.read_u32_be()?
                 } else {
                     raw_ts
                 };
@@ -453,15 +440,15 @@ impl Reader {
                 if reader.remaining() < 7 {
                     return Ok(None);
                 }
-                let raw_delta = reader.read_u24::<BigEndian>()?;
-                let message_length = reader.read_u24::<BigEndian>()?;
+                let raw_delta = reader.read_u24_be()?;
+                let message_length = reader.read_u24_be()?;
                 let message_type_id = reader.read_u8()?;
                 let ext = raw_delta >= MAX_TIMESTAMP;
                 let timestamp_delta = if ext {
                     if reader.remaining() < 4 {
                         return Ok(None);
                     }
-                    reader.read_u32::<BigEndian>()?
+                    reader.read_u32_be()?
                 } else {
                     raw_delta
                 };
@@ -478,13 +465,13 @@ impl Reader {
                 if reader.remaining() < 3 {
                     return Ok(None);
                 }
-                let raw_delta = reader.read_u24::<BigEndian>()?;
+                let raw_delta = reader.read_u24_be()?;
                 let ext = raw_delta >= MAX_TIMESTAMP;
                 let timestamp_delta = if ext {
                     if reader.remaining() < 4 {
                         return Ok(None);
                     }
-                    reader.read_u32::<BigEndian>()?
+                    reader.read_u32_be()?
                 } else {
                     raw_delta
                 };
@@ -498,7 +485,7 @@ impl Reader {
                     if reader.remaining() < 4 {
                         return Ok(None);
                     }
-                    Some(reader.read_u32::<BigEndian>()?)
+                    Some(reader.read_u32_be()?)
                 } else {
                     None
                 };
@@ -517,8 +504,9 @@ impl Default for Reader {
 
 #[cfg(test)]
 mod tests {
+    use wire_codec::ByteWriter;
+
     use super::*;
-    use byteorder::WriteBytesExt;
 
     #[test]
     fn partial_tcp_reads_and_type3_continuations_preserve_exact_timestamp() {
@@ -528,47 +516,44 @@ mod tests {
         // 1. Frame 0 (Type 0, csid=6, ts=0, len=100, video=9, stream_id=1)
         let mut wire = BytesMut::new();
         {
-            let mut v = Vec::new();
-            v.push(6); // fmt=0, csid=6
-            v.write_u24::<BigEndian>(0).unwrap();
-            v.write_u24::<BigEndian>(100).unwrap();
-            v.push(9); // Video
-            v.write_u32::<LittleEndian>(1).unwrap();
-            v.extend_from_slice(&vec![0x17; 100]);
-            wire.extend_from_slice(&v);
+            let mut w = ByteWriter::new(&mut wire);
+            w.write_u8(6); // fmt=0, csid=6
+            w.write_u24_be(0).unwrap();
+            w.write_u24_be(100).unwrap();
+            w.write_u8(9); // Video
+            w.write_u32_le(1);
+            w.write_slice(&[0x17; 100]);
         }
-        let mut cur = Cursor::new(&wire);
-        let msg0 = reader.read(&mut cur, true).unwrap().unwrap();
-        wire.advance(cur.position() as usize);
+        let msg0 = reader.read(&mut wire, true).unwrap().unwrap();
         assert_eq!(msg0.header.timestamp, 0);
+        assert!(wire.is_empty());
 
         // 2. Frame 1 (Type 1, csid=6, delta=33ms, len=10000 -> 3 chunks: 4096 + 4096 + 1808)
         // Streamed incrementally in 500-byte TCP segments to exercise `Ok(None)` retries!
-        let mut full_frame1 = Vec::new();
-        full_frame1.push((1 << 6) | 6); // fmt=1, csid=6
-        full_frame1.write_u24::<BigEndian>(33).unwrap();
-        full_frame1.write_u24::<BigEndian>(10_000).unwrap();
-        full_frame1.push(9); // Video
-        full_frame1.extend_from_slice(&vec![0x27; 4096]);
-        full_frame1.push((3 << 6) | 6); // fmt=3 continuation #1
-        full_frame1.extend_from_slice(&vec![0x27; 4096]);
-        full_frame1.push((3 << 6) | 6); // fmt=3 continuation #2
-        full_frame1.extend_from_slice(&vec![0x27; 1808]);
+        let mut full_frame1 = BytesMut::new();
+        {
+            let mut w = ByteWriter::new(&mut full_frame1);
+            w.write_u8((1 << 6) | 6); // fmt=1, csid=6
+            w.write_u24_be(33).unwrap();
+            w.write_u24_be(10_000).unwrap();
+            w.write_u8(9); // Video
+            w.write_slice(&vec![0x27; 4096]);
+            w.write_u8((3 << 6) | 6); // fmt=3 continuation #1
+            w.write_slice(&vec![0x27; 4096]);
+            w.write_u8((3 << 6) | 6); // fmt=3 continuation #2
+            w.write_slice(&vec![0x27; 1808]);
+        }
 
         let mut got_msg1 = None;
         for seg in full_frame1.chunks(500) {
             wire.extend_from_slice(seg);
             loop {
-                let mut c = Cursor::new(&wire);
-                match reader.read(&mut c, true) {
+                match reader.read(&mut wire, true) {
                     Ok(Some(m)) => {
-                        wire.advance(c.position() as usize);
                         got_msg1 = Some(m);
                     }
                     Ok(None) => break,
-                    Err(ChunkMessageError::IncompleteChunk) => {
-                        wire.advance(c.position() as usize);
-                    }
+                    Err(ChunkMessageError::IncompleteChunk) => {}
                     Err(e) => panic!("unexpected err: {e:?}"),
                 }
             }

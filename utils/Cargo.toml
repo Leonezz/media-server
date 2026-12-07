@@ -12,10 +12,8 @@ crate-type = ["lib"]
 [dependencies]
 rand = { workspace = true }
 rand_core = { workspace = true }
-bitstream-io = { workspace = true }
 hmac = { workspace = true }
 md-5 = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 crc32fast = { workspace = true }
-tokio-util = { workspace = true }

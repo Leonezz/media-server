@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
+
 use crate::{
     errors::FLVError,
     tag::enhanced::{
@@ -7,13 +12,6 @@ use crate::{
         },
     },
 };
-use byteorder::{BigEndian, ReadBytesExt};
-use num::ToPrimitive;
-use std::{
-    collections::HashMap,
-    io::{self, Cursor},
-};
-use utils::traits::reader::{ReadFrom, ReadRemainingFrom};
 
 use super::{
     ex_audio_body::{
@@ -22,34 +20,35 @@ use super::{
     ex_audio_header::{AudioModEx, ExAudioTagHeader},
 };
 
-impl<R: io::Read> ReadRemainingFrom<u8, R> for ExAudioTagHeader {
+impl WireDecodeWith<u8> for ExAudioTagHeader {
     type Error = FLVError;
-    fn read_remaining_from(header: u8, reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: u8,
+    ) -> Result<Self, Self::Error> {
         let mut audio_packet_type: AudioPacketType = (header & 0b1111).try_into()?;
         let mut timestamp_nano: Option<u32> = None;
-        let mut audio_four_cc: AudioFourCC = AudioFourCC::AAC; // this default value would never be used
+        let mut audio_four_cc: AudioFourCC = AudioFourCC::AAC;
         let mut audio_multi_track_type: Option<AvMultiTrackType> = None;
 
         while audio_packet_type == AudioPacketType::ModEx {
-            let mut mod_ex_data_size = reader.read_u8()? as u32 + 1;
+            let mut mod_ex_data_size = reader.read_u8()? as usize + 1;
             if mod_ex_data_size == 256 {
-                mod_ex_data_size = reader.read_u16::<BigEndian>()? as u32 + 1;
+                mod_ex_data_size = reader.read_u16_be()? as usize + 1;
             }
 
-            let mut mod_ex_data = vec![0_u8; mod_ex_data_size as usize];
-            reader.read_exact(&mut mod_ex_data)?;
-            let mut mod_ex_cursor = Cursor::new(&mod_ex_data);
+            let mut mod_ex_reader = reader.split_sub_reader(mod_ex_data_size)?;
 
             let byte = reader.read_u8()?;
             let audio_packet_mod_ex_type: AudioPacketModExType =
                 ((byte >> 4) & 0b1111).try_into()?;
-
             audio_packet_type = (byte & 0b1111).try_into()?;
 
             match audio_packet_mod_ex_type {
                 AudioPacketModExType::TimestampOffsetNano => {
-                    timestamp_nano = Some(mod_ex_cursor.read_u24::<BigEndian>()?);
-                } // will there be other extensions in the future?
+                    timestamp_nano = Some(mod_ex_reader.read_u24_be()?);
+                }
             }
         }
 
@@ -63,10 +62,10 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExAudioTagHeader {
             }
 
             if audio_multi_track_type.unwrap() != AvMultiTrackType::ManyTracksManyCodecs {
-                audio_four_cc = reader.read_u32::<BigEndian>()?.try_into()?;
+                audio_four_cc = reader.read_u32_be()?.try_into()?;
             }
         } else {
-            audio_four_cc = reader.read_u32::<BigEndian>()?.try_into()?;
+            audio_four_cc = reader.read_u32_be()?.try_into()?;
         }
 
         let mut tracks: HashMap<u8, AudioTrackInfo> = HashMap::new();
@@ -84,7 +83,7 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExAudioTagHeader {
                 }
                 Some(multi_track_type) => {
                     if multi_track_type == AvMultiTrackType::ManyTracksManyCodecs {
-                        audio_four_cc = reader.read_u32::<BigEndian>()?.try_into()?;
+                        audio_four_cc = reader.read_u32_be()?.try_into()?;
                     }
 
                     let track_id = reader.read_u8()?;
@@ -95,9 +94,8 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExAudioTagHeader {
                         },
                     );
                     if multi_track_type != AvMultiTrackType::OneTrack {
-                        let track_data_size = reader.read_u24::<BigEndian>()?;
-                        let mut buf = vec![0; track_data_size.to_usize().unwrap()];
-                        reader.read_exact(&mut buf)?;
+                        let track_data_size = reader.read_u24_be()? as usize;
+                        reader.advance(track_data_size)?;
                     } else {
                         break;
                     }
@@ -113,21 +111,21 @@ impl<R: io::Read> ReadRemainingFrom<u8, R> for ExAudioTagHeader {
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for AudioMultichannelConfig {
+impl WireDecode for AudioMultichannelConfig {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         let audio_channel_order: AudioChannelOrder = reader.read_u8()?.try_into()?;
         let channel_cnt = reader.read_u8()? as usize;
         let mapping = match audio_channel_order {
             AudioChannelOrder::Unspecified => vec![AudioChannel::Unknown; channel_cnt],
             AudioChannelOrder::Native => {
-                let channel_mask = reader.read_u32::<BigEndian>()?;
+                let channel_mask = reader.read_u32_be()?;
                 read_channels_from_mask(channel_mask)
             }
             AudioChannelOrder::Custom => {
-                let mut channels = vec![0_u8; channel_cnt];
-                reader.read_exact(&mut channels)?;
-                let mut channel_mapping = Vec::new();
+                let channels = reader.read_vec(channel_cnt)?;
+                let mut channel_mapping = Vec::with_capacity(channel_cnt);
                 for v in channels {
                     channel_mapping.push(v.try_into()?);
                 }

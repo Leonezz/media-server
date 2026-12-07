@@ -1,3 +1,9 @@
+use std::backtrace::Backtrace;
+
+use num::ToPrimitive;
+use tokio_util::{bytes::Buf, either::Either};
+use wire_codec::{ByteReader, WireDecodeWith};
+
 use crate::{chunk::errors::ChunkMessageError, commands::consts::s2c_command_names};
 
 use super::{
@@ -8,78 +14,69 @@ use super::{
     RtmpS2CCommandsType, SeekCommand, consts::c2s_command_names,
 };
 
-use num::ToPrimitive;
-use std::{
-    backtrace::Backtrace,
-    io::{self},
-};
-use tokio_util::either::Either;
-use utils::traits::reader::ReadRemainingFrom;
-
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for RtmpC2SCommands {
+impl WireDecodeWith<amf_formats::Version> for RtmpC2SCommands {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let command_name =
-            amf_formats::Value::read_string(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect string type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
+        let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect string type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
 
         match command_name.as_str() {
             c2s_command_names::CONNECT => Ok(RtmpC2SCommands::Connect(
-                ConnectCommandRequest::read_remaining_from(header, reader)?,
+                ConnectCommandRequest::decode_with(reader, header)?,
             )),
-            c2s_command_names::CLOSE => todo!(), // FIXME no spec on this one
+            c2s_command_names::CLOSE => todo!(),
             c2s_command_names::CREATE_STREAM => Ok(RtmpC2SCommands::CreateStream(
-                CreateStreamCommandRequest::read_remaining_from(header, reader)?,
+                CreateStreamCommandRequest::decode_with(reader, header)?,
             )),
-            c2s_command_names::PLAY => Ok(RtmpC2SCommands::Play(PlayCommand::read_remaining_from(
-                header, reader,
+            c2s_command_names::PLAY => Ok(RtmpC2SCommands::Play(PlayCommand::decode_with(
+                reader, header,
             )?)),
-            c2s_command_names::PLAY2 => Ok(RtmpC2SCommands::Play2(
-                Play2Command::read_remaining_from(header, reader)?,
-            )),
+            c2s_command_names::PLAY2 => Ok(RtmpC2SCommands::Play2(Play2Command::decode_with(
+                reader, header,
+            )?)),
             c2s_command_names::DELETE_STREAM => Ok(RtmpC2SCommands::DeleteStream(
-                DeleteStreamCommand::read_remaining_from(header, reader)?,
+                DeleteStreamCommand::decode_with(reader, header)?,
             )),
-            c2s_command_names::CLOSE_STREAM => todo!(), // FIXME no spec on this one
+            c2s_command_names::CLOSE_STREAM => todo!(),
             c2s_command_names::RECEIVE_AUDIO => Ok(RtmpC2SCommands::ReceiveAudio(
-                ReceiveAudioCommand::read_remaining_from(header, reader)?,
+                ReceiveAudioCommand::decode_with(reader, header)?,
             )),
             c2s_command_names::RECEIVE_VIDEO => Ok(RtmpC2SCommands::ReceiveVideo(
-                ReceiveVideoCommand::read_remaining_from(header, reader)?,
+                ReceiveVideoCommand::decode_with(reader, header)?,
             )),
             c2s_command_names::PUBLISH => Ok(RtmpC2SCommands::Publish(
-                PublishCommand::read_remaining_from(header, reader)?,
+                PublishCommand::decode_with(reader, header)?,
             )),
-            c2s_command_names::SEEK => Ok(RtmpC2SCommands::Seek(SeekCommand::read_remaining_from(
-                header, reader,
+            c2s_command_names::SEEK => Ok(RtmpC2SCommands::Seek(SeekCommand::decode_with(
+                reader, header,
             )?)),
-            c2s_command_names::PAUSE => Ok(RtmpC2SCommands::Pause(
-                PauseCommand::read_remaining_from(header, reader)?,
-            )),
-            procedure_name => Ok(RtmpC2SCommands::Call(
-                CallCommandRequest::read_remaining_from(
-                    (header, procedure_name.to_owned()),
-                    reader,
-                )?,
-            )), // call
+            c2s_command_names::PAUSE => Ok(RtmpC2SCommands::Pause(PauseCommand::decode_with(
+                reader, header,
+            )?)),
+            procedure_name => Ok(RtmpC2SCommands::Call(CallCommandRequest::decode_with(
+                reader,
+                (header, procedure_name.to_owned()),
+            )?)),
         }
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ConnectCommandRequest {
+impl WireDecodeWith<amf_formats::Version> for ConnectCommandRequest {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -92,7 +89,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ConnectCommandR
                 transaction_id
             );
         }
-        let command_object_map = amf_formats::Value::read_object(reader.by_ref(), header)?;
+        let command_object_map = amf_formats::Value::read_object(reader, header)?;
         if command_object_map.is_none() {
             return Err(ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect a key-value pair type".to_string(),
@@ -113,19 +110,19 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ConnectCommandR
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CreateStreamCommandRequest {
+impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandRequest {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id =
-            amf_formats::Value::read_number(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect number type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
+        let transaction_id = amf_formats::Value::read_number(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect number type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
 
         let command_object = amf_formats::Value::read_object(reader, header).unwrap_or(None);
         Ok(CreateStreamCommandRequest {
@@ -136,13 +133,14 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CreateStreamCom
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PlayCommand {
+impl WireDecodeWith<amf_formats::Version> for PlayCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -155,28 +153,27 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PlayCommand {
                 transaction_id
             );
         }
-        let _ = amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        let _ = amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect a null type".to_owned(),
                 backtrace: Backtrace::capture(),
             }
         });
-        let stream_name =
-            amf_formats::Value::read_string(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect string type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
-        let start = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let stream_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect string type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
+        let start = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
             })?
             .to_i64()
             .expect("overflow i64");
-        let duration = amf_formats::Value::read_number(reader.by_ref(), header).unwrap_or(None);
-        let reset = amf_formats::Value::read_bool(reader.by_ref(), header).unwrap_or(None);
+        let duration = amf_formats::Value::read_number(reader, header).unwrap_or(None);
+        let reset = amf_formats::Value::read_bool(reader, header).unwrap_or(None);
         Ok(PlayCommand {
             _command_name: c2s_command_names::PLAY.to_string(),
             _transaction_id: transaction_id,
@@ -188,13 +185,14 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PlayCommand {
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for Play2Command {
+impl WireDecodeWith<amf_formats::Version> for Play2Command {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -207,31 +205,31 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for Play2Command {
                 transaction_id
             );
         }
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
             }
         })?;
 
-        // TODO parameters should be a NetStreamPlayOptions object
         Ok(Play2Command {
             _command_name: c2s_command_names::PLAY2.to_string(),
             _transaction_id: transaction_id,
-            parameters: amf_formats::Value::read_object(reader.by_ref(), header)
+            parameters: amf_formats::Value::read_object(reader, header)
                 .unwrap_or(None)
                 .unwrap_or_default(),
         })
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for DeleteStreamCommand {
+impl WireDecodeWith<amf_formats::Version> for DeleteStreamCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -244,7 +242,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for DeleteStreamCom
                 transaction_id
             );
         }
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -264,13 +262,14 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for DeleteStreamCom
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ReceiveAudioCommand {
+impl WireDecodeWith<amf_formats::Version> for ReceiveAudioCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -285,7 +284,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ReceiveAudioCom
             );
         }
 
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -305,13 +304,14 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ReceiveAudioCom
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ReceiveVideoCommand {
+impl WireDecodeWith<amf_formats::Version> for ReceiveVideoCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -326,7 +326,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ReceiveVideoCom
             );
         }
 
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -346,13 +346,14 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ReceiveVideoCom
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PublishCommand {
+impl WireDecodeWith<amf_formats::Version> for PublishCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -367,16 +368,18 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PublishCommand 
             );
         }
 
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
             }
         })?;
-        let publishing_name = amf_formats::Value::read_string(reader.by_ref(), header)?
-            .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
-                amf_type: "expect string type".to_owned(),
-                backtrace: Backtrace::capture(),
+        let publishing_name =
+            amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
+                ChunkMessageError::UnexpectedAmfType {
+                    amf_type: "expect string type".to_owned(),
+                    backtrace: Backtrace::capture(),
+                }
             })?;
         let publishing_type =
             amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
@@ -404,13 +407,14 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PublishCommand 
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for SeekCommand {
+impl WireDecodeWith<amf_formats::Version> for SeekCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -424,7 +428,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for SeekCommand {
             );
         }
 
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -445,13 +449,14 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for SeekCommand {
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PauseCommand {
+impl WireDecodeWith<amf_formats::Version> for PauseCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -464,20 +469,19 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PauseCommand {
                 transaction_id
             );
         }
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
             }
         })?;
-        let pause_flag =
-            amf_formats::Value::read_bool(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect bool type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
-        let milliseconds = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let pause_flag = amf_formats::Value::read_bool(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect bool type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
+        let milliseconds = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -493,20 +497,23 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for PauseCommand {
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<(amf_formats::Version, String), R> for CallCommandRequest {
+impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
-        header: (amf_formats::Version, String),
-        reader: &mut R,
-    ) -> Result<Self, Self::Error> {
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header.0)?
-            .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
-                amf_type: "expect number type".to_owned(),
-                backtrace: Backtrace::capture(),
-            })?;
-        let command_object = amf_formats::Value::read_object(reader.by_ref(), header.0)?;
 
-        let optional_arguments = amf_formats::Value::read_remaining_from(header.0, reader).ok();
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: (amf_formats::Version, String),
+    ) -> Result<Self, Self::Error> {
+        let transaction_id =
+            amf_formats::Value::read_number(reader, header.0)?.ok_or_else(|| {
+                ChunkMessageError::UnexpectedAmfType {
+                    amf_type: "expect number type".to_owned(),
+                    backtrace: Backtrace::capture(),
+                }
+            })?;
+        let command_object = amf_formats::Value::read_object(reader, header.0)?;
+
+        let optional_arguments = amf_formats::Value::decode_with(reader, header.0).ok();
         Ok(CallCommandRequest {
             procedure_name: header.1,
             transaction_id,
@@ -516,44 +523,43 @@ impl<R: io::Read> ReadRemainingFrom<(amf_formats::Version, String), R> for CallC
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<(amf_formats::Version, RtmpS2CCommandsType), R>
-    for RtmpS2CCommands
-{
+impl WireDecodeWith<(amf_formats::Version, RtmpS2CCommandsType)> for RtmpS2CCommands {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: (amf_formats::Version, RtmpS2CCommandsType),
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
         match header.1 {
             RtmpS2CCommandsType::Connect => Ok(RtmpS2CCommands::Connect(
-                ConnectCommandResponse::read_remaining_from(header.0, reader)?,
+                ConnectCommandResponse::decode_with(reader, header.0)?,
             )),
             RtmpS2CCommandsType::Call => Ok(RtmpS2CCommands::Call(
-                CallCommandResponse::read_remaining_from(header.0, reader)?,
+                CallCommandResponse::decode_with(reader, header.0)?,
             )),
             RtmpS2CCommandsType::CreateStream => Ok(RtmpS2CCommands::CreateStream(
-                CreateStreamCommandResponse::read_remaining_from(header.0, reader)?,
+                CreateStreamCommandResponse::decode_with(reader, header.0)?,
             )),
             RtmpS2CCommandsType::OnStatus => Ok(RtmpS2CCommands::OnStatus(
-                OnStatusCommand::read_remaining_from(header.0, reader)?,
+                OnStatusCommand::decode_with(reader, header.0)?,
             )),
         }
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ConnectCommandResponse {
+impl WireDecodeWith<amf_formats::Version> for ConnectCommandResponse {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let command_name =
-            amf_formats::Value::read_string(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect string type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
+        let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect string type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
         if command_name != s2c_command_names::RESULT && command_name != s2c_command_names::ERROR {
             return Err(ChunkMessageError::UnexpectedCommandName(format!(
                 "expect _result or _error, got: {}",
@@ -561,7 +567,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ConnectCommandR
             )));
         }
 
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -575,8 +581,8 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ConnectCommandR
             );
         }
 
-        let properties = amf_formats::Value::read_object(reader.by_ref(), header).unwrap_or(None);
-        let information = amf_formats::Value::read_remaining_from(header, reader).ok();
+        let properties = amf_formats::Value::read_object(reader, header).unwrap_or(None);
+        let information = amf_formats::Value::decode_with(reader, header).ok();
 
         Ok(ConnectCommandResponse {
             success: command_name == s2c_command_names::RESULT,
@@ -587,11 +593,12 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for ConnectCommandR
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CallCommandResponse {
+impl WireDecodeWith<amf_formats::Version> for CallCommandResponse {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
         let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
@@ -616,19 +623,19 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CallCommandResp
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CreateStreamCommandResponse {
+impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandResponse {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let command_name =
-            amf_formats::Value::read_string(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect string type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
+        let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect string type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
         if command_name != s2c_command_names::RESULT && command_name != s2c_command_names::ERROR {
             return Err(ChunkMessageError::UnexpectedCommandName(format!(
                 "expect _result or _error, got: {}",
@@ -636,14 +643,13 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CreateStreamCom
             )));
         }
 
-        let transaction_id =
-            amf_formats::Value::read_number(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect number type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
-        let command_object = amf_formats::Value::read_object(reader.by_ref(), header)?;
+        let transaction_id = amf_formats::Value::read_number(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect number type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
+        let command_object = amf_formats::Value::read_object(reader, header)?;
         let stream_id = amf_formats::Value::read_number(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
@@ -651,7 +657,6 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CreateStreamCom
             }
         })?;
         Ok(CreateStreamCommandResponse {
-            // command_name,
             success: command_name == s2c_command_names::RESULT,
             transaction_id,
             command_object,
@@ -660,19 +665,19 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for CreateStreamCom
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for OnStatusCommand {
+impl WireDecodeWith<amf_formats::Version> for OnStatusCommand {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let command_name =
-            amf_formats::Value::read_string(reader.by_ref(), header)?.ok_or_else(|| {
-                ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect string type".to_owned(),
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
+        let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect string type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
         if command_name != s2c_command_names::ON_STATUS {
             return Err(ChunkMessageError::UnexpectedCommandName(format!(
                 "expect onStatus, got: {}",
@@ -680,7 +685,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for OnStatusCommand
             )));
         }
 
-        let transaction_id = amf_formats::Value::read_number(reader.by_ref(), header)?
+        let transaction_id = amf_formats::Value::read_number(reader, header)?
             .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect number type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -694,7 +699,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for OnStatusCommand
             );
         }
 
-        amf_formats::Value::read_null(reader.by_ref(), header)?.ok_or_else(|| {
+        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect null type".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -718,31 +723,28 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for OnStatusCommand
                             backtrace: Backtrace::capture(),
                         });
                     }
-                    Some(value) => {
-                        let str = value.try_as_str();
-                        match str {
-                            None => {
+                    Some(value) => match value.try_as_str() {
+                        None => {
+                            return Err(ChunkMessageError::UnexpectedAmfType {
+                                amf_type: format!(
+                                    "expect level field to be string, got a {:?}",
+                                    value
+                                ),
+                                backtrace: Backtrace::capture(),
+                            });
+                        }
+                        Some(str) => {
+                            if str != "warning" && str != "status" && str != "error" {
                                 return Err(ChunkMessageError::UnexpectedAmfType {
                                     amf_type: format!(
-                                        "expect level field to be string, got a {:?}",
-                                        value
+                                        "expect level field value to be warning, status or error. got: {}",
+                                        str
                                     ),
                                     backtrace: Backtrace::capture(),
                                 });
                             }
-                            Some(str) => {
-                                if str != "warning" && str != "status" && str != "error" {
-                                    return Err(ChunkMessageError::UnexpectedAmfType {
-                                        amf_type: format!(
-                                            "expect level field value to be warning, status or error. got: {}",
-                                            str
-                                        ),
-                                        backtrace: Backtrace::capture(),
-                                    });
-                                }
-                            }
                         }
-                    }
+                    },
                 };
                 if map.get("code").is_none() {
                     return Err(ChunkMessageError::UnexpectedAmfType {

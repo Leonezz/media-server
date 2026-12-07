@@ -1,5 +1,3 @@
-use utils::traits::dynamic_sized_packet::DynamicSizedBitsPacket;
-
 use super::program_config_element::ProgramConfigElement;
 pub mod reader;
 pub mod writer;
@@ -14,15 +12,4 @@ pub struct SLSSpecificConfig {
     // if !channelConfiguration {
     pub program_config_element: Option<ProgramConfigElement>,
     // }
-}
-
-impl DynamicSizedBitsPacket for SLSSpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        3 + // pcmWordLength
-        1 + // aac_core_present
-        1 + // lle_main_stream
-        1 + // reserved_bit
-        3 + // frameLength
-        self.program_config_element.as_ref().map_or(0, |item| item.get_packet_bits_count())
-    }
 }

@@ -11,8 +11,7 @@ use rtp_formats::packet::{
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
 use stream_center::gop::MediaFrame;
-use tokio_util::bytes::{BufMut, BytesMut};
-use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo};
+use wire_codec::WireEncode;
 
 pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacketizerItem> {
     match frame {
@@ -94,23 +93,17 @@ pub fn rtp_buffer_item_to_media_frame(
     };
     match value {
         RtpBufferItem::Audio(audio) => match audio {
-            RtpBufferAudioItem::AAC(aac) => {
-                let mut bytes = BytesMut::zeroed(aac.access_unit.get_packet_bytes_count());
-                aac.access_unit
-                    .write_to(&mut bytes.as_mut().writer())
-                    .unwrap();
-                MediaFrame::Audio {
-                    frame_info: AudioFrameInfo::new(
-                        AudioCodecCommon::AAC,
-                        FrameType::CodedFrames,
-                        SampleRate::from_hz(clock_rate as u32),
-                        SampleFormat::S16,
-                        ChannelLayout::Stereo,
-                        pts_nano,
-                    ),
-                    payload: bytes.freeze(),
-                }
-            }
+            RtpBufferAudioItem::AAC(aac) => MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::CodedFrames,
+                    SampleRate::from_hz(clock_rate as u32),
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    pts_nano,
+                ),
+                payload: aac.access_unit.body,
+            },
             RtpBufferAudioItem::Opus(opus) => MediaFrame::Audio {
                 frame_info: AudioFrameInfo::new(
                     AudioCodecCommon::OPUS,
@@ -177,10 +170,8 @@ pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u
             &sps, &pps,
         ));
 
-    let mut sps_bytes = Vec::with_capacity(sps_nalu.get_packet_bytes_count());
-    let mut pps_bytes = Vec::with_capacity(pps_nalu.get_packet_bytes_count());
-    sps_nalu.write_to(&mut sps_bytes).ok()?;
-    pps_nalu.write_to(&mut pps_bytes).ok()?;
+    let sps_bytes = sps_nalu.encode_to_vec().ok()?;
+    let pps_bytes = pps_nalu.encode_to_vec().ok()?;
 
     let config_frame = MediaFrame::VideoConfig {
         timestamp_nano: 0,

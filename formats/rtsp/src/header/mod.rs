@@ -8,7 +8,6 @@ use std::{
 
 use tokio_util::bytes::Buf;
 use transport::TransportHeader;
-use utils::traits::reader::{ReadFrom, TryReadFrom};
 
 use crate::{consts::common::CRLF_STR, errors::RtspMessageError, util::TextReader};
 
@@ -329,43 +328,25 @@ impl fmt::Display for RtspHeaders {
     }
 }
 
-impl<R: io::BufRead> ReadFrom<R> for RtspHeaders {
-    type Error = RtspMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let buffer = reader.fill_buf()?.to_vec();
-        let mut cursor = io::Cursor::new(&buffer);
-        if let Some(headers) = Self::try_read_from(cursor.by_ref())? {
-            reader.consume(cursor.position() as usize);
-            return Ok(headers);
-        }
-        Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-            "the message is incomplete: {}",
-            String::from_utf8_lossy(&buffer),
-        )))
-    }
-}
-
-impl<R: AsRef<[u8]>> TryReadFrom<R> for RtspHeaders {
-    type Error = RtspMessageError;
-    fn try_read_from(reader: &mut io::Cursor<R>) -> Result<Option<Self>, Self::Error> {
+impl RtspHeaders {
+    pub fn try_parse_cursor<R: AsRef<[u8]>>(
+        reader: &mut io::Cursor<R>,
+    ) -> Result<Option<Self>, RtspMessageError> {
         if !reader.has_remaining() {
             return Ok(None);
         }
         let mut text_reader = TextReader::new(reader.by_ref());
         let mut headers = vec![];
         loop {
-            let line = text_reader.try_read_line()?;
-            if line.is_none() {
-                // at least CRLF should be there
+            let Some(line) = text_reader.try_read_line()? else {
                 return Ok(None);
-            }
+            };
 
-            let line = line.unwrap();
             let trimmed_line = line.trim();
             if trimmed_line.is_empty() {
                 break;
             }
-            let parts: Vec<_> = trimmed_line.split(":").collect();
+            let parts: Vec<_> = trimmed_line.split(':').collect();
             if parts.len() < 2 {
                 return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
                     "invalid header line: {}",
@@ -379,5 +360,13 @@ impl<R: AsRef<[u8]>> TryReadFrom<R> for RtspHeaders {
         }
 
         Ok(Some(Self(headers)))
+    }
+
+    pub fn try_parse_from_slice(buf: &[u8]) -> Result<Option<(Self, usize)>, RtspMessageError> {
+        let mut cursor = io::Cursor::new(buf);
+        let Some(headers) = Self::try_parse_cursor(&mut cursor)? else {
+            return Ok(None);
+        };
+        Ok(Some((headers, cursor.position() as usize)))
     }
 }

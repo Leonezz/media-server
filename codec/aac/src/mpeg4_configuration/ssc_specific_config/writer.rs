@@ -1,21 +1,21 @@
-use bitstream_io::BitWrite;
-use utils::traits::writer::BitwiseWriteTo;
+use wire_codec::{BitEncode, BitWrite};
 
 use crate::errors::AACCodecError;
 
 use super::SSCSpecificConfig;
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SSCSpecificConfig {
+impl BitEncode for SSCSpecificConfig {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write::<2, u8>(self.decoder_level)?;
-        writer.write::<4, u8>(self.update_rate)?;
-        writer.write::<2, u8>(self.synthesis_method)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bits(2, self.decoder_level as u64)?;
+        writer.write_bits(4, self.update_rate as u64)?;
+        writer.write_bits(2, self.synthesis_method as u64)?;
         if let Some(ext) = self.mode_ext {
-            writer.write::<2, u8>(ext)?;
+            writer.write_bits(2, ext as u64)?;
         }
         if let Some(reserved) = self.reserved {
-            writer.write::<2, u8>(reserved)?;
+            writer.write_bits(2, reserved as u64)?;
         }
         Ok(())
     }

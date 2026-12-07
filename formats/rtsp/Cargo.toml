@@ -10,11 +10,10 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+num = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }
-byteorder = { workspace = true }
-num = { workspace = true }
 url = { workspace = true }
 
-utils = { workspace = true }
 sdp-formats = { workspace = true }
+wire-codec = { workspace = true }

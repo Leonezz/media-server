@@ -1,18 +1,20 @@
-use std::{collections::HashMap, io};
+use std::collections::HashMap;
 
-use utils::traits::reader::ReadRemainingFrom;
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecodeWith};
 
 use crate::errors::FLVError;
 
 use super::OnMetaData;
 
-impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for OnMetaData {
+impl WireDecodeWith<amf_formats::Version> for OnMetaData {
     type Error = FLVError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: amf_formats::Version,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
-        let name = amf_formats::Value::read_remaining_from(header, reader)?;
+        let name = amf_formats::Value::decode_with(reader, header)?;
         let name_valid = match name.try_as_str() {
             None => false,
             Some(name) => name == "@setDataFrame",
@@ -23,7 +25,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for OnMetaData {
                 name
             )));
         }
-        let name = amf_formats::Value::read_remaining_from(header, reader)?;
+        let name = amf_formats::Value::decode_with(reader, header)?;
         let name_valid = match name.try_as_str() {
             None => false,
             Some(name) => name == "onMetaData",
@@ -36,8 +38,7 @@ impl<R: io::Read> ReadRemainingFrom<amf_formats::Version, R> for OnMetaData {
             )));
         }
 
-        let key_value_pairs =
-            amf_formats::Value::read_remaining_from(header, reader)?.try_into_pairs();
+        let key_value_pairs = amf_formats::Value::decode_with(reader, header)?.try_into_pairs();
 
         match key_value_pairs {
             Err(value) => Err(FLVError::InvalidOnMetaData(format!(

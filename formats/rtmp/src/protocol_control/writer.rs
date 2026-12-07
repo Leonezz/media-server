@@ -1,69 +1,101 @@
+use wire_codec::{ByteWriter, WireEncode};
+
 use crate::chunk::errors::ChunkMessageError;
 
 use super::{
     AbortMessage, Acknowledgement, ProtocolControlMessage, SetChunkSize, SetPeerBandwidth,
     WindowAckSize, consts::MAX_CHUNK_SIZE,
 };
-use byteorder::{BigEndian, WriteBytesExt};
-use std::io;
-use utils::traits::writer::WriteTo;
 
-impl<W: io::Write> WriteTo<W> for ProtocolControlMessage {
+impl WireEncode for ProtocolControlMessage {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
-            ProtocolControlMessage::SetChunkSize(m) => m.write_to(writer),
-            ProtocolControlMessage::Abort(m) => m.write_to(writer),
-            ProtocolControlMessage::Ack(m) => m.write_to(writer),
-            ProtocolControlMessage::WindowAckSize(m) => m.write_to(writer),
-            ProtocolControlMessage::SetPeerBandwidth(m) => m.write_to(writer),
+            ProtocolControlMessage::SetChunkSize(m) => m.encode(writer),
+            ProtocolControlMessage::Abort(m) => m.encode(writer),
+            ProtocolControlMessage::Ack(m) => m.encode(writer),
+            ProtocolControlMessage::WindowAckSize(m) => m.encode(writer),
+            ProtocolControlMessage::SetPeerBandwidth(m) => m.encode(writer),
+        }
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        match self {
+            ProtocolControlMessage::SetPeerBandwidth(_) => 5,
+            _ => 4,
         }
     }
 }
 
-impl<W: io::Write> WriteTo<W> for SetChunkSize {
+impl WireEncode for SetChunkSize {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         if (self.chunk_size as i32) < 0 {
             return Err(ChunkMessageError::InvalidMessage(
                 "invalid set chunk size message, the first bit of chunk size is not 0".to_owned(),
             ));
         }
 
-        writer.write_u32::<BigEndian>(self.chunk_size.min(MAX_CHUNK_SIZE))?;
+        writer.write_u32_be(self.chunk_size.min(MAX_CHUNK_SIZE));
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        4
     }
 }
 
-impl<W: io::Write> WriteTo<W> for AbortMessage {
+impl WireEncode for AbortMessage {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u32::<BigEndian>(self.chunk_stream_id)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.chunk_stream_id);
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        4
     }
 }
 
-impl<W: io::Write> WriteTo<W> for Acknowledgement {
+impl WireEncode for Acknowledgement {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u32::<BigEndian>(self.sequence_number)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.sequence_number);
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        4
     }
 }
 
-impl<W: io::Write> WriteTo<W> for WindowAckSize {
+impl WireEncode for WindowAckSize {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u32::<BigEndian>(self.size)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.size);
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        4
     }
 }
 
-impl<W: io::Write> WriteTo<W> for SetPeerBandwidth {
+impl WireEncode for SetPeerBandwidth {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u32::<BigEndian>(self.size)?;
-        writer.write_u8(self.limit_type as u8)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.size);
+        writer.write_u8(self.limit_type as u8);
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        5
     }
 }

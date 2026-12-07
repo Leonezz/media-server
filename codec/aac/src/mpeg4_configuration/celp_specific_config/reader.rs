@@ -1,5 +1,4 @@
-use bitstream_io::BitRead;
-use utils::traits::reader::BitwiseReadFrom;
+use wire_codec::{BitDecode, BitRead};
 
 use crate::{
     errors::AACCodecError,
@@ -8,12 +7,13 @@ use crate::{
 
 use super::CelpSpecificConfig;
 
-impl<R: BitRead> BitwiseReadFrom<R> for CelpSpecificConfig {
+impl BitDecode for CelpSpecificConfig {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let is_base_layer = reader.read_bit()?;
         let celp_header = if is_base_layer {
-            Some(CelpHeader::read_from(reader)?)
+            Some(CelpHeader::decode_bits(reader)?)
         } else {
             None
         };
@@ -22,17 +22,13 @@ impl<R: BitRead> BitwiseReadFrom<R> for CelpSpecificConfig {
         } else {
             None
         };
-        let celp_bwsenh_header = if let Some(is_bws_layer) = is_bws_layer
-            && is_bws_layer
-        {
-            Some(CelpBWSenhHeader::read_from(reader)?)
+        let celp_bwsenh_header = if is_bws_layer == Some(true) {
+            Some(CelpBWSenhHeader::decode_bits(reader)?)
         } else {
             None
         };
-        let celp_brs_id = if let Some(is_bws_layer) = is_bws_layer
-            && !is_bws_layer
-        {
-            Some(reader.read::<2, u8>()?)
+        let celp_brs_id = if is_bws_layer == Some(false) {
+            Some(reader.read_u8(2)?)
         } else {
             None
         };

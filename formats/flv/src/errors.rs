@@ -1,11 +1,14 @@
 use std::io;
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum FLVError {
     #[error("Io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("unknown signature: {0:?}")]
     UnknownSignature([u8; 3]),
     #[error("unknown flv tag type: {0}")]

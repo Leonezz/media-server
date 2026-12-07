@@ -1,7 +1,9 @@
 //!@see: [Action Message Format -- AMF 0](https://rtmp.veriskope.com/pdf/amf0-file-format-specification.pdf).
 
 use core::time;
-use std::io;
+
+use tokio_util::bytes::Buf;
+use wire_codec::ByteReader;
 
 pub use self::reader::Reader;
 use crate::amf3;
@@ -71,10 +73,7 @@ pub enum Value {
 }
 
 impl Value {
-    pub fn read_all<R>(reader: R) -> AmfResult<Vec<Self>>
-    where
-        R: io::Read,
-    {
+    pub fn read_all<B: Buf + Clone>(reader: &mut ByteReader<B>) -> AmfResult<Vec<Self>> {
         Reader::new(reader).read_all()
     }
 

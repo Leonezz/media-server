@@ -16,6 +16,7 @@ impl RtpTrivialPacketBuilder {
         self.header = header;
         self
     }
+
     pub fn version(mut self, version: u8) -> Self {
         self.header.version = version;
         self
@@ -63,6 +64,23 @@ pub enum RtpPacketizerItem {
     Audio(RtpPacketizerAudioItem),
 }
 
+/// Pure codec-level RTP payloadizer contract (for H.264 / HEVC / VP8 / VP9 / AV1 / Opus / AAC).
+///
+/// Splits a single media frame into `(marker_bit, rtp_payload_bytes)` chunks bounded by
+/// `max_payload_len`, decoupled from RTP sequence numbers, SSRC, or RTP header extensions.
+pub trait RtpPayloadizer {
+    type Frame;
+    type Error;
+
+    fn payloadize(
+        &mut self,
+        frame: Self::Frame,
+        max_payload_len: usize,
+        out: &mut Vec<(bool, Bytes)>,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Object-safe runtime RTP packetizer contract for dynamic per-track dispatch in RTSP/WebRTC.
 pub trait RtpTrivialPacketPacketizer {
     fn set_rtp_header(&mut self, header: RtpHeader);
     fn set_frame_timestamp(&mut self, timestamp: u64);

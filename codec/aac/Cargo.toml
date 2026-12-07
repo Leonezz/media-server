@@ -11,11 +11,7 @@ crate-type = ["lib"]
 
 [dependencies]
 thiserror = { workspace = true }
-byteorder = { workspace = true }
 tokio-util = { workspace = true }
-tracing = { workspace = true }
-bitstream-io = { workspace = true }
 num = { workspace = true }
-codec-bitstream = { workspace = true }
 
-utils = { workspace = true }
+wire-codec = { workspace = true }

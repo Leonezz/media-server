@@ -2,13 +2,9 @@ use crate::codec::mpeg4_generic::{
     errors::{RtpMpeg4Error, RtpMpeg4Result},
     parameters::mode::Mode,
 };
-use bitstream_io::BitRead;
 use sdp_formats::attributes::extension::SdpAttributeExtension;
 use tokio_util::bytes::Bytes;
-use utils::{
-    bytes::bytes_to_hex,
-    traits::{reader::BitwiseReadFrom, writer::BitwiseWriteTo},
-};
+use utils::bytes::bytes_to_hex;
 
 #[derive(Debug, Clone)]
 pub struct RtpMpeg4Fmtp {
@@ -210,10 +206,9 @@ impl TryFrom<&RtpMpeg4Fmtp>
 {
     type Error = RtpMpeg4Error;
     fn try_from(value: &RtpMpeg4Fmtp) -> Result<Self, Self::Error> {
-        let mut reader = codec_bitstream::reader::BitstreamReader::new(&value.config);
         Ok(
-            codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::read_from(
-                reader.by_ref(),
+            codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(
+                &value.config,
             )?,
         )
     }
@@ -227,9 +222,7 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
         value: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     ) -> Result<Self, Self::Error> {
         let mut result = Self::default();
-        let mut config = vec![];
-        let mut writer = bitstream_io::BitWriter::endian(&mut config, bitstream_io::BigEndian);
-        value.write_to(&mut writer)?;
+        let config = value.to_bytes()?;
         result.config = Bytes::from_owner(bytes_to_hex(&config));
         Ok(result)
     }

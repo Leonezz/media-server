@@ -1,11 +1,14 @@
 use std::{backtrace::Backtrace, io, time::SystemTimeError};
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 #[derive(Error, Debug)]
 pub enum ChunkMessageError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("unexpected fmt bits: {0:#b}")]
     UnexpectedFmt(u8),
     #[error("unknown message type: {type_id}, backtrace: {backtrace}")]

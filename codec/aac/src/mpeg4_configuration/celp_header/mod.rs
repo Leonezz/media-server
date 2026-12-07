@@ -1,7 +1,3 @@
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedBitsPacket, fixed_packet::FixedBitwisePacket,
-};
-
 pub mod reader;
 pub mod writer;
 
@@ -10,14 +6,6 @@ pub struct MPEExciationMode {
     pub mpe_configuration: u8,            // 5 bits
     pub num_enh_layers: u8,               // 2 bits
     pub bandwidth_scalability_mode: bool, // 1 bit
-}
-
-impl FixedBitwisePacket for MPEExciationMode {
-    fn bits_count() -> usize {
-        5 + // MPE_Configuration
-        2 + // NumEnhLayers
-        1 // BandwidthScalabilityMode
-    }
 }
 
 #[repr(u8)]
@@ -105,23 +93,7 @@ pub struct CelpHeader {
     pub mpe_exciation_mode: Option<MPEExciationMode>,
 }
 
-impl DynamicSizedBitsPacket for CelpHeader {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // ExcitationMode
-        1 + // SampleRateMode
-        1 + // FineRateControl
-        self.rpe_configuration.map_or(0, |_| 3) +
-        self.mpe_exciation_mode.as_ref().map_or(0, |_| MPEExciationMode::bits_count())
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct CelpBWSenhHeader {
     pub bws_configuration: u8, // 2 bits
-}
-
-impl FixedBitwisePacket for CelpBWSenhHeader {
-    fn bits_count() -> usize {
-        2
-    }
 }

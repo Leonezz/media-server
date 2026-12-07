@@ -1,9 +1,9 @@
 use core::time;
-use std::io;
+
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecode};
 
 use crate::errors::{AmfError, AmfResult};
-use byteorder::{BigEndian, ReadBytesExt};
-use utils::traits::reader::ReadFrom;
 
 use super::{Amf3Trait, Value, amf3_marker};
 
@@ -20,28 +20,27 @@ struct Amf3Referenceable {
 }
 
 #[derive(Debug)]
-pub struct Reader<R> {
-    inner: R,
+pub struct Reader<'a, B> {
+    inner: &'a mut ByteReader<B>,
     referenceable: Amf3Referenceable,
 }
 
-impl<R> Reader<R> {
-    pub fn into_inner(self) -> R {
+impl<'a, B> Reader<'a, B> {
+    pub fn into_inner(self) -> &'a mut ByteReader<B> {
         self.inner
     }
-    pub fn inner(&mut self) -> &R {
-        &self.inner
+
+    pub fn inner(&self) -> &ByteReader<B> {
+        self.inner
     }
-    pub fn inner_mut(&mut self) -> &mut R {
-        &mut self.inner
+
+    pub fn inner_mut(&mut self) -> &mut ByteReader<B> {
+        self.inner
     }
 }
 
-impl<R> Reader<R>
-where
-    R: io::Read,
-{
-    pub fn new(inner: R) -> Self {
+impl<'a, B: Buf + Clone> Reader<'a, B> {
+    pub fn new(inner: &'a mut ByteReader<B>) -> Self {
         Self {
             inner,
             referenceable: Amf3Referenceable {
@@ -51,6 +50,7 @@ where
             },
         }
     }
+
     pub fn read(&mut self) -> AmfResult<Value> {
         let marker = self.inner.read_u8()?;
 
@@ -79,7 +79,10 @@ where
 
     pub fn read_all(&mut self) -> AmfResult<Vec<Value>> {
         let mut result = Vec::new();
-        while let Ok(value) = self.read() {
+        while self.inner.has_remaining() {
+            let Ok(value) = self.read() else {
+                break;
+            };
             result.push(value);
         }
         Ok(result)
@@ -97,6 +100,7 @@ where
         let byte = self.inner.read_u8()?;
         Ok((result << 8) | (byte as u32))
     }
+
     fn read_size_or_index(&mut self) -> AmfResult<SizeOrIndex> {
         let u29 = self.read_u29()? as usize;
         let is_index = (u29 & 0b01) == 0;
@@ -107,16 +111,16 @@ where
             Ok(SizeOrIndex::Size(value))
         }
     }
+
     fn read_bytes(&mut self, len: usize) -> AmfResult<Vec<u8>> {
-        let mut buf = vec![0; len];
-        self.inner.read_exact(&mut buf)?;
-        Ok(buf)
+        Ok(self.inner.read_vec(len)?)
     }
+
     fn read_utf8(&mut self, len: usize) -> AmfResult<String> {
         let buf = self.read_bytes(len)?;
-        let str = String::from_utf8(buf)?;
-        Ok(str)
+        Ok(String::from_utf8(buf)?)
     }
+
     fn read_and_record_utf8(&mut self) -> AmfResult<String> {
         match self.read_size_or_index()? {
             SizeOrIndex::Index(index) => {
@@ -136,6 +140,7 @@ where
             }
         }
     }
+
     fn read_and_record_object<F>(&mut self, f: F) -> AmfResult<Value>
     where
         F: FnOnce(&mut Self, usize) -> AmfResult<Value>,
@@ -185,7 +190,7 @@ where
         let fields = (0..field_num)
             .map(|_| self.read_and_record_utf8())
             .collect::<AmfResult<_>>()?;
-        let result = Amf3Trait {
+        Ok(Amf3Trait {
             class_name: if class_name.is_empty() {
                 None
             } else {
@@ -193,9 +198,7 @@ where
             },
             is_dynamic,
             fields,
-        };
-
-        Ok(result)
+        })
     }
 
     fn read_and_record_trait(&mut self, size: usize) -> AmfResult<Amf3Trait> {
@@ -213,20 +216,24 @@ where
         };
         Ok(Value::Integer(result))
     }
+
     pub fn read_double(&mut self) -> AmfResult<Value> {
-        let result = self.inner.read_f64::<BigEndian>()?;
+        let result = self.inner.read_f64_be()?;
         Ok(Value::Double(result))
     }
+
     pub fn read_string(&mut self) -> AmfResult<Value> {
         let str = self.read_and_record_utf8()?;
         Ok(Value::String(str))
     }
+
     pub fn read_xml_document(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, size| this.read_utf8(size).map(Value::XMLDocument))
     }
+
     pub fn read_date(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, _| {
-            let millis_timestamp = this.inner.read_f64::<BigEndian>()?;
+            let millis_timestamp = this.inner.read_f64_be()?;
             if !(millis_timestamp.is_finite() && millis_timestamp.is_sign_positive()) {
                 Err(AmfError::InvalidDate {
                     milliseconds: millis_timestamp,
@@ -238,6 +245,7 @@ where
             }
         })
     }
+
     fn read_pairs(&mut self) -> AmfResult<Vec<(String, Value)>> {
         let mut result = Vec::new();
         loop {
@@ -249,6 +257,7 @@ where
             result.push((key, value));
         }
     }
+
     pub fn read_array(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, size| {
             let assoc_entries = this.read_pairs()?;
@@ -259,6 +268,7 @@ where
             })
         })
     }
+
     pub fn read_object(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, size| {
             let amf3_trait = this.read_and_record_trait(size)?;
@@ -280,39 +290,45 @@ where
             })
         })
     }
+
     pub fn read_xml(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, len| this.read_utf8(len).map(Value::XML))
     }
+
     pub fn read_byte_array(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, len| this.read_bytes(len).map(Value::ByteArray))
     }
+
     pub fn read_i32_vector(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, count| {
             let is_fixed = this.inner.read_u8()? != 0;
             let entries = (0..count)
-                .map(|_| this.inner.read_i32::<BigEndian>())
+                .map(|_| this.inner.read_i32_be())
                 .collect::<Result<_, _>>()?;
             Ok(Value::I32Vector { is_fixed, entries })
         })
     }
+
     pub fn read_u32_vector(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, count| {
             let is_fixed = this.inner.read_u8()? != 0;
             let entries = (0..count)
-                .map(|_| this.inner.read_u32::<BigEndian>())
+                .map(|_| this.inner.read_u32_be())
                 .collect::<Result<_, _>>()?;
             Ok(Value::U32Vector { is_fixed, entries })
         })
     }
+
     pub fn read_double_vector(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, count| {
             let is_fixed = this.inner.read_u8()? != 0;
             let entries = (0..count)
-                .map(|_| this.inner.read_f64::<BigEndian>())
+                .map(|_| this.inner.read_f64_be())
                 .collect::<Result<_, _>>()?;
             Ok(Value::DoubleVector { is_fixed, entries })
         })
     }
+
     pub fn read_object_vector(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, count| {
             let is_fixed = this.inner.read_u8()? != 0;
@@ -329,6 +345,7 @@ where
             })
         })
     }
+
     pub fn read_dictionary(&mut self) -> AmfResult<Value> {
         self.read_and_record_object(|this, count| {
             let is_weak = this.inner.read_u8()? == 1;
@@ -344,9 +361,10 @@ where
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for Value {
+impl WireDecode for Value {
     type Error = AmfError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Reader::new(reader).read()
     }
 }

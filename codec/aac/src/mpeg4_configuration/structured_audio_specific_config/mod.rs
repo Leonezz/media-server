@@ -1,21 +1,21 @@
-use bitstream_io::{BitRead, BitWrite};
 use midi_file::MidiFile;
 use num::{ToPrimitive, Unsigned};
 use orch_file::OrchFile;
 use sample::Sample;
 use sbf::Sbf;
 use score_file::ScoreFile;
-use utils::traits::{dynamic_sized_packet::DynamicSizedBitsPacket, reader::BitwiseReadFrom, writer::BitwiseWriteTo};
+use wire_codec::{BitDecode, BitEncode, BitRead, BitWrite};
 
 use crate::errors::AACCodecError;
 
 pub mod midi_file;
 pub mod orch_file;
+pub mod reader;
 pub mod sample;
 pub mod sbf;
 pub mod score_file;
-pub mod reader;
 pub mod writer;
+
 /// @see: 5.5.2 Bitstream syntax
 #[derive(Debug, Clone)]
 pub struct StructuredAudioSpecificConfig {
@@ -51,18 +51,35 @@ pub struct DataWithLength<L: Unsigned, T> {
     pub data: Vec<T>,
 }
 
-pub fn read_data_with_length<L: Unsigned + ToPrimitive + Copy, R: BitRead, T: BitwiseReadFrom<R, Error = AACCodecError>>(length: L, reader: &mut R) -> Result<DataWithLength<L, T>, AACCodecError> {
-    let mut data = vec![];
-    for _ in 0..length.to_usize().unwrap() {
-        data.push(T::read_from(reader)?);
+pub fn read_data_with_length<
+    L: Unsigned + ToPrimitive + Copy,
+    R: BitRead + ?Sized,
+    T: BitDecode<Error = AACCodecError>,
+>(
+    length: L,
+    reader: &mut R,
+) -> Result<DataWithLength<L, T>, AACCodecError> {
+    let count = length.to_usize().unwrap_or(0);
+    let mut data = Vec::with_capacity(count);
+    for _ in 0..count {
+        data.push(T::decode_bits(reader)?);
     }
     Ok(DataWithLength { length, data })
 }
 
-pub fn write_data_with_length<L: Unsigned + ToPrimitive + Copy, W: BitWrite, T: BitwiseWriteTo<W, Error = AACCodecError>>(data: &DataWithLength<L, T>, length: L, writer: &mut W) -> Result<(), AACCodecError> {
-    assert!(length.to_usize().unwrap() > 0_usize);
-    writer.write_var(length.to_u32().unwrap(), data.length.to_u64().unwrap())?;
-    data.data.iter().try_for_each(|item| item.write_to(writer))?;
+pub fn write_data_with_length<
+    L: Unsigned + ToPrimitive + Copy,
+    W: BitWrite + ?Sized,
+    T: BitEncode<Error = AACCodecError>,
+>(
+    data: &DataWithLength<L, T>,
+    bit_width: u32,
+    writer: &mut W,
+) -> Result<(), AACCodecError> {
+    writer.write_bits(bit_width, data.length.to_u64().unwrap_or(0))?;
+    for item in &data.data {
+        item.encode_bits(writer)?;
+    }
     Ok(())
 }
 
@@ -70,55 +87,8 @@ pub type Symbol = u16;
 
 #[derive(Debug, Clone)]
 pub struct SymbolName {
-  pub length: u8, // 4 bits
-  pub name: Vec<u8>, // u8 name[length]
-}
-
-impl DynamicSizedBitsPacket for SymbolName {
-    fn get_packet_bits_count(&self) -> usize {
-        4 + // length
-        self.name.len() * 8
-    }
+    pub length: u8,    // 4 bits
+    pub name: Vec<u8>, // u8 name[length]
 }
 
 pub type SymbolTable = DataWithLength<u16, SymbolName>;
-
-impl DynamicSizedBitsPacket for StructuredAudioSpecificConfigChunk {
-    fn get_packet_bits_count(&self) -> usize {
-        match self {
-            Self::Orc(orch_file) => orch_file.get_packet_bits_count(),
-            Self::Score(score_file) => {
-                20 + // num_lines
-                score_file.data.iter().fold(0, |prev, item| prev + item.get_packet_bits_count())
-            },
-            Self::SMF(midi_file) => {
-                32 + // length
-                midi_file.data.len() * 8
-            }
-            Self::Samp(sample) => sample.get_packet_bits_count(),
-            Self::SampleBank(sbf) => {
-                32 + // length
-                sbf.data.len() * 8
-            }
-            Self::Sym(symbol_table) => {
-                16 + // length
-                symbol_table.data.iter().fold(0, |prev, item| prev + item.get_packet_bits_count())
-            }
-        }
-    }
-}
-
-impl DynamicSizedBitsPacket for StructuredAudioSpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        self.chunks.iter().fold(
-            0,
-            |prev, item| {
-                prev +
-                item.get_packet_bits_count() + 
-                3 +// chunk_type
-                1
-            }, // more_data
-        )
-    }
-}
-

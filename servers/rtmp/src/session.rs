@@ -38,12 +38,7 @@ use server_utils::{
     stream_properities::StreamProperties,
 };
 use std::{
-    backtrace::Backtrace,
-    collections::HashMap,
-    io::{self, Cursor, Read},
-    net::SocketAddr,
-    sync::Arc,
-    time::SystemTime,
+    backtrace::Backtrace, collections::HashMap, io, net::SocketAddr, sync::Arc, time::SystemTime,
 };
 use stream_center::{
     events::SubscribeResponse,
@@ -58,16 +53,11 @@ use tokio::{
         mpsc::{self},
     },
 };
-use tokio_util::{
-    bytes::{Buf, Bytes},
-    either::Either,
-};
+use tokio_util::{bytes::Bytes, either::Either};
 use url::Url;
-use utils::{
-    system::time::get_timestamp_ns,
-    traits::reader::{ReadFrom, ReadRemainingFrom},
-};
+use utils::system::time::get_timestamp_ns;
 use uuid::Uuid;
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
 
 #[derive(Debug)]
 pub struct RtmpSession {
@@ -565,8 +555,7 @@ impl RtmpSession {
         };
         let mut result = vec![];
         for (tag_header, payload) in flv_tags {
-            let flv_tag_body =
-                FLVTagBodyWithFilter::read_remaining_from(&tag_header, &mut payload.reader())?;
+            let flv_tag_body = FLVTagBodyWithFilter::decode_with_from_bytes(payload, &tag_header)?;
             let flv_tag = FLVTag {
                 tag_header,
                 body_with_filter: flv_tag_body,
@@ -608,15 +597,16 @@ impl RtmpSession {
         header: &ChunkMessageCommonHeader,
         payload: &Bytes,
     ) -> RtmpServerResult<Vec<MediaFrame>> {
-        let mut cursor = Cursor::new(payload);
+        let mut reader = ByteReader::from_bytes(payload.clone());
         let mut timestamp_delta_nano = None;
         let mut result = vec![];
-        while cursor.has_remaining() {
-            let flv_tag_header = FLVTagHeader::read_from(cursor.by_ref())?;
-            let mut body_bytes = vec![0; flv_tag_header.data_size.to_usize().unwrap()];
-            cursor.read_exact(&mut body_bytes)?;
+        while reader.has_remaining() {
+            let flv_tag_header = FLVTagHeader::decode(&mut reader)?;
+            let body_bytes = reader.read_bytes(flv_tag_header.data_size as usize)?;
             // skip prev tag size
-            cursor.advance(4);
+            reader
+                .advance(4)
+                .map_err(flv_formats::errors::FLVError::from)?;
             if timestamp_delta_nano.is_none() {
                 timestamp_delta_nano = Some(
                     header
@@ -639,13 +629,13 @@ impl RtmpSession {
 
             let rtmp_message = match flv_tag_header.tag_type {
                 FLVTagType::Audio => RtmpUserMessageBody::Audio {
-                    payload: body_bytes.into(),
+                    payload: body_bytes,
                 },
                 FLVTagType::Video => RtmpUserMessageBody::Video {
-                    payload: body_bytes.into(),
+                    payload: body_bytes,
                 },
                 FLVTagType::Script => RtmpUserMessageBody::MetaData {
-                    payload: body_bytes.into(),
+                    payload: body_bytes,
                 },
             };
 

@@ -23,3 +23,4 @@ observability = { workspace = true }
 rtp-formats = { workspace = true }
 unified-io = { workspace = true }
 utils = { workspace = true }
+wire-codec = { workspace = true }

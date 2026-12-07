@@ -1,6 +1,7 @@
 use base64::Engine;
 use codec_common::video::H264VideoConfig;
 use codec_h264::nalu::NalUnit;
+use wire_codec::WireEncode;
 
 use crate::codec::h264::paramters::{
     packetization_mode::PacketizationMode,
@@ -26,7 +27,7 @@ impl RtpH264FmtpBuilder {
         }
 
         let nalu: NalUnit = (&sps).into();
-        let bytes = utils::bytes::writable_to_bytes(&nalu).unwrap();
+        let bytes = nalu.encode_to_bytes().unwrap();
         let base64_str = base64::prelude::BASE64_STANDARD.encode(bytes);
         self.0
             .sprop_parameter_sets
@@ -50,7 +51,7 @@ impl RtpH264FmtpBuilder {
         }
 
         let nalu: NalUnit = (&pps).into();
-        let bytes = utils::bytes::writable_to_bytes(&nalu).unwrap();
+        let bytes = nalu.encode_to_bytes().unwrap();
         let base64_str = base64::prelude::BASE64_STANDARD.encode(bytes);
         self.0
             .sprop_parameter_sets

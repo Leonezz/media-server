@@ -22,7 +22,6 @@ use tokio::sync::{
     mpsc::{self, error::TryRecvError},
 };
 use unified_io::{UnifiedIO, UnifiyStreamed};
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 pub enum RtpSessionCommand {
     Stop,
@@ -188,7 +187,7 @@ impl RtpSession {
                         return Err(RtpSessionError::RtpPacketChannelDisconnected);
                     }
                     Some(packet) => {
-                        bytes_rate.add(packet.get_packet_bytes_count() as u64);
+                        bytes_rate.add(packet.encoded_len() as u64);
                         rtcp_context
                             .write()
                             .await
@@ -200,7 +199,7 @@ impl RtpSession {
         } else if let Some(rtp_tx) = rtp_tx {
             loop {
                 let packet = Self::receive_rtp(&mut io).await?;
-                bytes_rate.add(packet.get_packet_bytes_count() as u64);
+                bytes_rate.add(packet.encoded_len() as u64);
                 rtcp_context
                     .write()
                     .await

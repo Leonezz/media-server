@@ -1,8 +1,7 @@
 use core::time;
-use std::{io, vec};
 
-use byteorder::{BigEndian, ReadBytesExt};
-use utils::traits::reader::ReadFrom;
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecode};
 
 use crate::errors::{AmfError, AmfResult};
 
@@ -14,31 +13,27 @@ struct Amf0Referenceable {
 }
 
 #[derive(Debug)]
-pub struct Reader<R> {
-    inner: R,
+pub struct Reader<'a, B> {
+    inner: &'a mut ByteReader<B>,
     referenceable: Amf0Referenceable,
 }
-impl<R> Reader<R> {
-    /// Unwraps this `Decoder`, returning the underlying reader.
-    pub fn into_inner(self) -> R {
+
+impl<'a, B> Reader<'a, B> {
+    pub fn into_inner(self) -> &'a mut ByteReader<B> {
         self.inner
     }
 
-    /// Get the reference to the underlying reader.
-    pub fn inner(&self) -> &R {
-        &self.inner
+    pub fn inner(&self) -> &ByteReader<B> {
+        self.inner
     }
 
-    /// Get the mutable reference to the underlying reader.
-    pub fn inner_mut(&mut self) -> &mut R {
-        &mut self.inner
+    pub fn inner_mut(&mut self) -> &mut ByteReader<B> {
+        self.inner
     }
 }
-impl<R> Reader<R>
-where
-    R: io::Read,
-{
-    pub fn new(inner: R) -> Self {
+
+impl<'a, B: Buf + Clone> Reader<'a, B> {
+    pub fn new(inner: &'a mut ByteReader<B>) -> Self {
         Self {
             inner,
             referenceable: Amf0Referenceable {
@@ -46,6 +41,7 @@ where
             },
         }
     }
+
     pub fn read(&mut self) -> AmfResult<Value> {
         let marker = self.inner.read_u8()?;
 
@@ -74,38 +70,44 @@ where
 
     pub fn read_all(&mut self) -> AmfResult<Vec<Value>> {
         let mut result = Vec::new();
-        while let Ok(value) = self.read() {
+        while self.inner.has_remaining() {
+            let Ok(value) = self.read() else {
+                break;
+            };
             result.push(value);
         }
         Ok(result)
     }
 
     pub fn read_number(&mut self) -> AmfResult<Value> {
-        let number = self.inner.read_f64::<BigEndian>()?;
+        let number = self.inner.read_f64_be()?;
         Ok(Value::Number(number))
     }
+
     pub fn read_boolean(&mut self) -> AmfResult<Value> {
         let bool = self.inner.read_u8()?;
         Ok(Value::Boolean(bool != 0))
     }
+
     fn read_utf8_inner(&mut self, len: usize) -> AmfResult<String> {
-        let mut buffer = vec![0; len];
-        self.inner.read_exact(&mut buffer)?;
-        let result = String::from_utf8(buffer)?;
-        Ok(result)
+        let buffer = self.inner.read_vec(len)?;
+        Ok(String::from_utf8(buffer)?)
     }
+
     pub fn read_string(&mut self) -> AmfResult<Value> {
-        let len = self.inner.read_u16::<BigEndian>()?;
+        let len = self.inner.read_u16_be()?;
         self.read_utf8_inner(len as usize).map(Value::String)
     }
+
     pub fn read_long_string(&mut self) -> AmfResult<Value> {
-        let len = self.inner.read_u32::<BigEndian>()?;
+        let len = self.inner.read_u32_be()?;
         self.read_utf8_inner(len as usize).map(Value::String)
     }
+
     fn read_key_value_pairs_inner(&mut self) -> AmfResult<Vec<(String, Value)>> {
         let mut result: Vec<(String, Value)> = Vec::new();
         loop {
-            let len: u16 = self.inner.read_u16::<BigEndian>()?;
+            let len: u16 = self.inner.read_u16_be()?;
             let key = self.read_utf8_inner(len as usize)?;
             let value = self.read()?;
             if matches!(value, Value::ObjectEnd) {
@@ -115,6 +117,7 @@ where
         }
         Ok(result)
     }
+
     pub fn read_anonymous_object(&mut self) -> AmfResult<Value> {
         self.read_and_record_referenceable_inner(|this| {
             let pairs = this.read_key_value_pairs_inner()?;
@@ -124,8 +127,9 @@ where
             })
         })
     }
+
     pub fn read_reference(&mut self) -> AmfResult<Value> {
-        let index = self.inner.read_u16::<BigEndian>()? as usize;
+        let index = self.inner.read_u16_be()? as usize;
         self.referenceable
             .objects
             .get(index)
@@ -135,29 +139,31 @@ where
                 _ => Ok(v.clone()),
             })
     }
+
     pub fn read_ecma_array(&mut self) -> AmfResult<Value> {
         self.read_and_record_referenceable_inner(|this| {
-            // TODO - is this completely useless?
-            let _len = this.inner.read_u32::<BigEndian>()? as usize;
+            let _len = this.inner.read_u32_be()? as usize;
             let pairs = this.read_key_value_pairs_inner()?;
             Ok(Value::ECMAArray(pairs))
         })
     }
+
     pub fn read_strict_array(&mut self) -> AmfResult<Value> {
         self.read_and_record_referenceable_inner(|this| {
-            let len = this.inner.read_u32::<BigEndian>()? as usize;
+            let len = this.inner.read_u32_be()? as usize;
             let values = (0..len).map(|_| this.read()).collect::<AmfResult<_>>()?;
             Ok(Value::StrictArray(values))
         })
     }
+
     pub fn read_date(&mut self) -> AmfResult<Value> {
-        let timestamp = self.inner.read_f64::<BigEndian>()?;
+        let timestamp = self.inner.read_f64_be()?;
         if !(timestamp.is_finite() && timestamp.is_sign_positive()) {
             return Err(AmfError::InvalidDate {
                 milliseconds: timestamp,
             });
         }
-        let time_zone = self.inner.read_i16::<BigEndian>()?;
+        let time_zone = self.inner.read_i16_be()?;
         if time_zone != 0x0000 {
             return Err(AmfError::UnexpectedTimeZone { offset: time_zone });
         }
@@ -166,13 +172,15 @@ where
             millis_timestamp: time::Duration::from_millis(timestamp as u64),
         })
     }
+
     pub fn read_xml_document(&mut self) -> AmfResult<Value> {
-        let len = self.inner.read_u32::<BigEndian>()?;
+        let len = self.inner.read_u32_be()?;
         self.read_utf8_inner(len as usize).map(Value::XMLDocument)
     }
+
     pub fn read_typed_object(&mut self) -> AmfResult<Value> {
         self.read_and_record_referenceable_inner(|this| {
-            let name_len = this.inner.read_u16::<BigEndian>()?;
+            let name_len = this.inner.read_u16_be()?;
             let name = this.read_utf8_inner(name_len as usize)?;
             let pairs = this.read_key_value_pairs_inner()?;
             Ok(Value::Object {
@@ -181,10 +189,12 @@ where
             })
         })
     }
+
     pub fn read_avm_plus(&mut self) -> AmfResult<Value> {
-        let result = amf3::Reader::new(&mut self.inner).read()?;
+        let result = amf3::Reader::new(self.inner).read()?;
         Ok(Value::AVMPlus(result))
     }
+
     fn read_and_record_referenceable_inner<F>(&mut self, f: F) -> AmfResult<Value>
     where
         F: FnOnce(&mut Self) -> AmfResult<Value>,
@@ -197,17 +207,19 @@ where
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for Value {
+impl WireDecode for Value {
     type Error = AmfError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Reader::new(reader).read()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::{f64, time};
-    use std::io;
+    use core::time;
+
+    use wire_codec::{ByteReader, WireCodecError};
 
     use crate::{
         amf0::{Value, amf0_marker},
@@ -216,20 +228,22 @@ mod tests {
     };
 
     use super::Reader;
+
     macro_rules! decode {
         ($file:expr) => {{
             let data = include_bytes!($file);
-            Reader::new(&mut &data[..]).read()
+            let mut br = ByteReader::from_slice(&data[..]);
+            Reader::new(&mut br).read()
         }};
     }
 
     macro_rules! assert_eof {
         ($file:expr) => {
             let err = decode!($file).unwrap_err();
-            match err {
-                AmfError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
-                _ => assert!(false),
-            }
+            assert!(
+                matches!(err, AmfError::Wire(WireCodecError::UnexpectedEof { .. })),
+                "expected UnexpectedEof, got {err:?}"
+            );
         };
     }
     #[test]

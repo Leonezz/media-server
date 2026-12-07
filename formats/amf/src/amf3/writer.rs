@@ -1,18 +1,15 @@
 use core::time;
-use std::io;
+
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::errors::{AmfError, AmfResult};
-use byteorder::{BigEndian, WriteBytesExt};
-use utils::traits::writer::WriteTo;
 
-use super::{
-    Value,
-    amf3_marker::{self},
-};
+use super::{Value, amf3_marker};
 
-impl<W: io::Write> WriteTo<W> for Value {
+impl WireEncode for Value {
     type Error = AmfError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
             Value::Undefined => Self::write_undefined(writer),
             Value::Null => Self::write_null(writer),
@@ -61,53 +58,53 @@ impl<W: io::Write> WriteTo<W> for Value {
 }
 
 impl Value {
-    pub fn write_undefined<W: io::Write>(writer: &mut W) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::UNDEFINED)?;
+    pub fn write_undefined(writer: &mut ByteWriter<'_>) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::UNDEFINED);
         Ok(())
     }
 
-    pub fn write_null<W: io::Write>(writer: &mut W) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::NULL)?;
+    pub fn write_null(writer: &mut ByteWriter<'_>) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::NULL);
         Ok(())
     }
 
-    pub fn write_false<W: io::Write>(writer: &mut W) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::FALSE)?;
+    pub fn write_false(writer: &mut ByteWriter<'_>) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::FALSE);
         Ok(())
     }
 
-    pub fn write_true<W: io::Write>(writer: &mut W) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::TRUE)?;
+    pub fn write_true(writer: &mut ByteWriter<'_>) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::TRUE);
         Ok(())
     }
 
-    fn write_u29_inner<W: io::Write>(writer: &mut W, u29: u32) -> AmfResult<()> {
+    fn write_u29_inner(writer: &mut ByteWriter<'_>, u29: u32) -> AmfResult<()> {
         match u29 {
             i if i < 0x80 => {
-                writer.write_u8(i as u8)?;
+                writer.write_u8(i as u8);
             }
             i if i < 0x4000 => {
-                writer.write_u8(((u29 >> 7) | 0b1000_0000) as u8)?;
-                writer.write_u8((u29 & 0b0111_1111) as u8)?;
+                writer.write_u8(((u29 >> 7) | 0b1000_0000) as u8);
+                writer.write_u8((u29 & 0b0111_1111) as u8);
             }
             i if i < 0x20_0000 => {
-                writer.write_u8(((u29 >> 14) | 0b1000_0000) as u8)?;
-                writer.write_u8(((u29 >> 7) | 0b1000_0000) as u8)?;
-                writer.write_u8((u29 & 0b0111_1111) as u8)?;
+                writer.write_u8(((u29 >> 14) | 0b1000_0000) as u8);
+                writer.write_u8(((u29 >> 7) | 0b1000_0000) as u8);
+                writer.write_u8((u29 & 0b0111_1111) as u8);
             }
             i if i < 0x4000_0000 => {
-                writer.write_u8(((u29 >> 22) | 0b1000_0000) as u8)?;
-                writer.write_u8(((u29 >> 15) | 0b1000_0000) as u8)?;
-                writer.write_u8(((u29 >> 8) | 0b1000_0000) as u8)?;
-                writer.write_u8((u29 & 0b1111_1111) as u8)?;
+                writer.write_u8(((u29 >> 22) | 0b1000_0000) as u8);
+                writer.write_u8(((u29 >> 15) | 0b1000_0000) as u8);
+                writer.write_u8(((u29 >> 8) | 0b1000_0000) as u8);
+                writer.write_u8((u29 & 0b1111_1111) as u8);
             }
             _ => return Err(AmfError::U29OutOfRange { value: u29 }),
         }
         Ok(())
     }
 
-    pub fn write_integer<W: io::Write>(writer: &mut W, value: i32) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::INTEGER)?;
+    pub fn write_integer(writer: &mut ByteWriter<'_>, value: i32) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::INTEGER);
         let u29 = if value >= 0 {
             value as u32
         } else {
@@ -117,13 +114,13 @@ impl Value {
         Ok(())
     }
 
-    pub fn write_double<W: io::Write>(writer: &mut W, value: f64) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::DOUBLE)?;
-        writer.write_f64::<BigEndian>(value)?;
+    pub fn write_double(writer: &mut ByteWriter<'_>, value: f64) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::DOUBLE);
+        writer.write_f64_be(value);
         Ok(())
     }
 
-    fn write_size_inner<W: io::Write>(writer: &mut W, size: usize) -> AmfResult<()> {
+    fn write_size_inner(writer: &mut ByteWriter<'_>, size: usize) -> AmfResult<()> {
         if size >= (1 << 28) {
             return Err(AmfError::SizeOutOfRange { value: size });
         }
@@ -131,56 +128,58 @@ impl Value {
         Self::write_u29_inner(writer, ((size << 1) | not_reference_bit) as u32)?;
         Ok(())
     }
-    fn write_utf8_inner<W: io::Write>(writer: &mut W, value: &str) -> AmfResult<()> {
+
+    fn write_utf8_inner(writer: &mut ByteWriter<'_>, value: &str) -> AmfResult<()> {
         Self::write_size_inner(writer, value.len())?;
-        writer.write_all(value.as_bytes())?;
+        writer.write_slice(value.as_bytes());
         Ok(())
     }
-    pub fn write_string<W: io::Write>(writer: &mut W, value: &str) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::STRING)?;
+
+    pub fn write_string(writer: &mut ByteWriter<'_>, value: &str) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::STRING);
         Self::write_utf8_inner(writer, value)?;
         Ok(())
     }
-    pub fn write_xml_document<W: io::Write>(writer: &mut W, xml_doc: &str) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::XML_DOCUMENT)?;
+
+    pub fn write_xml_document(writer: &mut ByteWriter<'_>, xml_doc: &str) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::XML_DOCUMENT);
         Self::write_utf8_inner(writer, xml_doc)?;
         Ok(())
     }
 
-    pub fn write_date<W: io::Write>(
-        writer: &mut W,
+    pub fn write_date(
+        writer: &mut ByteWriter<'_>,
         millis_timestamp: time::Duration,
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::DATE)?;
+        writer.write_u8(amf3_marker::DATE);
         Self::write_size_inner(writer, 0)?;
-        writer.write_f64::<BigEndian>(millis_timestamp.as_millis() as f64)?;
+        writer.write_f64_be(millis_timestamp.as_millis() as f64);
         Ok(())
     }
 
-    fn write_pairs_inner<W: io::Write>(writer: &mut W, pairs: &[(String, Value)]) -> AmfResult<()> {
+    fn write_pairs_inner(writer: &mut ByteWriter<'_>, pairs: &[(String, Value)]) -> AmfResult<()> {
         for (key, value) in pairs {
             Self::write_utf8_inner(writer, key)?;
-            value.write_to(writer)?;
+            value.encode(writer)?;
         }
         Self::write_utf8_inner(writer, "")?;
         Ok(())
     }
-    pub fn write_array<W: io::Write>(
-        writer: &mut W,
+
+    pub fn write_array(
+        writer: &mut ByteWriter<'_>,
         assoc: &[(String, Value)],
         dense: &[Value],
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::ARRAY)?;
+        writer.write_u8(amf3_marker::ARRAY);
         Self::write_size_inner(writer, dense.len())?;
         Self::write_pairs_inner(writer, assoc)?;
-        dense
-            .iter()
-            .try_for_each(|value| value.write_to(writer))?;
+        dense.iter().try_for_each(|value| value.encode(writer))?;
         Ok(())
     }
 
-    fn write_trait_inner<W: io::Write>(
-        writer: &mut W,
+    fn write_trait_inner(
+        writer: &mut ByteWriter<'_>,
         class_name: &Option<String>,
         entries: &[(String, Value)],
         sealed_count: usize,
@@ -205,18 +204,18 @@ impl Value {
         Ok(())
     }
 
-    pub fn write_object<W: io::Write>(
-        writer: &mut W,
+    pub fn write_object(
+        writer: &mut ByteWriter<'_>,
         class_name: &Option<String>,
         sealed_count: usize,
         entries: &[(String, Value)],
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::OBJECT)?;
+        writer.write_u8(amf3_marker::OBJECT);
         Self::write_trait_inner(writer, class_name, entries, sealed_count)?;
         entries
             .iter()
             .take(sealed_count)
-            .try_for_each(|(_, value)| value.write_to(writer))?;
+            .try_for_each(|(_, value)| value.encode(writer))?;
 
         if entries.len() > sealed_count {
             Self::write_pairs_inner(writer, &entries[sealed_count..])?;
@@ -224,94 +223,86 @@ impl Value {
         Ok(())
     }
 
-    pub fn write_xml<W: io::Write>(writer: &mut W, xml: &str) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::XML)?;
+    pub fn write_xml(writer: &mut ByteWriter<'_>, xml: &str) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::XML);
         Self::write_utf8_inner(writer, xml)?;
         Ok(())
     }
 
-    pub fn write_byte_array<W: io::Write>(writer: &mut W, bytes: &[u8]) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::BYTE_ARRAY)?;
+    pub fn write_byte_array(writer: &mut ByteWriter<'_>, bytes: &[u8]) -> AmfResult<()> {
+        writer.write_u8(amf3_marker::BYTE_ARRAY);
         Self::write_size_inner(writer, bytes.len())?;
-        writer.write_all(bytes)?;
+        writer.write_slice(bytes);
         Ok(())
     }
 
-    pub fn write_i32_vector<W: io::Write>(
-        writer: &mut W,
+    pub fn write_i32_vector(
+        writer: &mut ByteWriter<'_>,
         is_fixed: bool,
         value: &[i32],
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::VECTOR_INT)?;
+        writer.write_u8(amf3_marker::VECTOR_INT);
         Self::write_size_inner(writer, value.len())?;
-        writer.write_u8(is_fixed as u8)?;
-        value
-            .iter()
-            .try_for_each(|v| writer.write_i32::<BigEndian>(*v))?;
-
+        writer.write_u8(is_fixed as u8);
+        for v in value {
+            writer.write_i32_be(*v);
+        }
         Ok(())
     }
 
-    pub fn write_u32_vector<W: io::Write>(
-        writer: &mut W,
+    pub fn write_u32_vector(
+        writer: &mut ByteWriter<'_>,
         is_fixed: bool,
         value: &[u32],
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::VECTOR_UINT)?;
+        writer.write_u8(amf3_marker::VECTOR_UINT);
         Self::write_size_inner(writer, value.len())?;
-        writer.write_u8(is_fixed as u8)?;
-        value
-            .iter()
-            .try_for_each(|v| writer.write_u32::<BigEndian>(*v))?;
-
+        writer.write_u8(is_fixed as u8);
+        for v in value {
+            writer.write_u32_be(*v);
+        }
         Ok(())
     }
 
-    pub fn write_double_vector<W: io::Write>(
-        writer: &mut W,
+    pub fn write_double_vector(
+        writer: &mut ByteWriter<'_>,
         is_fixed: bool,
         value: &[f64],
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::VECTOR_DOUBLE)?;
+        writer.write_u8(amf3_marker::VECTOR_DOUBLE);
         Self::write_size_inner(writer, value.len())?;
-        writer.write_u8(is_fixed as u8)?;
-        value
-            .iter()
-            .try_for_each(|v| writer.write_f64::<BigEndian>(*v))?;
-
+        writer.write_u8(is_fixed as u8);
+        for v in value {
+            writer.write_f64_be(*v);
+        }
         Ok(())
     }
 
-    pub fn write_object_vector<W: io::Write>(
-        writer: &mut W,
+    pub fn write_object_vector(
+        writer: &mut ByteWriter<'_>,
         class_name: &Option<String>,
         is_fixed: bool,
         value: &[Value],
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::VECTOR_OBJECT)?;
+        writer.write_u8(amf3_marker::VECTOR_OBJECT);
         Self::write_size_inner(writer, value.len())?;
-        writer.write_u8(is_fixed as u8)?;
+        writer.write_u8(is_fixed as u8);
         Self::write_utf8_inner(writer, class_name.as_ref().map_or("", |s| s))?;
-        value
-            .iter()
-            .try_for_each(|value| value.write_to(writer))?;
-
+        value.iter().try_for_each(|v| v.encode(writer))?;
         Ok(())
     }
 
-    pub fn write_dictionary<W: io::Write>(
-        writer: &mut W,
+    pub fn write_dictionary(
+        writer: &mut ByteWriter<'_>,
         is_weak: bool,
         entries: &[(Value, Value)],
     ) -> AmfResult<()> {
-        writer.write_u8(amf3_marker::DICTIONARY)?;
+        writer.write_u8(amf3_marker::DICTIONARY);
         Self::write_size_inner(writer, entries.len())?;
-        writer.write_u8(is_weak as u8)?;
-        entries.iter().try_for_each(|(key, value)| {
-            key.write_to(writer)
-                .and_then(|_| value.write_to(writer))
-        })?;
-
+        writer.write_u8(is_weak as u8);
+        entries
+            .iter()
+            .try_for_each(|(key, value)| key.encode(writer).and_then(|_| value.encode(writer)))?;
         Ok(())
     }
 }

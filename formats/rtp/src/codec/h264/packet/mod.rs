@@ -1,18 +1,16 @@
 pub mod packetizer;
 pub mod sequencer;
-use super::{RtpH264NalUnit, errors::RtpH264Error};
+
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+
 use crate::{
     header::RtpHeader,
     packet::RtpTrivialPacket,
     util::{RtpPacketTrait, RtpPaddedPacketTrait, padding::rtp_need_padding},
 };
-use std::io::{self};
-use tokio_util::bytes::{Buf, Bytes};
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    reader::{ReadFrom, ReadRemainingFrom},
-    writer::WriteTo,
-};
+
+use super::{RtpH264NalUnit, errors::RtpH264Error};
 
 #[derive(Debug)]
 pub struct RtpH264Packet {
@@ -20,21 +18,23 @@ pub struct RtpH264Packet {
     pub payload: RtpH264NalUnit,
 }
 
-impl DynamicSizedPacket for RtpH264Packet {
-    fn get_packet_bytes_count(&self) -> usize {
-        self.header.get_packet_bytes_count() + self.payload.get_packet_bytes_count()
+impl RtpH264Packet {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        self.header.encoded_len() + self.payload.encoded_len()
     }
 }
 
 impl RtpPaddedPacketTrait for RtpH264Packet {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        self.get_packet_bytes_count()
+    #[inline]
+    fn raw_encoded_len(&self) -> usize {
+        self.encoded_len()
     }
 }
 
 impl RtpPacketTrait for RtpH264Packet {
     fn get_header(&self) -> RtpHeader {
-        let raw_size = self.get_packet_bytes_count_without_padding();
+        let raw_size = self.raw_encoded_len();
         RtpHeader {
             version: 2,
             padding: rtp_need_padding(raw_size),
@@ -43,18 +43,23 @@ impl RtpPacketTrait for RtpH264Packet {
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for RtpH264Packet {
+impl WireDecode for RtpH264Packet {
     type Error = RtpH264Error;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let header = RtpHeader::read_from(reader)?;
-        Self::read_remaining_from(header, reader)
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let header = RtpHeader::decode(reader)?;
+        Self::decode_with(reader, header)
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<RtpHeader, R> for RtpH264Packet {
+impl WireDecodeWith<RtpHeader> for RtpH264Packet {
     type Error = RtpH264Error;
-    fn read_remaining_from(header: RtpHeader, reader: &mut R) -> Result<Self, Self::Error> {
-        let payload = RtpH264NalUnit::read_from(reader).inspect_err(|err| {
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtpHeader,
+    ) -> Result<Self, Self::Error> {
+        let payload = RtpH264NalUnit::decode(reader).inspect_err(|err| {
             tracing::error!(
                 "read rtp h264 failed, rtp_header: {:?}, err: {}",
                 header,
@@ -67,29 +72,35 @@ impl<R: io::Read> ReadRemainingFrom<RtpHeader, R> for RtpH264Packet {
 
 impl TryFrom<RtpTrivialPacket> for RtpH264Packet {
     type Error = RtpH264Error;
+
     fn try_from(value: RtpTrivialPacket) -> Result<Self, Self::Error> {
-        let result = Self::read_remaining_from(value.header, &mut value.payload.reader())?;
-        Ok(result)
+        Self::decode_with_from_bytes(value.payload, value.header)
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtpH264Packet {
+impl WireEncode for RtpH264Packet {
     type Error = RtpH264Error;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.header.write_to(writer.by_ref())?;
-        self.payload.write_to(writer.by_ref())?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.header.encode(writer)?;
+        self.payload.encode(writer)?;
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
 impl TryInto<RtpTrivialPacket> for RtpH264Packet {
     type Error = RtpH264Error;
+
     fn try_into(self) -> Result<RtpTrivialPacket, Self::Error> {
-        let mut payload = Vec::with_capacity(1500);
-        self.payload.write_to(&mut payload)?;
+        let payload = self.payload.encode_to_bytes()?;
         Ok(RtpTrivialPacket {
             header: self.header,
-            payload: Bytes::from_owner(payload),
+            payload,
         })
     }
 }

@@ -1,12 +1,15 @@
-use crate::dump::DumpTool;
 use std::{
     fmt::Debug,
     io::{self, Write},
 };
 
+use wire_codec::MsbBitWriter;
+
+use crate::dump::DumpTool;
+
 pub struct FileDump {
     file: std::fs::File,
-    writer: bitstream_io::BitWriter<Vec<u8>, bitstream_io::BigEndian>,
+    writer: MsbBitWriter,
     bytes_written: usize,
     name: String,
 }
@@ -33,8 +36,7 @@ impl FileDump {
             )?;
         }
         let file = std::fs::File::create(name)?;
-        let buffer = Vec::with_capacity(1024);
-        let writer = bitstream_io::BitWriter::endian(buffer, bitstream_io::BigEndian);
+        let writer = MsbBitWriter::with_capacity(1024);
         Ok(Self {
             file,
             name: name.to_string(),
@@ -45,7 +47,7 @@ impl FileDump {
 }
 
 impl DumpTool for FileDump {
-    fn bit_writer(&mut self) -> &mut bitstream_io::BitWriter<Vec<u8>, bitstream_io::BigEndian> {
+    fn bit_writer(&mut self) -> &mut MsbBitWriter {
         &mut self.writer
     }
 
@@ -54,14 +56,11 @@ impl DumpTool for FileDump {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let buffer = self
-            .writer
-            .writer()
-            .expect("bit writer is not byte aligned");
+        let writer = std::mem::take(&mut self.writer);
+        let buffer = writer.into_vec();
         self.bytes_written += buffer.len();
-        self.file.write_all(buffer)?;
+        self.file.write_all(&buffer)?;
         self.file.flush()?;
-        self.writer = bitstream_io::BitWriter::endian(Vec::new(), bitstream_io::BigEndian);
         Ok(())
     }
 

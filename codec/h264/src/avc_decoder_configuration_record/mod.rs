@@ -1,6 +1,4 @@
 use num::ToPrimitive;
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
-use wire_codec::WireEncode;
 
 use crate::{
     nalu::NalUnit,
@@ -165,18 +163,6 @@ impl From<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
             }],
             sps_ext_related,
         }
-    }
-}
-
-impl DynamicSizedPacket for SpsExtRelated {
-    fn get_packet_bytes_count(&self) -> usize {
-        self.encode_to_bytes().map_or(0, |b| b.len())
-    }
-}
-
-impl DynamicSizedPacket for AvcDecoderConfigurationRecord {
-    fn get_packet_bytes_count(&self) -> usize {
-        self.encode_to_bytes().map_or(0, |b| b.len())
     }
 }
 

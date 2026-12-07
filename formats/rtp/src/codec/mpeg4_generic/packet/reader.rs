@@ -1,4 +1,6 @@
-use super::RtpMpeg4GenericPacket;
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecodeWith};
+
 use crate::{
     codec::mpeg4_generic::{
         access_unit::AccessUnitSection, au_header::AuHeaderSection, auxiliary::AuxiliaryData,
@@ -6,43 +8,41 @@ use crate::{
     },
     header::RtpHeader,
 };
-use std::io::{self, Read};
-use utils::traits::reader::ReadRemainingFrom;
 
-impl<R: io::Read> ReadRemainingFrom<(&RtpMpeg4Fmtp, &RtpHeader), R> for RtpMpeg4GenericPacket {
+use super::RtpMpeg4GenericPacket;
+
+impl WireDecodeWith<(&RtpMpeg4Fmtp, &RtpHeader)> for RtpMpeg4GenericPacket {
     type Error = RtpMpeg4Error;
-    fn read_remaining_from(
-        header: (&RtpMpeg4Fmtp, &RtpHeader),
-        reader: &mut R,
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        (param, rtp_header): (&RtpMpeg4Fmtp, &RtpHeader),
     ) -> Result<Self, Self::Error> {
-        let (param, rtp_header) = header;
         let au_header = if !param.guess_has_au_headers() {
             None
         } else {
-            Some(AuHeaderSection::read_remaining_from(param, reader)?)
+            Some(AuHeaderSection::decode_with(reader, param)?)
         };
         let auxiliary = if param.auxiliary_data_size_length.is_some() {
-            Some(AuxiliaryData::read_remaining_from(param, reader)?)
+            Some(AuxiliaryData::decode_with(reader, param)?)
         } else {
             None
         };
 
-        let mut bytes = vec![];
-        reader.read_to_end(&mut bytes)?;
         let in_fragment_mode = !rtp_header.marker;
+        let au_headers_slice = au_header
+            .as_ref()
+            .map(|item| item.au_headers.as_slice())
+            .unwrap_or(&[]);
 
-        let mut reader = io::Cursor::new(bytes);
-        let au_section = AccessUnitSection::read_remaining_from(
+        let au_section = AccessUnitSection::decode_with(
+            reader,
             (
-                au_header
-                    .as_ref()
-                    .map(|item| item.au_headers.as_ref())
-                    .unwrap_or(vec![].as_ref()),
+                au_headers_slice,
                 rtp_header.timestamp,
                 in_fragment_mode,
                 param,
             ),
-            reader.by_ref(),
         )?;
         Ok(Self {
             header: rtp_header.clone(),

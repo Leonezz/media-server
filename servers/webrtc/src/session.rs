@@ -52,11 +52,10 @@ use tokio::{
     time,
 };
 use tokio_util::bytes::Bytes;
-use utils::traits::{
-    buffer::GenericSequencer, dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo,
-};
+use utils::traits::buffer::GenericSequencer;
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::{rfc8122::SetupRole, rfc8840::TrickleIceSdpFrag};
+use wire_codec::WireEncode;
 
 use crate::{
     demux::{DemuxKind, demux_packet},
@@ -1557,14 +1556,9 @@ impl WebRtcSession {
                 self.mux_engine
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
                 self.mux_engine.set_track_codec(ssrc, pt, "H264");
-                let _ = self.mux_engine.on_incoming_packet(
-                    &{
-                        let mut b = Vec::with_capacity(pkt.get_packet_bytes_count());
-                        let _ = pkt.write_to(&mut b);
-                        b
-                    },
-                    SystemTime::now(),
-                );
+                if let Ok(b) = pkt.encode_to_bytes() {
+                    let _ = self.mux_engine.on_incoming_packet(&b, SystemTime::now());
+                }
             }
             if !self.initial_remb_sent {
                 self.initial_remb_sent = true;
@@ -2050,8 +2044,7 @@ impl WebRtcSession {
         if record_history {
             self.mux_engine.on_outgoing_rtp(pkt, SystemTime::now());
         }
-        let mut raw = Vec::with_capacity(pkt.get_packet_bytes_count());
-        pkt.write_to(&mut raw)?;
+        let raw = pkt.encode_to_bytes()?;
         let protected = if let Some(ref mut srtp) = self.srtp {
             srtp.outbound.protect_rtp(&raw)?
         } else {
@@ -2069,8 +2062,7 @@ impl WebRtcSession {
         if self.active_transport.is_none() {
             return Ok(());
         }
-        let mut raw = Vec::new();
-        compound.write_to(&mut raw)?;
+        let raw = compound.encode_to_bytes()?;
         let protected = if let Some(ref mut srtp) = self.srtp {
             srtp.outbound.protect_rtcp(&raw)?
         } else {

@@ -71,7 +71,7 @@
 ### 核心工程设计
 
 - **Sans-I/O 纯状态机协议栈**：核心复杂状态机（`IceAgent`、`StunEngine`、`TurnAllocationEngine`、`TurnClientEngine`、`MoqtSessionEngine`、`H3WebTransportServerSession`、`MoqIngestEngine` / `MoqEgressEngine`、`dimpl` DTLS 引擎、`quinn-proto` QUIC 引擎）均将协议逻辑、定时器推演与底层 Socket 读写彻底剥离，支持确定性单测、微秒级事件推进与高并发调度。
-- **统一异步传输抽象（`UnifiedIO`）**：通过 `Stream + Sink` 统一封装 TCP、UDP 与内存通道，配合 `ReadFrom` / `WriteTo` 二进制编解码特征及 `codec-bitstream` 位流读写器实现清晰的分层解析。
+- **统一异步传输与零拷贝编解码（`UnifiedIO` + `wire-codec`）**：通过 `Stream + Sink` 统一封装 TCP、UDP 与内存通道，配合 `WireDecode` / `WireEncode` / `WireFrame` 零拷贝单遍回填字节/位流契约（一份实现同时服务 UDP 数据报与 TCP 分片字节流）实现清晰的高性能分层解析。
 - **中心化协议无关媒体总线（`StreamCenter`）**：所有推流协议统一解封装为 `MediaFrame` 进入中枢，所有拉流协议按需通过 `flv-adapter`、`rtp-adapter`、`moq-adapter` 实时重封装，实现任意异构协议的一推多拉互通。
 - **零锁热路径可观测性（`ObservabilityHub`）**：媒体转发热路径仅执行 `Relaxed` 原子递增、环形速率桶与线程局部 `HdrHistogram` 采样；控制面按需拉取实体快照（`Introspectable`）、SSE 实时事件流、Prometheus 指标、OpenTelemetry 链路追踪与按需 `SIGPROF` CPU 火焰图。
 
@@ -120,7 +120,7 @@
 
 | 功能模块 | 所属 Crate | 核心能力描述 | 涉及标准与技术规范 |
 | :--- | :--- | :--- | :--- |
-| **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`codec-bitstream` | • Annex-B（`0x000001` / `0x00000001`）起始码切分、SIMD 加速 RBSP 防竞争字节（`0x000003`）扫描与脱壳加壳、无符号/有符号指数哥伦布编码（`ue(v)` / `se(v)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（AVCC 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of Network Abstraction Layer Unit Structured Video in ISO Base Media File Format*) |
+| **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`wire-codec` | • Annex-B（`0x000001` / `0x00000001`）起始码零拷贝切分、流式零分配 RBSP 防竞争字节（`0x000003`）位级读取（`RbspBitReader`）与加壳（`MsbBitWriter::into_ebsp_bytes`）、通用变长编码（`ue(v)` / `se(v)` / `te(v)` / `uvlc()` / `ns(n)` / `su(n)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（AVCC 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of Network Abstraction Layer Unit Structured Video in ISO Base Media File Format*) |
 | **AAC（MPEG-4 Audio）全规格配置解析** | `codec-aac`<br>`codec-common` | • 完整解析与序列化 `AudioSpecificConfig`，覆盖全部标准 Audio Object Types（AAC Main / LC / SSR / LTP、SBR / HE-AAC、PS / HE-AAC v2、ER-AAC-ELD 等）<br>• 子配置完备支持：`GASpecificConfig`、`ProgramConfigElement`、`ELDSpecificConfig`、`SSCSpecificConfig`、`TTSSpecificConfig`、`CELPSpecificConfig`、`HVXCSpecificConfig`、`DSTSpecificConfig`、`ALSSpecificConfig`、`SLSSpecificConfig`、`StructuredAudioSpecificConfig`、`ErrorProtectionSpecificConfig` | • **ISO/IEC 14496-3** (*Information technology — Coding of audio-visual objects — Part 3: Audio*) |
 | **Opus 实时音频支持** | `codec-common`<br>`rtp-formats`<br>`moq-adapter` | • 支持 48 kHz 单/双声道 Opus 音频配置建模、WebRTC RTP 推拉流、MoQ LOC 帧级封装与跨协议直通分发 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7587** (*RTP Payload Format for Opus*) |
 | **容器格式、元数据与会话描述** | `amf-formats`<br>`flv-formats`<br>`sdp-formats`<br>`moq-formats`<br>`iana-formats` | • **AMF0 / AMF3**：完整支持 Number、Boolean、String、Object、ECMA Array、Strict Array、Date、XML、ByteArray 等类型编解码<br>• **FLV & Enhanced FLV**：传统 Audio/Video/ScriptData Tag、Enhanced FLV FourCC 多编码信令头及加密元数据头<br>• **SDP**：会话级与媒体级描述（`v=`、`o=`、`s=`、`c=`、`t=`、`m=`、`a=`）及可扩展强类型属性注册表（`SDPAttrManager`）<br>• **MSF & LOC**：MOQ Streaming Format JSON Catalog 生成解析、LOC 头部 TLV 扩展（含视频帧标记与音频电平扩展）及 WebCodecs 编解码器注册表字符串（`avc1.*` / `avc3.*` / `mp4a.40.*` / `opus` 等）互转 | • **Adobe AMF0 / AMF3 Specifications**<br>• **Adobe FLV v10.1** & **Veovera Enhanced RTMP v1/v2** & **IETF RFC 2630** (*Cryptographic Message Syntax*)<br>• **IETF RFC 8866** (*SDP: Session Description Protocol*, obsoletes RFC 4566)<br>• **IETF RFC 5234** (*ABNF*) & **IETF RFC 5322** (*Internet Message Format*)<br>• **IETF `draft-ietf-moq-msf`** & **`draft-ietf-moq-loc`**<br>• **IETF RFC 9626** (*Video Frame Marking RTP Header Extension*)<br>• **IETF RFC 6464** (*Client-to-Mixer Audio Level Indication*)<br>• **W3C WebCodecs Codec Registry**<br>• **IANA Address Family & Protocol Numbers** |
@@ -217,8 +217,8 @@ media-server/
 │   ├── flv/                   #   flv-adapter: MediaFrame <-> FLV Tag 互转
 │   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264 / AAC / Opus) 封包解包
 │   └── moq/                   #   moq-adapter: Sans-I/O MediaFrame <-> MSF Catalog + LOC Object 互转
+├── wire/                      # wire-codec: 零拷贝字节/位流读写器、单遍长度回填与 UDP/TCP 统一帧定界
 ├── codec/                     # 视音频编解码语法与位流库
-│   ├── bitstream/             #   codec-bitstream: 位级读写器
 │   ├── common/                #   codec-common: 通用视音频配置、时间戳与 Annex-B / AVCC 工具
 │   ├── h264/                  #   codec-h264: H.264 NALU / RBSP / SPS / PPS / VUI / HRD / AVCC
 │   └── aac/                   #   codec-aac: MPEG-4 AudioSpecificConfig 全规格解析
@@ -245,7 +245,7 @@ media-server/
 │   ├── turn/                  #   turn-server: Sans-I/O TURN 分配/中继引擎与网络服务
 │   └── utils/                 #   server-utils: 服务生命周期总线与统一鉴权中间件
 ├── unifiedio/                 # TCP / UDP / Channel 统一异步 Stream + Sink 抽象
-├── utils/                     # 二进制 ReadFrom / WriteTo 特征、网络工具与公共基础设施
+├── utils/                     # 乱序/分片重组缓冲特征、加密哈希、随机数与公共基础设施
 ├── debug_tools/               # 位流与协议报文转储调试辅助工具
 ├── stun_client/               # 独立 STUN 客户端应用组装层
 ├── stun_server/               # 独立 STUN 服务端应用组装层

@@ -14,5 +14,4 @@ thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }
 num = { workspace = true }
 
-utils = { workspace = true }
 wire-codec = { workspace = true }

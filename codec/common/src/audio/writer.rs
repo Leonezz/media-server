@@ -1,26 +1,22 @@
-use std::io;
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::errors::CodecCommonError;
-use bitstream_io::BigEndian;
-use bitstream_io::BitWrite;
-use utils::traits::writer::BitwiseWriteTo;
-use utils::traits::writer::WriteTo;
 
 use super::AudioConfig;
 
-impl<W: io::Write> WriteTo<W> for AudioConfig {
+impl WireEncode for AudioConfig {
     type Error = CodecCommonError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
             Self::AAC(config) => {
-                let mut writer = bitstream_io::BitWriter::endian(writer, BigEndian);
-                config.write_to(writer.by_ref()).map_err(|err| {
+                let bytes = config.to_bytes().map_err(|err| {
                     CodecCommonError::WriteAudioConfigFailed(
                         Box::new(self.clone()),
                         format!("{}", err),
                     )
                 })?;
-                writer.byte_align()?;
+                writer.write_slice(&bytes);
                 Ok(())
             }
             Self::Opus(_) => Err(CodecCommonError::WriteAudioConfigFailed(

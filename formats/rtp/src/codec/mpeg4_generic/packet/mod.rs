@@ -3,20 +3,19 @@ pub mod packetizer;
 pub mod reader;
 pub mod sequencer;
 pub mod writer;
+
+use tokio_util::bytes::BytesMut;
+use wire_codec::{ByteWriter, WireDecodeWith, WireEncode, WireEncodeWith};
+
+use crate::{
+    codec::mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp, header::RtpHeader,
+    packet::RtpTrivialPacket,
+};
+
 use super::{
     access_unit::AccessUnitSection, au_header::AuHeaderSection, auxiliary::AuxiliaryData,
     errors::RtpMpeg4Error,
 };
-use crate::{
-    codec::mpeg4_generic::{
-        au_header::writer::AuHeaderSectionWriteWrapper,
-        auxiliary::writer::AuxiliaryDataWriteWrapper, parameters::rfc3640::RtpMpeg4Fmtp,
-    },
-    header::RtpHeader,
-    packet::RtpTrivialPacket,
-};
-use tokio_util::bytes::{Buf, Bytes};
-use utils::traits::{reader::ReadRemainingFrom, writer::WriteTo};
 
 #[derive(Debug)]
 pub struct RtpMpeg4GenericPacket {
@@ -28,30 +27,36 @@ pub struct RtpMpeg4GenericPacket {
 
 impl TryFrom<(RtpTrivialPacket, &RtpMpeg4Fmtp)> for RtpMpeg4GenericPacket {
     type Error = RtpMpeg4Error;
+
     fn try_from(value: (RtpTrivialPacket, &RtpMpeg4Fmtp)) -> Result<Self, Self::Error> {
         let (rtp_trivial_packet, params) = value;
-        Self::read_remaining_from(
+        Self::decode_with_from_bytes(
+            rtp_trivial_packet.payload,
             (params, &rtp_trivial_packet.header),
-            &mut rtp_trivial_packet.payload.reader(),
         )
     }
 }
 
 impl TryFrom<(RtpMpeg4GenericPacket, &RtpMpeg4Fmtp)> for RtpTrivialPacket {
     type Error = RtpMpeg4Error;
+
     fn try_from(value: (RtpMpeg4GenericPacket, &RtpMpeg4Fmtp)) -> Result<Self, Self::Error> {
-        let mut payload = Vec::with_capacity(1500);
         let (packet, params) = value;
-        if let Some(au_header) = packet.au_header_section.as_ref() {
-            AuHeaderSectionWriteWrapper(au_header, params).write_to(&mut payload)?;
+        let cap = packet.payload_encoded_len(params);
+        let mut buf = BytesMut::with_capacity(cap);
+        {
+            let mut writer = ByteWriter::new(&mut buf);
+            if let Some(au_header) = packet.au_header_section.as_ref() {
+                au_header.encode_with(&mut writer, params)?;
+            }
+            if let Some(auxiliary) = packet.auxiliary_data_section.as_ref() {
+                auxiliary.encode_with(&mut writer, params)?;
+            }
+            packet.au_section.encode(&mut writer)?;
         }
-        if let Some(auxiliary) = packet.auxiliary_data_section.as_ref() {
-            AuxiliaryDataWriteWrapper(auxiliary, params).write_to(&mut payload)?;
-        }
-        packet.au_section.write_to(&mut payload)?;
         Ok(Self {
             header: packet.header,
-            payload: Bytes::from_owner(payload),
+            payload: buf.freeze(),
         })
     }
 }

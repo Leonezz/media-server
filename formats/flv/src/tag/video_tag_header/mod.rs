@@ -5,7 +5,6 @@ use codec_common::{
     video::{VideoCodecCommon, VideoFrameInfo},
 };
 use num::ToPrimitive;
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 pub mod reader;
 pub mod writer;
@@ -181,17 +180,15 @@ pub struct LegacyVideoTagHeader {
     pub composition_time: Option<u32>,
 }
 
-impl DynamicSizedPacket for LegacyVideoTagHeader {
-    fn get_packet_bytes_count(&self) -> usize {
+impl LegacyVideoTagHeader {
+    #[inline]
+    pub const fn encoded_len(&self) -> usize {
         let mut result = 1;
-        if self.frame_type == FrameTypeFLV::CommandFrame && self.video_command.is_some() {
+        if matches!(self.frame_type, FrameTypeFLV::CommandFrame) && self.video_command.is_some() {
             result += 1;
         }
-        if self.codec_id == CodecID::AVC
-            || self.codec_id == CodecID::HEVC
-            || self.codec_id == CodecID::AV1
-        {
-            result += 4
+        if matches!(self.codec_id, CodecID::AVC | CodecID::HEVC | CodecID::AV1) {
+            result += 4;
         }
         result
     }

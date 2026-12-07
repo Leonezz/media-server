@@ -1,7 +1,4 @@
-use std::io;
-
 use tokio_util::bytes::Buf;
-use utils::traits::reader::ReadFrom;
 use wire_codec::{ByteReader, WireDecode};
 
 use crate::{
@@ -133,16 +130,5 @@ impl WireDecode for AvcDecoderConfigurationRecord {
             picture_parameter_sets,
             sps_ext_related,
         })
-    }
-}
-
-// Temporary legacy compatibility shim (removed in PR-2)
-impl<R: io::Read> ReadFrom<R> for AvcDecoderConfigurationRecord {
-    type Error = H264CodecError;
-
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let mut raw = Vec::new();
-        reader.read_to_end(&mut raw)?;
-        Self::decode_from_slice(&raw)
     }
 }

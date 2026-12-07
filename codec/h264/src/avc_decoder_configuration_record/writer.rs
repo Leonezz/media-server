@@ -1,6 +1,3 @@
-use std::io;
-
-use utils::traits::writer::WriteTo;
 use wire_codec::{ByteWriter, WireEncode};
 
 use crate::{errors::H264CodecError, nalu::NalUnit};
@@ -60,16 +57,5 @@ impl WireEncode for AvcDecoderConfigurationRecord {
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         32
-    }
-}
-
-// Temporary legacy compatibility shim (removed in PR-2)
-impl<W: io::Write> WriteTo<W> for AvcDecoderConfigurationRecord {
-    type Error = H264CodecError;
-
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let bytes = self.encode_to_bytes()?;
-        writer.write_all(&bytes)?;
-        Ok(())
     }
 }

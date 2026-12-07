@@ -1,63 +1,65 @@
-use std::ops::{Add, Rem};
-
-use bitstream_io::BitRead;
-use num::ToPrimitive;
-use utils::traits::reader::BitwiseReadFrom;
+use wire_codec::{BitDecode, BitRead};
 
 use crate::errors::AACCodecError;
 
 use super::{ALSSpecificConfig, AuxData};
 
-impl<R: BitRead> BitwiseReadFrom<R> for AuxData {
+#[inline]
+pub(super) fn als_chan_pos_bits(channels: u16) -> u32 {
+    let total = (channels as u32) + 1;
+    if total <= 1 {
+        1
+    } else {
+        u32::BITS - (total - 1).leading_zeros()
+    }
+}
+
+impl BitDecode for AuxData {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let aux_size = reader.read::<32, u32>()?;
-        let aux_data = {
-            let mut data = vec![];
-            for _ in 0..aux_size {
-                data.push(reader.read::<8, u8>()?);
-            }
-            data
-        };
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let aux_size = reader.read_u32(32)?;
+        let aux_data = reader.read_bytes_vec(aux_size as usize)?;
         Ok(Self { aux_size, aux_data })
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for ALSSpecificConfig {
+impl BitDecode for ALSSpecificConfig {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let mut bits_read: usize = 0;
-        let als_id = reader.read::<32, u32>()?;
+        let als_id = reader.read_u32(32)?;
         bits_read += 32;
-        let samp_freq = reader.read::<32, u32>()?;
+        let samp_freq = reader.read_u32(32)?;
         bits_read += 32;
-        let samples = reader.read::<32, u32>()?;
+        let samples = reader.read_u32(32)?;
         bits_read += 32;
-        let channels = reader.read::<16, u16>()?;
+        let channels = reader.read_u16(16)?;
         bits_read += 16;
-        let file_type = reader.read::<3, u8>()?;
+        let file_type = reader.read_u8(3)?;
         bits_read += 3;
-        let resolution = reader.read::<3, u8>()?;
+        let resolution = reader.read_u8(3)?;
         bits_read += 3;
         let floating = reader.read_bit()?;
         bits_read += 1;
         let msb_first = reader.read_bit()?;
         bits_read += 1;
-        let frame_length = reader.read::<16, u16>()?;
+        let frame_length = reader.read_u16(16)?;
         bits_read += 16;
-        let random_access = reader.read::<8, u8>()?;
+        let random_access = reader.read_u8(8)?;
         bits_read += 8;
-        let ra_flag = reader.read::<2, u8>()?;
+        let ra_flag = reader.read_u8(2)?;
         bits_read += 2;
         let adapt_order = reader.read_bit()?;
         bits_read += 1;
-        let coef_table = reader.read::<2, u8>()?;
+        let coef_table = reader.read_u8(2)?;
         bits_read += 2;
         let long_term_prediction = reader.read_bit()?;
         bits_read += 1;
-        let max_order = reader.read::<10, u16>()?;
+        let max_order = reader.read_u16(10)?;
         bits_read += 10;
-        let block_switching = reader.read::<2, u8>()?;
+        let block_switching = reader.read_u8(2)?;
         bits_read += 2;
         let bgmc_mode = reader.read_bit()?;
         bits_read += 1;
@@ -75,76 +77,54 @@ impl<R: BitRead> BitwiseReadFrom<R> for ALSSpecificConfig {
         bits_read += 1;
         let rlslms = reader.read_bit()?;
         bits_read += 1;
-        let reserved = reader.read::<5, u8>()?;
+        let reserved = reader.read_u8(5)?;
         bits_read += 5;
         let aux_data_enabled = reader.read_bit()?;
         bits_read += 1;
         let chan_config_info = if chan_config {
-            let res = Some(reader.read::<16, u16>()?);
             bits_read += 16;
-            res
+            Some(reader.read_u16(16)?)
         } else {
             None
         };
         let chan_pos = if chan_sort {
-            let bits_cnt = channels
-                .to_f64()
-                .unwrap()
-                .add(1.0)
-                .log2()
-                .ceil()
-                .to_u32()
-                .unwrap();
-            assert!(bits_cnt <= 16);
-            let mut pos = vec![];
+            let bits_cnt = als_chan_pos_bits(channels);
+            let mut pos = Vec::with_capacity((channels as usize) + 1);
             for _ in 0..=channels {
-                pos.push(reader.read_var(bits_cnt)?);
+                pos.push(reader.read_u16(bits_cnt)?);
             }
-            bits_read += pos.len() * bits_cnt.to_usize().unwrap();
+            bits_read += pos.len() * (bits_cnt as usize);
             Some(pos)
         } else {
             None
         };
-        let byte_align = reader.read_var(
-            8_usize
-                .checked_sub(bits_read.rem(8))
-                .unwrap()
-                .to_u32()
-                .unwrap(),
-        )?;
-        let header_size = reader.read::<32, u32>()?;
-        let trailer_size = reader.read::<32, u32>()?;
-        let orig_header = {
-            let mut header = vec![];
-            for _ in 0..header_size {
-                header.push(reader.read::<8, u8>()?);
-            }
-            header
+        let align_bits = ((8 - (bits_read % 8)) % 8) as u32;
+        let byte_align = if align_bits > 0 {
+            reader.read_u8(align_bits)?
+        } else {
+            0
         };
-        let orig_trailer = {
-            let mut trailer = vec![];
-            for _ in 0..trailer_size {
-                trailer.push(reader.read::<8, u8>()?);
-            }
-            trailer
-        };
+        let header_size = reader.read_u32(32)?;
+        let trailer_size = reader.read_u32(32)?;
+        let orig_header = reader.read_bytes_vec(header_size as usize)?;
+        let orig_trailer = reader.read_bytes_vec(trailer_size as usize)?;
         let crc = if crc_enabled {
-            Some(reader.read::<32, u32>()?)
+            Some(reader.read_u32(32)?)
         } else {
             None
         };
         let ra_unit_size = if ra_flag == 2 && random_access > 0 {
-            let cnt = (samples - 1) / (frame_length.to_u32().unwrap() + 1) + 1;
-            let mut unit_size = vec![];
+            let cnt = samples.saturating_sub(1) / ((frame_length as u32) + 1) + 1;
+            let mut unit_size = Vec::with_capacity(cnt as usize);
             for _ in 0..cnt {
-                unit_size.push(reader.read::<32, u32>()?);
+                unit_size.push(reader.read_u32(32)?);
             }
             Some(unit_size)
         } else {
             None
         };
         let aux_data = if aux_data_enabled {
-            Some(AuxData::read_from(reader)?)
+            Some(AuxData::decode_bits(reader)?)
         } else {
             None
         };

@@ -1,5 +1,5 @@
 use tokio_util::bytes::Bytes;
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
+
 pub mod builder;
 pub mod framed;
 pub mod reader;
@@ -25,10 +25,9 @@ impl RtspInterleavedPacket {
     pub fn builder() -> builder::RtspInterleavedPacketBuilder {
         builder::RtspInterleavedPacketBuilder::new()
     }
-}
 
-impl DynamicSizedPacket for RtspInterleavedPacket {
-    fn get_packet_bytes_count(&self) -> usize {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
         4 + self.payload.len()
     }
 }

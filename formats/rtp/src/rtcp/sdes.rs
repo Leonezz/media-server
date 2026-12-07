@@ -1,39 +1,17 @@
-use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
+use num::ToPrimitive;
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+
 use crate::{
     errors::{RtpError, RtpResult},
     util::{
         RtpPaddedPacketTrait,
-        padding::{rtp_get_padding_size, rtp_make_padding_bytes, rtp_need_padding},
+        padding::{rtp_get_padding_size, rtp_need_padding, rtp_write_padding},
     },
 };
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use num::ToPrimitive;
-use std::io::{self};
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    fixed_packet::FixedPacket,
-    reader::{ReadFrom, ReadRemainingFrom},
-    writer::WriteTo,
-};
 
-// @see: RFC 3550 6.5 SDES: Source Description RTCP Packet
-/// ```text
-///         0                   1                   2                   3
-///         0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-///        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-/// header |V=2|P|    SC   |  PT=SDES=202  |             length            |
-///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
-/// chunk  |                             SSRC/CSRC_1                       |
-///     1  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-///        |                             SDES items                        |
-///        |                                ...                            |
-///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
-/// chunk  |                             SSRC/CSRC_2                       |
-///     2  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-///        |                             SDES items                        |
-///        |                                ...                            |
-///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
-/// ```
+use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SDESItemType {
@@ -55,6 +33,7 @@ impl From<SDESItemType> for u8 {
 
 impl TryFrom<u8> for SDESItemType {
     type Error = RtpError;
+
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             1 => Ok(Self::CNAME),
@@ -78,6 +57,7 @@ pub struct SDESBody {
 
 impl TryFrom<String> for SDESBody {
     type Error = RtpError;
+
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.len() > 255 {
             return Err(RtpError::SDESValueTooLarge(value));
@@ -89,31 +69,35 @@ impl TryFrom<String> for SDESBody {
     }
 }
 
-impl DynamicSizedPacket for SDESBody {
-    fn get_packet_bytes_count(&self) -> usize {
+impl SDESBody {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
         1 + self.value.len()
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for SDESBody {
+impl WireDecode for SDESBody {
     type Error = RtpError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         let length = reader.read_u8()?;
-        let mut str_bytes = vec![0_u8; length as usize];
-        reader.read_exact(&mut str_bytes)?;
-        Ok(Self {
-            length,
-            value: String::from_utf8(str_bytes)?,
-        })
+        let value = reader.read_utf8(length as usize)?;
+        Ok(Self { length, value })
     }
 }
 
-impl<W: io::Write> WriteTo<W> for SDESBody {
+impl WireEncode for SDESBody {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u8(self.length)?;
-        writer.write_all(self.value.as_bytes())?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u8(self.length);
+        writer.write_slice(self.value.as_bytes());
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -123,21 +107,22 @@ pub struct SDESItem {
     item_body: SDESBody,
 }
 
-impl DynamicSizedPacket for SDESItem {
-    fn get_packet_bytes_count(&self) -> usize {
-        1 + self.item_body.get_packet_bytes_count()
+impl SDESItem {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        1 + self.item_body.encoded_len()
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for SDESItem {
+impl WireDecode for SDESItem {
     type Error = RtpError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         let item_type: SDESItemType = reader.read_u8()?.try_into()?;
         if item_type == SDESItemType::PRIV {
             todo!()
         }
-
-        let item_body = SDESBody::read_from(reader.by_ref())?;
+        let item_body = SDESBody::decode(reader)?;
         Ok(Self {
             item_type,
             item_body,
@@ -145,12 +130,18 @@ impl<R: io::Read> ReadFrom<R> for SDESItem {
     }
 }
 
-impl<W: io::Write> WriteTo<W> for SDESItem {
+impl WireEncode for SDESItem {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u8(self.item_type.into())?;
-        self.item_body.write_to(writer)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u8(self.item_type.into());
+        self.item_body.encode(writer)?;
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -160,9 +151,9 @@ pub struct SDESChunk {
     pub items: Vec<SDESItem>,
 }
 
-impl DynamicSizedPacket for SDESChunk {
-    fn get_packet_bytes_count(&self) -> usize {
-        let len = self.get_packet_bytes_count_without_padding();
+impl SDESChunk {
+    pub fn encoded_len(&self) -> usize {
+        let len = self.raw_encoded_len();
         if len.is_multiple_of(4) {
             len + 4
         } else {
@@ -172,18 +163,16 @@ impl DynamicSizedPacket for SDESChunk {
 }
 
 impl RtpPaddedPacketTrait for SDESChunk {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        4 + self
-            .items
-            .iter()
-            .fold(0, |sum, v| v.get_packet_bytes_count() + sum)
+    fn raw_encoded_len(&self) -> usize {
+        4 + self.items.iter().map(|v| v.encoded_len()).sum::<usize>()
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for SDESChunk {
+impl WireDecode for SDESChunk {
     type Error = RtpError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let ssrc = reader.read_u32::<BigEndian>()?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let ssrc = reader.read_u32_be()?;
         let mut bytes_read = 4usize;
         let mut items = Vec::new();
         loop {
@@ -192,9 +181,7 @@ impl<R: io::Read> ReadFrom<R> for SDESChunk {
             if raw_type == 0 {
                 let rem = bytes_read % 4;
                 if rem != 0 {
-                    for _ in 0..(4 - rem) {
-                        let _ = reader.read_u8()?;
-                    }
+                    reader.advance(4 - rem)?;
                 }
                 break;
             }
@@ -202,8 +189,8 @@ impl<R: io::Read> ReadFrom<R> for SDESChunk {
             if item_type == SDESItemType::PRIV {
                 todo!()
             }
-            let item_body = SDESBody::read_from(reader.by_ref())?;
-            bytes_read += item_body.get_packet_bytes_count();
+            let item_body = SDESBody::decode(reader)?;
+            bytes_read += item_body.encoded_len();
             items.push(SDESItem {
                 item_type,
                 item_body,
@@ -214,60 +201,78 @@ impl<R: io::Read> ReadFrom<R> for SDESChunk {
     }
 }
 
-impl<W: io::Write> WriteTo<W> for SDESChunk {
+impl WireEncode for SDESChunk {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u32::<BigEndian>(self.ssrc)?;
-        self.items
-            .iter()
-            .try_for_each(|item| item.write_to(writer))?;
-        let raw_len = self.get_packet_bytes_count_without_padding();
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.ssrc);
+        for item in &self.items {
+            item.encode(writer)?;
+        }
+        let raw_len = self.raw_encoded_len();
         let padding_size = rtp_get_padding_size(raw_len);
         if padding_size == 0 {
-            writer.write_u32::<BigEndian>(0)?;
+            writer.write_u32_be(0);
         } else {
-            writer.write_all(&vec![0_u8; padding_size])?;
+            writer.write_zeros(padding_size);
         }
         Ok(())
     }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
+    }
 }
 
+// @see: RFC 3550 6.5 SDES: Source Description RTCP Packet
+/// ```text
+///         0                   1                   2                   3
+///         0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+///        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+/// header |V=2|P|    SC   |  PT=SDES=202  |             length            |
+///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
+/// chunk  |                             SSRC/CSRC_1                       |
+///     1  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+///        |                             SDES items                        |
+///        |                                ...                            |
+///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
+/// chunk  |                             SSRC/CSRC_2                       |
+///     2  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+///        |                             SDES items                        |
+///        |                                ...                            |
+///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
+/// ```
 #[derive(Debug, Default, Clone)]
 pub struct RtcpSourceDescriptionPacket {
     pub header: RtcpCommonHeader,
     pub chunks: Vec<SDESChunk>,
 }
 
-impl DynamicSizedPacket for RtcpSourceDescriptionPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw_size = self.get_packet_bytes_count_without_padding();
-        raw_size + rtp_get_padding_size(raw_size)
-    }
-}
-
 impl RtcpPacketSizeTrait for RtcpSourceDescriptionPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count()
-            + self
-                .chunks
-                .iter()
-                .fold(0, |sum, v| v.get_packet_bytes_count() + sum)
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN + self.chunks.iter().map(|v| v.encoded_len()).sum::<usize>()
     }
+
     fn get_header(&self) -> RtcpCommonHeader {
-        let raw_size = self.get_packet_bytes_count_without_padding();
+        let raw_size = self.raw_encoded_len();
         RtcpCommonHeader {
             version: 2,
             padding: rtp_need_padding(raw_size),
             count: self.chunks.len() as u8,
             payload_type: RtcpPayloadType::SourceDescription,
-            length: (self.get_packet_bytes_count() / 4 - 1) as u16,
+            length: (self.encoded_len() / 4 - 1) as u16,
         }
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpSourceDescriptionPacket {
+impl WireDecodeWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
     type Error = RtpError;
-    fn read_remaining_from(header: RtcpCommonHeader, reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::SourceDescription {
             return Err(RtpError::WrongPayloadType(format!(
                 "expect sdes payload type got {:?} instead",
@@ -277,26 +282,29 @@ impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpSourceDescripti
 
         let mut chunks = Vec::with_capacity(header.count as usize);
         for _ in 0..header.count {
-            chunks.push(SDESChunk::read_from(reader)?);
+            chunks.push(SDESChunk::decode(reader)?);
         }
 
         Ok(Self { header, chunks })
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtcpSourceDescriptionPacket {
+impl WireEncode for RtcpSourceDescriptionPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let raw_size = self.get_packet_bytes_count_without_padding();
-        self.get_header().write_to(writer)?;
-        self.chunks
-            .iter()
-            .try_for_each(|chunk| chunk.write_to(writer))?;
 
-        if let Some(padding) = rtp_make_padding_bytes(raw_size) {
-            writer.write_all(&padding)?;
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let raw_size = self.raw_encoded_len();
+        self.get_header().encode(writer)?;
+        for chunk in &self.chunks {
+            chunk.encode(writer)?;
         }
+        rtp_write_padding(writer, raw_size);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -304,6 +312,7 @@ impl RtcpSourceDescriptionPacket {
     pub fn builder() -> RtcpSourceDescriptionPacketBuilder {
         RtcpSourceDescriptionPacketBuilder::new()
     }
+
     pub fn get_cname(&self) -> Option<String> {
         self.chunks.iter().find_map(|v| {
             v.items.iter().find_map(|item| {
@@ -314,6 +323,7 @@ impl RtcpSourceDescriptionPacket {
             })
         })
     }
+
     pub fn get_cname_of(&self, ssrc: u32) -> Option<String> {
         self.chunks.iter().find_map(|v| {
             if v.ssrc != ssrc {
@@ -323,7 +333,6 @@ impl RtcpSourceDescriptionPacket {
                 if !matches!(item.item_type, SDESItemType::CNAME) {
                     return None;
                 }
-
                 Some(item.item_body.value.clone())
             })
         })
@@ -396,7 +405,7 @@ impl RtcpSourceDescriptionPacketBuilder {
     }
 
     pub fn note(self, ssrc: u32, note: String) -> RtpResult<Self> {
-        self.item_from_parts(ssrc, SDESItemType::TOOL, note)
+        self.item_from_parts(ssrc, SDESItemType::NOTE, note)
     }
 
     pub fn private(self, ssrc: u32, value: String) -> RtpResult<Self> {

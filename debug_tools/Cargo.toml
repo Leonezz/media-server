@@ -11,5 +11,4 @@ crate-type = ["lib"]
 
 [dependencies]
 tracing = { workspace = true }
-utils = { workspace = true }
-bitstream-io = { workspace = true }
+wire-codec = { workspace = true }

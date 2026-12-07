@@ -1,7 +1,6 @@
 use std::backtrace::Backtrace;
 
 use errors::{ChunkMessageError, ChunkMessageResult};
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 use crate::{
     message::{RtmpMessageType, RtmpUserMessageBody},
@@ -33,8 +32,9 @@ pub struct ChunkBasicHeader {
     chunk_stream_id: Csid, // 6 bits / 1 byte / 2 bytes
 }
 
-impl DynamicSizedPacket for ChunkBasicHeader {
-    fn get_packet_bytes_count(&self) -> usize {
+impl ChunkBasicHeader {
+    #[inline]
+    pub const fn encoded_len(&self) -> usize {
         match self.header_type {
             ChunkBasicHeaderType::Type1 => 1,
             ChunkBasicHeaderType::Type2 => 2,
@@ -127,8 +127,9 @@ pub enum ChunkMessageHeader {
     Type3(ChunkMessageHeaderType3),
 }
 
-impl DynamicSizedPacket for ChunkMessageHeader {
-    fn get_packet_bytes_count(&self) -> usize {
+impl ChunkMessageHeader {
+    #[inline]
+    pub const fn encoded_len(&self) -> usize {
         match self {
             ChunkMessageHeader::Type0(_) => 11,
             ChunkMessageHeader::Type1(_) => 7,

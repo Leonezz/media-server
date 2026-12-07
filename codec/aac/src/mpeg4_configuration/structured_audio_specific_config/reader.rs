@@ -1,5 +1,4 @@
-use bitstream_io::BitRead;
-use utils::traits::reader::BitwiseReadFrom;
+use wire_codec::{BitDecode, BitRead};
 
 use crate::errors::AACCodecError;
 
@@ -17,29 +16,22 @@ use super::{
     },
 };
 
-impl<R: BitRead> BitwiseReadFrom<R> for OrchToken {
+impl BitDecode for OrchToken {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let mut done = 0;
-        let token = reader.read::<8, u8>()?;
+        let token = reader.read_u8(8)?;
         let content = match token {
-            0xF0 => OrchTokenContent::Sym(reader.read::<16, u16>()?),
-            0xF1 => OrchTokenContent::ValF32(f32::from_be_bytes(
-                reader.read::<32, u32>()?.to_be_bytes(),
-            )),
-            0xF2 => OrchTokenContent::ValU32(reader.read::<32, u32>()?),
+            0xF0 => OrchTokenContent::Sym(reader.read_u16(16)?),
+            0xF1 => OrchTokenContent::ValF32(f32::from_bits(reader.read_u32(32)?)),
+            0xF2 => OrchTokenContent::ValU32(reader.read_u32(32)?),
             0xF3 => {
-                let length = reader.read::<8, u8>()?;
-                let data = {
-                    let mut data = vec![];
-                    for _ in 0..length {
-                        data.push(reader.read::<8, u8>()?);
-                    }
-                    data
-                };
+                let length = reader.read_u8(8)?;
+                let data = reader.read_bytes_vec(length as usize)?;
                 OrchTokenContent::String(DataWithLength { length, data })
             }
-            0xF4 => OrchTokenContent::ValU8(reader.read::<8, u8>()?),
+            0xF4 => OrchTokenContent::ValU8(reader.read_u8(8)?),
             0xFF => {
                 done = 1;
                 OrchTokenContent::End
@@ -54,57 +46,51 @@ impl<R: BitRead> BitwiseReadFrom<R> for OrchToken {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for OrchFile {
+impl BitDecode for OrchFile {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let length = reader.read::<16, u16>()?;
-        let data = {
-            let mut data = vec![];
-            for _ in 0..length {
-                data.push(OrchToken::read_from(reader)?);
-            }
-            data
-        };
-        Ok(Self { length, data })
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let length = reader.read_u16(16)?;
+        read_data_with_length(length, reader)
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for ScoreFile {
+impl BitDecode for ScoreFile {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let num_lines = reader.read::<20, u32>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let num_lines = reader.read_u32(20)?;
         read_data_with_length(num_lines, reader)
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for EventTime {
+impl BitDecode for EventTime {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let use_if_late = reader.read_bit()?;
-        let time = f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes());
+        let time = f32::from_bits(reader.read_u32(32)?);
         Ok(Self { use_if_late, time })
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for InstrEvent {
+impl BitDecode for InstrEvent {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let has_label = reader.read_bit()?;
         let label = if has_label {
-            Some(reader.read::<16, u16>()?)
+            Some(reader.read_u16(16)?)
         } else {
             None
         };
-        let iname_sym = reader.read::<16, u16>()?;
-        let dur = f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes());
-        let num_pf = reader.read::<8, u8>()?;
-        let pf = {
-            let mut pf = vec![];
-            for _ in 0..num_pf {
-                pf.push(f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes()));
-            }
-            pf
-        };
+        let iname_sym = reader.read_u16(16)?;
+        let dur = f32::from_bits(reader.read_u32(32)?);
+        let num_pf = reader.read_u8(8)?;
+        let mut pf = Vec::with_capacity(num_pf as usize);
+        for _ in 0..num_pf {
+            pf.push(f32::from_bits(reader.read_u32(32)?));
+        }
         Ok(Self {
             has_label,
             label,
@@ -116,17 +102,18 @@ impl<R: BitRead> BitwiseReadFrom<R> for InstrEvent {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for ControlEvent {
+impl BitDecode for ControlEvent {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let has_label = reader.read_bit()?;
         let label = if has_label {
-            Some(reader.read::<16, u16>()?)
+            Some(reader.read_u16(16)?)
         } else {
             None
         };
-        let varsym = reader.read::<16, u16>()?;
-        let value = f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes());
+        let varsym = reader.read_u16(16)?;
+        let value = f32::from_bits(reader.read_u32(32)?);
         Ok(Self {
             has_label,
             label,
@@ -136,28 +123,30 @@ impl<R: BitRead> BitwiseReadFrom<R> for ControlEvent {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for TableEventContent {
+impl BitDecode for TableEventContent {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let tgen = reader.read::<8, u8>()?; // TODO: check this token type
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let tgen = reader.read_u8(8)?;
         let refers_to_sample = reader.read_bit()?;
         let table_sym = if refers_to_sample {
-            Some(reader.read::<16, u16>()?)
+            Some(reader.read_u16(16)?)
         } else {
             None
         };
-        let num_pf = reader.read::<16, u16>()?;
+        let num_pf = reader.read_u16(16)?;
         let (size, ft, pf) = if tgen == 0x7D {
-            let size = f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes());
-            let mut ft = vec![];
-            for _ in 0..num_pf.checked_sub(1).unwrap() {
-                ft.push(reader.read::<16, u16>()?);
+            let size = f32::from_bits(reader.read_u32(32)?);
+            let count = num_pf.saturating_sub(1);
+            let mut ft = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                ft.push(reader.read_u16(16)?);
             }
             (Some(size), Some(ft), None)
         } else {
-            let mut pf = vec![];
+            let mut pf = Vec::with_capacity(num_pf as usize);
             for _ in 0..num_pf {
-                pf.push(f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes()));
+                pf.push(f32::from_bits(reader.read_u32(32)?));
             }
             (None, None, Some(pf))
         };
@@ -173,13 +162,14 @@ impl<R: BitRead> BitwiseReadFrom<R> for TableEventContent {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for TableEvent {
+impl BitDecode for TableEvent {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let tname = reader.read::<16, u16>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let tname = reader.read_u16(16)?;
         let destroy = reader.read_bit()?;
         let content = if !destroy {
-            Some(TableEventContent::read_from(reader)?)
+            Some(TableEventContent::decode_bits(reader)?)
         } else {
             None
         };
@@ -191,24 +181,25 @@ impl<R: BitRead> BitwiseReadFrom<R> for TableEvent {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for ScoreLine {
+impl BitDecode for ScoreLine {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let has_time = reader.read_bit()?;
         let event_time = if has_time {
-            Some(EventTime::read_from(reader)?)
+            Some(EventTime::decode_bits(reader)?)
         } else {
             None
         };
         let high_priority = reader.read_bit()?;
-        let event_type = reader.read::<3, u8>()?;
+        let event_type = reader.read_u8(3)?;
         let event = match event_type {
-            0b000 => Event::Inst(InstrEvent::read_from(reader)?),
-            0b001 => Event::Control(ControlEvent::read_from(reader)?),
-            0b010 => Event::Table(TableEvent::read_from(reader)?),
+            0b000 => Event::Inst(InstrEvent::decode_bits(reader)?),
+            0b001 => Event::Control(ControlEvent::decode_bits(reader)?),
+            0b010 => Event::Table(TableEvent::decode_bits(reader)?),
             0b100 => Event::End(),
             0b101 => Event::Tempo {
-                tempo: f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes()),
+                tempo: f32::from_bits(reader.read_u32(32)?),
             },
             _ => return Err(AACCodecError::UnknownScoreLineType(event_type)),
         };
@@ -222,64 +213,61 @@ impl<R: BitRead> BitwiseReadFrom<R> for ScoreLine {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for MidiFile {
+impl BitDecode for MidiFile {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let length = reader.read::<32, u32>()?;
-        let data = {
-            let mut data = vec![];
-            for _ in 0..length {
-                data.push(reader.read::<8, u8>()?);
-            }
-            data
-        };
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let length = reader.read_u32(32)?;
+        let data = reader.read_bytes_vec(length as usize)?;
         Ok(Self { length, data })
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for SampleLoop {
+impl BitDecode for SampleLoop {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let loopstart = reader.read::<24, u32>()?;
-        let loopend = reader.read::<24, u32>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let loopstart = reader.read_u32(24)?;
+        let loopend = reader.read_u32(24)?;
         Ok(Self { loopstart, loopend })
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for Sample {
+impl BitDecode for Sample {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let sample_name_sym = reader.read::<16, u16>()?;
-        let length = reader.read::<24, u32>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let sample_name_sym = reader.read_u16(16)?;
+        let length = reader.read_u32(24)?;
         let has_srate = reader.read_bit()?;
         let srate = if has_srate {
-            Some(reader.read::<17, u32>()?)
+            Some(reader.read_u32(17)?)
         } else {
             None
         };
         let has_loop = reader.read_bit()?;
         let sample_loop = if has_loop {
-            Some(SampleLoop::read_from(reader)?)
+            Some(SampleLoop::decode_bits(reader)?)
         } else {
             None
         };
         let has_base = reader.read_bit()?;
         let basecps = if has_base {
-            Some(f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes()))
+            Some(f32::from_bits(reader.read_u32(32)?))
         } else {
             None
         };
         let float_sample = reader.read_bit()?;
         let (float_sample_data, sample_data) = if float_sample {
-            let mut data = vec![];
+            let mut data = Vec::with_capacity(length as usize);
             for _ in 0..length {
-                data.push(f32::from_be_bytes(reader.read::<32, u32>()?.to_be_bytes()));
+                data.push(f32::from_bits(reader.read_u32(32)?));
             }
             (Some(data), None)
         } else {
-            let mut data = vec![];
+            let mut data = Vec::with_capacity(length as usize);
             for _ in 0..length {
-                data.push(reader.read::<16, i16>()?);
+                data.push(reader.read_signed(16)? as i16);
             }
             (None, Some(data))
         };
@@ -299,83 +287,60 @@ impl<R: BitRead> BitwiseReadFrom<R> for Sample {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for Sbf {
+impl BitDecode for Sbf {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let length = reader.read::<32, u32>()?;
-        let data = {
-            let mut data = vec![];
-            for _ in 0..length {
-                data.push(reader.read::<8, i8>()?);
-            }
-            data
-        };
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let length = reader.read_u32(32)?;
+        let mut data = Vec::with_capacity(length as usize);
+        for _ in 0..length {
+            data.push(reader.read_signed(8)? as i8);
+        }
         Ok(Self { length, data })
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for SymbolName {
+impl BitDecode for SymbolName {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let length = reader.read::<4, u8>()?;
-        let name = {
-            let mut data = vec![];
-            for _ in 0..length {
-                data.push(reader.read::<8, u8>()?);
-            }
-            data
-        };
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let length = reader.read_u8(4)?;
+        let name = reader.read_bytes_vec(length as usize)?;
         Ok(Self { length, name })
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for SymbolTable {
+impl BitDecode for SymbolTable {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let length = reader.read::<16, u16>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let length = reader.read_u16(16)?;
         read_data_with_length(length, reader)
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for StructuredAudioSpecificConfig {
+impl BitDecode for StructuredAudioSpecificConfig {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let mut chunks = vec![];
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let mut chunks = Vec::new();
         loop {
-            let chunk_type = reader.read::<3, u8>()?;
-            match chunk_type {
-                0b000 => {
-                    chunks.push(StructuredAudioSpecificConfigChunk::Orc(
-                        OrchFile::read_from(reader)?,
+            let chunk_type = reader.read_u8(3)?;
+            let chunk = match chunk_type {
+                0b000 => StructuredAudioSpecificConfigChunk::Orc(OrchFile::decode_bits(reader)?),
+                0b001 => StructuredAudioSpecificConfigChunk::Score(ScoreFile::decode_bits(reader)?),
+                0b010 => StructuredAudioSpecificConfigChunk::SMF(MidiFile::decode_bits(reader)?),
+                0b011 => StructuredAudioSpecificConfigChunk::Samp(Sample::decode_bits(reader)?),
+                0b100 => StructuredAudioSpecificConfigChunk::SampleBank(Sbf::decode_bits(reader)?),
+                0b101 => StructuredAudioSpecificConfigChunk::Sym(SymbolTable::decode_bits(reader)?),
+                _ => {
+                    return Err(AACCodecError::InvalidSyntax(
+                        "unknown StructuredAudioSpecificConfig chunk_type",
                     ));
                 }
-                0b001 => {
-                    chunks.push(StructuredAudioSpecificConfigChunk::Score(
-                        ScoreFile::read_from(reader)?,
-                    ));
-                }
-                0b010 => {
-                    chunks.push(StructuredAudioSpecificConfigChunk::SMF(
-                        MidiFile::read_from(reader)?,
-                    ));
-                }
-                0b011 => {
-                    chunks.push(StructuredAudioSpecificConfigChunk::Samp(Sample::read_from(
-                        reader,
-                    )?));
-                }
-                0b100 => {
-                    chunks.push(StructuredAudioSpecificConfigChunk::SampleBank(
-                        Sbf::read_from(reader)?,
-                    ));
-                }
-                0b101 => chunks.push(StructuredAudioSpecificConfigChunk::Sym(
-                    SymbolTable::read_from(reader)?,
-                )),
-                _ => unreachable!(),
             };
-            let more_data = reader.read_bit()?;
-            if !more_data {
+            chunks.push(chunk);
+            if !reader.read_bit()? {
                 break;
             }
         }
