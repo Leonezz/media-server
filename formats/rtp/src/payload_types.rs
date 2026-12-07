@@ -13,6 +13,7 @@ pub mod rtp_payload_type {
     pub const MGEP4_AUDIO: u8 = 97;
     pub const H264_VIDEO: u8 = 96;
     pub const VP8_VIDEO: u8 = 98;
+    pub const VP9_VIDEO: u8 = 100;
     pub const OPUS_AUDIO: u8 = 111;
 
     pub fn get_rtp_payload_type(encoding_name: &str) -> Option<u8> {
@@ -22,6 +23,7 @@ pub mod rtp_payload_type {
             "opus" => Some(OPUS_AUDIO),
             "h264" => Some(H264_VIDEO),
             "vp8" => Some(VP8_VIDEO),
+            "vp9" => Some(VP9_VIDEO),
             _ => None,
         }
     }
@@ -31,7 +33,7 @@ pub mod rtp_payload_type {
             "mpeg4-generic" => Some(1000),
             "aac" => Some(1000),
             "opus" => Some(48000),
-            "h264" | "vp8" => Some(90000),
+            "h264" | "vp8" | "vp9" => Some(90000),
             _ => None,
         }
     }
@@ -56,6 +58,7 @@ pub mod rtp_payload_type {
         match codec {
             VideoCodecCommon::AVC => Some("H264"),
             VideoCodecCommon::VP8 => Some("VP8"),
+            VideoCodecCommon::VP9 => Some("VP9"),
             _ => None,
         }
     }

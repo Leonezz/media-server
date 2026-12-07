@@ -1,7 +1,7 @@
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
     audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
-    video::{H264VideoConfig, VideoConfig, Vp8VideoConfig},
+    video::{H264VideoConfig, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
@@ -12,6 +12,7 @@ use codec_h264::{
 };
 use codec_opus::head::OpusHead;
 use codec_vp8::vpcc::VpCodecConfigurationRecord;
+use codec_vp9::config::Vp09CodecStringParams;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfPackaging, MsfStreamMapping, MsfTrack, MsfTrackRole},
@@ -129,6 +130,32 @@ pub fn build_video_msf_track(
                 Ok((track, None))
             }
         }
+        VideoConfig::Vp9(vp9) => {
+            let codec_str = Vp09CodecStringParams::from(vp9.vpcc).to_string();
+            let raw = vp9.vpcc.into_full_box().encode_to_bytes()?;
+            let track = MsfTrack {
+                namespace: None,
+                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: Some(MsfStreamMapping::Group),
+                codec: Some(WebCodecsCodec::Vp09(codec_str)),
+                width: width_override.or(vp9.width),
+                height: height_override.or(vp9.height),
+                framerate,
+                bitrate,
+                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            }
+            .with_init_data_bytes(&raw);
+            Ok((track, Some(raw)))
+        }
     }
 }
 
@@ -214,6 +241,20 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
                 vpcc,
             })))
         }
+        Some(WebCodecsCodec::Vp09(params_str)) => {
+            let vpcc = match track.decoded_init_data()? {
+                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw)?,
+                None => {
+                    let parsed: Vp09CodecStringParams = params_str.parse()?;
+                    VpCodecConfigurationRecord::from(parsed)
+                }
+            };
+            Ok(Some(VideoConfig::Vp9(Vp9VideoConfig {
+                width: track.width,
+                height: track.height,
+                vpcc,
+            })))
+        }
         _ => {
             let Some(raw) = track.decoded_init_data()? else {
                 return Ok(None);
@@ -231,6 +272,10 @@ pub fn decode_inline_loc_video_config(
         WebCodecsCodec::Vp8 => {
             let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(raw)?;
             Ok(VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc)))
+        }
+        WebCodecsCodec::Vp09(_) => {
+            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(raw)?;
+            Ok(VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(vpcc)))
         }
         _ => decode_avcc_video_config(raw),
     }

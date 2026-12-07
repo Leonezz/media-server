@@ -8,6 +8,10 @@ use codec_vp8::{
     frame::{Vp8FrameHeader, Vp8KeyFrameHeader},
     vpcc::VpCodecConfigurationRecord,
 };
+use codec_vp9::{
+    config::{DEFAULT_VP9_LEVEL, inspect_vp9_sample, vpcc_from_vp9_intra_info},
+    header::{Vp9IntraFrameInfo, Vp9Profile},
+};
 use tokio_util::bytes::Bytes;
 
 use crate::{FrameType, MediaFrameTimestamp};
@@ -109,10 +113,48 @@ impl Vp8VideoConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vp9VideoConfig {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub vpcc: VpCodecConfigurationRecord,
+}
+
+impl Default for Vp9VideoConfig {
+    fn default() -> Self {
+        let mut vpcc = VpCodecConfigurationRecord::vp8_default();
+        vpcc.level = DEFAULT_VP9_LEVEL;
+        Self {
+            width: None,
+            height: None,
+            vpcc,
+        }
+    }
+}
+
+impl Vp9VideoConfig {
+    pub fn from_intra_info(profile: Vp9Profile, info: &Vp9IntraFrameInfo) -> Self {
+        Self {
+            width: Some(info.render_width.get()),
+            height: Some(info.render_height.get()),
+            vpcc: vpcc_from_vp9_intra_info(profile, info, None),
+        }
+    }
+
+    pub const fn from_vpcc(vpcc: VpCodecConfigurationRecord) -> Self {
+        Self {
+            width: None,
+            height: None,
+            vpcc,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VideoConfig {
     H264(Box<H264VideoConfig>),
     Vp8(Vp8VideoConfig),
+    Vp9(Vp9VideoConfig),
 }
 
 impl VideoConfig {
@@ -127,8 +169,13 @@ impl VideoConfig {
                 width: Some(w),
                 height: Some(h),
                 ..
+            })
+            | Self::Vp9(Vp9VideoConfig {
+                width: Some(w),
+                height: Some(h),
+                ..
             }) => Some((*w, *h)),
-            Self::Vp8(_) => None,
+            Self::Vp8(_) | Self::Vp9(_) => None,
         }
     }
 
@@ -140,7 +187,7 @@ impl VideoConfig {
                 .avc_decoder_configuration_record
                 .as_ref()
                 .and_then(|rec| rec.length_size_minus_one.checked_add(1)),
-            Self::Vp8(_) => None,
+            Self::Vp8(_) | Self::Vp9(_) => None,
         }
     }
 }
@@ -182,11 +229,18 @@ impl From<Vp8VideoConfig> for VideoConfig {
     }
 }
 
+impl From<Vp9VideoConfig> for VideoConfig {
+    fn from(value: Vp9VideoConfig) -> Self {
+        Self::Vp9(value)
+    }
+}
+
 impl From<&VideoConfig> for VideoCodecCommon {
     fn from(value: &VideoConfig) -> Self {
         match value {
             VideoConfig::H264(_) => VideoCodecCommon::AVC,
             VideoConfig::Vp8(_) => VideoCodecCommon::VP8,
+            VideoConfig::Vp9(_) => VideoCodecCommon::VP9,
         }
     }
 }
@@ -199,13 +253,16 @@ pub enum VideoFrameUnit {
     Vp8 {
         frame: Bytes,
     },
+    Vp9 {
+        frame: Bytes,
+    },
 }
 
 impl VideoFrameUnit {
     pub fn units_cnt(&self) -> usize {
         match self {
             Self::H264 { nal_units } => nal_units.len(),
-            Self::Vp8 { .. } => 1,
+            Self::Vp8 { .. } | Self::Vp9 { .. } => 1,
         }
     }
 
@@ -217,7 +274,7 @@ impl VideoFrameUnit {
                 .sum::<usize>()
                 .checked_add(nal_units.len().checked_mul(delimiter_size).unwrap())
                 .unwrap(),
-            Self::Vp8 { frame } => frame.len(),
+            Self::Vp8 { frame } | Self::Vp9 { frame } => frame.len(),
         }
     }
 
@@ -227,6 +284,7 @@ impl VideoFrameUnit {
                 .iter()
                 .any(|v| matches!(v.header.nal_unit_type, NALUType::IDRSlice)),
             Self::Vp8 { frame } => Vp8FrameHeader::inspect(frame).is_ok_and(|h| h.is_keyframe()),
+            Self::Vp9 { frame } => inspect_vp9_sample(frame).is_ok_and(|h| h.is_keyframe()),
         }
     }
 }

@@ -45,6 +45,10 @@ pub fn parse_nal_units_zero_copy(
             codec_vp8::frame::Vp8FrameHeader::inspect(&bytes)?;
             Ok(VideoFrameUnit::Vp8 { frame: bytes })
         }
+        VideoCodecCommon::VP9 => {
+            codec_vp9::config::inspect_vp9_sample(&bytes)?;
+            Ok(VideoFrameUnit::Vp9 { frame: bytes })
+        }
         _ => Err(CodecCommonError::InvalidCodecId(0)),
     }
 }

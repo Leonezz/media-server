@@ -19,6 +19,7 @@ use rtp_formats::{
         },
         opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
+        vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
     },
     header::{
         RtpHeaderBuilder, RtpHeaderExtension, RtpHeaderExtensionEntry, decode_transport_wide_cc,
@@ -131,6 +132,8 @@ pub enum StreamHandle {
 fn create_webrtc_video_sequencer(codec_name: &str) -> Box<dyn RtpBufferedSequencer + Send + Sync> {
     if codec_name.eq_ignore_ascii_case("VP8") {
         Box::new(RtpVp8Sequencer::new_realtime(128))
+    } else if codec_name.eq_ignore_ascii_case("VP9") {
+        Box::new(RtpVp9Sequencer::new_realtime(128))
     } else {
         Box::new(RtpH264Sequencer::new(
             PacketizationMode::NonInterleaved,
@@ -148,6 +151,8 @@ fn create_webrtc_video_packetizer(
 ) -> Box<dyn RtpTrivialPacketPacketizer + Send + Sync> {
     if codec_name.eq_ignore_ascii_case("VP8") {
         Box::new(RtpVp8Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
+    } else if codec_name.eq_ignore_ascii_case("VP9") {
+        Box::new(RtpVp9Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
     } else {
         let mut pkt =
             RtpH264PacketPacketizer::new(WEBRTC_MTU, PacketizationMode::NonInterleaved, ssrc);
@@ -161,6 +166,8 @@ fn create_webrtc_video_packetizer(
 fn negotiated_video_codec_common(codec_name: &str) -> VideoCodecCommon {
     if codec_name.eq_ignore_ascii_case("VP8") {
         VideoCodecCommon::VP8
+    } else if codec_name.eq_ignore_ascii_case("VP9") {
+        VideoCodecCommon::VP9
     } else {
         VideoCodecCommon::AVC
     }

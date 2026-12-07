@@ -364,7 +364,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
 
     if negotiated_video.is_none() && negotiated_audio.is_none() {
         return Err(WebRtcServerError::Negotiation(
-            "no compatible video (H.264/VP8) or audio (Opus) codec found in offer".into(),
+            "no compatible video (H.264/VP9/VP8) or audio (Opus) codec found in offer".into(),
         ));
     }
 
@@ -487,6 +487,9 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
         let (payload_type, rtx_pt, codec_name, fmtp) = match params.whep_msid.preferred_video_codec
         {
             Some(VideoCodecCommon::VP8) => (98, 99, "VP8".to_owned(), None),
+            Some(VideoCodecCommon::VP9) => {
+                (100, 101, "VP9".to_owned(), Some("profile-id=0".to_owned()))
+            }
             _ => (
                 96,
                 97,
@@ -839,6 +842,30 @@ fn match_vp8(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     None
 }
 
+fn match_vp9(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
+    let mut vp9_pts: Vec<(u8, Option<String>)> = Vec::new();
+    for attr in &media.attributes {
+        if let SDPAttribute::RtpMap(rtpmap) = attr
+            && rtpmap.encoding_name.eq_ignore_ascii_case("VP9")
+            && rtpmap.clock_rate == 90_000
+        {
+            vp9_pts.push((
+                rtpmap.payload_type,
+                find_fmtp_for_pt(media, rtpmap.payload_type),
+            ));
+        }
+    }
+    for (pt, fmtp) in &vp9_pts {
+        if fmtp
+            .as_deref()
+            .is_none_or(|f| f.contains("profile-id=0") || !f.contains("profile-id="))
+        {
+            return Some((*pt, fmtp.clone()));
+        }
+    }
+    vp9_pts.into_iter().next()
+}
+
 fn match_video_codec(
     media: &SDPMediaDescription,
     preferred: Option<VideoCodecCommon>,
@@ -848,6 +875,9 @@ fn match_video_codec(
             VideoCodecCommon::AVC => {
                 match_h264(media).map(|(pt, fmtp)| (pt, "H264".to_owned(), fmtp))
             }
+            VideoCodecCommon::VP9 => {
+                match_vp9(media).map(|(pt, fmtp)| (pt, "VP9".to_owned(), fmtp))
+            }
             VideoCodecCommon::VP8 => {
                 match_vp8(media).map(|(pt, fmtp)| (pt, "VP8".to_owned(), fmtp))
             }
@@ -855,10 +885,10 @@ fn match_video_codec(
         };
     }
 
-    // Default server codec preference for multi-protocol cross-remux compatibility:
-    // H.264 first (compatible with legacy RTMP / HTTP-FLV / RTSP / MoQ), falling back to VP8.
+    // Default server codec preference: H.264 -> VP9 -> VP8.
     match_h264(media)
         .map(|(pt, fmtp)| (pt, "H264".to_owned(), fmtp))
+        .or_else(|| match_vp9(media).map(|(pt, fmtp)| (pt, "VP9".to_owned(), fmtp)))
         .or_else(|| match_vp8(media).map(|(pt, fmtp)| (pt, "VP8".to_owned(), fmtp)))
 }
 
@@ -1806,5 +1836,25 @@ a=fmtp:99 apt=98\r\n";
         .unwrap();
         assert_eq!(whep_offer.video.as_ref().unwrap().codec_name, "VP8");
         assert!(whep_offer.answer_sdp.contains("a=rtpmap:98 VP8/90000\r\n"));
+
+        let whep_vp9 = generate_whep_offer(WhepOfferParams {
+            local_ufrag: "whepU9",
+            local_pwd: "whepPassword123456789012",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: false,
+            whep_msid: WhepMsidConfig {
+                preferred_video_codec: Some(VideoCodecCommon::VP9),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert_eq!(whep_vp9.video.as_ref().unwrap().codec_name, "VP9");
+        assert!(whep_vp9.answer_sdp.contains("a=rtpmap:100 VP9/90000\r\n"));
+        assert!(whep_vp9.answer_sdp.contains("a=fmtp:100 profile-id=0\r\n"));
     }
 }

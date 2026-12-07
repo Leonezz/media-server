@@ -192,6 +192,20 @@ impl VideoConfigSnapshot {
                 pps_present: false,
                 update_count,
             },
+            VideoConfig::Vp9(vp9) => Self {
+                codec: "VP9".to_owned(),
+                profile_idc: vp9.vpcc.profile,
+                profile_name: format!("Profile {}", vp9.vpcc.profile),
+                level_idc: vp9.vpcc.level,
+                chroma_format: Some(format!("{:?}", vp9.vpcc.chroma_subsampling)),
+                bit_depth_luma: vp9.vpcc.bit_depth.as_u8(),
+                width: u64::from(vp9.width.unwrap_or(0)),
+                height: u64::from(vp9.height.unwrap_or(0)),
+                fps_from_sps: None,
+                sps_bits: 0,
+                pps_present: false,
+                update_count,
+            },
         }
     }
 }

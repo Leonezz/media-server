@@ -7,7 +7,7 @@ use codec_common::{
         AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
         SampleFormat, SampleRate,
     },
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, Vp8VideoConfig},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use codec_opus::{head::OpusHead, toc::OpusToc};
@@ -291,6 +291,37 @@ pub fn media_frame_to_flv_tag(
                         },
                     })
                 }
+                VideoConfig::Vp9(vp9_cfg) => {
+                    let sub_ms_nano = (*timestamp_nano % 1_000_000) as u32;
+                    let ex_header = ExVideoTagHeader::single_track(
+                        FrameTypeFLV::KeyFrame,
+                        VideoPacketType::SequenceStart,
+                        VideoFourCC::VP9,
+                        None,
+                        (sub_ms_nano > 0).then_some(sub_ms_nano),
+                    );
+                    let vpcc_bytes = vp9_cfg.vpcc.into_full_box().encode_to_bytes()?;
+                    let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
+                        tag_type: FLVTagType::Video,
+                        data_size: ex_header
+                            .encoded_len()?
+                            .checked_add(vpcc_bytes.len())
+                            .and_then(|v| v.to_u32())
+                            .unwrap(),
+                        timestamp: flv_dts_ms,
+                        filter_enabled: false,
+                    };
+                    Ok(FLVTag {
+                        tag_header,
+                        body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
+                            filter: None,
+                            body: flv_formats::tag::flv_tag_body::FLVTagBody::Video {
+                                header: VideoTagHeader::Enhanced(ex_header),
+                                body: vpcc_bytes,
+                            },
+                        },
+                    })
+                }
             }
         }
         MediaFrame::AudioConfig {
@@ -500,6 +531,10 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                         VideoCodecCommon::VP8 => {
                             let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
                             VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc))
+                        }
+                        VideoCodecCommon::VP9 => {
+                            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
+                            VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(vpcc))
                         }
                         other => {
                             return Err(FlvAdapterError::RemuxFailed(format!(
@@ -731,6 +766,80 @@ mod tests {
         assert!(matches!(
             payload,
             codec_common::video::VideoFrameUnit::Vp8 { ref frame } if frame == &raw_vp8_kf
+        ));
+    }
+
+    #[test]
+    fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
+        use std::num::NonZeroU32;
+
+        use codec_vp9::header::{
+            Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
+            Vp9IntraFrameInfo, Vp9Profile,
+        };
+
+        let kf_hdr = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: codec_vp8::vpcc::VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Bt709,
+                        color_range: Vp9ColorRange::StudioSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(1280).unwrap(),
+                    height: NonZeroU32::new(720).unwrap(),
+                    render_width: NonZeroU32::new(1280).unwrap(),
+                    render_height: NonZeroU32::new(720).unwrap(),
+                },
+            },
+        };
+        let vp9_cfg = Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap());
+        let expected_vpcc = vp9_cfg.vpcc;
+        let cfg_frame = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp9(vp9_cfg)),
+            layer_id: None,
+        };
+        let flv_cfg = media_frame_to_flv_tag(&cfg_frame, 4).unwrap();
+        let cfg_wire = flv_cfg.encode_to_bytes().unwrap();
+        let parsed_cfg = FLVTag::decode_from_bytes(cfg_wire).unwrap();
+        let MediaFrame::VideoConfig { config, .. } = flv_tag_to_media_frame(parsed_cfg, 4).unwrap()
+        else {
+            panic!("expected VP9 VideoConfig");
+        };
+        assert!(matches!(*config, VideoConfig::Vp9(ref c) if c.vpcc == expected_vpcc));
+
+        let raw_vp9_kf = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x33, 0x44]).unwrap());
+        let vid_frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP9,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(40_000_000),
+            ),
+            payload: codec_common::video::VideoFrameUnit::Vp9 {
+                frame: raw_vp9_kf.clone(),
+            },
+        };
+        let flv_vid = media_frame_to_flv_tag(&vid_frame, 4).unwrap();
+        let vid_wire = flv_vid.encode_to_bytes().unwrap();
+        let parsed_vid = FLVTag::decode_from_bytes(vid_wire).unwrap();
+        let MediaFrame::Video {
+            frame_info,
+            payload,
+        } = flv_tag_to_media_frame(parsed_vid, 4).unwrap()
+        else {
+            panic!("expected VP9 Video");
+        };
+        assert_eq!(frame_info.codec_id, VideoCodecCommon::VP9);
+        assert_eq!(frame_info.frame_type, FrameType::KeyFrame);
+        assert!(matches!(
+            payload,
+            codec_common::video::VideoFrameUnit::Vp9 { ref frame } if frame == &raw_vp9_kf
         ));
     }
 }

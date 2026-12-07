@@ -66,6 +66,12 @@ pub enum RtpError {
     Vp8PacketizationFailed(String),
     #[error("invalid vp8 sdp fmtp parameters: {0}")]
     Vp8FmtpError(String),
+    #[error("vp9 rtp descriptor/sequence error: {0}")]
+    Vp9SequenceFailed(String),
+    #[error("vp9 packetization failed: {0}")]
+    Vp9PacketizationFailed(String),
+    #[error("invalid vp9 sdp fmtp parameters: {0}")]
+    Vp9FmtpError(String),
 }
 
 pub type RtpResult<T> = Result<T, RtpError>;

@@ -3,7 +3,7 @@ use crate::{
     codec::{
         h264::packet::sequencer::RtpH264BufferItem,
         mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem, opus::RtpOpusBufferItem,
-        vp8::RtpVp8BufferItem,
+        vp8::RtpVp8BufferItem, vp9::RtpVp9BufferItem,
     },
     errors::RtpError,
 };
@@ -17,6 +17,7 @@ use utils::traits::buffer::GenericSequencer;
 pub enum RtpBufferVideoItem {
     H264(RtpH264BufferItem),
     Vp8(RtpVp8BufferItem),
+    Vp9(RtpVp9BufferItem),
 }
 
 #[derive(Debug)]
@@ -45,6 +46,7 @@ impl RtpBufferItem {
                     .checked_add(h264.timestamp_offset.unwrap_or(0))
                     .unwrap(),
                 RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.timestamp,
+                RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.timestamp,
             },
         }
     }
@@ -57,6 +59,7 @@ impl RtpBufferItem {
             Self::Video(video) => match video {
                 RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,
                 RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.sequence_number,
+                RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.sequence_number,
             },
         }
     }

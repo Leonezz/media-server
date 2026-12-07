@@ -20,6 +20,7 @@ use rtp_formats::{
         },
         opus::{RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
         vp8::{RtpVp8Fmtp, RtpVp8Packetizer, RtpVp8Sequencer},
+        vp9::{RtpVp9Fmtp, RtpVp9Packetizer, RtpVp9Sequencer},
     },
     packet::{
         RtpTrivialPacket,
@@ -392,6 +393,12 @@ impl RtspMediaSession {
                 }
                 Ok(Box::new(RtpVp8Packetizer::new(1400, ssrc, payload_type)))
             }
+            "vp9" => {
+                if let Some(f) = fmtp {
+                    let _vp9_fmtp: RtpVp9Fmtp = f.params.parse()?;
+                }
+                Ok(Box::new(RtpVp9Packetizer::new(1400, ssrc, payload_type)))
+            }
             "mpeg4-generic" => {
                 let fmtp = fmtp.ok_or_else(|| {
                     RtspServerError::InvalidMediaDescription(
@@ -505,6 +512,20 @@ impl RtspMediaSession {
                 } else {
                     Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
                         "got vp8 format for non-video media: {}",
+                        media_type
+                    )))
+                }
+            }
+            "vp9" => {
+                if matches!(media_type, SDPMediaType::Video) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpVp9Fmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpVp9Sequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got vp9 format for non-video media: {}",
                         media_type
                     )))
                 }

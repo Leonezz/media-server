@@ -8,9 +8,13 @@ use codec_common::{
     audio::{
         AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
     },
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    video::{
+        VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig,
+        Vp9VideoConfig,
+    },
 };
 use codec_vp8::frame::Vp8FrameHeader;
+use codec_vp9::config::inspect_vp9_sample;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LOC_MICROSECOND_TIMESCALE, LocHeaderView, LocProperty},
@@ -246,6 +250,36 @@ impl MoqIngestEngine {
                         ),
                         payload: VideoFrameUnit::Vp8 { frame: payload },
                     });
+                } else if matches!(binding.codec, WebCodecsCodec::Vp09(_)) {
+                    let vp9_hdr = inspect_vp9_sample(&payload)?;
+                    if let Some(info) = vp9_hdr.intra_info() {
+                        let dims = (info.render_width.get(), info.render_height.get());
+                        if self.last_inband_vp8_dims != Some(dims)
+                            && self.last_video_init_bytes.is_none()
+                        {
+                            self.last_inband_vp8_dims = Some(dims);
+                            out.push(MediaFrame::VideoConfig {
+                                timestamp_nano: pts_nano,
+                                config: Box::new(VideoConfig::Vp9(
+                                    Vp9VideoConfig::from_intra_info(vp9_hdr.profile, info),
+                                )),
+                                layer_id: None,
+                            });
+                        }
+                    }
+                    let is_key = marked_key || vp9_hdr.is_keyframe();
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::VP9,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: VideoFrameUnit::Vp9 { frame: payload },
+                    });
                 } else {
                     return Err(MoqAdapterError::UnsupportedCodec(format!(
                         "video codec '{}' not yet supported in StreamCenter",
@@ -306,6 +340,7 @@ impl MoqIngestEngine {
                 MsfTrackRole::Video => {
                     meta.video_codec = Some(match &codec {
                         WebCodecsCodec::Vp8 => VideoCodecCommon::VP8,
+                        WebCodecsCodec::Vp09(_) => VideoCodecCommon::VP9,
                         _ => VideoCodecCommon::AVC,
                     });
                     meta.width = track.width;
@@ -316,14 +351,16 @@ impl MoqIngestEngine {
 
                     let init_sig = match track.decoded_init_data()? {
                         Some(raw) => Some(raw),
-                        None if matches!(codec, WebCodecsCodec::Vp8) => Some(
-                            format!(
-                                "vp8-{}x{}",
-                                track.width.unwrap_or(0),
-                                track.height.unwrap_or(0)
+                        None if matches!(codec, WebCodecsCodec::Vp8 | WebCodecsCodec::Vp09(_)) => {
+                            Some(
+                                format!(
+                                    "{codec}-{}x{}",
+                                    track.width.unwrap_or(0),
+                                    track.height.unwrap_or(0)
+                                )
+                                .into_bytes(),
                             )
-                            .into_bytes(),
-                        ),
+                        }
                         None => None,
                     };
                     if let Some(sig) = init_sig

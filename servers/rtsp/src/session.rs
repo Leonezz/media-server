@@ -1250,6 +1250,13 @@ impl RtspRequestHandler for RtspSession {
                 codec_common::video::VideoConfig::Vp8(_) => {
                     // RFC 7741 §6.1: `max-fr` and `max-fs` are optional receiver capability hints.
                 }
+                codec_common::video::VideoConfig::Vp9(vp9_config) => {
+                    let fmtp = FormatParameters {
+                        fmt: payload_type,
+                        params: format!("profile-id={}", vp9_config.vpcc.profile),
+                    };
+                    video_sdp = video_sdp.fmtp(fmtp);
+                }
             }
             sdp_builder = sdp_builder.media_description(video_sdp.build());
         }

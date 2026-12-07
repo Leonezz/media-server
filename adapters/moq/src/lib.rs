@@ -357,4 +357,80 @@ mod tests {
         assert!(!vids[1].is_video_key_frame());
         assert_eq!(vids[0].video_codec_id(), Some(VideoCodecCommon::VP8));
     }
+
+    #[test]
+    fn test_moq_vp9_egress_and_ingest_roundtrip() {
+        use std::num::NonZeroU32;
+
+        use codec_vp9::header::{
+            Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
+            Vp9IntraFrameInfo, Vp9Profile,
+        };
+
+        let mut egress = MoqEgressEngine::new(2);
+        let mut ingest = MoqIngestEngine::new();
+
+        let kf_hdr = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: codec_vp8::vpcc::VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Bt709,
+                        color_range: Vp9ColorRange::StudioSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(1920).unwrap(),
+                    height: NonZeroU32::new(1080).unwrap(),
+                    render_width: NonZeroU32::new(1920).unwrap(),
+                    render_height: NonZeroU32::new(1080).unwrap(),
+                },
+            },
+        };
+        let vp9_kf = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x11, 0x22]).unwrap());
+
+        let events = egress
+            .push_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP9,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::Vp9 { frame: vp9_kf },
+            })
+            .unwrap();
+
+        let mut out_frames = Vec::new();
+        for ev in events {
+            if let MoqEgressEvent::Object(obj) = ev {
+                out_frames.extend(
+                    ingest
+                        .on_media_object(
+                            obj.track.track_name(),
+                            obj.group_id,
+                            obj.object_id,
+                            &obj.properties,
+                            obj.payload,
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+
+        assert!(out_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::VideoConfig { config, .. }
+                if matches!(config.as_ref(), VideoConfig::Vp9(_))
+        )));
+        let vids: Vec<_> = out_frames
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .collect();
+        assert_eq!(vids.len(), 1);
+        assert!(vids[0].is_video_key_frame());
+        assert_eq!(vids[0].video_codec_id(), Some(VideoCodecCommon::VP9));
+    }
 }

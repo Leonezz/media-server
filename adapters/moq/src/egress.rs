@@ -2,9 +2,10 @@ use std::{collections::VecDeque, num::NonZeroU64};
 
 use codec_common::{
     audio::AudioConfig,
-    video::{VideoConfig, VideoFrameUnit, Vp8VideoConfig},
+    video::{VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_vp8::frame::Vp8FrameHeader;
+use codec_vp9::config::inspect_vp9_sample;
 use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument},
@@ -235,16 +236,34 @@ impl MoqEgressEngine {
                 frame_info,
                 payload,
             } => {
-                if self.video_config.is_none()
-                    && let VideoFrameUnit::Vp8 { frame: vp8_raw } = payload
-                {
-                    let cfg = Vp8FrameHeader::inspect(vp8_raw)
-                        .ok()
-                        .and_then(|h| h.keyframe().map(Vp8VideoConfig::from_keyframe_header))
-                        .unwrap_or_default();
-                    self.video_config = Some(VideoConfig::Vp8(cfg));
-                    if let Some(cat_evs) = self.rebuild_catalog()? {
-                        out.extend(cat_evs);
+                if self.video_config.is_none() {
+                    match payload {
+                        VideoFrameUnit::Vp8 { frame: vp8_raw } => {
+                            let cfg = Vp8FrameHeader::inspect(vp8_raw)
+                                .ok()
+                                .and_then(|h| {
+                                    h.keyframe().map(Vp8VideoConfig::from_keyframe_header)
+                                })
+                                .unwrap_or_default();
+                            self.video_config = Some(VideoConfig::Vp8(cfg));
+                            if let Some(cat_evs) = self.rebuild_catalog()? {
+                                out.extend(cat_evs);
+                            }
+                        }
+                        VideoFrameUnit::Vp9 { frame: vp9_raw } => {
+                            let cfg = inspect_vp9_sample(vp9_raw)
+                                .ok()
+                                .and_then(|h| {
+                                    h.intra_info()
+                                        .map(|i| Vp9VideoConfig::from_intra_info(h.profile, i))
+                                })
+                                .unwrap_or_default();
+                            self.video_config = Some(VideoConfig::Vp9(cfg));
+                            if let Some(cat_evs) = self.rebuild_catalog()? {
+                                out.extend(cat_evs);
+                            }
+                        }
+                        VideoFrameUnit::H264 { .. } => {}
                     }
                 }
 

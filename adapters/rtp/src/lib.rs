@@ -1,13 +1,16 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    video::{
+        VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig,
+        Vp9VideoConfig,
+    },
 };
 use rtp_formats::packet::{
     packetizer::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpPacketizerVideoItem,
         RtpTrivialPacketizerAACItem, RtpTrivialPacketizerH264Item, RtpTrivialPacketizerOpusItem,
-        RtpTrivialPacketizerVp8Item,
+        RtpTrivialPacketizerVp8Item, RtpTrivialPacketizerVp9Item,
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
@@ -25,6 +28,11 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
             )),
             VideoFrameUnit::Vp8 { frame } => Some(RtpPacketizerItem::Video(
                 RtpPacketizerVideoItem::Vp8(RtpTrivialPacketizerVp8Item {
+                    frames: vec![frame],
+                }),
+            )),
+            VideoFrameUnit::Vp9 { frame } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Vp9(RtpTrivialPacketizerVp9Item {
                     frames: vec![frame],
                 }),
             )),
@@ -62,8 +70,8 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
                     RtpTrivialPacketizerH264Item { nalus: nal_units },
                 )))
             }
-            VideoConfig::Vp8(_) => {
-                // VP8 carries sequence dimensions in-band inside every keyframe header (RFC 6386 §9.1).
+            VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => {
+                // VP8 & VP9 carry sequence dimensions in-band inside keyframe headers.
                 None
             }
         },
@@ -159,6 +167,18 @@ pub fn rtp_buffer_item_to_media_frame(
                 ),
                 payload: VideoFrameUnit::Vp8 { frame: vp8.frame },
             },
+            RtpBufferVideoItem::Vp9(vp9) => MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP9,
+                    if vp9.is_keyframe {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                ),
+                payload: VideoFrameUnit::Vp9 { frame: vp9.frame },
+            },
         },
     }
 }
@@ -221,6 +241,22 @@ pub fn extract_inband_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Med
             let cfg_frame = MediaFrame::VideoConfig {
                 timestamp_nano: 0,
                 config: Box::new(VideoConfig::Vp8(cfg)),
+                layer_id: None,
+            };
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Vp9(vp9)) => {
+            let info = vp9.intra_info.as_ref()?;
+            let cfg = Vp9VideoConfig::from_intra_info(vp9.profile, info);
+            let mut sig = Vec::with_capacity(16);
+            sig.extend_from_slice(&cfg.width.unwrap_or(0).to_be_bytes());
+            sig.extend_from_slice(&cfg.height.unwrap_or(0).to_be_bytes());
+            if let Ok(vpcc_bytes) = cfg.vpcc.encode_to_vec() {
+                sig.extend_from_slice(&vpcc_bytes);
+            }
+            let cfg_frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp9(cfg)),
                 layer_id: None,
             };
             Some((sig, cfg_frame))
