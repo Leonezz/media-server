@@ -269,7 +269,7 @@ pub struct OpusConfig {
     pub sample_rate: SampleRate,
     pub channels: ChannelLayout,
     pub pre_skip: u16,
-    pub output_gain: i16,
+    pub output_gain: codec_opus::head::Q7_8Db,
     pub channel_mapping: Option<codec_opus::head::OpusChannelMapping>,
     pub inband_fec: bool,
     pub dtx: bool,
@@ -281,7 +281,7 @@ impl Default for OpusConfig {
             sample_rate: SampleRate::Hz48000,
             channels: ChannelLayout::Stereo,
             pre_skip: codec_opus::head::DEFAULT_OPUS_PRE_SKIP,
-            output_gain: 0,
+            output_gain: codec_opus::head::Q7_8Db::UNITY,
             channel_mapping: None,
             inband_fec: true,
             dtx: false,
@@ -294,11 +294,13 @@ impl OpusConfig {
     pub fn to_opus_head(&self) -> CodecCommonResult<codec_opus::head::OpusHead> {
         let ch = self.channels.count();
         let mut head = if let Some(mapping) = &self.channel_mapping {
+            let output_channel_count = std::num::NonZeroU8::new(ch)
+                .ok_or(codec_opus::errors::OpusCodecError::InvalidChannelCount(0))?;
             codec_opus::head::OpusHead {
-                version: codec_opus::head::OPUS_HEAD_VERSION,
-                output_channel_count: ch,
+                version: codec_opus::head::OpusHeadVersion::V1,
+                output_channel_count,
                 pre_skip: self.pre_skip,
-                input_sample_rate: self.sample_rate.as_hz(),
+                input_sample_rate: std::num::NonZeroU32::new(self.sample_rate.as_hz()),
                 output_gain: self.output_gain,
                 channel_mapping: mapping.clone(),
             }
@@ -317,20 +319,18 @@ impl OpusConfig {
     /// Construct an [`OpusConfig`] from an RFC 7845 §5.1 [`codec_opus::head::OpusHead`].
     ///
     /// Per RFC 7587 / RFC 7845, Opus always decodes at the canonical 48 kHz clock rate even when
-    /// `input_sample_rate` is `0` (unspecified) or records a lower original capture rate.
+    /// `input_sample_rate` is `None` (`0`, unspecified) or records a lower original capture rate.
     pub fn from_opus_head(head: &codec_opus::head::OpusHead) -> Self {
-        let sample_rate = if head.input_sample_rate == 0 {
-            SampleRate::Hz48000
-        } else {
-            SampleRate::from_hz(head.input_sample_rate)
-        };
+        let sample_rate = head
+            .input_sample_rate
+            .map_or(SampleRate::Hz48000, |nz| SampleRate::from_hz(nz.get()));
         let channel_mapping = match &head.channel_mapping {
             codec_opus::head::OpusChannelMapping::Family0 => None,
             other => Some(other.clone()),
         };
         Self {
             sample_rate,
-            channels: ChannelLayout::from_count(head.output_channel_count),
+            channels: ChannelLayout::from_count(head.output_channel_count.get()),
             pre_skip: head.pre_skip,
             output_gain: head.output_gain,
             channel_mapping,
@@ -344,7 +344,7 @@ impl OpusConfig {
     pub fn requires_extradata(&self) -> bool {
         self.channels.count() > 2
             || self.channel_mapping.is_some()
-            || self.output_gain != 0
+            || !self.output_gain.is_zero()
             || (self.pre_skip != 0 && self.pre_skip != codec_opus::head::DEFAULT_OPUS_PRE_SKIP)
     }
 }

@@ -76,17 +76,13 @@ pub fn media_frame_to_flv_tag(
     nalu_size_length: u8,
 ) -> FlvAdapterResult<FLVTag> {
     assert!(nalu_size_length == 1 || nalu_size_length == 2 || nalu_size_length == 4);
-    let span = debug_span!("media frame to flv tag", nalu_size_length);
 
     let flv_dts_ms = frame.get_decode_timestamp_ms().to_u32().unwrap();
-    let _enter = span.enter();
     match frame {
         MediaFrame::Audio {
             frame_info,
             payload,
         } => {
-            let span = debug_span!("audio", ?frame_info);
-            let _enter = span.enter();
             let (audio_header, header_len) = match LegacyAudioTagHeader::try_from(frame_info) {
                 Ok(legacy_header) => {
                     let len = legacy_header.encoded_len();
@@ -151,8 +147,6 @@ pub fn media_frame_to_flv_tag(
             frame_info,
             payload,
         } => {
-            let span = debug_span!("video", ?frame_info);
-            let _enter = span.enter();
             let legacy_header: LegacyVideoTagHeader = frame_info.try_into()?;
             let bytes = payload
                 .encode_with_to_bytes(NaluPackaging::LengthPrefixed {
@@ -342,7 +336,7 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                 ),
                 None if tag_header_info.codec_id == AudioCodecCommon::OPUS => {
                     let ch = body.first().map_or(ChannelLayout::Stereo, |&b| {
-                        ChannelLayout::from_count(OpusToc::from_byte(b).channels())
+                        ChannelLayout::from_count(OpusToc::from_byte(b).channels().get())
                     });
                     (SampleRate::Hz48000, SampleFormat::S16, ch)
                 }
@@ -535,7 +529,7 @@ mod tests {
             sample_rate: SampleRate::Hz48000,
             channels: ChannelLayout::Channels(6),
             pre_skip: 312,
-            output_gain: -128,
+            output_gain: codec_opus::head::Q7_8Db::from_raw(-128),
             channel_mapping: None,
             inband_fec: true,
             dtx: false,
@@ -571,7 +565,7 @@ mod tests {
         match *config {
             AudioConfig::Opus(ref c) => {
                 assert_eq!(c.pre_skip, 312);
-                assert_eq!(c.output_gain, -128);
+                assert_eq!(c.output_gain, codec_opus::head::Q7_8Db::from_raw(-128));
                 assert_eq!(c.channels, ChannelLayout::Channels(6));
                 assert!(c.channel_mapping.is_some());
             }

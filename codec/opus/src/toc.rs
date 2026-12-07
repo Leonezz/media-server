@@ -8,8 +8,7 @@
 //! +-+-+-+-+-+-+-+-+
 //! ```
 
-use std::fmt;
-use std::time::Duration;
+use std::{fmt, num::NonZeroU8, time::Duration};
 
 use tokio_util::bytes::Buf;
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
@@ -143,6 +142,286 @@ impl OpusFrameDuration {
     }
 }
 
+/// Normative 32-entry 5-bit TOC `config` enumeration (`0..=31`, RFC 6716 §3.1 Table 2).
+///
+/// Modeling `config` as a closed 32-variant enum makes out-of-range indices (`>= 32`) and
+/// illegal `(mode, bandwidth, frame_duration)` combinations (such as CELT Medium-band or
+/// Hybrid 60 ms) unrepresentable at compile time.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OpusTocConfig {
+    SilkNb10Ms = 0,
+    SilkNb20Ms = 1,
+    SilkNb40Ms = 2,
+    SilkNb60Ms = 3,
+
+    SilkMb10Ms = 4,
+    SilkMb20Ms = 5,
+    SilkMb40Ms = 6,
+    SilkMb60Ms = 7,
+
+    SilkWb10Ms = 8,
+    SilkWb20Ms = 9,
+    SilkWb40Ms = 10,
+    SilkWb60Ms = 11,
+
+    HybridSwb10Ms = 12,
+    HybridSwb20Ms = 13,
+    HybridFb10Ms = 14,
+    HybridFb20Ms = 15,
+
+    CeltNb2_5Ms = 16,
+    CeltNb5Ms = 17,
+    CeltNb10Ms = 18,
+    CeltNb20Ms = 19,
+
+    CeltWb2_5Ms = 20,
+    CeltWb5Ms = 21,
+    CeltWb10Ms = 22,
+    CeltWb20Ms = 23,
+
+    CeltSwb2_5Ms = 24,
+    CeltSwb5Ms = 25,
+    CeltSwb10Ms = 26,
+    CeltSwb20Ms = 27,
+
+    CeltFb2_5Ms = 28,
+    CeltFb5Ms = 29,
+    CeltFb10Ms = 30,
+    CeltFb20Ms = 31,
+}
+
+impl OpusTocConfig {
+    /// Decode a 5-bit configuration index (`0..=31`) in `const` context.
+    pub const fn from_index_opt(index: u8) -> Option<Self> {
+        let ok = match index {
+            0 => Self::SilkNb10Ms,
+            1 => Self::SilkNb20Ms,
+            2 => Self::SilkNb40Ms,
+            3 => Self::SilkNb60Ms,
+            4 => Self::SilkMb10Ms,
+            5 => Self::SilkMb20Ms,
+            6 => Self::SilkMb40Ms,
+            7 => Self::SilkMb60Ms,
+            8 => Self::SilkWb10Ms,
+            9 => Self::SilkWb20Ms,
+            10 => Self::SilkWb40Ms,
+            11 => Self::SilkWb60Ms,
+            12 => Self::HybridSwb10Ms,
+            13 => Self::HybridSwb20Ms,
+            14 => Self::HybridFb10Ms,
+            15 => Self::HybridFb20Ms,
+            16 => Self::CeltNb2_5Ms,
+            17 => Self::CeltNb5Ms,
+            18 => Self::CeltNb10Ms,
+            19 => Self::CeltNb20Ms,
+            20 => Self::CeltWb2_5Ms,
+            21 => Self::CeltWb5Ms,
+            22 => Self::CeltWb10Ms,
+            23 => Self::CeltWb20Ms,
+            24 => Self::CeltSwb2_5Ms,
+            25 => Self::CeltSwb5Ms,
+            26 => Self::CeltSwb10Ms,
+            27 => Self::CeltSwb20Ms,
+            28 => Self::CeltFb2_5Ms,
+            29 => Self::CeltFb5Ms,
+            30 => Self::CeltFb10Ms,
+            31 => Self::CeltFb20Ms,
+            _ => return None,
+        };
+        Some(ok)
+    }
+
+    /// Decode a 5-bit configuration index (`0..=31`).
+    #[inline]
+    pub fn try_from_index(index: u8) -> OpusCodecResult<Self> {
+        Self::from_index_opt(index).ok_or(OpusCodecError::InvalidTocConfigIndex(index))
+    }
+
+    #[inline]
+    pub(crate) const fn from_low5_bits(bits: u8) -> Self {
+        match Self::from_index_opt(bits & 0x1F) {
+            Some(cfg) => cfg,
+            None => unreachable!(),
+        }
+    }
+
+    pub const fn from_parameters_opt(
+        mode: OpusMode,
+        bandwidth: OpusBandwidth,
+        frame_duration: OpusFrameDuration,
+    ) -> Option<Self> {
+        use OpusBandwidth::{Fullband, Mediumband, Narrowband, SuperWideband, Wideband};
+        use OpusFrameDuration::{Ms2_5, Ms5, Ms10, Ms20, Ms40, Ms60};
+        use OpusMode::{CeltOnly, Hybrid, SilkOnly};
+
+        let cfg = match (mode, bandwidth, frame_duration) {
+            (SilkOnly, Narrowband, Ms10) => Self::SilkNb10Ms,
+            (SilkOnly, Narrowband, Ms20) => Self::SilkNb20Ms,
+            (SilkOnly, Narrowband, Ms40) => Self::SilkNb40Ms,
+            (SilkOnly, Narrowband, Ms60) => Self::SilkNb60Ms,
+
+            (SilkOnly, Mediumband, Ms10) => Self::SilkMb10Ms,
+            (SilkOnly, Mediumband, Ms20) => Self::SilkMb20Ms,
+            (SilkOnly, Mediumband, Ms40) => Self::SilkMb40Ms,
+            (SilkOnly, Mediumband, Ms60) => Self::SilkMb60Ms,
+
+            (SilkOnly, Wideband, Ms10) => Self::SilkWb10Ms,
+            (SilkOnly, Wideband, Ms20) => Self::SilkWb20Ms,
+            (SilkOnly, Wideband, Ms40) => Self::SilkWb40Ms,
+            (SilkOnly, Wideband, Ms60) => Self::SilkWb60Ms,
+
+            (Hybrid, SuperWideband, Ms10) => Self::HybridSwb10Ms,
+            (Hybrid, SuperWideband, Ms20) => Self::HybridSwb20Ms,
+            (Hybrid, Fullband, Ms10) => Self::HybridFb10Ms,
+            (Hybrid, Fullband, Ms20) => Self::HybridFb20Ms,
+
+            (CeltOnly, Narrowband, Ms2_5) => Self::CeltNb2_5Ms,
+            (CeltOnly, Narrowband, Ms5) => Self::CeltNb5Ms,
+            (CeltOnly, Narrowband, Ms10) => Self::CeltNb10Ms,
+            (CeltOnly, Narrowband, Ms20) => Self::CeltNb20Ms,
+
+            (CeltOnly, Wideband, Ms2_5) => Self::CeltWb2_5Ms,
+            (CeltOnly, Wideband, Ms5) => Self::CeltWb5Ms,
+            (CeltOnly, Wideband, Ms10) => Self::CeltWb10Ms,
+            (CeltOnly, Wideband, Ms20) => Self::CeltWb20Ms,
+
+            (CeltOnly, SuperWideband, Ms2_5) => Self::CeltSwb2_5Ms,
+            (CeltOnly, SuperWideband, Ms5) => Self::CeltSwb5Ms,
+            (CeltOnly, SuperWideband, Ms10) => Self::CeltSwb10Ms,
+            (CeltOnly, SuperWideband, Ms20) => Self::CeltSwb20Ms,
+
+            (CeltOnly, Fullband, Ms2_5) => Self::CeltFb2_5Ms,
+            (CeltOnly, Fullband, Ms5) => Self::CeltFb5Ms,
+            (CeltOnly, Fullband, Ms10) => Self::CeltFb10Ms,
+            (CeltOnly, Fullband, Ms20) => Self::CeltFb20Ms,
+
+            _ => return None,
+        };
+        Some(cfg)
+    }
+
+    pub fn from_parameters(
+        mode: OpusMode,
+        bandwidth: OpusBandwidth,
+        frame_duration: OpusFrameDuration,
+    ) -> OpusCodecResult<Self> {
+        Self::from_parameters_opt(mode, bandwidth, frame_duration).ok_or(
+            OpusCodecError::UnsupportedTocConfiguration {
+                mode,
+                bandwidth,
+                frame_duration,
+            },
+        )
+    }
+
+    #[inline]
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn parameters(self) -> (OpusMode, OpusBandwidth, OpusFrameDuration) {
+        use OpusBandwidth::{Fullband, Mediumband, Narrowband, SuperWideband, Wideband};
+        use OpusFrameDuration::{Ms2_5, Ms5, Ms10, Ms20, Ms40, Ms60};
+        use OpusMode::{CeltOnly, Hybrid, SilkOnly};
+
+        match self {
+            Self::SilkNb10Ms => (SilkOnly, Narrowband, Ms10),
+            Self::SilkNb20Ms => (SilkOnly, Narrowband, Ms20),
+            Self::SilkNb40Ms => (SilkOnly, Narrowband, Ms40),
+            Self::SilkNb60Ms => (SilkOnly, Narrowband, Ms60),
+
+            Self::SilkMb10Ms => (SilkOnly, Mediumband, Ms10),
+            Self::SilkMb20Ms => (SilkOnly, Mediumband, Ms20),
+            Self::SilkMb40Ms => (SilkOnly, Mediumband, Ms40),
+            Self::SilkMb60Ms => (SilkOnly, Mediumband, Ms60),
+
+            Self::SilkWb10Ms => (SilkOnly, Wideband, Ms10),
+            Self::SilkWb20Ms => (SilkOnly, Wideband, Ms20),
+            Self::SilkWb40Ms => (SilkOnly, Wideband, Ms40),
+            Self::SilkWb60Ms => (SilkOnly, Wideband, Ms60),
+
+            Self::HybridSwb10Ms => (Hybrid, SuperWideband, Ms10),
+            Self::HybridSwb20Ms => (Hybrid, SuperWideband, Ms20),
+            Self::HybridFb10Ms => (Hybrid, Fullband, Ms10),
+            Self::HybridFb20Ms => (Hybrid, Fullband, Ms20),
+
+            Self::CeltNb2_5Ms => (CeltOnly, Narrowband, Ms2_5),
+            Self::CeltNb5Ms => (CeltOnly, Narrowband, Ms5),
+            Self::CeltNb10Ms => (CeltOnly, Narrowband, Ms10),
+            Self::CeltNb20Ms => (CeltOnly, Narrowband, Ms20),
+
+            Self::CeltWb2_5Ms => (CeltOnly, Wideband, Ms2_5),
+            Self::CeltWb5Ms => (CeltOnly, Wideband, Ms5),
+            Self::CeltWb10Ms => (CeltOnly, Wideband, Ms10),
+            Self::CeltWb20Ms => (CeltOnly, Wideband, Ms20),
+
+            Self::CeltSwb2_5Ms => (CeltOnly, SuperWideband, Ms2_5),
+            Self::CeltSwb5Ms => (CeltOnly, SuperWideband, Ms5),
+            Self::CeltSwb10Ms => (CeltOnly, SuperWideband, Ms10),
+            Self::CeltSwb20Ms => (CeltOnly, SuperWideband, Ms20),
+
+            Self::CeltFb2_5Ms => (CeltOnly, Fullband, Ms2_5),
+            Self::CeltFb5Ms => (CeltOnly, Fullband, Ms5),
+            Self::CeltFb10Ms => (CeltOnly, Fullband, Ms10),
+            Self::CeltFb20Ms => (CeltOnly, Fullband, Ms20),
+        }
+    }
+
+    #[inline]
+    pub const fn mode(self) -> OpusMode {
+        self.parameters().0
+    }
+
+    #[inline]
+    pub const fn bandwidth(self) -> OpusBandwidth {
+        self.parameters().1
+    }
+
+    #[inline]
+    pub const fn frame_duration(self) -> OpusFrameDuration {
+        self.parameters().2
+    }
+}
+
+impl TryFrom<u8> for OpusTocConfig {
+    type Error = OpusCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_index(value)
+    }
+}
+
+/// Single-stream TOC channel mode bit (`s` bit in RFC 6716 §3.1: `0` = mono, `1` = stereo).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpusChannelMode {
+    Mono = 0,
+    Stereo = 1,
+}
+
+impl OpusChannelMode {
+    #[inline]
+    pub const fn from_stereo_flag(stereo: bool) -> Self {
+        if stereo { Self::Stereo } else { Self::Mono }
+    }
+
+    #[inline]
+    pub const fn is_stereo(self) -> bool {
+        matches!(self, Self::Stereo)
+    }
+
+    #[inline]
+    pub const fn channels(self) -> NonZeroU8 {
+        match self {
+            Self::Mono => NonZeroU8::new(1).unwrap(),
+            Self::Stereo => NonZeroU8::new(2).unwrap(),
+        }
+    }
+}
+
 /// 2-bit packet frame packing code (`c` bits `0..=3`, RFC 6716 §3.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,14 +456,8 @@ impl OpusFrameCountCode {
 /// Parsed RFC 6716 §3.1 Table of Contents (TOC) byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpusToc {
-    /// 5-bit configuration number (`0..=31`).
-    pub config: u8,
-    pub mode: OpusMode,
-    pub bandwidth: OpusBandwidth,
-    pub frame_duration: OpusFrameDuration,
-    /// `s` bit: `false` = mono (`1` channel), `true` = stereo (`2` channels).
-    pub stereo: bool,
-    /// `c` bits (`0..=3`): packet frame packing code.
+    pub config: OpusTocConfig,
+    pub channel_mode: OpusChannelMode,
     pub frame_count_code: OpusFrameCountCode,
 }
 
@@ -192,41 +465,28 @@ impl OpusToc {
     /// Decode all 8 bits of an RFC 6716 §3.1 TOC byte (infallible for all 256 byte values).
     #[inline]
     pub const fn from_byte(byte: u8) -> Self {
-        let config = byte >> 3;
-        let stereo = (byte & 0x04) != 0;
+        let config = OpusTocConfig::from_low5_bits(byte >> 3);
+        let channel_mode = OpusChannelMode::from_stereo_flag((byte & 0x04) != 0);
         let frame_count_code = OpusFrameCountCode::from_bits(byte & 0x03);
-        let (mode, bandwidth, frame_duration) = decode_config_table(config);
         Self {
             config,
-            mode,
-            bandwidth,
-            frame_duration,
-            stereo,
+            channel_mode,
             frame_count_code,
         }
     }
 
     /// Construct a validated [`OpusToc`] from semantic coding parameters.
-    pub const fn from_parameters(
+    pub fn from_parameters(
         mode: OpusMode,
         bandwidth: OpusBandwidth,
         frame_duration: OpusFrameDuration,
-        stereo: bool,
+        channel_mode: OpusChannelMode,
         frame_count_code: OpusFrameCountCode,
     ) -> OpusCodecResult<Self> {
-        let Some(config) = encode_config_table(mode, bandwidth, frame_duration) else {
-            return Err(OpusCodecError::UnsupportedTocConfiguration {
-                mode,
-                bandwidth,
-                frame_duration,
-            });
-        };
+        let config = OpusTocConfig::from_parameters(mode, bandwidth, frame_duration)?;
         Ok(Self {
             config,
-            mode,
-            bandwidth,
-            frame_duration,
-            stereo,
+            channel_mode,
             frame_count_code,
         })
     }
@@ -240,13 +500,35 @@ impl OpusToc {
     /// Encode into a single RFC 6716 TOC byte.
     #[inline]
     pub const fn to_byte(self) -> u8 {
-        ((self.config & 0x1F) << 3) | ((self.stereo as u8) << 2) | self.frame_count_code.to_bits()
+        (self.config.index() << 3)
+            | ((self.channel_mode as u8) << 2)
+            | self.frame_count_code.to_bits()
     }
 
-    /// Number of channels signaled in this single Opus stream (`1` or `2`).
     #[inline]
-    pub const fn channels(self) -> u8 {
-        if self.stereo { 2 } else { 1 }
+    pub const fn mode(self) -> OpusMode {
+        self.config.mode()
+    }
+
+    #[inline]
+    pub const fn bandwidth(self) -> OpusBandwidth {
+        self.config.bandwidth()
+    }
+
+    #[inline]
+    pub const fn frame_duration(self) -> OpusFrameDuration {
+        self.config.frame_duration()
+    }
+
+    #[inline]
+    pub const fn is_stereo(self) -> bool {
+        self.channel_mode.is_stereo()
+    }
+
+    /// Non-zero number of channels signaled in this single Opus stream (`1` or `2`).
+    #[inline]
+    pub const fn channels(self) -> NonZeroU8 {
+        self.channel_mode.channels()
     }
 }
 
@@ -289,108 +571,4 @@ impl WireEncode for OpusToc {
     fn encoded_size_hint(&self) -> usize {
         1
     }
-}
-
-/// Normative RFC 6716 §3.1 Table 2 lookup (`config 0..=31`).
-const fn decode_config_table(config: u8) -> (OpusMode, OpusBandwidth, OpusFrameDuration) {
-    use OpusBandwidth::{Fullband, Mediumband, Narrowband, SuperWideband, Wideband};
-    use OpusFrameDuration::{Ms2_5, Ms5, Ms10, Ms20, Ms40, Ms60};
-    use OpusMode::{CeltOnly, Hybrid, SilkOnly};
-
-    match config & 0x1F {
-        0 => (SilkOnly, Narrowband, Ms10),
-        1 => (SilkOnly, Narrowband, Ms20),
-        2 => (SilkOnly, Narrowband, Ms40),
-        3 => (SilkOnly, Narrowband, Ms60),
-
-        4 => (SilkOnly, Mediumband, Ms10),
-        5 => (SilkOnly, Mediumband, Ms20),
-        6 => (SilkOnly, Mediumband, Ms40),
-        7 => (SilkOnly, Mediumband, Ms60),
-
-        8 => (SilkOnly, Wideband, Ms10),
-        9 => (SilkOnly, Wideband, Ms20),
-        10 => (SilkOnly, Wideband, Ms40),
-        11 => (SilkOnly, Wideband, Ms60),
-
-        12 => (Hybrid, SuperWideband, Ms10),
-        13 => (Hybrid, SuperWideband, Ms20),
-        14 => (Hybrid, Fullband, Ms10),
-        15 => (Hybrid, Fullband, Ms20),
-
-        16 => (CeltOnly, Narrowband, Ms2_5),
-        17 => (CeltOnly, Narrowband, Ms5),
-        18 => (CeltOnly, Narrowband, Ms10),
-        19 => (CeltOnly, Narrowband, Ms20),
-
-        20 => (CeltOnly, Wideband, Ms2_5),
-        21 => (CeltOnly, Wideband, Ms5),
-        22 => (CeltOnly, Wideband, Ms10),
-        23 => (CeltOnly, Wideband, Ms20),
-
-        24 => (CeltOnly, SuperWideband, Ms2_5),
-        25 => (CeltOnly, SuperWideband, Ms5),
-        26 => (CeltOnly, SuperWideband, Ms10),
-        27 => (CeltOnly, SuperWideband, Ms20),
-
-        28 => (CeltOnly, Fullband, Ms2_5),
-        29 => (CeltOnly, Fullband, Ms5),
-        30 => (CeltOnly, Fullband, Ms10),
-        _ => (CeltOnly, Fullband, Ms20),
-    }
-}
-
-const fn encode_config_table(
-    mode: OpusMode,
-    bandwidth: OpusBandwidth,
-    frame_duration: OpusFrameDuration,
-) -> Option<u8> {
-    use OpusBandwidth::{Fullband, Mediumband, Narrowband, SuperWideband, Wideband};
-    use OpusFrameDuration::{Ms2_5, Ms5, Ms10, Ms20, Ms40, Ms60};
-    use OpusMode::{CeltOnly, Hybrid, SilkOnly};
-
-    let code = match (mode, bandwidth, frame_duration) {
-        (SilkOnly, Narrowband, Ms10) => 0,
-        (SilkOnly, Narrowband, Ms20) => 1,
-        (SilkOnly, Narrowband, Ms40) => 2,
-        (SilkOnly, Narrowband, Ms60) => 3,
-
-        (SilkOnly, Mediumband, Ms10) => 4,
-        (SilkOnly, Mediumband, Ms20) => 5,
-        (SilkOnly, Mediumband, Ms40) => 6,
-        (SilkOnly, Mediumband, Ms60) => 7,
-
-        (SilkOnly, Wideband, Ms10) => 8,
-        (SilkOnly, Wideband, Ms20) => 9,
-        (SilkOnly, Wideband, Ms40) => 10,
-        (SilkOnly, Wideband, Ms60) => 11,
-
-        (Hybrid, SuperWideband, Ms10) => 12,
-        (Hybrid, SuperWideband, Ms20) => 13,
-        (Hybrid, Fullband, Ms10) => 14,
-        (Hybrid, Fullband, Ms20) => 15,
-
-        (CeltOnly, Narrowband, Ms2_5) => 16,
-        (CeltOnly, Narrowband, Ms5) => 17,
-        (CeltOnly, Narrowband, Ms10) => 18,
-        (CeltOnly, Narrowband, Ms20) => 19,
-
-        (CeltOnly, Wideband, Ms2_5) => 20,
-        (CeltOnly, Wideband, Ms5) => 21,
-        (CeltOnly, Wideband, Ms10) => 22,
-        (CeltOnly, Wideband, Ms20) => 23,
-
-        (CeltOnly, SuperWideband, Ms2_5) => 24,
-        (CeltOnly, SuperWideband, Ms5) => 25,
-        (CeltOnly, SuperWideband, Ms10) => 26,
-        (CeltOnly, SuperWideband, Ms20) => 27,
-
-        (CeltOnly, Fullband, Ms2_5) => 28,
-        (CeltOnly, Fullband, Ms5) => 29,
-        (CeltOnly, Fullband, Ms10) => 30,
-        (CeltOnly, Fullband, Ms20) => 31,
-
-        _ => return None,
-    };
-    Some(code)
 }

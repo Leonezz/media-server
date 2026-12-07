@@ -260,7 +260,7 @@ mod tests {
             sample_rate: SampleRate::Hz48000,
             channels: ChannelLayout::Channels(6),
             pre_skip: 384,
-            output_gain: 256,
+            output_gain: codec_opus::head::Q7_8Db::from_raw(256),
             channel_mapping: None,
             inband_fec: true,
             dtx: false,
@@ -277,7 +277,7 @@ mod tests {
         match decoded_cfg {
             AudioConfig::Opus(c) => {
                 assert_eq!(c.pre_skip, 384);
-                assert_eq!(c.output_gain, 256);
+                assert_eq!(c.output_gain, codec_opus::head::Q7_8Db::from_raw(256));
                 assert_eq!(c.channels, ChannelLayout::Channels(6));
                 assert!(c.channel_mapping.is_some());
             }

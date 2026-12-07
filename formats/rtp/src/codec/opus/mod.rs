@@ -20,7 +20,7 @@ use crate::{
     payload_types::rtp_payload_type::OPUS_AUDIO,
 };
 
-pub use parameters::RtpOpusFmtp;
+pub use parameters::{OpusBitrateBps, OpusPtimeMs, OpusSampleRateHint, RtpOpusFmtp};
 
 pub const OPUS_RTP_CLOCK_RATE: u64 = 48_000;
 /// Default 20 ms frame duration (`960` samples @ 48 kHz) used when packetizing non-RFC6716 test payloads.
@@ -224,15 +224,23 @@ mod tests {
     #[test]
     fn test_rfc7587_opus_fmtp_parse_display_and_config_conversion() {
         let parsed: RtpOpusFmtp =
-            "minptime=10;useinbandfec=1;usedtx=1;stereo=1;sprop-stereo=1;maxaveragebitrate=64000;x-custom=foo"
+            "minptime=10;useinbandfec=1;usedtx=1;stereo=1;sprop-stereo=1;maxplaybackrate=16000;maxaveragebitrate=64000;x-custom=foo"
                 .parse()
                 .unwrap();
-        assert_eq!(parsed.minptime, Some(10));
+        assert_eq!(parsed.minptime, Some(OpusPtimeMs::MS_10));
         assert_eq!(parsed.useinbandfec, Some(true));
         assert_eq!(parsed.usedtx, Some(true));
         assert_eq!(parsed.stereo, Some(true));
         assert_eq!(parsed.sprop_stereo, Some(true));
-        assert_eq!(parsed.maxaveragebitrate, Some(64_000));
+        assert_eq!(parsed.maxplaybackrate, Some(OpusSampleRateHint::WB));
+        assert_eq!(
+            parsed.maxplaybackrate.unwrap().effective_bandwidth(),
+            codec_opus::toc::OpusBandwidth::Wideband
+        );
+        assert_eq!(
+            parsed.maxaveragebitrate,
+            Some(OpusBitrateBps::try_new(64_000).unwrap())
+        );
 
         let cfg = parsed.to_opus_config();
         assert_eq!(cfg.channels, ChannelLayout::Stereo);
@@ -251,8 +259,11 @@ mod tests {
         let mono_fmtp = RtpOpusFmtp::from(&mono_cfg);
         assert_eq!(mono_fmtp.to_string(), "minptime=10;useinbandfec=0");
 
-        // Reject out-of-range bitrate & non-binary flag
+        // Reject out-of-range bitrate, ptime, sample rate & non-binary flag
         assert!("maxaveragebitrate=999999".parse::<RtpOpusFmtp>().is_err());
+        assert!("minptime=2".parse::<RtpOpusFmtp>().is_err());
+        assert!("maxptime=121".parse::<RtpOpusFmtp>().is_err());
+        assert!("maxplaybackrate=4000".parse::<RtpOpusFmtp>().is_err());
         assert!("useinbandfec=2".parse::<RtpOpusFmtp>().is_err());
     }
 }
