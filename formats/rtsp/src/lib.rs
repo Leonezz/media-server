@@ -1,28 +1,16 @@
-use std::{
-    fmt,
-    io::{self, BufRead, Read, Seek},
-    str::FromStr,
-};
+use std::{fmt, str::FromStr};
 
-use byteorder::ReadBytesExt;
-use consts::{
-    common::{LF, SPACE_STR},
-    methods::RtspMethod,
-    version::RtspVersion,
-};
+use consts::{common::SPACE_STR, methods::RtspMethod, version::RtspVersion};
 use errors::RtspMessageError;
 use interleaved::{DOLLAR_SIGN, RtspInterleavedPacket};
 use request::RtspRequest;
 use response::RtspResponse;
 use tokio_util::{
-    bytes::{Buf, BufMut},
+    bytes::{Buf, BytesMut},
     codec::{Decoder, Encoder},
 };
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    reader::{ReadFrom, TryReadFrom, TryReadRemainingFrom},
-    writer::WriteTo,
-};
+use util::try_read_line;
+use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
 
 pub mod consts;
 pub mod errors;
@@ -41,58 +29,33 @@ pub enum RtspMessage {
     Interleaved(RtspInterleavedPacket),
 }
 
-impl<R: io::BufRead> ReadFrom<R> for RtspMessage {
-    type Error = RtspMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let buffer = reader.fill_buf()?;
-        let (res, position) = {
-            let mut cursor = io::Cursor::new(buffer);
-            (
-                Self::try_read_from(&mut cursor)?.ok_or(
-                    RtspMessageError::InvalidRtspMessageFormat(
-                        "rtsp message is incomplete".to_string(),
-                    ),
-                ),
-                cursor.position(),
-            )
+impl RtspMessage {
+    pub fn try_decode_text<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+    ) -> Result<Option<Self>, RtspMessageError> {
+        let mut forked = reader.fork();
+        let Some(first_line) = try_read_line(&mut forked)? else {
+            return Ok(None);
         };
-        if res.is_ok() {
-            reader.consume(position as usize);
-        }
-        res
-    }
-}
-
-impl<R: AsRef<[u8]>> TryReadFrom<R> for RtspMessage {
-    type Error = RtspMessageError;
-    fn try_read_from(reader: &mut io::Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        if !reader.has_remaining() {
-            return Ok(None);
-        }
-
-        let first_byte = reader.read_u8().unwrap();
-        if first_byte == DOLLAR_SIGN {
-            return RtspInterleavedPacket::try_read_remaining_from(first_byte, reader)
-                .map(|interleaved| interleaved.map(Self::Interleaved));
-        }
-        reader.seek_relative(-1).unwrap();
-
-        if !reader.fill_buf()?.contains(&LF) {
-            return Ok(None);
-        }
-        let mut first_line = String::new();
-        reader.fill_buf()?.read_line(&mut first_line)?;
-        if let Some((first_word, _)) = first_line.split_once(SPACE_STR) {
+        if let Some((first_word, rest)) = first_line.split_once(SPACE_STR) {
             if let Ok(method) = RtspMethod::from_str(first_word) {
-                reader.consume(first_word.len());
-                return RtspRequest::try_read_remaining_from(method, reader)
-                    .map(|req| req.map(Self::Request));
+                let Some(req) =
+                    RtspRequest::try_decode_after_first_line(method, rest, &mut forked)?
+                else {
+                    return Ok(None);
+                };
+                *reader = forked;
+                return Ok(Some(Self::Request(req)));
             }
 
             if let Ok(version) = RtspVersion::from_str(first_word) {
-                reader.consume(first_word.len());
-                return RtspResponse::try_read_remaining_from(version, reader)
-                    .map(|res| res.map(Self::Response));
+                let Some(res) =
+                    RtspResponse::try_decode_after_first_line(version, rest, &mut forked)?
+                else {
+                    return Ok(None);
+                };
+                *reader = forked;
+                return Ok(Some(Self::Response(res)));
             }
         }
 
@@ -103,15 +66,51 @@ impl<R: AsRef<[u8]>> TryReadFrom<R> for RtspMessage {
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtspMessage {
+impl WireDecode for RtspMessage {
     type Error = RtspMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        match self {
-            Self::Request(req) => write!(writer, "{}", req)?,
-            Self::Response(res) => write!(writer, "{}", res)?,
-            Self::Interleaved(interleaved) => interleaved.write_to(writer)?,
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let first = reader.peek_u8()?;
+        if first == DOLLAR_SIGN {
+            return RtspInterleavedPacket::decode(reader).map(Self::Interleaved);
         }
-        Ok(())
+        Self::try_decode_text(reader)?.ok_or_else(|| {
+            RtspMessageError::InvalidRtspMessageFormat("rtsp message is incomplete".to_string())
+        })
+    }
+}
+
+impl WireEncode for RtspMessage {
+    type Error = RtspMessageError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        match self {
+            Self::Request(req) => req.encode(writer),
+            Self::Response(res) => res.encode(writer),
+            Self::Interleaved(interleaved) => interleaved.encode(writer),
+        }
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        match self {
+            Self::Interleaved(pkt) => pkt.encoded_len(),
+            Self::Request(_) | Self::Response(_) => 256,
+        }
+    }
+}
+
+impl WireFrame for RtspMessage {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        if buf[0] == DOLLAR_SIGN {
+            RtspInterleavedPacket::peek_frame_len(buf)
+        } else {
+            let mut reader = ByteReader::from_slice(buf);
+            let initial = reader.remaining();
+            Ok(Self::try_decode_text(&mut reader)?.map(|_| initial - reader.remaining()))
+        }
     }
 }
 
@@ -121,26 +120,21 @@ impl fmt::Display for RtspMessage {
             Self::Request(req) => write!(f, "{}", req),
             Self::Response(res) => write!(f, "{}", res),
             Self::Interleaved(interleaved) => {
-                let mut bytes = Vec::with_capacity(interleaved.get_packet_bytes_count());
-                interleaved.write_to(&mut bytes).unwrap();
+                let bytes = interleaved.encode_to_bytes().unwrap();
                 write!(f, "{}", String::from_utf8_lossy(bytes.as_ref()))
             }
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct RtspMessageFramed;
 
 impl Encoder<RtspMessage> for RtspMessageFramed {
     type Error = RtspMessageError;
 
-    fn encode(
-        &mut self,
-        item: RtspMessage,
-        dst: &mut tokio_util::bytes::BytesMut,
-    ) -> Result<(), Self::Error> {
-        item.write_to(&mut dst.writer())
+    fn encode(&mut self, item: RtspMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        FramedWireCodec::<RtspMessage>::new().encode(item, dst)
     }
 }
 
@@ -148,19 +142,8 @@ impl Decoder for RtspMessageFramed {
     type Error = RtspMessageError;
     type Item = RtspMessage;
 
-    fn decode(
-        &mut self,
-        src: &mut tokio_util::bytes::BytesMut,
-    ) -> Result<Option<Self::Item>, Self::Error> {
-        let (res, position) = {
-            let mut cursor = io::Cursor::new(&src);
-            let res = RtspMessage::try_read_from(cursor.by_ref());
-            (res, cursor.position())
-        };
-        if let Ok(Some(_)) = res {
-            src.advance(position as usize);
-        }
-        res
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        FramedWireCodec::<RtspMessage>::new().decode(src)
     }
 }
 

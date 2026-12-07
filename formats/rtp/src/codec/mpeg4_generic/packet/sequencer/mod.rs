@@ -11,11 +11,9 @@ use crate::{
 };
 use de_interleaving::RtpMpeg4GenericDeInterleavingBuffer;
 use fragments::RtpMpeg4GenericFragmentationBuffer;
-use tokio_util::{bytes::Buf, either::Either};
-use utils::traits::{
-    buffer::{GenericFragmentComposer, GenericSequencer},
-    reader::ReadRemainingFrom,
-};
+use tokio_util::either::Either;
+use utils::traits::buffer::{GenericFragmentComposer, GenericSequencer};
+use wire_codec::WireDecodeWith;
 
 pub mod de_interleaving;
 pub mod fragments;
@@ -99,9 +97,9 @@ impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
         &mut self,
         packet: crate::packet::RtpTrivialPacket,
     ) -> Result<(), crate::errors::RtpError> {
-        let packet = RtpMpeg4GenericPacket::read_remaining_from(
+        let packet = RtpMpeg4GenericPacket::decode_with_from_bytes(
+            packet.payload,
             (&self.params, &packet.header),
-            &mut packet.payload.reader(),
         )
         .map_err(|err| RtpError::Mpeg4SequenceFailed(format!("{}", err)))?;
 

@@ -4,11 +4,14 @@ use flv_adapter::errors::FlvAdapterError;
 use rtmp_formats::{chunk::errors::ChunkMessageError, handshake::errors::HandshakeError};
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum RtmpServerError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("handshake failed: {0:?}")]
     HandshakeFailed(#[from] HandshakeError),
     #[error("chunk message read failed: {0:?}")]

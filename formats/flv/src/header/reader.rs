@@ -1,21 +1,21 @@
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecode};
+
 use crate::errors::FLVError;
-use byteorder::{BigEndian, ReadBytesExt};
-use std::io;
-use utils::traits::reader::ReadFrom;
 
 use super::FLVHeader;
 
-impl<R: io::Read> ReadFrom<R> for FLVHeader {
+impl WireDecode for FLVHeader {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let mut signature = [0; 3];
-        reader.read_exact(&mut signature)?;
-        if signature != [b'F', b'L', b'V'] {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let signature = reader.read_array::<3>()?;
+        if signature != *b"FLV" {
             return Err(FLVError::UnknownSignature(signature));
         }
         let version = reader.read_u8()?;
         let byte = reader.read_u8()?;
-        let data_offset = reader.read_u32::<BigEndian>()?;
+        let data_offset = reader.read_u32_be()?;
         Ok(FLVHeader {
             flv_marker: signature,
             flv_version: version,

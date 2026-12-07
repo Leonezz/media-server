@@ -1,9 +1,10 @@
 //! @see: RFC 6184 5.7.2. Multi-Time Aggregation Packets (MTAPs)
-use crate::codec::h264::{errors::RtpH264Error, util};
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+
 use codec_h264::nalu::NalUnit;
-use std::io;
-use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, reader::ReadFrom, writer::WriteTo};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+
+use crate::codec::h264::{errors::RtpH264Error, util};
 
 #[derive(Debug)]
 pub struct MtapNalUnit<T: Into<u32>> {
@@ -52,19 +53,24 @@ pub struct Mtap16Format {
     pub nal_units: Vec<MtapNalUnit<u16>>,
 }
 
-impl<R: io::Read> ReadFrom<R> for Mtap16Format {
+impl Mtap16Format {
+    pub fn encoded_len(&self) -> usize {
+        2 + self
+            .nal_units
+            .iter()
+            .map(|cur| 2 + 1 + 2 + cur.nal_unit.encoded_len())
+            .sum::<usize>()
+    }
+}
+
+impl WireDecode for Mtap16Format {
     type Error = RtpH264Error;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let decode_order_number_base = reader.read_u16::<BigEndian>()?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let decode_order_number_base = reader.read_u16_be()?;
         let nal_units = util::read_aggregated_mtap16_nal_units(reader)?
             .into_iter()
-            .map(
-                |(nal_unit, decode_order_number_diff, timestamp_offset)| MtapNalUnit {
-                    nal_unit,
-                    timestamp_offset,
-                    decode_order_number_diff,
-                },
-            )
+            .map(MtapNalUnit::from)
             .collect();
         Ok(Self {
             decode_order_number_base,
@@ -73,32 +79,25 @@ impl<R: io::Read> ReadFrom<R> for Mtap16Format {
     }
 }
 
-impl<W: io::Write> WriteTo<W> for Mtap16Format {
+impl WireEncode for Mtap16Format {
     type Error = RtpH264Error;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u16::<BigEndian>(self.decode_order_number_base)?;
-        self.nal_units.iter().try_for_each(|nalu| {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u16_be(self.decode_order_number_base);
+        for nalu in &self.nal_units {
             util::write_aggregated_mtap16_nal_unit(
-                writer.by_ref(),
+                writer,
                 &nalu.nal_unit,
                 nalu.decode_order_number_diff,
                 nalu.timestamp_offset,
-            )
-        })?;
+            )?;
+        }
         Ok(())
     }
-}
 
-impl DynamicSizedPacket for Mtap16Format {
-    fn get_packet_bytes_count(&self) -> usize {
-        2 // donb 
-        + self.nal_units.iter().fold(0, |prev, cur| {
-            prev
-            + 2 // nalu size
-            + 1 // dond
-            + 2 // timestamp offset
-            + cur.nal_unit.get_packet_bytes_count()
-        })
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -133,19 +132,24 @@ pub struct Mtap24Format {
     pub nal_units: Vec<MtapNalUnit<u32>>,
 }
 
-impl<R: io::Read> ReadFrom<R> for Mtap24Format {
+impl Mtap24Format {
+    pub fn encoded_len(&self) -> usize {
+        2 + self
+            .nal_units
+            .iter()
+            .map(|cur| 2 + 1 + 3 + cur.nal_unit.encoded_len())
+            .sum::<usize>()
+    }
+}
+
+impl WireDecode for Mtap24Format {
     type Error = RtpH264Error;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let decode_order_number_base = reader.read_u16::<BigEndian>()?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let decode_order_number_base = reader.read_u16_be()?;
         let nal_units = util::read_aggregated_mtap24_nal_units(reader)?
             .into_iter()
-            .map(
-                |(nal_unit, decode_order_number_diff, timestamp_offset)| MtapNalUnit {
-                    nal_unit,
-                    timestamp_offset,
-                    decode_order_number_diff,
-                },
-            )
+            .map(MtapNalUnit::from)
             .collect();
         Ok(Self {
             decode_order_number_base,
@@ -154,32 +158,24 @@ impl<R: io::Read> ReadFrom<R> for Mtap24Format {
     }
 }
 
-impl<W: io::Write> WriteTo<W> for Mtap24Format {
+impl WireEncode for Mtap24Format {
     type Error = RtpH264Error;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u16::<BigEndian>(self.decode_order_number_base)?;
-        self.nal_units.iter().try_for_each(|nalu| {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u16_be(self.decode_order_number_base);
+        for nalu in &self.nal_units {
             util::write_aggregated_mtap24_nal_unit(
-                writer.by_ref(),
+                writer,
                 &nalu.nal_unit,
                 nalu.decode_order_number_diff,
                 nalu.timestamp_offset,
-            )
-        })?;
-
+            )?;
+        }
         Ok(())
     }
-}
 
-impl DynamicSizedPacket for Mtap24Format {
-    fn get_packet_bytes_count(&self) -> usize {
-        2 // donb
-        + self.nal_units.iter().fold(0, |prev, cur|
-            prev
-            + 2 // nalu size
-            + 1 // dond
-            + 3 // timestamp offset
-            + cur.nal_unit.get_packet_bytes_count()
-        )
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }

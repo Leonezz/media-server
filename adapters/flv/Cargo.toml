@@ -10,7 +10,6 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
-bitstream-io = { workspace = true }
 num = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
@@ -18,9 +17,8 @@ tracing = { workspace = true }
 
 amf-formats = { workspace = true }
 codec-aac = { workspace = true }
-codec-bitstream = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 flv-formats = { workspace = true }
 stream-center = { workspace = true }
-utils = { workspace = true }
+wire-codec = { workspace = true }

@@ -1,10 +1,11 @@
-use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{ByteReader, ByteWriter};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     varint::{
-        QUIC_VARINT_MAX, QuicVarInt, read_varint_bytes, varint_bytes_encoded_len,
-        write_varint_bytes,
+        QUIC_VARINT_MAX, QuicVarInt, read_varint_bytes, read_varint_u64, varint_bytes_encoded_len,
+        write_varint_bytes, write_varint_u64,
     },
 };
 
@@ -78,42 +79,64 @@ impl RawKeyValuePair {
     }
 }
 
-fn encode_sorted_delta_kvps<B: BufMut>(
-    pairs: &[RawKeyValuePair],
-    buf: &mut B,
-) -> MoqFormatResult<()> {
-    let mut sorted: Vec<&RawKeyValuePair> = pairs.iter().collect();
-    sorted.sort_by_key(|p| p.key);
-
+fn sorted_delta_kvps_encoded_len(sorted: &[&RawKeyValuePair]) -> MoqFormatResult<usize> {
+    let mut len = 0usize;
     let mut prev_key = 0u64;
     for pair in sorted {
         pair.validate()?;
         let delta = pair.key.checked_sub(prev_key).ok_or_else(|| {
             MoqFormatError::KeyValueFormatting("non-monotonic key order".to_owned())
         })?;
-        QuicVarInt::new(delta)?.write_buf(buf)?;
+        len += QuicVarInt::encoded_len(delta);
+        len += match &pair.value {
+            RawParamValue::VarInt(v) => QuicVarInt::encoded_len(*v),
+            RawParamValue::Bytes(b) => varint_bytes_encoded_len(b),
+        };
+        prev_key = pair.key;
+    }
+    Ok(len)
+}
+
+fn write_sorted_delta_kvps(
+    sorted: &[&RawKeyValuePair],
+    writer: &mut ByteWriter<'_>,
+) -> MoqFormatResult<()> {
+    let mut prev_key = 0u64;
+    for pair in sorted {
+        pair.validate()?;
+        let delta = pair.key.checked_sub(prev_key).ok_or_else(|| {
+            MoqFormatError::KeyValueFormatting("non-monotonic key order".to_owned())
+        })?;
+        write_varint_u64(writer, delta)?;
         match &pair.value {
-            RawParamValue::VarInt(v) => QuicVarInt::new(*v)?.write_buf(buf)?,
-            RawParamValue::Bytes(b) => write_varint_bytes(buf, b)?,
+            RawParamValue::VarInt(v) => write_varint_u64(writer, *v)?,
+            RawParamValue::Bytes(b) => write_varint_bytes(writer, b)?,
         }
         prev_key = pair.key;
     }
     Ok(())
 }
 
-fn decode_single_delta_kvp(
-    buf: &mut Bytes,
+fn encode_sorted_delta_kvps(
+    pairs: &[RawKeyValuePair],
+    writer: &mut ByteWriter<'_>,
+) -> MoqFormatResult<()> {
+    let mut sorted: Vec<&RawKeyValuePair> = pairs.iter().collect();
+    sorted.sort_by_key(|p| p.key);
+    write_sorted_delta_kvps(&sorted, writer)
+}
+
+fn decode_single_delta_kvp<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
     prev_key: &mut u64,
     ctx: &'static str,
 ) -> MoqFormatResult<RawKeyValuePair> {
-    let delta = QuicVarInt::read_buf(buf, ctx)
-        .map_err(|e| match e {
-            MoqFormatError::UnexpectedEof(_) => {
-                MoqFormatError::KeyValueFormatting(format!("truncated delta key in {ctx}"))
-            }
-            other => other,
-        })?
-        .0;
+    let delta = read_varint_u64(reader, ctx).map_err(|e| match e {
+        MoqFormatError::UnexpectedEof(_) => {
+            MoqFormatError::KeyValueFormatting(format!("truncated delta key in {ctx}"))
+        }
+        other => other,
+    })?;
 
     let key = prev_key.checked_add(delta).ok_or_else(|| {
         MoqFormatError::KeyValueFormatting(format!("delta key overflow in {ctx}"))
@@ -126,14 +149,12 @@ fn decode_single_delta_kvp(
     *prev_key = key;
 
     let value = if key & 1 == 0 {
-        let v = QuicVarInt::read_buf(buf, ctx)
-            .map_err(|_| {
-                MoqFormatError::KeyValueFormatting(format!("truncated varint value for {key:#x}"))
-            })?
-            .0;
+        let v = read_varint_u64(reader, ctx).map_err(|_| {
+            MoqFormatError::KeyValueFormatting(format!("truncated varint value for {key:#x}"))
+        })?;
         RawParamValue::VarInt(v)
     } else {
-        let b = read_varint_bytes(buf, ctx).map_err(|_| {
+        let b = read_varint_bytes(reader, ctx).map_err(|_| {
             MoqFormatError::KeyValueFormatting(format!("truncated bytes value for {key:#x}"))
         })?;
         RawParamValue::Bytes(b)
@@ -143,9 +164,9 @@ fn decode_single_delta_kvp(
 }
 
 /// Encode `Num Parameters (i)` followed by delta-encoded `Key-Value-Pair` entries.
-pub fn encode_counted_kvps<B: BufMut>(
+pub fn encode_counted_kvps(
     pairs: &[RawKeyValuePair],
-    buf: &mut B,
+    writer: &mut ByteWriter<'_>,
 ) -> MoqFormatResult<()> {
     if pairs.len() > MAX_KVP_COUNT {
         return Err(MoqFormatError::KeyValueFormatting(format!(
@@ -153,16 +174,16 @@ pub fn encode_counted_kvps<B: BufMut>(
             pairs.len()
         )));
     }
-    QuicVarInt::new(pairs.len() as u64)?.write_buf(buf)?;
-    encode_sorted_delta_kvps(pairs, buf)
+    write_varint_u64(writer, pairs.len() as u64)?;
+    encode_sorted_delta_kvps(pairs, writer)
 }
 
 /// Decode `Num Parameters (i)` followed by delta-encoded `Key-Value-Pair` entries.
-pub fn decode_counted_kvps(
-    buf: &mut Bytes,
+pub fn decode_counted_kvps<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-    let count = QuicVarInt::read_buf(buf, ctx)?.0 as usize;
+    let count = read_varint_u64(reader, ctx)? as usize;
     if count > MAX_KVP_COUNT {
         return Err(MoqFormatError::KeyValueFormatting(format!(
             "parameter count {count} exceeds limit {MAX_KVP_COUNT} in {ctx}"
@@ -171,38 +192,45 @@ pub fn decode_counted_kvps(
     let mut out = Vec::with_capacity(count);
     let mut prev_key = 0u64;
     for _ in 0..count {
-        out.push(decode_single_delta_kvp(buf, &mut prev_key, ctx)?);
+        out.push(decode_single_delta_kvp(reader, &mut prev_key, ctx)?);
     }
     Ok(out)
 }
 
-/// Encode `Properties Length (i)` (byte length) followed by delta-encoded `Key-Value-Pair` entries.
-pub fn encode_length_prefixed_kvps<B: BufMut>(
+/// Encode `Properties Length (i)` (byte length) followed by delta-encoded `Key-Value-Pair` entries
+/// in a single pass without allocating an intermediate scratch buffer.
+pub fn encode_length_prefixed_kvps(
     pairs: &[RawKeyValuePair],
-    buf: &mut B,
+    writer: &mut ByteWriter<'_>,
 ) -> MoqFormatResult<()> {
     if pairs.is_empty() {
-        QuicVarInt::ZERO.write_buf(buf)?;
+        write_varint_u64(writer, 0)?;
         return Ok(());
     }
-    let mut inner = BytesMut::with_capacity(pairs.len() * 8);
-    encode_sorted_delta_kvps(pairs, &mut inner)?;
-    write_varint_bytes(buf, &inner)
+    let mut sorted: Vec<&RawKeyValuePair> = pairs.iter().collect();
+    sorted.sort_by_key(|p| p.key);
+    let body_len = sorted_delta_kvps_encoded_len(&sorted)?;
+    writer.reserve(QuicVarInt::encoded_len(body_len as u64) + body_len);
+    write_varint_u64(writer, body_len as u64)?;
+    write_sorted_delta_kvps(&sorted, writer)
 }
 
 /// Decode `Properties Length (i)` (byte length) followed by delta-encoded `Key-Value-Pair` entries.
-pub fn decode_length_prefixed_kvps(
-    buf: &mut Bytes,
+pub fn decode_length_prefixed_kvps<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-    let mut block = read_varint_bytes(buf, ctx)?;
-    decode_single_stream_kvps(&mut block, ctx)
+    let len = read_varint_u64(reader, ctx)? as usize;
+    let mut sub = reader
+        .split_sub_reader(len)
+        .map_err(|_| MoqFormatError::UnexpectedEof(ctx))?;
+    decode_single_stream_kvps(&mut sub, ctx)
 }
 
 /// Encode delta-encoded `Key-Value-Pair` entries spanning the entire target buffer (no leading count).
-pub fn encode_single_stream_kvps<B: BufMut>(
+pub fn encode_single_stream_kvps(
     pairs: &[RawKeyValuePair],
-    buf: &mut B,
+    writer: &mut ByteWriter<'_>,
 ) -> MoqFormatResult<()> {
     if pairs.len() > MAX_KVP_COUNT {
         return Err(MoqFormatError::KeyValueFormatting(format!(
@@ -210,23 +238,23 @@ pub fn encode_single_stream_kvps<B: BufMut>(
             pairs.len()
         )));
     }
-    encode_sorted_delta_kvps(pairs, buf)
+    encode_sorted_delta_kvps(pairs, writer)
 }
 
-/// Decode delta-encoded `Key-Value-Pair` entries spanning until the end of `buf`.
-pub fn decode_single_stream_kvps(
-    buf: &mut Bytes,
+/// Decode delta-encoded `Key-Value-Pair` entries spanning until the end of `reader`.
+pub fn decode_single_stream_kvps<B: Buf + Clone>(
+    reader: &mut ByteReader<B>,
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
     let mut out = Vec::new();
     let mut prev_key = 0u64;
-    while buf.has_remaining() {
+    while reader.has_remaining() {
         if out.len() >= MAX_KVP_COUNT {
             return Err(MoqFormatError::KeyValueFormatting(format!(
                 "property count exceeds limit {MAX_KVP_COUNT} in {ctx}"
             )));
         }
-        out.push(decode_single_delta_kvp(buf, &mut prev_key, ctx)?);
+        out.push(decode_single_delta_kvp(reader, &mut prev_key, ctx)?);
     }
     Ok(out)
 }

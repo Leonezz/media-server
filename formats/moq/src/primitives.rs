@@ -1,11 +1,15 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{BufMut, Bytes};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
-    varint::{QuicVarInt, read_varint_string, varint_bytes_encoded_len, write_varint_str},
+    varint::{
+        QUIC_VARINT_MAX, QuicVarInt, read_varint_string, read_varint_u64, varint_bytes_encoded_len,
+        write_varint_str, write_varint_u64,
+    },
 };
 
 /// Normative ALPN identifier for finalized IETF MOQT over raw QUIC.
@@ -89,7 +93,7 @@ impl RequestId {
     #[inline]
     pub const fn next_id(self) -> Option<Self> {
         match self.0.checked_add(2) {
-            Some(v) if v <= crate::varint::QUIC_VARINT_MAX => Some(Self(v)),
+            Some(v) if v <= QUIC_VARINT_MAX => Some(Self(v)),
             _ => None,
         }
     }
@@ -170,20 +174,32 @@ impl Location {
         object: ObjectId(0),
     };
 
-    pub fn write_buf<B: BufMut>(self, buf: &mut B) -> MoqFormatResult<()> {
-        QuicVarInt::new(self.group.0)?.write_buf(buf)?;
-        QuicVarInt::new(self.object.0)?.write_buf(buf)?;
+    pub const fn encoded_len(self) -> usize {
+        QuicVarInt::encoded_len(self.group.0) + QuicVarInt::encoded_len(self.object.0)
+    }
+}
+
+impl WireDecode for Location {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let group = GroupId(read_varint_u64(reader, "location.group")?);
+        let object = ObjectId(read_varint_u64(reader, "location.object")?);
+        Ok(Self { group, object })
+    }
+}
+
+impl WireEncode for Location {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        write_varint_u64(writer, self.group.0)?;
+        write_varint_u64(writer, self.object.0)?;
         Ok(())
     }
 
-    pub fn read_buf(buf: &mut Bytes, ctx: &'static str) -> MoqFormatResult<Self> {
-        let group = GroupId(QuicVarInt::read_buf(buf, ctx)?.0);
-        let object = ObjectId(QuicVarInt::read_buf(buf, ctx)?.0);
-        Ok(Self { group, object })
-    }
-
-    pub const fn encoded_len(self) -> usize {
-        QuicVarInt::encoded_len(self.group.0) + QuicVarInt::encoded_len(self.object.0)
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -228,29 +244,6 @@ impl TrackNamespace {
         self.0.len() >= prefix.0.len() && self.0[..prefix.0.len()] == prefix.0[..]
     }
 
-    pub fn write_buf<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
-        if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&self.0.len()) {
-            return Err(MoqFormatError::InvalidNamespaceLength(self.0.len()));
-        }
-        QuicVarInt::new(self.0.len() as u64)?.write_buf(buf)?;
-        for seg in &self.0 {
-            write_varint_str(buf, seg)?;
-        }
-        Ok(())
-    }
-
-    pub fn read_buf(buf: &mut Bytes) -> MoqFormatResult<Self> {
-        let count = QuicVarInt::read_buf(buf, "track_namespace.count")?.0 as usize;
-        if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&count) {
-            return Err(MoqFormatError::InvalidNamespaceLength(count));
-        }
-        let mut segments = Vec::with_capacity(count);
-        for _ in 0..count {
-            segments.push(read_varint_string(buf, "track_namespace.segment")?);
-        }
-        Ok(Self(segments))
-    }
-
     pub fn encoded_len(&self) -> usize {
         QuicVarInt::encoded_len(self.0.len() as u64)
             + self
@@ -258,6 +251,41 @@ impl TrackNamespace {
                 .iter()
                 .map(|s| varint_bytes_encoded_len(s.as_bytes()))
                 .sum::<usize>()
+    }
+}
+
+impl WireDecode for TrackNamespace {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let count = read_varint_u64(reader, "track_namespace.count")? as usize;
+        if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&count) {
+            return Err(MoqFormatError::InvalidNamespaceLength(count));
+        }
+        let mut segments = Vec::with_capacity(count);
+        for _ in 0..count {
+            segments.push(read_varint_string(reader, "track_namespace.segment")?);
+        }
+        Ok(Self(segments))
+    }
+}
+
+impl WireEncode for TrackNamespace {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&self.0.len()) {
+            return Err(MoqFormatError::InvalidNamespaceLength(self.0.len()));
+        }
+        write_varint_u64(writer, self.0.len() as u64)?;
+        for seg in &self.0 {
+            write_varint_str(writer, seg)?;
+        }
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -286,20 +314,32 @@ impl FullTrackName {
         }
     }
 
-    pub fn write_buf<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
-        self.namespace.write_buf(buf)?;
-        write_varint_str(buf, &self.name)?;
+    pub fn encoded_len(&self) -> usize {
+        self.namespace.encoded_len() + varint_bytes_encoded_len(self.name.as_bytes())
+    }
+}
+
+impl WireDecode for FullTrackName {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let namespace = TrackNamespace::decode(reader)?;
+        let name = read_varint_string(reader, "full_track_name.name")?;
+        Ok(Self { namespace, name })
+    }
+}
+
+impl WireEncode for FullTrackName {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.namespace.encode(writer)?;
+        write_varint_str(writer, &self.name)?;
         Ok(())
     }
 
-    pub fn read_buf(buf: &mut Bytes) -> MoqFormatResult<Self> {
-        let namespace = TrackNamespace::read_buf(buf)?;
-        let name = read_varint_string(buf, "full_track_name.name")?;
-        Ok(Self { namespace, name })
-    }
-
-    pub fn encoded_len(&self) -> usize {
-        self.namespace.encoded_len() + varint_bytes_encoded_len(self.name.as_bytes())
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 

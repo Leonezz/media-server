@@ -37,8 +37,8 @@ pub(crate) fn classify_symbol_module(sym: &str) -> Option<(&'static str, &'stati
     }
     if sym.contains("codec_h264")
         || sym.contains("codec_aac")
-        || sym.contains("codec_bitstream")
-        || sym.contains("bitstream_io")
+        || sym.contains("codec_common")
+        || sym.contains("wire_codec")
     {
         return Some(("codec", "H.264 / AAC 码流解析 (codec)"));
     }

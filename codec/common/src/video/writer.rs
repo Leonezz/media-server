@@ -1,62 +1,75 @@
-use std::io;
+use wire_codec::{
+    ByteWriter, NaluPackaging, WireEncode, WireEncodeWith, nalu::write_annexb_start_code,
+};
 
 use crate::errors::CodecCommonError;
-use byteorder::{BigEndian, WriteBytesExt};
-use num::ToPrimitive;
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
-use utils::traits::writer::WriteTo;
 
 use super::VideoFrameUnit;
 
-impl<W: io::Write> WriteTo<W> for VideoFrameUnit {
+impl WireEncodeWith<NaluPackaging> for VideoFrameUnit {
     type Error = CodecCommonError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        packaging: NaluPackaging,
+    ) -> Result<(), Self::Error> {
         match self {
-            Self::H264 { nal_units } => nal_units.iter().try_for_each(|unit| {
-                writer.write_all(&[0, 0, 1])?;
-                unit.write_to(writer)?;
-                Ok::<(), Self::Error>(())
-            })?,
+            Self::H264 { nal_units } => match packaging {
+                NaluPackaging::AnnexB {
+                    four_byte_start_code,
+                } => {
+                    for unit in nal_units {
+                        write_annexb_start_code(writer, four_byte_start_code);
+                        unit.encode(writer)?;
+                    }
+                }
+                NaluPackaging::LengthPrefixed { len_bytes } => {
+                    if !matches!(len_bytes, 1 | 2 | 4) {
+                        return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
+                            len_bytes.wrapping_sub(1),
+                        ));
+                    }
+                    for unit in nal_units {
+                        writer.write_uint_be(len_bytes as usize, unit.encoded_len() as u64)?;
+                        unit.encode(writer)?;
+                    }
+                }
+            },
         }
         Ok(())
     }
+
+    fn encoded_size_hint_with(&self, ctx: &NaluPackaging) -> usize {
+        let delim = match ctx {
+            NaluPackaging::AnnexB {
+                four_byte_start_code: true,
+            } => 4,
+            NaluPackaging::AnnexB {
+                four_byte_start_code: false,
+            } => 3,
+            NaluPackaging::LengthPrefixed { len_bytes } => *len_bytes as usize,
+        };
+        self.bytes_cnt(delim)
+    }
 }
 
-#[derive(Debug)]
-pub struct VideoFrameUnitAvccWriter<'a>(pub &'a VideoFrameUnit, pub u8);
-
-impl<'a, W: io::Write> WriteTo<W> for VideoFrameUnitAvccWriter<'a> {
+/// Default `WireEncode` writes Annex-B (`00 00 01` start codes).
+impl WireEncode for VideoFrameUnit {
     type Error = CodecCommonError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (frame_unit, nalu_size_length) = (self.0, self.1);
-        if nalu_size_length != 1 && nalu_size_length != 2 && nalu_size_length != 4 {
-            return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
-                nalu_size_length - 1,
-            ));
-        }
-        match frame_unit {
-            VideoFrameUnit::H264 { nal_units } => nal_units.iter().try_for_each(|unit| {
-                let nalu_size = unit.get_packet_bytes_count();
-                assert!(nalu_size > 0);
-                match nalu_size_length {
-                    1 => {
-                        assert!(nalu_size <= u8::MAX.to_usize().unwrap());
-                        writer.write_u8(nalu_size.to_u8().unwrap())?
-                    }
-                    2 => {
-                        assert!(nalu_size <= u16::MAX.to_usize().unwrap());
-                        writer.write_u16::<BigEndian>(nalu_size.to_u16().unwrap())?
-                    }
-                    4 => {
-                        assert!(nalu_size <= u32::MAX.to_usize().unwrap());
-                        writer.write_u32::<BigEndian>(nalu_size.to_u32().unwrap())?
-                    }
-                    _ => unreachable!(),
-                }
-                unit.write_to(writer)?;
-                Ok::<(), Self::Error>(())
-            })?,
-        }
-        Ok(())
+
+    #[inline]
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.encode_with(
+            writer,
+            NaluPackaging::AnnexB {
+                four_byte_start_code: false,
+            },
+        )
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.bytes_cnt(3)
     }
 }

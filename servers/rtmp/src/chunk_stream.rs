@@ -1,11 +1,6 @@
-use std::{
-    cmp::min,
-    io::{self, Cursor},
-    time::Duration,
-};
+use std::{cmp::min, io, time::Duration};
 
 use flv_formats::tag::{FLVTag, flv_tag_header::FLVTagType};
-use num::ToPrimitive;
 use rtmp_formats::{
     chunk::{self, ChunkMessage, RtmpChunkMessageBody, errors::ChunkMessageError},
     handshake,
@@ -19,8 +14,8 @@ use tokio::{
     net::TcpStream,
     time,
 };
-use tokio_util::bytes::{Buf, BytesMut};
-use utils::traits::writer::WriteTo;
+use tokio_util::bytes::BytesMut;
+use wire_codec::WireEncode;
 
 use crate::errors::{RtmpServerError, RtmpServerResult};
 
@@ -88,11 +83,8 @@ impl RtmpChunkStream {
 
     pub async fn read_chunk(&mut self) -> RtmpServerResult<Option<ChunkMessage>> {
         loop {
-            let mut buf = Cursor::new(&self.read_buffer);
-            match self.chunk_reader.read(&mut buf, true) {
+            match self.chunk_reader.read(&mut self.read_buffer, true) {
                 Ok(Some(chunk_message)) => {
-                    self.read_buffer.advance(buf.position() as usize);
-
                     if let RtmpChunkMessageBody::ProtocolControl(protocol_control) =
                         chunk_message.chunk_message_body
                     {
@@ -105,7 +97,6 @@ impl RtmpChunkStream {
                 }
                 Ok(None) => {}
                 Err(ChunkMessageError::IncompleteChunk) => {
-                    self.read_buffer.advance(buf.position() as usize);
                     return Ok(None);
                 }
                 Err(err) => return Err(err.into()),
@@ -208,21 +199,19 @@ impl RtmpChunkStream {
     }
 
     pub async fn write_tag(&mut self, tag: FLVTag) -> RtmpServerResult<()> {
-        let mut payload_bytes = BytesMut::zeroed(tag.tag_header.data_size.to_usize().unwrap());
-        let mut writer: Cursor<&mut [u8]> = io::Cursor::new(payload_bytes.as_mut());
-        tag.body_with_filter.write_to(&mut writer)?;
+        let payload_bytes = tag.body_with_filter.encode_to_bytes()?;
         match tag.tag_header.tag_type {
             FLVTagType::Audio => {
                 self.chunk_writer
-                    .write_audio(payload_bytes.freeze(), tag.tag_header.timestamp)?;
+                    .write_audio(payload_bytes, tag.tag_header.timestamp)?;
             }
             FLVTagType::Video => {
                 self.chunk_writer
-                    .write_video(payload_bytes.freeze(), tag.tag_header.timestamp)?;
+                    .write_video(payload_bytes, tag.tag_header.timestamp)?;
             }
             FLVTagType::Script => {
                 self.chunk_writer
-                    .write_meta(payload_bytes.freeze(), tag.tag_header.timestamp)?;
+                    .write_meta(payload_bytes, tag.tag_header.timestamp)?;
             }
         }
         self.flush_chunk().await?;

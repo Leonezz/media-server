@@ -14,6 +14,8 @@ pub enum MoqAdapterError {
     H264(#[from] codec_h264::errors::H264CodecError),
     #[error("aac codec error: {0}")]
     Aac(#[from] codec_aac::errors::AACCodecError),
+    #[error("wire codec error: {0}")]
+    Wire(#[from] wire_codec::WireCodecError),
     #[error("unsupported or missing codec configuration: {0}")]
     UnsupportedCodec(String),
     #[error("unknown ingest track '{0}' (not declared in MSF catalog)")]

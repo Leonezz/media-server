@@ -1,12 +1,14 @@
 use std::{num::NonZeroU64, str::FromStr};
 
-use tokio_util::bytes::{BufMut, Bytes, BytesMut};
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
     codec_id::WebCodecsCodec,
     errors::{MoqFormatError, MoqFormatResult},
     transport::kvp::{
-        RawKeyValuePair, RawParamValue, decode_length_prefixed_kvps, encode_length_prefixed_kvps,
+        RawKeyValuePair, RawParamValue, decode_length_prefixed_kvps, decode_single_stream_kvps,
+        encode_length_prefixed_kvps,
     },
 };
 
@@ -61,7 +63,56 @@ impl VideoFrameMarking {
         }
     }
 
+    #[inline]
     pub fn to_bytes(self) -> MoqFormatResult<Bytes> {
+        self.encode_to_bytes()
+    }
+
+    #[inline]
+    pub fn from_bytes(raw: &[u8]) -> MoqFormatResult<Self> {
+        Self::decode_from_slice(raw)
+    }
+}
+
+impl WireDecode for VideoFrameMarking {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let len = reader.remaining();
+        if !(1..=3).contains(&len) {
+            return Err(MoqFormatError::InvalidLocProperty {
+                property_id: LocProperty::ID_VIDEO_FRAME_MARKING,
+                reason: format!("expected 1..=3 bytes, got {len}"),
+            });
+        }
+        let b0 = reader.read_u8()?;
+        let spatial_layer_id = if reader.has_remaining() {
+            Some(reader.read_u8()? >> 2)
+        } else {
+            None
+        };
+        let tl0_pic_idx = if reader.has_remaining() {
+            Some(reader.read_u8()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            start_of_frame: (b0 & 0x80) != 0,
+            end_of_frame: (b0 & 0x40) != 0,
+            independent: (b0 & 0x20) != 0,
+            discardable: (b0 & 0x10) != 0,
+            base_layer_sync: (b0 & 0x08) != 0,
+            temporal_layer_id: b0 & 0x07,
+            spatial_layer_id,
+            tl0_pic_idx,
+        })
+    }
+}
+
+impl WireEncode for VideoFrameMarking {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         if self.temporal_layer_id > 7 {
             return Err(MoqFormatError::InvalidLocProperty {
                 property_id: LocProperty::ID_VIDEO_FRAME_MARKING,
@@ -74,14 +125,13 @@ impl VideoFrameMarking {
                 reason: "tl0_pic_idx requires spatial_layer_id byte".to_owned(),
             });
         }
-        let mut buf = BytesMut::with_capacity(3);
         let b0 = (u8::from(self.start_of_frame) << 7)
             | (u8::from(self.end_of_frame) << 6)
             | (u8::from(self.independent) << 5)
             | (u8::from(self.discardable) << 4)
             | (u8::from(self.base_layer_sync) << 3)
             | (self.temporal_layer_id & 0x07);
-        buf.put_u8(b0);
+        writer.write_u8(b0);
         if let Some(lid) = self.spatial_layer_id {
             if lid > 63 {
                 return Err(MoqFormatError::InvalidLocProperty {
@@ -89,34 +139,16 @@ impl VideoFrameMarking {
                     reason: format!("spatial_layer_id {lid} > 63"),
                 });
             }
-            buf.put_u8(lid << 2);
+            writer.write_u8(lid << 2);
             if let Some(tl0) = self.tl0_pic_idx {
-                buf.put_u8(tl0);
+                writer.write_u8(tl0);
             }
         }
-        Ok(buf.freeze())
+        Ok(())
     }
 
-    pub fn from_bytes(raw: &[u8]) -> MoqFormatResult<Self> {
-        if raw.is_empty() || raw.len() > 3 {
-            return Err(MoqFormatError::InvalidLocProperty {
-                property_id: LocProperty::ID_VIDEO_FRAME_MARKING,
-                reason: format!("expected 1..=3 bytes, got {}", raw.len()),
-            });
-        }
-        let b0 = raw[0];
-        let spatial_layer_id = raw.get(1).map(|b1| b1 >> 2);
-        let tl0_pic_idx = raw.get(2).copied();
-        Ok(Self {
-            start_of_frame: (b0 & 0x80) != 0,
-            end_of_frame: (b0 & 0x40) != 0,
-            independent: (b0 & 0x20) != 0,
-            discardable: (b0 & 0x10) != 0,
-            base_layer_sync: (b0 & 0x08) != 0,
-            temporal_layer_id: b0 & 0x07,
-            spatial_layer_id,
-            tl0_pic_idx,
-        })
+    fn encoded_size_hint(&self) -> usize {
+        1 + usize::from(self.spatial_layer_id.is_some()) + usize::from(self.tl0_pic_idx.is_some())
     }
 }
 
@@ -244,16 +276,29 @@ impl LocProperty {
         }
     }
 
-    pub fn encode_object_properties<B: BufMut>(props: &[Self], buf: &mut B) -> MoqFormatResult<()> {
+    pub fn encode_object_properties(
+        props: &[Self],
+        writer: &mut ByteWriter<'_>,
+    ) -> MoqFormatResult<()> {
         let mut raw = Vec::with_capacity(props.len());
         for p in props {
             raw.push(p.to_raw()?);
         }
-        encode_length_prefixed_kvps(&raw, buf)
+        encode_length_prefixed_kvps(&raw, writer)
     }
 
-    pub fn decode_object_properties(buf: &mut Bytes) -> MoqFormatResult<Vec<Self>> {
-        let raw = decode_length_prefixed_kvps(buf, "loc_object_properties")?;
+    pub fn decode_object_properties<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+    ) -> MoqFormatResult<Vec<Self>> {
+        let raw = decode_length_prefixed_kvps(reader, "loc_object_properties")?;
+        raw.into_iter().map(Self::from_raw).collect()
+    }
+
+    /// Decode an already length-delimited LOC properties body without re-encoding a length prefix.
+    pub fn decode_object_properties_body<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+    ) -> MoqFormatResult<Vec<Self>> {
+        let raw = decode_single_stream_kvps(reader, "loc_object_properties")?;
         raw.into_iter().map(Self::from_raw).collect()
     }
 }

@@ -1,7 +1,4 @@
-use utils::traits::{dynamic_sized_packet::DynamicSizedBitsPacket, fixed_packet::FixedBitwisePacket};
-
 use super::celp_header::{CelpBWSenhHeader, CelpHeader};
-
 
 pub mod reader;
 pub mod writer;
@@ -13,6 +10,7 @@ pub struct CelpSpecificConfig {
     // if is_base_layer {
     pub celp_header: Option<CelpHeader>,
     // } else {
+    #[allow(unused)]
     is_bws_layer: Option<bool>,
     //   if is_bws_layer {
     pub celp_bwsenh_header: Option<CelpBWSenhHeader>,
@@ -20,15 +18,4 @@ pub struct CelpSpecificConfig {
     pub celp_brs_id: Option<u8>, // 2 bits
                                  //   }
                                  //}
-}
-
-
-impl DynamicSizedBitsPacket for CelpSpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // isBaseLayer
-        self.celp_header.as_ref().map_or(0, |item| item.get_packet_bits_count()) +
-        self.is_bws_layer.map_or(0, |_| 1) + 
-        self.celp_bwsenh_header.map_or(0, |_| CelpBWSenhHeader::bits_count()) +
-        self.celp_brs_id.map_or(0, |_| 2)
-    }
 }

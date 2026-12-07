@@ -1,5 +1,3 @@
-use utils::traits::fixed_packet::FixedBitwisePacket;
-
 pub mod reader;
 pub mod writer;
 /// @see: 6.4.1 MPEG-4 audio TTSSpecificConfig
@@ -17,18 +15,4 @@ pub struct TTSSequence {
     pub video_enable: bool,       // 1 bit
     pub lip_shape_enable: bool,   // 1 bit
     pub trick_mode_enable: bool,  // 1 bit
-}
-
-impl FixedBitwisePacket for TTSSequence {
-    fn bits_count() -> usize {
-        5 + // TTS_Sequence_ID
-        18 + // Language_Code
-        1 + // Gender_Enable
-        1 + // Age_Enable
-        1 + // Speech_Rate_Enable
-        1 + // Prosody_Enable
-        1 + // Video_Enable
-        1 + // Lip_Shape_Enable
-        1 // Trick_Mode_Enable
-    }
 }

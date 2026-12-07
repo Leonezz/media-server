@@ -2,11 +2,15 @@
 
 pub mod qpack;
 
-use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio_util::{
+    bytes::{Buf, Bytes, BytesMut},
+    codec::Decoder,
+};
+use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
-    varint::QuicVarInt,
+    varint::{QUIC_VARINT_MAX, QuicVarInt, read_varint_u64, write_varint_u64},
     webtransport::qpack::{HeaderField, decode_qpack_headers, encode_qpack_headers},
 };
 
@@ -84,9 +88,8 @@ impl H3Frame {
     /// Build the canonical server HTTP/3 Control Stream initial bytes (`StreamType(0x00)` + `SETTINGS`).
     pub fn encode_server_control_stream_init() -> Bytes {
         let mut buf = BytesMut::with_capacity(64);
-        QuicVarInt(H3UniStreamType::ID_CONTROL)
-            .write_buf(&mut buf)
-            .unwrap();
+        let mut writer = ByteWriter::new(&mut buf);
+        write_varint_u64(&mut writer, H3UniStreamType::ID_CONTROL).unwrap();
         let settings = Self::Settings(vec![
             (H3_SETTING_QPACK_MAX_TABLE_CAPACITY, 0),
             (H3_SETTING_MAX_FIELD_SECTION_SIZE, 16384),
@@ -98,99 +101,126 @@ impl H3Frame {
             (H3_SETTING_WT_MAX_SESSIONS_DRAFT14, 16),
             (H3_SETTING_WT_ENABLED, 1),
         ]);
-        settings.encode(&mut buf).unwrap();
+        settings.encode(&mut writer).unwrap();
         buf.freeze()
     }
 
-    pub fn encode<B: BufMut>(&self, buf: &mut B) -> MoqFormatResult<()> {
+    #[inline]
+    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
+        FramedWireCodec::<Self>::new().decode(buf)
+    }
+}
+
+impl WireEncode for H3Frame {
+    type Error = MoqFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
             Self::Data(b) => {
-                QuicVarInt(Self::TYPE_DATA).write_buf(buf)?;
-                QuicVarInt::new(b.len() as u64)?.write_buf(buf)?;
-                buf.put_slice(b);
+                write_varint_u64(writer, Self::TYPE_DATA)?;
+                write_varint_u64(writer, b.len() as u64)?;
+                writer.write_slice(b);
             }
             Self::Headers(fields) => {
                 let mut qpack_block = BytesMut::with_capacity(64);
-                encode_qpack_headers(fields, &mut qpack_block);
-                QuicVarInt(Self::TYPE_HEADERS).write_buf(buf)?;
-                QuicVarInt::new(qpack_block.len() as u64)?.write_buf(buf)?;
-                buf.put_slice(&qpack_block);
+                encode_qpack_headers(fields, &mut ByteWriter::new(&mut qpack_block));
+                write_varint_u64(writer, Self::TYPE_HEADERS)?;
+                write_varint_u64(writer, qpack_block.len() as u64)?;
+                writer.write_slice(&qpack_block);
             }
             Self::Settings(pairs) => {
-                let mut payload = BytesMut::with_capacity(pairs.len() * 8);
+                let mut payload_len = 0usize;
                 for &(k, v) in pairs {
-                    QuicVarInt::new(k)?.write_buf(&mut payload)?;
-                    QuicVarInt::new(v)?.write_buf(&mut payload)?;
+                    if k > QUIC_VARINT_MAX {
+                        return Err(MoqFormatError::VarIntOverflow(k));
+                    }
+                    if v > QUIC_VARINT_MAX {
+                        return Err(MoqFormatError::VarIntOverflow(v));
+                    }
+                    payload_len += QuicVarInt::encoded_len(k) + QuicVarInt::encoded_len(v);
                 }
-                QuicVarInt(Self::TYPE_SETTINGS).write_buf(buf)?;
-                QuicVarInt::new(payload.len() as u64)?.write_buf(buf)?;
-                buf.put_slice(&payload);
+                write_varint_u64(writer, Self::TYPE_SETTINGS)?;
+                write_varint_u64(writer, payload_len as u64)?;
+                for &(k, v) in pairs {
+                    write_varint_u64(writer, k)?;
+                    write_varint_u64(writer, v)?;
+                }
             }
             Self::Goaway(id) => {
+                if *id > QUIC_VARINT_MAX {
+                    return Err(MoqFormatError::VarIntOverflow(*id));
+                }
                 let len = QuicVarInt::encoded_len(*id) as u64;
-                QuicVarInt(Self::TYPE_GOAWAY).write_buf(buf)?;
-                QuicVarInt::new(len)?.write_buf(buf)?;
-                QuicVarInt::new(*id)?.write_buf(buf)?;
+                write_varint_u64(writer, Self::TYPE_GOAWAY)?;
+                write_varint_u64(writer, len)?;
+                write_varint_u64(writer, *id)?;
             }
             Self::Unknown {
                 frame_type,
                 payload,
             } => {
-                QuicVarInt::new(*frame_type)?.write_buf(buf)?;
-                QuicVarInt::new(payload.len() as u64)?.write_buf(buf)?;
-                buf.put_slice(payload);
+                write_varint_u64(writer, *frame_type)?;
+                write_varint_u64(writer, payload.len() as u64)?;
+                writer.write_slice(payload);
             }
         }
         Ok(())
     }
+}
 
-    pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        let mut slice = buf.as_ref();
-        let start_len = slice.len();
+impl WireDecode for H3Frame {
+    type Error = MoqFormatError;
 
-        let Some(ft_vi) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let Some(len_vi) = QuicVarInt::try_read_buf(&mut slice) else {
-            return Ok(None);
-        };
-        let frame_len = len_vi.0 as usize;
-        if slice.len() < frame_len {
-            return Ok(None);
-        }
-        let header_consumed = start_len - slice.len();
-        buf.advance(header_consumed);
-        let mut payload = buf.split_to(frame_len).freeze();
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let frame_type = read_varint_u64(reader, "h3.frame_type")?;
+        let frame_len = read_varint_u64(reader, "h3.frame_length")? as usize;
+        let mut payload = reader
+            .split_sub_reader(frame_len)
+            .map_err(|_| MoqFormatError::UnexpectedEof("h3.frame_payload"))?;
 
-        match ft_vi.0 {
-            Self::TYPE_DATA => Ok(Some(Self::Data(payload))),
+        match frame_type {
+            Self::TYPE_DATA => Ok(Self::Data(payload.read_remaining_bytes())),
             Self::TYPE_HEADERS => {
-                let headers = decode_qpack_headers(&payload)?;
-                Ok(Some(Self::Headers(headers)))
+                let headers = decode_qpack_headers(&mut payload)?;
+                Ok(Self::Headers(headers))
             }
             Self::TYPE_SETTINGS => {
                 let mut settings = Vec::new();
                 while payload.has_remaining() {
-                    let k = QuicVarInt::read_buf(&mut payload, "h3.settings.id")?.0;
+                    let k = read_varint_u64(&mut payload, "h3.settings.id")?;
                     if matches!(k, 0x02..=0x05) {
                         return Err(MoqFormatError::WebTransportFraming(format!(
                             "reserved HTTP/2 setting {k:#x} in HTTP/3 SETTINGS"
                         )));
                     }
-                    let v = QuicVarInt::read_buf(&mut payload, "h3.settings.val")?.0;
+                    let v = read_varint_u64(&mut payload, "h3.settings.val")?;
                     settings.push((k, v));
                 }
-                Ok(Some(Self::Settings(settings)))
+                Ok(Self::Settings(settings))
             }
             Self::TYPE_GOAWAY => {
-                let id = QuicVarInt::read_buf(&mut payload, "h3.goaway.id")?.0;
-                Ok(Some(Self::Goaway(id)))
+                let id = read_varint_u64(&mut payload, "h3.goaway.id")?;
+                Ok(Self::Goaway(id))
             }
-            other => Ok(Some(Self::Unknown {
+            other => Ok(Self::Unknown {
                 frame_type: other,
-                payload,
-            })),
+                payload: payload.read_remaining_bytes(),
+            }),
         }
+    }
+}
+
+impl WireFrame for H3Frame {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        let mut peek = ByteReader::from_slice(buf);
+        if peek.try_read_quic_varint().is_none() {
+            return Ok(None);
+        }
+        let Some(frame_len) = peek.try_read_quic_varint() else {
+            return Ok(None);
+        };
+        let header_len = buf.len() - peek.remaining();
+        Ok(Some(header_len + (frame_len as usize)))
     }
 }
 
@@ -261,35 +291,35 @@ impl WebTransportConnectRequest {
         if let Some(proto) = selected_protocol {
             headers.push(HeaderField::new("wt-protocol", format!("\"{proto}\"")));
         }
-        let mut buf = BytesMut::with_capacity(64);
-        H3Frame::Headers(headers).encode(&mut buf)?;
-        Ok(buf.freeze())
+        H3Frame::Headers(headers).encode_to_bytes()
     }
 }
 
 /// Write WebTransport unidirectional stream prefix (`0x54` + `session_id`).
-pub fn write_wt_uni_header<B: BufMut>(session_id: u64, buf: &mut B) -> MoqFormatResult<()> {
-    QuicVarInt(H3UniStreamType::ID_WEBTRANSPORT_UNI).write_buf(buf)?;
-    QuicVarInt::new(session_id)?.write_buf(buf)
+pub fn write_wt_uni_header(session_id: u64, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
+    write_varint_u64(writer, H3UniStreamType::ID_WEBTRANSPORT_UNI)?;
+    write_varint_u64(writer, session_id)
 }
 
 /// Write WebTransport bidirectional stream prefix (`0x41` + `session_id`).
-pub fn write_wt_bi_header<B: BufMut>(session_id: u64, buf: &mut B) -> MoqFormatResult<()> {
-    QuicVarInt(H3_FRAME_WEBTRANSPORT_BI_STREAM).write_buf(buf)?;
-    QuicVarInt::new(session_id)?.write_buf(buf)
+pub fn write_wt_bi_header(session_id: u64, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
+    write_varint_u64(writer, H3_FRAME_WEBTRANSPORT_BI_STREAM)?;
+    write_varint_u64(writer, session_id)
 }
 
 /// Prepend RFC 9297 Quarter Stream ID (`session_id / 4`) to an HTTP/3 WebTransport datagram.
 pub fn encode_wt_datagram(session_id: u64, payload: &[u8]) -> MoqFormatResult<Bytes> {
     let qid = session_id / 4;
     let mut buf = BytesMut::with_capacity(QuicVarInt::encoded_len(qid) + payload.len());
-    QuicVarInt::new(qid)?.write_buf(&mut buf)?;
-    buf.put_slice(payload);
+    let mut writer = ByteWriter::new(&mut buf);
+    write_varint_u64(&mut writer, qid)?;
+    writer.write_slice(payload);
     Ok(buf.freeze())
 }
 
 /// Strip RFC 9297 Quarter Stream ID from an incoming HTTP/3 WebTransport datagram, returning `(session_id, payload)`.
-pub fn decode_wt_datagram(mut dgram: Bytes) -> MoqFormatResult<(u64, Bytes)> {
-    let qid = QuicVarInt::read_buf(&mut dgram, "wt_datagram.quarter_stream_id")?.0;
-    Ok((qid * 4, dgram))
+pub fn decode_wt_datagram(dgram: Bytes) -> MoqFormatResult<(u64, Bytes)> {
+    let mut reader = ByteReader::from_bytes(dgram);
+    let qid = read_varint_u64(&mut reader, "wt_datagram.quarter_stream_id")?;
+    Ok((qid * 4, reader.read_remaining_bytes()))
 }

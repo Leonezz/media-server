@@ -1,8 +1,6 @@
-use amf_formats;
 use num::ToPrimitive;
-use std::io;
 use tokio_util::either::Either;
-use utils::traits::writer::WriteTo;
+use wire_codec::{ByteWriter, WireEncode, WireEncodeWith};
 
 use crate::chunk::errors::ChunkMessageError;
 
@@ -14,267 +12,69 @@ use super::{
     consts::{c2s_command_names, s2c_command_names},
 };
 
-pub struct RtmpCommandWriteWrapper<'a, T>(pub &'a T, pub amf_formats::Version);
-
-impl<'a, T> RtmpCommandWriteWrapper<'a, T> {
-    pub fn new(inner: &'a T, version: amf_formats::Version) -> Self {
-        Self(inner, version)
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, RtmpC2SCommands> {
+impl WireEncodeWith<amf_formats::Version> for RtmpC2SCommands {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (value, amf_version) = (self.0, self.1);
-        match value {
-            RtmpC2SCommands::Connect(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::Call(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::CreateStream(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::Play(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::Play2(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::DeleteStream(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::ReceiveAudio(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::ReceiveVideo(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::Publish(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::Seek(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
-            RtmpC2SCommands::Pause(command) => {
-                RtmpCommandWriteWrapper::new(command, amf_version).write_to(writer)
-            }
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        amf_version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        match self {
+            RtmpC2SCommands::Connect(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::Call(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::CreateStream(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::Play(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::Play2(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::DeleteStream(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::ReceiveAudio(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::ReceiveVideo(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::Publish(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::Seek(command) => command.encode_with(writer, amf_version),
+            RtmpC2SCommands::Pause(command) => command.encode_with(writer, amf_version),
         }
     }
 }
 
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, ConnectCommandRequest> {
+impl WireEncodeWith<amf_formats::Version> for ConnectCommandRequest {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (value, amf_version) = (self.0, self.1);
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        amf_version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
         amf_formats::Value::write_str(c2s_command_names::CONNECT, writer, amf_version)?;
         amf_formats::Value::write_number(1, writer, amf_version)?;
         amf_formats::Value::write_nullable_object(
-            Some(value.command_object.clone()),
+            Some(self.command_object.clone()),
             writer,
             amf_version,
         )?;
         amf_formats::Value::write_nullable_object(
-            value.optional_user_arguments.clone(),
+            self.optional_user_arguments.clone(),
             writer,
             amf_version,
         )?;
-
         Ok(())
     }
 }
 
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, CallCommandRequest> {
+impl WireEncodeWith<amf_formats::Version> for CallCommandRequest {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(&command.procedure_name, writer, version)?;
-        amf_formats::Value::write_number(command.transaction_id, writer, version)?;
-        amf_formats::Value::write_nullable_object(command.command_object.clone(), writer, version)?;
 
-        if command.optional_arguments.is_some() {
-            match command
-                .optional_arguments
-                .clone()
-                .expect("this cannot be none")
-            {
-                Either::Left(any) => any.write_to(writer)?,
-                Either::Right(object) => {
-                    amf_formats::Value::write_nullable_object(Some(object), writer, version)?
-                }
-            }
-        }
-        Ok(())
-    }
-}
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(&self.procedure_name, writer, version)?;
+        amf_formats::Value::write_number(self.transaction_id, writer, version)?;
+        amf_formats::Value::write_nullable_object(self.command_object.clone(), writer, version)?;
 
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, CreateStreamCommandRequest> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::CREATE_STREAM, writer, version)?;
-        amf_formats::Value::write_number(command.transaction_id, writer, version)?;
-        amf_formats::Value::write_nullable_object(command.command_object.clone(), writer, version)?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, PlayCommand> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::PLAY, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_str(&command.stream_name, writer, version)?;
-        amf_formats::Value::write_number(command.start.to_f64().unwrap(), writer, version)?;
-        amf_formats::Value::write_number(command.duration.to_f64().unwrap(), writer, version)?;
-        amf_formats::Value::write_bool(command.reset, writer, version)?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, Play2Command> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::PLAY2, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_nullable_object(
-            Some(command.parameters.clone()),
-            writer,
-            version,
-        )?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, DeleteStreamCommand> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::DELETE_STREAM, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_number(command.stream_id, writer, version)?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, ReceiveAudioCommand> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::RECEIVE_AUDIO, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_bool(command.bool_flag, writer, version)?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, ReceiveVideoCommand> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::RECEIVE_VIDEO, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_bool(command.bool_flag, writer, version)?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, PublishCommand> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::PUBLISH, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_str(&command.publishing_name, writer, version)?;
-        amf_formats::Value::write_str(&command.publishing_type, writer, version)?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, SeekCommand> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::SEEK, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_number(
-            command
-                .milliseconds
-                .to_f64()
-                .expect("milliseconds overflow f64"),
-            writer,
-            version,
-        )?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, PauseCommand> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(c2s_command_names::PAUSE, writer, version)?;
-        amf_formats::Value::write_number(0, writer, version)?;
-        amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_bool(command.pause_flag, writer, version)?;
-        amf_formats::Value::write_number(
-            command
-                .milliseconds
-                .to_f64()
-                .expect("milliseconds overflow f64"),
-            writer,
-            version,
-        )?;
-        Ok(())
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, RtmpS2CCommands> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        match command {
-            RtmpS2CCommands::Connect(command) => {
-                RtmpCommandWriteWrapper::new(command, version).write_to(writer)
-            }
-            RtmpS2CCommands::CreateStream(command) => {
-                RtmpCommandWriteWrapper::new(command, version).write_to(writer)
-            }
-            RtmpS2CCommands::Call(command) => {
-                RtmpCommandWriteWrapper::new(command, version).write_to(writer)
-            }
-            RtmpS2CCommands::OnStatus(command) => {
-                RtmpCommandWriteWrapper::new(command, version).write_to(writer)
-            }
-        }
-    }
-}
-
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, ConnectCommandResponse> {
-    type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        let command_name = if command.success {
-            s2c_command_names::RESULT
-        } else {
-            s2c_command_names::ERROR
-        };
-        amf_formats::Value::write_str(command_name, writer, version)?;
-        amf_formats::Value::write_number(1, writer, version)?;
-        amf_formats::Value::write_nullable_object(command.properties.clone(), writer, version)?;
-        if let Some(info) = &command.information {
-            match info {
-                Either::Left(any) => any.write_to(writer)?,
+        if let Some(opt_args) = &self.optional_arguments {
+            match opt_args {
+                Either::Left(any) => any.encode(writer)?,
                 Either::Right(object) => amf_formats::Value::write_nullable_object(
                     Some(object.clone()),
                     writer,
@@ -286,47 +86,262 @@ impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, ConnectCommand
     }
 }
 
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, CreateStreamCommandResponse> {
+impl WireEncodeWith<amf_formats::Version> for CreateStreamCommandRequest {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        let command_name = if command.success {
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::CREATE_STREAM, writer, version)?;
+        amf_formats::Value::write_number(self.transaction_id, writer, version)?;
+        amf_formats::Value::write_nullable_object(self.command_object.clone(), writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for PlayCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::PLAY, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_str(&self.stream_name, writer, version)?;
+        amf_formats::Value::write_number(self.start.to_f64().unwrap(), writer, version)?;
+        amf_formats::Value::write_number(self.duration.to_f64().unwrap(), writer, version)?;
+        amf_formats::Value::write_bool(self.reset, writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for Play2Command {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::PLAY2, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_nullable_object(Some(self.parameters.clone()), writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for DeleteStreamCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::DELETE_STREAM, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_number(self.stream_id, writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for ReceiveAudioCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::RECEIVE_AUDIO, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_bool(self.bool_flag, writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for ReceiveVideoCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::RECEIVE_VIDEO, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_bool(self.bool_flag, writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for PublishCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::PUBLISH, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_str(&self.publishing_name, writer, version)?;
+        amf_formats::Value::write_str(&self.publishing_type, writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for SeekCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::SEEK, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_number(
+            self.milliseconds
+                .to_f64()
+                .expect("milliseconds overflow f64"),
+            writer,
+            version,
+        )?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for PauseCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(c2s_command_names::PAUSE, writer, version)?;
+        amf_formats::Value::write_number(0, writer, version)?;
+        amf_formats::Value::write_null(writer, version)?;
+        amf_formats::Value::write_bool(self.pause_flag, writer, version)?;
+        amf_formats::Value::write_number(
+            self.milliseconds
+                .to_f64()
+                .expect("milliseconds overflow f64"),
+            writer,
+            version,
+        )?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for RtmpS2CCommands {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        match self {
+            RtmpS2CCommands::Connect(command) => command.encode_with(writer, version),
+            RtmpS2CCommands::CreateStream(command) => command.encode_with(writer, version),
+            RtmpS2CCommands::Call(command) => command.encode_with(writer, version),
+            RtmpS2CCommands::OnStatus(command) => command.encode_with(writer, version),
+        }
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for ConnectCommandResponse {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        let command_name = if self.success {
             s2c_command_names::RESULT
         } else {
             s2c_command_names::ERROR
         };
         amf_formats::Value::write_str(command_name, writer, version)?;
-        amf_formats::Value::write_number(command.transaction_id, writer, version)?;
-        amf_formats::Value::write_nullable_object(command.command_object.clone(), writer, version)?;
-        amf_formats::Value::write_number(command.stream_id, writer, version)?;
+        amf_formats::Value::write_number(1, writer, version)?;
+        amf_formats::Value::write_nullable_object(self.properties.clone(), writer, version)?;
+        if let Some(info) = &self.information {
+            match info {
+                Either::Left(any) => any.encode(writer)?,
+                Either::Right(object) => amf_formats::Value::write_nullable_object(
+                    Some(object.clone()),
+                    writer,
+                    version,
+                )?,
+            }
+        }
         Ok(())
     }
 }
 
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, CallCommandResponse> {
+impl WireEncodeWith<amf_formats::Version> for CreateStreamCommandResponse {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
-        amf_formats::Value::write_str(&command.command_name, writer, version)?;
-        amf_formats::Value::write_number(command.transaction_id, writer, version)?;
-        amf_formats::Value::write_nullable_object(command.command_object.clone(), writer, version)?;
-        amf_formats::Value::write_nullable_object(command.response.clone(), writer, version)?;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        let command_name = if self.success {
+            s2c_command_names::RESULT
+        } else {
+            s2c_command_names::ERROR
+        };
+        amf_formats::Value::write_str(command_name, writer, version)?;
+        amf_formats::Value::write_number(self.transaction_id, writer, version)?;
+        amf_formats::Value::write_nullable_object(self.command_object.clone(), writer, version)?;
+        amf_formats::Value::write_number(self.stream_id, writer, version)?;
         Ok(())
     }
 }
 
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, OnStatusCommand> {
+impl WireEncodeWith<amf_formats::Version> for CallCommandResponse {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (command, version) = (self.0, self.1);
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        amf_formats::Value::write_str(&self.command_name, writer, version)?;
+        amf_formats::Value::write_number(self.transaction_id, writer, version)?;
+        amf_formats::Value::write_nullable_object(self.command_object.clone(), writer, version)?;
+        amf_formats::Value::write_nullable_object(self.response.clone(), writer, version)?;
+        Ok(())
+    }
+}
+
+impl WireEncodeWith<amf_formats::Version> for OnStatusCommand {
+    type Error = ChunkMessageError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
         amf_formats::Value::write_str(s2c_command_names::ON_STATUS, writer, version)?;
         amf_formats::Value::write_number(0, writer, version)?;
         amf_formats::Value::write_null(writer, version)?;
-        amf_formats::Value::write_nullable_object(
-            Some(command.info_object.clone()),
-            writer,
-            version,
-        )?;
+        amf_formats::Value::write_nullable_object(Some(self.info_object.clone()), writer, version)?;
         Ok(())
     }
 }

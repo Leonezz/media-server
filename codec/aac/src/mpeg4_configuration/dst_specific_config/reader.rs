@@ -1,15 +1,15 @@
-use bitstream_io::BitRead;
-use utils::traits::reader::BitwiseReadFrom;
+use wire_codec::{BitDecode, BitRead};
 
 use crate::errors::AACCodecError;
 
 use super::DSTSpecificConfig;
 
-impl<R: BitRead> BitwiseReadFrom<R> for DSTSpecificConfig {
+impl BitDecode for DSTSpecificConfig {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let dsddst_coded = reader.read_bit()?;
-        let n_channels = reader.read::<14, u16>()?;
+        let n_channels = reader.read_u16(14)?;
         let reserved = reader.read_bit()?;
         Ok(Self {
             dsddst_coded,

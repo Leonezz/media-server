@@ -1,161 +1,145 @@
-use super::RtspRequest;
+use std::{fmt::Write as _, str::FromStr};
+
+use tokio_util::bytes::Buf;
+use url::Url;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireFrame};
+
 use crate::{
     consts::{
-        common::{CR_STR, LF, LF_STR, SPACE, SPACE_STR},
+        common::{CR_STR, LF_STR, SPACE_STR},
         methods::RtspMethod,
         version::RtspVersion,
     },
     errors::RtspMessageError,
     header::{RtspHeader, RtspHeaders},
-    util::TextReader,
+    util::{skip_empty_lines, try_read_line},
 };
-use std::{
-    io::{self, BufRead, Read},
-    str::FromStr,
-};
-use tokio_util::bytes::Buf;
-use url::Url;
-use utils::traits::reader::{ReadFrom, ReadRemainingFrom, TryReadFrom, TryReadRemainingFrom};
 
-impl<R: io::BufRead> ReadRemainingFrom<RtspMethod, R> for RtspRequest {
-    type Error = RtspMessageError;
-    fn read_remaining_from(header: RtspMethod, reader: &mut R) -> Result<Self, Self::Error> {
-        let buffer = reader.fill_buf()?;
-        let (res, position) = {
-            let mut cursor = io::Cursor::new(buffer);
-            (
-                Self::try_read_remaining_from(header, &mut cursor)?.ok_or(
-                    RtspMessageError::InvalidRtspMessageFormat(format!(
-                        "rtsp request is not complete: {}",
-                        String::from_utf8_lossy(buffer)
-                    )),
-                ),
-                cursor.position(),
-            )
-        };
+use super::RtspRequest;
 
-        if res.is_ok() {
-            reader.consume(position as usize);
-        }
-        res
-    }
-}
-
-impl<R: io::BufRead> ReadFrom<R> for RtspRequest {
-    type Error = RtspMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let buffer = reader.fill_buf()?;
-        let (res, position) = {
-            let mut cursor = io::Cursor::new(&buffer);
-            (
-                Self::try_read_from(&mut cursor)?.ok_or(
-                    RtspMessageError::InvalidRtspMessageFormat(format!(
-                        "rtsp request is not complete: {}",
-                        String::from_utf8_lossy(buffer)
-                    )),
-                ),
-                cursor.position(),
-            )
-        };
-        if res.is_ok() {
-            reader.consume(position as usize);
-        }
-        res
-    }
-}
-
-impl FromStr for RtspRequest {
-    type Err = RtspMessageError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::read_from(&mut s.as_bytes())
-    }
-}
-
-impl<R: AsRef<[u8]>> TryReadRemainingFrom<RtspMethod, R> for RtspRequest {
-    type Error = RtspMessageError;
-    fn try_read_remaining_from(
-        header: RtspMethod,
-        reader: &mut io::Cursor<R>,
-    ) -> Result<Option<Self>, Self::Error> {
-        if !reader.has_remaining() {
-            return Ok(None);
-        }
-        if !TextReader::new(reader.by_ref()).expect(&[SPACE])? {
+impl RtspRequest {
+    pub(crate) fn try_decode_after_first_line<B: Buf + Clone>(
+        method: RtspMethod,
+        rest_of_first_line: &str,
+        reader: &mut ByteReader<B>,
+    ) -> Result<Option<Self>, RtspMessageError> {
+        let trimmed_parts: Vec<_> = rest_of_first_line.trim().split(SPACE_STR).collect();
+        if trimmed_parts.len() != 2 {
             return Err(RtspMessageError::InvalidRtspMessageFormat(
-                "rtsp request first line expect a space".to_string(),
+                rest_of_first_line.to_owned(),
             ));
         }
-        let line = TextReader::new(reader.by_ref()).try_read_line()?;
-        if line.is_none() {
-            return Ok(None);
-        }
-        let line = line.unwrap();
-        let trimed_line_parts: Vec<_> = line.trim().split(SPACE_STR).collect();
-        if trimed_line_parts.len() != 2 {
-            return Err(RtspMessageError::InvalidRtspMessageFormat(line));
-        }
 
-        let uri = trimed_line_parts[0].parse::<Url>()?;
-        let version: RtspVersion = trimed_line_parts[1].parse()?;
-        let headers = RtspHeaders::try_read_from(reader.by_ref())?;
-        if headers.is_none() {
+        let uri = trimmed_parts[0].parse::<Url>()?;
+        let version: RtspVersion = trimmed_parts[1].parse()?;
+        let Some(headers) = RtspHeaders::try_decode(reader)? else {
             return Ok(None);
-        }
-        let headers = headers.unwrap();
+        };
 
         let content_length = headers
             .get(RtspHeader::ContentLength)
             .first()
             .map(|s| s.parse::<usize>().ok());
 
-        let mut text_reader = TextReader::new(reader.by_ref());
-        text_reader.skip_empty_lines()?;
+        skip_empty_lines(reader)?;
         let body = if let Some(Some(length)) = content_length
             && length > 0
         {
-            let body_str = text_reader.try_read_exact(length)?;
-            if body_str.is_none() {
+            if reader.remaining() < length {
                 return Ok(None);
             }
-            Some({
+            let body_bytes = reader.read_bytes(length)?;
+            let body_str = String::from_utf8_lossy(&body_bytes);
+            Some(
                 body_str
-                    .unwrap()
                     .trim_start_matches(CR_STR)
                     .trim_start_matches(LF_STR)
-                    .to_owned()
-            })
+                    .to_owned(),
+            )
         } else {
             None
         };
 
         Ok(Some(Self {
-            method: header,
+            method,
             uri,
             version,
             headers,
             body,
         }))
     }
+
+    pub fn try_decode<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+    ) -> Result<Option<Self>, RtspMessageError> {
+        let mut forked = reader.fork();
+        let Some(first_line) = try_read_line(&mut forked)? else {
+            return Ok(None);
+        };
+
+        let Some((first_word, rest)) = first_line.split_once(SPACE_STR) else {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
+                "message is not rtsp request, first line: {}",
+                first_line
+            )));
+        };
+        let Ok(method) = RtspMethod::from_str(first_word) else {
+            return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
+                "message is not rtsp request, first line: {}",
+                first_line
+            )));
+        };
+
+        let Some(req) = Self::try_decode_after_first_line(method, rest, &mut forked)? else {
+            return Ok(None);
+        };
+        *reader = forked;
+        Ok(Some(req))
+    }
+
+    pub fn try_parse_from_slice(buf: &[u8]) -> Result<Option<(Self, usize)>, RtspMessageError> {
+        let mut reader = ByteReader::from_slice(buf);
+        let initial = reader.remaining();
+        let Some(req) = Self::try_decode(&mut reader)? else {
+            return Ok(None);
+        };
+        Ok(Some((req, initial - reader.remaining())))
+    }
+
+    pub fn parse(s: &str) -> Result<Self, RtspMessageError> {
+        Self::decode_from_slice(s.as_bytes())
+    }
 }
 
-impl<R: AsRef<[u8]>> TryReadFrom<R> for RtspRequest {
-    type Error = RtspMessageError;
-    fn try_read_from(reader: &mut io::Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        if !reader.fill_buf()?.contains(&LF) {
-            return Ok(None);
-        }
-        let mut first_line = String::new();
-        reader.fill_buf()?.read_line(&mut first_line)?;
+impl FromStr for RtspRequest {
+    type Err = RtspMessageError;
 
-        if let Some((first_word, _)) = first_line.split_once(SPACE_STR)
-            && let Ok(method) = RtspMethod::from_str(first_word)
-        {
-            reader.consume(first_word.len());
-            return Self::try_read_remaining_from(method, reader.by_ref());
-        }
-        Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-            "message is not rtsp request, first line: {}",
-            first_line
-        )))
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl WireDecode for RtspRequest {
+    type Error = RtspMessageError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::try_decode(reader)?.ok_or_else(|| {
+            RtspMessageError::InvalidRtspMessageFormat("rtsp request is not complete".into())
+        })
+    }
+}
+
+impl WireEncode for RtspRequest {
+    type Error = RtspMessageError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        write!(writer.inner_mut(), "{self}")?;
+        Ok(())
+    }
+}
+
+impl WireFrame for RtspRequest {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        Ok(Self::try_parse_from_slice(buf)?.map(|(_, consumed)| consumed))
     }
 }

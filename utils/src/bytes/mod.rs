@@ -1,4 +1,3 @@
-use crate::traits::writer::WriteTo;
 use std::fmt::Write;
 
 pub fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
@@ -21,10 +20,4 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
         write!(&mut s, "{:02x}", b).unwrap();
     }
     s
-}
-
-pub fn writable_to_bytes<E, T: WriteTo<Vec<u8>, Error = E>>(writable: &T) -> Result<Vec<u8>, E> {
-    let mut bytes = vec![];
-    writable.write_to(&mut bytes)?;
-    Ok(bytes)
 }

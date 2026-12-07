@@ -1,5 +1,3 @@
-use std::io::{self, Cursor, Read};
-
 use app::RtcpAppPacket;
 use bye::RtcpByePacket;
 use common_header::RtcpCommonHeader;
@@ -10,11 +8,7 @@ use report_block::ReportBlock;
 use sdes::RtcpSourceDescriptionPacket;
 use sender_report::{RtcpSenderReport, SenderInfo};
 use tokio_util::bytes::Buf;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    reader::{ReadRemainingFrom, TryReadRemainingFrom},
-    writer::WriteTo,
-};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
 
 use crate::{errors::RtpError, util::padding::rtp_get_padding_size};
 
@@ -31,8 +25,15 @@ pub mod sdes;
 pub mod sender_report;
 pub mod simple_ntp;
 
-pub trait RtcpPacketSizeTrait: DynamicSizedPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize;
+pub trait RtcpPacketSizeTrait {
+    fn raw_encoded_len(&self) -> usize;
+
+    #[inline]
+    fn encoded_len(&self) -> usize {
+        let raw = self.raw_encoded_len();
+        raw + rtp_get_padding_size(raw)
+    }
+
     fn get_header(&self) -> RtcpCommonHeader;
 }
 
@@ -54,6 +55,38 @@ pub enum RtcpPacket {
     App(RtcpAppPacket),
     TransportFeedback(RtcpFeedbackPacket),
     PayloadFeedback(RtcpFeedbackPacket),
+}
+
+impl RtcpPacket {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        <Self as RtcpPacketSizeTrait>::encoded_len(self)
+    }
+
+    fn decode_unpadded<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, RtpError> {
+        match header.payload_type {
+            RtcpPayloadType::SenderReport => Ok(Self::SenderReport(RtcpSenderReport::decode_with(
+                reader, header,
+            )?)),
+            RtcpPayloadType::ReceiverReport => Ok(Self::ReceiverReport(
+                RtcpReceiverReport::decode_with(reader, header)?,
+            )),
+            RtcpPayloadType::SourceDescription => Ok(Self::SourceDescription(
+                RtcpSourceDescriptionPacket::decode_with(reader, header)?,
+            )),
+            RtcpPayloadType::Bye => Ok(Self::Bye(RtcpByePacket::decode_with(reader, header)?)),
+            RtcpPayloadType::App => Ok(Self::App(RtcpAppPacket::decode_with(reader, header)?)),
+            RtcpPayloadType::TransportLayerFeedback => Ok(Self::TransportFeedback(
+                RtcpFeedbackPacket::decode_with(reader, header)?,
+            )),
+            RtcpPayloadType::PayloadSpecificFeedback => Ok(Self::PayloadFeedback(
+                RtcpFeedbackPacket::decode_with(reader, header)?,
+            )),
+        }
+    }
 }
 
 impl RtcpPacketTrait for RtcpPacket {
@@ -125,20 +158,19 @@ impl RtcpPacketTrait for RtcpPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
+    fn raw_encoded_len(&self) -> usize {
         match self {
-            RtcpPacket::SenderReport(packet) => packet.get_packet_bytes_count_without_padding(),
-            RtcpPacket::ReceiverReport(packet) => packet.get_packet_bytes_count_without_padding(),
-            RtcpPacket::SourceDescription(packet) => {
-                packet.get_packet_bytes_count_without_padding()
-            }
-            RtcpPacket::Bye(packet) => packet.get_packet_bytes_count_without_padding(),
-            RtcpPacket::App(packet) => packet.get_packet_bytes_count_without_padding(),
+            RtcpPacket::SenderReport(packet) => packet.raw_encoded_len(),
+            RtcpPacket::ReceiverReport(packet) => packet.raw_encoded_len(),
+            RtcpPacket::SourceDescription(packet) => packet.raw_encoded_len(),
+            RtcpPacket::Bye(packet) => packet.raw_encoded_len(),
+            RtcpPacket::App(packet) => packet.raw_encoded_len(),
             RtcpPacket::TransportFeedback(packet) | RtcpPacket::PayloadFeedback(packet) => {
-                packet.get_packet_bytes_count_without_padding()
+                packet.raw_encoded_len()
             }
         }
     }
+
     fn get_header(&self) -> RtcpCommonHeader {
         match self {
             RtcpPacket::SenderReport(packet) => packet.get_header(),
@@ -153,77 +185,57 @@ impl RtcpPacketSizeTrait for RtcpPacket {
     }
 }
 
-impl DynamicSizedPacket for RtcpPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw_size = self.get_packet_bytes_count_without_padding();
-        raw_size + rtp_get_padding_size(raw_size)
-    }
-}
-
-impl<R: AsRef<[u8]>> TryReadRemainingFrom<RtcpCommonHeader, R> for RtcpPacket {
+impl WireDecodeWith<RtcpCommonHeader> for RtcpPacket {
     type Error = RtpError;
-    fn try_read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: RtcpCommonHeader,
-        reader: &mut std::io::Cursor<R>,
-    ) -> Result<Option<Self>, Self::Error> {
+    ) -> Result<Self, Self::Error> {
         let bytes_remaining = (header.length as usize) * 4;
-        if reader.remaining() < bytes_remaining {
-            return Ok(None);
+        let mut sub = reader.split_sub_reader(bytes_remaining)?;
+
+        if header.padding && sub.has_remaining() {
+            let raw = sub.read_remaining_bytes();
+            let padding_bytes = *raw.last().unwrap() as usize;
+            if padding_bytes == 0 || padding_bytes > raw.len() {
+                return Err(RtpError::BadPaddingSize(padding_bytes));
+            }
+            let unpadded = raw.slice(..raw.len() - padding_bytes);
+            return Self::decode_unpadded(&mut ByteReader::from_bytes(unpadded), header);
         }
 
-        let mut remaining_bytes = vec![0_u8; bytes_remaining];
-        reader.read_exact(&mut remaining_bytes)?;
-
-        // ignore padding bytes
-        if header.padding && !remaining_bytes.is_empty() {
-            let padding_bytes = *remaining_bytes.last().unwrap() as usize;
-            let new_len = remaining_bytes.len().saturating_sub(padding_bytes);
-            remaining_bytes.truncate(new_len);
-        }
-
-        let mut cursor = Cursor::new(&remaining_bytes);
-
-        match header.payload_type {
-            RtcpPayloadType::SenderReport => Ok(Some(Self::SenderReport(
-                // there must be enough bytes
-                RtcpSenderReport::read_remaining_from(header, cursor.by_ref())?,
-            ))),
-            RtcpPayloadType::ReceiverReport => Ok(Some(Self::ReceiverReport(
-                RtcpReceiverReport::read_remaining_from(header, cursor.by_ref())?,
-            ))),
-            RtcpPayloadType::SourceDescription => Ok(Some(Self::SourceDescription(
-                RtcpSourceDescriptionPacket::read_remaining_from(header, cursor.by_ref())?,
-            ))),
-            RtcpPayloadType::Bye => Ok(Some(Self::Bye(RtcpByePacket::read_remaining_from(
-                header,
-                cursor.by_ref(),
-            )?))),
-            RtcpPayloadType::App => Ok(Some(Self::App(RtcpAppPacket::read_remaining_from(
-                header,
-                cursor.by_ref(),
-            )?))),
-            RtcpPayloadType::TransportLayerFeedback => Ok(Some(Self::TransportFeedback(
-                RtcpFeedbackPacket::read_remaining_from(header, cursor.by_ref())?,
-            ))),
-            RtcpPayloadType::PayloadSpecificFeedback => Ok(Some(Self::PayloadFeedback(
-                RtcpFeedbackPacket::read_remaining_from(header, cursor.by_ref())?,
-            ))),
-        }
+        Self::decode_unpadded(&mut sub, header)
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtcpPacket {
+impl WireDecode for RtcpPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let header = RtcpCommonHeader::decode(reader)?;
+        Self::decode_with(reader, header)
+    }
+}
+
+impl WireEncode for RtcpPacket {
+    type Error = RtpError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
-            RtcpPacket::SenderReport(packet) => packet.write_to(writer),
-            RtcpPacket::ReceiverReport(packet) => packet.write_to(writer),
-            RtcpPacket::SourceDescription(packet) => packet.write_to(writer),
-            RtcpPacket::Bye(packet) => packet.write_to(writer),
-            RtcpPacket::App(packet) => packet.write_to(writer),
+            RtcpPacket::SenderReport(packet) => packet.encode(writer),
+            RtcpPacket::ReceiverReport(packet) => packet.encode(writer),
+            RtcpPacket::SourceDescription(packet) => packet.encode(writer),
+            RtcpPacket::Bye(packet) => packet.encode(writer),
+            RtcpPacket::App(packet) => packet.encode(writer),
             RtcpPacket::TransportFeedback(packet) | RtcpPacket::PayloadFeedback(packet) => {
-                packet.write_to(writer)
+                packet.encode(writer)
             }
         }
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }

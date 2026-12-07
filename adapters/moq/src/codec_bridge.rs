@@ -1,6 +1,3 @@
-use std::io;
-
-use bitstream_io::{BitRead, BitWrite};
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
     audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
@@ -18,12 +15,8 @@ use moq_formats::{
     msf::{MsfPackaging, MsfStreamMapping, MsfTrack, MsfTrackRole},
     primitives::FullTrackName,
 };
-use tokio_util::bytes::{Buf, Bytes};
-use utils::traits::{
-    dynamic_sized_packet::{DynamicSizedBitsPacket, DynamicSizedPacket},
-    reader::{BitwiseReadFrom, ReadFrom},
-    writer::{BitwiseWriteTo, WriteTo},
-};
+use tokio_util::bytes::Bytes;
+use wire_codec::{WireDecode, WireEncode};
 
 use crate::errors::{MoqAdapterError, MoqAdapterResult};
 
@@ -45,9 +38,7 @@ pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264
         ));
     };
 
-    let mut raw = Vec::with_capacity(record.get_packet_bytes_count());
-    let mut cursor = io::Cursor::new(&mut raw);
-    record.write_to(&mut cursor)?;
+    let raw = record.encode_to_vec()?;
 
     let codec = WebCodecsCodec::Avc1 {
         profile_idc: record.avc_profile_indication,
@@ -118,10 +109,7 @@ pub fn build_audio_msf_track(
     match cfg {
         AudioConfig::AAC(asc) => {
             let fmt = cfg.audio_format()?;
-            let mut raw = Vec::with_capacity(asc.get_packet_bits_count().div_ceil(8) + 1);
-            let mut writer = bitstream_io::BitWriter::endian(&mut raw, bitstream_io::BigEndian);
-            asc.write_to(&mut writer)?;
-            writer.byte_align()?;
+            let raw = asc.to_bytes()?;
             let aot: u8 = u8::from(asc.audio_object_type);
             let track = MsfTrack {
                 namespace: None,
@@ -147,7 +135,7 @@ pub fn build_audio_msf_track(
                 depends: Vec::new(),
             }
             .with_init_data_bytes(&raw);
-            Ok((track, Some(Bytes::from(raw))))
+            Ok((track, Some(raw)))
         }
         AudioConfig::Opus(opus) => {
             let track = MsfTrack {
@@ -184,7 +172,7 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
 }
 
 pub fn decode_avcc_video_config(raw: &[u8]) -> MoqAdapterResult<VideoConfig> {
-    let record = AvcDecoderConfigurationRecord::read_from(&mut io::Cursor::new(raw))?;
+    let record = AvcDecoderConfigurationRecord::decode_from_slice(raw)?;
     Ok(VideoConfig::from(record))
 }
 
@@ -224,8 +212,7 @@ pub fn decode_audio_config_from_track(
                         .to_owned(),
                 ));
             };
-            let mut reader = codec_bitstream::reader::BitstreamReader::new(&raw);
-            let asc = AudioSpecificConfig::read_from(reader.by_ref())?;
+            let asc = AudioSpecificConfig::parse(&raw)?;
             let cfg = AudioConfig::AAC(asc);
             let fmt = cfg.audio_format()?;
             Ok(Some((fmt, cfg)))
@@ -248,22 +235,26 @@ pub fn parse_h264_payload_auto(
     payload: &[u8],
     prefer_annexb: bool,
 ) -> MoqAdapterResult<ParsedH264ObjectPayload> {
+    let payload_bytes = tokio_util::bytes::Bytes::copy_from_slice(payload);
+    let split_avcc4 = || {
+        let mut reader = wire_codec::ByteReader::from_bytes(payload_bytes.clone());
+        wire_codec::nalu::split_length_prefixed_nalus(&mut reader, 4)
+    };
     let use_annexb = if prefer_annexb {
         looks_like_annexb(payload)
     } else {
-        looks_like_annexb(payload)
-            && codec_common::video::reader::split_nalu_by_nalu_size_length(payload, 4).is_err()
+        looks_like_annexb(payload) && split_avcc4().is_err()
     };
 
     let raw_nalus = if use_annexb {
-        codec_common::video::reader::split_nalu_by_start_codes(payload)?
+        wire_codec::nalu::split_annexb_nalus(payload_bytes)
     } else {
-        match codec_common::video::reader::split_nalu_by_nalu_size_length(payload, 4) {
+        match split_avcc4() {
             Ok(v) => v,
             Err(_) if looks_like_annexb(payload) => {
-                codec_common::video::reader::split_nalu_by_start_codes(payload)?
+                wire_codec::nalu::split_annexb_nalus(payload_bytes)
             }
-            Err(e) => return Err(MoqAdapterError::CodecCommon(e)),
+            Err(e) => return Err(MoqAdapterError::Wire(e)),
         }
     };
 
@@ -275,7 +266,7 @@ pub fn parse_h264_payload_auto(
         if raw.is_empty() {
             continue;
         }
-        let nalu = NalUnit::read_from(&mut raw.clone().reader())?;
+        let nalu = NalUnit::decode_from_bytes(raw.clone())?;
         match nalu.header.nal_unit_type {
             NALUType::SPS => found_sps = Some((nalu.clone(), raw.to_vec())),
             NALUType::PPS => found_pps = Some((nalu.clone(), raw.to_vec())),

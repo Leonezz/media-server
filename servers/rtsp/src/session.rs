@@ -1506,8 +1506,8 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use rtp_formats::{header::RtpHeader, packet::RtpTrivialPacket};
     use rtsp_formats::consts::version::RtspVersion;
-    use std::{io::Cursor, time::Duration};
-    use utils::traits::{reader::TryReadFrom, writer::WriteTo};
+    use std::time::Duration;
+    use wire_codec::{WireDecode, WireEncode};
 
     // Valid Baseline H.264 16x16 SPS & PPS (base64: Z0IAKeNQFAe2AtwEBAaQeJEV, aM48gA==)
     const TEST_SPS: &[u8] = &[
@@ -1638,7 +1638,6 @@ a=control:streamid=0\r\n";
         // Send interleaved H.264 RTP packets (seq 1..=55 to exceed MixQueue's initial buffer of 50)
         let idr_nalu = vec![0x65, 0x88, 0x84, 0x00, 0x33, 0xff];
         for seq in 1u16..=55 {
-            let mut rtp_bytes = Vec::new();
             let pkt = RtpTrivialPacket {
                 header: RtpHeader {
                     version: 2,
@@ -1661,11 +1660,11 @@ a=control:streamid=0\r\n";
                     idr_nalu.clone()
                 }),
             };
-            pkt.write_to(&mut rtp_bytes).unwrap();
+            let rtp_bytes = pkt.encode_to_bytes().unwrap();
             pub_client
                 .send(RtspMessage::Interleaved(RtspInterleavedPacket {
                     channel_id: 0,
-                    payload: Bytes::from(rtp_bytes),
+                    payload: rtp_bytes,
                 }))
                 .await
                 .unwrap();
@@ -1730,8 +1729,7 @@ a=control:streamid=0\r\n";
 
         // Send more IDR frames from publisher so player receives interleaved RTP packet(s)
         for seq in 56u16..=58 {
-            let mut rtp_bytes = Vec::new();
-            RtpTrivialPacket {
+            let rtp_bytes = RtpTrivialPacket {
                 header: RtpHeader {
                     version: 2,
                     padding: false,
@@ -1747,12 +1745,12 @@ a=control:streamid=0\r\n";
                 },
                 payload: Bytes::from(idr_nalu.clone()),
             }
-            .write_to(&mut rtp_bytes)
+            .encode_to_bytes()
             .unwrap();
             pub_client
                 .send(RtspMessage::Interleaved(RtspInterleavedPacket {
                     channel_id: 0,
-                    payload: Bytes::from(rtp_bytes),
+                    payload: rtp_bytes,
                 }))
                 .await
                 .unwrap();
@@ -1772,10 +1770,8 @@ a=control:streamid=0\r\n";
             }
         };
 
-        let mut cursor = Cursor::new(interleaved.payload.as_ref());
-        let rtp_pkt = RtpTrivialPacket::try_read_from(&mut cursor)
-            .expect("interleaved payload should be a valid RTP packet")
-            .expect("interleaved payload should be complete");
+        let rtp_pkt = RtpTrivialPacket::decode_from_bytes(interleaved.payload)
+            .expect("interleaved payload should be a valid RTP packet");
         assert_eq!(rtp_pkt.header.version, 2);
         assert_eq!(rtp_pkt.header.payload_type, 96);
 

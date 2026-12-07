@@ -1,20 +1,15 @@
-use std::io::{self};
-
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use tokio_util::bytes::Bytes;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket, fixed_packet::FixedPacket, reader::ReadRemainingFrom,
-    writer::WriteTo,
-};
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
 
 use crate::{
     errors::RtpError,
-    util::padding::{rtp_get_padding_size, rtp_make_padding_bytes},
+    util::padding::{rtp_need_padding, rtp_write_padding},
 };
 
 use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
 
 // @see: RFC 3550 6.7 APP: Application-Defined RTCP Packet
+/// ```text
 ///  0                   1                   2                   3
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -26,7 +21,7 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |                   application-dependent data                ...
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-
+/// ```
 #[derive(Debug, Clone)]
 pub struct RtcpAppPacket {
     pub header: RtcpCommonHeader,
@@ -36,58 +31,62 @@ pub struct RtcpAppPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpAppPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count() // header
-         + 4 // ssrc
-         + 4 // name
-         + self.payload.len()
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN + 4 + 4 + self.payload.len()
     }
+
     fn get_header(&self) -> RtcpCommonHeader {
-        todo!()
+        let raw_size = self.raw_encoded_len();
+        RtcpCommonHeader {
+            version: 2,
+            padding: rtp_need_padding(raw_size),
+            count: self.header.count & 0x1F,
+            payload_type: RtcpPayloadType::App,
+            length: (self.encoded_len() / 4 - 1) as u16,
+        }
     }
 }
 
-impl DynamicSizedPacket for RtcpAppPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw_bytes_count = self.get_packet_bytes_count_without_padding();
-        raw_bytes_count + rtp_get_padding_size(raw_bytes_count)
-    }
-}
-
-impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpAppPacket {
+impl WireDecodeWith<RtcpCommonHeader> for RtcpAppPacket {
     type Error = RtpError;
-    fn read_remaining_from(header: RtcpCommonHeader, reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::App {
             return Err(RtpError::WrongPayloadType(format!(
                 "expect app payload type got {:?} instead",
                 header.payload_type
             )));
         }
-        let ssrc = reader.read_u32::<BigEndian>()?;
-        let mut name = [0_u8; 4];
-        reader.read_exact(&mut name)?;
-        let mut payload = Vec::new();
-        reader.read_to_end(&mut payload)?;
+        let ssrc = reader.read_u32_be()?;
+        let name = reader.read_array::<4>()?;
+        let payload = reader.read_remaining_bytes();
         Ok(Self {
             header,
             ssrc,
             name,
-            payload: Bytes::from(payload),
+            payload,
         })
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtcpAppPacket {
+impl WireEncode for RtcpAppPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let raw_size = self.get_packet_bytes_count_without_padding();
-        self.get_header().write_to(writer)?;
-        writer.write_u32::<BigEndian>(self.ssrc)?;
-        writer.write_all(&self.name)?;
-        writer.write_all(&self.payload)?;
-        if let Some(padding) = rtp_make_padding_bytes(raw_size) {
-            writer.write_all(&padding)?;
-        }
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let raw_size = self.raw_encoded_len();
+        self.get_header().encode(writer)?;
+        writer.write_u32_be(self.ssrc);
+        writer.write_slice(&self.name);
+        writer.write_slice(&self.payload);
+        rtp_write_padding(writer, raw_size);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }

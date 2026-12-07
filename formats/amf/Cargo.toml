@@ -10,8 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
-byteorder = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
 
-utils = { workspace = true }
+wire-codec = { workspace = true }

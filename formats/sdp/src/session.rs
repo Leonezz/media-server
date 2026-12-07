@@ -7,9 +7,13 @@ use crate::{
     errors::SDPError,
     reader::SessionDescriptionReader,
 };
-use std::{fmt, io, str::FromStr};
+use std::{
+    fmt::{self, Write as _},
+    str::FromStr,
+};
+use tokio_util::bytes::Buf;
 use url::Url;
-use utils::traits::reader::ReadFrom;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 /// 5.1. Protocol Version ("v=")
 /// v=0
@@ -601,14 +605,27 @@ impl Sdp {
     pub fn reader() -> SessionDescriptionReader {
         SessionDescriptionReader::new()
     }
+
+    pub fn parse(text: &str) -> Result<Self, SDPError> {
+        Self::reader().read_from(text)
+    }
 }
 
-impl<R: io::BufRead> ReadFrom<R> for Sdp {
+impl WireDecode for Sdp {
     type Error = SDPError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let mut text = String::new();
-        reader.read_to_string(&mut text)?;
-        Self::reader().read_from(&text)
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let text = reader.read_utf8(reader.remaining())?;
+        Self::parse(&text)
+    }
+}
+
+impl WireEncode for Sdp {
+    type Error = SDPError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        write!(writer.inner_mut(), "{self}")?;
+        Ok(())
     }
 }
 

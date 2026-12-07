@@ -1,187 +1,151 @@
-use core::time;
-use std::{collections::HashMap, io};
+use wire_codec::{ByteWriter, WireEncode};
 
-use crate::{
-    amf3,
-    errors::{AmfError, AmfResult},
-};
-
-use byteorder::{BigEndian, WriteBytesExt};
-use utils::traits::writer::WriteTo;
+use crate::errors::{AmfError, AmfResult};
 
 use super::{Value, amf0_marker};
 
-impl<W: io::Write> WriteTo<W> for Value {
-    type Error = AmfError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+#[inline]
+fn write_short_string(writer: &mut ByteWriter<'_>, v: &str) {
+    assert!(v.len() < 0xFFFF); // TODO CHECK this
+    writer.write_u16_be(v.len() as u16);
+    writer.write_slice(v.as_bytes());
+}
+
+#[inline]
+fn write_long_string(writer: &mut ByteWriter<'_>, v: &str) {
+    assert!(v.len() <= 0xFFFF_FFFF);
+    writer.write_u32_be(v.len() as u32);
+    writer.write_slice(v.as_bytes());
+}
+
+fn write_pairs(writer: &mut ByteWriter<'_>, entries: &[(String, Value)]) -> AmfResult<()> {
+    for (key, value) in entries {
+        write_short_string(writer, key);
+        value.encode(writer)?;
+    }
+    writer.write_u16_be(0);
+    writer.write_u8(amf0_marker::OBJECT_END);
+    Ok(())
+}
+
+#[inline]
+fn pairs_encoded_len(entries: &[(String, Value)]) -> usize {
+    entries
+        .iter()
+        .map(|(k, v)| 2 + k.len() + v.encoded_len())
+        .sum::<usize>()
+        + 3
+}
+
+impl Value {
+    /// Exact encoded wire byte length of this AMF0 value (zero allocations).
+    pub fn encoded_len(&self) -> usize {
         match self {
-            Value::Number(n) => Self::write_number(writer, *n),
-            Value::Boolean(b) => Self::write_boolean(writer, *b),
-            Value::String(ss) => Self::write_string(writer, ss),
+            Value::Number(_) => 1 + 8,
+            Value::Boolean(_) => 1 + 1,
+            Value::String(s) => {
+                if s.len() < 0xFFFF {
+                    1 + 2 + s.len()
+                } else {
+                    1 + 4 + s.len()
+                }
+            }
             Value::Object { name, entries } => match name {
-                Some(name) => Self::write_typed_object_arr_inner(writer, name, entries),
-                None => Self::write_anonymous_object_arr(writer, entries),
+                Some(name) => 1 + 2 + name.len() + pairs_encoded_len(entries),
+                None => 1 + pairs_encoded_len(entries),
             },
-            Value::Null => Self::write_null(writer),
-            Value::Undefined => Self::write_undefined(writer),
-            Value::Reference { index } => Self::write_reference(writer, *index),
-            Value::ECMAArray(arr) => Self::write_ecma_array(writer, arr),
-            Value::ObjectEnd => Self::write_object_end(writer),
-            Value::StrictArray(arr) => Self::write_strict_array(writer, arr),
-            Value::Date {
-                time_zone,
-                millis_timestamp: unix_timestamp,
-            } => Self::write_date(writer, unix_timestamp, *time_zone),
-            Value::XMLDocument(xml) => Self::write_xml(writer, xml),
-            Value::AVMPlus(value) => Self::write_avm_plus(writer, value),
+            Value::Null | Value::Undefined | Value::ObjectEnd => 1,
+            Value::Reference { .. } => 1 + 2,
+            Value::ECMAArray(arr) => 1 + 4 + pairs_encoded_len(arr),
+            Value::StrictArray(arr) => 1 + 4 + arr.iter().map(Self::encoded_len).sum::<usize>(),
+            Value::Date { .. } => 1 + 8 + 2,
+            Value::XMLDocument(xml) => 1 + 4 + xml.len(),
+            Value::AVMPlus(v) => 1 + v.encoded_len(),
         }
     }
 }
 
-impl Value {
-    pub fn write_number<W: io::Write>(writer: &mut W, v: f64) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::NUMBER)?;
-        writer.write_f64::<BigEndian>(v)?;
-        Ok(())
-    }
-    pub fn write_boolean<W: io::Write>(writer: &mut W, v: bool) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::BOOLEAN)?;
-        writer.write_u8(v as u8)?;
-        Ok(())
-    }
-    fn write_short_string_inner<W: io::Write>(writer: &mut W, v: &str) -> AmfResult<()> {
-        assert!(v.len() < 0xFFFF); // TODO CHECK this
-        writer.write_u16::<BigEndian>(v.len() as u16)?;
-        writer.write_all(v.as_bytes())?;
-        Ok(())
-    }
-    fn write_long_string_inner<W: io::Write>(writer: &mut W, v: &str) -> AmfResult<()> {
-        assert!(v.len() <= 0xFFFF_FFFF);
-        writer.write_u32::<BigEndian>(v.len() as u32)?;
-        writer.write_all(v.as_bytes())?;
-        Ok(())
-    }
-    pub fn write_string<W: io::Write>(writer: &mut W, v: &str) -> AmfResult<()> {
-        if v.len() < 0xFFFF {
-            writer.write_u8(amf0_marker::STRING)?;
-            Self::write_short_string_inner(writer, v)?;
-        } else {
-            writer.write_u8(amf0_marker::LONG_STRING)?;
-            Self::write_long_string_inner(writer, v)?;
+impl WireEncode for Value {
+    type Error = AmfError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        match self {
+            Value::Number(n) => {
+                writer.write_u8(amf0_marker::NUMBER);
+                writer.write_f64_be(*n);
+            }
+            Value::Boolean(b) => {
+                writer.write_u8(amf0_marker::BOOLEAN);
+                writer.write_u8(*b as u8);
+            }
+            Value::String(ss) => {
+                if ss.len() < 0xFFFF {
+                    writer.write_u8(amf0_marker::STRING);
+                    write_short_string(writer, ss);
+                } else {
+                    writer.write_u8(amf0_marker::LONG_STRING);
+                    write_long_string(writer, ss);
+                }
+            }
+            Value::Object { name, entries } => {
+                assert!(entries.len() <= 0xFFFF_FFFF);
+                match name {
+                    Some(name) => {
+                        writer.write_u8(amf0_marker::TYPED_OBJECT);
+                        write_short_string(writer, name);
+                        write_pairs(writer, entries)?;
+                    }
+                    None => {
+                        writer.write_u8(amf0_marker::OBJECT);
+                        write_pairs(writer, entries)?;
+                    }
+                }
+            }
+            Value::Null => writer.write_u8(amf0_marker::NULL),
+            Value::Undefined => writer.write_u8(amf0_marker::UNDEFINED),
+            Value::Reference { index } => {
+                writer.write_u8(amf0_marker::REFERENCE);
+                writer.write_u16_be(*index);
+            }
+            Value::ECMAArray(arr) => {
+                assert!(arr.len() <= 0xFFFF_FFFF);
+                writer.write_u8(amf0_marker::ECMA_ARRAY);
+                writer.write_u32_be(arr.len() as u32);
+                write_pairs(writer, arr)?;
+            }
+            Value::ObjectEnd => writer.write_u8(amf0_marker::OBJECT_END),
+            Value::StrictArray(arr) => {
+                assert!(arr.len() <= 0xFFFF_FFFF);
+                writer.write_u8(amf0_marker::STRICT_ARRAY);
+                writer.write_u32_be(arr.len() as u32);
+                for v in arr {
+                    v.encode(writer)?;
+                }
+            }
+            Value::Date {
+                time_zone,
+                millis_timestamp: unix_timestamp,
+            } => {
+                assert!(time_zone.eq(&0x0000));
+                writer.write_u8(amf0_marker::DATE);
+                writer.write_f64_be(unix_timestamp.as_millis() as f64);
+                writer.write_i16_be(0x0000);
+            }
+            Value::XMLDocument(xml) => {
+                writer.write_u8(amf0_marker::XML_DOCUMENT);
+                write_long_string(writer, xml);
+            }
+            Value::AVMPlus(value) => {
+                writer.write_u8(amf0_marker::AVMPLUS_OBJECT);
+                value.encode(writer)?;
+            }
         }
         Ok(())
     }
-    fn write_pairs_inner<W: io::Write>(
-        writer: &mut W,
-        entries: &[(String, Value)],
-    ) -> AmfResult<()> {
-        for (key, value) in entries {
-            Self::write_short_string_inner(writer, key)?;
-            value.write_to(writer)?;
-        }
-        writer.write_u16::<BigEndian>(0)?;
-        writer.write_u8(amf0_marker::OBJECT_END)?;
-        Ok(())
-    }
-    fn write_anonymous_object_arr<W: io::Write>(
-        writer: &mut W,
-        entries: &[(String, Value)],
-    ) -> AmfResult<()> {
-        assert!(entries.len() <= 0xFFFF_FFFF);
-        writer.write_u8(amf0_marker::OBJECT)?;
-        Self::write_pairs_inner(writer, entries)?;
-        Ok(())
-    }
-    pub fn write_anonymous_object<W: io::Write>(
-        writer: &mut W,
-        entries: &HashMap<String, Value>,
-    ) -> AmfResult<()> {
-        let arr: Vec<(_, _)> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        Self::write_anonymous_object_arr(writer, arr.as_slice())?;
-        Ok(())
-    }
-    pub fn write_null<W: io::Write>(writer: &mut W) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::NULL)?;
-        Ok(())
-    }
-    pub fn write_undefined<W: io::Write>(writer: &mut W) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::UNDEFINED)?;
-        Ok(())
-    }
-    pub fn write_reference<W: io::Write>(writer: &mut W, index: u16) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::REFERENCE)?;
-        writer.write_u16::<BigEndian>(index)?;
-        Ok(())
-    }
-    pub fn write_ecma_array<W: io::Write>(
-        writer: &mut W,
-        arr: &[(String, Value)],
-    ) -> AmfResult<()> {
-        assert!(arr.len() <= 0xFFFF_FFFF);
-        writer.write_u8(amf0_marker::ECMA_ARRAY)?;
-        writer.write_u32::<BigEndian>(arr.len() as u32)?;
-        Self::write_pairs_inner(writer, arr)?;
-        Ok(())
-    }
-    fn write_object_end<W: io::Write>(writer: &mut W) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::OBJECT_END)?;
-        Ok(())
-    }
-    pub fn write_strict_array<W: io::Write>(writer: &mut W, arr: &[Value]) -> AmfResult<()> {
-        assert!(arr.len() <= 0xFFFF_FFFF);
-        writer.write_u8(amf0_marker::STRICT_ARRAY)?;
-        writer.write_u32::<BigEndian>(arr.len() as u32)?;
-        for v in arr {
-            v.write_to(writer)?;
-        }
-        Ok(())
-    }
-    pub fn write_date<W: io::Write>(
-        writer: &mut W,
-        date_time: &time::Duration,
-        time_zone: i16,
-    ) -> AmfResult<()> {
-        assert!(time_zone.eq(&0x0000));
-        writer.write_u8(amf0_marker::DATE)?;
-        writer.write_f64::<BigEndian>(date_time.as_millis() as f64)?;
-        writer.write_i16::<BigEndian>(0x0000)?;
-        Ok(())
-    }
-    pub fn write_xml<W: io::Write>(writer: &mut W, xml: &str) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::XML_DOCUMENT)?;
-        Self::write_long_string_inner(writer, xml)?;
-        Ok(())
-    }
-    fn write_typed_object_arr_inner<W: io::Write>(
-        writer: &mut W,
-        name: &str,
-        entries: &[(String, Value)],
-    ) -> AmfResult<()> {
-        assert!(entries.len() <= 0xFFFF_FFFF);
-        writer.write_u8(amf0_marker::TYPED_OBJECT)?;
-        Self::write_short_string_inner(writer, name)?;
-        Self::write_pairs_inner(writer, entries)?;
-        Ok(())
-    }
-    pub fn write_typed_object<W: io::Write>(
-        writer: &mut W,
-        name: &str,
-        entries: &HashMap<String, Value>,
-    ) -> AmfResult<()> {
-        let arr: Vec<(_, _)> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        Self::write_typed_object_arr_inner(writer, name, &arr)?;
-        Ok(())
-    }
-    pub fn write_avm_plus<W: io::Write>(writer: &mut W, value: &amf3::Value) -> AmfResult<()> {
-        writer.write_u8(amf0_marker::AVMPLUS_OBJECT)?;
-        value.write_to(writer)?;
-        Ok(())
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -189,15 +153,16 @@ impl Value {
 mod tests {
     use core::time;
 
+    use wire_codec::WireEncode;
+
     use crate::{amf0::Value, amf3};
-    use utils::traits::writer::WriteTo;
 
     macro_rules! encode {
         ($value:expr) => {{
-            let mut buf = Vec::new();
-            let res = (&$value).write_to(&mut buf);
-            assert!(res.is_ok());
-            buf
+            let v = $value;
+            let bytes = v.encode_to_vec().unwrap();
+            assert_eq!(bytes.len(), v.encoded_len());
+            bytes
         }};
     }
 
@@ -241,11 +206,11 @@ mod tests {
                 ),
             ];
 
-            let mut buf = Vec::new();
-            Value::write_anonymous_object_arr(&mut buf, &arr).unwrap();
-
             assert_eq!(
-                buf,
+                encode!(Value::Object {
+                    name: None,
+                    entries: arr
+                }),
                 include_bytes!("../../test_data/amf0-complex-encoded-string.bin")
             );
         }
@@ -258,10 +223,13 @@ mod tests {
                 ("bar".to_string(), Value::Number(3.14)),
             ];
 
-            let mut buf = Vec::new();
-            Value::write_anonymous_object_arr(&mut buf, &arr).unwrap();
-
-            assert_eq!(buf, include_bytes!("../../test_data/amf0-object.bin"));
+            assert_eq!(
+                encode!(Value::Object {
+                    name: None,
+                    entries: arr
+                }),
+                include_bytes!("../../test_data/amf0-object.bin")
+            );
         }
 
         {
@@ -384,10 +352,13 @@ mod tests {
             ("baz".to_string(), Value::Null),
         ];
 
-        let mut buf = Vec::new();
-        Value::write_typed_object_arr_inner(&mut buf, "org.amf.ASClass", &arr).unwrap();
-
-        assert_eq!(buf, include_bytes!("../../test_data/amf0-typed-object.bin"));
+        assert_eq!(
+            encode!(Value::Object {
+                name: Some("org.amf.ASClass".to_string()),
+                entries: arr,
+            }),
+            include_bytes!("../../test_data/amf0-typed-object.bin")
+        );
     }
 
     #[test]

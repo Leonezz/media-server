@@ -34,10 +34,7 @@ use turn_formats::{
     message::Message as TurnMessage,
     methods,
 };
-use utils::{
-    random::random_fill,
-    traits::{reader::ReadFrom, writer::WriteTo},
-};
+use utils::random::random_fill;
 
 const CHANNEL_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 const PERMISSION_RENEW_INTERVAL: Duration = Duration::from_secs(240);
@@ -437,9 +434,7 @@ impl TurnClientEngine {
             && ch.confirmed
         {
             let cd = ChannelData::new(ch.channel_number, payload.to_vec());
-            let mut buf = Vec::with_capacity(4 + payload.len());
-            cd.write_to(&mut buf).expect("encode ChannelData");
-            out.push(Bytes::from(buf));
+            out.push(cd.encode().expect("encode ChannelData"));
             return out;
         }
 
@@ -469,8 +464,7 @@ impl TurnClientEngine {
         };
 
         if (TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX).contains(&first) {
-            let mut cursor = std::io::Cursor::new(raw);
-            if let Ok(TurnMessage::ChannelData(cd)) = TurnMessage::read_from(&mut cursor)
+            if let Ok(TurnMessage::ChannelData(cd)) = TurnMessage::decode(raw)
                 && let Some(&peer_addr) = self.channel_to_peer.get(&cd.channel_number)
             {
                 poll.events.push(TurnClientEvent::PeerData {

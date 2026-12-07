@@ -2,7 +2,8 @@
 
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::{BufMut, BytesMut};
+use tokio_util::bytes::BytesMut;
+use wire_codec::{ByteReader, ByteWriter};
 
 use crate::{header::RtpHeader, packet::RtpTrivialPacket};
 
@@ -100,8 +101,9 @@ pub fn wrap_rtx_packet(
     rtx_seq: u16,
 ) -> RtpTrivialPacket {
     let mut rtx_payload = BytesMut::with_capacity(2 + orig.payload.len());
-    rtx_payload.put_u16(orig.header.sequence_number);
-    rtx_payload.extend_from_slice(&orig.payload);
+    let mut writer = ByteWriter::new(&mut rtx_payload);
+    writer.write_u16_be(orig.header.sequence_number);
+    writer.write_slice(&orig.payload);
 
     let header = RtpHeader {
         version: 2,
@@ -129,12 +131,11 @@ pub fn unwrap_rtx_packet(
     if rtx_pkt.payload.is_empty() {
         return RtxUnwrapOutcome::PaddingProbe;
     }
-    if rtx_pkt.payload.len() < 2 {
+    let mut reader = ByteReader::from_bytes(rtx_pkt.payload.clone());
+    let Ok(original_seq) = reader.read_u16_be() else {
         return RtxUnwrapOutcome::Malformed;
-    }
-
-    let original_seq = u16::from_be_bytes([rtx_pkt.payload[0], rtx_pkt.payload[1]]);
-    let orig_payload = rtx_pkt.payload.slice(2..);
+    };
+    let orig_payload = reader.read_remaining_bytes();
 
     let mut header = rtx_pkt.header.clone();
     header.padding = false;

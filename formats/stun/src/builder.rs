@@ -1,6 +1,7 @@
 //! Ergonomic RFC 8489 STUN MessageBuilder with accurate `MESSAGE-INTEGRITY` and `FINGERPRINT` signing.
 
-use utils::traits::{fixed_packet::FixedPacket, writer::WriteTo};
+use tokio_util::bytes::BytesMut;
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::{
     attributes::{
@@ -109,6 +110,23 @@ impl MessageBuilder {
         self
     }
 
+    fn serialize_prefix(
+        msg_type: MessageType,
+        tx_id: TransactionId,
+        attrs: &[RawAttribute],
+        extra_attr_wire_len: usize,
+    ) -> StunMessageResult<BytesMut> {
+        let body_len: usize = attrs.iter().map(RawAttribute::wire_len).sum();
+        let hdr = MessageHeader::new(msg_type, (body_len + extra_attr_wire_len) as u16, tx_id);
+        let mut buf = BytesMut::with_capacity(MessageHeader::LEN + body_len);
+        let mut writer = ByteWriter::new(&mut buf);
+        hdr.encode(&mut writer)?;
+        for attr in attrs {
+            attr.encode(&mut writer)?;
+        }
+        Ok(buf)
+    }
+
     pub fn build(self) -> StunMessageResult<Message> {
         let tx_id = self
             .transaction_id
@@ -117,43 +135,19 @@ impl MessageBuilder {
         let mut attrs = self.attributes;
 
         if let Some(key) = self.integrity_key {
-            let mut body = Vec::new();
-            for attr in &attrs {
-                attr.write_to(&mut body)?;
-            }
-            let len_with_mi = (body.len() + 24) as u16;
-            let hdr = MessageHeader::new(msg_type, len_with_mi, tx_id);
-            let mut signed = Vec::with_capacity(MessageHeader::bytes_count() + body.len());
-            hdr.write_to(&mut signed)?;
-            signed.extend_from_slice(&body);
+            let signed = Self::serialize_prefix(msg_type, tx_id, &attrs, 24)?;
             let digest = utils::crypto::hmac::sha1_hmac(&key, &signed);
             attrs.push(MessageIntegrity(digest).to_raw_attr(&tx_id)?);
         }
 
         if let Some(key) = self.integrity_sha256_key {
-            let mut body = Vec::new();
-            for attr in &attrs {
-                attr.write_to(&mut body)?;
-            }
-            let len_with_mi = (body.len() + 36) as u16;
-            let hdr = MessageHeader::new(msg_type, len_with_mi, tx_id);
-            let mut signed = Vec::with_capacity(MessageHeader::bytes_count() + body.len());
-            hdr.write_to(&mut signed)?;
-            signed.extend_from_slice(&body);
+            let signed = Self::serialize_prefix(msg_type, tx_id, &attrs, 36)?;
             let digest = utils::crypto::hmac::sha256_hmac(&key, &signed);
             attrs.push(MessageIntegritySha256(digest.to_vec()).to_raw_attr(&tx_id)?);
         }
 
         if self.fingerprint {
-            let mut body = Vec::new();
-            for attr in &attrs {
-                attr.write_to(&mut body)?;
-            }
-            let final_len = (body.len() + 8) as u16;
-            let hdr = MessageHeader::new(msg_type, final_len, tx_id);
-            let mut buf = Vec::with_capacity(MessageHeader::bytes_count() + body.len());
-            hdr.write_to(&mut buf)?;
-            buf.extend_from_slice(&body);
+            let buf = Self::serialize_prefix(msg_type, tx_id, &attrs, 8)?;
             let fp = utils::crypto::crc::crc32(&buf) ^ FINGERPRINT_XOR_MASK;
             attrs.push(Fingerprint(fp).to_raw_attr(&tx_id)?);
         }
@@ -164,12 +158,13 @@ impl MessageBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
     use super::*;
     use crate::attributes::{
         rfc8445::{IceControlling, Priority, UseCandidate},
         rfc8489::{Username, XorMappedAddress},
     };
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     #[test]
     fn test_binding_success_integrity_and_fingerprint() {

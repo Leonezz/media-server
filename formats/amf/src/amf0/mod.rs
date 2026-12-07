@@ -1,9 +1,11 @@
 //!@see: [Action Message Format -- AMF 0](https://rtmp.veriskope.com/pdf/amf0-file-format-specification.pdf).
 
 use core::time;
-use std::io;
 
-pub use self::reader::Reader;
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecodeWith};
+
+pub use self::reader::Amf0DecodeContext;
 use crate::amf3;
 use crate::errors::AmfResult;
 
@@ -71,11 +73,20 @@ pub enum Value {
 }
 
 impl Value {
-    pub fn read_all<R>(reader: R) -> AmfResult<Vec<Self>>
-    where
-        R: io::Read,
-    {
-        Reader::new(reader).read_all()
+    pub fn read_all<B: Buf + Clone>(reader: &mut ByteReader<B>) -> AmfResult<Vec<Self>> {
+        let mut ctx = Amf0DecodeContext::default();
+        let mut result = Vec::new();
+        while reader.has_remaining() {
+            let forked = reader.fork();
+            match Self::decode_with(reader, &mut ctx) {
+                Ok(value) => result.push(value),
+                Err(_) => {
+                    *reader = forked;
+                    break;
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn try_as_str(&self) -> Option<&str> {

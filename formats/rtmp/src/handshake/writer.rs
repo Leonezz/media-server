@@ -1,34 +1,46 @@
-use std::io;
+use wire_codec::{ByteWriter, WireEncode};
 
 use super::{C0S0Packet, C1S1Packet, C2S2Packet, errors::HandshakeError};
-use byteorder::{BigEndian, WriteBytesExt};
-use utils::traits::writer::WriteTo;
 
-impl<W: io::Write> WriteTo<W> for C0S0Packet {
+impl WireEncode for C0S0Packet {
     type Error = HandshakeError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u8(self.version.into())?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u8(self.version.into());
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        1
     }
 }
 
-impl<W: io::Write> WriteTo<W> for C1S1Packet {
+impl WireEncode for C1S1Packet {
     type Error = HandshakeError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        // timestamp overflows u32
-        writer.write_u32::<BigEndian>(self.timestamp.as_millis() as u32)?;
-        writer.write_u32::<BigEndian>(0)?;
-        writer.write_all(&self.random_bytes)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.timestamp.as_millis() as u32);
+        writer.write_u32_be(0);
+        writer.write_slice(&self.random_bytes);
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        1536
     }
 }
 
-impl<W: io::Write> WriteTo<W> for C2S2Packet {
+impl WireEncode for C2S2Packet {
     type Error = HandshakeError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u32::<BigEndian>(self.timestamp.as_millis() as u32)?;
-        writer.write_u32::<BigEndian>(self.timestamp2.as_millis() as u32)?;
-        writer.write_all(&self.random_echo)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.timestamp.as_millis() as u32);
+        writer.write_u32_be(self.timestamp2.as_millis() as u32);
+        writer.write_slice(&self.random_echo);
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        1536
     }
 }

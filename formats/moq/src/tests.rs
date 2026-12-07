@@ -1,6 +1,7 @@
 use std::{num::NonZeroU64, str::FromStr, time::Duration};
 
 use tokio_util::bytes::{Bytes, BytesMut};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireEncodeWith};
 
 use crate::{
     codec_id::WebCodecsCodec,
@@ -50,16 +51,14 @@ fn test_varint_boundaries_and_overflow() {
     for (val, expected_len) in cases {
         let vi = QuicVarInt::new(val).unwrap();
         assert_eq!(QuicVarInt::encoded_len(val), expected_len);
-        let mut buf = BytesMut::new();
-        vi.write_buf(&mut buf).unwrap();
+        let buf = vi.encode_to_bytes().unwrap();
         assert_eq!(buf.len(), expected_len);
 
         // Partial slice yields None without panicking
-        let mut partial = &buf[..expected_len - 1];
-        assert!(QuicVarInt::try_read_buf(&mut partial).is_none());
+        let mut partial = ByteReader::from_slice(&buf[..expected_len - 1]);
+        assert!(QuicVarInt::try_read(&mut partial).is_none());
 
-        let mut full = buf.freeze();
-        assert_eq!(QuicVarInt::read_buf(&mut full, "test").unwrap(), vi);
+        assert_eq!(QuicVarInt::decode_from_bytes(buf).unwrap(), vi);
     }
 
     assert!(matches!(
@@ -81,10 +80,10 @@ fn test_delta_kvp_odd_even_enforcement_and_sorting() {
         RawKeyValuePair::odd(0x01, Bytes::from_static(b"/moq")).unwrap(),
     ];
     let mut buf = BytesMut::new();
-    encode_counted_kvps(&pairs, &mut buf).unwrap();
+    encode_counted_kvps(&pairs, &mut ByteWriter::new(&mut buf)).unwrap();
 
-    let mut frozen = buf.freeze();
-    let decoded = decode_counted_kvps(&mut frozen, "test").unwrap();
+    let mut reader = ByteReader::from_bytes(buf.freeze());
+    let decoded = decode_counted_kvps(&mut reader, "test").unwrap();
     assert_eq!(decoded.len(), 3);
     assert_eq!(decoded[0].key, 0x01);
     assert_eq!(decoded[1].key, 0x02);
@@ -110,8 +109,11 @@ fn test_control_and_request_messages_streaming_roundtrip() {
     });
 
     let mut wire = BytesMut::new();
-    setup.encode(&mut wire).unwrap();
-    goaway.encode(&mut wire).unwrap();
+    {
+        let mut w = ByteWriter::new(&mut wire);
+        setup.encode(&mut w).unwrap();
+        goaway.encode(&mut w).unwrap();
+    }
 
     // Feed 1 byte at a time to verify Sans-I/O partial frame safety
     let mut rx = BytesMut::new();
@@ -199,8 +201,11 @@ fn test_control_and_request_messages_streaming_roundtrip() {
     ];
 
     let mut req_wire = BytesMut::new();
-    for m in &req_msgs {
-        m.encode(&mut req_wire).unwrap();
+    {
+        let mut w = ByteWriter::new(&mut req_wire);
+        for m in &req_msgs {
+            m.encode(&mut w).unwrap();
+        }
     }
     let mut out = Vec::new();
     while let Some(m) = RequestStreamMessage::try_decode(&mut req_wire).unwrap() {
@@ -242,12 +247,12 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
     };
 
     let mut stream_bytes = BytesMut::new();
-    header.encode(&mut stream_bytes).unwrap();
-    obj0.encode(header.has_properties, &mut stream_bytes)
-        .unwrap();
-    obj_eog
-        .encode(header.has_properties, &mut stream_bytes)
-        .unwrap();
+    {
+        let mut w = ByteWriter::new(&mut stream_bytes);
+        header.encode(&mut w).unwrap();
+        obj0.encode_with(&mut w, header.has_properties).unwrap();
+        obj_eog.encode_with(&mut w, header.has_properties).unwrap();
+    }
 
     // Incremental byte-by-byte stream feed
     let mut rx = BytesMut::new();
@@ -278,11 +283,6 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
 
     // Fetch stream roundtrip
     let mut fetch_buf = BytesMut::new();
-    FetchHeader {
-        request_id: RequestId(8),
-    }
-    .encode(&mut fetch_buf)
-    .unwrap();
     let fobj = FetchObjectRecord {
         group_id: GroupId(1),
         subgroup_id: SubgroupId(0),
@@ -292,7 +292,15 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
         status: ObjectStatus::Normal,
         payload: Bytes::from_static(b"opus-frame"),
     };
-    fobj.encode(&mut fetch_buf).unwrap();
+    {
+        let mut w = ByteWriter::new(&mut fetch_buf);
+        FetchHeader {
+            request_id: RequestId(8),
+        }
+        .encode(&mut w)
+        .unwrap();
+        fobj.encode(&mut w).unwrap();
+    }
     assert_eq!(
         UniStreamHeader::try_decode(&mut fetch_buf).unwrap(),
         Some(UniStreamHeader::Fetch(FetchHeader {
@@ -315,9 +323,8 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
         status: ObjectStatus::Normal,
         payload: Bytes::from_static(b"dgram-audio"),
     };
-    let mut dbuf = BytesMut::new();
-    dgram.encode(&mut dbuf).unwrap();
-    assert_eq!(ObjectDatagram::decode(dbuf.freeze()).unwrap(), dgram);
+    let dbuf = dgram.encode_to_bytes().unwrap();
+    assert_eq!(ObjectDatagram::decode_from_bytes(dbuf).unwrap(), dgram);
 }
 
 #[test]
@@ -444,7 +451,7 @@ fn test_h3_webtransport_qpack_and_huffman() {
     qpack_huff.extend_from_slice(&[
         0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
     ]);
-    let fields = decode_qpack_headers(&qpack_huff).unwrap();
+    let fields = decode_qpack_headers(&mut ByteReader::from_slice(&qpack_huff)).unwrap();
     assert_eq!(
         fields,
         vec![HeaderField::new(":authority", "www.example.com")]
@@ -459,10 +466,12 @@ fn test_h3_webtransport_qpack_and_huffman() {
         HeaderField::new(":path", "/moq"),
         HeaderField::new("wt-available-protocols", "\"moqt\", \"moqt-23\""),
     ];
-    let mut frame_buf = BytesMut::new();
-    H3Frame::Headers(connect_headers)
-        .encode(&mut frame_buf)
-        .unwrap();
+    let mut frame_buf = BytesMut::from(
+        H3Frame::Headers(connect_headers)
+            .encode_to_bytes()
+            .unwrap()
+            .as_ref(),
+    );
     let Some(H3Frame::Headers(decoded_hdrs)) = H3Frame::try_decode(&mut frame_buf).unwrap() else {
         panic!("expected H3 HEADERS frame");
     };

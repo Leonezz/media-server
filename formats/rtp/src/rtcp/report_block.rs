@@ -1,6 +1,5 @@
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use std::io;
-use utils::traits::{fixed_packet::FixedPacket, reader::ReadFrom, writer::WriteTo};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::errors::RtpError;
 
@@ -23,23 +22,26 @@ pub struct ReportBlock {
     pub delay_since_last_sender_report: u32,
 }
 
-impl FixedPacket for ReportBlock {
-    fn bytes_count() -> usize {
-        24
+impl ReportBlock {
+    pub const LEN: usize = 24;
+
+    pub fn builder() -> RtcpReportBlockBuilder {
+        Default::default()
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for ReportBlock {
+impl WireDecode for ReportBlock {
     type Error = RtpError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let ssrc = reader.read_u32::<BigEndian>()?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let ssrc = reader.read_u32_be()?;
         let fraction_lost = reader.read_u8()?;
-        let cumulative_packet_lost = reader.read_i24::<BigEndian>()?;
-        let sequence_number_cycles = reader.read_u16::<BigEndian>()?;
-        let highest_sequence_number_received = reader.read_u16::<BigEndian>()?;
-        let interarrival_jitter = reader.read_u32::<BigEndian>()?;
-        let last_sender_report_timestamp = reader.read_u32::<BigEndian>()?;
-        let delay_since_last_sender_report = reader.read_u32::<BigEndian>()?;
+        let cumulative_packet_lost = reader.read_i24_be()?;
+        let sequence_number_cycles = reader.read_u16_be()?;
+        let highest_sequence_number_received = reader.read_u16_be()?;
+        let interarrival_jitter = reader.read_u32_be()?;
+        let last_sender_report_timestamp = reader.read_u32_be()?;
+        let delay_since_last_sender_report = reader.read_u32_be()?;
         Ok(Self {
             ssrc,
             fraction_lost: fraction_lost as f64 / 256.0,
@@ -53,29 +55,29 @@ impl<R: io::Read> ReadFrom<R> for ReportBlock {
     }
 }
 
-impl<W: io::Write> WriteTo<W> for ReportBlock {
+impl WireEncode for ReportBlock {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u32::<BigEndian>(self.ssrc)?;
-        writer.write_u8((self.fraction_lost * 256.0) as u8)?;
-        writer.write_i24::<BigEndian>(self.cumulative_packet_lost)?;
-        writer.write_u16::<BigEndian>(self.sequence_number_cycles)?;
-        writer.write_u16::<BigEndian>(self.highest_sequence_number_received)?;
-        writer.write_u32::<BigEndian>(self.interarrival_jitter)?;
-        writer.write_u32::<BigEndian>(self.last_sender_report_timestamp.into())?;
-        writer.write_u32::<BigEndian>(self.delay_since_last_sender_report)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u32_be(self.ssrc);
+        writer.write_u8((self.fraction_lost * 256.0) as u8);
+        writer.write_i24_be(self.cumulative_packet_lost)?;
+        writer.write_u16_be(self.sequence_number_cycles);
+        writer.write_u16_be(self.highest_sequence_number_received);
+        writer.write_u32_be(self.interarrival_jitter);
+        writer.write_u32_be(self.last_sender_report_timestamp.into());
+        writer.write_u32_be(self.delay_since_last_sender_report);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        Self::LEN
     }
 }
 
 #[derive(Debug, Default)]
 pub struct RtcpReportBlockBuilder(ReportBlock);
-
-impl ReportBlock {
-    pub fn builder() -> RtcpReportBlockBuilder {
-        Default::default()
-    }
-}
 
 impl RtcpReportBlockBuilder {
     pub fn ssrc(mut self, ssrc: u32) -> Self {

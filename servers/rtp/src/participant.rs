@@ -8,7 +8,6 @@ use rtp_formats::{
     sequence_number::SequenceNumber,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 #[derive(Debug, Clone)]
 pub struct RtpParticipant {
@@ -100,7 +99,7 @@ impl RtpObserver for RtpParticipant {
         if self.rtp_packets_probation == 0 {
             self.rtp_bytes_sent = self
                 .rtp_bytes_sent
-                .saturating_add(packet.get_packet_bytes_count() as u64);
+                .saturating_add(packet.encoded_len() as u64);
 
             let r: i64 = timestamp
                 .duration_since(UNIX_EPOCH)

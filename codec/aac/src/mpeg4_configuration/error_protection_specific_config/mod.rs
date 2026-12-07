@@ -1,5 +1,3 @@
-use utils::traits::dynamic_sized_packet::DynamicSizedBitsPacket;
-
 pub mod reader;
 pub mod writer;
 /// @see: Table 1.49 – Syntax of ErrorProtectionSpecificConfig()
@@ -16,19 +14,6 @@ pub struct ErrorProtectionSpecificConfig {
     pub header_crclen: Option<u8>, // 5 bits
 }
 
-impl DynamicSizedBitsPacket for ErrorProtectionSpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        8 + // number_of_predefined_set
-        2 + // interleave_type
-        3 + // bit_stuffing
-        3 + // number_of_concatenated_frame
-        self.predefined_sets.iter().fold(0, |prev, item| prev + item.get_packet_bits_count()) +
-        1 + // header_protection
-        self.header_rate.map_or(0, |_| 5) +
-        self.header_crclen.map_or(0, |_| 5)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PredefinedSet {
     #[allow(unused)]
@@ -37,15 +22,6 @@ pub struct PredefinedSet {
     #[allow(unused)]
     class_reordered_output: bool, // 1 bit
     pub class_output_order: Option<Vec<u8>>, // 6 bits
-}
-
-impl DynamicSizedBitsPacket for PredefinedSet {
-    fn get_packet_bits_count(&self) -> usize {
-        6 + // number_of_class
-        self.class.iter().fold(0, |prev, item| prev + item.get_packet_bits_count()) +
-        1 + // class_reordered_output
-        self.class_output_order.as_ref().map_or(0, |item| item.len() * 6)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,22 +39,4 @@ pub struct PredefinedSetClass {
     pub class_rate_7bits: Option<u8>,          // 7 bits
     pub class_rate_5bits: Option<u8>,          // 5 bits
     pub class_crclen: Option<u8>,              // 5 bits
-}
-
-impl DynamicSizedBitsPacket for PredefinedSetClass {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // length_escape
-        1 + // rate_escape
-        1 + // crclen_escape
-        self.concatenate_flag.map_or(0, |_| 1) +
-        2 + // fec_type
-        self.termination_switch.map_or(0, |_| 1) +
-        self.interleave_switch.map_or(0, |_| 2) +
-        1 + // class_optional
-        self.number_of_bits_for_length.map_or(0, |_| 4) +
-        self.class_length.map_or(0, |_| 16) +
-        self.class_rate_7bits.map_or(0, |_| 7) +
-        self.class_rate_5bits.map_or(0, |_| 5) +
-        self.class_crclen.map_or(0, |_| 5)
-    }
 }

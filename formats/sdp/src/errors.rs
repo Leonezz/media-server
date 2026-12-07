@@ -1,11 +1,14 @@
 use std::{fmt, io};
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum SDPError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("fmt error: {0}")]
     FMTError(#[from] fmt::Error),
     #[error("invalid payload")]

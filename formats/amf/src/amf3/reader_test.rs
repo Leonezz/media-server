@@ -1,27 +1,25 @@
 #[cfg(test)]
 mod tests {
-    use core::{f64, time};
-    use std::{
-        io::{self},
-        vec,
-    };
+    use core::time;
 
-    use crate::{amf3::Reader, amf3::Value, errors::AmfError};
+    use wire_codec::{WireCodecError, WireDecode};
+
+    use crate::{amf3::Value, errors::AmfError};
 
     macro_rules! decode {
         ($file:expr) => {{
             let data = include_bytes!($file);
-            Reader::new(&mut &data[..]).read()
+            Value::decode_from_slice(&data[..])
         }};
     }
 
     macro_rules! assert_eof {
         ($file:expr) => {
             let err = decode!($file).unwrap_err();
-            match err {
-                AmfError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
-                _ => assert!(false),
-            }
+            assert!(
+                matches!(err, AmfError::Wire(WireCodecError::UnexpectedEof { .. })),
+                "expected UnexpectedEof, got {err:?}"
+            );
         };
     }
 

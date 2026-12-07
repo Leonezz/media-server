@@ -6,7 +6,6 @@ use codec_common::{
 };
 use observability::StallStats;
 use serde::{Deserialize, Serialize};
-use utils::traits::dynamic_sized_packet::DynamicSizedBitsPacket;
 use uuid::Uuid;
 
 use crate::{
@@ -159,7 +158,7 @@ impl VideoConfigSnapshot {
                         width: sps.get_video_width(),
                         height: sps.get_video_height(),
                         fps_from_sps,
-                        sps_bits: sps.get_packet_bits_count(),
+                        sps_bits: sps.rbsp_bits_len(),
                         pps_present: pps.is_some(),
                         update_count,
                     }

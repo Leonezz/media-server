@@ -1,13 +1,8 @@
-pub mod reader;
 pub mod writer;
 
-use bitstream_io::BitRead;
-use utils::traits::dynamic_sized_packet::DynamicSizedBitsPacket;
+use wire_codec::BitRead;
 
-use crate::{
-    errors::{H264CodecError, H264CodecResult},
-    exp_golomb::{find_se_bits_count, read_se},
-};
+use crate::errors::{H264CodecError, H264CodecResult};
 
 #[derive(Debug, Clone)]
 pub struct SeqScalingMatrix {
@@ -23,14 +18,6 @@ pub struct ScalingListRaw<const C: usize> {
     pub scale: [i64; C],
 }
 
-impl<const C: usize> DynamicSizedBitsPacket for ScalingListRaw<C> {
-    fn get_packet_bits_count(&self) -> usize {
-        self.delta_scale.iter().fold(0, |prev, item| {
-            prev + item.map(|v| find_se_bits_count(v).unwrap()).unwrap_or(0)
-        })
-    }
-}
-
 impl<const C: usize> Default for ScalingListRaw<C> {
     fn default() -> Self {
         Self {
@@ -41,7 +28,7 @@ impl<const C: usize> Default for ScalingListRaw<C> {
 }
 
 impl<const C: usize> ScalingListRaw<C> {
-    pub fn new<R: BitRead>(
+    pub fn new<R: BitRead + ?Sized>(
         reader: &mut R,
         use_default_scaling_matrix_flag: &mut bool,
     ) -> H264CodecResult<Self> {
@@ -49,15 +36,17 @@ impl<const C: usize> ScalingListRaw<C> {
         let mut next_scale: i64 = 8;
         let mut scale = [0; C];
         let mut delta_scale = [None; C];
-        scale.iter_mut().enumerate().try_for_each(|(i, item)| {
+        for (i, item) in scale.iter_mut().enumerate() {
             if next_scale != 0 {
-                let delta = read_se(reader)?;
+                let delta = reader.read_se()?;
                 delta_scale[i] = Some(delta);
                 next_scale = last_scale
                     .checked_add(delta)
                     .and_then(|v| v.checked_add(256))
-                    .and_then(|v| v.checked_rem(256))
-                    .unwrap();
+                    .map(|v| v.rem_euclid(256))
+                    .ok_or_else(|| {
+                        H264CodecError::SyntaxError("scaling list delta_scale overflow".into())
+                    })?;
                 *use_default_scaling_matrix_flag = i == 0 && next_scale == 0;
             }
             *item = if next_scale == 0 {
@@ -66,8 +55,7 @@ impl<const C: usize> ScalingListRaw<C> {
                 next_scale
             };
             last_scale = *item;
-            Ok::<(), H264CodecError>(())
-        })?;
+        }
         Ok(Self { scale, delta_scale })
     }
 }

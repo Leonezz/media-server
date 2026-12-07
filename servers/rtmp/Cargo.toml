@@ -20,6 +20,7 @@ stream-center = { workspace = true }
 flv-adapter = { workspace = true }
 observability = { workspace = true }
 server-utils = { workspace = true }
+wire-codec = { workspace = true }
 
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

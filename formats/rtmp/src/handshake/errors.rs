@@ -1,6 +1,7 @@
 use std::{io, time};
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum DigestError {
@@ -22,6 +23,8 @@ pub enum DigestError {
 pub enum HandshakeError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("system time error: {0}")]
     SystemTimeError(#[from] time::SystemTimeError),
     #[error("digest error: {0}")]

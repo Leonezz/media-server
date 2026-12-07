@@ -2,7 +2,7 @@ use super::RtpMpeg4GenericPacket;
 use crate::{
     codec::mpeg4_generic::{
         access_unit::{AccessUnit, AccessUnitFragment, AccessUnitSection},
-        au_header::{AuHeader, AuHeaderSection, packet_size::AuHeaderBitsCountWrapper},
+        au_header::{AuHeader, AuHeaderSection},
         errors::{RtpMpeg4Error, RtpMpeg4Result},
         parameters::rfc3640::RtpMpeg4Fmtp,
     },
@@ -13,18 +13,12 @@ use crate::{
 };
 use codec_common::audio::AudioCodecCommon;
 use num::ToPrimitive;
-use std::{
-    cmp,
-    io::{self, Read},
-};
+use std::cmp;
 use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
+    bytes::{Bytes, BytesMut},
     either::Either,
 };
-use utils::{
-    random,
-    traits::dynamic_sized_packet::{DynamicSizedBitsPacket, DynamicSizedPacket},
-};
+use utils::random;
 
 #[derive(Debug)]
 pub struct RtpMpeg4GenericPacketPacketizer {
@@ -79,12 +73,11 @@ impl RtpMpeg4GenericPacketPacketizer {
                 "unable to packetize to rtp packet with mtu: {}, au size: {}, rtp header size: {}, and params: {}",
                 self.mtu,
                 au.len(),
-                self.rtp_header.get_packet_bytes_count(),
+                self.rtp_header.encoded_len(),
                 self.params
             )));
         }
 
-        let mut reader = io::Cursor::new(au);
         let mut au_header_builder = AuHeader::builder();
 
         au_header_builder
@@ -97,18 +90,15 @@ impl RtpMpeg4GenericPacketPacketizer {
 
         let mut result = vec![];
 
-        let au_header_bits_cnt = AuHeaderBitsCountWrapper(
-            &au_header_builder.build(&self.params, result.is_empty(), true)?,
-            &self.params,
-        )
-        .get_packet_bits_count();
+        let au_header_bits_cnt = au_header_builder
+            .build(&self.params, result.is_empty(), true)?
+            .bits_len(&self.params);
 
-        while reader.has_remaining() {
+        let mut offset = 0usize;
+        while offset < au.len() {
             let frag_au_size = cmp::min(
-                self.mtu
-                    - self.rtp_header.get_packet_bytes_count()
-                    - au_header_bits_cnt.div_ceil(8),
-                reader.remaining(),
+                self.mtu - self.rtp_header.encoded_len() - au_header_bits_cnt.div_ceil(8),
+                au.len() - offset,
             );
 
             au_header_builder
@@ -124,8 +114,9 @@ impl RtpMpeg4GenericPacketPacketizer {
 
             let au_header = au_header_builder.build(&self.params, result.is_empty(), true)?;
 
-            let mut frag_bytes = BytesMut::zeroed(frag_au_size);
-            reader.read_exact(&mut frag_bytes)?;
+            let mut frag_bytes = BytesMut::with_capacity(frag_au_size);
+            frag_bytes.extend_from_slice(&au[offset..offset + frag_au_size]);
+            offset += frag_au_size;
 
             result.push(RtpMpeg4GenericPacket {
                 header: self.rtp_header.clone(), // TODO: deal with the seqnum and timestamp
@@ -152,27 +143,24 @@ impl RtpMpeg4GenericPacketPacketizer {
 impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
     fn build(&mut self) -> Result<Vec<crate::packet::RtpTrivialPacket>, crate::errors::RtpError> {
         let mut result = vec![];
-        let fragmented_packet_extra_size = self.rtp_header.get_packet_bytes_count()
-            + AuHeaderBitsCountWrapper(
-                &AuHeader::builder()
-                    .au_index(Some(0))
-                    .au_index_delta(Some(0))
-                    .au_size(Some(0))
-                    .cts_delta(Some(0))
-                    .dts_delta(Some(0))
-                    .rap_flag(Some(false))
-                    .stream_state(Some(0))
-                    .build(&self.params, true, true)
-                    .map_err(|e| RtpError::Mpeg4PacketizationFailed(format!("{}", e)))?,
-                &self.params,
-            )
-            .get_packet_bits_count()
-            .div_ceil(8);
+        let fragmented_packet_extra_size = self.rtp_header.encoded_len()
+            + AuHeader::builder()
+                .au_index(Some(0))
+                .au_index_delta(Some(0))
+                .au_size(Some(0))
+                .cts_delta(Some(0))
+                .dts_delta(Some(0))
+                .rap_flag(Some(false))
+                .stream_state(Some(0))
+                .build(&self.params, true, true)
+                .map_err(|e| RtpError::Mpeg4PacketizationFailed(format!("{}", e)))?
+                .bits_len(&self.params)
+                .div_ceil(8);
 
         self.au_index = 0;
         let access_units: Vec<_> = self.access_units.drain(..).collect();
         for au in access_units {
-            if au.len() + fragmented_packet_extra_size + self.rtp_header.get_packet_bytes_count()
+            if au.len() + fragmented_packet_extra_size + self.rtp_header.encoded_len()
                 > self.mtu.to_usize().expect("integer overflow usize")
             {
                 let mut au_index = self.au_index;
@@ -198,9 +186,7 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
                 result.push(RtpMpeg4GenericPacket {
                     header: self.rtp_header.clone(),
                     au_header_section: Some(AuHeaderSection {
-                        au_headers_length: AuHeaderBitsCountWrapper(&au_header, &self.params)
-                            .get_packet_bits_count()
-                            as u64,
+                        au_headers_length: au_header.bits_len(&self.params) as u64,
                         au_headers: vec![au_header.clone()],
                     }),
                     auxiliary_data_section: None,
@@ -251,11 +237,11 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
                     self.access_units.extend(mpeg4_item.access_units);
                     Ok(())
                 }
-                crate::packet::packetizer::RtpPacketizerAudioItem::Opus(_) => Err(
-                    RtpError::Mpeg4PacketizationFailed(
+                crate::packet::packetizer::RtpPacketizerAudioItem::Opus(_) => {
+                    Err(RtpError::Mpeg4PacketizationFailed(
                         "opus audio item is not supported by mpeg4-generic packetizer".to_string(),
-                    ),
-                ),
+                    ))
+                }
             },
             _ => {
                 debug_assert!(false, "only mpeg4 audio item is supported");

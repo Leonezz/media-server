@@ -1,8 +1,5 @@
-use std::io::{self, Read};
-
-use num::ToPrimitive;
 use tokio_util::{bytes::Buf, either::Either};
-use utils::traits::reader::{ReadFrom, ReadRemainingFrom};
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
 
 use crate::{
     errors::FLVError,
@@ -19,18 +16,15 @@ use crate::{
 
 use super::{FLVTagBody, FLVTagBodyWithFilter, Filter};
 
-impl<R: io::Read> ReadFrom<R> for Filter {
+impl WireDecode for Filter {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let tag_header = EncryptionTagHeader::read_from(reader)?;
-        let mut bytes = vec![0_u8; tag_header.length as usize];
-        reader.read_exact(&mut bytes)?;
-        let mut cursor_bytes = io::Cursor::new(bytes);
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let tag_header = EncryptionTagHeader::decode(reader)?;
+        let mut sub_reader = reader.split_sub_reader(tag_header.length as usize)?;
         let filter_params = match tag_header.filter_name.as_str() {
-            "Encryption" => Either::Left(EncryptionFilterParams::read_from(&mut cursor_bytes)?),
-            "SE" => Either::Right(SelectiveEncryptionFilterParams::read_from(
-                &mut cursor_bytes,
-            )?),
+            "Encryption" => Either::Left(EncryptionFilterParams::decode(&mut sub_reader)?),
+            "SE" => Either::Right(SelectiveEncryptionFilterParams::decode(&mut sub_reader)?),
             name => {
                 return Err(FLVError::UnexpectedValue(format!(
                     "expect Encryption or SE for filter name, got {} instead",
@@ -46,52 +40,51 @@ impl<R: io::Read> ReadFrom<R> for Filter {
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<&FLVTagHeader, R> for FLVTagBodyWithFilter {
+impl WireDecodeWith<&FLVTagHeader> for FLVTagBodyWithFilter {
     type Error = FLVError;
-    fn read_remaining_from(header: &FLVTagHeader, reader: &mut R) -> Result<Self, Self::Error> {
-        // header.data_size tells us the total bytes count of the filter and the audio/video header plus the body part
-        let mut body_bytes = vec![0; header.data_size.to_usize().unwrap()];
-        reader.read_exact(&mut body_bytes)?;
-        let mut cursor = io::Cursor::new(body_bytes);
 
-        // TODO(check) - how the fuck should I do with the filter params, the spec sucks
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: &FLVTagHeader,
+    ) -> Result<Self, Self::Error> {
+        // Zero-copy bounded sub-reader over the exact FLV tag payload!
+        let mut sub_reader = reader.split_sub_reader(header.data_size as usize)?;
+
         let filter = if !header.filter_enabled {
             None
         } else {
-            Some(Filter::read_from(&mut cursor)?)
+            Some(Filter::decode(&mut sub_reader)?)
         };
 
         match header.tag_type {
             FLVTagType::Audio => {
-                let tag_header = AudioTagHeader::read_from(&mut cursor)?;
-                let mut audio_body_bytes = vec![0; cursor.remaining()];
-                cursor.read_exact(&mut audio_body_bytes)?;
+                let tag_header = AudioTagHeader::decode(&mut sub_reader)?;
+                let body = sub_reader.read_remaining_bytes();
 
                 Ok(FLVTagBodyWithFilter {
                     filter,
                     body: FLVTagBody::Audio {
                         header: tag_header,
-                        body: audio_body_bytes.into(),
+                        body,
                     },
                 })
             }
             FLVTagType::Video => {
-                let tag_header = VideoTagHeader::read_from(&mut cursor)?;
-                let mut video_body_bytes = vec![0; cursor.remaining()];
-                cursor.read_exact(&mut video_body_bytes)?;
+                let tag_header = VideoTagHeader::decode(&mut sub_reader)?;
+                let body = sub_reader.read_remaining_bytes();
 
                 Ok(FLVTagBodyWithFilter {
                     filter,
                     body: FLVTagBody::Video {
                         header: tag_header,
-                        body: video_body_bytes.into(),
+                        body,
                     },
                 })
             }
             FLVTagType::Script => Ok(FLVTagBodyWithFilter {
                 filter,
                 body: FLVTagBody::Script {
-                    value: amf_formats::amf0::Value::read_all(&mut cursor)?,
+                    value: amf_formats::amf0::Value::read_all(&mut sub_reader)?,
                 },
             }),
         }

@@ -1,6 +1,7 @@
 use std::io;
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 use crate::transport::error_codes::SessionErrorCode;
 
@@ -8,6 +9,8 @@ use crate::transport::error_codes::SessionErrorCode;
 pub enum MoqFormatError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("varint exceeds 62-bit maximum: {0}")]
     VarIntOverflow(u64),
     #[error("unexpected end of buffer while decoding {0}")]
@@ -56,6 +59,7 @@ impl MoqFormatError {
             | Self::InvalidNamespaceLength(_)
             | Self::MessageTooLarge(_)
             | Self::VarIntOverflow(_)
+            | Self::Wire(_)
             | Self::InvalidUtf8 { .. } => SessionErrorCode::ProtocolViolation,
             _ => SessionErrorCode::InternalError,
         }

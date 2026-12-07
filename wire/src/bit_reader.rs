@@ -1,0 +1,530 @@
+use crate::errors::{WireCodecError, WireCodecResult};
+
+/// Endian-agnostic bit-level read contract with built-in ITU-T / AV1 / VPx variable-length
+/// coding primitives (`ue(v)`, `se(v)`, `te(v)`, `uvlc()`, `ns(n)`, `su(n)`).
+pub trait BitRead {
+    fn read_bit(&mut self) -> WireCodecResult<bool>;
+
+    fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
+        if count > 64 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 64 });
+        }
+        let mut acc = 0u64;
+        for _ in 0..count {
+            acc = (acc << 1) | (self.read_bit()? as u64);
+        }
+        Ok(acc)
+    }
+
+    fn is_byte_aligned(&self) -> bool;
+
+    fn byte_align(&mut self);
+
+    fn has_bits(&self, count: usize) -> bool;
+
+    fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_u8(8)?);
+        }
+        Ok(out)
+    }
+
+    /// Read a two's-complement signed integer of `count` bits (`1..=64`).
+    fn read_signed(&mut self, count: u32) -> WireCodecResult<i64> {
+        if count == 0 || count > 64 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 64 });
+        }
+        let raw = self.read_bits(count)?;
+        if count == 64 {
+            Ok(raw as i64)
+        } else {
+            let shift = 64 - count;
+            Ok(((raw << shift) as i64) >> shift)
+        }
+    }
+
+    #[inline]
+    fn read_u8(&mut self, count: u32) -> WireCodecResult<u8> {
+        if count > 8 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 8 });
+        }
+        Ok(self.read_bits(count)? as u8)
+    }
+
+    #[inline]
+    fn read_u16(&mut self, count: u32) -> WireCodecResult<u16> {
+        if count > 16 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 16 });
+        }
+        Ok(self.read_bits(count)? as u16)
+    }
+
+    #[inline]
+    fn read_u32(&mut self, count: u32) -> WireCodecResult<u32> {
+        if count > 32 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 32 });
+        }
+        Ok(self.read_bits(count)? as u32)
+    }
+
+    fn skip_bits(&mut self, mut count: u32) -> WireCodecResult<()> {
+        while count > 0 {
+            let step = count.min(64);
+            let _ = self.read_bits(step)?;
+            count -= step;
+        }
+        Ok(())
+    }
+
+    /// ITU-T H.264 / H.265 unsigned Exp-Golomb `ue(v)` (`0..=u64::MAX - 1`).
+    fn read_ue(&mut self) -> WireCodecResult<u64> {
+        let mut leading_zeros = 0u32;
+        while !self.read_bit()? {
+            leading_zeros += 1;
+            if leading_zeros > 63 {
+                return Err(WireCodecError::VarIntOverflow("exp-golomb ue(v)"));
+            }
+        }
+        if leading_zeros == 0 {
+            return Ok(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        if leading_zeros == 63 {
+            (1u64 << 63)
+                .checked_sub(1)
+                .and_then(|base| base.checked_add(suffix))
+                .ok_or(WireCodecError::VarIntOverflow("exp-golomb ue(v)"))
+        } else {
+            Ok(((1u64 << leading_zeros) - 1) + suffix)
+        }
+    }
+
+    /// ITU-T H.264 / H.265 signed Exp-Golomb `se(v)`.
+    fn read_se(&mut self) -> WireCodecResult<i64> {
+        let code_num = self.read_ue()?;
+        let abs = (code_num >> 1) + (code_num & 1);
+        if (code_num & 1) == 1 {
+            i64::try_from(abs).map_err(|_| WireCodecError::VarIntOverflow("exp-golomb se(v)"))
+        } else if abs == (1u64 << 63) {
+            Ok(i64::MIN)
+        } else {
+            i64::try_from(abs)
+                .map(|v| -v)
+                .map_err(|_| WireCodecError::VarIntOverflow("exp-golomb se(v)"))
+        }
+    }
+
+    /// ITU-T H.264 truncated Exp-Golomb `te(v)` given syntax range `0..=max`.
+    fn read_te(&mut self, max: u64) -> WireCodecResult<u64> {
+        if max == 0 {
+            Ok(0)
+        } else if max == 1 {
+            Ok((!self.read_bit()?) as u64)
+        } else {
+            self.read_ue()
+        }
+    }
+
+    /// AV1 §4.10.3 `uvlc()` variable-length unsigned 32-bit integer.
+    fn read_uvlc(&mut self) -> WireCodecResult<u32> {
+        let mut leading_zeros = 0u32;
+        while !self.read_bit()? {
+            leading_zeros += 1;
+            if leading_zeros > 64 {
+                return Err(WireCodecError::VarIntOverflow("av1 uvlc"));
+            }
+        }
+        if leading_zeros >= 32 {
+            return Ok(u32::MAX);
+        }
+        if leading_zeros == 0 {
+            return Ok(0);
+        }
+        let value = self.read_bits(leading_zeros)? as u32;
+        Ok(value + ((1u32 << leading_zeros) - 1))
+    }
+
+    /// AV1 §4.10.7 non-symmetric unsigned integer `ns(n)` in `0..n`.
+    fn read_ns(&mut self, n: u32) -> WireCodecResult<u32> {
+        if n <= 1 {
+            return Ok(0);
+        }
+        let w = u32::BITS - n.leading_zeros();
+        let m = (1u64 << w) - (n as u64);
+        let v = self.read_bits(w - 1)?;
+        if v < m {
+            return Ok(v as u32);
+        }
+        let extra_bit = self.read_bit()? as u64;
+        Ok(((v << 1) - m + extra_bit) as u32)
+    }
+
+    /// AV1 §4.10.6 signed `n`-bit integer `su(n)`.
+    fn read_su(&mut self, n: u32) -> WireCodecResult<i32> {
+        if n == 0 || n > 32 {
+            return Err(WireCodecError::InvalidBitCount { count: n, max: 32 });
+        }
+        Ok(self.read_signed(n)? as i32)
+    }
+}
+
+/// MSB-first (big-endian bit order) reader over `&[u8]` — used by H.264, HEVC, VP9, AV1, AAC.
+#[derive(Debug, Clone)]
+pub struct MsbBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> MsbBitReader<'a> {
+    #[inline]
+    pub const fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    #[inline]
+    pub const fn total_bits(&self) -> usize {
+        self.data.len().saturating_mul(8)
+    }
+
+    #[inline]
+    pub const fn position_bits(&self) -> usize {
+        self.bit_pos
+    }
+
+    #[inline]
+    pub const fn remaining_bits(&self) -> usize {
+        self.total_bits().saturating_sub(self.bit_pos)
+    }
+
+    #[inline]
+    pub fn peek_bits(&self, count: u32) -> WireCodecResult<u64> {
+        let mut cloned = self.clone();
+        cloned.read_bits(count)
+    }
+}
+
+impl<'a> BitRead for MsbBitReader<'a> {
+    #[inline]
+    fn read_bit(&mut self) -> WireCodecResult<bool> {
+        let rem = self.remaining_bits();
+        if rem == 0 {
+            return Err(WireCodecError::eof_bits(1, 0));
+        }
+        let byte_idx = self.bit_pos >> 3;
+        let bit_idx = 7 - (self.bit_pos & 7);
+        self.bit_pos += 1;
+        Ok(((self.data[byte_idx] >> bit_idx) & 1) != 0)
+    }
+
+    fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
+        if count > 64 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 64 });
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let rem = self.remaining_bits();
+        if (count as usize) > rem {
+            return Err(WireCodecError::eof_bits(count as usize, rem));
+        }
+        let mut needed = count as usize;
+        let mut acc = 0u64;
+        while needed > 0 {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_offset = self.bit_pos & 7;
+            let avail = 8 - bit_offset;
+            let take = needed.min(avail);
+            let shift = avail - take;
+            let mask = if take == 8 { 0xFFu8 } else { (1u8 << take) - 1 };
+            let bits = (self.data[byte_idx] >> shift) & mask;
+            acc = if take == 64 {
+                bits as u64
+            } else {
+                (acc << take) | (bits as u64)
+            };
+            self.bit_pos += take;
+            needed -= take;
+        }
+        Ok(acc)
+    }
+
+    #[inline]
+    fn is_byte_aligned(&self) -> bool {
+        (self.bit_pos & 7) == 0
+    }
+
+    #[inline]
+    fn byte_align(&mut self) {
+        let rem = self.bit_pos & 7;
+        if rem != 0 {
+            self.bit_pos = (self.bit_pos + (8 - rem)).min(self.total_bits());
+        }
+    }
+
+    #[inline]
+    fn has_bits(&self, count: usize) -> bool {
+        self.remaining_bits() >= count
+    }
+
+    fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
+        let needed_bits = len.checked_mul(8).ok_or(WireCodecError::LengthOverflow {
+            value: len,
+            max: usize::MAX / 8,
+        })?;
+        let rem = self.remaining_bits();
+        if needed_bits > rem {
+            return Err(WireCodecError::eof_bits(needed_bits, rem));
+        }
+        if (self.bit_pos & 7) == 0 {
+            let start = self.bit_pos >> 3;
+            self.bit_pos += needed_bits;
+            return Ok(self.data[start..start + len].to_vec());
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_u8(8)?);
+        }
+        Ok(out)
+    }
+}
+
+/// LSB-first (little-endian bit order) reader over `&[u8]` — used by RFC 6386 VP8 frame tags
+/// (`bit 0` of `byte 0` is read first; multi-bit fields assemble low-order bits first).
+#[derive(Debug, Clone)]
+pub struct LsbBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> LsbBitReader<'a> {
+    #[inline]
+    pub const fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    #[inline]
+    pub const fn total_bits(&self) -> usize {
+        self.data.len().saturating_mul(8)
+    }
+
+    #[inline]
+    pub const fn remaining_bits(&self) -> usize {
+        self.total_bits().saturating_sub(self.bit_pos)
+    }
+}
+
+impl<'a> BitRead for LsbBitReader<'a> {
+    #[inline]
+    fn read_bit(&mut self) -> WireCodecResult<bool> {
+        let rem = self.remaining_bits();
+        if rem == 0 {
+            return Err(WireCodecError::eof_bits(1, 0));
+        }
+        let byte_idx = self.bit_pos >> 3;
+        let bit_idx = self.bit_pos & 7;
+        self.bit_pos += 1;
+        Ok(((self.data[byte_idx] >> bit_idx) & 1) != 0)
+    }
+
+    fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
+        if count > 64 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 64 });
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let rem = self.remaining_bits();
+        if (count as usize) > rem {
+            return Err(WireCodecError::eof_bits(count as usize, rem));
+        }
+        let mut acc = 0u64;
+        for shift in 0..count {
+            let bit = self.read_bit()? as u64;
+            acc |= bit << shift;
+        }
+        Ok(acc)
+    }
+
+    #[inline]
+    fn is_byte_aligned(&self) -> bool {
+        (self.bit_pos & 7) == 0
+    }
+
+    #[inline]
+    fn byte_align(&mut self) {
+        let rem = self.bit_pos & 7;
+        if rem != 0 {
+            self.bit_pos = (self.bit_pos + (8 - rem)).min(self.total_bits());
+        }
+    }
+
+    #[inline]
+    fn has_bits(&self, count: usize) -> bool {
+        self.remaining_bits() >= count
+    }
+}
+
+/// Zero-allocation streaming RBSP bit reader over raw EBSP `&[u8]` (ITU-T H.264 / H.265).
+///
+/// Transparently skips `0x03` emulation-prevention bytes following `0x00 0x00` without
+/// copying or allocating a temporary unescaped buffer, and implements exact `more_rbsp_data()`.
+#[derive(Debug, Clone)]
+pub struct RbspBitReader<'a> {
+    ebsp: &'a [u8],
+    next_idx: usize,
+    zeros_run: u8,
+    cur_byte: u8,
+    bits_left: u8,
+}
+
+impl<'a> RbspBitReader<'a> {
+    #[inline]
+    pub const fn new(ebsp: &'a [u8]) -> Self {
+        Self {
+            ebsp,
+            next_idx: 0,
+            zeros_run: 0,
+            cur_byte: 0,
+            bits_left: 0,
+        }
+    }
+
+    fn pull_next_rbsp_byte(&mut self) -> Option<u8> {
+        while self.next_idx < self.ebsp.len() {
+            let b = self.ebsp[self.next_idx];
+            self.next_idx += 1;
+            if self.zeros_run == 2 && b == 0x03 {
+                self.zeros_run = 0;
+                continue;
+            }
+            self.zeros_run = if b == 0 {
+                self.zeros_run.saturating_add(1).min(2)
+            } else {
+                0
+            };
+            return Some(b);
+        }
+        None
+    }
+
+    /// ITU-T H.264 §7.2 / H.265 §7.2 `more_rbsp_data()`: returns `true` iff any RBSP bit
+    /// remains strictly prior to the final `rbsp_stop_one_bit` (`1` followed by zero bits).
+    pub fn more_rbsp_data(&self) -> bool {
+        let mut total_bits_seen = 0usize;
+        let mut last_one_offset: Option<usize> = None;
+
+        if self.bits_left > 0 {
+            let mask = if self.bits_left == 8 {
+                0xFFu8
+            } else {
+                (1u8 << self.bits_left) - 1
+            };
+            let rem_cur = self.cur_byte & mask;
+            if rem_cur != 0 {
+                let tz = rem_cur.trailing_zeros() as u8;
+                last_one_offset = Some((self.bits_left - 1 - tz) as usize);
+            }
+            total_bits_seen = self.bits_left as usize;
+        }
+
+        let mut z = self.zeros_run;
+        for &b in &self.ebsp[self.next_idx..] {
+            if z == 2 && b == 0x03 {
+                z = 0;
+                continue;
+            }
+            z = if b == 0 {
+                z.saturating_add(1).min(2)
+            } else {
+                0
+            };
+            if b != 0 {
+                if total_bits_seen > 0 {
+                    return true;
+                }
+                let tz = b.trailing_zeros() as usize;
+                let offset = 7 - tz;
+                if offset > 0 {
+                    return true;
+                }
+                last_one_offset = Some(offset);
+            }
+            total_bits_seen += 8;
+        }
+
+        last_one_offset.is_some_and(|off| off > 0)
+    }
+}
+
+impl<'a> BitRead for RbspBitReader<'a> {
+    fn read_bit(&mut self) -> WireCodecResult<bool> {
+        if self.bits_left == 0 {
+            let Some(next) = self.pull_next_rbsp_byte() else {
+                return Err(WireCodecError::eof_bits(1, 0));
+            };
+            self.cur_byte = next;
+            self.bits_left = 8;
+        }
+        self.bits_left -= 1;
+        Ok(((self.cur_byte >> self.bits_left) & 1) != 0)
+    }
+
+    fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
+        if count > 64 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 64 });
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut needed = count as u8;
+        let mut acc = 0u64;
+        while needed > 0 {
+            if self.bits_left == 0 {
+                let Some(next) = self.pull_next_rbsp_byte() else {
+                    let read_so_far = (count as usize) - (needed as usize);
+                    return Err(WireCodecError::eof_bits(count as usize, read_so_far));
+                };
+                self.cur_byte = next;
+                self.bits_left = 8;
+            }
+            let take = needed.min(self.bits_left);
+            let shift = self.bits_left - take;
+            let mask = if take == 8 { 0xFFu8 } else { (1u8 << take) - 1 };
+            let bits = (self.cur_byte >> shift) & mask;
+            acc = if take == 64 {
+                bits as u64
+            } else {
+                (acc << take) | (bits as u64)
+            };
+            self.bits_left -= take;
+            needed -= take;
+        }
+        Ok(acc)
+    }
+
+    #[inline]
+    fn is_byte_aligned(&self) -> bool {
+        self.bits_left == 0
+    }
+
+    #[inline]
+    fn byte_align(&mut self) {
+        self.bits_left = 0;
+    }
+
+    fn has_bits(&self, mut count: usize) -> bool {
+        if count <= self.bits_left as usize {
+            return true;
+        }
+        count -= self.bits_left as usize;
+        let needed_bytes = count.div_ceil(8);
+        let mut probe = self.clone();
+        for _ in 0..needed_bytes {
+            if probe.pull_next_rbsp_byte().is_none() {
+                return false;
+            }
+        }
+        true
+    }
+}

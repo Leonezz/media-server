@@ -14,10 +14,7 @@ use std::{
     collections::HashMap,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use utils::{
-    random::{random_u32, uniform_random_f64},
-    traits::dynamic_sized_packet::DynamicSizedPacket,
-};
+use utils::random::{random_u32, uniform_random_f64};
 
 pub trait RtpSessionObserver: RtpObserver + RtcpObserver + Send + Sync {}
 
@@ -80,7 +77,7 @@ impl RtcpObserver for RtcpContext {
                 _ => {}
             }
         });
-        self.update_avg_rtcp_size(packet.get_packet_bytes_count().to_u64().unwrap());
+        self.update_avg_rtcp_size(packet.encoded_len().to_u64().unwrap());
 
         self.session_observers
             .iter_mut()
@@ -101,7 +98,7 @@ impl RtcpObserver for RtcpContext {
             self.tn = self.tp.checked_add(Duration::from_millis(t)).unwrap();
         }
         self.initial = false;
-        self.update_avg_rtcp_size(packet.get_packet_bytes_count().to_u64().unwrap());
+        self.update_avg_rtcp_size(packet.encoded_len().to_u64().unwrap());
         for item in packet.packets() {
             match item {
                 RtcpPacket::SenderReport(_) => self.sr_tx_count += 1,

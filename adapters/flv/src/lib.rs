@@ -1,6 +1,5 @@
 pub mod errors;
 
-use bitstream_io::{BitRead, BitWrite};
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -21,15 +20,10 @@ use flv_formats::tag::{
     video_tag_header_info::VideoTagHeaderWithoutMultiTrack,
 };
 use num::ToPrimitive;
-use std::{collections::HashMap, io};
+use std::collections::HashMap;
 use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
-use tokio_util::bytes::{Buf, Bytes};
 use tracing::debug_span;
-use utils::traits::{
-    dynamic_sized_packet::{DynamicSizedBitsPacket, DynamicSizedPacket},
-    reader::{BitwiseReadFrom, ReadFrom},
-    writer::{BitwiseWriteTo, WriteTo},
-};
+use wire_codec::{NaluPackaging, WireDecode, WireEncode, WireEncodeWith};
 
 pub fn stream_metadata_to_on_meta_data(meta: &StreamMetadata) -> OnMetaData {
     OnMetaData {
@@ -91,7 +85,7 @@ pub fn media_frame_to_flv_tag(
                 tag_header: flv_formats::tag::flv_tag_header::FLVTagHeader {
                     tag_type: FLVTagType::Audio,
                     data_size: legacy_header
-                        .get_packet_bytes_count()
+                        .encoded_len()
                         .checked_add(payload.len())
                         .and_then(|v| v.to_u32())
                         .unwrap(),
@@ -115,15 +109,16 @@ pub fn media_frame_to_flv_tag(
                 amf_formats::amf0::string("onMetaData"),
                 amf_formats::amf0::Value::ECMAArray((&on_meta_data).into()),
             ];
-            let length = value.iter().fold(0, |prev, item| {
-                let mut bytes = Vec::new();
-                item.write_to(&mut bytes).unwrap();
-                prev + bytes.len()
-            });
+            let data_size = value
+                .iter()
+                .map(amf_formats::amf0::Value::encoded_len)
+                .sum::<usize>()
+                .to_u32()
+                .unwrap();
             Ok(FLVTag {
                 tag_header: flv_formats::tag::flv_tag_header::FLVTagHeader {
                     tag_type: FLVTagType::Script,
-                    data_size: length.to_u32().unwrap(),
+                    data_size,
                     timestamp: flv_dts_ms,
                     filter_enabled: false,
                 },
@@ -140,11 +135,10 @@ pub fn media_frame_to_flv_tag(
             let span = debug_span!("video", ?frame_info);
             let _enter = span.enter();
             let legacy_header: LegacyVideoTagHeader = frame_info.try_into()?;
-            let mut bytes =
-                Vec::with_capacity(payload.bytes_cnt(nalu_size_length.to_usize().unwrap()));
-            let mut writer = io::Cursor::new(&mut bytes);
-            codec_common::video::writer::VideoFrameUnitAvccWriter(payload, nalu_size_length)
-                .write_to(&mut writer)
+            let bytes = payload
+                .encode_with_to_bytes(NaluPackaging::LengthPrefixed {
+                    len_bytes: nalu_size_length,
+                })
                 .map_err(|err| {
                     FlvAdapterError::RemuxFailed(format!(
                         "remux from video frame to flv video tag failed: {}",
@@ -154,7 +148,7 @@ pub fn media_frame_to_flv_tag(
             let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
                 tag_type: FLVTagType::Video,
                 data_size: legacy_header
-                    .get_packet_bytes_count()
+                    .encoded_len()
                     .checked_add(bytes.len())
                     .and_then(|v| v.to_u32())
                     .unwrap(),
@@ -170,7 +164,7 @@ pub fn media_frame_to_flv_tag(
                         header: flv_formats::tag::video_tag_header::VideoTagHeader::Legacy(
                             legacy_header,
                         ),
-                        body: Bytes::from_owner(bytes),
+                        body: bytes,
                     },
                 },
             })
@@ -196,13 +190,11 @@ pub fn media_frame_to_flv_tag(
                     avc_decoder_configuration_record,
                 }) => {
                     if let Some(record) = avc_decoder_configuration_record {
-                        let mut bytes = Vec::with_capacity(record.get_packet_bytes_count());
-                        let mut writer = io::Cursor::new(&mut bytes);
-                        record.write_to(&mut writer)?;
+                        let bytes = record.encode_to_bytes()?;
                         let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
                             tag_type: FLVTagType::Video,
                             data_size: legacy_header
-                                .get_packet_bytes_count()
+                                .encoded_len()
                                 .checked_add(bytes.len())
                                 .and_then(|v| v.to_u32())
                                 .unwrap(),
@@ -220,7 +212,7 @@ pub fn media_frame_to_flv_tag(
                                             flv_formats::tag::video_tag_header::VideoTagHeader::Legacy(
                                                 legacy_header,
                                             ),
-                                        body: Bytes::from_owner(bytes),
+                                        body: bytes,
                                     },
                                 },
                         })
@@ -251,22 +243,12 @@ pub fn media_frame_to_flv_tag(
             let legacy_header: LegacyAudioTagHeader = (&frame_info).try_into()?;
             match config.as_ref() {
                 AudioConfig::AAC(config) => {
-                    let mut bytes = Vec::with_capacity(
-                        config
-                            .get_packet_bits_count()
-                            .checked_add(4)
-                            .and_then(|v| v.checked_div(8))
-                            .unwrap(),
-                    );
-                    let mut writer =
-                        bitstream_io::BitWriter::endian(&mut bytes, bitstream_io::BigEndian);
-                    config.write_to(&mut writer)?;
-                    writer.byte_align()?;
+                    let bytes = config.to_bytes()?;
                     Ok(FLVTag {
                         tag_header: flv_formats::tag::flv_tag_header::FLVTagHeader {
                             tag_type: FLVTagType::Audio,
                             data_size: legacy_header
-                                .get_packet_bytes_count()
+                                .encoded_len()
                                 .checked_add(bytes.len())
                                 .and_then(|v| v.to_u32())
                                 .unwrap(),
@@ -279,7 +261,7 @@ pub fn media_frame_to_flv_tag(
                                 header: flv_formats::tag::audio_tag_header::AudioTagHeader::Legacy(
                                     legacy_header,
                                 ),
-                                body: Bytes::from_owner(bytes),
+                                body: bytes,
                             },
                         },
                     })
@@ -346,8 +328,7 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
             if frame_info.frame_type == FrameType::SequenceStart {
                 let audio_config = match frame_info.codec_id {
                     codec_common::audio::AudioCodecCommon::AAC => {
-                        let mut reader = codec_bitstream::reader::BitstreamReader::new(&body);
-                        AudioConfig::AAC(AudioSpecificConfig::read_from(reader.by_ref())?)
+                        AudioConfig::AAC(AudioSpecificConfig::parse(&body)?)
                     }
                     other => {
                         return Err(FlvAdapterError::RemuxFailed(format!(
@@ -406,8 +387,7 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                 VideoPacketType::SequenceStart => {
                     let video_config = match tag_header_info.codec_id {
                         VideoCodecCommon::AVC => {
-                            let config =
-                                AvcDecoderConfigurationRecord::read_from(&mut body.reader())?;
+                            let config = AvcDecoderConfigurationRecord::decode_from_bytes(body)?;
                             VideoConfig::from(config)
                         }
                         other => {

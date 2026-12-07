@@ -1,5 +1,4 @@
-use bitstream_io::BitWrite;
-use utils::traits::{dynamic_sized_packet::DynamicSizedBitsPacket, writer::BitwiseWriteTo};
+use wire_codec::{BitEncode, BitWrite};
 
 use crate::errors::AACCodecError;
 
@@ -10,13 +9,6 @@ pub struct OrchToken {
     pub done: i32,
     pub token: u8,
     pub content: OrchTokenContent,
-}
-
-impl DynamicSizedBitsPacket for OrchToken {
-    fn get_packet_bits_count(&self) -> usize {
-        8 + // token
-        self.content.get_packet_bits_count()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,34 +34,12 @@ impl OrchTokenContent {
     }
 }
 
-impl DynamicSizedBitsPacket for OrchTokenContent {
-    fn get_packet_bits_count(&self) -> usize {
-        match self {
-            Self::Sym(_) => 16,
-            Self::ValF32(_) => 32,
-            Self::ValU32(_) => 32,
-            Self::String(str) => {
-                8 + // length
-                str.data.len() * 8
-            }
-            Self::ValU8(_) => 8,
-            Self::End => 0,
-        }
-    }
-}
-
 pub type OrchFile = DataWithLength<u16, OrchToken>;
 
-impl<W: BitWrite> BitwiseWriteTo<W> for OrchFile {
+impl BitEncode for OrchFile {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        write_data_with_length(self, 16, writer)
-    }
-}
 
-impl DynamicSizedBitsPacket for OrchFile {
-    fn get_packet_bits_count(&self) -> usize {
-        16 + // length
-        self.data.iter().fold(0, |prev, item| prev + item.get_packet_bits_count())
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        write_data_with_length(self, 16, writer)
     }
 }

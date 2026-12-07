@@ -1,8 +1,9 @@
 //! RFC 8489 STUN Attributes implementing [`StunAttributeExt`].
 
-use std::{io::Cursor, net::SocketAddr};
+use std::net::SocketAddr;
 
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+use tokio_util::bytes::BytesMut;
+use wire_codec::{ByteReader, ByteWriter};
 
 use crate::{
     attributes::{
@@ -117,12 +118,13 @@ impl StunAttributeExt for ErrorCode {
         Ok(Self { code, reason })
     }
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
-        let mut buf = Vec::with_capacity(4 + self.reason.len());
-        buf.write_u16::<BigEndian>(0)?;
-        buf.write_u8(((self.code / 100) as u8) & 0x07)?;
-        buf.write_u8((self.code % 100) as u8)?;
-        buf.extend_from_slice(self.reason.as_bytes());
-        Ok(buf)
+        let mut buf = BytesMut::with_capacity(4 + self.reason.len());
+        let mut writer = ByteWriter::new(&mut buf);
+        writer.write_u16_be(0);
+        writer.write_u8(((self.code / 100) as u8) & 0x07);
+        writer.write_u8((self.code % 100) as u8);
+        writer.write_slice(self.reason.as_bytes());
+        Ok(buf.to_vec())
     }
 }
 
@@ -137,19 +139,20 @@ impl StunAttributeExt for UnknownAttributes {
                 "UNKNOWN-ATTRIBUTES length must be even".to_string(),
             ));
         }
-        let mut cur = Cursor::new(value);
+        let mut reader = ByteReader::from_slice(value);
         let mut attrs = Vec::with_capacity(value.len() / 2);
         for _ in 0..(value.len() / 2) {
-            attrs.push(cur.read_u16::<BigEndian>()?);
+            attrs.push(reader.read_u16_be()?);
         }
         Ok(Self(attrs))
     }
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
-        let mut buf = Vec::with_capacity(self.0.len() * 2);
+        let mut buf = BytesMut::with_capacity(self.0.len() * 2);
+        let mut writer = ByteWriter::new(&mut buf);
         for &a in &self.0 {
-            buf.write_u16::<BigEndian>(a)?;
+            writer.write_u16_be(a);
         }
-        Ok(buf)
+        Ok(buf.to_vec())
     }
 }
 
@@ -248,7 +251,7 @@ impl StunAttributeExt for Fingerprint {
                 "FINGERPRINT must be 4 bytes".to_string(),
             ));
         }
-        Ok(Self(Cursor::new(value).read_u32::<BigEndian>()?))
+        Ok(Self(ByteReader::from_slice(value).read_u32_be()?))
     }
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
         Ok(self.0.to_be_bytes().to_vec())
@@ -282,9 +285,9 @@ impl StunAttributeExt for PasswordAlgorithm {
                 "PASSWORD-ALGORITHM shorter than 4 bytes".to_string(),
             ));
         }
-        let mut cur = Cursor::new(value);
-        let algorithm = cur.read_u16::<BigEndian>()?;
-        let param_len = cur.read_u16::<BigEndian>()? as usize;
+        let mut reader = ByteReader::from_slice(value);
+        let algorithm = reader.read_u16_be()?;
+        let param_len = reader.read_u16_be()? as usize;
         if value.len() < 4 + param_len {
             return Err(StunMessageError::InvalidAttribute(
                 "PASSWORD-ALGORITHM truncated parameters".to_string(),
@@ -296,10 +299,11 @@ impl StunAttributeExt for PasswordAlgorithm {
         })
     }
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
-        let mut buf = Vec::with_capacity(4 + self.parameters.len());
-        buf.write_u16::<BigEndian>(self.algorithm)?;
-        buf.write_u16::<BigEndian>(self.parameters.len() as u16)?;
-        buf.extend_from_slice(&self.parameters);
-        Ok(buf)
+        let mut buf = BytesMut::with_capacity(4 + self.parameters.len());
+        let mut writer = ByteWriter::new(&mut buf);
+        writer.write_u16_be(self.algorithm);
+        writer.write_u16_be(self.parameters.len() as u16);
+        writer.write_slice(&self.parameters);
+        Ok(buf.to_vec())
     }
 }

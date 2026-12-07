@@ -50,3 +50,4 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-server = { workspace = true }
 utils = { workspace = true }
 webrtc-formats = { workspace = true }
+wire-codec = { workspace = true }

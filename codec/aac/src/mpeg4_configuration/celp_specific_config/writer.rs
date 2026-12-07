@@ -1,24 +1,24 @@
-use bitstream_io::BitWrite;
-use utils::traits::writer::BitwiseWriteTo;
+use wire_codec::{BitEncode, BitWrite};
 
 use crate::errors::AACCodecError;
 
 use super::CelpSpecificConfig;
 
-impl<W: BitWrite> BitwiseWriteTo<W> for CelpSpecificConfig {
+impl BitEncode for CelpSpecificConfig {
     type Error = AACCodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         if let Some(celp_header) = self.celp_header.as_ref() {
-            writer.write_bit(true)?; // isBaseLayer
-            celp_header.write_to(writer)?;
+            writer.write_bit(true);
+            celp_header.encode_bits(writer)?;
         } else {
-            writer.write_bit(false)?; // isBaseLayer
+            writer.write_bit(false);
             if let Some(celp_bwsenh_header) = self.celp_bwsenh_header {
-                writer.write_bit(true)?; // isBWSLayer
-                celp_bwsenh_header.write_to(writer)?;
+                writer.write_bit(true);
+                celp_bwsenh_header.encode_bits(writer)?;
             } else {
-                writer.write_bit(false)?;
-                writer.write::<2, u8>(self.celp_brs_id.unwrap())?;
+                writer.write_bit(false);
+                writer.write_bits(2, self.celp_brs_id.unwrap_or(0) as u64)?;
             }
         }
         Ok(())

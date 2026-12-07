@@ -1,6 +1,7 @@
 use std::io;
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 use crate::errors::RtpError;
 
@@ -8,6 +9,8 @@ use crate::errors::RtpError;
 pub enum RtpMpeg4Error {
     #[error("io error: {0}")]
     IoError(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("invalid stream type: {0}")]
     InvalidStreamType(u8),
     #[error("invalid mode: {0}")]

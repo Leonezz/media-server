@@ -1,32 +1,37 @@
-use std::io;
+use std::{fmt::Debug, io};
 
-use bitstream_io::BitWrite;
-use utils::traits::writer::{BitwiseWriteTo, WriteTo};
+use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireEncode};
+
 pub mod file_dump;
+
 pub trait DumpTool {
-    fn dump(&mut self, data: &impl WriteTo<Vec<u8>>) -> io::Result<()> {
-        let mut writer = Vec::new();
-        data.write_to(&mut writer)
+    fn dump<T>(&mut self, data: &T) -> io::Result<()>
+    where
+        T: WireEncode,
+        T::Error: Debug,
+    {
+        let bytes = data
+            .encode_to_bytes()
             .map_err(|e| io::Error::other(format!("{:?}", e)))?;
-        self.dump_bytes(&writer)?;
-        Ok(())
+        self.dump_bytes(&bytes)
     }
-    fn dump_bits(
-        &mut self,
-        data: &impl BitwiseWriteTo<bitstream_io::BitWriter<Vec<u8>, bitstream_io::BigEndian>>,
-    ) -> io::Result<()> {
+
+    fn dump_bits<T>(&mut self, data: &T) -> io::Result<()>
+    where
+        T: BitEncode,
+        T::Error: Debug,
+    {
         let writer = self.bit_writer();
-        data.write_to(writer)
+        data.encode_bits(writer)
             .map_err(|e| io::Error::other(format!("{:?}", e)))?;
         Ok(())
     }
+
     fn dump_bytes(&mut self, data: &impl AsRef<[u8]>) -> io::Result<()> {
         let writer = self.bit_writer();
-        if !writer.byte_aligned() {
+        if !writer.is_byte_aligned() {
             tracing::warn!("dump bytes but bit writer is not byte aligned, align it first");
-            writer
-                .byte_align()
-                .map_err(|e| io::Error::other(format!("byte align failed: {:?}", e)))?;
+            writer.byte_align_zero();
         }
         writer
             .write_bytes(data.as_ref())
@@ -34,8 +39,9 @@ pub trait DumpTool {
         self.flush()?;
         Ok(())
     }
+
     fn flush(&mut self) -> io::Result<()>;
     fn get_id(&self) -> &str;
-    fn bit_writer(&mut self) -> &mut bitstream_io::BitWriter<Vec<u8>, bitstream_io::BigEndian>;
+    fn bit_writer(&mut self) -> &mut MsbBitWriter;
     fn bytes_dumped(&self) -> usize;
 }

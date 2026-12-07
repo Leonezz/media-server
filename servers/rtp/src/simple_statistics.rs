@@ -1,7 +1,5 @@
 use std::fmt;
 
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
-
 use crate::{
     rtcp_context::RtpSessionObserver, rtcp_observer::RtcpObserver, rtp_observer::RtpObserver,
 };
@@ -86,9 +84,10 @@ impl RtcpObserver for RtpSessionSimpleStatistics {
     ) {
         self.total_rtcp_compound_packets_received += 1;
         self.total_rtcp_packets_received += packet.packets().len() as u64;
-        self.total_rtcp_bytes_received += packet.packets().iter().fold(0_u64, |prev, item| {
-            prev + item.get_packet_bytes_count() as u64
-        })
+        self.total_rtcp_bytes_received += packet
+            .packets()
+            .iter()
+            .fold(0_u64, |prev, item| prev + item.encoded_len() as u64)
     }
 
     fn on_rtcp_compound_packet_sent(
@@ -98,9 +97,10 @@ impl RtcpObserver for RtpSessionSimpleStatistics {
     ) {
         self.total_rtcp_compound_packets_sent += 1;
         self.total_rtcp_packets_sent += packet.packets().len() as u64;
-        self.total_rtcp_bytes_sent += packet.packets().iter().fold(0_u64, |prev, item| {
-            prev + item.get_packet_bytes_count() as u64
-        })
+        self.total_rtcp_bytes_sent += packet
+            .packets()
+            .iter()
+            .fold(0_u64, |prev, item| prev + item.encoded_len() as u64)
     }
 }
 
@@ -111,7 +111,7 @@ impl RtpObserver for RtpSessionSimpleStatistics {
         _timestamp: std::time::SystemTime,
     ) {
         self.total_rtp_packets_received += 1;
-        self.total_rtp_bytes_received += packet.get_packet_bytes_count() as u64;
+        self.total_rtp_bytes_received += packet.encoded_len() as u64;
     }
 
     fn on_rtp_packet_sent(
@@ -120,6 +120,6 @@ impl RtpObserver for RtpSessionSimpleStatistics {
         _timestamp: std::time::SystemTime,
     ) {
         self.total_rtp_packets_sent += 1;
-        self.total_rtp_bytes_sent += packet.get_packet_bytes_count() as u64;
+        self.total_rtp_bytes_sent += packet.encoded_len() as u64;
     }
 }

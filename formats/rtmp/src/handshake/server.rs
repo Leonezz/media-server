@@ -1,13 +1,12 @@
 use core::time;
 use std::{
     fmt::Debug,
-    io::Read,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_util::{bytes::Buf, either::Either};
-use utils::traits::writer::WriteTo;
+use tokio_util::{bytes::BytesMut, either::Either};
+use wire_codec::{ByteWriter, WireEncode};
 
 use super::{
     C0S0Packet, C1S1Packet, C2S2Packet, HandshakeServerState, RTMP_VERSION,
@@ -118,11 +117,10 @@ where
         Ok(())
     }
     async fn write_s0(&mut self) -> HandshakeResult<()> {
-        let mut bytes = Vec::with_capacity(1);
-        C0S0Packet {
+        let bytes = C0S0Packet {
             version: RTMP_VERSION,
         }
-        .write_to(&mut bytes)?;
+        .encode_to_bytes()?;
 
         self.io.write_all(&bytes).await?;
         self.io.flush().await?;
@@ -130,15 +128,14 @@ where
         Ok(())
     }
     async fn write_s1(&mut self) -> HandshakeResult<()> {
-        let mut bytes = Vec::with_capacity(RTMP_HANDSHAKE_SIZE);
         let mut random_bytes: [u8; 1528] = [0; 1528];
         utils::random::random_fill(&mut random_bytes);
-        C1S1Packet {
+        let bytes = C1S1Packet {
             timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?,
             _zeros: self.c1_timestamp,
             random_bytes,
         }
-        .write_to(&mut bytes)?;
+        .encode_to_bytes()?;
 
         self.io.write_all(&bytes).await?;
         self.io.flush().await?;
@@ -156,7 +153,7 @@ where
 #[derive(Debug)]
 struct ComplexHandshakeServer<T> {
     io: T,
-    writer_buffer: Vec<u8>,
+    writer_buffer: BytesMut,
     c1_digest: [u8; SHA256_DIGEST_SIZE],
     c1_bytes: Vec<u8>,
     c1_timestamp: u32,
@@ -170,7 +167,7 @@ where
     pub fn new(io: T) -> Self {
         Self {
             io,
-            writer_buffer: Vec::with_capacity(4096),
+            writer_buffer: BytesMut::with_capacity(4096),
             c1_digest: [0; SHA256_DIGEST_SIZE],
             c1_bytes: Vec::with_capacity(RTMP_HANDSHAKE_SIZE),
             c1_timestamp: 0,
@@ -227,58 +224,49 @@ where
         C0S0Packet {
             version: RTMP_VERSION,
         }
-        .write_to(&mut self.writer_buffer)?;
+        .encode(&mut ByteWriter::new(&mut self.writer_buffer))?;
 
         tracing::debug!("write s0");
         Ok(())
     }
     async fn write_s1(&mut self) -> HandshakeResult<()> {
-        let mut bytes = Vec::with_capacity(RTMP_HANDSHAKE_SIZE);
         let mut random_bytes: [u8; 1528] = [0; 1528];
-
         utils::random::random_fill(&mut random_bytes);
 
-        C1S1Packet {
+        let bytes = C1S1Packet {
             timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap(),
             _zeros: RTMP_SERVER_VERSION.into(),
             random_bytes,
         }
-        .write_to(&mut bytes)?;
+        .encode_to_bytes()?;
 
         let mut bytes_array: [u8; 1536] = [0; RTMP_HANDSHAKE_SIZE];
-        bytes.reader().read_exact(&mut bytes_array)?;
+        bytes_array.copy_from_slice(&bytes);
         let message = make_message(&RTMP_SERVER_KEY, &bytes_array)?;
         self.writer_buffer.extend_from_slice(&message);
         tracing::debug!("write s1");
         Ok(())
     }
     async fn write_s2(&mut self) -> HandshakeResult<()> {
-        let mut bytes = Vec::with_capacity(RTMP_HANDSHAKE_SIZE);
         let mut random_bytes: [u8; 1528] = [0; 1528];
-
         utils::random::random_fill(&mut random_bytes);
-        C2S2Packet {
+        let bytes = C2S2Packet {
             timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap(),
             timestamp2: time::Duration::from_millis(self.c1_timestamp as u64),
             random_echo: random_bytes,
         }
-        .write_to(&mut bytes)?;
+        .encode_to_bytes()?;
 
         let key = make_digest(&RTMP_SERVER_KEY, &self.c1_digest)?;
         let mut bytes_array: [u8; RTMP_HANDSHAKE_SIZE] = [0; RTMP_HANDSHAKE_SIZE];
-        bytes.reader().read_exact(&mut bytes_array)?;
+        bytes_array.copy_from_slice(&bytes);
         let digest = make_digest(
             &key,
             &bytes_array[..RTMP_HANDSHAKE_SIZE - SHA256_DIGEST_SIZE],
         )?;
-        self.writer_buffer.extend_from_slice(
-            [
-                &bytes_array[..RTMP_HANDSHAKE_SIZE - SHA256_DIGEST_SIZE],
-                &digest[..],
-            ]
-            .concat()
-            .as_slice(),
-        );
+        self.writer_buffer
+            .extend_from_slice(&bytes_array[..RTMP_HANDSHAKE_SIZE - SHA256_DIGEST_SIZE]);
+        self.writer_buffer.extend_from_slice(&digest[..]);
         tracing::debug!("write s2");
         Ok(())
     }

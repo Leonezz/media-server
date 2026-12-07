@@ -1,43 +1,45 @@
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
+
 use crate::chunk::errors::ChunkMessageError;
 
 use super::{
     AbortMessage, Acknowledgement, ProtocolControlMessage, ProtocolControlMessageType,
     SetChunkSize, SetPeerBandwidth, WindowAckSize, consts::MAX_CHUNK_SIZE,
 };
-use byteorder::{BigEndian, ReadBytesExt};
-use std::io;
-use utils::traits::reader::{ReadFrom, ReadRemainingFrom};
 
-impl<R: io::Read> ReadRemainingFrom<ProtocolControlMessageType, R> for ProtocolControlMessage {
+impl WireDecodeWith<ProtocolControlMessageType> for ProtocolControlMessage {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: ProtocolControlMessageType,
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
         match header {
             ProtocolControlMessageType::SetChunkSize => Ok(ProtocolControlMessage::SetChunkSize(
-                SetChunkSize::read_from(reader)?,
+                SetChunkSize::decode(reader)?,
             )),
-            ProtocolControlMessageType::Abort => Ok(ProtocolControlMessage::Abort(
-                AbortMessage::read_from(reader)?,
-            )),
+            ProtocolControlMessageType::Abort => {
+                Ok(ProtocolControlMessage::Abort(AbortMessage::decode(reader)?))
+            }
             ProtocolControlMessageType::Acknowledgement => Ok(ProtocolControlMessage::Ack(
-                Acknowledgement::read_from(reader)?,
+                Acknowledgement::decode(reader)?,
             )),
             ProtocolControlMessageType::WindowAckSize => Ok(ProtocolControlMessage::WindowAckSize(
-                WindowAckSize::read_from(reader)?,
+                WindowAckSize::decode(reader)?,
             )),
             ProtocolControlMessageType::SetPeerBandwidth => Ok(
-                ProtocolControlMessage::SetPeerBandwidth(SetPeerBandwidth::read_from(reader)?),
+                ProtocolControlMessage::SetPeerBandwidth(SetPeerBandwidth::decode(reader)?),
             ),
         }
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for SetChunkSize {
+impl WireDecode for SetChunkSize {
     type Error = ChunkMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let chunk_size = reader.read_u32::<BigEndian>()?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let chunk_size = reader.read_u32_be()?;
         if (chunk_size as i32) < 0 {
             return Err(ChunkMessageError::InvalidMessage(format!(
                 "invalid set chunk size message, the first bit of chunk size is not zero, chunk size bits: {:#b}",
@@ -56,37 +58,41 @@ impl<R: io::Read> ReadFrom<R> for SetChunkSize {
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for AbortMessage {
+impl WireDecode for AbortMessage {
     type Error = ChunkMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Ok(AbortMessage {
-            chunk_stream_id: reader.read_u32::<BigEndian>()?,
+            chunk_stream_id: reader.read_u32_be()?,
         })
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for Acknowledgement {
+impl WireDecode for Acknowledgement {
     type Error = ChunkMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Ok(Acknowledgement {
-            sequence_number: reader.read_u32::<BigEndian>()?,
+            sequence_number: reader.read_u32_be()?,
         })
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for WindowAckSize {
+impl WireDecode for WindowAckSize {
     type Error = ChunkMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Ok(WindowAckSize {
-            size: reader.read_u32::<BigEndian>()?,
+            size: reader.read_u32_be()?,
         })
     }
 }
 
-impl<R: io::Read> ReadFrom<R> for SetPeerBandwidth {
+impl WireDecode for SetPeerBandwidth {
     type Error = ChunkMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let size = reader.read_u32::<BigEndian>()?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let size = reader.read_u32_be()?;
         let limit_type = reader.read_u8()?;
 
         Ok(SetPeerBandwidth {

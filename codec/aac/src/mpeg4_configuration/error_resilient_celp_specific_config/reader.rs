@@ -1,5 +1,4 @@
-use bitstream_io::BitRead;
-use utils::traits::reader::{BitwiseReadFrom, BitwiseReadReaminingFrom};
+use wire_codec::{BitDecode, BitDecodeWith, BitRead};
 
 use crate::{
     errors::AACCodecError,
@@ -11,23 +10,24 @@ use crate::{
 
 use super::{ErScCelpHeader, ErrorResilientCelpSpecificConfig};
 
-impl<R: BitRead> BitwiseReadReaminingFrom<SamplingFrequencyIndex, R> for ErScCelpHeader {
+impl BitDecodeWith<SamplingFrequencyIndex> for ErScCelpHeader {
     type Error = AACCodecError;
-    fn read_remaining_from(
-        sampling_frequency_index: SamplingFrequencyIndex,
+
+    fn decode_bits_with<R: BitRead + ?Sized>(
         reader: &mut R,
+        sampling_frequency_index: SamplingFrequencyIndex,
     ) -> Result<Self, Self::Error> {
         let excitation_mode: ExcitationMode = reader.read_bit()?.into();
         let sample_rate_mode = reader.read_bit()?;
         let fine_rate_control = reader.read_bit()?;
         let silence_compression = reader.read_bit()?;
         let rpe_configuration = if excitation_mode == ExcitationMode::RPE {
-            Some(reader.read::<3, u8>()?)
+            Some(reader.read_u8(3)?)
         } else {
             None
         };
         let excitation_mode_mpe = if excitation_mode == ExcitationMode::MPE {
-            Some(MPEExciationMode::read_from(reader)?)
+            Some(MPEExciationMode::decode_bits(reader)?)
         } else {
             None
         };
@@ -43,19 +43,18 @@ impl<R: BitRead> BitwiseReadReaminingFrom<SamplingFrequencyIndex, R> for ErScCel
     }
 }
 
-impl<R: BitRead> BitwiseReadReaminingFrom<SamplingFrequencyIndex, R>
-    for ErrorResilientCelpSpecificConfig
-{
+impl BitDecodeWith<SamplingFrequencyIndex> for ErrorResilientCelpSpecificConfig {
     type Error = AACCodecError;
-    fn read_remaining_from(
-        sampling_frequency_indec: SamplingFrequencyIndex,
+
+    fn decode_bits_with<R: BitRead + ?Sized>(
         reader: &mut R,
+        sampling_frequency_index: SamplingFrequencyIndex,
     ) -> Result<Self, Self::Error> {
         let is_base_layer = reader.read_bit()?;
         let er_sc_celp_header = if is_base_layer {
-            Some(ErScCelpHeader::read_remaining_from(
-                sampling_frequency_indec,
+            Some(ErScCelpHeader::decode_bits_with(
                 reader,
+                sampling_frequency_index,
             )?)
         } else {
             None
@@ -65,17 +64,13 @@ impl<R: BitRead> BitwiseReadReaminingFrom<SamplingFrequencyIndex, R>
         } else {
             None
         };
-        let celp_bw_senh_header = if let Some(is_bws_layer) = is_bws_layer
-            && is_bws_layer
-        {
-            Some(CelpBWSenhHeader::read_from(reader)?)
+        let celp_bw_senh_header = if is_bws_layer == Some(true) {
+            Some(CelpBWSenhHeader::decode_bits(reader)?)
         } else {
             None
         };
-        let celp_brs_id = if let Some(is_bws_layer) = is_bws_layer
-            && !is_bws_layer
-        {
-            Some(reader.read::<2, u8>()?)
+        let celp_brs_id = if is_bws_layer == Some(false) {
+            Some(reader.read_u8(2)?)
         } else {
             None
         };

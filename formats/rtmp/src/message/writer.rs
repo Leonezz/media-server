@@ -1,26 +1,26 @@
-use std::io;
+use wire_codec::{ByteWriter, WireEncodeWith};
 
-use utils::traits::writer::WriteTo;
+use crate::chunk::errors::ChunkMessageError;
 
 use super::RtmpUserMessageBody;
-use crate::{chunk::errors::ChunkMessageError, commands::writer::RtmpCommandWriteWrapper};
 
-impl<'a, W: io::Write> WriteTo<W> for RtmpCommandWriteWrapper<'a, RtmpUserMessageBody> {
+impl WireEncodeWith<amf_formats::Version> for RtmpUserMessageBody {
     type Error = ChunkMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let (message, version) = (self.0, self.1);
-        match message {
-            RtmpUserMessageBody::C2SCommand(command) => {
-                RtmpCommandWriteWrapper::new(command, version).write_to(writer)
-            }
-            RtmpUserMessageBody::S2Command(command) => {
-                RtmpCommandWriteWrapper::new(command, version).write_to(writer)
-            }
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        version: amf_formats::Version,
+    ) -> Result<(), Self::Error> {
+        match self {
+            RtmpUserMessageBody::C2SCommand(command) => command.encode_with(writer, version),
+            RtmpUserMessageBody::S2Command(command) => command.encode_with(writer, version),
             RtmpUserMessageBody::MetaData { payload }
             | RtmpUserMessageBody::Audio { payload }
             | RtmpUserMessageBody::Video { payload }
             | RtmpUserMessageBody::Aggregate { payload } => {
-                writer.write_all(payload).map_err(ChunkMessageError::Io)
+                writer.write_slice(payload);
+                Ok(())
             }
             RtmpUserMessageBody::SharedObject() => todo!(),
         }

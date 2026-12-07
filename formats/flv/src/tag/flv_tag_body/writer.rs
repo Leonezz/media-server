@@ -1,22 +1,21 @@
-use std::io;
-
 use tokio_util::either::Either;
-use utils::traits::writer::WriteTo;
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::errors::FLVError;
 
 use super::Filter;
 
-impl<W: io::Write> WriteTo<W> for Filter {
+impl WireEncode for Filter {
     type Error = FLVError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.encryption_header.write_to(writer)?;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.encryption_header.encode(writer)?;
         match &self.filter_params.filter_params {
             Either::Left(encryption_params) => {
-                encryption_params.write_to(writer)?;
+                encryption_params.encode(writer)?;
             }
             Either::Right(se_params) => {
-                se_params.write_to(writer)?;
+                se_params.encode(writer)?;
             }
         }
         Ok(())

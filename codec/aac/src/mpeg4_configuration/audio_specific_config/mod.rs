@@ -1,10 +1,14 @@
-//!! @see: Information technology - Coding of  audio-visual objects Part 3:  Audio
+//! @see: Information technology - Coding of audio-visual objects Part 3: Audio
 
 use audio_object_type::AudioObjectType;
 use sampling_frequency_index::SamplingFrequencyIndex;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedBitsPacket, fixed_packet::FixedBitwisePacket,
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{
+    BitDecode, BitEncode, ByteReader, ByteWriter, MsbBitReader, MsbBitWriter, WireDecode,
+    WireEncode,
 };
+
+use crate::errors::{AACCodecError, AACCodecResult};
 
 use super::{
     als_specific_config::ALSSpecificConfig, celp_specific_config::CelpSpecificConfig,
@@ -43,22 +47,39 @@ pub struct AudioSpecificConfig {
     pub sync_extension_audio_object_type22: Option<SyncExtensionAudioObjectType22>,
 }
 
-impl DynamicSizedBitsPacket for AudioSpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        self.audio_object_type.get_packet_bits_count() +
-        4 + // samplingFrequencyIndex
-        self.sampling_frequency.map_or(0, |_| 24) +
-        4 + // channelConfiguration
-        self.extension_sampling_frequency_index.map_or(0, |_| 4) +
-        self.extension_sampling_frequency.map_or(0, |_| 24) +
-        self.extension_audio_object_type.get_packet_bits_count() +
-        self.extension_channel_configuration.map_or(0, |_| 4) +
-        self.specific_config.get_packet_bits_count() +
-        self.ep_config.as_ref().map_or(0, |item| item.get_packet_bits_count()) +
-        self.sync_extension_type.map_or(0, |_| 11) +
-        self.sync_extension_audio_object_type.map_or(0, |item| item.get_packet_bits_count()) +
-        self.sync_extension_audio_object_type5.as_ref().map_or(0, |item| item.get_packet_bits_count()) +
-        self.sync_extension_audio_object_type22.as_ref().map_or(0, |item| item.get_packet_bits_count())
+impl AudioSpecificConfig {
+    pub fn parse(raw: &[u8]) -> AACCodecResult<Self> {
+        let mut reader = MsbBitReader::new(raw);
+        Self::decode_bits(&mut reader)
+    }
+
+    pub fn to_bytes(&self) -> AACCodecResult<Bytes> {
+        let mut writer = MsbBitWriter::with_capacity(8);
+        self.encode_bits(&mut writer)?;
+        Ok(writer.into_bytes())
+    }
+}
+
+impl WireDecode for AudioSpecificConfig {
+    type Error = AACCodecError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let bytes = reader.read_remaining_bytes();
+        Self::parse(&bytes)
+    }
+}
+
+impl WireEncode for AudioSpecificConfig {
+    type Error = AACCodecError;
+
+    fn encoded_size_hint(&self) -> usize {
+        4
+    }
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let bytes = self.to_bytes()?;
+        writer.write_slice(&bytes);
+        Ok(())
     }
 }
 
@@ -71,11 +92,9 @@ pub enum SpecificConfig {
     StructuredAudio(StructuredAudioSpecificConfig),
     ErrorResilientCelp(ErrorResilientCelpSpecificConfig),
     ErrorResilientHvxc(ErrorResilientHvxcSpecificConfig),
-    Parametric(/*TODO */),
+    Parametric(),
     SSC(SSCSpecificConfig),
-    Spatial {
-        // TODO
-    },
+    Spatial {},
     Mpeg1_2 {
         extension: bool, // 1 bit
     },
@@ -86,45 +105,13 @@ pub enum SpecificConfig {
     },
     SLS(SLSSpecificConfig),
     ELD(ELDSpecificConfig),
-    SymbolicMusic(/*TODO */),
+    SymbolicMusic(),
     Reserved,
-}
-
-impl DynamicSizedBitsPacket for SpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        match self {
-            Self::Ga(ga) => ga.get_packet_bits_count(),
-            Self::Celp(celp) => celp.get_packet_bits_count(),
-            Self::Hvxc(hvxc) => hvxc.get_packet_bits_count(),
-            Self::TTS(_) => TTSSpecificConfig::bits_count(),
-            Self::StructuredAudio(structure_audio) => structure_audio.get_packet_bits_count(),
-            Self::ErrorResilientCelp(error_celp) => error_celp.get_packet_bits_count(),
-            Self::ErrorResilientHvxc(error_hvxc) => error_hvxc.get_packet_bits_count(),
-            Self::Parametric() => {
-                unimplemented!()
-            }
-            Self::SSC(ssc) => ssc.get_packet_bits_count(),
-            Self::Spatial {} => unimplemented!(),
-            Self::Mpeg1_2 { .. } => 1,
-            Self::DST(_) => DSTSpecificConfig::bits_count(),
-            Self::ALS {
-                fill_bits: _,
-                config,
-            } => {
-                5 + // fillBits
-                config.get_packet_bits_count()
-            }
-            Self::SLS(sls) => sls.get_packet_bits_count(),
-            Self::ELD(eld) => eld.get_packet_bits_count(),
-            Self::SymbolicMusic() => unimplemented!(),
-            Self::Reserved => 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct EpConfig {
-    pub ep_config: u8, // 2
+    pub ep_config: u8, // 2 bits
     // if ep_config == 2 || ep_config == 3 {
     pub error_protection_specific_config: Option<ErrorProtectionSpecificConfig>,
     // }
@@ -133,15 +120,7 @@ pub struct EpConfig {
                                       //   if direct_mapping {
                                       //      TBD
                                       //   }
-                                      //}
-}
-
-impl DynamicSizedBitsPacket for EpConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        2 + // epConfig
-        self.error_protection_specific_config.as_ref().map_or(0, |item| item.get_packet_bits_count()) +
-        self.direct_mapping.map_or(0, |_| 1)
-    }
+                                      // }
 }
 
 #[derive(Debug, Clone)]
@@ -153,29 +132,10 @@ pub struct SyncExtensionAudioObjectType5 {
     pub ps_present_flag: Option<bool>, // 1 bit
 }
 
-impl DynamicSizedBitsPacket for SyncExtensionAudioObjectType5 {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // sbrPresentFlag
-        self.extension_sampling_frequency_index.map_or(0, |_| 4) +
-        self.extension_sampling_frequency.map_or(0, |_| 24) +
-        self.sync_extension_type.map_or(0, |_| 11) +
-        self.ps_present_flag.map_or(0, |_| 1)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SyncExtensionAudioObjectType22 {
     pub sbr_present_flag: bool, // 1 bit
     pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
     pub extension_sampling_frequency: Option<u32>, // 24 bits
     pub extension_channel_configuration: u8, // 4 bits
-}
-
-impl DynamicSizedBitsPacket for SyncExtensionAudioObjectType22 {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // sbrPresentFlag
-        self.extension_sampling_frequency_index.map_or(0, |_| 4) +
-        self.extension_sampling_frequency.map_or(0, |_| 24) +
-        4 // extensionChannelConfiguration
-    }
 }

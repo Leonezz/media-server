@@ -1,19 +1,12 @@
-use byteorder::{BigEndian, LittleEndian, WriteBytesExt};
+use std::{cmp::min, collections::HashMap};
 
-use std::{
-    cmp::min,
-    collections::HashMap,
-    io::{Cursor, Read, Write},
-};
 use tokio::io::AsyncWrite;
 use tokio_util::{
-    bytes::{Buf, Bytes},
+    bytes::{Bytes, BytesMut},
     either::Either,
 };
-use utils::{
-    system::time::get_timestamp_ms,
-    traits::{dynamic_sized_packet::DynamicSizedPacket, writer::WriteTo},
-};
+use utils::system::time::get_timestamp_ms;
+use wire_codec::{ByteWriter, WireEncode, WireEncodeWith};
 
 use crate::{
     commands::{
@@ -22,7 +15,6 @@ use crate::{
         OnStatusCommand, PauseCommand, Play2Command, PlayCommand, PublishCommand,
         ReceiveAudioCommand, ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands, SeekCommand,
         consts::s2c_command_names::{self, ON_STATUS},
-        writer::RtmpCommandWriteWrapper,
     },
     message::{RtmpMessageType, RtmpUserMessageBody},
     protocol_control::{
@@ -58,7 +50,7 @@ type ChunkMessageWriteContext = HashMap<Csid, WriteContext>;
 
 #[derive(Debug)]
 pub struct Writer {
-    inner: Vec<u8>,
+    inner: BytesMut,
     context: ChunkMessageWriteContext,
     chunk_size: Option<u32>,
     bytes_written: usize,
@@ -67,7 +59,7 @@ pub struct Writer {
 impl Writer {
     pub fn new() -> Self {
         Self {
-            inner: Vec::with_capacity(4096),
+            inner: BytesMut::with_capacity(4096),
             context: ChunkMessageWriteContext::new(),
             chunk_size: None,
             bytes_written: 0,
@@ -94,15 +86,17 @@ impl Writer {
         mut value: ChunkMessage,
         version: amf_formats::Version,
     ) -> ChunkMessageResult<()> {
-        // self.transparent_write(basic_header, message_header, value.chunk_data)?;
-        let mut bytes = Vec::with_capacity(4096);
-        match value.chunk_message_body {
-            RtmpChunkMessageBody::ProtocolControl(message) => message.write_to(&mut bytes),
-            RtmpChunkMessageBody::UserControl(message) => message.write_to(&mut bytes),
-            RtmpChunkMessageBody::RtmpUserMessage(message) => {
-                RtmpCommandWriteWrapper::new(message.as_ref(), version).write_to(&mut bytes)
-            }
-        }?;
+        let bytes: Bytes = match value.chunk_message_body {
+            RtmpChunkMessageBody::ProtocolControl(message) => message.encode_to_bytes()?,
+            RtmpChunkMessageBody::UserControl(message) => message.encode_to_bytes()?,
+            RtmpChunkMessageBody::RtmpUserMessage(message) => match *message {
+                RtmpUserMessageBody::MetaData { payload }
+                | RtmpUserMessageBody::Audio { payload }
+                | RtmpUserMessageBody::Video { payload }
+                | RtmpUserMessageBody::Aggregate { payload } => payload,
+                other => other.encode_with_to_bytes(version)?,
+            },
+        };
 
         value.header.message_length = bytes.len() as u32;
         let (basic_header, message_header) = self.justify_message_type(&value.header);
@@ -112,51 +106,33 @@ impl Writer {
                 self.write_basic_header(&basic_header)?;
                 self.write_message_header(&message_header, basic_header.chunk_stream_id)?;
 
-                self.inner.reserve(bytes.len());
-                self.inner.write_all(&bytes)?;
+                self.inner.extend_from_slice(&bytes);
 
-                self.bytes_written += bytes.len()
-                    + basic_header.get_packet_bytes_count()
-                    + message_header.get_packet_bytes_count();
+                self.bytes_written +=
+                    bytes.len() + basic_header.encoded_len() + message_header.encoded_len();
             }
             Some(len) => {
+                let chunk_len = (len as usize).max(1);
+                let first_len = min(bytes.len(), chunk_len);
                 self.write_basic_header(&basic_header)?;
                 self.write_message_header(&message_header, basic_header.chunk_stream_id)?;
 
-                let mut cursor_buf = Cursor::new(bytes);
-                let mut tmp_buf = Vec::new();
+                self.inner.extend_from_slice(&bytes[..first_len]);
 
-                let bytes_to_write = min(cursor_buf.remaining(), len as usize);
-                tmp_buf.resize(bytes_to_write, 0);
-                cursor_buf.read_exact(&mut tmp_buf)?;
+                self.bytes_written +=
+                    first_len + basic_header.encoded_len() + message_header.encoded_len();
 
-                self.inner.reserve(bytes_to_write);
-                self.inner.write_all(&tmp_buf)?;
-
-                self.bytes_written += bytes_to_write
-                    + basic_header.get_packet_bytes_count()
-                    + message_header.get_packet_bytes_count();
-
-                while cursor_buf.has_remaining() {
-                    let bytes_to_write = min(cursor_buf.remaining(), len as usize);
-                    tmp_buf.clear();
-                    tmp_buf.resize(bytes_to_write, 0);
-                    cursor_buf.read_exact(&mut tmp_buf)?;
-
+                for cont_chunk in bytes[first_len..].chunks(chunk_len) {
                     self.write_basic_header(&ChunkBasicHeader {
-                        // !! important, remember to set this fmt to 3,
-                        // !! otherwise the peer cannot parse the right chunk size
-                        // !! this bug takes me days to debug
                         fmt: 3,
                         header_type: basic_header.header_type.clone(),
                         chunk_stream_id: basic_header.chunk_stream_id,
                     })?;
                     if value.header.timestamp >= MAX_TIMESTAMP {
-                        self.inner.write_u32::<BigEndian>(value.header.timestamp)?;
+                        ByteWriter::new(&mut self.inner).write_u32_be(value.header.timestamp);
                     }
-                    self.inner.reserve(bytes_to_write);
-                    self.inner.write_all(&tmp_buf)?;
-                    self.bytes_written += bytes_to_write + basic_header.get_packet_bytes_count();
+                    self.inner.extend_from_slice(cont_chunk);
+                    self.bytes_written += cont_chunk.len() + basic_header.encoded_len();
                 }
             }
         }
@@ -841,21 +817,21 @@ impl Writer {
 
     fn write_basic_header(&mut self, header: &ChunkBasicHeader) -> ChunkMessageResult<()> {
         self.inner.reserve(20);
+        let mut w = ByteWriter::new(&mut self.inner);
         match header.header_type {
             ChunkBasicHeaderType::Type1 => {
                 let first_byte = (header.fmt << 6) + header.chunk_stream_id as u8;
-                self.inner.write_u8(first_byte)?;
+                w.write_u8(first_byte);
             }
             ChunkBasicHeaderType::Type2 => {
                 let first_byte = header.fmt << 6;
-                self.inner.write_u8(first_byte)?;
-                self.inner.write_u8((header.chunk_stream_id - 64) as u8)?;
+                w.write_u8(first_byte);
+                w.write_u8((header.chunk_stream_id - 64) as u8);
             }
             ChunkBasicHeaderType::Type3 => {
-                let first_byte = header.fmt << 6 | 0b00111111;
-                self.inner.write_u8(first_byte)?;
-                self.inner
-                    .write_u16::<BigEndian>((header.chunk_stream_id - 64) as u16)?;
+                let first_byte = (header.fmt << 6) | 0b0011_1111;
+                w.write_u8(first_byte);
+                w.write_u16_be((header.chunk_stream_id - 64) as u16);
             }
         }
         Ok(())
@@ -871,16 +847,17 @@ impl Writer {
             ChunkMessageHeader::Type0(header) => {
                 let extended_timestamp_enabled = header.timestamp >= MAX_TIMESTAMP;
                 let timestamp_field = header.timestamp.min(MAX_TIMESTAMP);
-                self.inner.write_u24::<BigEndian>(timestamp_field)?;
-                self.inner.write_u24::<BigEndian>(header.message_length)?;
-                self.inner.write_u8(header.message_type_id)?;
-                self.inner
-                    .write_u32::<LittleEndian>(header.message_stream_id)?;
-                if extended_timestamp_enabled {
-                    self.inner.write_u32::<BigEndian>(header.timestamp)?;
+                {
+                    let mut w = ByteWriter::new(&mut self.inner);
+                    w.write_u24_be(timestamp_field)?;
+                    w.write_u24_be(header.message_length)?;
+                    w.write_u8(header.message_type_id);
+                    w.write_u32_le(header.message_stream_id);
+                    if extended_timestamp_enabled {
+                        w.write_u32_be(header.timestamp);
+                    }
                 }
 
-                // insert default if not exist, very rusty way
                 self.context.entry(csid).or_default();
 
                 let ctx = self
@@ -907,11 +884,14 @@ impl Writer {
 
                 let extended_timestamp_enabled = header.timestamp_delta >= MAX_TIMESTAMP;
                 let timestamp_delta_field = header.timestamp_delta.min(MAX_TIMESTAMP);
-                self.inner.write_u24::<BigEndian>(timestamp_delta_field)?;
-                self.inner.write_u24::<BigEndian>(header.message_length)?;
-                self.inner.write_u8(header.message_type_id)?;
-                if extended_timestamp_enabled {
-                    self.inner.write_u32::<BigEndian>(header.timestamp_delta)?;
+                {
+                    let mut w = ByteWriter::new(&mut self.inner);
+                    w.write_u24_be(timestamp_delta_field)?;
+                    w.write_u24_be(header.message_length)?;
+                    w.write_u8(header.message_type_id);
+                    if extended_timestamp_enabled {
+                        w.write_u32_be(header.timestamp_delta);
+                    }
                 }
 
                 let ctx = self
@@ -937,9 +917,12 @@ impl Writer {
 
                 let extended_timestamp_enabled = header.timestamp_delta >= MAX_TIMESTAMP;
                 let timestamp_delta_field = header.timestamp_delta.min(MAX_TIMESTAMP);
-                self.inner.write_u24::<BigEndian>(timestamp_delta_field)?;
-                if extended_timestamp_enabled {
-                    self.inner.write_u32::<BigEndian>(header.timestamp_delta)?;
+                {
+                    let mut w = ByteWriter::new(&mut self.inner);
+                    w.write_u24_be(timestamp_delta_field)?;
+                    if extended_timestamp_enabled {
+                        w.write_u32_be(header.timestamp_delta);
+                    }
                 }
 
                 let ctx = self
@@ -955,7 +938,8 @@ impl Writer {
                 let ctx = self.context.get(&csid);
                 if let Some(ctx) = ctx {
                     if ctx.extended_timestamp_enabled {
-                        self.inner.write_u32::<BigEndian>(ctx.timestamp_delta)?;
+                        let ts_delta = ctx.timestamp_delta;
+                        ByteWriter::new(&mut self.inner).write_u32_be(ts_delta);
                     }
                 } else {
                     return Err(super::errors::ChunkMessageError::InvalidMessageHead(

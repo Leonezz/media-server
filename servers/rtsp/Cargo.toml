@@ -35,6 +35,7 @@ codec-aac = { workspace = true }
 codec-common = { workspace = true }
 stream-center = { workspace = true }
 rtp-adapter = { workspace = true }
+wire-codec = { workspace = true }
 
 debug-tools = { workspace = true }
 

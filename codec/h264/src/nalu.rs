@@ -1,15 +1,28 @@
 use std::fmt;
 
 use tokio_util::bytes::Bytes;
-use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, fixed_packet::FixedPacket};
 
-use crate::{nalu_header::NaluHeader, rbsp::count_rbsp_bytes};
+use crate::nalu_header::NaluHeader;
 
-#[derive(Clone)]
+/// H.264 NAL Unit with wire-native EBSP `body` (`0x00 0x00 0x03` preserved zero-copy).
+#[derive(Clone, PartialEq, Eq)]
 pub struct NalUnit {
     pub header: NaluHeader,
-    // bytes in body does not include the header byte
+    /// Wire-ready EBSP payload bytes excluding the 1-byte NAL header.
     pub body: Bytes,
+}
+
+impl NalUnit {
+    #[inline]
+    pub const fn new(header: NaluHeader, body: Bytes) -> Self {
+        Self { header, body }
+    }
+
+    /// Exact encoded byte length (`1 + body.len()`) in O(1).
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        1 + self.body.len()
+    }
 }
 
 impl fmt::Debug for NalUnit {
@@ -20,11 +33,5 @@ impl fmt::Debug for NalUnit {
             self.header,
             self.body.len()
         )
-    }
-}
-
-impl DynamicSizedPacket for NalUnit {
-    fn get_packet_bytes_count(&self) -> usize {
-        NaluHeader::bytes_count() + count_rbsp_bytes(&self.body)
     }
 }

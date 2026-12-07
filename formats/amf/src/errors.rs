@@ -1,6 +1,7 @@
 use std::{io, string};
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 use crate::amf3::{self};
 
@@ -8,6 +9,8 @@ use crate::amf3::{self};
 pub enum AmfError {
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("invalid utf8 data: {0}")]
     InvalidUtf8(#[from] string::FromUtf8Error),
     #[error("unsupported amf value marker: {marker}")]

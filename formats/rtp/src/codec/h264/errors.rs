@@ -2,6 +2,7 @@ use std::io;
 
 use codec_h264::errors::H264CodecError;
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 use crate::errors::RtpError;
 
@@ -10,6 +11,8 @@ use super::paramters::packetization_mode::PacketizationMode;
 pub enum RtpH264Error {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("h264 codec error: {0:?}")]
     H264CodecError(#[from] H264CodecError),
     #[error("RTP error: {0:?}")]

@@ -1,6 +1,5 @@
-use byteorder::ReadBytesExt;
-use std::io::{self};
-use utils::traits::reader::{ReadFrom, ReadRemainingFrom};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
 
 use crate::{errors::FLVError, tag::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader};
 
@@ -9,18 +8,18 @@ use super::{
     SoundType,
 };
 
-impl<R: io::Read> ReadFrom<R> for AudioTagHeader {
+impl WireDecode for AudioTagHeader {
     type Error = FLVError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         let first_byte = reader.read_u8()?;
 
         if ((first_byte >> 4) & 0b1111) == 9 {
-            let ex_header = ExAudioTagHeader::read_remaining_from(first_byte, reader)?;
+            let ex_header = ExAudioTagHeader::decode_with(reader, first_byte)?;
             return Ok(AudioTagHeader::Enhanced(ex_header));
         }
 
         let sound_format: SoundFormat = ((first_byte >> 4) & 0b1111).try_into()?;
-
         let sound_rate: SoundRate = ((first_byte >> 2) & 0b11).try_into()?;
         let sound_size: SoundSize = ((first_byte >> 1) & 0b1).into();
         let sound_type: SoundType = (first_byte & 0b1).into();

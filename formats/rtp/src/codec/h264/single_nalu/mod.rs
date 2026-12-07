@@ -1,13 +1,11 @@
-use std::io::{self};
-
 use codec_h264::{nalu::NalUnit, nalu_header::NaluHeader};
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket, reader::ReadRemainingFrom, writer::WriteTo,
-};
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
 
 use super::errors::RtpH264Error;
 
 // @see: RFC 6184 5.6. Single NAL Unit Packet
+/// ```text
 ///  0                    1                  2                   3
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -19,28 +17,39 @@ use super::errors::RtpH264Error;
 /// |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-
+/// ```
 #[derive(Debug)]
 pub struct SingleNalUnit(pub NalUnit);
 
-impl<R: io::Read> ReadRemainingFrom<u8, R> for SingleNalUnit {
-    type Error = RtpH264Error;
-    fn read_remaining_from(header: u8, reader: &mut R) -> Result<Self, Self::Error> {
-        let nal_header: NaluHeader = header.try_into()?;
-        Ok(Self(NalUnit::read_remaining_from(nal_header, reader)?))
+impl SingleNalUnit {
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        self.0.encoded_len()
     }
 }
 
-impl<W: io::Write> WriteTo<W> for SingleNalUnit {
+impl WireDecodeWith<u8> for SingleNalUnit {
     type Error = RtpH264Error;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.0.write_to(writer)?;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: u8,
+    ) -> Result<Self, Self::Error> {
+        let nal_header: NaluHeader = header.try_into()?;
+        Ok(Self(NalUnit::decode_with(reader, nal_header)?))
+    }
+}
+
+impl WireEncode for SingleNalUnit {
+    type Error = RtpH264Error;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.0.encode(writer)?;
         Ok(())
     }
-}
 
-impl DynamicSizedPacket for SingleNalUnit {
-    fn get_packet_bytes_count(&self) -> usize {
-        self.0.get_packet_bytes_count()
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }

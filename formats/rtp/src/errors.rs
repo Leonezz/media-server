@@ -1,10 +1,14 @@
 use std::{io, string};
+
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum RtpError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("h264 sequence failed: {0}")]
     H264SequenceFailed(String),
     #[error("h264 packetization failed: {0}")]

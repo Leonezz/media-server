@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use moq_formats::{
     errors::{MoqFormatError, MoqFormatResult},
     primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, MoqtVersion},
-    varint::QuicVarInt,
     webtransport::{
         H3_FRAME_WEBTRANSPORT_BI_STREAM, H3Frame, H3UniStreamType, WebTransportConnectRequest,
         decode_wt_datagram, encode_wt_datagram, write_wt_bi_header, write_wt_uni_header,
@@ -12,6 +11,7 @@ use moq_formats::{
 use quinn_proto::{Dir, StreamId};
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use wire_codec::{ByteReader, ByteWriter};
 
 /// Strongly-typed underlying transport mode negotiated via TLS ALPN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -173,9 +173,10 @@ impl UnderlayFramingEngine {
                     )
                 })?;
                 let mut buf = BytesMut::with_capacity(8);
+                let mut writer = ByteWriter::new(&mut buf);
                 match dir {
-                    Dir::Bi => write_wt_bi_header(sid, &mut buf)?,
-                    Dir::Uni => write_wt_uni_header(sid, &mut buf)?,
+                    Dir::Bi => write_wt_bi_header(sid, &mut writer)?,
+                    Dir::Uni => write_wt_uni_header(sid, &mut writer)?,
                 }
                 Ok(Some(buf.freeze()))
             }
@@ -291,15 +292,15 @@ impl UnderlayFramingEngine {
         let buf = self.pending_uni.entry(stream_id).or_default();
         buf.extend_from_slice(data);
 
-        let mut peek = buf.as_ref();
-        let start_len = peek.len();
-        let Some(stype_vi) = QuicVarInt::try_read_buf(&mut peek) else {
+        let mut peek = ByteReader::from_slice(&buf[..]);
+        let start_len = peek.remaining();
+        let Some(stype) = peek.try_read_quic_varint() else {
             return;
         };
 
-        match H3UniStreamType::from_wire(stype_vi.0) {
+        match H3UniStreamType::from_wire(stype) {
             H3UniStreamType::Control => {
-                let consumed = start_len - peek.len();
+                let consumed = start_len - peek.remaining();
                 let mut rest = self.pending_uni.remove(&stream_id).unwrap();
                 rest.advance(consumed);
                 if self.peer_h3_control_stream.is_some() {
@@ -334,17 +335,17 @@ impl UnderlayFramingEngine {
                 });
             }
             H3UniStreamType::WebTransport => {
-                let Some(sid_vi) = QuicVarInt::try_read_buf(&mut peek) else {
+                let Some(sid) = peek.try_read_quic_varint() else {
                     return; // Wait for full session_id varint
                 };
                 // Keep buffered if Extended CONNECT hasn't arrived on stream 0 yet (out-of-order QUIC packets)
                 let Some(expected_sid) = self.wt_session_id else {
                     return;
                 };
-                let consumed = start_len - peek.len();
+                let consumed = start_len - peek.remaining();
                 let mut rest = self.pending_uni.remove(&stream_id).unwrap();
                 rest.advance(consumed);
-                if sid_vi.0 != expected_sid {
+                if sid != expected_sid {
                     return;
                 }
                 if !fin {
@@ -391,23 +392,23 @@ impl UnderlayFramingEngine {
         let buf = self.pending_bi.entry(stream_id).or_default();
         buf.extend_from_slice(data);
 
-        let mut peek = buf.as_ref();
-        let start_len = peek.len();
-        let Some(first_vi) = QuicVarInt::try_read_buf(&mut peek) else {
+        let mut peek = ByteReader::from_slice(&buf[..]);
+        let start_len = peek.remaining();
+        let Some(first) = peek.try_read_quic_varint() else {
             return;
         };
 
-        if first_vi.0 == H3_FRAME_WEBTRANSPORT_BI_STREAM {
-            let Some(sid_vi) = QuicVarInt::try_read_buf(&mut peek) else {
+        if first == H3_FRAME_WEBTRANSPORT_BI_STREAM {
+            let Some(sid) = peek.try_read_quic_varint() else {
                 return;
             };
             let Some(expected_sid) = self.wt_session_id else {
                 return;
             };
-            let consumed = start_len - peek.len();
+            let consumed = start_len - peek.remaining();
             let mut rest = self.pending_bi.remove(&stream_id).unwrap();
             rest.advance(consumed);
-            if sid_vi.0 != expected_sid {
+            if sid != expected_sid {
                 return;
             }
             if !fin {

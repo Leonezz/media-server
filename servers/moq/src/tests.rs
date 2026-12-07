@@ -29,6 +29,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use tokio_util::bytes::{Bytes, BytesMut};
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::{
     cert::build_quic_server_config,
@@ -132,11 +133,10 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     // 2. Odd client RequestId triggers InvalidRequestId
     let mut engine2 = MoqtSessionEngine::new(t0, MoqtVersion::Draft23, None, Default::default());
     let ctrl_sid = StreamId::new(Side::Client, Dir::Bi, 0);
-    let mut setup_bytes = BytesMut::new();
-    ControlStreamMessage::Setup(SetupMessage {
+    let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
         options: vec![SetupOption::Path("/moq/live/cam".into())],
     })
-    .encode(&mut setup_bytes)
+    .encode_to_bytes()
     .unwrap();
     engine2.handle_bi_stream_data(ctrl_sid, &setup_bytes, false);
     let p_setup = engine2.poll();
@@ -148,13 +148,12 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     );
 
     let bad_req_sid = StreamId::new(Side::Client, Dir::Bi, 1);
-    let mut bad_sub = BytesMut::new();
-    RequestStreamMessage::Subscribe(SubscribeRequest {
+    let bad_sub = RequestStreamMessage::Subscribe(SubscribeRequest {
         request_id: RequestId(1), // Illegal odd RequestId from client!
         track: FullTrackName::new(TrackNamespace::from_yams_stream("live", "cam"), "video"),
         parameters: vec![],
     })
-    .encode(&mut bad_sub)
+    .encode_to_bytes()
     .unwrap();
     engine2.handle_bi_stream_data(bad_req_sid, &bad_sub, false);
     let p_bad = engine2.poll();
@@ -172,9 +171,8 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     let _ = engine3.poll();
 
     let pub_sid_a = StreamId::new(Side::Client, Dir::Bi, 1);
-    let mut pub_a = BytesMut::new();
     let ns = TrackNamespace::from_yams_stream("live", "cam");
-    RequestStreamMessage::Publish(PublishRequest {
+    let pub_a = RequestStreamMessage::Publish(PublishRequest {
         request_id: RequestId(0),
         track: FullTrackName::new(ns.clone(), "video"),
         track_alias: TrackAlias(9),
@@ -183,7 +181,7 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
         forward: true,
         parameters: vec![],
     })
-    .encode(&mut pub_a)
+    .encode_to_bytes()
     .unwrap();
     engine3.handle_bi_stream_data(pub_sid_a, &pub_a, false);
     let _ = engine3.poll();
@@ -458,14 +456,13 @@ fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
             while let Some(cev) = client_conn.poll() {
                 if matches!(cev, quinn_proto::Event::Connected) && !client_sent_setup {
                     client_sent_setup = true;
-                    let mut setup_msg = BytesMut::new();
-                    ControlStreamMessage::Setup(SetupMessage {
+                    let setup_msg = ControlStreamMessage::Setup(SetupMessage {
                         options: vec![
                             SetupOption::Path("/moq/live/demo".into()),
                             SetupOption::MoqtImplementation("test-client".into()),
                         ],
                     })
-                    .encode(&mut setup_msg)
+                    .encode_to_bytes()
                     .unwrap();
 
                     if alpn == ALPN_MOQT {
@@ -480,8 +477,7 @@ fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
                             .unwrap();
 
                         let connect_bi = client_conn.streams().open(Dir::Bi).unwrap();
-                        let mut h3_req = BytesMut::new();
-                        H3Frame::Headers(vec![
+                        let h3_req = H3Frame::Headers(vec![
                             HeaderField::new(":method", "CONNECT"),
                             HeaderField::new(":protocol", "webtransport"),
                             HeaderField::new(":scheme", "https"),
@@ -489,13 +485,17 @@ fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
                             HeaderField::new(":path", "/moq/live/demo"),
                             HeaderField::new("wt-available-protocols", "\"moqt-23\""),
                         ])
-                        .encode(&mut h3_req)
+                        .encode_to_bytes()
                         .unwrap();
                         client_conn.send_stream(connect_bi).write(&h3_req).unwrap();
 
                         let wt_ctrl_bi = client_conn.streams().open(Dir::Bi).unwrap();
                         let mut wt_payload = BytesMut::new();
-                        write_wt_bi_header(u64::from(connect_bi), &mut wt_payload).unwrap();
+                        write_wt_bi_header(
+                            u64::from(connect_bi),
+                            &mut ByteWriter::new(&mut wt_payload),
+                        )
+                        .unwrap();
                         wt_payload.extend_from_slice(&setup_msg);
                         client_conn
                             .send_stream(wt_ctrl_bi)

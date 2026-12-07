@@ -1,7 +1,3 @@
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedBitsPacket, fixed_packet::FixedBitwisePacket,
-};
-
 use crate::errors::AACCodecError;
 pub mod reader;
 pub mod writer;
@@ -13,13 +9,6 @@ pub struct HvxcSpecificConfig {
     // if is_base_layer {
     pub config: Option<HVXCConfig>,
     // }
-}
-
-impl DynamicSizedBitsPacket for HvxcSpecificConfig {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // isBaseLayer
-        self.config.as_ref().map_or(0, |_| HVXCConfig::bits_count())
-    }
 }
 
 /// @see: Table 2.2 — HVXCvarMode
@@ -91,12 +80,4 @@ pub struct HVXCConfig {
                                       // if extension_flag {
                                       //   < to be defined in MPEG-4 Version 2 >
                                       // }
-}
-
-impl FixedBitwisePacket for HVXCConfig {
-    fn bits_count() -> usize {
-        1 + // HVXCvarMode
-        2 + // HVXCrateMode
-        1 // extensionFlag
-    }
 }

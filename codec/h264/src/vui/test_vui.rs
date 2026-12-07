@@ -1,13 +1,10 @@
 #[cfg(test)]
 mod test {
-    use utils::traits::{reader::BitwiseReadFrom, writer::BitwiseWriteTo};
+    use wire_codec::{BitDecode, BitEncode, BitWrite, MsbBitWriter, RbspBitReader};
 
-    use crate::{
-        rbsp::{rbsp_extract, rbsp_to_sodb},
-        vui::{
-            AspectRatioInfo, BitstreamRestriction, ColourDescription, TimingInfo, VideoSignalType,
-            VuiParameters,
-        },
+    use crate::vui::{
+        AspectRatioInfo, BitstreamRestriction, ColourDescription, TimingInfo, VideoSignalType,
+        VuiParameters,
     };
 
     #[test]
@@ -57,12 +54,14 @@ mod test {
             low_delay_hrd_flag: None,
         };
 
-        let mut bytes = Vec::new();
-        let mut writer = bitstream_io::BitWriter::endian(&mut bytes, bitstream_io::BigEndian);
-        vui.write_to(&mut writer).unwrap();
-        let bytes = rbsp_extract(&rbsp_to_sodb(&bytes));
-        let mut reader = bitstream_io::BitReader::endian(&bytes[..], bitstream_io::BigEndian);
-        let vui_parsed = VuiParameters::read_from(&mut reader).unwrap();
+        let mut writer = MsbBitWriter::new();
+        vui.encode_bits(&mut writer).unwrap();
+        writer.write_rbsp_trailing_bits();
+        let ebsp = writer.into_ebsp_bytes();
+
+        let mut reader = RbspBitReader::new(&ebsp);
+        let vui_parsed = VuiParameters::decode_bits(&mut reader).unwrap();
+        assert!(!reader.more_rbsp_data());
         assert_eq!(
             vui_parsed.timing_info.as_ref().unwrap().num_units_in_tick,
             1

@@ -1,16 +1,9 @@
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use std::io;
-use tokio_util::bytes::Bytes;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    fixed_packet::FixedPacket,
-    reader::{ReadFrom, ReadRemainingFrom},
-    writer::WriteTo,
-};
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
 
 use crate::{
     errors::{RtpError, RtpResult},
-    util::padding::{rtp_get_padding_size, rtp_make_padding_bytes, rtp_need_padding},
+    util::padding::{rtp_need_padding, rtp_write_padding},
 };
 
 use super::{
@@ -26,35 +19,36 @@ pub struct RtcpReceiverReport {
     pub profile_specific_extension: Option<Bytes>,
 }
 
-impl DynamicSizedPacket for RtcpReceiverReport {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw_size = self.get_packet_bytes_count_without_padding();
-        raw_size + rtp_get_padding_size(raw_size)
-    }
-}
-
 impl RtcpPacketSizeTrait for RtcpReceiverReport {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        RtcpCommonHeader::bytes_count() // header
-            + 4 // sender ssrc
-            + self.report_blocks.len() * ReportBlock::bytes_count() // report blocks
-            + self.profile_specific_extension.as_ref().map_or_else(|| 0, |extension| extension.len()) // extension
+    fn raw_encoded_len(&self) -> usize {
+        RtcpCommonHeader::LEN
+            + 4
+            + self.report_blocks.len() * ReportBlock::LEN
+            + self
+                .profile_specific_extension
+                .as_ref()
+                .map_or(0, |extension| extension.len())
     }
+
     fn get_header(&self) -> RtcpCommonHeader {
-        let raw_size = self.get_packet_bytes_count_without_padding();
+        let raw_size = self.raw_encoded_len();
         RtcpCommonHeader {
             version: 2,
             padding: rtp_need_padding(raw_size),
             count: self.report_blocks.len() as u8,
             payload_type: RtcpPayloadType::ReceiverReport,
-            length: (self.get_packet_bytes_count() / 4 - 1) as u16,
+            length: (self.encoded_len() / 4 - 1) as u16,
         }
     }
 }
 
-impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpReceiverReport {
+impl WireDecodeWith<RtcpCommonHeader> for RtcpReceiverReport {
     type Error = RtpError;
-    fn read_remaining_from(header: RtcpCommonHeader, reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::ReceiverReport {
             return Err(RtpError::WrongPayloadType(format!(
                 "expect receiver report payload type but got {:?} instead",
@@ -62,17 +56,14 @@ impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpReceiverReport 
             )));
         }
 
-        let sender_ssrc = reader.read_u32::<BigEndian>()?;
+        let sender_ssrc = reader.read_u32_be()?;
         let mut report_blocks = Vec::with_capacity(header.count as usize);
         for _ in 0..header.count {
-            report_blocks.push(ReportBlock::read_from(reader)?);
+            report_blocks.push(ReportBlock::decode(reader)?);
         }
 
-        let mut buffer = Vec::new();
-        reader.read_to_end(&mut buffer)?;
-
-        let profile_specific_extension = if !buffer.is_empty() {
-            Some(Bytes::from(buffer))
+        let profile_specific_extension = if reader.has_remaining() {
+            Some(reader.read_remaining_bytes())
         } else {
             None
         };
@@ -86,26 +77,26 @@ impl<R: io::Read> ReadRemainingFrom<RtcpCommonHeader, R> for RtcpReceiverReport 
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtcpReceiverReport {
+impl WireEncode for RtcpReceiverReport {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let raw_size = self.get_packet_bytes_count_without_padding();
-        self.get_header().write_to(writer)?;
-        writer.write_u32::<BigEndian>(self.sender_ssrc)?;
 
-        self.report_blocks
-            .iter()
-            .try_for_each(|block| block.write_to(writer))?;
-
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let raw_size = self.raw_encoded_len();
+        self.get_header().encode(writer)?;
+        writer.write_u32_be(self.sender_ssrc);
+        for block in &self.report_blocks {
+            block.encode(writer)?;
+        }
         if let Some(buffer) = &self.profile_specific_extension {
-            writer.write_all(buffer)?;
+            writer.write_slice(buffer);
         }
-
-        if let Some(padding) = rtp_make_padding_bytes(raw_size) {
-            writer.write_all(&padding)?;
-        }
-
+        rtp_write_padding(writer, raw_size);
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }
 
@@ -122,6 +113,7 @@ impl RtcpReceiverReportBuilder {
     pub fn new() -> Self {
         Default::default()
     }
+
     pub fn ssrc(mut self, ssrc: u32) -> Self {
         self.0.sender_ssrc = ssrc;
         self

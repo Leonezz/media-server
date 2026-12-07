@@ -1,15 +1,15 @@
-use bitstream_io::BitRead;
-use utils::traits::reader::BitwiseReadFrom;
+use wire_codec::{BitDecode, BitRead};
 
 use crate::errors::AACCodecError;
 
 use super::TTSSequence;
 
-impl<R: BitRead> BitwiseReadFrom<R> for TTSSequence {
+impl BitDecode for TTSSequence {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let tts_sequence_id = reader.read::<5, u8>()?;
-        let language_code = reader.read::<18, u32>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let tts_sequence_id = reader.read_u8(5)?;
+        let language_code = reader.read_u32(18)?;
         let gender_enable = reader.read_bit()?;
         let age_enable = reader.read_bit()?;
         let speech_rate_enable = reader.read_bit()?;

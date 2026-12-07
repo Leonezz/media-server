@@ -1,18 +1,20 @@
-use bitstream_io::BitRead;
-use utils::traits::reader::BitwiseReadFrom;
+use wire_codec::{BitDecode, BitRead};
 
 use crate::errors::AACCodecError;
 
 use super::{HVXCConfig, HvxcSpecificConfig};
 
-impl<R: BitRead> BitwiseReadFrom<R> for HVXCConfig {
+impl BitDecode for HVXCConfig {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let hvxc_var_mode = reader.read_bit()?.into();
-        let hvxc_rate_mode = reader.read::<2, u8>()?;
+        let hvxc_rate_mode = reader.read_u8(2)?;
         let extension_flag = reader.read_bit()?;
         if extension_flag {
-            panic!("the spec says TO BE defined in MPEG-4 Version 2");
+            return Err(AACCodecError::InvalidSyntax(
+                "HVXCConfig extensionFlag == true is TBD in MPEG-4 Version 2",
+            ));
         }
         Ok(Self {
             hvxc_var_mode,
@@ -22,12 +24,13 @@ impl<R: BitRead> BitwiseReadFrom<R> for HVXCConfig {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for HvxcSpecificConfig {
+impl BitDecode for HvxcSpecificConfig {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let is_base_layer = reader.read_bit()?;
         let config = if is_base_layer {
-            Some(HVXCConfig::read_from(reader)?)
+            Some(HVXCConfig::decode_bits(reader)?)
         } else {
             None
         };

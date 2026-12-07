@@ -1,6 +1,4 @@
-use bitstream_io::BitRead;
-use codec_bitstream::reader::BitstreamReader;
-use utils::traits::reader::BitwiseReadFrom;
+use wire_codec::{BitDecode, BitRead};
 
 use crate::{
     errors::AACCodecError,
@@ -9,10 +7,11 @@ use crate::{
 
 use super::{ChannelElement, MatrixMixdownIdx, ObjectType, ProgramConfigElement, ValidCCElement};
 
-impl<R: BitRead> BitwiseReadFrom<R> for MatrixMixdownIdx {
+impl BitDecode for MatrixMixdownIdx {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let matrix_mixdown_idx = reader.read::<2, u8>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let matrix_mixdown_idx = reader.read_u8(2)?;
         let pseudo_surround_enable = reader.read_bit()?;
         Ok(Self {
             matrix_mixdown_idx,
@@ -21,20 +20,22 @@ impl<R: BitRead> BitwiseReadFrom<R> for MatrixMixdownIdx {
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for ChannelElement {
+impl BitDecode for ChannelElement {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let is_cpe = reader.read_bit()?;
-        let tag_select = reader.read::<4, u8>()?;
+        let tag_select = reader.read_u8(4)?;
         Ok(Self { is_cpe, tag_select })
     }
 }
 
-impl<R: BitRead> BitwiseReadFrom<R> for ValidCCElement {
+impl BitDecode for ValidCCElement {
     type Error = AACCodecError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
         let is_ind_sw = reader.read_bit()?;
-        let tag_select = reader.read::<4, u8>()?;
+        let tag_select = reader.read_u8(4)?;
         Ok(Self {
             is_ind_sw,
             tag_select,
@@ -42,70 +43,69 @@ impl<R: BitRead> BitwiseReadFrom<R> for ValidCCElement {
     }
 }
 
-impl<'a> BitwiseReadFrom<BitstreamReader<'a>> for ProgramConfigElement {
+impl BitDecode for ProgramConfigElement {
     type Error = AACCodecError;
-    fn read_from(reader: &mut BitstreamReader<'a>) -> Result<Self, Self::Error> {
-        let element_instance_tag = reader.read::<4, u8>()?;
-        let object_type: ObjectType = reader.read::<2, u8>()?.try_into()?;
-        let sampling_frequency_index: SamplingFrequencyIndex =
-            reader.read::<4, u8>()?.try_into()?;
-        let num_front_channel_elements = reader.read::<4, u8>()?;
-        let num_side_channel_elements = reader.read::<4, u8>()?;
-        let num_back_channel_elements = reader.read::<4, u8>()?;
-        let num_lfe_channel_elements = reader.read::<2, u8>()?;
-        let num_assoc_data_elements = reader.read::<3, u8>()?;
-        let num_valid_cc_elements = reader.read::<4, u8>()?;
+
+    fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
+        let element_instance_tag = reader.read_u8(4)?;
+        let object_type: ObjectType = reader.read_u8(2)?.try_into()?;
+        let sampling_frequency_index: SamplingFrequencyIndex = reader.read_u8(4)?.try_into()?;
+        let num_front_channel_elements = reader.read_u8(4)?;
+        let num_side_channel_elements = reader.read_u8(4)?;
+        let num_back_channel_elements = reader.read_u8(4)?;
+        let num_lfe_channel_elements = reader.read_u8(2)?;
+        let num_assoc_data_elements = reader.read_u8(3)?;
+        let num_valid_cc_elements = reader.read_u8(4)?;
         let mono_mixdown_present = reader.read_bit()?;
         let mono_mixdown_element_number = if mono_mixdown_present {
-            Some(reader.read::<4, u8>()?)
+            Some(reader.read_u8(4)?)
         } else {
             None
         };
         let stereo_mixdown_present = reader.read_bit()?;
         let stereo_mixdown_element_number = if stereo_mixdown_present {
-            Some(reader.read::<4, u8>()?)
+            Some(reader.read_u8(4)?)
         } else {
             None
         };
         let matrix_mixdown_idx_present = reader.read_bit()?;
         let matrix_mix_down_idx = if matrix_mixdown_idx_present {
-            Some(MatrixMixdownIdx::read_from(reader)?)
+            Some(MatrixMixdownIdx::decode_bits(reader)?)
         } else {
             None
         };
-        let mut read_channel_elements = |len: u8| -> Result<Vec<ChannelElement>, Self::Error> {
-            let mut elements = vec![];
-            for _ in 0..len {
-                elements.push(ChannelElement::read_from(reader)?);
-            }
-            Ok(elements)
-        };
-        let front_channel_elements = read_channel_elements(num_front_channel_elements)?;
-        let side_channel_elements = read_channel_elements(num_side_channel_elements)?;
-        let back_channel_elements = read_channel_elements(num_back_channel_elements)?;
-        let read_u8_array = |len: u8,
-                             bit_width: u32,
-                             reader: &mut BitstreamReader<'a>|
-         -> Result<Vec<u8>, Self::Error> {
-            let mut select = vec![];
-            for _ in 0..len {
-                select.push(reader.read_var(bit_width)?);
-            }
-            Ok(select)
-        };
-        let lfe_element_tag_select = read_u8_array(num_lfe_channel_elements, 4, reader)?;
-        let assoc_data_element_tag_select = read_u8_array(num_assoc_data_elements, 4, reader)?;
-        let mut read_valid_cc_elements = |len: u8| -> Result<Vec<ValidCCElement>, Self::Error> {
-            let mut elements = vec![];
-            for _ in 0..len {
-                elements.push(ValidCCElement::read_from(reader)?);
-            }
-            Ok(elements)
-        };
-        let valid_cc_elements = read_valid_cc_elements(num_valid_cc_elements)?;
+
+        let mut front_channel_elements = Vec::with_capacity(num_front_channel_elements as usize);
+        for _ in 0..num_front_channel_elements {
+            front_channel_elements.push(ChannelElement::decode_bits(reader)?);
+        }
+        let mut side_channel_elements = Vec::with_capacity(num_side_channel_elements as usize);
+        for _ in 0..num_side_channel_elements {
+            side_channel_elements.push(ChannelElement::decode_bits(reader)?);
+        }
+        let mut back_channel_elements = Vec::with_capacity(num_back_channel_elements as usize);
+        for _ in 0..num_back_channel_elements {
+            back_channel_elements.push(ChannelElement::decode_bits(reader)?);
+        }
+
+        let mut lfe_element_tag_select = Vec::with_capacity(num_lfe_channel_elements as usize);
+        for _ in 0..num_lfe_channel_elements {
+            lfe_element_tag_select.push(reader.read_u8(4)?);
+        }
+        let mut assoc_data_element_tag_select =
+            Vec::with_capacity(num_assoc_data_elements as usize);
+        for _ in 0..num_assoc_data_elements {
+            assoc_data_element_tag_select.push(reader.read_u8(4)?);
+        }
+
+        let mut valid_cc_elements = Vec::with_capacity(num_valid_cc_elements as usize);
+        for _ in 0..num_valid_cc_elements {
+            valid_cc_elements.push(ValidCCElement::decode_bits(reader)?);
+        }
+
         reader.byte_align();
-        let comment_field_bytes = reader.read::<8, u8>()?;
-        let comment_field_data = read_u8_array(comment_field_bytes, 8, reader)?;
+        let comment_field_bytes = reader.read_u8(8)?;
+        let comment_field_data = reader.read_bytes_vec(comment_field_bytes as usize)?;
         Ok(Self {
             element_instance_tag,
             object_type,

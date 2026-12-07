@@ -1,34 +1,20 @@
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
-
-use crate::codec::mpeg4_generic::{
-    access_unit::packet_size::AccessUnitSectionBytesCountWrapper,
-    au_header::packet_size::AuHeaderSectionBytesCountWrapper,
-    auxiliary::packet_size::AuxiliaryDataBytesCountWrapper, parameters::rfc3640::RtpMpeg4Fmtp,
-};
+use crate::codec::mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp;
 
 use super::RtpMpeg4GenericPacket;
 
-pub struct RtpMpeg4GenericPacketBytesCountWrapper<'a>(
-    pub &'a RtpMpeg4GenericPacket,
-    pub &'a RtpMpeg4Fmtp,
-);
-
-impl<'a> DynamicSizedPacket for RtpMpeg4GenericPacketBytesCountWrapper<'a> {
-    fn get_packet_bytes_count(&self) -> usize {
-        self.0.header.get_packet_bytes_count()
+impl RtpMpeg4GenericPacket {
+    pub fn payload_encoded_len(&self, param: &RtpMpeg4Fmtp) -> usize {
+        self.au_header_section
+            .as_ref()
+            .map_or(0, |h| h.encoded_len(param))
             + self
-                .0
-                .au_header_section
-                .as_ref()
-                .map(|h| AuHeaderSectionBytesCountWrapper(h, self.1).get_packet_bytes_count())
-                .unwrap_or(0)
-            + self
-                .0
                 .auxiliary_data_section
                 .as_ref()
-                .map(|a| AuxiliaryDataBytesCountWrapper(a, self.1).get_packet_bytes_count())
-                .unwrap_or(0)
-            + AccessUnitSectionBytesCountWrapper(&self.0.au_section, self.1)
-                .get_packet_bytes_count()
+                .map_or(0, |a| a.encoded_len(param))
+            + self.au_section.encoded_len()
+    }
+
+    pub fn encoded_len(&self, param: &RtpMpeg4Fmtp) -> usize {
+        self.header.encoded_len() + self.payload_encoded_len(param)
     }
 }

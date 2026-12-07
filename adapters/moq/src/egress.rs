@@ -1,9 +1,6 @@
-use std::{collections::VecDeque, io, num::NonZeroU64};
+use std::{collections::VecDeque, num::NonZeroU64};
 
-use codec_common::{
-    audio::AudioConfig,
-    video::{VideoConfig, writer::VideoFrameUnitAvccWriter},
-};
+use codec_common::{audio::AudioConfig, video::VideoConfig};
 use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument},
@@ -11,7 +8,7 @@ use moq_formats::{
 };
 use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::Bytes;
-use utils::traits::writer::WriteTo;
+use wire_codec::{NaluPackaging, WireEncodeWith};
 
 use crate::{
     codec_bridge::{build_audio_msf_track, build_video_msf_track},
@@ -269,14 +266,8 @@ impl MoqEgressEngine {
                 let obj_id = self.video_next_obj;
                 self.video_next_obj = obj_id.next();
 
-                let raw_cap_hint = match payload {
-                    codec_common::video::VideoFrameUnit::H264 { nal_units } => nal_units
-                        .iter()
-                        .fold(0usize, |acc, u| acc + u.body.len() + 8),
-                };
-                let mut avcc_bytes = Vec::with_capacity(raw_cap_hint);
-                let mut writer = io::Cursor::new(&mut avcc_bytes);
-                VideoFrameUnitAvccWriter(payload, 4).write_to(&mut writer)?;
+                let avcc_bytes =
+                    payload.encode_with_to_bytes(NaluPackaging::LengthPrefixed { len_bytes: 4 })?;
 
                 let pts_us = frame_info.timestamp.pts() / 1_000;
                 let mut props = Vec::with_capacity(4);
@@ -308,7 +299,7 @@ impl MoqEgressEngine {
                     object_id: obj_id,
                     publisher_priority: prio,
                     properties: props,
-                    payload: Bytes::from(avcc_bytes),
+                    payload: avcc_bytes,
                     is_keyframe: is_key,
                 };
                 push_to_group_cache(&mut self.video_cache, self.max_cached_groups, &obj);

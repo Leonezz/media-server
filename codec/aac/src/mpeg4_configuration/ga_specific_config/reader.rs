@@ -1,6 +1,4 @@
-use bitstream_io::BitRead;
-use codec_bitstream::reader::BitstreamReader;
-use utils::traits::reader::{BitwiseReadFrom, BitwiseReadReaminingFrom};
+use wire_codec::{BitDecode, BitDecodeWith, BitRead};
 
 use crate::{
     errors::AACCodecError,
@@ -14,17 +12,15 @@ use crate::{
 
 use super::{GAExtension, GASpecificConfig};
 
-impl<R: BitRead> BitwiseReadReaminingFrom<AudioObjectType, R> for GAExtension {
+impl BitDecodeWith<AudioObjectType> for GAExtension {
     type Error = AACCodecError;
-    fn read_remaining_from(
-        audio_object_type: AudioObjectType,
+
+    fn decode_bits_with<R: BitRead + ?Sized>(
         reader: &mut R,
+        audio_object_type: AudioObjectType,
     ) -> Result<Self, Self::Error> {
         let (num_of_sub_frame, layer_length) = if audio_object_type == AudioObjectType::ERBSAC {
-            (
-                Some(reader.read::<5, u8>()?),
-                Some(reader.read::<11, u16>()?),
-            )
+            (Some(reader.read_u8(5)?), Some(reader.read_u16(11)?))
         } else {
             (None, None)
         };
@@ -45,7 +41,9 @@ impl<R: BitRead> BitwiseReadReaminingFrom<AudioObjectType, R> for GAExtension {
         };
         let extension_flag3 = reader.read_bit()?;
         if extension_flag3 {
-            panic!("the spec says TBD here");
+            return Err(AACCodecError::InvalidSyntax(
+                "GASpecificConfig extensionFlag3 == true is TBD in ISO/IEC 14496-3",
+            ));
         }
         Ok(Self {
             num_of_sub_frame,
@@ -58,38 +56,36 @@ impl<R: BitRead> BitwiseReadReaminingFrom<AudioObjectType, R> for GAExtension {
     }
 }
 
-impl<'a>
-    BitwiseReadReaminingFrom<(AudioObjectType, u8, SamplingFrequencyIndex), BitstreamReader<'a>>
-    for GASpecificConfig
-{
+impl BitDecodeWith<(AudioObjectType, u8, SamplingFrequencyIndex)> for GASpecificConfig {
     type Error = AACCodecError;
-    fn read_remaining_from(
+
+    fn decode_bits_with<R: BitRead + ?Sized>(
+        reader: &mut R,
         header: (AudioObjectType, u8, SamplingFrequencyIndex),
-        reader: &mut BitstreamReader<'a>,
     ) -> Result<Self, Self::Error> {
         let (audio_object_type, channel_configuration, _sampling_frequency_index) = header;
         let frame_length_flag = reader.read_bit()?;
         let depends_on_core_coder = reader.read_bit()?;
         let core_coder_delay = if depends_on_core_coder {
-            Some(reader.read::<14, u16>()?)
+            Some(reader.read_u16(14)?)
         } else {
             None
         };
         let extension_flag = reader.read_bit()?;
         let program_config_element = if channel_configuration == 0 {
-            Some(ProgramConfigElement::read_from(reader)?)
+            Some(ProgramConfigElement::decode_bits(reader)?)
         } else {
             None
         };
         let layer_nr = if audio_object_type == AudioObjectType::AACScalable
             || audio_object_type == AudioObjectType::ERAACScalable
         {
-            Some(reader.read::<3, u8>()?)
+            Some(reader.read_u8(3)?)
         } else {
             None
         };
         let extension = if extension_flag {
-            Some(GAExtension::read_remaining_from(audio_object_type, reader)?)
+            Some(GAExtension::decode_bits_with(reader, audio_object_type)?)
         } else {
             None
         };

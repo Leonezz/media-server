@@ -1,47 +1,45 @@
+use tokio_util::bytes::Buf;
+use wire_codec::{ByteReader, WireDecodeWith};
+
 use crate::{
     chunk::{ChunkMessageCommonHeader, errors::ChunkMessageError},
     commands,
 };
 
 use super::{RtmpMessageType, RtmpUserMessageBody};
-use num::ToPrimitive;
-use std::io::{self, Cursor, Read};
 
-use utils::traits::reader::ReadRemainingFrom;
-
-impl<R: io::Read> ReadRemainingFrom<(amf_formats::Version, bool, &ChunkMessageCommonHeader), R>
+impl WireDecodeWith<(amf_formats::Version, bool, &ChunkMessageCommonHeader)>
     for RtmpUserMessageBody
 {
     type Error = ChunkMessageError;
-    fn read_remaining_from(
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
         header: (amf_formats::Version, bool, &ChunkMessageCommonHeader),
-        reader: &mut R,
     ) -> Result<Self, Self::Error> {
         let (version, c2s, header) = header;
-        let mut payload = vec![0; header.message_length.to_usize().unwrap()];
-        reader.read_exact(&mut payload)?;
-        let mut payload_reader = Cursor::new(&payload);
+        let mut payload_reader = reader.split_sub_reader(header.message_length as usize)?;
 
         let message = match header.message_type_id.try_into()? {
             RtmpMessageType::AMF0Data | RtmpMessageType::AMF3Data => {
                 RtmpUserMessageBody::MetaData {
-                    payload: payload.into(),
+                    payload: payload_reader.read_remaining_bytes(),
                 }
             }
             RtmpMessageType::Audio => RtmpUserMessageBody::Audio {
-                payload: payload.into(),
+                payload: payload_reader.read_remaining_bytes(),
             },
             RtmpMessageType::Video => RtmpUserMessageBody::Video {
-                payload: payload.into(),
+                payload: payload_reader.read_remaining_bytes(),
             },
             RtmpMessageType::Aggregate => RtmpUserMessageBody::Aggregate {
-                payload: payload.into(),
+                payload: payload_reader.read_remaining_bytes(),
             },
             RtmpMessageType::AMF0Command | RtmpMessageType::AMF3Command => {
                 if c2s {
-                    RtmpUserMessageBody::C2SCommand(commands::RtmpC2SCommands::read_remaining_from(
+                    RtmpUserMessageBody::C2SCommand(commands::RtmpC2SCommands::decode_with(
+                        &mut payload_reader,
                         version,
-                        payload_reader.by_ref(),
                     )?)
                 } else {
                     todo!()

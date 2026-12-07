@@ -1,14 +1,13 @@
-use byteorder::WriteBytesExt;
-use std::io;
-use utils::traits::writer::WriteTo;
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::errors::FLVError;
 
 use super::{LegacyAudioTagHeader, SoundFormat, SoundRate, SoundSize, SoundType};
 
-impl<W: io::Write> WriteTo<W> for LegacyAudioTagHeader {
+impl WireEncode for LegacyAudioTagHeader {
     type Error = FLVError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let mut byte: u8 = 0;
         byte |= <SoundFormat as Into<u8>>::into(self.sound_format);
         byte <<= 2;
@@ -24,10 +23,14 @@ impl<W: io::Write> WriteTo<W> for LegacyAudioTagHeader {
             ));
         }
 
-        writer.write_u8(byte)?;
+        writer.write_u8(byte);
         if let Some(packet_type) = self.aac_packet_type {
-            writer.write_u8(packet_type.into())?;
+            writer.write_u8(packet_type.into());
         }
         Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
     }
 }

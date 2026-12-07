@@ -1901,12 +1901,8 @@ async fn test_whip_whep_rfc4588_rtx_bidirectional_loss_recovery_e2e() {
             feedback::{NackEntry, RtcpFeedbackPacket, RtcpNackPacket},
         },
     };
-    use std::io::Cursor;
     use tokio_util::bytes::Bytes;
-    use utils::traits::{
-        reader::{ReadFrom, TryReadFrom},
-        writer::WriteTo,
-    };
+    use wire_codec::{WireDecode, WireEncode};
 
     let (hub, _layer) = ObservabilityHub::with_defaults();
     let mut stream_center = StreamCenter::with_observability(hub.clone());
@@ -2067,8 +2063,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             ])
             .unwrap(),
         );
-        let mut raw_probe = Vec::new();
-        probe_hdr.write_to(&mut raw_probe).unwrap();
+        let mut raw_probe = probe_hdr.encode_to_vec().unwrap();
         // 16 bytes of RTP padding ending in `16` (`0x10`) -> 0 media payload bytes!
         let mut pad = [0u8; 16];
         pad[15] = 16;
@@ -2079,14 +2074,13 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
 
     // 3. Packetize a multi-fragment H.264 IDR keyframe + trailing P-frame, deliberately DROP
     //    the middle FU-A fragment of the IDR frame, wait for YAMS's RTCP NACK, and repair via RTX!
-    let sps = NalUnit::read_from(&mut Cursor::new(&[
-        0x67u8, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x47, 0xfe, 0x88,
-    ]))
-    .unwrap();
-    let pps = NalUnit::read_from(&mut Cursor::new(&[0x68u8, 0xce, 0x38, 0x80])).unwrap();
+    let sps =
+        NalUnit::decode_from_slice(&[0x67u8, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x47, 0xfe, 0x88])
+            .unwrap();
+    let pps = NalUnit::decode_from_slice(&[0x68u8, 0xce, 0x38, 0x80]).unwrap();
     let mut idr_bytes = vec![0x65u8];
     idr_bytes.extend((0..2800).map(|i| ((i * 31 + 7) & 0xFF) as u8));
-    let idr = NalUnit::read_from(&mut Cursor::new(&idr_bytes)).unwrap();
+    let idr = NalUnit::decode_from_slice(&idr_bytes).unwrap();
 
     let mut packetizer =
         RtpH264PacketPacketizer::new(1100, PacketizationMode::NonInterleaved, pub_video_ssrc);
@@ -2133,8 +2127,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             .unwrap(),
         );
         twcc_counter += 1;
-        let mut raw = Vec::new();
-        p.write_to(&mut raw).unwrap();
+        let raw = p.encode_to_bytes().unwrap();
         let protected = whip_srtp.outbound.protect_rtp(&raw).unwrap();
         whip_sock.send(&protected).await.unwrap();
     }
@@ -2152,9 +2145,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             continue;
         }
         let plain_rtcp = whip_srtp.inbound.unprotect_rtcp(raw_rtcp).unwrap();
-        let compound = RtcpCompoundPacket::try_read_from(&mut Cursor::new(&plain_rtcp))
-            .unwrap()
-            .unwrap();
+        let compound = RtcpCompoundPacket::decode_from_slice(&plain_rtcp).unwrap();
         for rp in compound.packets() {
             if let RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)) = rp {
                 assert_eq!(nack.media_ssrc, pub_video_ssrc);
@@ -2188,8 +2179,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
         .unwrap(),
     );
     twcc_counter += 1;
-    let mut raw_rtx = Vec::new();
-    rtx_repair.write_to(&mut raw_rtx).unwrap();
+    let raw_rtx = rtx_repair.encode_to_bytes().unwrap();
     whip_sock
         .send(&whip_srtp.outbound.protect_rtp(&raw_rtx).unwrap())
         .await
@@ -2198,8 +2188,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     // Send subsequent P-frames (`1..=52`) so both `TimestampGrouper` and StreamCenter's
     // pure-video `MixQueue` (`pure_av_max_frame_count`) flush the RTX-recovered IDR keyframe immediately!
     for i in 1u64..=52 {
-        let p_nal =
-            NalUnit::read_from(&mut Cursor::new(&[0x41u8, 0x9a, 0x24, 0x6c, 0x88])).unwrap();
+        let p_nal = NalUnit::decode_from_slice(&[0x41u8, 0x9a, 0x24, 0x6c, 0x88]).unwrap();
         packetizer.set_frame_timestamp(i * 20);
         packetizer
             .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
@@ -2215,8 +2204,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
                 .unwrap(),
             );
             twcc_counter += 1;
-            let mut raw = Vec::new();
-            p.write_to(&mut raw).unwrap();
+            let raw = p.encode_to_bytes().unwrap();
             whip_sock
                 .send(&whip_srtp.outbound.protect_rtp(&raw).unwrap())
                 .await
@@ -2241,9 +2229,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::try_read_from(&mut Cursor::new(&plain))
-            .unwrap()
-            .unwrap();
+        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
         assert_eq!(pkt.header.ssrc, srv_video_ssrc);
         assert_eq!(pkt.header.payload_type, 102);
         whep_primary_pkts.push(pkt);
@@ -2275,8 +2261,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
         )))
         .build()
         .unwrap();
-    let mut raw_whep_nack = Vec::new();
-    whep_nack.write_to(&mut raw_whep_nack).unwrap();
+    let raw_whep_nack = whep_nack.encode_to_bytes().unwrap();
     whep_sock
         .send(&whep_srtp.outbound.protect_rtcp(&raw_whep_nack).unwrap())
         .await
@@ -2296,9 +2281,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::try_read_from(&mut Cursor::new(&plain))
-            .unwrap()
-            .unwrap();
+        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
         if pkt.header.payload_type == 103 {
             received_rtx = Some(pkt);
             break;
@@ -2334,8 +2317,9 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
         other => panic!("expected Recovered RTX payload, got {:?}", other),
     }
 
-    // 5. Allow track sampler (`250ms` throttle) to refresh & verify `/rest/v1/sessions/:id` RTX telemetry!
-    sleep(Duration::from_millis(300)).await;
+    // 5. Allow track sampler (`250ms` throttle + `100ms` session tick = `350ms` max) to refresh
+    //    & verify `/rest/v1/sessions/:id` RTX telemetry!
+    sleep(Duration::from_millis(420)).await;
     // Trigger one tiny RTCP/tick poll or fetch session snapshots
     let (code, _, whip_snap_body) = send_http_request(
         http_port,
@@ -2601,12 +2585,8 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
         },
         rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket},
     };
-    use std::io::Cursor;
     use tokio_util::bytes::Bytes;
-    use utils::traits::{
-        reader::{ReadFrom, TryReadFrom},
-        writer::WriteTo,
-    };
+    use wire_codec::{WireDecode, WireEncode};
 
     let (hub, _obs_layer) = ObservabilityHub::new(ObservabilityConfig::default());
     let mut stream_center = StreamCenter::with_observability(hub.clone());
@@ -2728,7 +2708,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
 
     // Synthesize two distinct H.264 SPS NALUs: `1280x720` (`h`) and `320x192` (`l`)
     let template_sps_nal =
-        NalUnit::read_from(&mut Cursor::new(&[0x67u8, 0x42, 0x80, 0x1f, 0xf4, 0xf2])).unwrap();
+        NalUnit::decode_from_slice(&[0x67u8, 0x42, 0x80, 0x1f, 0xf4, 0xf2]).unwrap();
     let make_sps_nal = |w_mb: u64, h_mb: u64| {
         let mut sps = Sps::try_from(&template_sps_nal).unwrap();
         sps.pic_width_in_mbs_minus1 = w_mb - 1;
@@ -2738,7 +2718,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
     };
     let sps_h = make_sps_nal(80, 45); // 1280x720
     let sps_l = make_sps_nal(20, 12); // 320x192
-    let pps = NalUnit::read_from(&mut Cursor::new(&[0x68u8, 0xce, 0x38, 0x80])).unwrap();
+    let pps = NalUnit::decode_from_slice(&[0x68u8, 0xce, 0x38, 0x80]).unwrap();
 
     let ssrc_h: u32 = 0x1111_0001;
     let ssrc_l: u32 = 0x1111_0003;
@@ -2795,8 +2775,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
                     .unwrap(),
                 );
                 *twcc = twcc.wrapping_add(1);
-                let mut raw = Vec::new();
-                p.write_to(&mut raw).unwrap();
+                let raw = p.encode_to_bytes().unwrap();
                 let protected = srtp.outbound.protect_rtp(&raw).unwrap();
                 whip_sock.send(&protected).await.unwrap();
             }
@@ -2819,8 +2798,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
                 }])
                 .unwrap(),
             );
-            let mut raw = Vec::new();
-            hdr.write_to(&mut raw).unwrap();
+            let mut raw = hdr.encode_to_vec().unwrap();
             raw.extend_from_slice(b"SIM_OPUS");
             let protected = srtp.outbound.protect_rtp(&raw).unwrap();
             whip_sock.send(&protected).await.unwrap();
@@ -2829,7 +2807,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
     let make_nal = |hdr_byte: u8, tag: &[u8]| {
         let mut v = vec![hdr_byte];
         v.extend_from_slice(tag);
-        NalUnit::read_from(&mut Cursor::new(&v)).unwrap()
+        NalUnit::decode_from_slice(&v).unwrap()
     };
 
     // 2. Seed initial IDR + P-frame for both `h` and `l` (plus an RTX padding probe with `repaired-rtp-stream-id="l"`)
@@ -2904,8 +2882,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
             .unwrap(),
         );
         twcc_seq = twcc_seq.wrapping_add(1);
-        let mut raw_probe = Vec::new();
-        probe_hdr.write_to(&mut raw_probe).unwrap();
+        let mut raw_probe = probe_hdr.encode_to_vec().unwrap();
         let mut pad = [0u8; 16];
         pad[15] = 16;
         raw_probe.extend_from_slice(&pad);
@@ -2986,9 +2963,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::try_read_from(&mut Cursor::new(&plain))
-            .unwrap()
-            .unwrap();
+        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
         if pkt.header.payload_type == 111 {
             continue;
         }
@@ -3072,9 +3047,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
             continue;
         }
         let plain_rtcp = whip_srtp.inbound.unprotect_rtcp(raw_rtcp).unwrap();
-        let compound = RtcpCompoundPacket::try_read_from(&mut Cursor::new(&plain_rtcp))
-            .unwrap()
-            .unwrap();
+        let compound = RtcpCompoundPacket::decode_from_slice(&plain_rtcp).unwrap();
         for rp in compound.packets() {
             if let RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)) = rp {
                 pli_ssrcs.push(pli.media_ssrc);
@@ -3171,9 +3144,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::try_read_from(&mut Cursor::new(&plain))
-            .unwrap()
-            .unwrap();
+        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
         if pkt.header.payload_type == 111 {
             continue;
         }

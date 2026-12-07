@@ -1,20 +1,13 @@
-use std::{
-    cmp::Ordering,
-    io::{self, Read},
-};
+use std::cmp::Ordering;
 
 use tokio_util::bytes::Buf;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    reader::{TryReadFrom, TryReadRemainingFrom},
-    writer::WriteTo,
-};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode, WireFrame};
 
 use crate::errors::{RtpError, RtpResult};
 
 use super::{
     RtcpPacket, RtcpPacketSizeTrait, RtcpPacketTrait, common_header::RtcpCommonHeader,
-    payload_types::RtcpPayloadType, rtp_get_padding_size,
+    payload_types::RtcpPayloadType,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -23,58 +16,66 @@ pub struct RtcpCompoundPacket {
 }
 
 impl RtcpPacketSizeTrait for RtcpCompoundPacket {
-    fn get_packet_bytes_count_without_padding(&self) -> usize {
-        self.packets()
-            .iter()
-            .fold(0, |sum, v| sum + v.get_packet_bytes_count_without_padding())
+    fn raw_encoded_len(&self) -> usize {
+        self.packets().iter().map(|v| v.encoded_len()).sum()
     }
-    fn get_header(&self) -> super::common_header::RtcpCommonHeader {
+
+    fn get_header(&self) -> RtcpCommonHeader {
         Default::default()
     }
 }
 
-impl DynamicSizedPacket for RtcpCompoundPacket {
-    fn get_packet_bytes_count(&self) -> usize {
-        let raw_size = self.get_packet_bytes_count_without_padding();
-        raw_size + rtp_get_padding_size(raw_size)
-    }
-}
-
-impl<R: AsRef<[u8]>> TryReadFrom<R> for RtcpCompoundPacket {
+impl WireDecode for RtcpCompoundPacket {
     type Error = RtpError;
-    fn try_read_from(reader: &mut std::io::Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        let mut packets = vec![];
-        loop {
-            if !reader.has_remaining() {
-                break;
-            }
-            let header = RtcpCommonHeader::try_read_from(reader.by_ref())?;
-            if header.is_none() {
-                return Ok(None);
-            }
-            let packet = RtcpPacket::try_read_remaining_from(header.unwrap(), reader.by_ref())?;
-            if packet.is_none() {
-                return Ok(None);
-            }
-            packets.push(packet.unwrap());
-        }
-        if packets.is_empty() {
-            return Ok(None);
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let mut packets = Vec::new();
+        while reader.has_remaining() {
+            let header = RtcpCommonHeader::decode(reader)?;
+            let packet = RtcpPacket::decode_with(reader, header)?;
+            packets.push(packet);
         }
         let result = Self { packets };
         result.validate()?;
-        Ok(Some(result))
+        Ok(result)
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RtcpCompoundPacket {
+impl WireEncode for RtcpCompoundPacket {
     type Error = RtpError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         self.validate()?;
-        self.packets()
-            .iter()
-            .try_for_each(|packet| packet.write_to(writer))?;
+        for packet in self.packets() {
+            packet.encode(writer)?;
+        }
         Ok(())
+    }
+
+    #[inline]
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
+    }
+}
+
+impl WireFrame for RtcpCompoundPacket {
+    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            if buf.len() - offset < RtcpCommonHeader::LEN {
+                return Ok(None);
+            }
+            let words_minus_one = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
+            let pkt_len = (words_minus_one + 1) * 4;
+            if buf.len() - offset < pkt_len {
+                return Ok(None);
+            }
+            offset += pkt_len;
+        }
+        Ok(Some(offset))
     }
 }
 
@@ -105,6 +106,11 @@ impl RtcpCompoundPacketBuilder {
 impl RtcpCompoundPacket {
     pub fn builder() -> RtcpCompoundPacketBuilder {
         RtcpCompoundPacketBuilder::new()
+    }
+
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        <Self as RtcpPacketSizeTrait>::encoded_len(self)
     }
 
     pub fn packets(&self) -> &Vec<RtcpPacket> {

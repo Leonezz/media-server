@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum TurnMessageError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("wire error: {0}")]
+    Wire(#[from] wire_codec::WireCodecError),
     #[error("stun message error: {0}")]
     Stun(#[from] stun_formats::errors::StunMessageError),
     #[error("not a channel data message, first byte: {0}")]

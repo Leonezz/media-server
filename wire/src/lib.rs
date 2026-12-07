@@ -1,0 +1,309 @@
+//! Zero-copy byte/bitstream reader, single-pass backpatching writer, stream framer,
+//! and variable-length coding primitives shared across all YAMS `codec/*` and `formats/*` crates.
+
+pub mod bit_reader;
+pub mod bit_writer;
+pub mod byte_reader;
+pub mod byte_writer;
+pub mod ebsp;
+pub mod errors;
+pub mod nalu;
+pub mod traits;
+
+pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
+pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
+pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
+pub use byte_writer::{ByteWriter, U8Slot, U16BeSlot, U24BeSlot, U32BeSlot};
+pub use errors::{WireCodecError, WireCodecResult};
+pub use nalu::NaluPackaging;
+pub use traits::{
+    BitDecode, BitDecodeWith, BitEncode, BitEncodeWith, DEFAULT_MAX_WIRE_FRAME_LEN,
+    FramedWireCodec, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame,
+};
+
+#[cfg(test)]
+mod tests {
+    use tokio_util::{
+        bytes::{Buf, Bytes, BytesMut},
+        codec::{Decoder, Encoder},
+    };
+
+    use super::*;
+    use crate::nalu::{split_annexb_nalus, split_length_prefixed_nalus};
+
+    #[test]
+    fn test_byte_reader_zero_copy_slice_identity_and_ints() {
+        let mut backing = BytesMut::new();
+        let mut w = ByteWriter::new(&mut backing);
+        w.write_u8(0xAA);
+        w.write_u24_be(0x12_34_56).unwrap();
+        w.write_i24_be(-33_333).unwrap();
+        w.write_uleb128(0);
+        w.write_uleb128(16_384);
+        w.write_uleb128(0xDEAD_BEEF_CAFE);
+        let payload_offset = w.len();
+        w.write_slice(b"ZERO_COPY_PAYLOAD");
+
+        let frozen = backing.freeze();
+        let expected_ptr = unsafe { frozen.as_ptr().add(payload_offset) };
+
+        let mut r = ByteReader::from_bytes(frozen);
+        assert_eq!(r.peek_u8().unwrap(), 0xAA);
+        assert_eq!(r.read_u8().unwrap(), 0xAA);
+        assert_eq!(r.read_u24_be().unwrap(), 0x12_34_56);
+        assert_eq!(r.read_i24_be().unwrap(), -33_333);
+        assert_eq!(r.read_uleb128().unwrap(), 0);
+        assert_eq!(r.read_uleb128().unwrap(), 16_384);
+        assert_eq!(r.read_uleb128().unwrap(), 0xDEAD_BEEF_CAFE);
+
+        let sliced = r.read_remaining_bytes();
+        assert_eq!(&sliced[..], b"ZERO_COPY_PAYLOAD");
+        assert_eq!(
+            sliced.as_ptr(),
+            expected_ptr,
+            "Bytes::copy_to_bytes must return a zero-copy refcounted slice pointing to original buffer"
+        );
+    }
+
+    #[test]
+    fn test_byte_writer_single_pass_backpatching_slots() {
+        let mut buf = BytesMut::new();
+        let mut w = ByteWriter::new(&mut buf);
+        w.write_u8(0x09); // e.g. FLV video tag
+        let len_len = w
+            .with_u24_be_len(|inner| {
+                inner.write_u16_be(0xBEEF);
+                inner.write_slice(b"PAYLOAD");
+            })
+            .unwrap();
+        assert_eq!(len_len, 9);
+
+        let mut r = ByteReader::from_slice(&buf[..]);
+        assert_eq!(r.read_u8().unwrap(), 0x09);
+        assert_eq!(r.read_u24_be().unwrap(), 9);
+        assert_eq!(r.read_u16_be().unwrap(), 0xBEEF);
+        assert_eq!(&r.read_remaining_bytes()[..], b"PAYLOAD");
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct DemoTlvPacket {
+        kind: u16,
+        body: Bytes,
+    }
+
+    impl WireDecode for DemoTlvPacket {
+        type Error = WireCodecError;
+
+        fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+            let kind = reader.read_u16_be()?;
+            let len = reader.read_u16_be()? as usize;
+            let body = reader.read_bytes(len)?;
+            Ok(Self { kind, body })
+        }
+    }
+
+    impl WireEncode for DemoTlvPacket {
+        type Error = WireCodecError;
+
+        fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+            writer.write_u16_be(self.kind);
+            writer.with_u16_be_len(|w| w.write_slice(&self.body))?;
+            Ok(())
+        }
+
+        fn encoded_size_hint(&self) -> usize {
+            4 + self.body.len()
+        }
+    }
+
+    impl WireFrame for DemoTlvPacket {
+        fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
+            if buf.len() < 4 {
+                return Ok(None);
+            }
+            let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+            Ok(Some(4 + len))
+        }
+    }
+
+    #[test]
+    fn test_single_impl_serves_both_udp_datagram_and_tcp_partial_stream() {
+        let p1 = DemoTlvPacket {
+            kind: 0x4001,
+            body: Bytes::from_static(b"HELLO_UDP_AND_TCP"),
+        };
+        let p2 = DemoTlvPacket {
+            kind: 0x4002,
+            body: Bytes::from_static(b"SECOND"),
+        };
+
+        // 1. UDP datagram roundtrip
+        let datagram = p1.encode_to_bytes().unwrap();
+        assert_eq!(DemoTlvPacket::decode_from_bytes(datagram).unwrap(), p1);
+
+        // 2. TCP byte-by-byte fragmented stream roundtrip using the EXACT SAME `WireDecode`
+        let mut codec = FramedWireCodec::<DemoTlvPacket>::new();
+        let mut wire = BytesMut::new();
+        codec.encode(&p1, &mut wire).unwrap();
+        codec.encode(&p2, &mut wire).unwrap();
+
+        let mut rx = BytesMut::new();
+        let mut decoded = Vec::new();
+        for b in wire.iter().copied() {
+            rx.extend_from_slice(&[b]);
+            if let Some(pkt) = codec.decode(&mut rx).unwrap() {
+                decoded.push(pkt);
+            }
+        }
+        assert!(rx.is_empty());
+        assert_eq!(decoded, vec![p1, p2]);
+    }
+
+    #[test]
+    fn test_vlc_ue_se_uvlc_ns_su_and_lsb_vp8_header() {
+        let mut bw = MsbBitWriter::new();
+        let ue_samples = [0u64, 1, 2, 7, 31, 127, 65_535, (1u64 << 40) + 123];
+        let se_samples = [0i64, 1, -1, 2, -2, 42, -42, 100_000, -100_000];
+        for &v in &ue_samples {
+            bw.write_ue(v).unwrap();
+        }
+        for &v in &se_samples {
+            bw.write_se(v).unwrap();
+        }
+        bw.write_uvlc(0).unwrap();
+        bw.write_uvlc(999).unwrap();
+        bw.write_uvlc(u32::MAX).unwrap();
+        for v in 0..5u32 {
+            bw.write_ns(5, v).unwrap();
+        }
+        bw.write_su(9, -123).unwrap();
+        bw.write_su(9, 123).unwrap();
+
+        let raw = bw.into_vec();
+        let mut br = MsbBitReader::new(&raw);
+        for &v in &ue_samples {
+            assert_eq!(br.read_ue().unwrap(), v);
+        }
+        for &v in &se_samples {
+            assert_eq!(br.read_se().unwrap(), v);
+        }
+        assert_eq!(br.read_uvlc().unwrap(), 0);
+        assert_eq!(br.read_uvlc().unwrap(), 999);
+        assert_eq!(br.read_uvlc().unwrap(), u32::MAX);
+        for v in 0..5u32 {
+            assert_eq!(br.read_ns(5).unwrap(), v);
+        }
+        assert_eq!(br.read_su(9).unwrap(), -123);
+        assert_eq!(br.read_su(9).unwrap(), 123);
+
+        // RFC 6386 VP8 3-byte little-endian uncompressed frame tag:
+        // frame_type=0 (keyframe, 1b), version=3 (3b), show_frame=1 (1b), first_part_size=0x2A5BC (19b)
+        let mut lsb_w = LsbBitWriter::new();
+        lsb_w.write_bit(false);
+        lsb_w.write_bits(3, 3).unwrap();
+        lsb_w.write_bit(true);
+        lsb_w.write_bits(19, 0x2A5BC).unwrap();
+        let tag = lsb_w.into_vec();
+        assert_eq!(tag.len(), 3);
+
+        let mut lsb_r = LsbBitReader::new(&tag);
+        assert!(!lsb_r.read_bit().unwrap());
+        assert_eq!(lsb_r.read_bits(3).unwrap(), 3);
+        assert!(lsb_r.read_bit().unwrap());
+        assert_eq!(lsb_r.read_bits(19).unwrap(), 0x2A5BC);
+    }
+
+    #[test]
+    fn test_streaming_rbsp_bit_reader_emulation_prevention_and_more_rbsp_data() {
+        // Synthesize RBSP containing `0x00 0x00 0x00`, `0x00 0x00 0x01`, `0x00 0x00 0x03`, + 3 bits `0b101` + stop bit
+        let mut bw = MsbBitWriter::new();
+        bw.write_bits(24, 0x00_00_00).unwrap();
+        bw.write_bits(24, 0x00_00_01).unwrap();
+        bw.write_bits(24, 0x00_00_03).unwrap();
+        bw.write_bits(3, 0b101).unwrap();
+        bw.write_rbsp_trailing_bits();
+        let ebsp = bw.into_ebsp_bytes();
+
+        // Must contain inserted `0x03` emulation prevention bytes!
+        assert!(ebsp.len() >= 13);
+
+        let mut rr = RbspBitReader::new(&ebsp);
+        assert!(rr.more_rbsp_data());
+        assert_eq!(rr.read_bits(24).unwrap(), 0x00_00_00);
+        assert!(rr.more_rbsp_data());
+        assert_eq!(rr.read_bits(24).unwrap(), 0x00_00_01);
+        assert!(rr.more_rbsp_data());
+        assert_eq!(rr.read_bits(24).unwrap(), 0x00_00_03);
+        assert!(rr.more_rbsp_data());
+        assert_eq!(rr.read_bits(3).unwrap(), 0b101);
+        // Only `rbsp_stop_one_bit` + alignment zeros remain -> `more_rbsp_data()` MUST be false!
+        assert!(!rr.more_rbsp_data());
+    }
+
+    #[test]
+    fn test_annexb_and_avcc_zero_copy_nalu_splitting() {
+        let annexb = Bytes::from_static(&[
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, // SPS (4-byte SC)
+            0x00, 0x00, 0x01, 0x68, 0xCE, // PPS (3-byte SC)
+            0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB, 0xCC, // IDR (trailing NALU!)
+        ]);
+        let nalus = split_annexb_nalus(annexb);
+        assert_eq!(nalus.len(), 3);
+        assert_eq!(&nalus[0][..], &[0x67, 0x42, 0x80]);
+        assert_eq!(&nalus[1][..], &[0x68, 0xCE]);
+        assert_eq!(&nalus[2][..], &[0x65, 0xAA, 0xBB, 0xCC]);
+
+        let mut avcc = BytesMut::new();
+        {
+            let mut w = ByteWriter::new(&mut avcc);
+            nalu::write_length_prefixed_bytes(&mut w, &[0x67, 0x42], 4).unwrap();
+            nalu::write_length_prefixed_bytes(&mut w, &[0x65, 0x11, 0x22], 4).unwrap();
+        }
+        let mut r = ByteReader::from_bytes(avcc.freeze());
+        let split = split_length_prefixed_nalus(&mut r, 4).unwrap();
+        assert_eq!(split.len(), 2);
+        assert_eq!(&split[0][..], &[0x67, 0x42]);
+        assert_eq!(&split[1][..], &[0x65, 0x11, 0x22]);
+    }
+
+    #[test]
+    fn test_quic_varint_rfc9000_boundaries_and_overflow() {
+        let cases = [
+            (0u64, 1usize),
+            (63, 1),
+            (64, 2),
+            (16_383, 2),
+            (16_384, 4),
+            ((1 << 30) - 1, 4),
+            (1 << 30, 8),
+            (QUIC_VARINT_MAX, 8),
+        ];
+        for (val, expected_len) in cases {
+            assert_eq!(quic_varint_len(val), expected_len);
+            let mut buf = BytesMut::new();
+            let mut w = ByteWriter::new(&mut buf);
+            w.write_quic_varint(val).unwrap();
+            assert_eq!(buf.len(), expected_len);
+
+            // Truncated buffer leaves reader cursor unadvanced
+            let mut partial = ByteReader::from_slice(&buf[..expected_len - 1]);
+            assert_eq!(partial.try_read_quic_varint(), None);
+            assert_eq!(partial.remaining(), expected_len - 1);
+            assert!(partial.read_quic_varint().is_err());
+            assert_eq!(partial.remaining(), expected_len - 1);
+
+            let mut full = ByteReader::from_slice(&buf[..]);
+            assert_eq!(full.peek_quic_varint().unwrap(), (val, expected_len));
+            assert_eq!(full.remaining(), expected_len);
+            assert_eq!(full.read_quic_varint().unwrap(), val);
+            assert!(full.is_empty());
+        }
+
+        let mut buf = BytesMut::new();
+        let mut w = ByteWriter::new(&mut buf);
+        assert!(matches!(
+            w.write_quic_varint(QUIC_VARINT_MAX + 1),
+            Err(WireCodecError::VarIntOverflow("quic_varint"))
+        ));
+    }
+}

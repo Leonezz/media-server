@@ -1,12 +1,8 @@
-use std::io;
-
-use byteorder::{BigEndian, WriteBytesExt};
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig},
     video::{H264VideoConfig, VideoConfig},
 };
-use flv_formats::{header::FLVHeader, tag::flv_tag_header::FLVTagHeader};
-use num::ToPrimitive;
+use flv_formats::header::FLVHeader;
 use server_utils::stream_properities::StreamProperties;
 use stream_center::{
     control::StreamControl,
@@ -17,8 +13,8 @@ use stream_center::{
 };
 use tokio::sync::mpsc;
 use tokio_util::bytes::BytesMut;
-use utils::traits::{fixed_packet::FixedPacket, writer::WriteTo};
 use uuid::Uuid;
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::routes::params::{AUDIO_ONLY_KEY, VIDEO_ONLY_KEY};
 
@@ -101,13 +97,14 @@ impl HttpFlvSession {
             self.has_audio,
         );
 
-        let mut bytes = Vec::with_capacity(self._config.chunk_size as usize * 2);
+        let mut bytes = BytesMut::with_capacity(self._config.chunk_size as usize * 2);
 
         {
             let flv_file_header = FLVHeader::new(self.has_audio, self.has_video);
             bytes.reserve(9 + 4);
-            flv_file_header.write_to(&mut bytes)?;
-            bytes.write_u32::<BigEndian>(0)?;
+            let mut writer = ByteWriter::new(&mut bytes);
+            flv_file_header.encode(&mut writer)?;
+            writer.write_u32_be(0);
         }
 
         // Proactively request an IDR keyframe so WebRTC/RTP publishers without a recent cached GOP
@@ -190,10 +187,8 @@ impl HttpFlvSession {
                     }
 
                     let chunk_len = bytes.len() as u64;
-                    let res = self
-                        .http_response_bytes_sender
-                        .send(BytesMut::from(&bytes[..]));
-                    bytes.clear();
+                    let res = self.http_response_bytes_sender.send(bytes.split());
+                    bytes.reserve(self._config.chunk_size as usize);
                     if res.is_err() {
                         self.obs.on_channel_closed();
                         close_reason = "client_disconnected";
@@ -212,11 +207,7 @@ impl HttpFlvSession {
         }
         if !bytes.is_empty() {
             let chunk_len = bytes.len() as u64;
-            if self
-                .http_response_bytes_sender
-                .send(BytesMut::from(&bytes[..]))
-                .is_ok()
-            {
+            if self.http_response_bytes_sender.send(bytes).is_ok() {
                 self.obs.on_trailing_bytes_flushed(chunk_len);
             }
         }
@@ -226,10 +217,10 @@ impl HttpFlvSession {
         Ok(())
     }
 
-    pub fn write_flv_tag<W: io::Write>(
+    pub fn write_flv_tag(
         &mut self,
         frame: MediaFrame,
-        bytes_buffer: &mut W,
+        bytes_buffer: &mut BytesMut,
     ) -> HttpFlvSessionResult<()> {
         if let MediaFrame::VideoConfig {
             timestamp_nano: _,
@@ -249,13 +240,11 @@ impl HttpFlvSession {
             }
         }
         let tag = flv_adapter::media_frame_to_flv_tag(&frame, self.nalu_length_size.unwrap_or(4))?;
-        tag.write_to(bytes_buffer)?;
-        bytes_buffer.write_u32::<BigEndian>(
-            tag.tag_header
-                .data_size
-                .checked_add(FLVTagHeader::bytes_count().to_u32().unwrap())
-                .unwrap(),
-        )?;
+        let mut writer = ByteWriter::new(bytes_buffer);
+        let tag_start = writer.len();
+        tag.encode(&mut writer)?;
+        let prev_tag_size = (writer.len() - tag_start) as u32;
+        writer.write_u32_be(prev_tag_size);
         Ok(())
     }
 

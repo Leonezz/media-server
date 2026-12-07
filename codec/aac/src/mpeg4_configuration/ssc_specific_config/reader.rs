@@ -1,20 +1,23 @@
-use bitstream_io::BitRead;
-use utils::traits::reader::BitwiseReadReaminingFrom;
+use wire_codec::{BitDecodeWith, BitRead};
 
 use crate::errors::AACCodecError;
 
 use super::SSCSpecificConfig;
 
-impl<R: BitRead> BitwiseReadReaminingFrom<u8, R> for SSCSpecificConfig {
+impl BitDecodeWith<u8> for SSCSpecificConfig {
     type Error = AACCodecError;
-    fn read_remaining_from(channel_configuration: u8, reader: &mut R) -> Result<Self, Self::Error> {
-        let decoder_level = reader.read::<2, u8>()?;
-        let update_rate = reader.read::<4, u8>()?;
-        let synthesis_method = reader.read::<2, u8>()?;
+
+    fn decode_bits_with<R: BitRead + ?Sized>(
+        reader: &mut R,
+        channel_configuration: u8,
+    ) -> Result<Self, Self::Error> {
+        let decoder_level = reader.read_u8(2)?;
+        let update_rate = reader.read_u8(4)?;
+        let synthesis_method = reader.read_u8(2)?;
         let (mode_ext, reserved) = if channel_configuration != 1 {
-            let mode_ext = reader.read::<2, u8>()?;
+            let mode_ext = reader.read_u8(2)?;
             let reserved = if channel_configuration == 2 && mode_ext == 1 {
-                Some(reader.read::<2, u8>()?)
+                Some(reader.read_u8(2)?)
             } else {
                 None
             };
