@@ -134,7 +134,6 @@ impl Reader {
         }
 
         src.advance(header_len);
-        let chunk_slice = src.split_to(bytes_need);
 
         let ctx = self.context.entry(csid).or_default();
         ctx.timestamp = staged.timestamp;
@@ -155,7 +154,12 @@ impl Reader {
         let is_fresh = staged.reset_incomplete_chunk || ctx.incomplete_chunk.is_none();
         let bytes: Bytes = if is_fresh && bytes_need == staged.message_length as usize {
             ctx.incomplete_chunk = None;
-            chunk_slice.freeze()
+            // Copy into an exact-sized `Bytes` rather than `split_to().freeze()` so `src`
+            // (`RtmpChunkStream::read_buffer`) stays uniquely owned and can reclaim its front
+            // in-place instead of pinning oversized read buffers in the GOP cache.
+            let payload = Bytes::copy_from_slice(&src[..bytes_need]);
+            src.advance(bytes_need);
+            payload
         } else {
             if is_fresh {
                 ctx.incomplete_chunk = Some(ChunkPayload {
@@ -167,7 +171,8 @@ impl Reader {
 
             let chunk = ctx.incomplete_chunk.as_mut().expect("this cannot be none");
             chunk.remaining_length -= bytes_need;
-            chunk.payload.extend_from_slice(&chunk_slice);
+            chunk.payload.extend_from_slice(&src[..bytes_need]);
+            src.advance(bytes_need);
 
             if chunk.remaining_length > 0 {
                 return Err(ChunkMessageError::IncompleteChunk);

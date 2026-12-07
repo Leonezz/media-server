@@ -152,20 +152,8 @@ impl RtmpSession {
                             self.process_message(message).await?;
                         }
                         None => {
-                            if let SessionRuntime::Publish(handle) = &self.runtime_handle {
-                                let current_time = SystemTime::now();
-                                if current_time
-                                    .duration_since(
-                                        handle.read().await.no_data_since.unwrap_or(current_time),
-                                    )
-                                    .expect("stop time must be before")
-                                    .as_secs()
-                                    > 10
-                                {
-                                    tracing::info!("publish session timeout, closing");
-                                    return Ok(());
-                                }
-                            }
+                            tracing::info!("rtmp connection closed cleanly by peer");
+                            return Ok(());
                         }
                     }
                 }
@@ -183,9 +171,38 @@ impl RtmpSession {
                         if io_err.kind() == io::ErrorKind::WouldBlock {
                             continue;
                         }
-                        if io_err.kind() == io::ErrorKind::ConnectionReset {
-                            tracing::info!("connect reset by peer");
+                        if matches!(
+                            io_err.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::BrokenPipe
+                        ) {
+                            tracing::info!("rtmp connection closed by peer: {}", io_err);
                             return Ok(());
+                        }
+                        if io_err.kind() == io::ErrorKind::TimedOut {
+                            match &self.runtime_handle {
+                                SessionRuntime::Publish(handle) => {
+                                    let current_time = SystemTime::now();
+                                    let mut guard = handle.write().await;
+                                    let since = *guard.no_data_since.get_or_insert(current_time);
+                                    if current_time
+                                        .duration_since(since)
+                                        .unwrap_or_default()
+                                        .as_secs()
+                                        >= 10
+                                    {
+                                        tracing::info!("publish session read timeout, closing");
+                                        return Ok(());
+                                    }
+                                }
+                                SessionRuntime::Unknown => {
+                                    tracing::info!("idle rtmp session read timeout, closing");
+                                    return Ok(());
+                                }
+                                SessionRuntime::Play(_) => {}
+                            }
+                            continue;
                         }
                         tracing::error!("io error: {:?}", io_err);
                     }
