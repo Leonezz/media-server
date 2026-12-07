@@ -18,5 +18,6 @@ num = { workspace = true }
 bitstream-io = { workspace = true }
 
 utils = { workspace = true }
+wire-codec = { workspace = true }
 codec-h264 = { workspace = true }
 codec-aac = { workspace = true }

@@ -1,10 +1,17 @@
-use std::str::FromStr;
+use crate::codec::h264::paramters::{
+    errors::H264SDPError,
+    rfc6184::{RtpH264Fmtp, SpropParameterSets},
+};
 use base64::Engine;
-use codec_bitstream::reader::BitstreamReader;
-use codec_h264::{nalu::NalUnit, nalu_type::NALUType, pps::Pps, sps::{chroma_format_idc::ChromaFormatIdc, Sps}};
+use codec_h264::{
+    nalu::NalUnit,
+    nalu_type::NALUType,
+    pps::Pps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
 use itertools::Itertools;
-use utils::traits::reader::{BitwiseReadFrom, BitwiseReadReaminingFrom, ReadFrom};
-use crate::codec::h264::paramters::{errors::H264SDPError, rfc6184::{RtpH264Fmtp, SpropParameterSets}};
+use std::str::FromStr;
+use wire_codec::WireDecode;
 
 fn parse_profile_level_id(value: &str) -> Result<[u8; 3], H264SDPError> {
     if value.len() != 6 {
@@ -254,13 +261,12 @@ impl FromStr for RtpH264Fmtp {
 
                         tracing::debug!("sprop-parameter-sets bytes: {:x?}", &bytes);
 
-                        let nalu = NalUnit::read_from(&mut bytes.as_slice()).map_err(|err| H264SDPError::InvalidSpropLevelParameterSets(
+                        let nalu = NalUnit::decode_from_slice(&bytes).map_err(|err| H264SDPError::InvalidSpropLevelParameterSets(
                             format!("sprop-parameter-sets value parse as nalu failed: {}, err={}", item, err)
                         ))?;
-                        let mut reader = BitstreamReader::new(&nalu.body);
                         match nalu.header.nal_unit_type {
                             NALUType::SPS => {
-                                let sps = Sps::read_from(&mut reader).map_err(|err| {
+                                let sps = Sps::try_from(&nalu).map_err(|err| {
                                     H264SDPError::InvalidSpropParameterSets(format!(
                                         "sprop-parameter-sets value parse as sps failed: {}, err={}",
                                         item, err
@@ -269,20 +275,18 @@ impl FromStr for RtpH264Fmtp {
                                 result.sprop_parameter_sets.as_mut().unwrap().sps = Some(sps);
                             },
                             NALUType::PPS => {
-                                let pps = Pps::read_remaining_from(
-                                        result.sprop_parameter_sets.as_ref().unwrap().sps
-                                        .as_ref()
-                                        .map_or(ChromaFormatIdc::Chroma420, 
-                                            |sps| sps.profile_idc_related.as_ref()
-                                            .map_or(ChromaFormatIdc::Chroma420, 
-                                                |p| p.chroma_format_idc)),
-                                        &mut reader,
-                                    ).map_err(|err| {
-                                        H264SDPError::InvalidSpropParameterSets(format!(
-                                            "sprop-parameter-sets value parse as pps failed: {}, err={}",
-                                            item, err
-                                        ))
-                                    })?;
+                                let chroma = result
+                                    .sprop_parameter_sets
+                                    .as_ref()
+                                    .and_then(|s| s.sps.as_ref())
+                                    .and_then(|sps| sps.get_chroma_format_idc())
+                                    .unwrap_or(ChromaFormatIdc::Chroma420);
+                                let pps = Pps::try_from((chroma, &nalu)).map_err(|err| {
+                                    H264SDPError::InvalidSpropParameterSets(format!(
+                                        "sprop-parameter-sets value parse as pps failed: {}, err={}",
+                                        item, err
+                                    ))
+                                })?;
                                 result.sprop_parameter_sets.as_mut().unwrap().pps = Some(pps);
                             },
                             t => {

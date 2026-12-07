@@ -1,11 +1,16 @@
 use std::io;
 
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum H264CodecError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("wire codec error: {0}")]
+    Wire(#[from] WireCodecError),
+    #[error("forbidden_zero_bit set in nalu header: 0x{0:02x}")]
+    ForbiddenZeroBitSet(u8),
     #[error("unknown nalu type: {0}")]
     UnknownNaluType(u8),
     #[error("invalid Exp-Golomb code: {0}")]

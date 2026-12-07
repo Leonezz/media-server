@@ -1,22 +1,13 @@
 //! RFC 8489 STUN Message with extensible `RawAttribute` storage, Tokio codec,
 //! and RFC-compliant `MESSAGE-INTEGRITY` / `FINGERPRINT` verification.
 
-use std::{
-    fmt,
-    io::{self, Cursor, Read},
-};
+use std::fmt;
 
 use tokio_util::{
-    bytes::{Buf, BufMut, BytesMut},
+    bytes::{Buf, BytesMut},
     codec::{Decoder, Encoder},
 };
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedPacket,
-    fixed_packet::FixedPacket,
-    protocol_message::ProtocolMessage,
-    reader::{ReadFrom, ReadRemainingFrom, TryReadFrom, TryReadRemainingFrom},
-    writer::WriteTo,
-};
+use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
 
 use crate::{
     attributes::{
@@ -33,16 +24,6 @@ use crate::{
 pub struct Message {
     header: MessageHeader,
     attributes: Vec<RawAttribute>,
-}
-
-impl ProtocolMessage for Message {
-    type Codec = MessageFramed;
-    type Error = StunMessageError;
-    type In = Message;
-    type Out = Message;
-    fn codec() -> Self::Codec {
-        MessageFramed
-    }
 }
 
 impl fmt::Display for Message {
@@ -64,26 +45,25 @@ impl fmt::Debug for Message {
     }
 }
 
-impl DynamicSizedPacket for Message {
-    fn get_packet_bytes_count(&self) -> usize {
-        MessageHeader::bytes_count()
-            + self
-                .attributes
-                .iter()
-                .map(|a| a.get_packet_bytes_count())
-                .sum::<usize>()
-    }
-}
-
 impl Message {
     pub fn builder() -> MessageBuilder {
         MessageBuilder::new()
     }
 
     pub fn new(mut header: MessageHeader, attributes: Vec<RawAttribute>) -> Self {
-        let body_len: usize = attributes.iter().map(|a| a.get_packet_bytes_count()).sum();
+        let body_len: usize = attributes.iter().map(RawAttribute::wire_len).sum();
         header.message_length = body_len as u16;
         Self { header, attributes }
+    }
+
+    #[inline]
+    pub fn wire_len(&self) -> usize {
+        MessageHeader::LEN
+            + self
+                .attributes
+                .iter()
+                .map(RawAttribute::wire_len)
+                .sum::<usize>()
     }
 
     pub fn header(&self) -> &MessageHeader {
@@ -136,24 +116,21 @@ impl Message {
     }
 
     pub fn encode(&self) -> StunMessageResult<Vec<u8>> {
-        let mut buf = Vec::with_capacity(self.get_packet_bytes_count());
-        self.write_to(&mut buf)?;
-        Ok(buf)
+        Ok(self.encode_to_bytes()?.into())
     }
 
     pub fn decode(raw: &[u8]) -> StunMessageResult<Self> {
-        let mut cursor = Cursor::new(raw);
-        Self::read_from(&mut cursor)
+        Self::decode_from_slice(raw)
     }
 
     /// Verify RFC 8489 §14.7 `FINGERPRINT` on raw STUN bytes.
     pub fn verify_fingerprint(raw: &[u8]) -> bool {
-        if raw.len() < MessageHeader::bytes_count() + 8 {
+        if raw.len() < MessageHeader::LEN + 8 {
             return false;
         }
         let msg_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
-        let total_len = MessageHeader::bytes_count() + msg_len;
-        if raw.len() < total_len || total_len < MessageHeader::bytes_count() + 8 {
+        let total_len = MessageHeader::LEN + msg_len;
+        if raw.len() < total_len || total_len < MessageHeader::LEN + 8 {
             return false;
         }
         let fp_offset = total_len - 8;
@@ -172,16 +149,16 @@ impl Message {
 
     /// Verify RFC 8489 §14.5 `MESSAGE-INTEGRITY` (HMAC-SHA1) on raw STUN bytes.
     pub fn verify_integrity(raw: &[u8], key: &[u8]) -> bool {
-        if raw.len() < MessageHeader::bytes_count() + 24 {
+        if raw.len() < MessageHeader::LEN + 24 {
             return false;
         }
         let msg_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
-        let total_len = MessageHeader::bytes_count() + msg_len;
+        let total_len = MessageHeader::LEN + msg_len;
         if raw.len() < total_len {
             return false;
         }
 
-        let mut offset = MessageHeader::bytes_count();
+        let mut offset = MessageHeader::LEN;
         let mut mi_offset = None;
         while offset + 4 <= total_len {
             let attr_type = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
@@ -201,7 +178,7 @@ impl Message {
             return false;
         };
 
-        let adjusted_len = (mi_pos + 24 - MessageHeader::bytes_count()) as u16;
+        let adjusted_len = (mi_pos + 24 - MessageHeader::LEN) as u16;
         let mut signed = raw[..mi_pos].to_vec();
         signed[2..4].copy_from_slice(&adjusted_len.to_be_bytes());
         let computed = utils::crypto::hmac::sha1_hmac(key, &signed);
@@ -210,120 +187,81 @@ impl Message {
 
     /// Verify `MESSAGE-INTEGRITY` on an already-decoded `Message` by serializing it.
     pub fn check_integrity(&self, key: &[u8]) -> bool {
-        self.encode()
+        self.encode_to_bytes()
             .map(|raw| Self::verify_integrity(&raw, key))
             .unwrap_or(false)
     }
 
     /// Verify `FINGERPRINT` on an already-decoded `Message` by serializing it.
     pub fn check_fingerprint(&self) -> bool {
-        self.encode()
+        self.encode_to_bytes()
             .map(|raw| Self::verify_fingerprint(&raw))
             .unwrap_or(false)
     }
 }
 
-impl<R: Read> ReadRemainingFrom<u8, R> for Message {
+impl WireDecode for Message {
     type Error = StunMessageError;
-    fn read_remaining_from(first_byte: u8, reader: &mut R) -> Result<Self, Self::Error> {
-        let header = MessageHeader::read_remaining_from(first_byte, reader)?;
-        let mut body = vec![0u8; header.message_length as usize];
-        reader.read_exact(&mut body)?;
 
-        let mut cursor = Cursor::new(&body);
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let header = MessageHeader::decode(reader)?;
+        let mut body = reader.split_sub_reader(header.message_length as usize)?;
         let mut attributes = Vec::new();
-        while cursor.has_remaining() {
-            attributes.push(RawAttribute::read_from(&mut cursor)?);
+        while body.has_remaining() {
+            attributes.push(RawAttribute::decode(&mut body)?);
         }
         Ok(Self { header, attributes })
     }
 }
 
-impl<R: Read> ReadFrom<R> for Message {
+impl WireEncode for Message {
     type Error = StunMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let mut first = [0u8; 1];
-        reader.read_exact(&mut first)?;
-        Self::read_remaining_from(first[0], reader)
+
+    fn encoded_size_hint(&self) -> usize {
+        self.wire_len()
     }
-}
 
-impl<R: AsRef<[u8]>> TryReadRemainingFrom<u8, R> for Message {
-    type Error = StunMessageError;
-    fn try_read_remaining_from(
-        first_byte: u8,
-        reader: &mut Cursor<R>,
-    ) -> Result<Option<Self>, Self::Error> {
-        let Some(header) = MessageHeader::try_read_remaining_from(first_byte, reader)? else {
-            return Ok(None);
-        };
-        if reader.remaining() < header.message_length as usize {
-            return Ok(None);
-        }
-        let mut body = vec![0u8; header.message_length as usize];
-        reader.read_exact(&mut body)?;
-
-        let mut cursor = Cursor::new(&body);
-        let mut attributes = Vec::new();
-        while cursor.has_remaining() {
-            attributes.push(RawAttribute::read_from(&mut cursor)?);
-        }
-        Ok(Some(Self { header, attributes }))
-    }
-}
-
-impl<R: AsRef<[u8]>> TryReadFrom<R> for Message {
-    type Error = StunMessageError;
-    fn try_read_from(reader: &mut Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        if !reader.has_remaining() {
-            return Ok(None);
-        }
-        let mut first = [0u8; 1];
-        reader.read_exact(&mut first)?;
-        Self::try_read_remaining_from(first[0], reader)
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for Message {
-    type Error = StunMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        let mut body = Vec::new();
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u16_be(u16::from(self.header.stun_message_type));
+        let len_slot = writer.reserve_u16_be();
+        writer.write_u32_be(self.header.magic_cookie);
+        writer.write_slice(&self.header.transaction_id.0);
+        let body_start = writer.len();
         for attr in &self.attributes {
-            attr.write_to(&mut body)?;
+            attr.encode(writer)?;
         }
-        let mut hdr = self.header;
-        hdr.message_length = u16::try_from(body.len()).map_err(|_| {
-            StunMessageError::InvalidMessage(format!("stun body too large: {}", body.len()))
+        let body_len_usize = writer.len() - body_start;
+        let body_len = u16::try_from(body_len_usize).map_err(|_| {
+            StunMessageError::InvalidMessage(format!("stun body too large: {}", body_len_usize))
         })?;
-        hdr.write_to(writer)?;
-        writer.write_all(&body)?;
+        writer.patch_u16_be(len_slot, body_len);
         Ok(())
     }
 }
 
-#[derive(Debug, Default)]
+impl WireFrame for Message {
+    fn peek_frame_len(src: &[u8]) -> Result<Option<usize>, Self::Error> {
+        MessageHeader::peek_total_len(src)
+    }
+}
+
+/// Stream framing codec for STUN over TCP/TLS, delegating directly to [`FramedWireCodec<Message>`].
+#[derive(Debug, Default, Clone, Copy)]
 pub struct MessageFramed;
 
 impl Encoder<Message> for MessageFramed {
     type Error = StunMessageError;
+
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        item.write_to(&mut dst.writer())
+        FramedWireCodec::<Message>::new().encode(item, dst)
     }
 }
 
 impl Decoder for MessageFramed {
     type Error = StunMessageError;
     type Item = Message;
+
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < MessageHeader::bytes_count() {
-            return Ok(None);
-        }
-        let mut cursor = Cursor::new(&src[..]);
-        let Some(msg) = Message::try_read_from(&mut cursor)? else {
-            return Ok(None);
-        };
-        let consumed = cursor.position() as usize;
-        src.advance(consumed);
-        Ok(Some(msg))
+        FramedWireCodec::<Message>::new().decode(src)
     }
 }

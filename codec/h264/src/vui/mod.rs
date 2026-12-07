@@ -1,26 +1,17 @@
 use hrd_parameters::HrdParameters;
-use utils::traits::{
-    dynamic_sized_packet::DynamicSizedBitsPacket, fixed_packet::FixedBitwisePacket,
-};
 
-use crate::{errors::H264CodecError, exp_golomb::find_ue_bits_count};
+use crate::errors::H264CodecError;
 
 pub mod hrd_parameters;
 pub mod reader;
-pub mod writer;
 #[cfg(test)]
 mod test_vui;
+pub mod writer;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AspectRatioInfoExtendedSAR {
-    pub sar_width: u16,  // u(16)
-    pub sar_height: u16, // u(16)
-}
-
-impl FixedBitwisePacket for AspectRatioInfoExtendedSAR {
-    fn bits_count() -> usize {
-        32
-    }
+    pub sar_width: u16,
+    pub sar_height: u16,
 }
 
 /// @see: Table E-1 – Meaning of sample aspect ratio indicator
@@ -102,29 +93,15 @@ impl From<AspectRatioIdc> for u8 {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AspectRatioInfo {
-    pub aspect_ratio_idc: AspectRatioIdc, // u(8), see: Table E-1 – Meaning of sample aspect ratio indicator
-    /// if aspect_ratio_idc == Extended_SAR {
-    pub aspect_ratio_info_extended_sar: Option<AspectRatioInfoExtendedSAR>, // }
-}
-
-impl DynamicSizedBitsPacket for AspectRatioInfo {
-    fn get_packet_bits_count(&self) -> usize {
-        8 + // aspect_ratio_idc
-        self.aspect_ratio_info_extended_sar.map_or(0, |_| AspectRatioInfoExtendedSAR::bits_count())
-    }
+    pub aspect_ratio_idc: AspectRatioIdc,
+    pub aspect_ratio_info_extended_sar: Option<AspectRatioInfoExtendedSAR>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ColourDescription {
-    pub colour_primaries: u8, // u(8), see: Table E-3 – Colour primaries interpretation using colour_primaries syntax element
-    pub transfer_characteristics: u8, // u(8), see: Table E-4 – Transfer characteristics interpretation using transfer_characteristics syntax element
-    pub matrix_coefficients: u8, // u(8), see: Table E-5 – Matrix coefficients interpretation using the matrix_coefficients syntax element
-}
-
-impl FixedBitwisePacket for ColourDescription {
-    fn bits_count() -> usize {
-        24
-    }
+    pub colour_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
 }
 
 /// @see: Table E-2 – Meaning of video_format
@@ -143,6 +120,7 @@ pub enum VideoFormat {
 
 impl TryFrom<u8> for VideoFormat {
     type Error = H264CodecError;
+
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(VideoFormat::Component),
@@ -175,142 +153,64 @@ impl From<VideoFormat> for u8 {
 
 #[derive(Debug, Clone)]
 pub struct VideoSignalType {
-    pub video_format: VideoFormat, // u(3), see: Table E-2 – Meaning of video_format
-    pub video_full_range_flag: bool, // u(1)
+    pub video_format: VideoFormat,
+    pub video_full_range_flag: bool,
     #[allow(unused)]
-    pub(crate) colour_description_present_flag: bool, // u(1)
-    /// colour_description_present_flag {
+    pub(crate) colour_description_present_flag: bool,
     pub colour_description: Option<ColourDescription>,
-    // }
-}
-
-impl DynamicSizedBitsPacket for VideoSignalType {
-    fn get_packet_bits_count(&self) -> usize {
-        3 + // video_format
-        1 + // video_full_range_flag
-        1 + // colour_description_present_flag
-        self.colour_description.map_or(0, |_| ColourDescription::bits_count())
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ChromaLocInfo {
-    pub chroma_sample_loc_type_top_field: u8, // ue(v), in [0, 5]
-    pub chroma_sample_loc_type_bottom_field: u8, // ue(v), in [0, 5]
-}
-
-impl DynamicSizedBitsPacket for ChromaLocInfo {
-    fn get_packet_bits_count(&self) -> usize {
-        find_ue_bits_count(self.chroma_sample_loc_type_top_field).unwrap()
-            + find_ue_bits_count(self.chroma_sample_loc_type_bottom_field).unwrap()
-    }
+    pub chroma_sample_loc_type_top_field: u8,
+    pub chroma_sample_loc_type_bottom_field: u8,
 }
 
 #[derive(Debug, Clone)]
 pub struct TimingInfo {
-    pub num_units_in_tick: u32,      // u(32), in (0, )
-    pub time_scale: u32,             // u(32), in (0, )
-    pub fixed_frame_rate_flag: bool, // u(1)
-}
-
-impl FixedBitwisePacket for TimingInfo {
-    fn bits_count() -> usize {
-        65
-    }
+    pub num_units_in_tick: u32,
+    pub time_scale: u32,
+    pub fixed_frame_rate_flag: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct BitstreamRestriction {
-    pub motion_vectors_over_pic_boundaries_flag: bool, // u(1),
-    pub max_bytes_per_pic_denom: u8,                   // ue(v), in [0, 16]
-    pub max_bits_per_mb_denom: u8,                     // ue(v), in [0, 16]
-    pub log2_max_mv_length_horizontal: u8,             // ue(v), in [0, 15]
-    pub log2_max_mv_length_vertical: u8,               // ue(v), in [0, 15]
-    pub max_num_reorder_frames: u64,                   // ue(v), in [0, max_dec_frame_buffering]
-    pub max_dec_frame_buffering: u64,                  // ue(v)
+    pub motion_vectors_over_pic_boundaries_flag: bool,
+    pub max_bytes_per_pic_denom: u8,
+    pub max_bits_per_mb_denom: u8,
+    pub log2_max_mv_length_horizontal: u8,
+    pub log2_max_mv_length_vertical: u8,
+    pub max_num_reorder_frames: u64,
+    pub max_dec_frame_buffering: u64,
 }
 
-impl DynamicSizedBitsPacket for BitstreamRestriction {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // motion_vectors_over_pic_boundaries_flag
-        find_ue_bits_count(self.max_bytes_per_pic_denom).unwrap() +
-        find_ue_bits_count(self.max_bits_per_mb_denom).unwrap() +
-        find_ue_bits_count(self.log2_max_mv_length_horizontal).unwrap() +
-        find_ue_bits_count(self.log2_max_mv_length_vertical).unwrap() +
-        find_ue_bits_count(self.max_num_reorder_frames).unwrap() +
-        find_ue_bits_count(self.max_dec_frame_buffering).unwrap()
-    }
-}
-
-/// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
-/// Section E.1.1 VUI parameters syntax
+/// @see: Recommendation ITU-T H.264 Section E.1.1 VUI parameters syntax
 #[derive(Debug, Clone)]
 pub struct VuiParameters {
     #[allow(unused)]
-    pub(crate) aspect_ratio_info_present_flag: bool, // u(1)
-    /// if aspect_ratio_info_present_flag {
+    pub(crate) aspect_ratio_info_present_flag: bool,
     pub aspect_ratio_info: Option<AspectRatioInfo>,
-    /// }
     #[allow(unused)]
-    pub(crate) overscan_info_present_flag: bool, // u(1)
-    /// if overscan_info_present_flag {
-    pub overscan_appropriate_flag: Option<bool>, // u(1)
-    /// }
+    pub(crate) overscan_info_present_flag: bool,
+    pub overscan_appropriate_flag: Option<bool>,
     #[allow(unused)]
-    pub(crate) video_signal_type_present_flag: bool, // u(1)
-    // if video_signal_type_present_flag {
+    pub(crate) video_signal_type_present_flag: bool,
     pub video_signal_type: Option<VideoSignalType>,
-    // }
     #[allow(unused)]
-    pub(crate) chroma_loc_info_present_flag: bool, // u(1)
-    /// if chroma_loc_info_present_flag {
+    pub(crate) chroma_loc_info_present_flag: bool,
     pub chroma_loc_info: Option<ChromaLocInfo>,
-    /// }
     #[allow(unused)]
-    pub(crate) timing_info_present_flag: bool, // u(1)
-    /// if timing_info_present_flag {
+    pub(crate) timing_info_present_flag: bool,
     pub timing_info: Option<TimingInfo>,
-    /// }
     #[allow(unused)]
-    pub(crate) nal_hrd_parameters_present_flag: bool, // u(1)
-    /// if nal_hrd_parameters_present_flag {
+    pub(crate) nal_hrd_parameters_present_flag: bool,
     pub nal_hrd_parameters: Option<HrdParameters>,
-    /// }
     #[allow(unused)]
-    pub(crate) vcl_hrd_parameters_present_flag: bool, // u(1)
-    /// if vcl_hrd_parameters_present_flag {
+    pub(crate) vcl_hrd_parameters_present_flag: bool,
     pub vcl_hrd_parameters: Option<HrdParameters>,
-    /// }
-    /// if nal_hrd_parameters_present_flag || vcl_hrd_parameters_present_flag {
-    pub low_delay_hrd_flag: Option<bool>, // u(1)
-    /// }
-    pub pic_struct_present_flag: bool, // u(1)
+    pub low_delay_hrd_flag: Option<bool>,
+    pub pic_struct_present_flag: bool,
     #[allow(unused)]
-    pub(crate) bitstream_restriction_flag: bool, // u(1)
-    /// if bitstream_restriction_flag {
+    pub(crate) bitstream_restriction_flag: bool,
     pub bitstream_restriction: Option<BitstreamRestriction>,
-    // }
-}
-
-impl DynamicSizedBitsPacket for VuiParameters {
-    fn get_packet_bits_count(&self) -> usize {
-        1 + // aspect_ratio_info_present_flag
-        self.aspect_ratio_info.map_or(0, |v| v.get_packet_bits_count()) +
-        1 + // overscan_info_present_flag 
-        self.overscan_appropriate_flag.map_or(0, |_|1) +
-        1 + // video_signal_type_present_flag
-        self.video_signal_type.as_ref().map_or(0, |v| v.get_packet_bits_count()) +
-        1 + // chroma_loc_info_present_flag
-        self.chroma_loc_info.as_ref().map_or(0, |v| v.get_packet_bits_count()) +
-        1 + // timing_info_present_flag
-        self.timing_info.as_ref().map_or(0, |_| TimingInfo::bits_count()) + 
-        1 + // nal_hrd_parameters_present_flag
-        self.nal_hrd_parameters.as_ref().map_or(0, |v|v.get_packet_bits_count()) +
-        1 + // vcl_hrd_parameters_present_flag
-        self.vcl_hrd_parameters.as_ref().map_or(0, |v| v.get_packet_bits_count()) +
-        self.low_delay_hrd_flag.map_or(0, |_|1) +
-        1 + // pic_struct_present_flag
-        1 + // bitstream_restriction_flag
-        self.bitstream_restriction.as_ref().map_or(0, |v| v.get_packet_bits_count())
-    } 
 }

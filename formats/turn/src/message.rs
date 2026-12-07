@@ -1,22 +1,24 @@
-use std::{
-    fmt,
-    io::{self, Read},
-};
+//! Multiplexed TURN protocol message (`STUN` | `ChannelData`) implementing a single
+//! [`WireDecode`] + [`WireEncode`] shared across UDP datagrams and TCP/TLS streams (RFC 8656 §12.5).
 
-use byteorder::ReadBytesExt;
+use std::fmt;
+
+use stun_formats::attributes::padded_len;
 use tokio_util::{
-    bytes::{Buf, BufMut},
+    bytes::{Buf, Bytes, BytesMut},
     codec::{Decoder, Encoder},
 };
-use utils::traits::{
-    protocol_message::ProtocolMessage,
-    reader::{ReadFrom, ReadRemainingFrom, TryReadFrom, TryReadRemainingFrom},
-    writer::WriteTo,
+use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
+
+use crate::{
+    channel_data::{
+        ChannelData, TURN_CHANNEL_DATA_FIRST_BYTE_MAX, TURN_CHANNEL_DATA_FIRST_BYTE_MIN,
+        TURN_CHANNEL_DATA_HEADER_LEN,
+    },
+    errors::{TurnMessageError, TurnMessageResult},
 };
 
-use crate::{channel_data::ChannelData, errors::TurnMessageError};
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Stun(stun_formats::message::Message),
     ChannelData(ChannelData),
@@ -43,74 +45,103 @@ impl From<ChannelData> for Message {
     }
 }
 
-impl<R: std::io::Read> ReadFrom<R> for Message {
+impl Message {
+    /// Decode a single UDP datagram (or pre-framed packet) without copying the input slice.
+    pub fn decode(raw: &[u8]) -> TurnMessageResult<Self> {
+        Self::decode_from_slice(raw)
+    }
+
+    /// Encode a single UDP datagram (unpadded `ChannelData` per RFC 8656 §12.5).
+    pub fn encode(&self) -> TurnMessageResult<Bytes> {
+        self.encode_to_bytes()
+    }
+}
+
+impl WireDecode for Message {
     type Error = TurnMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let first_byte = reader.read_u8()?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let first_byte = reader.peek_u8()?;
         match first_byte {
-            0..=3 => {
-                let first = [first_byte];
-                let mut chained = std::io::Read::chain(first.as_slice(), reader);
-                let stun_message = stun_formats::message::Message::read_from(&mut chained)?;
-                Ok(Self::Stun(stun_message))
-            }
-            0x40..=0x4F => {
-                let channel_data = ChannelData::read_remaining_from(first_byte, reader)?;
-                Ok(Self::ChannelData(channel_data))
-            }
+            0..=3 => Ok(Self::Stun(
+                <stun_formats::message::Message as WireDecode>::decode(reader)?,
+            )),
+            TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX => Ok(
+                Self::ChannelData(<ChannelData as WireDecode>::decode(reader)?),
+            ),
             _ => Err(TurnMessageError::UnknownFirstByte(first_byte)),
         }
     }
 }
 
-impl<R: AsRef<[u8]>> TryReadFrom<R> for Message {
+impl WireEncode for Message {
     type Error = TurnMessageError;
-    fn try_read_from(reader: &mut io::Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        if !reader.has_remaining() {
-            return Ok(None);
-        }
-        let first_byte = reader.chunk()[0];
-        match first_byte {
-            0..=3 => {
-                let stun_message =
-                    stun_formats::message::Message::try_read_from(reader)?.map(Self::Stun);
-                Ok(stun_message)
-            }
-            0x40..=0x4F => {
-                let _ = reader.read_u8()?;
-                let channel_data = ChannelData::try_read_remaining_from(first_byte, reader)?
-                    .map(Self::ChannelData);
-                Ok(channel_data)
-            }
-            _ => Err(TurnMessageError::UnknownFirstByte(first_byte)),
+
+    fn encoded_size_hint(&self) -> usize {
+        match self {
+            Self::Stun(stun) => stun.encoded_size_hint(),
+            Self::ChannelData(channel_data) => channel_data.encoded_size_hint(),
         }
     }
-}
 
-impl<W: io::Write> WriteTo<W> for Message {
-    type Error = TurnMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
             Self::Stun(stun) => {
-                stun.write_to(writer)?;
+                WireEncode::encode(stun, writer)?;
                 Ok(())
             }
-            Self::ChannelData(channel_data) => channel_data.write_to(writer),
+            Self::ChannelData(channel_data) => WireEncode::encode(channel_data, writer),
         }
     }
 }
 
-#[derive(Debug)]
+impl WireFrame for Message {
+    /// Inspect stream bytes without mutating `src`.
+    ///
+    /// Per RFC 8656 §12.5, over stream transports (TCP/TLS) `ChannelData` frames are padded to a
+    /// multiple of 4 bytes so the next multiplexed STUN or `ChannelData` header stays 4-byte aligned.
+    fn peek_frame_len(src: &[u8]) -> Result<Option<usize>, Self::Error> {
+        let Some(&first_byte) = src.first() else {
+            return Ok(None);
+        };
+        match first_byte {
+            0..=3 => Ok(stun_formats::header::MessageHeader::peek_total_len(src)?),
+            TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX => {
+                if src.len() < TURN_CHANNEL_DATA_HEADER_LEN {
+                    return Ok(None);
+                }
+                let len = u16::from_be_bytes([src[2], src[3]]) as usize;
+                Ok(Some(TURN_CHANNEL_DATA_HEADER_LEN + padded_len(len)))
+            }
+            _ => Err(TurnMessageError::UnknownFirstByte(first_byte)),
+        }
+    }
+}
+
+/// Stream framing codec for TURN over TCP/TLS (RFC 8656 §12.5), reusing the single [`WireDecode`]
+/// and [`WireEncode`] implementation on [`Message`] while handling 4-byte stream padding.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct MessageFramed;
 
 impl Encoder<Message> for MessageFramed {
     type Error = TurnMessageError;
-    fn encode(
-        &mut self,
-        item: Message,
-        dst: &mut tokio_util::bytes::BytesMut,
-    ) -> Result<(), Self::Error> {
-        item.write_to(&mut dst.writer())?;
+
+    fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        let is_channel_data = matches!(item, Message::ChannelData(_));
+        let hint = item.encoded_size_hint();
+        if hint > 0 {
+            dst.reserve(if is_channel_data {
+                padded_len(hint)
+            } else {
+                hint
+            });
+        }
+        let mut writer = ByteWriter::new(dst);
+        let start = writer.len();
+        WireEncode::encode(&item, &mut writer)?;
+        if is_channel_data {
+            writer.pad_since(start, 4);
+        }
         Ok(())
     }
 }
@@ -118,28 +149,65 @@ impl Encoder<Message> for MessageFramed {
 impl Decoder for MessageFramed {
     type Error = TurnMessageError;
     type Item = Message;
-    fn decode(
-        &mut self,
-        src: &mut tokio_util::bytes::BytesMut,
-    ) -> Result<Option<Self::Item>, Self::Error> {
-        let (res, position) = {
-            let mut cursor = io::Cursor::new(&src);
-            let res = Message::try_read_from(cursor.by_ref());
-            (res, cursor.position())
-        };
-        if matches!(res, Ok(Some(_))) {
-            src.advance(position as usize);
-        }
-        res
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        FramedWireCodec::<Message>::new().decode(src)
     }
 }
 
-impl ProtocolMessage for Message {
-    type Codec = MessageFramed;
-    type Error = TurnMessageError;
-    type In = Message;
-    type Out = Message;
-    fn codec() -> Self::Codec {
-        MessageFramed {}
+#[cfg(test)]
+mod tests {
+    use stun_formats::{attributes::rfc8489::Software, header::TransactionId};
+
+    use super::*;
+
+    #[test]
+    fn test_single_impl_udp_and_tcp_byte_by_byte_framing() {
+        let stun_msg = Message::Stun(
+            stun_formats::message::Message::builder()
+                .request()
+                .binding()
+                .transaction_id(TransactionId::new([0x11; 12]))
+                .attr(&Software("yams-wire".to_string()))
+                .unwrap()
+                .with_fingerprint()
+                .build()
+                .unwrap(),
+        );
+        // Odd 5-byte payload: unpadded 9 bytes on UDP, 12 bytes (3 zero pad bytes) on TCP!
+        let cd_odd = Message::ChannelData(ChannelData::new(0x4001, vec![1, 2, 3, 4, 5]));
+
+        // 1. UDP datagram roundtrip (unpadded ChannelData)
+        let udp_cd = cd_odd.encode().unwrap();
+        assert_eq!(udp_cd.len(), 4 + 5);
+        assert_eq!(Message::decode(&udp_cd).unwrap(), cd_odd);
+
+        let udp_stun = stun_msg.encode().unwrap();
+        assert_eq!(Message::decode(&udp_stun).unwrap(), stun_msg);
+
+        // 2. TCP stream framing with multiplexed STUN + odd ChannelData + STUN fed 1 byte at a time
+        let mut encoder = MessageFramed;
+        let mut tcp_wire = BytesMut::new();
+        encoder.encode(stun_msg.clone(), &mut tcp_wire).unwrap();
+        let after_first = tcp_wire.len();
+        encoder.encode(cd_odd.clone(), &mut tcp_wire).unwrap();
+        assert_eq!(
+            tcp_wire.len() - after_first,
+            12,
+            "TCP ChannelData must be 4-byte padded"
+        );
+        encoder.encode(stun_msg.clone(), &mut tcp_wire).unwrap();
+
+        let mut decoder = MessageFramed;
+        let mut recv_buf = BytesMut::new();
+        let mut decoded = Vec::new();
+        for &byte in tcp_wire.iter() {
+            recv_buf.extend_from_slice(&[byte]);
+            while let Some(frame) = decoder.decode(&mut recv_buf).unwrap() {
+                decoded.push(frame);
+            }
+        }
+        assert!(recv_buf.is_empty());
+        assert_eq!(decoded, vec![stun_msg.clone(), cd_odd, stun_msg]);
     }
 }

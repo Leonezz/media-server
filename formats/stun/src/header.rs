@@ -1,25 +1,15 @@
 //! RFC 8489 §5 STUN Message Header.
 
-use std::{
-    fmt,
-    io::{self, Cursor, Read},
-    ops::Deref,
-};
+use std::{fmt, ops::Deref};
 
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use tokio_util::bytes::Buf;
-use utils::{
-    random::random_fill,
-    traits::{
-        fixed_packet::FixedPacket,
-        reader::{ReadFrom, ReadRemainingFrom, TryReadFrom, TryReadRemainingFrom},
-        writer::WriteTo,
-    },
-};
+use utils::random::random_fill;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{errors::StunMessageError, methods::StunMethod};
 
 pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+pub const STUN_HEADER_LEN: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MessageClass {
@@ -195,6 +185,8 @@ impl Default for MessageHeader {
 }
 
 impl MessageHeader {
+    pub const LEN: usize = STUN_HEADER_LEN;
+
     pub fn new(
         stun_message_type: MessageType,
         message_length: u16,
@@ -206,6 +198,36 @@ impl MessageHeader {
             magic_cookie: STUN_MAGIC_COOKIE,
             transaction_id,
         }
+    }
+
+    /// Inspect `src` without consuming bytes and return the full STUN frame length
+    /// (`20 + message_length`) once at least 20 header bytes are buffered.
+    pub fn peek_total_len(src: &[u8]) -> Result<Option<usize>, StunMessageError> {
+        if src.len() < Self::LEN {
+            return Ok(None);
+        }
+        let message_type = u16::from_be_bytes([src[0], src[1]]);
+        if (message_type >> 14) != 0 {
+            return Err(StunMessageError::SyntaxError(format!(
+                "first two bits must be 0: 0x{:04x}",
+                message_type
+            )));
+        }
+        let message_length = u16::from_be_bytes([src[2], src[3]]);
+        if (message_length & 0b11) != 0 {
+            return Err(StunMessageError::SyntaxError(format!(
+                "message length is not multiple of 4: {}",
+                message_length
+            )));
+        }
+        let magic_cookie = u32::from_be_bytes([src[4], src[5], src[6], src[7]]);
+        if magic_cookie != STUN_MAGIC_COOKIE {
+            return Err(StunMessageError::SyntaxError(format!(
+                "wrong magic cookie: 0x{:08x}",
+                magic_cookie
+            )));
+        }
+        Ok(Some(Self::LEN + message_length as usize))
     }
 }
 
@@ -222,17 +244,11 @@ impl fmt::Display for MessageHeader {
     }
 }
 
-impl FixedPacket for MessageHeader {
-    fn bytes_count() -> usize {
-        20
-    }
-}
-
-impl<R: Read> ReadRemainingFrom<u8, R> for MessageHeader {
+impl WireDecode for MessageHeader {
     type Error = StunMessageError;
-    fn read_remaining_from(first_byte: u8, reader: &mut R) -> Result<Self, Self::Error> {
-        let second_byte = reader.read_u8()?;
-        let message_type = u16::from_be_bytes([first_byte, second_byte]);
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let message_type = reader.read_u16_be()?;
         if (message_type >> 14) != 0 {
             return Err(StunMessageError::SyntaxError(format!(
                 "first two bits must be 0: 0x{:04x}",
@@ -240,22 +256,21 @@ impl<R: Read> ReadRemainingFrom<u8, R> for MessageHeader {
             )));
         }
         let stun_message_type = MessageType::from(message_type);
-        let message_length = reader.read_u16::<BigEndian>()?;
+        let message_length = reader.read_u16_be()?;
         if (message_length & 0b11) != 0 {
             return Err(StunMessageError::SyntaxError(format!(
                 "message length is not multiple of 4: {}",
                 message_length
             )));
         }
-        let magic_cookie = reader.read_u32::<BigEndian>()?;
+        let magic_cookie = reader.read_u32_be()?;
         if magic_cookie != STUN_MAGIC_COOKIE {
             return Err(StunMessageError::SyntaxError(format!(
                 "wrong magic cookie: 0x{:08x}",
                 magic_cookie
             )));
         }
-        let mut tx = [0u8; 12];
-        reader.read_exact(&mut tx)?;
+        let tx = reader.read_array::<12>()?;
         Ok(Self {
             stun_message_type,
             message_length,
@@ -265,44 +280,18 @@ impl<R: Read> ReadRemainingFrom<u8, R> for MessageHeader {
     }
 }
 
-impl<R: Read> ReadFrom<R> for MessageHeader {
+impl WireEncode for MessageHeader {
     type Error = StunMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let first_byte = reader.read_u8()?;
-        Self::read_remaining_from(first_byte, reader)
-    }
-}
 
-impl<R: AsRef<[u8]>> TryReadRemainingFrom<u8, R> for MessageHeader {
-    type Error = StunMessageError;
-    fn try_read_remaining_from(
-        first_byte: u8,
-        reader: &mut Cursor<R>,
-    ) -> Result<Option<Self>, Self::Error> {
-        if reader.remaining() < Self::bytes_count() - 1 {
-            return Ok(None);
-        }
-        Self::read_remaining_from(first_byte, reader).map(Some)
+    fn encoded_size_hint(&self) -> usize {
+        Self::LEN
     }
-}
 
-impl<R: AsRef<[u8]>> TryReadFrom<R> for MessageHeader {
-    type Error = StunMessageError;
-    fn try_read_from(reader: &mut Cursor<R>) -> Result<Option<Self>, Self::Error> {
-        if reader.remaining() < Self::bytes_count() {
-            return Ok(None);
-        }
-        Self::read_from(reader).map(Some)
-    }
-}
-
-impl<W: io::Write> WriteTo<W> for MessageHeader {
-    type Error = StunMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u16::<BigEndian>(u16::from(self.stun_message_type))?;
-        writer.write_u16::<BigEndian>(self.message_length)?;
-        writer.write_u32::<BigEndian>(self.magic_cookie)?;
-        writer.write_all(&self.transaction_id.0)?;
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u16_be(u16::from(self.stun_message_type));
+        writer.write_u16_be(self.message_length);
+        writer.write_u32_be(self.magic_cookie);
+        writer.write_slice(&self.transaction_id.0);
         Ok(())
     }
 }

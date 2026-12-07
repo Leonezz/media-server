@@ -1,12 +1,7 @@
 //! RFC 8656 TURN STUN Attributes.
 
-use std::{
-    fmt,
-    io::{Read, Write},
-    net::SocketAddr,
-};
+use std::{fmt, net::SocketAddr};
 
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use iana_formats::{
     address_family::{AddressFamily, AddressFamilyStatic, IPv4, IPv6},
     protocol_numbers::Protocol,
@@ -16,6 +11,8 @@ use stun_formats::{
     errors::{StunMessageError, StunMessageResult},
     header::TransactionId,
 };
+use tokio_util::bytes::BytesMut;
+use wire_codec::{ByteReader, ByteWriter};
 
 pub const ATTR_CHANNEL_NUMBER: u16 = 0x000C;
 pub const ATTR_LIFETIME: u16 = 0x000D;
@@ -62,8 +59,7 @@ impl StunAttributeExt for ChannelNumber {
                 value.len()
             )));
         }
-        let mut cursor = value;
-        let num = cursor.read_u16::<BigEndian>()?;
+        let num = ByteReader::from_slice(value).read_u16_be()?;
         if !(Self::MIN..=Self::MAX).contains(&num) {
             return Err(StunMessageError::InvalidAttribute(format!(
                 "channel number 0x{:04x} out of valid range 0x4000..=0x4FFF",
@@ -74,10 +70,11 @@ impl StunAttributeExt for ChannelNumber {
     }
 
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
-        let mut val = Vec::with_capacity(4);
-        val.write_u16::<BigEndian>(self.0)?;
-        val.write_u16::<BigEndian>(0)?;
-        Ok(val)
+        let mut val = BytesMut::with_capacity(4);
+        let mut writer = ByteWriter::new(&mut val);
+        writer.write_u16_be(self.0);
+        writer.write_u16_be(0);
+        Ok(val.to_vec())
     }
 }
 
@@ -105,8 +102,7 @@ impl StunAttributeExt for Lifetime {
                 value.len()
             )));
         }
-        let mut cursor = value;
-        Ok(Self(cursor.read_u32::<BigEndian>()?))
+        Ok(Self(ByteReader::from_slice(value).read_u32_be()?))
     }
 
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
@@ -443,8 +439,8 @@ impl StunAttributeExt for AddressErrorCode {
                 value.len()
             )));
         }
-        let mut cursor = value;
-        let family_byte = cursor.read_u8()?;
+        let mut reader = ByteReader::from_slice(value);
+        let family_byte = reader.read_u8()?;
         let family = match family_byte {
             0x01 => IPv4::ADDRESS_FAMILY,
             0x02 => IPv6::ADDRESS_FAMILY,
@@ -455,11 +451,10 @@ impl StunAttributeExt for AddressErrorCode {
                 )));
             }
         };
-        let class_bits = cursor.read_u16::<BigEndian>()?;
+        let class_bits = reader.read_u16_be()?;
         let class = class_bits & 0x07;
-        let number = cursor.read_u8()? as u16;
-        let mut reason_phrase = String::new();
-        cursor.read_to_string(&mut reason_phrase)?;
+        let number = reader.read_u8()? as u16;
+        let reason_phrase = String::from_utf8(reader.read_remaining_vec())?;
         Ok(Self {
             family,
             code: class * 100 + number,
@@ -470,12 +465,13 @@ impl StunAttributeExt for AddressErrorCode {
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
         let class = (self.code / 100) & 0x07;
         let number = (self.code % 100) as u8;
-        let mut val = Vec::with_capacity(4 + self.reason_phrase.len());
-        val.write_u8(self.family.inner() as u8)?;
-        val.write_u16::<BigEndian>(class)?;
-        val.write_u8(number)?;
-        val.write_all(self.reason_phrase.as_bytes())?;
-        Ok(val)
+        let mut val = BytesMut::with_capacity(4 + self.reason_phrase.len());
+        let mut writer = ByteWriter::new(&mut val);
+        writer.write_u8(self.family.inner() as u8);
+        writer.write_u16_be(class);
+        writer.write_u8(number);
+        writer.write_slice(self.reason_phrase.as_bytes());
+        Ok(val.to_vec())
     }
 }
 
@@ -507,11 +503,11 @@ impl StunAttributeExt for Icmp {
                 value.len()
             )));
         }
-        let mut cursor = value;
-        let _reserved = cursor.read_u16::<BigEndian>()?;
-        let icmp_type = cursor.read_u8()?;
-        let icmp_code = cursor.read_u8()?;
-        let error_data = cursor.read_u32::<BigEndian>()?;
+        let mut reader = ByteReader::from_slice(value);
+        let _reserved = reader.read_u16_be()?;
+        let icmp_type = reader.read_u8()?;
+        let icmp_code = reader.read_u8()?;
+        let error_data = reader.read_u32_be()?;
         Ok(Self {
             icmp_type,
             icmp_code,
@@ -520,22 +516,21 @@ impl StunAttributeExt for Icmp {
     }
 
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
-        let mut val = Vec::with_capacity(8);
-        val.write_u16::<BigEndian>(0)?;
-        val.write_u8(self.icmp_type)?;
-        val.write_u8(self.icmp_code)?;
-        val.write_u32::<BigEndian>(self.error_data)?;
-        Ok(val)
+        let mut val = BytesMut::with_capacity(8);
+        let mut writer = ByteWriter::new(&mut val);
+        writer.write_u16_be(0);
+        writer.write_u8(self.icmp_type);
+        writer.write_u8(self.icmp_code);
+        writer.write_u32_be(self.error_data);
+        Ok(val.to_vec())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::io::Cursor;
     use stun_formats::{builder::MessageBuilder, message::Message as StunMessage};
-    use utils::traits::{reader::ReadFrom, writer::WriteTo};
 
+    use super::*;
     use crate::{channel_data::ChannelData, message::Message as TurnMessage, methods};
 
     #[test]
@@ -579,10 +574,9 @@ mod tests {
             .build()
             .unwrap();
 
-        let mut wire = Vec::new();
-        TurnMessage::Stun(msg).write_to(&mut wire).unwrap();
+        let wire = TurnMessage::Stun(msg).encode().unwrap();
 
-        let decoded = TurnMessage::read_from(&mut Cursor::new(&wire)).unwrap();
+        let decoded = TurnMessage::decode(&wire).unwrap();
         let TurnMessage::Stun(parsed) = decoded else {
             panic!("expected STUN message");
         };
@@ -637,16 +631,13 @@ mod tests {
     #[test]
     fn test_channel_data_roundtrip() {
         let cd = ChannelData::new(0x4002, b"rtp-payload".to_vec());
-        let mut wire = Vec::new();
-        TurnMessage::ChannelData(cd.clone())
-            .write_to(&mut wire)
-            .unwrap();
+        let wire = TurnMessage::ChannelData(cd.clone()).encode().unwrap();
 
-        let decoded = TurnMessage::read_from(&mut Cursor::new(&wire)).unwrap();
+        let decoded = TurnMessage::decode(&wire).unwrap();
         let TurnMessage::ChannelData(parsed) = decoded else {
             panic!("expected ChannelData");
         };
         assert_eq!(parsed, cd);
-        let _ = StunMessage::read_from(&mut Cursor::new(&wire)).unwrap_err();
+        let _ = StunMessage::decode(&wire).unwrap_err();
     }
 }

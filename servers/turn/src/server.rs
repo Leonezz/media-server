@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashMap,
-    io::Cursor,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
 };
@@ -17,7 +16,6 @@ use tokio::{
 };
 use tokio_util::codec::Framed;
 use turn_formats::message::{Message, MessageFramed};
-use utils::traits::{reader::ReadFrom, writer::WriteTo};
 
 use crate::{
     errors::{TurnSessionError, TurnSessionResult},
@@ -94,8 +92,7 @@ impl TurnServer {
             tokio::select! {
                 recv = socket.recv_from(&mut recv_buf) => {
                     let (n, remote_addr) = recv?;
-                    let mut cursor = Cursor::new(&recv_buf[..n]);
-                    let Ok(msg) = Message::read_from(&mut cursor) else {
+                    let Ok(msg) = Message::decode(&recv_buf[..n]) else {
                         continue;
                     };
 
@@ -113,8 +110,7 @@ impl TurnServer {
                     let sock_out = Arc::clone(&socket);
                     tokio::spawn(async move {
                         while let Some(out_msg) = out_rx.recv().await {
-                            let mut bytes = Vec::with_capacity(256);
-                            if out_msg.write_to(&mut bytes).is_ok() {
+                            if let Ok(bytes) = out_msg.encode() {
                                 let _ = sock_out.send_to(&bytes, remote_addr).await;
                             }
                         }

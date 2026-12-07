@@ -4,7 +4,6 @@ use crate::{FrameType, MediaFrameTimestamp};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
 };
-use utils::traits::dynamic_sized_packet::DynamicSizedPacket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodecCommon {
@@ -148,7 +147,8 @@ impl VideoFrameUnit {
         match self {
             Self::H264 { nal_units } => nal_units
                 .iter()
-                .fold(0, |prev, item| prev + item.get_packet_bytes_count()),
+                .map(|item| item.encoded_len())
+                .sum::<usize>(),
         }
         .checked_add(self.units_cnt().checked_mul(delimiter_size).unwrap())
         .unwrap()

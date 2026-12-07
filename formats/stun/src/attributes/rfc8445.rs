@@ -1,8 +1,6 @@
 //! RFC 8445 ICE STUN Attributes implementing [`StunAttributeExt`].
 
-use std::io::Cursor;
-
-use byteorder::{BigEndian, ReadBytesExt};
+use wire_codec::ByteReader;
 
 use crate::{
     attributes::StunAttributeExt,
@@ -21,7 +19,7 @@ impl StunAttributeExt for Priority {
                 "PRIORITY must be 4 bytes".to_string(),
             ));
         }
-        Ok(Self(Cursor::new(value).read_u32::<BigEndian>()?))
+        Ok(Self(ByteReader::from_slice(value).read_u32_be()?))
     }
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
         Ok(self.0.to_be_bytes().to_vec())
@@ -52,7 +50,7 @@ impl StunAttributeExt for IceControlled {
                 "ICE-CONTROLLED must be 8 bytes".to_string(),
             ));
         }
-        Ok(Self(Cursor::new(value).read_u64::<BigEndian>()?))
+        Ok(Self(ByteReader::from_slice(value).read_u64_be()?))
     }
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
         Ok(self.0.to_be_bytes().to_vec())
@@ -70,7 +68,7 @@ impl StunAttributeExt for IceControlling {
                 "ICE-CONTROLLING must be 8 bytes".to_string(),
             ));
         }
-        Ok(Self(Cursor::new(value).read_u64::<BigEndian>()?))
+        Ok(Self(ByteReader::from_slice(value).read_u64_be()?))
     }
     fn encode_value(&self, _tx_id: &TransactionId) -> StunMessageResult<Vec<u8>> {
         Ok(self.0.to_be_bytes().to_vec())

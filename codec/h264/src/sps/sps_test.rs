@@ -1,11 +1,9 @@
 #[cfg(test)]
 mod test {
-    use bitstream_io::BitRead;
-    use utils::traits::reader::BitwiseReadFrom;
+    use wire_codec::{BitDecode, BitRead, RbspBitReader};
 
     use crate::{
         nalu::NalUnit,
-        rbsp::rbsp_extract,
         sps::{FrameCropping, ProfileIdcRelated, Sps},
         vui::{
             AspectRatioInfo, BitstreamRestriction, ColourDescription, TimingInfo, VideoSignalType,
@@ -100,10 +98,11 @@ mod test {
             }),
         };
         let nalu: NalUnit = (&sps).into();
-        let bytes = rbsp_extract(&nalu.body[..]);
-        let mut reader = bitstream_io::BitReader::endian(&bytes[..], bitstream_io::BigEndian);
-        let sps_parsed = Sps::read_from(reader.by_ref()).unwrap();
+        let mut reader = RbspBitReader::new(&nalu.body);
+        let sps_parsed = Sps::decode_bits(&mut reader).unwrap();
+        assert!(!reader.more_rbsp_data());
         assert!(reader.read_bit().unwrap());
         assert_eq!(sps_parsed.seq_parameter_set_id, 0);
+        assert_eq!(Sps::try_from(&nalu).unwrap().seq_parameter_set_id, 0);
     }
 }

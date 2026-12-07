@@ -1,10 +1,14 @@
 use thiserror::Error;
+use wire_codec::WireCodecError;
 
 use crate::audio::AudioConfig;
+
 #[derive(Debug, Error)]
 pub enum CodecCommonError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("wire codec error: {0}")]
+    Wire(#[from] WireCodecError),
     #[error("invalid codec id: {0}")]
     InvalidCodecId(u8),
     #[error("invalid nalu size length minus one: {0}")]
@@ -16,4 +20,5 @@ pub enum CodecCommonError {
     #[error("invalid sampling frequency index: {0}")]
     InvalidSamplingFrequencyIndex(u8),
 }
+
 pub type CodecCommonResult<T> = Result<T, CodecCommonError>;

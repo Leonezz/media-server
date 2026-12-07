@@ -15,4 +15,5 @@ tokio-util = { workspace = true, features = ["full"] }
 url = { workspace = true }
 
 utils = { workspace = true }
+wire-codec = { workspace = true }
 sdp-formats = { workspace = true }

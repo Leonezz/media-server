@@ -1,13 +1,13 @@
-use std::{fmt, io::Read};
+use std::fmt;
 
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use tokio_util::bytes::Buf;
-use utils::traits::{
-    reader::{ReadRemainingFrom, TryReadRemainingFrom},
-    writer::WriteTo,
-};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
-use crate::errors::TurnMessageError;
+use crate::errors::{TurnMessageError, TurnMessageResult};
+
+pub const TURN_CHANNEL_DATA_FIRST_BYTE_MIN: u8 = 0x40;
+pub const TURN_CHANNEL_DATA_FIRST_BYTE_MAX: u8 = 0x4F;
+pub const TURN_CHANNEL_DATA_HEADER_LEN: usize = 4;
 
 //  0                   1                   2                   3
 //  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -47,23 +47,29 @@ impl ChannelData {
             application_data: data,
         }
     }
+
+    pub fn decode(raw: &[u8]) -> TurnMessageResult<Self> {
+        Self::decode_from_slice(raw)
+    }
+
+    pub fn encode(&self) -> TurnMessageResult<tokio_util::bytes::Bytes> {
+        self.encode_to_bytes()
+    }
 }
 
-pub const TURN_CHANNEL_DATA_FIRST_BYTE_MIN: u8 = 0x40;
-pub const TURN_CHANNEL_DATA_FIRST_BYTE_MAX: u8 = 0x4F;
-
-impl<R: std::io::Read> ReadRemainingFrom<u8, R> for ChannelData {
+impl WireDecode for ChannelData {
     type Error = TurnMessageError;
-    fn read_remaining_from(header: u8, reader: &mut R) -> Result<Self, Self::Error> {
-        if !(TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX).contains(&header)
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let first_byte = reader.peek_u8()?;
+        if !(TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX)
+            .contains(&first_byte)
         {
-            return Err(TurnMessageError::NotChannelData(header));
+            return Err(TurnMessageError::NotChannelData(first_byte));
         }
-        let second_byte = reader.read_u8()?;
-        let channel_number = u16::from_be_bytes([header, second_byte]);
-        let length = reader.read_u16::<BigEndian>()?;
-        let mut application_data = vec![0_u8; length as usize];
-        reader.read_exact(&mut application_data)?;
+        let channel_number = reader.read_u16_be()?;
+        let length = reader.read_u16_be()?;
+        let application_data = reader.read_vec(length as usize)?;
         Ok(Self {
             channel_number,
             length,
@@ -72,41 +78,23 @@ impl<R: std::io::Read> ReadRemainingFrom<u8, R> for ChannelData {
     }
 }
 
-impl<R: AsRef<[u8]>> TryReadRemainingFrom<u8, R> for ChannelData {
+impl WireEncode for ChannelData {
     type Error = TurnMessageError;
-    fn try_read_remaining_from(
-        header: u8,
-        reader: &mut std::io::Cursor<R>,
-    ) -> Result<Option<Self>, Self::Error> {
-        if !(TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX).contains(&header)
-        {
-            return Err(TurnMessageError::NotChannelData(header));
-        }
-        if reader.remaining() < 3 {
-            return Ok(None);
-        }
-        let second_byte = reader.read_u8()?;
-        let channel_number = u16::from_be_bytes([header, second_byte]);
-        let length = reader.read_u16::<BigEndian>()?;
-        if reader.remaining() < length as usize {
-            return Ok(None);
-        }
-        let mut application_data = vec![0_u8; length as usize];
-        reader.read_exact(&mut application_data)?;
-        Ok(Some(Self {
-            channel_number,
-            length,
-            application_data,
-        }))
-    }
-}
 
-impl<W: std::io::Write> WriteTo<W> for ChannelData {
-    type Error = TurnMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_u16::<BigEndian>(self.channel_number)?;
-        writer.write_u16::<BigEndian>(self.length)?;
-        writer.write_all(&self.application_data)?;
+    fn encoded_size_hint(&self) -> usize {
+        TURN_CHANNEL_DATA_HEADER_LEN + self.application_data.len()
+    }
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let len = u16::try_from(self.application_data.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "channel data payload exceeds 65535 bytes",
+            )
+        })?;
+        writer.write_u16_be(self.channel_number);
+        writer.write_u16_be(len);
+        writer.write_slice(&self.application_data);
         Ok(())
     }
 }

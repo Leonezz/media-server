@@ -4,9 +4,10 @@
 use std::io;
 
 use tokio_util::{
-    bytes::{Buf, BufMut, Bytes, BytesMut},
+    bytes::{Buf, Bytes, BytesMut},
     codec::{Decoder, Encoder},
 };
+use wire_codec::{ByteReader, ByteWriter};
 
 /// Maximum permitted RFC 4571 frame length over ICE-TCP (16 KiB guards against OOM on rogue peers).
 pub const MAX_RFC4571_FRAME_LEN: usize = 16_384;
@@ -28,6 +29,23 @@ impl Rfc4571Framed {
     pub fn new(max_frame_len: usize) -> Self {
         Self { max_frame_len }
     }
+
+    /// Inspect `src` without consuming bytes and return the outer RFC 4571 frame length (`2 + len`).
+    pub fn peek_frame_len(&self, src: &[u8]) -> Result<Option<usize>, io::Error> {
+        if src.len() < 2 {
+            return Ok(None);
+        }
+        let len = ByteReader::from_slice(src)
+            .read_u16_be()
+            .expect("2 bytes checked") as usize;
+        if len == 0 || len > self.max_frame_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid RFC 4571 frame length: {}", len),
+            ));
+        }
+        Ok(Some(2 + len))
+    }
 }
 
 impl Decoder for Rfc4571Framed {
@@ -35,22 +53,15 @@ impl Decoder for Rfc4571Framed {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < 2 {
+        let Some(total_len) = self.peek_frame_len(src)? else {
             return Ok(None);
-        }
-        let len = u16::from_be_bytes([src[0], src[1]]) as usize;
-        if len == 0 || len > self.max_frame_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid RFC 4571 frame length: {}", len),
-            ));
-        }
-        if src.len() < 2 + len {
-            src.reserve(2 + len - src.len());
+        };
+        if src.len() < total_len {
+            src.reserve(total_len - src.len());
             return Ok(None);
         }
         src.advance(2);
-        Ok(Some(src.split_to(len)))
+        Ok(Some(src.split_to(total_len - 2)))
     }
 }
 
@@ -58,12 +69,21 @@ impl Encoder<Bytes> for Rfc4571Framed {
     type Error = io::Error;
 
     fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        self.encode(item.as_ref(), dst)
+    }
+}
+
+impl Encoder<&[u8]> for Rfc4571Framed {
+    type Error = io::Error;
+
+    fn encode(&mut self, item: &[u8], dst: &mut BytesMut) -> Result<(), Self::Error> {
         let len = u16::try_from(item.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "RFC 4571 frame exceeds 65535")
         })?;
         dst.reserve(2 + item.len());
-        dst.put_u16(len);
-        dst.extend_from_slice(&item);
+        let mut writer = ByteWriter::new(dst);
+        writer.write_u16_be(len);
+        writer.write_slice(item);
         Ok(())
     }
 }

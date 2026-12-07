@@ -32,6 +32,7 @@ members = [
     "servers/*",
     "unifiedio",
     "utils",
+    "wire",
     "observability",
     "streamcenter",
     "debug_tools",
@@ -133,6 +134,7 @@ server-utils = { path = "servers/utils" }
 unified-io = { path = "unifiedio" }
 
 utils = { path = "utils" }
+wire-codec = { path = "wire" }
 
 stream-center = { path = "streamcenter" }
 flv-adapter = { path = "adapters/flv" }

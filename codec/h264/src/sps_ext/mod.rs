@@ -1,74 +1,55 @@
-use bitstream_io::BitWrite;
-use num::ToPrimitive;
-use tokio_util::bytes::Bytes;
-use utils::traits::{dynamic_sized_packet::DynamicSizedBitsPacket, writer::BitwiseWriteTo};
+use wire_codec::{BitDecode, BitEncode, BitWrite, MsbBitWriter, RbspBitReader};
 
-use crate::{exp_golomb::find_ue_bits_count, nalu::NalUnit, nalu_header::NaluHeader};
+use crate::{errors::H264CodecError, nalu::NalUnit, nalu_header::NaluHeader, nalu_type::NALUType};
 
 pub mod reader;
 pub mod writer;
 
 #[derive(Debug, Clone)]
 pub struct AuxFormatIdcRelated {
-    pub bit_depth_aux_minus8: u8,     // ue(v), in [0, 4]
-    pub alpha_incr_flag: bool,        // u(1)
-    pub alpha_opaque_value: u16,      // u(v), v = bit_depth_aux_minus8 + 9
-    pub alpha_transparent_value: u16, // u(v), v = bit_depth_aux_minus8 + 9
+    pub bit_depth_aux_minus8: u8,
+    pub alpha_incr_flag: bool,
+    pub alpha_opaque_value: u16,
+    pub alpha_transparent_value: u16,
 }
 
-impl DynamicSizedBitsPacket for AuxFormatIdcRelated {
-    fn get_packet_bits_count(&self) -> usize {
-        find_ue_bits_count(self.bit_depth_aux_minus8).unwrap() +
-        1 + // alpha_incr_flag
-        self.bit_depth_aux_minus8.to_usize().unwrap() + 9 +
-        self.bit_depth_aux_minus8.to_usize().unwrap() + 9
-    }
-}
-
-/// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
-/// Section 7.3.2.1.2 Sequence parameter set extension RBSP syntax
+/// @see: Recommendation ITU-T H.264 Section 7.3.2.1.2 Sequence parameter set extension RBSP syntax
 #[derive(Debug, Clone)]
 pub struct SpsExt {
-    pub seq_parameter_set_id: u64, // ue(v)
-    pub aux_format_idc: u8,        // ue(v), in [0, 3]
-    /// if( aux_format_idc != 0 ) {
+    pub seq_parameter_set_id: u64,
+    pub aux_format_idc: u8,
     pub aux_format_idc_related: Option<AuxFormatIdcRelated>,
-    /// }
-    pub additional_extension_flag: bool, // u(1)
-}
-
-impl DynamicSizedBitsPacket for SpsExt {
-    fn get_packet_bits_count(&self) -> usize {
-        find_ue_bits_count(self.seq_parameter_set_id).unwrap()
-            + find_ue_bits_count(self.aux_format_idc).unwrap()
-            + self
-                .aux_format_idc_related
-                .as_ref()
-                .map_or(0, |v| v.get_packet_bits_count())
-            + 1 // additional_extension_flag
-    }
+    pub additional_extension_flag: bool,
 }
 
 impl From<&SpsExt> for NalUnit {
     fn from(value: &SpsExt) -> Self {
-        let mut bytes = Vec::with_capacity(
-            value
-                .get_packet_bits_count()
-                .checked_add(8)
-                .and_then(|v| v.checked_div(8))
-                .unwrap(),
-        );
-        let mut writer = bitstream_io::BitWriter::endian(&mut bytes, bitstream_io::BigEndian);
-        value.write_to(writer.by_ref()).unwrap();
-        writer.write_bit(true).unwrap();
-        writer.byte_align().unwrap();
+        let mut writer = MsbBitWriter::with_capacity(16);
+        value
+            .encode_bits(&mut writer)
+            .expect("valid SpsExt encoding");
+        writer.write_rbsp_trailing_bits();
         Self {
             header: NaluHeader {
                 forbidden_zero_bit: false,
                 nal_ref_idc: 3,
-                nal_unit_type: crate::nalu_type::NALUType::SPSExtension,
+                nal_unit_type: NALUType::SPSExtension,
             },
-            body: Bytes::from_owner(bytes),
+            body: writer.into_ebsp_bytes(),
         }
+    }
+}
+
+impl TryFrom<&NalUnit> for SpsExt {
+    type Error = H264CodecError;
+
+    fn try_from(nalu: &NalUnit) -> Result<Self, Self::Error> {
+        if nalu.header.nal_unit_type != NALUType::SPSExtension {
+            return Err(H264CodecError::UnknownNaluType(
+                nalu.header.nal_unit_type.into(),
+            ));
+        }
+        let mut reader = RbspBitReader::new(&nalu.body);
+        Self::decode_bits(&mut reader)
     }
 }

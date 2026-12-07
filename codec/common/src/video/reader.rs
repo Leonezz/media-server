@@ -1,82 +1,48 @@
-use std::io::{self, Read};
-
-use byteorder::ReadBytesExt;
-use num::ToPrimitive;
-use tokio_util::bytes::{Buf, Bytes};
-use utils::traits::reader::ReadFrom;
+use tokio_util::bytes::Bytes;
+use wire_codec::{
+    ByteReader, NaluPackaging, WireDecode,
+    nalu::{split_annexb_nalus, split_length_prefixed_nalus},
+};
 
 use crate::errors::{CodecCommonError, CodecCommonResult};
 
 use super::{VideoCodecCommon, VideoFrameUnit};
 
+/// Zero-copy split of Annex-B NALU stream from [`Bytes`].
+#[inline]
+pub fn split_nalu_bytes_by_start_codes(bytes: Bytes) -> Vec<Bytes> {
+    split_annexb_nalus(bytes)
+}
+
 pub fn split_nalu_by_start_codes(bytes: &[u8]) -> CodecCommonResult<Vec<Bytes>> {
-    let mut nalu_bytes = Vec::new();
-    let len = bytes.len();
-    let mut nalu_start: Option<usize> = None;
-    let mut i = 2;
+    Ok(split_annexb_nalus(Bytes::copy_from_slice(bytes)))
+}
 
-    while i < len {
-        let Some(rel) = bytes[i..].iter().position(|&b| b == 1) else {
-            break;
-        };
-        let one_idx = i + rel;
-        if bytes[one_idx - 1] == 0 && bytes[one_idx - 2] == 0 {
-            let sc_start = if one_idx >= 3 && bytes[one_idx - 3] == 0 {
-                one_idx - 3
-            } else {
-                one_idx - 2
-            };
-            if let Some(start) = nalu_start
-                && start < sc_start
-            {
-                nalu_bytes.push(Bytes::copy_from_slice(&bytes[start..sc_start]));
-            }
-            nalu_start = Some(one_idx + 1);
-            i = one_idx + 3;
-        } else {
-            i = one_idx + 1;
-        }
+/// Zero-copy split of length-prefixed (`1 | 2 | 4`-byte) NALU stream from [`Bytes`].
+pub fn split_nalu_bytes_by_size_length(
+    bytes: Bytes,
+    nalu_size_length: u8,
+) -> CodecCommonResult<Vec<Bytes>> {
+    if !matches!(nalu_size_length, 1 | 2 | 4) {
+        return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
+            nalu_size_length.wrapping_sub(1),
+        ));
     }
-
-    if let Some(start) = nalu_start
-        && start < len
-    {
-        nalu_bytes.push(Bytes::copy_from_slice(&bytes[start..len]));
-    }
-    Ok(nalu_bytes)
+    let mut reader = ByteReader::from_bytes(bytes);
+    Ok(split_length_prefixed_nalus(&mut reader, nalu_size_length)?)
 }
 
 pub fn split_nalu_by_nalu_size_length(
     bytes: &[u8],
     nalu_size_length: u8,
 ) -> CodecCommonResult<Vec<Bytes>> {
-    if nalu_size_length != 1 && nalu_size_length != 2 && nalu_size_length != 4 {
+    if !matches!(nalu_size_length, 1 | 2 | 4) {
         return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
-            nalu_size_length - 1,
+            nalu_size_length.wrapping_sub(1),
         ));
     }
-
-    let nalu_size_length = nalu_size_length.to_usize().unwrap();
-    let mut nalu_bytes = Vec::new();
-    let mut cursor = io::Cursor::new(bytes);
-    while cursor.has_remaining() {
-        let nalu_size = match nalu_size_length {
-            1 => cursor.read_u8()?.to_usize().unwrap(),
-            2 => cursor
-                .read_u16::<byteorder::BigEndian>()?
-                .to_usize()
-                .unwrap(),
-            4 => cursor
-                .read_u32::<byteorder::BigEndian>()?
-                .to_usize()
-                .unwrap(),
-            _ => unreachable!(),
-        };
-        let mut buf = vec![0; nalu_size as usize];
-        cursor.read_exact(&mut buf)?;
-        nalu_bytes.push(Bytes::from_owner(buf));
-    }
-    Ok(nalu_bytes)
+    let mut reader = ByteReader::from_slice(bytes);
+    Ok(split_length_prefixed_nalus(&mut reader, nalu_size_length)?)
 }
 
 pub fn parse_to_nalu_bytes(
@@ -93,14 +59,32 @@ pub fn parse_to_nalu_bytes(
 pub fn parse_to_avc_nal_units(
     bytes: Vec<Bytes>,
 ) -> CodecCommonResult<Vec<codec_h264::nalu::NalUnit>> {
-    let mut nal_units = Vec::new();
-    bytes.into_iter().try_for_each(|nalu_bytes| {
-        nal_units.push(codec_h264::nalu::NalUnit::read_from(
-            &mut nalu_bytes.reader(),
-        )?);
-        Ok::<(), CodecCommonError>(())
-    })?;
+    let mut nal_units = Vec::with_capacity(bytes.len());
+    for nalu_bytes in bytes {
+        nal_units.push(codec_h264::nalu::NalUnit::decode_from_bytes(nalu_bytes)?);
+    }
     Ok(nal_units)
+}
+
+/// Zero-copy parse of [`Bytes`] payload into a [`VideoFrameUnit`] according to [`NaluPackaging`].
+pub fn parse_nal_units_zero_copy(
+    bytes: Bytes,
+    codec_id: VideoCodecCommon,
+    packaging: NaluPackaging,
+) -> CodecCommonResult<VideoFrameUnit> {
+    match codec_id {
+        VideoCodecCommon::AVC => {
+            let nalu_bytes = match packaging {
+                NaluPackaging::AnnexB { .. } => split_nalu_bytes_by_start_codes(bytes),
+                NaluPackaging::LengthPrefixed { len_bytes } => {
+                    split_nalu_bytes_by_size_length(bytes, len_bytes)?
+                }
+            };
+            let nal_units = parse_to_avc_nal_units(nalu_bytes)?;
+            Ok(VideoFrameUnit::H264 { nal_units })
+        }
+        _ => Err(CodecCommonError::InvalidCodecId(0)),
+    }
 }
 
 pub fn parse_to_nal_units(
@@ -108,33 +92,11 @@ pub fn parse_to_nal_units(
     codec_id: VideoCodecCommon,
     nalu_size_length: Option<u8>,
 ) -> CodecCommonResult<VideoFrameUnit> {
-    match codec_id {
-        VideoCodecCommon::AVC => {
-            let nalu_bytes = parse_to_nalu_bytes(bytes, nalu_size_length)?;
-            let nal_units = parse_to_avc_nal_units(nalu_bytes)?;
-            Ok(VideoFrameUnit::H264 { nal_units })
-        }
-        _ => unimplemented!(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_split_nalu_by_start_codes_3_and_4_byte_and_trailing() {
-        let stream = [
-            0, 0, 0, 1, 0x67, 0x42, 0x00,
-            0x1f, // 4-byte start code + SPS ending in 0x00, 0x1f
-            0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, // 4-byte start code + PPS
-            0, 0, 1, 0x65, 0x88, 0x00, 0x01,
-            0xff, // 3-byte start code + IDR containing [0, 1]
-        ];
-        let parts = split_nalu_by_start_codes(&stream).unwrap();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(&parts[0][..], &[0x67, 0x42, 0x00, 0x1f]);
-        assert_eq!(&parts[1][..], &[0x68, 0xce, 0x3c, 0x80]);
-        assert_eq!(&parts[2][..], &[0x65, 0x88, 0x00, 0x01, 0xff]);
-    }
+    let packaging = match nalu_size_length {
+        Some(len_bytes) => NaluPackaging::LengthPrefixed { len_bytes },
+        None => NaluPackaging::AnnexB {
+            four_byte_start_code: false,
+        },
+    };
+    parse_nal_units_zero_copy(Bytes::copy_from_slice(bytes), codec_id, packaging)
 }

@@ -1,139 +1,136 @@
-use bitstream_io::BitWrite;
-use num::ToPrimitive;
-use utils::traits::writer::BitwiseWriteTo;
+use wire_codec::{BitEncode, BitWrite};
 
-use crate::{
-    errors::H264CodecError,
-    exp_golomb::{write_se, write_ue},
-};
+use crate::errors::H264CodecError;
 
 use super::{
     MoreData, NumSliceGroupsMinus1Positive, Pps, SliceGroupMapType0, SliceGroupMapType2,
     SliceGroupMapType6, SliceGroupMapType345, SliceGroupMapTypeRelated,
 };
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SliceGroupMapType0 {
+impl BitEncode for SliceGroupMapType0 {
     type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.run_length_minus1.iter().try_for_each(|item| {
-            write_ue(writer, *item)?;
-            Ok::<(), Self::Error>(())
-        })?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        for item in &self.run_length_minus1 {
+            writer.write_ue(*item)?;
+        }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SliceGroupMapType2 {
+impl BitEncode for SliceGroupMapType2 {
     type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        self.items.iter().try_for_each(|item| {
-            write_ue(writer, item.top_left)?;
-            write_ue(writer, item.bottom_right)?;
-            Ok::<(), Self::Error>(())
-        })
-    }
-}
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SliceGroupMapType345 {
-    type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_bit(self.slice_group_change_direction_flag)?;
-        write_ue(writer, self.slice_group_change_rate_minus1)?;
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        for item in &self.items {
+            writer.write_ue(item.top_left)?;
+            writer.write_ue(item.bottom_right)?;
+        }
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SliceGroupMapType6 {
+impl BitEncode for SliceGroupMapType345 {
     type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        write_ue(writer, self.slice_group_id.len().to_u64().unwrap())?; // pic_size_in_map_units_minus1
-        assert!(self.bits_cnt > 0);
-        self.slice_group_id.iter().try_for_each(|item| {
-            writer.write_var(self.bits_cnt, *item)?;
-            Ok::<(), Self::Error>(())
-        })?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bit(self.slice_group_change_direction_flag);
+        writer.write_ue(self.slice_group_change_rate_minus1)?;
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for SliceGroupMapTypeRelated {
+impl BitEncode for SliceGroupMapType6 {
     type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        let count_minus1 = self.slice_group_id.len().saturating_sub(1) as u64;
+        writer.write_ue(count_minus1)?;
+        if self.bits_cnt > 0 {
+            for item in &self.slice_group_id {
+                writer.write_bits(self.bits_cnt, *item)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BitEncode for SliceGroupMapTypeRelated {
+    type Error = H264CodecError;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         match self {
-            SliceGroupMapTypeRelated::Type0(item) => item.write_to(writer),
-            SliceGroupMapTypeRelated::Type2(item) => item.write_to(writer),
-            SliceGroupMapTypeRelated::Type345(item) => item.write_to(writer),
-            SliceGroupMapTypeRelated::Type6(item) => item.write_to(writer),
+            Self::Type0(item) => item.encode_bits(writer),
+            Self::Type2(item) => item.encode_bits(writer),
+            Self::Type345(item) => item.encode_bits(writer),
+            Self::Type6(item) => item.encode_bits(writer),
         }
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for NumSliceGroupsMinus1Positive {
+impl BitEncode for NumSliceGroupsMinus1Positive {
     type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        write_ue(writer, self.slice_group_map_type)?;
-        self.slice_group_map_type_related.write_to(writer)?;
-        Ok(())
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_ue(self.slice_group_map_type as u64)?;
+        self.slice_group_map_type_related.encode_bits(writer)
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for MoreData {
+impl BitEncode for MoreData {
     type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_bit(self.transform_8x8_flag)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_bit(self.transform_8x8_flag);
         if let Some(pic_scaling_matrix) = &self.pic_scaling_matrix {
-            writer.write_bit(true)?; // pic_scaling_matrix_present_flag
+            writer.write_bit(true);
             for (i, present) in pic_scaling_matrix
                 .seq_scaling_list_present_flag
                 .iter()
                 .enumerate()
             {
+                writer.write_bit(*present);
                 if !*present {
                     continue;
                 }
                 if i < 6 {
-                    pic_scaling_matrix.scaling_list_4x4[i].write_to(writer)?;
+                    pic_scaling_matrix.scaling_list_4x4[i].encode_bits(writer)?;
                 } else {
-                    pic_scaling_matrix.scaling_list_8x8[i - 6].write_to(writer)?;
+                    pic_scaling_matrix.scaling_list_8x8[i - 6].encode_bits(writer)?;
                 }
             }
         } else {
-            writer.write_bit(false)?; // pic_scaling_matrix_present_flag
+            writer.write_bit(false);
         }
-        write_se(writer, self.second_chroma_qp_index_offset)?;
+        writer.write_se(self.second_chroma_qp_index_offset)?;
         Ok(())
     }
 }
 
-impl<W: BitWrite> BitwiseWriteTo<W> for Pps {
+impl BitEncode for Pps {
     type Error = H264CodecError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
-        write_ue(writer, self.pic_parameter_set_id.to_u64().unwrap())?;
-        write_ue(writer, self.seq_parameter_set_id.to_u64().unwrap())?;
-        writer.write_bit(self.entropy_coding_mode_flag)?;
-        writer.write_bit(self.bottom_field_pic_order_in_frame_present_flag)?;
-        write_ue(writer, self.num_slice_groups_minus1)?;
-        if let Some(num_slice_groups_minus1_positive) = &self.num_slice_groups_minus1_positive {
-            num_slice_groups_minus1_positive.write_to(writer)?;
+
+    fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        writer.write_ue(self.pic_parameter_set_id as u64)?;
+        writer.write_ue(self.seq_parameter_set_id as u64)?;
+        writer.write_bit(self.entropy_coding_mode_flag);
+        writer.write_bit(self.bottom_field_pic_order_in_frame_present_flag);
+        writer.write_ue(self.num_slice_groups_minus1)?;
+        if let Some(pos) = &self.num_slice_groups_minus1_positive {
+            pos.encode_bits(writer)?;
         }
-        write_ue(
-            writer,
-            self.num_ref_idx_10_default_active_minus1.to_u64().unwrap(),
-        )?;
-        write_ue(
-            writer,
-            self.num_ref_idx_11_default_active_minus1.to_u64().unwrap(),
-        )?;
-        writer.write_bit(self.weighted_pred_flag)?;
-        writer.write::<2, u8>(self.weighted_bipred_idc)?;
-        write_se(writer, self.pic_init_qp_minus26.to_i64().unwrap())?;
-        write_se(writer, self.pic_init_qs_minus26.to_i64().unwrap())?;
-        write_se(writer, self.chroma_qp_index_offset.to_i64().unwrap())?;
-        writer.write_bit(self.deblocking_filter_control_present_flag)?;
-        writer.write_bit(self.constrained_intra_pred_flag)?;
-        writer.write_bit(self.redundant_pic_cnt_present_flag)?;
+        writer.write_ue(self.num_ref_idx_10_default_active_minus1 as u64)?;
+        writer.write_ue(self.num_ref_idx_11_default_active_minus1 as u64)?;
+        writer.write_bit(self.weighted_pred_flag);
+        writer.write_bits(2, self.weighted_bipred_idc as u64)?;
+        writer.write_se(self.pic_init_qp_minus26 as i64)?;
+        writer.write_se(self.pic_init_qs_minus26 as i64)?;
+        writer.write_se(self.chroma_qp_index_offset as i64)?;
+        writer.write_bit(self.deblocking_filter_control_present_flag);
+        writer.write_bit(self.constrained_intra_pred_flag);
+        writer.write_bit(self.redundant_pic_cnt_present_flag);
         if let Some(more_data) = &self.more_data {
-            more_data.write_to(writer)?;
+            more_data.encode_bits(writer)?;
         }
         Ok(())
     }

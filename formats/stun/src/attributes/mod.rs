@@ -8,12 +8,11 @@ pub mod rfc8489;
 
 use std::{
     fmt,
-    io::{self, Cursor, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use utils::traits::{dynamic_sized_packet::DynamicSizedPacket, reader::ReadFrom, writer::WriteTo};
+use tokio_util::bytes::{Buf, BytesMut};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
     errors::{StunMessageError, StunMessageResult},
@@ -63,7 +62,7 @@ pub trait StunAttributeExt: Sized {
 
 /// Raw RFC 8489 §14 STUN Attribute TLV.
 ///
-/// `value` stores the unpadded payload bytes; `write_to` writes `value.len()` as
+/// `value` stores the unpadded payload bytes; [`WireEncode`] writes `value.len()` as
 /// the 16-bit Length field and appends 0-3 zero bytes to align on a 4-byte boundary.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RawAttribute {
@@ -79,10 +78,9 @@ impl RawAttribute {
     pub fn is_comprehension_required(&self) -> bool {
         self.attr_type <= 0x7FFF
     }
-}
 
-impl DynamicSizedPacket for RawAttribute {
-    fn get_packet_bytes_count(&self) -> usize {
+    #[inline]
+    pub fn wire_len(&self) -> usize {
         4 + padded_len(self.value.len())
     }
 }
@@ -104,59 +102,62 @@ impl fmt::Display for RawAttribute {
     }
 }
 
-impl<R: Read> ReadFrom<R> for RawAttribute {
+impl WireDecode for RawAttribute {
     type Error = StunMessageError;
-    fn read_from(reader: &mut R) -> Result<Self, Self::Error> {
-        let attr_type = reader.read_u16::<BigEndian>()?;
-        let len = reader.read_u16::<BigEndian>()? as usize;
-        let mut value = vec![0u8; len];
-        reader.read_exact(&mut value)?;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let attr_type = reader.read_u16_be()?;
+        let len = reader.read_u16_be()? as usize;
+        let value = reader.read_vec(len)?;
         let pad = padded_len(len) - len;
         if pad > 0 {
-            let mut pad_buf = [0u8; 3];
-            reader.read_exact(&mut pad_buf[..pad])?;
+            reader.advance(pad)?;
         }
         Ok(Self { attr_type, value })
     }
 }
 
-impl<W: io::Write> WriteTo<W> for RawAttribute {
+impl WireEncode for RawAttribute {
     type Error = StunMessageError;
-    fn write_to(&self, writer: &mut W) -> Result<(), Self::Error> {
+
+    fn encoded_size_hint(&self) -> usize {
+        self.wire_len()
+    }
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let len = u16::try_from(self.value.len()).map_err(|_| {
             StunMessageError::InvalidAttribute(format!(
                 "attribute value too large: {}",
                 self.value.len()
             ))
         })?;
-        writer.write_u16::<BigEndian>(self.attr_type)?;
-        writer.write_u16::<BigEndian>(len)?;
-        writer.write_all(&self.value)?;
-        let pad = padded_len(self.value.len()) - self.value.len();
-        if pad > 0 {
-            writer.write_all(&[0u8; 3][..pad])?;
-        }
+        let start = writer.len();
+        writer.write_u16_be(self.attr_type);
+        writer.write_u16_be(len);
+        writer.write_slice(&self.value);
+        writer.pad_since(start, STUN_ATTRIBUTE_PADDING);
         Ok(())
     }
 }
 
 /// Shared RFC 8489 §14.1 address encoder (plain, non-XOR).
 pub fn encode_socket_addr(addr: SocketAddr) -> StunMessageResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(20);
-    buf.write_u8(0)?;
+    let mut buf = BytesMut::with_capacity(20);
+    let mut writer = ByteWriter::new(&mut buf);
+    writer.write_u8(0);
     match addr.ip() {
         IpAddr::V4(v4) => {
-            buf.write_u8(FAMILY_IPV4)?;
-            buf.write_u16::<BigEndian>(addr.port())?;
-            buf.write_all(&v4.octets())?;
+            writer.write_u8(FAMILY_IPV4);
+            writer.write_u16_be(addr.port());
+            writer.write_slice(&v4.octets());
         }
         IpAddr::V6(v6) => {
-            buf.write_u8(FAMILY_IPV6)?;
-            buf.write_u16::<BigEndian>(addr.port())?;
-            buf.write_all(&v6.octets())?;
+            writer.write_u8(FAMILY_IPV6);
+            writer.write_u16_be(addr.port());
+            writer.write_slice(&v6.octets());
         }
     }
-    Ok(buf)
+    Ok(buf.to_vec())
 }
 
 /// Shared RFC 8489 §14.1 address decoder (plain, non-XOR).
@@ -166,25 +167,19 @@ pub fn decode_socket_addr(value: &[u8]) -> StunMessageResult<SocketAddr> {
             "address attribute shorter than 8 bytes".to_string(),
         ));
     }
-    let mut cur = Cursor::new(value);
-    let _reserved = cur.read_u8()?;
-    let family = cur.read_u8()?;
-    let port = cur.read_u16::<BigEndian>()?;
+    let mut reader = ByteReader::from_slice(value);
+    let _reserved = reader.read_u8()?;
+    let family = reader.read_u8()?;
+    let port = reader.read_u16_be()?;
     let ip = match family {
-        FAMILY_IPV4 => {
-            let mut octets = [0u8; 4];
-            cur.read_exact(&mut octets)?;
-            IpAddr::V4(Ipv4Addr::from(octets))
-        }
+        FAMILY_IPV4 => IpAddr::V4(Ipv4Addr::from(reader.read_array::<4>()?)),
         FAMILY_IPV6 => {
             if value.len() < 20 {
                 return Err(StunMessageError::InvalidAttribute(
                     "IPv6 address attribute must be 20 bytes".to_string(),
                 ));
             }
-            let mut octets = [0u8; 16];
-            cur.read_exact(&mut octets)?;
-            IpAddr::V6(Ipv6Addr::from(octets))
+            IpAddr::V6(Ipv6Addr::from(reader.read_array::<16>()?))
         }
         other => {
             return Err(StunMessageError::InvalidAttribute(format!(
@@ -201,29 +196,29 @@ pub fn encode_xor_socket_addr(
     addr: SocketAddr,
     tx_id: &TransactionId,
 ) -> StunMessageResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(20);
-    buf.write_u8(0)?;
+    let mut buf = BytesMut::with_capacity(20);
+    let mut writer = ByteWriter::new(&mut buf);
+    writer.write_u8(0);
     let x_port = addr.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
     match addr.ip() {
         IpAddr::V4(v4) => {
-            buf.write_u8(FAMILY_IPV4)?;
-            buf.write_u16::<BigEndian>(x_port)?;
-            let x_ip = u32::from(v4) ^ STUN_MAGIC_COOKIE;
-            buf.write_u32::<BigEndian>(x_ip)?;
+            writer.write_u8(FAMILY_IPV4);
+            writer.write_u16_be(x_port);
+            writer.write_u32_be(u32::from(v4) ^ STUN_MAGIC_COOKIE);
         }
         IpAddr::V6(v6) => {
-            buf.write_u8(FAMILY_IPV6)?;
-            buf.write_u16::<BigEndian>(x_port)?;
+            writer.write_u8(FAMILY_IPV6);
+            writer.write_u16_be(x_port);
             let mut mask = [0u8; 16];
             mask[..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
             mask[4..].copy_from_slice(tx_id.as_bytes());
             let octets = v6.octets();
             for i in 0..16 {
-                buf.push(octets[i] ^ mask[i]);
+                writer.write_u8(octets[i] ^ mask[i]);
             }
         }
     }
-    Ok(buf)
+    Ok(buf.to_vec())
 }
 
 /// Shared RFC 8489 §14.2 XOR-decoded address helper (reused by TURN XOR-PEER / XOR-RELAYED).
@@ -236,14 +231,14 @@ pub fn decode_xor_socket_addr(
             "XOR address attribute shorter than 8 bytes".to_string(),
         ));
     }
-    let mut cur = Cursor::new(value);
-    let _reserved = cur.read_u8()?;
-    let family = cur.read_u8()?;
-    let x_port = cur.read_u16::<BigEndian>()?;
+    let mut reader = ByteReader::from_slice(value);
+    let _reserved = reader.read_u8()?;
+    let family = reader.read_u8()?;
+    let x_port = reader.read_u16_be()?;
     let port = x_port ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
     let ip = match family {
         FAMILY_IPV4 => {
-            let x_ip = cur.read_u32::<BigEndian>()?;
+            let x_ip = reader.read_u32_be()?;
             IpAddr::V4(Ipv4Addr::from(x_ip ^ STUN_MAGIC_COOKIE))
         }
         FAMILY_IPV6 => {
@@ -252,8 +247,7 @@ pub fn decode_xor_socket_addr(
                     "IPv6 XOR address attribute must be 20 bytes".to_string(),
                 ));
             }
-            let mut raw = [0u8; 16];
-            cur.read_exact(&mut raw)?;
+            let mut raw = reader.read_array::<16>()?;
             let mut mask = [0u8; 16];
             mask[..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
             mask[4..].copy_from_slice(tx_id.as_bytes());
