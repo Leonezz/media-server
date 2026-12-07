@@ -54,7 +54,9 @@ use utils::{
 
 #[derive(Debug)]
 struct StreamProperties {
+    #[allow(dead_code)]
     pub(crate) stream_name: String,
+    #[allow(dead_code)]
     pub(crate) sub_stream_name: String,
     pub(crate) uri: Url,
 }
@@ -75,16 +77,18 @@ enum RuntimeHandler {
     Publish {
         media_frame_sender: tokio::sync::mpsc::Sender<MediaFrame>,
         rtp_receiver: tokio::sync::mpsc::Receiver<RtpTrivialPacket>,
-        rtp_sequencer: RtpTrivialSequencer,
+        rtp_sequencer: Box<RtpTrivialSequencer>,
         rtp_unpacker: Box<dyn RtpBufferedSequencer + Send>,
 
+        #[allow(dead_code)]
         control: Box<RtspSDPControl>,
+        #[allow(dead_code)]
         bandwidth: Option<u64>,
         rtpmap: RtpMap,
         fmtp: Option<FormatParameters>,
+        #[allow(dead_code)]
         media_description: Box<SDPMediaDescription>,
     },
-    None,
 }
 
 pub enum MediaTransportIo {
@@ -96,6 +100,7 @@ pub enum MediaTransportIo {
 }
 
 pub struct RtspMediaSession {
+    #[allow(dead_code)]
     peer_addr: SocketAddr,
     session_id: String,
     stream_properities: StreamProperties,
@@ -114,6 +119,7 @@ pub struct RtspMediaSession {
     first_rtp_packet_timestamp: Option<u32>,
     last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
     rtp_clockrate: u64,
+    #[allow(dead_code)]
     ssrc: u32,
     track_obs: Arc<RtspTrackObs>,
 }
@@ -303,7 +309,7 @@ impl RtspMediaSession {
             session_handler: RuntimeHandler::Publish {
                 media_frame_sender,
                 rtp_receiver: rtp_rx,
-                rtp_sequencer: RtpTrivialSequencer::new(200, 10),
+                rtp_sequencer: Box::new(RtpTrivialSequencer::new(200, 10)),
                 rtp_unpacker: unpacker,
                 control: Box::new(control),
                 bandwidth,
@@ -623,10 +629,6 @@ impl RtspMediaSession {
                         Err(_) => {}
                         Ok(res) => res?,
                     }
-                }
-                RuntimeHandler::None => {
-                    tracing::warn!("no session handler, rtsp media session is idle");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         }

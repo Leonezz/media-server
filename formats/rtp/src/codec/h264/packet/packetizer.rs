@@ -214,7 +214,7 @@ impl RtpH264PacketPacketizer {
 
         let mut fragments = vec![];
         let (mut start_idx, mut total_size) = (0, 0);
-        let nalus: Vec<_> = self.nal_units.drain(..).collect();
+        let nalus = std::mem::take(&mut self.nal_units);
         for (idx, nalu) in nalus.iter().enumerate() {
             let nalu_size = nalu.encoded_len();
 
@@ -274,7 +274,7 @@ impl RtpH264PacketPacketizer {
                 if has_idr {
                     result.extend(self.packetize_sps_pps()?);
                 }
-                let nalus: Vec<_> = self.nal_units.drain(..).collect();
+                let nalus = std::mem::take(&mut self.nal_units);
                 for nalu in nalus {
                     result.push(self.packetize_single_nalu(nalu)?);
                 }

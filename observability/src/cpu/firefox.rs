@@ -9,10 +9,13 @@ use fxprof_processed_profile::{
 
 use super::classifier::classify_symbol_module;
 
+pub(crate) type ThreadStackSamples = Vec<(Vec<String>, u64)>;
+pub(crate) type PerThreadStacks = HashMap<(u32, String), ThreadStackSamples>;
+
 pub(crate) fn build_firefox_profile_json(
     duration_ms: u64,
     hz: u32,
-    per_thread_stacks: &HashMap<(u32, String), Vec<(Vec<String>, u64)>>,
+    per_thread_stacks: &PerThreadStacks,
 ) -> Option<serde_json::Value> {
     let mut profile = Profile::new(
         "yam_server",

@@ -25,7 +25,7 @@ pub struct FLVHeader {
 impl FLVHeader {
     pub fn new(has_audio: bool, has_video: bool) -> Self {
         Self {
-            flv_marker: [b'F', b'L', b'V'],
+            flv_marker: *b"FLV",
             flv_version: 1,
             has_audio,
             has_video,

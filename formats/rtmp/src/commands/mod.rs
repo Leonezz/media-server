@@ -150,11 +150,7 @@ impl TryFrom<HashMap<String, amf_formats::Value>> for ConnectCommandRequestObjec
             Some(values) => {
                 let mut result = vec![];
                 for v in values {
-                    if let Some(str_value) = v.try_as_str() {
-                        result.push(str_value.to_string());
-                    } else {
-                        return None;
-                    }
+                    result.push(v.try_as_str()?.to_string());
                 }
                 Some(result)
             }

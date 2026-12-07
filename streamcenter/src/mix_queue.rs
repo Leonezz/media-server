@@ -101,14 +101,11 @@ impl MixQueue {
         let too_few_frames = self.video_cnt + self.audio_cnt < self.pure_av_max_frame_count;
 
         if pure_av && too_few_frames {
-            if let Some(timeout) = self.drain_timeout {
-                if self.last_enqueue.elapsed() < timeout {
-                    return None;
-                }
-                // timeout expired -> flush anyway
-            } else {
+            let timeout = self.drain_timeout?;
+            if self.last_enqueue.elapsed() < timeout {
                 return None;
             }
+            // timeout expired -> flush anyway
         }
 
         // --- A/V SYNC CONTROL ---

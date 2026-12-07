@@ -328,7 +328,7 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
             if frame_info.frame_type == FrameType::SequenceStart {
                 let audio_config = match frame_info.codec_id {
                     codec_common::audio::AudioCodecCommon::AAC => {
-                        AudioConfig::AAC(AudioSpecificConfig::parse(&body)?)
+                        AudioConfig::from(AudioSpecificConfig::parse(&body)?)
                     }
                     other => {
                         return Err(FlvAdapterError::RemuxFailed(format!(

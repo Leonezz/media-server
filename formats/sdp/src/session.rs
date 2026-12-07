@@ -384,9 +384,9 @@ impl fmt::Display for SDPRangedPort {
     }
 }
 
-impl TryFrom<&str> for SDPRangedPort {
-    type Error = SDPError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+impl std::str::FromStr for SDPRangedPort {
+    type Err = SDPError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         if !value.contains('/') {
             return Ok(Self {
                 port: value.parse().map_err(|err| {
@@ -409,6 +409,13 @@ impl TryFrom<&str> for SDPRangedPort {
                 SDPError::SyntaxError(format!("parse port range failed: {}, {}", fields[1], err))
             })?),
         })
+    }
+}
+
+impl TryFrom<&str> for SDPRangedPort {
+    type Error = SDPError;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 

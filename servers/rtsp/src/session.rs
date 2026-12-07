@@ -69,10 +69,14 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 pub struct RtspMediaSessionHandler {
+    #[allow(dead_code)]
     pub(crate) peer_addr: SocketAddr,
+    #[allow(dead_code)]
     pub(crate) uri: Url,
+    #[allow(dead_code)]
     pub(crate) session_id: String,
     pub(crate) media_sdp: SDPMediaDescription,
+    #[allow(dead_code)]
     pub(crate) transport: TransportHeader,
     pub(crate) media_frame_sender: Option<tokio::sync::mpsc::Sender<MediaFrame>>,
 }
@@ -1195,7 +1199,7 @@ impl RtspRequestHandler for RtspSession {
                 });
             match audio_config {
                 AudioConfig::AAC(aac_config) => {
-                    let audio_fmtp: RtpMpeg4Fmtp = (&aac_config).try_into()?;
+                    let audio_fmtp: RtpMpeg4Fmtp = aac_config.as_ref().try_into()?;
                     let fmtp = FormatParameters {
                         fmt: payload_type,
                         params: format!("{}", audio_fmtp),

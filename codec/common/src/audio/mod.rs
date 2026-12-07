@@ -287,14 +287,14 @@ impl Default for OpusConfig {
 
 #[derive(Debug, Clone)]
 pub enum AudioConfig {
-    AAC(codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig),
+    AAC(Box<codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig>),
     Opus(OpusConfig),
 }
 
 impl AudioConfig {
     pub fn audio_format(&self) -> CodecCommonResult<AudioFormat> {
         match self {
-            Self::AAC(config) => config.try_into(),
+            Self::AAC(config) => config.as_ref().try_into(),
             Self::Opus(config) => Ok(AudioFormat {
                 sample_rate: config.sample_rate,
                 sample_format: SampleFormat::S16,
@@ -310,7 +310,7 @@ impl From<codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificCo
     fn from(
         value: codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     ) -> Self {
-        Self::AAC(value)
+        Self::AAC(Box::new(value))
     }
 }
 

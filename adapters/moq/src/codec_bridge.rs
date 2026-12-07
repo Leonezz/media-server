@@ -213,7 +213,7 @@ pub fn decode_audio_config_from_track(
                 ));
             };
             let asc = AudioSpecificConfig::parse(&raw)?;
-            let cfg = AudioConfig::AAC(asc);
+            let cfg = AudioConfig::from(asc);
             let fmt = cfg.audio_format()?;
             Ok(Some((fmt, cfg)))
         }
