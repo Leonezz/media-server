@@ -16,6 +16,7 @@ tracing = { workspace = true }
 
 wire-codec = { workspace = true }
 codec-h264 = { workspace = true }
+codec-hevc = { workspace = true }
 codec-aac = { workspace = true }
 codec-opus = { workspace = true }
 codec-vp8 = { workspace = true }

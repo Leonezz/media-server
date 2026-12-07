@@ -15,6 +15,8 @@ pub enum CodecCommonError {
     InvalidNaluSizeLengthMinueOne(u8),
     #[error("parse h264 nalu failed: {0}")]
     ParseH264NaluFailed(#[from] codec_h264::errors::H264CodecError),
+    #[error("hevc codec error: {0}")]
+    HevcCodec(#[from] codec_hevc::errors::HevcCodecError),
     #[error("opus codec error: {0}")]
     OpusCodec(#[from] codec_opus::errors::OpusCodecError),
     #[error("vp8 codec error: {0}")]

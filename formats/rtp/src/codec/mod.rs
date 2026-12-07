@@ -1,4 +1,5 @@
 pub mod h264;
+pub mod hevc;
 pub mod mpeg4_generic;
 pub mod opus;
 pub mod rtx;

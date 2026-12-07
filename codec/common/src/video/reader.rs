@@ -18,6 +18,33 @@ pub fn parse_to_avc_nal_units(
     Ok(nal_units)
 }
 
+pub fn parse_to_hevc_nal_units(
+    bytes: Vec<Bytes>,
+) -> CodecCommonResult<Vec<codec_hevc::nalu::HevcNalUnit>> {
+    let mut nal_units = Vec::with_capacity(bytes.len());
+    for nalu_bytes in bytes {
+        nal_units.push(codec_hevc::nalu::HevcNalUnit::decode_from_bytes(
+            nalu_bytes,
+        )?);
+    }
+    Ok(nal_units)
+}
+
+fn split_nalu_payload(bytes: Bytes, packaging: NaluPackaging) -> CodecCommonResult<Vec<Bytes>> {
+    match packaging {
+        NaluPackaging::AnnexB { .. } => Ok(split_annexb_nalus(bytes)),
+        NaluPackaging::LengthPrefixed { len_bytes } => {
+            if !matches!(len_bytes, 1 | 2 | 4) {
+                return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
+                    len_bytes.wrapping_sub(1),
+                ));
+            }
+            let mut reader = ByteReader::from_bytes(bytes);
+            Ok(split_length_prefixed_nalus(&mut reader, len_bytes)?)
+        }
+    }
+}
+
 /// Zero-copy parse of [`Bytes`] payload into a [`VideoFrameUnit`] according to [`NaluPackaging`].
 pub fn parse_nal_units_zero_copy(
     bytes: Bytes,
@@ -26,20 +53,14 @@ pub fn parse_nal_units_zero_copy(
 ) -> CodecCommonResult<VideoFrameUnit> {
     match codec_id {
         VideoCodecCommon::AVC => {
-            let nalu_bytes = match packaging {
-                NaluPackaging::AnnexB { .. } => split_annexb_nalus(bytes),
-                NaluPackaging::LengthPrefixed { len_bytes } => {
-                    if !matches!(len_bytes, 1 | 2 | 4) {
-                        return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
-                            len_bytes.wrapping_sub(1),
-                        ));
-                    }
-                    let mut reader = ByteReader::from_bytes(bytes);
-                    split_length_prefixed_nalus(&mut reader, len_bytes)?
-                }
-            };
+            let nalu_bytes = split_nalu_payload(bytes, packaging)?;
             let nal_units = parse_to_avc_nal_units(nalu_bytes)?;
             Ok(VideoFrameUnit::H264 { nal_units })
+        }
+        VideoCodecCommon::HEVC => {
+            let nalu_bytes = split_nalu_payload(bytes, packaging)?;
+            let nal_units = parse_to_hevc_nal_units(nalu_bytes)?;
+            Ok(VideoFrameUnit::Hevc { nal_units })
         }
         VideoCodecCommon::VP8 => {
             codec_vp8::frame::Vp8FrameHeader::inspect(&bytes)?;

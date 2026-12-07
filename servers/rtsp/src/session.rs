@@ -15,6 +15,7 @@ use rtp_formats::{
             builder::RtpH264FmtpBuilder, packetization_mode::PacketizationMode,
             rfc6184::RtpH264Fmtp,
         },
+        hevc::RtpHevcFmtp,
         mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp,
         opus::RtpOpusFmtp,
     },
@@ -1246,6 +1247,16 @@ impl RtspRequestHandler for RtspSession {
                     video_fmtp.fmt = payload_type;
                     let fmtp = FormatParameters::from(video_fmtp);
                     video_sdp = video_sdp.fmtp(fmtp);
+                }
+                codec_common::video::VideoConfig::Hevc(hevc_config) => {
+                    let hevc_fmtp = RtpHevcFmtp::from(hevc_config.as_ref());
+                    let params = hevc_fmtp.to_string();
+                    if !params.is_empty() {
+                        video_sdp = video_sdp.fmtp(FormatParameters {
+                            fmt: payload_type,
+                            params,
+                        });
+                    }
                 }
                 codec_common::video::VideoConfig::Vp8(_) => {
                     // RFC 7741 §6.1: `max-fr` and `max-fs` are optional receiver capability hints.

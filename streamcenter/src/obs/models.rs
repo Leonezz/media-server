@@ -178,6 +178,56 @@ impl VideoConfigSnapshot {
                     }
                 }
             }
+            VideoConfig::Hevc(hevc_cfg) => {
+                if let Some(sps) = &hevc_cfg.sps {
+                    let ptl = &sps.profile_tier_level;
+                    Self {
+                        codec: "HEVC".to_owned(),
+                        profile_idc: ptl.general_profile_idc,
+                        profile_name: hevc_profile_name(ptl.general_profile_idc).to_owned(),
+                        level_idc: ptl.general_level_idc,
+                        chroma_format: Some(format!("{:?}", sps.chroma_format_idc)),
+                        bit_depth_luma: sps.bit_depth_luma,
+                        width: u64::from(sps.cropped_width()),
+                        height: u64::from(sps.cropped_height()),
+                        fps_from_sps: None,
+                        sps_bits: 0,
+                        pps_present: hevc_cfg.pps.is_some(),
+                        update_count,
+                    }
+                } else if let Some(hvcc) = &hevc_cfg.hvcc {
+                    let ptl = &hvcc.profile_tier_level;
+                    Self {
+                        codec: "HEVC".to_owned(),
+                        profile_idc: ptl.general_profile_idc,
+                        profile_name: hevc_profile_name(ptl.general_profile_idc).to_owned(),
+                        level_idc: ptl.general_level_idc,
+                        chroma_format: Some(format!("{:?}", hvcc.chroma_format)),
+                        bit_depth_luma: hvcc.bit_depth_luma,
+                        width: 0,
+                        height: 0,
+                        fps_from_sps: None,
+                        sps_bits: 0,
+                        pps_present: hevc_cfg.pps.is_some(),
+                        update_count,
+                    }
+                } else {
+                    Self {
+                        codec: "HEVC".to_owned(),
+                        profile_idc: 0,
+                        profile_name: "Unknown".to_owned(),
+                        level_idc: 0,
+                        chroma_format: None,
+                        bit_depth_luma: 8,
+                        width: 0,
+                        height: 0,
+                        fps_from_sps: None,
+                        sps_bits: 0,
+                        pps_present: hevc_cfg.pps.is_some(),
+                        update_count,
+                    }
+                }
+            }
             VideoConfig::Vp8(vp8) => Self {
                 codec: "VP8".to_owned(),
                 profile_idc: vp8.vpcc.profile,
@@ -220,6 +270,23 @@ fn h264_profile_name(profile_idc: u8, constraint_set1: bool) -> &'static str {
         110 => "High 10",
         122 => "High 4:2:2",
         244 => "High 4:4:4 Predictive",
+        _ => "Other",
+    }
+}
+
+fn hevc_profile_name(profile_idc: u8) -> &'static str {
+    match profile_idc {
+        1 => "Main",
+        2 => "Main 10",
+        3 => "Main Still Picture",
+        4 => "Format Range Extensions",
+        5 => "High Throughput",
+        6 => "Multiview Main",
+        7 => "Scalable Main",
+        8 => "3D Main",
+        9 => "Screen-Extended",
+        10 => "Scalable Format Range Extensions",
+        11 => "High Throughput Screen-Extended",
         _ => "Other",
     }
 }

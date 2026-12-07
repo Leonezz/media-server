@@ -17,6 +17,7 @@ use rtp_formats::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::packetization_mode::PacketizationMode,
         },
+        hevc::{RtpHevcPacketizer, RtpHevcSequencer},
         opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
         vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
@@ -130,7 +131,9 @@ pub enum StreamHandle {
 }
 
 fn create_webrtc_video_sequencer(codec_name: &str) -> Box<dyn RtpBufferedSequencer + Send + Sync> {
-    if codec_name.eq_ignore_ascii_case("VP8") {
+    if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
+        Box::new(RtpHevcSequencer::new_realtime(128))
+    } else if codec_name.eq_ignore_ascii_case("VP8") {
         Box::new(RtpVp8Sequencer::new_realtime(128))
     } else if codec_name.eq_ignore_ascii_case("VP9") {
         Box::new(RtpVp9Sequencer::new_realtime(128))
@@ -149,7 +152,9 @@ fn create_webrtc_video_packetizer(
     ssrc: u32,
     payload_type: u8,
 ) -> Box<dyn RtpTrivialPacketPacketizer + Send + Sync> {
-    if codec_name.eq_ignore_ascii_case("VP8") {
+    if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
+        Box::new(RtpHevcPacketizer::new(WEBRTC_MTU, ssrc, payload_type))
+    } else if codec_name.eq_ignore_ascii_case("VP8") {
         Box::new(RtpVp8Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
     } else if codec_name.eq_ignore_ascii_case("VP9") {
         Box::new(RtpVp9Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
@@ -164,7 +169,9 @@ fn create_webrtc_video_packetizer(
 }
 
 fn negotiated_video_codec_common(codec_name: &str) -> VideoCodecCommon {
-    if codec_name.eq_ignore_ascii_case("VP8") {
+    if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
+        VideoCodecCommon::HEVC
+    } else if codec_name.eq_ignore_ascii_case("VP8") {
         VideoCodecCommon::VP8
     } else if codec_name.eq_ignore_ascii_case("VP9") {
         VideoCodecCommon::VP9

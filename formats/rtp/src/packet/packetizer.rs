@@ -1,4 +1,5 @@
 use codec_h264::nalu::NalUnit;
+use codec_hevc::nalu::HevcNalUnit;
 use tokio_util::bytes::{Bytes, BytesMut};
 
 use crate::{errors::RtpError, header::RtpHeader};
@@ -38,6 +39,11 @@ pub struct RtpTrivialPacketizerH264Item {
 }
 
 #[derive(Debug)]
+pub struct RtpTrivialPacketizerHevcItem {
+    pub nalus: Vec<HevcNalUnit>,
+}
+
+#[derive(Debug)]
 pub struct RtpTrivialPacketizerVp8Item {
     pub frames: Vec<Bytes>,
 }
@@ -60,6 +66,7 @@ pub struct RtpTrivialPacketizerOpusItem {
 #[derive(Debug)]
 pub enum RtpPacketizerVideoItem {
     H264(RtpTrivialPacketizerH264Item),
+    Hevc(RtpTrivialPacketizerHevcItem),
     Vp8(RtpTrivialPacketizerVp8Item),
     Vp9(RtpTrivialPacketizerVp9Item),
 }

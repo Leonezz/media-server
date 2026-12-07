@@ -9,6 +9,8 @@ pub enum FlvAdapterError {
     Flv(#[from] flv_formats::errors::FLVError),
     #[error("parse h264 codec elements failed: {0}")]
     H264Codec(#[from] codec_h264::errors::H264CodecError),
+    #[error("parse hevc codec elements failed: {0}")]
+    HevcCodec(#[from] codec_hevc::errors::HevcCodecError),
     #[error("parse aac codec elements failed: {0}")]
     AacCodec(#[from] codec_aac::errors::AACCodecError),
     #[error("parse opus codec elements failed: {0}")]

@@ -1,0 +1,319 @@
+//! ITU-T H.265 §7.3.1.2 2-byte NAL Unit Header, 6-bit [`HevcNaluType`] (`0..=63`, Table 7-1),
+//! and zero-copy [`HevcNalUnit`].
+
+use std::{borrow::Cow, num::NonZeroU8};
+
+use tokio_util::bytes::{Buf, Bytes};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, ebsp::unescape_ebsp_to_rbsp};
+
+use crate::errors::{HevcCodecError, HevcCodecResult};
+
+/// Closed 6-bit ITU-T H.265 Table 7-1 NAL unit type (`0..=63`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HevcNaluType {
+    TrailN,
+    TrailR,
+    TsaN,
+    TsaR,
+    StsaN,
+    StsaR,
+    RadlN,
+    RadlR,
+    RaslN,
+    RaslR,
+    /// `10..=15`: Reserved non-IRAP VCL NAL unit types.
+    ReservedNonIrapVcl(u8),
+    BlaWLp,
+    BlaWRadl,
+    BlaNLp,
+    IdrWRadl,
+    IdrNLp,
+    CraNut,
+    RsvIrapVcl22,
+    RsvIrapVcl23,
+    /// `24..=31`: Reserved non-IRAP VCL NAL unit types.
+    ReservedVcl(u8),
+    VpsNut,
+    SpsNut,
+    PpsNut,
+    AudNut,
+    EosNut,
+    EobNut,
+    FdNut,
+    PrefixSeiNut,
+    SuffixSeiNut,
+    /// `41..=47`: Reserved non-VCL NAL unit types.
+    ReservedNonVcl(u8),
+    /// `48..=63`: Unspecified non-VCL NAL unit types (`48` = RTP AP, `49` = RTP FU, `50` = RTP PACI in RFC 7798).
+    Unspecified(u8),
+}
+
+impl HevcNaluType {
+    pub fn try_from_u8(val: u8) -> HevcCodecResult<Self> {
+        if val > 63 {
+            return Err(HevcCodecError::InvalidNaluType(val));
+        }
+        Ok(Self::from_6bits(val))
+    }
+
+    pub const fn from_6bits(val: u8) -> Self {
+        match val & 0x3F {
+            0 => Self::TrailN,
+            1 => Self::TrailR,
+            2 => Self::TsaN,
+            3 => Self::TsaR,
+            4 => Self::StsaN,
+            5 => Self::StsaR,
+            6 => Self::RadlN,
+            7 => Self::RadlR,
+            8 => Self::RaslN,
+            9 => Self::RaslR,
+            v @ 10..=15 => Self::ReservedNonIrapVcl(v),
+            16 => Self::BlaWLp,
+            17 => Self::BlaWRadl,
+            18 => Self::BlaNLp,
+            19 => Self::IdrWRadl,
+            20 => Self::IdrNLp,
+            21 => Self::CraNut,
+            22 => Self::RsvIrapVcl22,
+            23 => Self::RsvIrapVcl23,
+            v @ 24..=31 => Self::ReservedVcl(v),
+            32 => Self::VpsNut,
+            33 => Self::SpsNut,
+            34 => Self::PpsNut,
+            35 => Self::AudNut,
+            36 => Self::EosNut,
+            37 => Self::EobNut,
+            38 => Self::FdNut,
+            39 => Self::PrefixSeiNut,
+            40 => Self::SuffixSeiNut,
+            v @ 41..=47 => Self::ReservedNonVcl(v),
+            v => Self::Unspecified(v),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::TrailN => 0,
+            Self::TrailR => 1,
+            Self::TsaN => 2,
+            Self::TsaR => 3,
+            Self::StsaN => 4,
+            Self::StsaR => 5,
+            Self::RadlN => 6,
+            Self::RadlR => 7,
+            Self::RaslN => 8,
+            Self::RaslR => 9,
+            Self::ReservedNonIrapVcl(v)
+            | Self::ReservedVcl(v)
+            | Self::ReservedNonVcl(v)
+            | Self::Unspecified(v) => v,
+            Self::BlaWLp => 16,
+            Self::BlaWRadl => 17,
+            Self::BlaNLp => 18,
+            Self::IdrWRadl => 19,
+            Self::IdrNLp => 20,
+            Self::CraNut => 21,
+            Self::RsvIrapVcl22 => 22,
+            Self::RsvIrapVcl23 => 23,
+            Self::VpsNut => 32,
+            Self::SpsNut => 33,
+            Self::PpsNut => 34,
+            Self::AudNut => 35,
+            Self::EosNut => 36,
+            Self::EobNut => 37,
+            Self::FdNut => 38,
+            Self::PrefixSeiNut => 39,
+            Self::SuffixSeiNut => 40,
+        }
+    }
+
+    #[inline]
+    pub const fn is_vcl(self) -> bool {
+        self.as_u8() <= 31
+    }
+
+    /// Intra Random Access Point (`BLA_*`, `IDR_*`, `CRA_NUT`, `RSV_IRAP_VCL22/23`: types `16..=23`).
+    #[inline]
+    pub const fn is_irap(self) -> bool {
+        let t = self.as_u8();
+        t >= 16 && t <= 23
+    }
+
+    #[inline]
+    pub const fn is_idr(self) -> bool {
+        matches!(self, Self::IdrWRadl | Self::IdrNLp)
+    }
+
+    #[inline]
+    pub const fn is_parameter_set(self) -> bool {
+        matches!(self, Self::VpsNut | Self::SpsNut | Self::PpsNut)
+    }
+}
+
+/// Validated 6-bit `nuh_layer_id` (`0..=63`, ITU-T H.265 §7.4.2.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcLayerId(u8);
+
+impl HevcLayerId {
+    pub const BASE: Self = Self(0);
+
+    pub fn try_new(id: u8) -> HevcCodecResult<Self> {
+        if id > 63 {
+            return Err(HevcCodecError::InvalidLayerId(id));
+        }
+        Ok(Self(id))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Validated non-zero 3-bit `nuh_temporal_id_plus1` (`1..=7`, ITU-T H.265 §7.4.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcTemporalIdPlus1(NonZeroU8);
+
+impl Default for HevcTemporalIdPlus1 {
+    fn default() -> Self {
+        Self::TID0
+    }
+}
+
+impl HevcTemporalIdPlus1 {
+    /// TemporalId `0` (`nuh_temporal_id_plus1 == 1`).
+    pub const TID0: Self = Self(NonZeroU8::new(1).unwrap());
+
+    pub fn try_new(val: u8) -> HevcCodecResult<Self> {
+        if val == 0 || val > 7 {
+            return Err(HevcCodecError::InvalidTemporalIdPlus1(val));
+        }
+        Ok(Self(NonZeroU8::new(val).unwrap()))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+
+    #[inline]
+    pub const fn temporal_id(self) -> u8 {
+        self.0.get() - 1
+    }
+}
+
+/// Normative 2-byte ITU-T H.265 §7.3.1.2 `nal_unit_header()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HevcNaluHeader {
+    pub nal_unit_type: HevcNaluType,
+    pub layer_id: HevcLayerId,
+    pub temporal_id_plus1: HevcTemporalIdPlus1,
+}
+
+impl HevcNaluHeader {
+    pub const LEN: usize = 2;
+
+    pub const fn new(nal_unit_type: HevcNaluType) -> Self {
+        Self {
+            nal_unit_type,
+            layer_id: HevcLayerId::BASE,
+            temporal_id_plus1: HevcTemporalIdPlus1::TID0,
+        }
+    }
+
+    pub fn from_bytes(bytes: [u8; 2]) -> HevcCodecResult<Self> {
+        let word = u16::from_be_bytes(bytes);
+        if (word & 0x8000) != 0 {
+            return Err(HevcCodecError::NonZeroForbiddenBit);
+        }
+        let nal_unit_type = HevcNaluType::from_6bits(((word >> 9) & 0x3F) as u8);
+        let layer_id = HevcLayerId(((word >> 3) & 0x3F) as u8);
+        let tid_plus1 = HevcTemporalIdPlus1::try_new((word & 0x07) as u8)?;
+        Ok(Self {
+            nal_unit_type,
+            layer_id,
+            temporal_id_plus1: tid_plus1,
+        })
+    }
+
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 2] {
+        let word: u16 = ((self.nal_unit_type.as_u8() as u16) << 9)
+            | ((self.layer_id.get() as u16) << 3)
+            | (self.temporal_id_plus1.get() as u16);
+        word.to_be_bytes()
+    }
+}
+
+impl WireDecode for HevcNaluHeader {
+    type Error = HevcCodecError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        if reader.remaining() < Self::LEN {
+            return Err(HevcCodecError::TruncatedNalHeader);
+        }
+        Self::from_bytes(reader.read_array::<2>()?)
+    }
+}
+
+impl WireEncode for HevcNaluHeader {
+    type Error = HevcCodecError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_slice(&self.to_bytes());
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        Self::LEN
+    }
+}
+
+/// Zero-copy ITU-T H.265 NAL unit (`2`-byte header + EBSP body [`Bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HevcNalUnit {
+    pub header: HevcNaluHeader,
+    pub payload: Bytes,
+}
+
+impl HevcNalUnit {
+    pub fn new(header: HevcNaluHeader, payload: Bytes) -> Self {
+        Self { header, payload }
+    }
+
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        HevcNaluHeader::LEN + self.payload.len()
+    }
+
+    /// Unescape emulation-prevention `0x00 0x00 0x03` sequences into RBSP (`Cow::Borrowed` when none present).
+    pub fn rbsp_payload(&self) -> Cow<'_, [u8]> {
+        unescape_ebsp_to_rbsp(&self.payload)
+    }
+}
+
+impl WireDecode for HevcNalUnit {
+    type Error = HevcCodecError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let header = HevcNaluHeader::decode(reader)?;
+        let payload = reader.read_remaining_bytes();
+        Ok(Self { header, payload })
+    }
+}
+
+impl WireEncode for HevcNalUnit {
+    type Error = HevcCodecError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.header.encode(writer)?;
+        writer.write_slice(&self.payload);
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
+    }
+}

@@ -12,6 +12,7 @@ use rtp_formats::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::rfc6184::RtpH264Fmtp,
         },
+        hevc::{RtpHevcFmtp, RtpHevcPacketizer, RtpHevcSequencer},
         mpeg4_generic::{
             packet::{
                 packetizer::RtpMpeg4GenericPacketPacketizer, sequencer::RtpMpeg4GenericSequencer,
@@ -387,6 +388,12 @@ impl RtspMediaSession {
                 packetizer.set_rtp_header(hdr);
                 Ok(Box::new(packetizer))
             }
+            "h265" | "hevc" => {
+                if let Some(f) = fmtp {
+                    let _hevc_fmtp: RtpHevcFmtp = f.params.parse()?;
+                }
+                Ok(Box::new(RtpHevcPacketizer::new(1400, ssrc, payload_type)))
+            }
             "vp8" => {
                 if let Some(f) = fmtp {
                     let _vp8_fmtp: RtpVp8Fmtp = f.params.parse()?;
@@ -461,6 +468,20 @@ impl RtspMediaSession {
                         .and_then(|v| v.pps.clone()),
                 );
                 Ok(Box::new(unpacker))
+            }
+            "h265" | "hevc" => {
+                if matches!(media_type, SDPMediaType::Video) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpHevcFmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpHevcSequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got hevc format for non-video media: {}",
+                        media_type
+                    )))
+                }
             }
             "mpeg4-generic" => {
                 if matches!(media_type, SDPMediaType::Audio) {
@@ -835,6 +856,26 @@ impl RtspMediaSession {
                                         RtspServerError::IoError(io::Error::other(format!("channel send h264 sequence header to stream center failed: {}", err)))
                                     })?;
                                     tracing::info!("publish h264 video sequence header to stream center succeed");
+                                }
+                                "h265" | "hevc" => {
+                                    let hevc_fmtp: RtpHevcFmtp = fmtp.params.parse()?;
+                                    if let Some(hevc_cfg) = hevc_fmtp.to_video_config()? {
+                                        let hevc_sequence_header = MediaFrame::VideoConfig {
+                                            timestamp_nano: 0,
+                                            config: Box::new(hevc_cfg.into()),
+                                            layer_id: None,
+                                        };
+                                        media_frame_sender
+                                            .send(hevc_sequence_header)
+                                            .await
+                                            .map_err(|err| {
+                                                RtspServerError::IoError(io::Error::other(format!(
+                                                    "channel send hevc sequence header to stream center failed: {}",
+                                                    err
+                                                )))
+                                            })?;
+                                        tracing::info!("publish hevc video sequence header from sprop fmtp succeed");
+                                    }
                                 }
                                 "mpeg4-generic" => {
                                     let aac_fmtp: RtpMpeg4Fmtp = fmtp.params.parse()?;

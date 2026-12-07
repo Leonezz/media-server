@@ -263,7 +263,7 @@ impl MoqEgressEngine {
                                 out.extend(cat_evs);
                             }
                         }
-                        VideoFrameUnit::H264 { .. } => {}
+                        VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. } => {}
                     }
                 }
 

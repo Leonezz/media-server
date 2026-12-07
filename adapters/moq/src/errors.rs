@@ -12,6 +12,8 @@ pub enum MoqAdapterError {
     CodecCommon(#[from] codec_common::errors::CodecCommonError),
     #[error("h264 codec error: {0}")]
     H264(#[from] codec_h264::errors::H264CodecError),
+    #[error("hevc codec error: {0}")]
+    Hevc(#[from] codec_hevc::errors::HevcCodecError),
     #[error("aac codec error: {0}")]
     Aac(#[from] codec_aac::errors::AACCodecError),
     #[error("opus codec error: {0}")]

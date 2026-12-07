@@ -4,6 +4,11 @@ pub mod writer;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
 };
+use codec_hevc::{
+    hvcc::HevcDecoderConfigurationRecord,
+    nalu::HevcNaluType,
+    params::{HevcPps, HevcSps, HevcVps},
+};
 use codec_vp8::{
     frame::{Vp8FrameHeader, Vp8KeyFrameHeader},
     vpcc::VpCodecConfigurationRecord,
@@ -13,6 +18,7 @@ use codec_vp9::{
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
 use tokio_util::bytes::Bytes;
+use wire_codec::WireEncode;
 
 use crate::{FrameType, MediaFrameTimestamp};
 
@@ -88,6 +94,47 @@ pub struct H264VideoConfig {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HevcVideoConfig {
+    pub vps: Option<HevcVps>,
+    pub sps: Option<HevcSps>,
+    pub pps: Option<HevcPps>,
+    pub hvcc: Option<HevcDecoderConfigurationRecord>,
+}
+
+impl HevcVideoConfig {
+    /// Return the stored `HEVCDecoderConfigurationRecord`, or synthesize one from `(vps, sps, pps)` if `sps` is present.
+    pub fn to_or_get_hvcc(&self) -> Option<HevcDecoderConfigurationRecord> {
+        if let Some(ref hvcc) = self.hvcc {
+            return Some(hvcc.clone());
+        }
+        let sps = self.sps.as_ref()?;
+        let vps_nalus = self
+            .vps
+            .as_ref()
+            .and_then(|v| v.to_nalu().ok())
+            .and_then(|n| n.encode_to_bytes().ok())
+            .into_iter()
+            .collect();
+        let sps_nalus = sps
+            .to_nalu()
+            .ok()
+            .and_then(|n| n.encode_to_bytes().ok())
+            .into_iter()
+            .collect();
+        let pps_nalus = self
+            .pps
+            .as_ref()
+            .and_then(|p| p.to_nalu().ok())
+            .and_then(|n| n.encode_to_bytes().ok())
+            .into_iter()
+            .collect();
+        Some(HevcDecoderConfigurationRecord::from_parameter_sets(
+            vps_nalus, sps_nalus, pps_nalus, sps,
+        ))
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Vp8VideoConfig {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -153,6 +200,7 @@ impl Vp9VideoConfig {
 #[derive(Debug, Clone)]
 pub enum VideoConfig {
     H264(Box<H264VideoConfig>),
+    Hevc(Box<HevcVideoConfig>),
     Vp8(Vp8VideoConfig),
     Vp9(Vp9VideoConfig),
 }
@@ -165,6 +213,10 @@ impl VideoConfig {
                 .sps
                 .as_ref()
                 .map(|sps| (sps.get_video_width() as u32, sps.get_video_height() as u32)),
+            Self::Hevc(cfg) => cfg
+                .sps
+                .as_ref()
+                .map(|sps| (sps.cropped_width(), sps.cropped_height())),
             Self::Vp8(Vp8VideoConfig {
                 width: Some(w),
                 height: Some(h),
@@ -187,6 +239,7 @@ impl VideoConfig {
                 .avc_decoder_configuration_record
                 .as_ref()
                 .and_then(|rec| rec.length_size_minus_one.checked_add(1)),
+            Self::Hevc(cfg) => cfg.hvcc.as_ref().map(|rec| rec.length_size.byte_len()),
             Self::Vp8(_) | Self::Vp9(_) => None,
         }
     }
@@ -223,6 +276,32 @@ impl From<AvcDecoderConfigurationRecord> for VideoConfig {
     }
 }
 
+impl From<HevcVideoConfig> for VideoConfig {
+    fn from(value: HevcVideoConfig) -> Self {
+        Self::Hevc(Box::new(value))
+    }
+}
+
+impl From<HevcDecoderConfigurationRecord> for VideoConfig {
+    fn from(value: HevcDecoderConfigurationRecord) -> Self {
+        let vps = value
+            .first_nalu_of_type(HevcNaluType::VpsNut)
+            .and_then(|n| HevcVps::from_nalu(&n).ok());
+        let sps = value
+            .first_nalu_of_type(HevcNaluType::SpsNut)
+            .and_then(|n| HevcSps::from_nalu(&n).ok());
+        let pps = value
+            .first_nalu_of_type(HevcNaluType::PpsNut)
+            .and_then(|n| HevcPps::from_nalu(&n).ok());
+        Self::from(HevcVideoConfig {
+            vps,
+            sps,
+            pps,
+            hvcc: Some(value),
+        })
+    }
+}
+
 impl From<Vp8VideoConfig> for VideoConfig {
     fn from(value: Vp8VideoConfig) -> Self {
         Self::Vp8(value)
@@ -239,6 +318,7 @@ impl From<&VideoConfig> for VideoCodecCommon {
     fn from(value: &VideoConfig) -> Self {
         match value {
             VideoConfig::H264(_) => VideoCodecCommon::AVC,
+            VideoConfig::Hevc(_) => VideoCodecCommon::HEVC,
             VideoConfig::Vp8(_) => VideoCodecCommon::VP8,
             VideoConfig::Vp9(_) => VideoCodecCommon::VP9,
         }
@@ -249,6 +329,9 @@ impl From<&VideoConfig> for VideoCodecCommon {
 pub enum VideoFrameUnit {
     H264 {
         nal_units: Vec<codec_h264::nalu::NalUnit>,
+    },
+    Hevc {
+        nal_units: Vec<codec_hevc::nalu::HevcNalUnit>,
     },
     Vp8 {
         frame: Bytes,
@@ -262,6 +345,7 @@ impl VideoFrameUnit {
     pub fn units_cnt(&self) -> usize {
         match self {
             Self::H264 { nal_units } => nal_units.len(),
+            Self::Hevc { nal_units } => nal_units.len(),
             Self::Vp8 { .. } | Self::Vp9 { .. } => 1,
         }
     }
@@ -269,6 +353,12 @@ impl VideoFrameUnit {
     pub fn bytes_cnt(&self, delimiter_size: usize) -> usize {
         match self {
             Self::H264 { nal_units } => nal_units
+                .iter()
+                .map(|item| item.encoded_len())
+                .sum::<usize>()
+                .checked_add(nal_units.len().checked_mul(delimiter_size).unwrap())
+                .unwrap(),
+            Self::Hevc { nal_units } => nal_units
                 .iter()
                 .map(|item| item.encoded_len())
                 .sum::<usize>()
@@ -283,6 +373,7 @@ impl VideoFrameUnit {
             Self::H264 { nal_units } => nal_units
                 .iter()
                 .any(|v| matches!(v.header.nal_unit_type, NALUType::IDRSlice)),
+            Self::Hevc { nal_units } => nal_units.iter().any(|v| v.header.nal_unit_type.is_irap()),
             Self::Vp8 { frame } => Vp8FrameHeader::inspect(frame).is_ok_and(|h| h.is_keyframe()),
             Self::Vp9 { frame } => inspect_vp9_sample(frame).is_ok_and(|h| h.is_keyframe()),
         }

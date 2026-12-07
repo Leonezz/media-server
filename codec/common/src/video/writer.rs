@@ -36,6 +36,27 @@ impl WireEncodeWith<NaluPackaging> for VideoFrameUnit {
                     }
                 }
             },
+            Self::Hevc { nal_units } => match packaging {
+                NaluPackaging::AnnexB {
+                    four_byte_start_code,
+                } => {
+                    for unit in nal_units {
+                        write_annexb_start_code(writer, four_byte_start_code);
+                        unit.encode(writer)?;
+                    }
+                }
+                NaluPackaging::LengthPrefixed { len_bytes } => {
+                    if !matches!(len_bytes, 1 | 2 | 4) {
+                        return Err(CodecCommonError::InvalidNaluSizeLengthMinueOne(
+                            len_bytes.wrapping_sub(1),
+                        ));
+                    }
+                    for unit in nal_units {
+                        writer.write_uint_be(len_bytes as usize, unit.encoded_len() as u64)?;
+                        unit.encode(writer)?;
+                    }
+                }
+            },
             Self::Vp8 { frame } | Self::Vp9 { frame } => {
                 writer.write_slice(frame);
             }

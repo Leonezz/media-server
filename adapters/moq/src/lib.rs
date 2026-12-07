@@ -433,4 +433,114 @@ mod tests {
         assert!(vids[0].is_video_key_frame());
         assert_eq!(vids[0].video_codec_id(), Some(VideoCodecCommon::VP9));
     }
+
+    #[test]
+    fn test_hevc_hvc1_egress_to_ingest_roundtrip() {
+        use std::num::NonZeroU32;
+
+        use codec_common::video::HevcVideoConfig;
+        use codec_hevc::{
+            nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
+            params::{HevcChromaFormatIdc, HevcPps, HevcSps, HevcVps},
+            ptl::{HevcProfileTierLevel, HevcTier},
+        };
+
+        let ptl = HevcProfileTierLevel {
+            general_profile_space: 0,
+            general_tier_flag: HevcTier::Main,
+            general_profile_idc: 1,
+            general_profile_compatibility_flags: 0x6000_0000,
+            general_constraint_indicator_flags: 0xB000_0000_0000,
+            general_level_idc: 120,
+        };
+        let vps = HevcVps {
+            vps_id: 0,
+            base_layer_internal_flag: true,
+            base_layer_available_flag: true,
+            max_layers_minus1: 0,
+            max_sub_layers_minus1: 0,
+            temporal_id_nesting_flag: true,
+            profile_tier_level: ptl.clone(),
+        };
+        let sps = HevcSps {
+            vps_id: 0,
+            max_sub_layers_minus1: 0,
+            temporal_id_nesting_flag: true,
+            profile_tier_level: ptl,
+            sps_id: 0,
+            chroma_format_idc: HevcChromaFormatIdc::Chroma420,
+            separate_colour_plane_flag: false,
+            pic_width_in_luma_samples: NonZeroU32::new(1920).unwrap(),
+            pic_height_in_luma_samples: NonZeroU32::new(1080).unwrap(),
+            conformance_window: None,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+        };
+        let pps = HevcPps {
+            pps_id: 0,
+            sps_id: 0,
+            dependent_slice_segments_enabled_flag: false,
+            output_flag_present_flag: false,
+            num_extra_slice_header_bits: 0,
+        };
+        let vcfg = VideoConfig::from(HevcVideoConfig {
+            vps: Some(vps),
+            sps: Some(sps),
+            pps: Some(pps),
+            hvcc: None,
+        });
+        let idr = HevcNalUnit::new(
+            HevcNaluHeader::new(HevcNaluType::IdrWRadl),
+            Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
+        );
+
+        let mut egress = MoqEgressEngine::new(2);
+        let mut ingest = MoqIngestEngine::new();
+        let mut out_frames = Vec::new();
+        for in_frame in [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(vcfg),
+                layer_id: None,
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::HEVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::Hevc {
+                    nal_units: vec![idr],
+                },
+            },
+        ] {
+            for ev in egress.push_frame(&in_frame).unwrap() {
+                if let MoqEgressEvent::Object(obj) = ev {
+                    out_frames.extend(
+                        ingest
+                            .on_media_object(
+                                obj.track.track_name(),
+                                obj.group_id,
+                                obj.object_id,
+                                &obj.properties,
+                                obj.payload,
+                            )
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        let cat_json =
+            std::str::from_utf8(&egress.latest_catalog_object().unwrap().payload).unwrap();
+        assert!(cat_json.contains("hvc1.1.6.L120.B0"));
+        assert!(out_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::VideoConfig { config, .. } if config.dimensions() == Some((1920, 1080))
+        )));
+        assert!(out_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::Video { frame_info, .. }
+                if frame_info.codec_id == VideoCodecCommon::HEVC && frame_info.frame_type == FrameType::KeyFrame
+        )));
+    }
 }

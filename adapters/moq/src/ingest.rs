@@ -27,7 +27,7 @@ use tokio_util::bytes::Bytes;
 use crate::{
     codec_bridge::{
         decode_audio_config_from_track, decode_inline_loc_video_config,
-        decode_video_config_from_track, parse_h264_payload_auto,
+        decode_video_config_from_track, parse_h264_payload_auto, parse_hevc_payload_auto,
     },
     errors::{MoqAdapterError, MoqAdapterResult},
 };
@@ -61,6 +61,7 @@ pub struct MoqIngestEngine {
     last_video_init_bytes: Option<Vec<u8>>,
     last_audio_init_bytes: Option<Vec<u8>>,
     last_inband_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    last_inband_hevc_sig: Option<Vec<u8>>,
     last_inband_vp8_dims: Option<(u32, u32)>,
     fallback_pts_us: u64,
 }
@@ -222,6 +223,37 @@ impl MoqIngestEngine {
                         ),
                         payload: unit,
                     });
+                } else if binding.codec.is_hevc() {
+                    let (nal_units, inband_cfg) =
+                        parse_hevc_payload_auto(&payload, binding.codec.is_hev1_inband())?;
+                    if nal_units.is_empty() {
+                        return Ok(out);
+                    }
+                    if let Some((sig, vcfg)) = inband_cfg
+                        && self.last_inband_hevc_sig.as_ref() != Some(&sig)
+                        && self.last_video_init_bytes.is_none()
+                    {
+                        self.last_inband_hevc_sig = Some(sig);
+                        out.push(MediaFrame::VideoConfig {
+                            timestamp_nano: pts_nano,
+                            config: Box::new(vcfg),
+                            layer_id: None,
+                        });
+                    }
+                    let unit = VideoFrameUnit::Hevc { nal_units };
+                    let is_key = marked_key || unit.has_idr();
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::HEVC,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: unit,
+                    });
                 } else if matches!(binding.codec, WebCodecsCodec::Vp8) {
                     let vp8_hdr = Vp8FrameHeader::inspect(&payload)?;
                     if let Some(kf) = vp8_hdr.keyframe() {
@@ -339,6 +371,7 @@ impl MoqIngestEngine {
             match role {
                 MsfTrackRole::Video => {
                     meta.video_codec = Some(match &codec {
+                        WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => VideoCodecCommon::HEVC,
                         WebCodecsCodec::Vp8 => VideoCodecCommon::VP8,
                         WebCodecsCodec::Vp09(_) => VideoCodecCommon::VP9,
                         _ => VideoCodecCommon::AVC,
