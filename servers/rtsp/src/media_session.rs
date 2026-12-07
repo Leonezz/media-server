@@ -8,6 +8,7 @@ use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use rtp_formats::{
     codec::{
+        av1::{RtpAv1Fmtp, RtpAv1Packetizer, RtpAv1Sequencer},
         h264::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::rfc6184::RtpH264Fmtp,
@@ -394,6 +395,12 @@ impl RtspMediaSession {
                 }
                 Ok(Box::new(RtpHevcPacketizer::new(1400, ssrc, payload_type)))
             }
+            "av1" => {
+                if let Some(f) = fmtp {
+                    let _av1_fmtp: RtpAv1Fmtp = f.params.parse()?;
+                }
+                Ok(Box::new(RtpAv1Packetizer::new(1400, ssrc, payload_type)))
+            }
             "vp8" => {
                 if let Some(f) = fmtp {
                     let _vp8_fmtp: RtpVp8Fmtp = f.params.parse()?;
@@ -547,6 +554,20 @@ impl RtspMediaSession {
                 } else {
                     Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
                         "got vp9 format for non-video media: {}",
+                        media_type
+                    )))
+                }
+            }
+            "av1" => {
+                if matches!(media_type, SDPMediaType::Video) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpAv1Fmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpAv1Sequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got av1 format for non-video media: {}",
                         media_type
                     )))
                 }

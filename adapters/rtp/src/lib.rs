@@ -2,15 +2,16 @@ use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
     video::{
-        VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig,
-        Vp9VideoConfig,
+        Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+        Vp8VideoConfig, Vp9VideoConfig,
     },
 };
 use rtp_formats::packet::{
     packetizer::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpPacketizerVideoItem,
-        RtpTrivialPacketizerAACItem, RtpTrivialPacketizerH264Item, RtpTrivialPacketizerHevcItem,
-        RtpTrivialPacketizerOpusItem, RtpTrivialPacketizerVp8Item, RtpTrivialPacketizerVp9Item,
+        RtpTrivialPacketizerAACItem, RtpTrivialPacketizerAv1Item, RtpTrivialPacketizerH264Item,
+        RtpTrivialPacketizerHevcItem, RtpTrivialPacketizerOpusItem, RtpTrivialPacketizerVp8Item,
+        RtpTrivialPacketizerVp9Item,
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
@@ -28,6 +29,11 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
             )),
             VideoFrameUnit::Hevc { nal_units } => Some(RtpPacketizerItem::Video(
                 RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem { nalus: nal_units }),
+            )),
+            VideoFrameUnit::Av1 { frame } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Av1(RtpTrivialPacketizerAv1Item {
+                    frames: vec![frame],
+                }),
             )),
             VideoFrameUnit::Vp8 { frame } => Some(RtpPacketizerItem::Video(
                 RtpPacketizerVideoItem::Vp8(RtpTrivialPacketizerVp8Item {
@@ -95,6 +101,22 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
                 (!nal_units.is_empty()).then_some(RtpPacketizerItem::Video(
                     RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem { nalus: nal_units }),
                 ))
+            }
+            VideoConfig::Av1(av1_cfg) => {
+                let config_obus = if !av1_cfg.av1c.config_obus.is_empty() {
+                    Some(av1_cfg.av1c.config_obus)
+                } else {
+                    av1_cfg
+                        .sequence_header
+                        .as_ref()
+                        .and_then(|s| s.to_obu().ok())
+                        .map(|o| codec_av1::obu::encode_av1_obus(&[o]))
+                };
+                config_obus.map(|obus| {
+                    RtpPacketizerItem::Video(RtpPacketizerVideoItem::Av1(
+                        RtpTrivialPacketizerAv1Item { frames: vec![obus] },
+                    ))
+                })
             }
             VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => {
                 // VP8 & VP9 carry sequence dimensions in-band inside keyframe headers.
@@ -209,6 +231,18 @@ pub fn rtp_buffer_item_to_media_frame(
                     payload: VideoFrameUnit::Hevc { nal_units },
                 }
             }
+            RtpBufferVideoItem::Av1(av1) => MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV1,
+                    if av1.is_keyframe {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                ),
+                payload: VideoFrameUnit::Av1 { frame: av1.frame },
+            },
             RtpBufferVideoItem::Vp8(vp8) => MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::VP8,
@@ -309,6 +343,21 @@ pub fn extract_inband_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Med
             let cfg_frame = MediaFrame::VideoConfig {
                 timestamp_nano: 0,
                 config: Box::new(VideoConfig::from(hvcc)),
+                layer_id: None,
+            };
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Av1(av1)) => {
+            let seq = av1.sequence_header.as_ref()?;
+            let raw_seq_obus = av1
+                .sequence_header_obu
+                .as_ref()
+                .map(|o| codec_av1::obu::encode_av1_obus(std::slice::from_ref(o)));
+            let cfg = Av1VideoConfig::from_sequence_header(seq, raw_seq_obus);
+            let sig = cfg.av1c.encode_to_vec().ok()?;
+            let cfg_frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(cfg)),
                 layer_id: None,
             };
             Some((sig, cfg_frame))

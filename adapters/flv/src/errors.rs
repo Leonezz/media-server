@@ -17,6 +17,8 @@ pub enum FlvAdapterError {
     OpusCodec(#[from] codec_opus::errors::OpusCodecError),
     #[error("parse vp8 codec elements failed: {0}")]
     Vp8Codec(#[from] codec_vp8::errors::Vp8CodecError),
+    #[error("parse av1 codec elements failed: {0}")]
+    Av1Codec(#[from] codec_av1::errors::Av1CodecError),
     #[error("codec common error: {0}")]
     CodecCommon(#[from] codec_common::errors::CodecCommonError),
     #[error("remux failed: {0}")]

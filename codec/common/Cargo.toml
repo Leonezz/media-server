@@ -21,3 +21,4 @@ codec-aac = { workspace = true }
 codec-opus = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
+codec-av1 = { workspace = true }

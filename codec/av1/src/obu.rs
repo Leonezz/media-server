@@ -1,0 +1,309 @@
+//! AV1 Bitstream Specification v1.0.0 §5.3.1 — §5.3.3 Open Bitstream Unit (`OBU`) framing
+//! and §4.10.5 `leb128()` low-overhead bitstream splitting/serialization.
+
+use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+
+use crate::errors::{Av1CodecError, Av1CodecResult};
+
+/// Read an AV1 §4.10.5 `leb128()` unsigned integer, enforcing the normative `<= u32::MAX` conformance limit.
+#[inline]
+pub fn read_av1_leb128<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Av1CodecResult<u32> {
+    let raw = reader.read_uleb128()?;
+    u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))
+}
+
+/// Exact byte length of `val` encoded as an unsigned LEB128 integer (`1..=5` bytes for `u32`).
+#[inline]
+pub const fn uleb128_encoded_len(mut val: u64) -> usize {
+    let mut len = 1usize;
+    while val >= 0x80 {
+        val >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Closed 4-bit AV1 §6.2.2 `obu_type` (`0..=15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Av1ObuType {
+    /// `1`: `OBU_SEQUENCE_HEADER`
+    SequenceHeader,
+    /// `2`: `OBU_TEMPORAL_DELIMITER`
+    TemporalDelimiter,
+    /// `3`: `OBU_FRAME_HEADER`
+    FrameHeader,
+    /// `4`: `OBU_TILE_GROUP`
+    TileGroup,
+    /// `5`: `OBU_METADATA`
+    Metadata,
+    /// `6`: `OBU_FRAME`
+    Frame,
+    /// `7`: `OBU_REDUNDANT_FRAME_HEADER`
+    RedundantFrameHeader,
+    /// `8`: `OBU_TILE_LIST`
+    TileList,
+    /// `15`: `OBU_PADDING`
+    Padding,
+    /// `0` or `9..=14`: Reserved OBU types.
+    Reserved(u8),
+}
+
+impl Av1ObuType {
+    pub fn try_from_u8(val: u8) -> Av1CodecResult<Self> {
+        if val > 15 {
+            return Err(Av1CodecError::InvalidObuType(val));
+        }
+        Ok(Self::from_4bits(val))
+    }
+
+    #[inline]
+    pub const fn from_4bits(val: u8) -> Self {
+        match val & 0x0F {
+            1 => Self::SequenceHeader,
+            2 => Self::TemporalDelimiter,
+            3 => Self::FrameHeader,
+            4 => Self::TileGroup,
+            5 => Self::Metadata,
+            6 => Self::Frame,
+            7 => Self::RedundantFrameHeader,
+            8 => Self::TileList,
+            15 => Self::Padding,
+            other => Self::Reserved(other),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::SequenceHeader => 1,
+            Self::TemporalDelimiter => 2,
+            Self::FrameHeader => 3,
+            Self::TileGroup => 4,
+            Self::Metadata => 5,
+            Self::Frame => 6,
+            Self::RedundantFrameHeader => 7,
+            Self::TileList => 8,
+            Self::Padding => 15,
+            Self::Reserved(v) => v & 0x0F,
+        }
+    }
+}
+
+/// Optional 1-byte AV1 §5.3.3 `obu_extension_header()` (`temporal_id` `0..=7`, `spatial_id` `0..=3`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Av1ObuExtensionHeader {
+    pub temporal_id: u8,
+    pub spatial_id: u8,
+}
+
+impl Av1ObuExtensionHeader {
+    pub const fn new(temporal_id: u8, spatial_id: u8) -> Self {
+        Self {
+            temporal_id: temporal_id & 0x07,
+            spatial_id: spatial_id & 0x03,
+        }
+    }
+
+    #[inline]
+    pub const fn from_byte(b: u8) -> Self {
+        Self {
+            temporal_id: (b >> 5) & 0x07,
+            spatial_id: (b >> 3) & 0x03,
+        }
+    }
+
+    #[inline]
+    pub const fn to_byte(self) -> u8 {
+        ((self.temporal_id & 0x07) << 5) | ((self.spatial_id & 0x03) << 3)
+    }
+}
+
+/// Normative 1- or 2-byte AV1 §5.3.2 `obu_header()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Av1ObuHeader {
+    pub obu_type: Av1ObuType,
+    pub extension: Option<Av1ObuExtensionHeader>,
+    pub has_size_field: bool,
+}
+
+impl Av1ObuHeader {
+    pub const fn new(obu_type: Av1ObuType) -> Self {
+        Self {
+            obu_type,
+            extension: None,
+            has_size_field: true,
+        }
+    }
+
+    #[inline]
+    pub const fn encoded_len(self) -> usize {
+        if self.extension.is_some() { 2 } else { 1 }
+    }
+
+    #[inline]
+    pub const fn with_has_size_field(mut self, has_size_field: bool) -> Self {
+        self.has_size_field = has_size_field;
+        self
+    }
+
+    pub fn encode_into(self, writer: &mut ByteWriter<'_>) {
+        let b0 = ((self.obu_type.as_u8() & 0x0F) << 3)
+            | ((self.extension.is_some() as u8) << 2)
+            | ((self.has_size_field as u8) << 1);
+        writer.write_u8(b0);
+        if let Some(ext) = self.extension {
+            writer.write_u8(ext.to_byte());
+        }
+    }
+}
+
+impl WireDecode for Av1ObuHeader {
+    type Error = Av1CodecError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let b0 = reader.read_u8()?;
+        if (b0 & 0x80) != 0 {
+            return Err(Av1CodecError::NonZeroObuForbiddenBit);
+        }
+        let obu_type = Av1ObuType::from_4bits((b0 >> 3) & 0x0F);
+        let has_ext = (b0 & 0x04) != 0;
+        let has_size_field = (b0 & 0x02) != 0;
+        let extension = if has_ext {
+            Some(Av1ObuExtensionHeader::from_byte(reader.read_u8()?))
+        } else {
+            None
+        };
+        Ok(Self {
+            obu_type,
+            extension,
+            has_size_field,
+        })
+    }
+}
+
+impl WireEncode for Av1ObuHeader {
+    type Error = Av1CodecError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.encode_into(writer);
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
+    }
+}
+
+/// Zero-copy AV1 Open Bitstream Unit (`Av1ObuHeader` + OBU payload [`Bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Av1Obu {
+    pub header: Av1ObuHeader,
+    pub payload: Bytes,
+}
+
+impl Av1Obu {
+    pub fn new(obu_type: Av1ObuType, payload: Bytes) -> Self {
+        Self {
+            header: Av1ObuHeader::new(obu_type),
+            payload,
+        }
+    }
+
+    pub fn with_header(header: Av1ObuHeader, payload: Bytes) -> Self {
+        Self { header, payload }
+    }
+
+    /// Exact encoded length in canonical low-overhead bitstream format (`obu_has_size_field = 1`).
+    #[inline]
+    pub fn encoded_len_with_size(&self) -> usize {
+        self.header.encoded_len()
+            + uleb128_encoded_len(self.payload.len() as u64)
+            + self.payload.len()
+    }
+
+    /// Exact encoded length as an RTP OBU element without `obu_size` (`obu_has_size_field = 0`).
+    #[inline]
+    pub fn encoded_len_without_size(&self) -> usize {
+        self.header.encoded_len() + self.payload.len()
+    }
+
+    /// Write canonical low-overhead bitstream OBU (`obu_has_size_field = 1` + `leb128(payload.len())` + `payload`).
+    pub fn encode_with_size(&self, writer: &mut ByteWriter<'_>) {
+        self.header.with_has_size_field(true).encode_into(writer);
+        writer.write_uleb128(self.payload.len() as u64);
+        writer.write_slice(&self.payload);
+    }
+
+    /// Write OBU element without internal size field (`obu_has_size_field = 0` + `payload`, used inside RTP AV1).
+    pub fn encode_without_size(&self, writer: &mut ByteWriter<'_>) {
+        self.header.with_has_size_field(false).encode_into(writer);
+        writer.write_slice(&self.payload);
+    }
+
+    pub fn to_bytes_without_size(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(self.encoded_len_without_size());
+        {
+            let mut w = ByteWriter::new(&mut buf);
+            self.encode_without_size(&mut w);
+        }
+        buf.freeze()
+    }
+}
+
+impl WireDecode for Av1Obu {
+    type Error = Av1CodecError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        let header = Av1ObuHeader::decode(reader)?;
+        let payload = if header.has_size_field {
+            let size = read_av1_leb128(reader)? as usize;
+            if reader.remaining() < size {
+                return Err(Av1CodecError::TruncatedObu {
+                    declared_len: size,
+                    remaining: reader.remaining(),
+                });
+            }
+            reader.read_bytes(size)?
+        } else {
+            reader.read_remaining_bytes()
+        };
+        Ok(Self { header, payload })
+    }
+}
+
+impl WireEncode for Av1Obu {
+    type Error = Av1CodecError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.encode_with_size(writer);
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len_with_size()
+    }
+}
+
+/// Zero-copy split of a contiguous AV1 low-overhead OBU stream (`Bytes`) into individual [`Av1Obu`]s.
+pub fn split_av1_obus(bytes: Bytes) -> Av1CodecResult<Vec<Av1Obu>> {
+    let mut reader = ByteReader::from_bytes(bytes);
+    let mut out = Vec::new();
+    while !reader.is_empty() {
+        out.push(Av1Obu::decode(&mut reader)?);
+    }
+    Ok(out)
+}
+
+/// Serialize a slice of [`Av1Obu`]s into canonical low-overhead OBU bitstream format (`obu_has_size_field = 1`).
+pub fn encode_av1_obus(obus: &[Av1Obu]) -> Bytes {
+    let total = obus.iter().map(Av1Obu::encoded_len_with_size).sum();
+    let mut buf = BytesMut::with_capacity(total);
+    {
+        let mut w = ByteWriter::new(&mut buf);
+        for obu in obus {
+            obu.encode_with_size(&mut w);
+        }
+    }
+    buf.freeze()
+}

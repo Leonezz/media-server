@@ -54,6 +54,11 @@ pub struct RtpTrivialPacketizerVp9Item {
 }
 
 #[derive(Debug)]
+pub struct RtpTrivialPacketizerAv1Item {
+    pub frames: Vec<Bytes>,
+}
+
+#[derive(Debug)]
 pub struct RtpTrivialPacketizerAACItem {
     pub access_units: Vec<Bytes>,
 }
@@ -67,6 +72,7 @@ pub struct RtpTrivialPacketizerOpusItem {
 pub enum RtpPacketizerVideoItem {
     H264(RtpTrivialPacketizerH264Item),
     Hevc(RtpTrivialPacketizerHevcItem),
+    Av1(RtpTrivialPacketizerAv1Item),
     Vp8(RtpTrivialPacketizerVp8Item),
     Vp9(RtpTrivialPacketizerVp9Item),
 }

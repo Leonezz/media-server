@@ -11,6 +11,7 @@ use futures::{SinkExt, StreamExt};
 use num::ToPrimitive;
 use rtp_formats::{
     codec::{
+        av1::RtpAv1Fmtp,
         h264::paramters::{
             builder::RtpH264FmtpBuilder, packetization_mode::PacketizationMode,
             rfc6184::RtpH264Fmtp,
@@ -1251,6 +1252,16 @@ impl RtspRequestHandler for RtspSession {
                 codec_common::video::VideoConfig::Hevc(hevc_config) => {
                     let hevc_fmtp = RtpHevcFmtp::from(hevc_config.as_ref());
                     let params = hevc_fmtp.to_string();
+                    if !params.is_empty() {
+                        video_sdp = video_sdp.fmtp(FormatParameters {
+                            fmt: payload_type,
+                            params,
+                        });
+                    }
+                }
+                codec_common::video::VideoConfig::Av1(av1_config) => {
+                    let av1_fmtp = RtpAv1Fmtp::from(&av1_config.av1c);
+                    let params = av1_fmtp.to_string();
                     if !params.is_empty() {
                         video_sdp = video_sdp.fmtp(FormatParameters {
                             fmt: payload_type,

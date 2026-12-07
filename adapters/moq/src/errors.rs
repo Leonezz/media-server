@@ -22,6 +22,8 @@ pub enum MoqAdapterError {
     Vp8(#[from] codec_vp8::errors::Vp8CodecError),
     #[error("vp9 codec error: {0}")]
     Vp9(#[from] codec_vp9::errors::Vp9CodecError),
+    #[error("av1 codec error: {0}")]
+    Av1(#[from] codec_av1::errors::Av1CodecError),
     #[error("wire codec error: {0}")]
     Wire(#[from] wire_codec::WireCodecError),
     #[error("unsupported or missing codec configuration: {0}")]

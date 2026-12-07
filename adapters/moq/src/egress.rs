@@ -1,8 +1,9 @@
 use std::{collections::VecDeque, num::NonZeroU64};
 
+use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
 use codec_common::{
     audio::AudioConfig,
-    video::{VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
+    video::{Av1VideoConfig, VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_vp8::frame::Vp8FrameHeader;
 use codec_vp9::config::inspect_vp9_sample;
@@ -259,6 +260,21 @@ impl MoqEgressEngine {
                                 })
                                 .unwrap_or_default();
                             self.video_config = Some(VideoConfig::Vp9(cfg));
+                            if let Some(cat_evs) = self.rebuild_catalog()? {
+                                out.extend(cat_evs);
+                            }
+                        }
+                        VideoFrameUnit::Av1 { frame: av1_raw } => {
+                            let cfg = inspect_av1_sample(av1_raw.clone())
+                                .ok()
+                                .and_then(|info| {
+                                    let seq = info.sequence_header?;
+                                    let obus =
+                                        info.sequence_header_obu.map(|o| encode_av1_obus(&[o]));
+                                    Some(Av1VideoConfig::from_sequence_header(&seq, obus))
+                                })
+                                .unwrap_or_default();
+                            self.video_config = Some(VideoConfig::from(cfg));
                             if let Some(cat_evs) = self.rebuild_catalog()? {
                                 out.extend(cat_evs);
                             }

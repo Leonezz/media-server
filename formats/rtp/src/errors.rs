@@ -78,6 +78,12 @@ pub enum RtpError {
     HevcPacketizationFailed(String),
     #[error("invalid hevc sdp fmtp parameters: {0}")]
     HevcFmtpError(String),
+    #[error("av1 rtp sequence error: {0}")]
+    Av1SequenceFailed(String),
+    #[error("av1 packetization failed: {0}")]
+    Av1PacketizationFailed(String),
+    #[error("invalid av1 sdp fmtp parameters: {0}")]
+    Av1FmtpError(String),
 }
 
 pub type RtpResult<T> = Result<T, RtpError>;

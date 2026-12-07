@@ -1,0 +1,15 @@
+[package]
+name = "codec-av1"
+description = "Normative Zero-I/O AV1 bitstream OBU framing, Sequence Header, AV1CodecConfigurationRecord (av1C), and RFC 6381 av01 codec string primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+thiserror = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
+wire-codec = { workspace = true }

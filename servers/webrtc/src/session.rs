@@ -13,6 +13,7 @@ use codec_common::video::VideoCodecCommon;
 use dimpl::DtlsCertificate;
 use rtp_formats::{
     codec::{
+        av1::{RtpAv1Packetizer, RtpAv1Sequencer},
         h264::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::packetization_mode::PacketizationMode,
@@ -133,6 +134,8 @@ pub enum StreamHandle {
 fn create_webrtc_video_sequencer(codec_name: &str) -> Box<dyn RtpBufferedSequencer + Send + Sync> {
     if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
         Box::new(RtpHevcSequencer::new_realtime(128))
+    } else if codec_name.eq_ignore_ascii_case("AV1") {
+        Box::new(RtpAv1Sequencer::new_realtime(128))
     } else if codec_name.eq_ignore_ascii_case("VP8") {
         Box::new(RtpVp8Sequencer::new_realtime(128))
     } else if codec_name.eq_ignore_ascii_case("VP9") {
@@ -154,6 +157,8 @@ fn create_webrtc_video_packetizer(
 ) -> Box<dyn RtpTrivialPacketPacketizer + Send + Sync> {
     if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
         Box::new(RtpHevcPacketizer::new(WEBRTC_MTU, ssrc, payload_type))
+    } else if codec_name.eq_ignore_ascii_case("AV1") {
+        Box::new(RtpAv1Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
     } else if codec_name.eq_ignore_ascii_case("VP8") {
         Box::new(RtpVp8Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
     } else if codec_name.eq_ignore_ascii_case("VP9") {
@@ -171,6 +176,8 @@ fn create_webrtc_video_packetizer(
 fn negotiated_video_codec_common(codec_name: &str) -> VideoCodecCommon {
     if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
         VideoCodecCommon::HEVC
+    } else if codec_name.eq_ignore_ascii_case("AV1") {
+        VideoCodecCommon::AV1
     } else if codec_name.eq_ignore_ascii_case("VP8") {
         VideoCodecCommon::VP8
     } else if codec_name.eq_ignore_ascii_case("VP9") {

@@ -228,6 +228,23 @@ impl VideoConfigSnapshot {
                     }
                 }
             }
+            VideoConfig::Av1(av1) => {
+                let (w, h) = cfg.dimensions().unwrap_or((0, 0));
+                Self {
+                    codec: "AV1".to_owned(),
+                    profile_idc: av1.av1c.seq_profile.as_u8(),
+                    profile_name: av1.profile_name().to_owned(),
+                    level_idc: av1.av1c.seq_level_idx_0.get(),
+                    chroma_format: Some(av1.chroma_format_name().to_owned()),
+                    bit_depth_luma: av1.av1c.bit_depth.as_u8(),
+                    width: u64::from(w),
+                    height: u64::from(h),
+                    fps_from_sps: None,
+                    sps_bits: 0,
+                    pps_present: false,
+                    update_count,
+                }
+            }
             VideoConfig::Vp8(vp8) => Self {
                 codec: "VP8".to_owned(),
                 profile_idc: vp8.vpcc.profile,

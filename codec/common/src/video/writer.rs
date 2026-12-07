@@ -57,7 +57,7 @@ impl WireEncodeWith<NaluPackaging> for VideoFrameUnit {
                     }
                 }
             },
-            Self::Vp8 { frame } | Self::Vp9 { frame } => {
+            Self::Av1 { frame } | Self::Vp8 { frame } | Self::Vp9 { frame } => {
                 writer.write_slice(frame);
             }
         }

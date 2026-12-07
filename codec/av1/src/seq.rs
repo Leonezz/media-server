@@ -1,0 +1,607 @@
+//! AV1 Bitstream Specification v1.0.0 §5.5.1 `sequence_header_obu()`, §5.5.2 `color_config()`,
+//! and §5.9.2 Temporal Unit keyframe inspection.
+
+use std::num::NonZeroU32;
+
+use tokio_util::bytes::Bytes;
+use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+
+use crate::{
+    errors::{Av1CodecError, Av1CodecResult},
+    obu::{Av1Obu, Av1ObuType, split_av1_obus},
+};
+
+/// AV1 §6.4.1 `seq_profile` (`0..=2`).
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Av1Profile {
+    /// Profile `0` (`Main`: 8/10-bit 4:2:0 or Monochrome).
+    #[default]
+    Main = 0,
+    /// Profile `1` (`High`: 8/10-bit 4:4:4).
+    High = 1,
+    /// Profile `2` (`Professional`: 8/10/12-bit 4:2:0, 4:2:2, 4:4:4, or Monochrome).
+    Professional = 2,
+}
+
+impl Av1Profile {
+    pub fn try_from_u8(val: u8) -> Av1CodecResult<Self> {
+        match val {
+            0 => Ok(Self::Main),
+            1 => Ok(Self::High),
+            2 => Ok(Self::Professional),
+            other => Err(Av1CodecError::InvalidProfile(other)),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Validated 5-bit AV1 `seq_level_idx` (`0..=31`, Annex A.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Av1Level(u8);
+
+impl Default for Av1Level {
+    fn default() -> Self {
+        Self::LEVEL_4_0
+    }
+}
+
+impl Av1Level {
+    /// Level 4.0 (`seq_level_idx == 8`).
+    pub const LEVEL_4_0: Self = Self(8);
+    /// Maximum parameters level (`seq_level_idx == 31`).
+    pub const MAX_PARAMS: Self = Self(31);
+
+    pub fn try_new(idx: u8) -> Av1CodecResult<Self> {
+        if idx > 31 {
+            return Err(Av1CodecError::InvalidLevel(idx));
+        }
+        Ok(Self(idx))
+    }
+
+    #[inline]
+    pub const fn from_5bits(val: u8) -> Self {
+        Self(val & 0x1F)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// AV1 `seq_tier` (`0` = Main `'M'`, `1` = High `'H'`).
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Av1Tier {
+    #[default]
+    Main = 0,
+    High = 1,
+}
+
+impl Av1Tier {
+    #[inline]
+    pub const fn from_bool(high: bool) -> Self {
+        if high { Self::High } else { Self::Main }
+    }
+
+    #[inline]
+    pub const fn is_high(self) -> bool {
+        matches!(self, Self::High)
+    }
+
+    #[inline]
+    pub const fn as_char(self) -> char {
+        match self {
+            Self::Main => 'M',
+            Self::High => 'H',
+        }
+    }
+}
+
+/// AV1 §5.5.2 `BitDepth` (`8`, `10`, or `12` bits).
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Av1BitDepth {
+    #[default]
+    Bit8 = 8,
+    Bit10 = 10,
+    Bit12 = 12,
+}
+
+impl Av1BitDepth {
+    pub fn try_from_u8(val: u8) -> Av1CodecResult<Self> {
+        match val {
+            8 => Ok(Self::Bit8),
+            10 => Ok(Self::Bit10),
+            12 => Ok(Self::Bit12),
+            other => Err(Av1CodecError::InvalidSequenceHeader {
+                context: "bit_depth",
+                reason: format!("unsupported AV1 bit depth {other}"),
+            }),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn high_bitdepth(self) -> bool {
+        !matches!(self, Self::Bit8)
+    }
+
+    #[inline]
+    pub const fn twelve_bit(self) -> bool {
+        matches!(self, Self::Bit12)
+    }
+}
+
+/// AV1 §6.4.2 2-bit `chroma_sample_position` (`0..=3`).
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Av1ChromaSamplePosition {
+    #[default]
+    Unknown = 0,
+    Vertical = 1,
+    Colocated = 2,
+    Reserved = 3,
+}
+
+impl Av1ChromaSamplePosition {
+    #[inline]
+    pub const fn from_2bits(val: u8) -> Self {
+        match val & 0x03 {
+            0 => Self::Unknown,
+            1 => Self::Vertical,
+            2 => Self::Colocated,
+            _ => Self::Reserved,
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Parsed AV1 §5.5.2 `color_config()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Av1ColorConfig {
+    pub bit_depth: Av1BitDepth,
+    pub mono_chrome: bool,
+    pub color_description_present: bool,
+    pub color_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+    pub color_range: bool,
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+    pub chroma_sample_position: Av1ChromaSamplePosition,
+    pub separate_uv_delta_q: bool,
+}
+
+impl Default for Av1ColorConfig {
+    fn default() -> Self {
+        Self {
+            bit_depth: Av1BitDepth::Bit8,
+            mono_chrome: false,
+            color_description_present: false,
+            color_primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coefficients: 2,
+            color_range: false,
+            subsampling_x: true,
+            subsampling_y: true,
+            chroma_sample_position: Av1ChromaSamplePosition::Unknown,
+            separate_uv_delta_q: false,
+        }
+    }
+}
+
+/// Parsed AV1 §5.5.1 `sequence_header_obu()`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Av1SequenceHeader {
+    pub seq_profile: Av1Profile,
+    pub still_picture: bool,
+    pub reduced_still_picture_header: bool,
+    pub seq_level_idx_0: Av1Level,
+    pub seq_tier_0: Av1Tier,
+    pub initial_display_delay_minus_1_0: Option<u8>,
+    pub max_frame_width: NonZeroU32,
+    pub max_frame_height: NonZeroU32,
+    pub color_config: Av1ColorConfig,
+    pub film_grain_params_present: bool,
+}
+
+impl Av1SequenceHeader {
+    pub fn from_obu(obu: &Av1Obu) -> Av1CodecResult<Self> {
+        if obu.header.obu_type != Av1ObuType::SequenceHeader {
+            return Err(Av1CodecError::UnexpectedObuType {
+                expected: Av1ObuType::SequenceHeader,
+                actual: obu.header.obu_type,
+            });
+        }
+        Self::parse_payload(&obu.payload)
+    }
+
+    pub fn parse_payload(payload: &[u8]) -> Av1CodecResult<Self> {
+        let mut br = MsbBitReader::new(payload);
+        let seq_profile = Av1Profile::try_from_u8(br.read_u8(3)?)?;
+        let still_picture = br.read_bit()?;
+        let reduced_still_picture_header = br.read_bit()?;
+        if !still_picture && reduced_still_picture_header {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "reduced_still_picture_header",
+                reason: "reduced_still_picture_header=1 requires still_picture=1".to_owned(),
+            });
+        }
+
+        let mut seq_level_idx_0 = Av1Level::LEVEL_4_0;
+        let mut seq_tier_0 = Av1Tier::Main;
+        let mut initial_display_delay_minus_1_0 = None;
+
+        if reduced_still_picture_header {
+            seq_level_idx_0 = Av1Level::from_5bits(br.read_u8(5)?);
+        } else {
+            let timing_info_present_flag = br.read_bit()?;
+            let mut decoder_model_info_present_flag = false;
+            let mut buffer_delay_length = 0u32;
+            if timing_info_present_flag {
+                let _num_units_in_display_tick = br.read_u32(32)?;
+                let _time_scale = br.read_u32(32)?;
+                if br.read_bit()? {
+                    let _num_ticks_per_picture_minus_1 = br.read_uvlc()?;
+                }
+                decoder_model_info_present_flag = br.read_bit()?;
+                if decoder_model_info_present_flag {
+                    buffer_delay_length = u32::from(br.read_u8(5)?) + 1;
+                    let _num_units_in_decoding_tick = br.read_u32(32)?;
+                    let _buffer_removal_time_length_minus_1 = br.read_u8(5)?;
+                    let _frame_presentation_time_length_minus_1 = br.read_u8(5)?;
+                }
+            }
+
+            let initial_display_delay_present_flag = br.read_bit()?;
+            let operating_points_cnt_minus_1 = br.read_u8(5)?;
+            for i in 0..=operating_points_cnt_minus_1 {
+                let _operating_point_idc = br.read_u16(12)?;
+                let level_idx = Av1Level::from_5bits(br.read_u8(5)?);
+                let tier = if level_idx.get() > 7 {
+                    Av1Tier::from_bool(br.read_bit()?)
+                } else {
+                    Av1Tier::Main
+                };
+                if decoder_model_info_present_flag && br.read_bit()? {
+                    let _decoder_buffer_delay = br.read_bits(buffer_delay_length)?;
+                    let _encoder_buffer_delay = br.read_bits(buffer_delay_length)?;
+                    let _low_delay_mode_flag = br.read_bit()?;
+                }
+                let mut op_delay = None;
+                if initial_display_delay_present_flag && br.read_bit()? {
+                    op_delay = Some(br.read_u8(4)?);
+                }
+                if i == 0 {
+                    seq_level_idx_0 = level_idx;
+                    seq_tier_0 = tier;
+                    initial_display_delay_minus_1_0 = op_delay;
+                }
+            }
+        }
+
+        let frame_width_bits = u32::from(br.read_u8(4)?) + 1;
+        let frame_height_bits = u32::from(br.read_u8(4)?) + 1;
+        let max_frame_width =
+            NonZeroU32::new(br.read_u32(frame_width_bits)?.saturating_add(1)).unwrap();
+        let max_frame_height =
+            NonZeroU32::new(br.read_u32(frame_height_bits)?.saturating_add(1)).unwrap();
+
+        if !reduced_still_picture_header && br.read_bit()? {
+            let _delta_frame_id_length_minus_2 = br.read_u8(4)?;
+            let _additional_frame_id_length_minus_1 = br.read_u8(3)?;
+        }
+
+        let _use_128x128_superblock = br.read_bit()?;
+        let _enable_filter_intra = br.read_bit()?;
+        let _enable_intra_edge_filter = br.read_bit()?;
+
+        if !reduced_still_picture_header {
+            let _enable_interintra_compound = br.read_bit()?;
+            let _enable_masked_compound = br.read_bit()?;
+            let _enable_warped_motion = br.read_bit()?;
+            let _enable_dual_filter = br.read_bit()?;
+            let enable_order_hint = br.read_bit()?;
+            if enable_order_hint {
+                let _enable_jnt_comp = br.read_bit()?;
+                let _enable_ref_frame_mvs = br.read_bit()?;
+            }
+            let seq_choose_screen_content_tools = br.read_bit()?;
+            let seq_force_screen_content_tools = if seq_choose_screen_content_tools {
+                2u8
+            } else {
+                u8::from(br.read_bit()?)
+            };
+            if seq_force_screen_content_tools > 0 {
+                let seq_choose_integer_mv = br.read_bit()?;
+                if !seq_choose_integer_mv {
+                    let _seq_force_integer_mv = br.read_bit()?;
+                }
+            }
+            if enable_order_hint {
+                let _order_hint_bits_minus_1 = br.read_u8(3)?;
+            }
+        }
+
+        let _enable_superres = br.read_bit()?;
+        let _enable_cdef = br.read_bit()?;
+        let _enable_restoration = br.read_bit()?;
+
+        let color_config = Self::parse_color_config(&mut br, seq_profile)?;
+        let film_grain_params_present = br.read_bit()?;
+
+        Ok(Self {
+            seq_profile,
+            still_picture,
+            reduced_still_picture_header,
+            seq_level_idx_0,
+            seq_tier_0,
+            initial_display_delay_minus_1_0,
+            max_frame_width,
+            max_frame_height,
+            color_config,
+            film_grain_params_present,
+        })
+    }
+
+    fn parse_color_config(
+        br: &mut MsbBitReader<'_>,
+        seq_profile: Av1Profile,
+    ) -> Av1CodecResult<Av1ColorConfig> {
+        let high_bitdepth = br.read_bit()?;
+        let bit_depth = if seq_profile == Av1Profile::Professional && high_bitdepth {
+            if br.read_bit()? {
+                Av1BitDepth::Bit12
+            } else {
+                Av1BitDepth::Bit10
+            }
+        } else if high_bitdepth {
+            Av1BitDepth::Bit10
+        } else {
+            Av1BitDepth::Bit8
+        };
+
+        let mono_chrome = if seq_profile == Av1Profile::High {
+            false
+        } else {
+            br.read_bit()?
+        };
+
+        let color_description_present = br.read_bit()?;
+        let (color_primaries, transfer_characteristics, matrix_coefficients) =
+            if color_description_present {
+                (br.read_u8(8)?, br.read_u8(8)?, br.read_u8(8)?)
+            } else {
+                (2, 2, 2)
+            };
+
+        if mono_chrome {
+            let color_range = br.read_bit()?;
+            return Ok(Av1ColorConfig {
+                bit_depth,
+                mono_chrome: true,
+                color_description_present,
+                color_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+                color_range,
+                subsampling_x: true,
+                subsampling_y: true,
+                chroma_sample_position: Av1ChromaSamplePosition::Unknown,
+                separate_uv_delta_q: false,
+            });
+        }
+
+        let (color_range, subsampling_x, subsampling_y, chroma_sample_position) =
+            if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
+                (true, false, false, Av1ChromaSamplePosition::Unknown)
+            } else {
+                let cr = br.read_bit()?;
+                let (sx, sy) = match seq_profile {
+                    Av1Profile::Main => (true, true),
+                    Av1Profile::High => (false, false),
+                    Av1Profile::Professional => {
+                        if bit_depth == Av1BitDepth::Bit12 {
+                            let sx = br.read_bit()?;
+                            let sy = if sx { br.read_bit()? } else { false };
+                            (sx, sy)
+                        } else {
+                            (true, false)
+                        }
+                    }
+                };
+                let csp = if sx && sy {
+                    Av1ChromaSamplePosition::from_2bits(br.read_u8(2)?)
+                } else {
+                    Av1ChromaSamplePosition::Unknown
+                };
+                (cr, sx, sy, csp)
+            };
+
+        let separate_uv_delta_q = br.read_bit()?;
+
+        Ok(Av1ColorConfig {
+            bit_depth,
+            mono_chrome: false,
+            color_description_present,
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+            color_range,
+            subsampling_x,
+            subsampling_y,
+            chroma_sample_position,
+            separate_uv_delta_q,
+        })
+    }
+
+    /// Encode a minimal conformant `OBU_SEQUENCE_HEADER` matching this configuration.
+    pub fn to_obu(&self) -> Av1CodecResult<Av1Obu> {
+        let mut bw = MsbBitWriter::with_capacity(16);
+        bw.write_bits(3, u64::from(self.seq_profile.as_u8()))?;
+        bw.write_bit(self.still_picture);
+        bw.write_bit(self.reduced_still_picture_header);
+
+        if self.reduced_still_picture_header {
+            bw.write_bits(5, u64::from(self.seq_level_idx_0.get()))?;
+        } else {
+            bw.write_bit(false); // timing_info_present_flag = 0
+            if let Some(delay) = self.initial_display_delay_minus_1_0 {
+                bw.write_bit(true); // initial_display_delay_present_flag = 1
+                bw.write_bits(5, 0)?; // operating_points_cnt_minus_1 = 0
+                bw.write_bits(12, 0)?; // operating_point_idc[0] = 0
+                bw.write_bits(5, u64::from(self.seq_level_idx_0.get()))?;
+                if self.seq_level_idx_0.get() > 7 {
+                    bw.write_bit(self.seq_tier_0.is_high());
+                }
+                bw.write_bit(true); // initial_display_delay_present_for_this_op[0] = 1
+                bw.write_bits(4, u64::from(delay & 0x0F))?;
+            } else {
+                bw.write_bit(false); // initial_display_delay_present_flag = 0
+                bw.write_bits(5, 0)?; // operating_points_cnt_minus_1 = 0
+                bw.write_bits(12, 0)?; // operating_point_idc[0] = 0
+                bw.write_bits(5, u64::from(self.seq_level_idx_0.get()))?;
+                if self.seq_level_idx_0.get() > 7 {
+                    bw.write_bit(self.seq_tier_0.is_high());
+                }
+            }
+        }
+
+        let w_minus_1 = self.max_frame_width.get() - 1;
+        let h_minus_1 = self.max_frame_height.get() - 1;
+        let w_bits = (32 - w_minus_1.leading_zeros()).clamp(1, 16);
+        let h_bits = (32 - h_minus_1.leading_zeros()).clamp(1, 16);
+        bw.write_bits(4, u64::from(w_bits - 1))?;
+        bw.write_bits(4, u64::from(h_bits - 1))?;
+        bw.write_bits(w_bits, u64::from(w_minus_1))?;
+        bw.write_bits(h_bits, u64::from(h_minus_1))?;
+
+        if !self.reduced_still_picture_header {
+            bw.write_bit(false); // frame_id_numbers_present_flag = 0
+        }
+        bw.write_bit(false); // use_128x128_superblock = 0
+        bw.write_bit(false); // enable_filter_intra = 0
+        bw.write_bit(false); // enable_intra_edge_filter = 0
+
+        if !self.reduced_still_picture_header {
+            bw.write_bit(false); // enable_interintra_compound = 0
+            bw.write_bit(false); // enable_masked_compound = 0
+            bw.write_bit(false); // enable_warped_motion = 0
+            bw.write_bit(false); // enable_dual_filter = 0
+            bw.write_bit(false); // enable_order_hint = 0
+            bw.write_bit(false); // seq_choose_screen_content_tools = 0
+            bw.write_bit(false); // seq_force_screen_content_tools = 0
+        }
+
+        bw.write_bit(false); // enable_superres = 0
+        bw.write_bit(false); // enable_cdef = 0
+        bw.write_bit(false); // enable_restoration = 0
+
+        let cc = &self.color_config;
+        bw.write_bit(cc.bit_depth.high_bitdepth());
+        if self.seq_profile == Av1Profile::Professional && cc.bit_depth.high_bitdepth() {
+            bw.write_bit(cc.bit_depth.twelve_bit());
+        }
+        if self.seq_profile != Av1Profile::High {
+            bw.write_bit(cc.mono_chrome);
+        }
+        bw.write_bit(cc.color_description_present);
+        if cc.color_description_present {
+            bw.write_bits(8, u64::from(cc.color_primaries))?;
+            bw.write_bits(8, u64::from(cc.transfer_characteristics))?;
+            bw.write_bits(8, u64::from(cc.matrix_coefficients))?;
+        }
+        if cc.mono_chrome {
+            bw.write_bit(cc.color_range);
+        } else {
+            let is_srgb_identity = cc.color_primaries == 1
+                && cc.transfer_characteristics == 13
+                && cc.matrix_coefficients == 0;
+            if !is_srgb_identity {
+                bw.write_bit(cc.color_range);
+                if self.seq_profile == Av1Profile::Professional
+                    && cc.bit_depth == Av1BitDepth::Bit12
+                {
+                    bw.write_bit(cc.subsampling_x);
+                    if cc.subsampling_x {
+                        bw.write_bit(cc.subsampling_y);
+                    }
+                }
+                if cc.subsampling_x && cc.subsampling_y {
+                    bw.write_bits(2, u64::from(cc.chroma_sample_position.as_u8()))?;
+                }
+            }
+            bw.write_bit(cc.separate_uv_delta_q);
+        }
+        bw.write_bit(self.film_grain_params_present);
+        // AV1 §5.3.4 trailing_bits(): trailing_one_bit (1) + zero alignment bits
+        bw.write_rbsp_trailing_bits();
+
+        Ok(Av1Obu::new(Av1ObuType::SequenceHeader, bw.into_bytes()))
+    }
+}
+
+/// Summary extracted by scanning an AV1 Temporal Unit's OBUs.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Av1TemporalUnitInfo {
+    pub sequence_header: Option<Av1SequenceHeader>,
+    pub sequence_header_obu: Option<Av1Obu>,
+    pub is_keyframe: bool,
+}
+
+/// Check whether an `OBU_FRAME` or `OBU_FRAME_HEADER` payload starts with `KEY_FRAME`
+/// per AV1 §5.9.2 (`reduced_still_picture_header || (show_existing_frame == 0 && frame_type == 0)`).
+pub fn is_av1_frame_obu_keyframe(payload: &[u8], reduced_still_picture_header: bool) -> bool {
+    if reduced_still_picture_header {
+        return !payload.is_empty();
+    }
+    let Some(&first_byte) = payload.first() else {
+        return false;
+    };
+    // MSB bit 7 = show_existing_frame (must be 0); bits 6..5 = frame_type (must be 00 = KEY_FRAME)
+    (first_byte & 0xE0) == 0
+}
+
+/// Inspect a slice of [`Av1Obu`]s for an in-band `SequenceHeader` and `KEY_FRAME` (`OBU_FRAME` / `OBU_FRAME_HEADER`).
+pub fn inspect_av1_obus(obus: &[Av1Obu]) -> Av1TemporalUnitInfo {
+    let mut info = Av1TemporalUnitInfo::default();
+    let mut reduced_still = false;
+    for obu in obus {
+        match obu.header.obu_type {
+            Av1ObuType::SequenceHeader => {
+                if let Ok(seq) = Av1SequenceHeader::from_obu(obu) {
+                    reduced_still = seq.reduced_still_picture_header;
+                    info.sequence_header = Some(seq);
+                    info.sequence_header_obu = Some(obu.clone());
+                }
+            }
+            Av1ObuType::Frame | Av1ObuType::FrameHeader
+                if is_av1_frame_obu_keyframe(&obu.payload, reduced_still) =>
+            {
+                info.is_keyframe = true;
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Inspect a raw low-overhead AV1 OBU sample (`Bytes`) for `SequenceHeader` and `KEY_FRAME`.
+pub fn inspect_av1_sample(sample: Bytes) -> Av1CodecResult<Av1TemporalUnitInfo> {
+    let obus = split_av1_obus(sample)?;
+    Ok(inspect_av1_obus(&obus))
+}

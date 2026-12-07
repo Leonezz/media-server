@@ -1,6 +1,11 @@
 pub mod reader;
 pub mod writer;
 
+use codec_av1::{
+    av1c::Av1CodecConfigurationRecord,
+    obu::encode_av1_obus,
+    seq::{Av1Profile, Av1SequenceHeader, inspect_av1_sample},
+};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
 };
@@ -197,10 +202,73 @@ impl Vp9VideoConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Av1VideoConfig {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub sequence_header: Option<Av1SequenceHeader>,
+    pub av1c: Av1CodecConfigurationRecord,
+}
+
+impl Av1VideoConfig {
+    pub fn from_sequence_header(seq: &Av1SequenceHeader, config_obus: Option<Bytes>) -> Self {
+        let obus = config_obus.unwrap_or_else(|| {
+            seq.to_obu()
+                .map(|o| encode_av1_obus(&[o]))
+                .unwrap_or_default()
+        });
+        let av1c = Av1CodecConfigurationRecord::from_sequence_header(seq, obus);
+        Self {
+            width: Some(seq.max_frame_width.get()),
+            height: Some(seq.max_frame_height.get()),
+            sequence_header: Some(seq.clone()),
+            av1c,
+        }
+    }
+
+    pub fn from_av1c(av1c: Av1CodecConfigurationRecord) -> Self {
+        let seq = av1c.parse_sequence_header();
+        let (width, height) = seq.as_ref().map_or((None, None), |s| {
+            (
+                Some(s.max_frame_width.get()),
+                Some(s.max_frame_height.get()),
+            )
+        });
+        Self {
+            width,
+            height,
+            sequence_header: seq,
+            av1c,
+        }
+    }
+
+    pub const fn profile_name(&self) -> &'static str {
+        match self.av1c.seq_profile {
+            Av1Profile::Main => "Main",
+            Av1Profile::High => "High",
+            Av1Profile::Professional => "Professional",
+        }
+    }
+
+    pub const fn chroma_format_name(&self) -> &'static str {
+        match (
+            self.av1c.mono_chrome,
+            self.av1c.chroma_subsampling_x,
+            self.av1c.chroma_subsampling_y,
+        ) {
+            (true, _, _) => "Monochrome",
+            (false, true, true) => "Chroma420",
+            (false, true, false) => "Chroma422",
+            (false, false, _) => "Chroma444",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VideoConfig {
     H264(Box<H264VideoConfig>),
     Hevc(Box<HevcVideoConfig>),
+    Av1(Box<Av1VideoConfig>),
     Vp8(Vp8VideoConfig),
     Vp9(Vp9VideoConfig),
 }
@@ -217,6 +285,11 @@ impl VideoConfig {
                 .sps
                 .as_ref()
                 .map(|sps| (sps.cropped_width(), sps.cropped_height())),
+            Self::Av1(cfg) => cfg.width.zip(cfg.height).or_else(|| {
+                cfg.sequence_header
+                    .as_ref()
+                    .map(|s| (s.max_frame_width.get(), s.max_frame_height.get()))
+            }),
             Self::Vp8(Vp8VideoConfig {
                 width: Some(w),
                 height: Some(h),
@@ -240,7 +313,7 @@ impl VideoConfig {
                 .as_ref()
                 .and_then(|rec| rec.length_size_minus_one.checked_add(1)),
             Self::Hevc(cfg) => cfg.hvcc.as_ref().map(|rec| rec.length_size.byte_len()),
-            Self::Vp8(_) | Self::Vp9(_) => None,
+            Self::Av1(_) | Self::Vp8(_) | Self::Vp9(_) => None,
         }
     }
 }
@@ -302,6 +375,18 @@ impl From<HevcDecoderConfigurationRecord> for VideoConfig {
     }
 }
 
+impl From<Av1VideoConfig> for VideoConfig {
+    fn from(value: Av1VideoConfig) -> Self {
+        Self::Av1(Box::new(value))
+    }
+}
+
+impl From<Av1CodecConfigurationRecord> for VideoConfig {
+    fn from(value: Av1CodecConfigurationRecord) -> Self {
+        Self::from(Av1VideoConfig::from_av1c(value))
+    }
+}
+
 impl From<Vp8VideoConfig> for VideoConfig {
     fn from(value: Vp8VideoConfig) -> Self {
         Self::Vp8(value)
@@ -319,6 +404,7 @@ impl From<&VideoConfig> for VideoCodecCommon {
         match value {
             VideoConfig::H264(_) => VideoCodecCommon::AVC,
             VideoConfig::Hevc(_) => VideoCodecCommon::HEVC,
+            VideoConfig::Av1(_) => VideoCodecCommon::AV1,
             VideoConfig::Vp8(_) => VideoCodecCommon::VP8,
             VideoConfig::Vp9(_) => VideoCodecCommon::VP9,
         }
@@ -333,6 +419,9 @@ pub enum VideoFrameUnit {
     Hevc {
         nal_units: Vec<codec_hevc::nalu::HevcNalUnit>,
     },
+    Av1 {
+        frame: Bytes,
+    },
     Vp8 {
         frame: Bytes,
     },
@@ -346,7 +435,7 @@ impl VideoFrameUnit {
         match self {
             Self::H264 { nal_units } => nal_units.len(),
             Self::Hevc { nal_units } => nal_units.len(),
-            Self::Vp8 { .. } | Self::Vp9 { .. } => 1,
+            Self::Av1 { .. } | Self::Vp8 { .. } | Self::Vp9 { .. } => 1,
         }
     }
 
@@ -364,7 +453,7 @@ impl VideoFrameUnit {
                 .sum::<usize>()
                 .checked_add(nal_units.len().checked_mul(delimiter_size).unwrap())
                 .unwrap(),
-            Self::Vp8 { frame } | Self::Vp9 { frame } => frame.len(),
+            Self::Av1 { frame } | Self::Vp8 { frame } | Self::Vp9 { frame } => frame.len(),
         }
     }
 
@@ -374,6 +463,9 @@ impl VideoFrameUnit {
                 .iter()
                 .any(|v| matches!(v.header.nal_unit_type, NALUType::IDRSlice)),
             Self::Hevc { nal_units } => nal_units.iter().any(|v| v.header.nal_unit_type.is_irap()),
+            Self::Av1 { frame } => {
+                inspect_av1_sample(frame.clone()).is_ok_and(|info| info.is_keyframe)
+            }
             Self::Vp8 { frame } => Vp8FrameHeader::inspect(frame).is_ok_and(|h| h.is_keyframe()),
             Self::Vp9 { frame } => inspect_vp9_sample(frame).is_ok_and(|h| h.is_keyframe()),
         }

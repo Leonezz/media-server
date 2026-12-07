@@ -487,6 +487,12 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
         let (payload_type, rtx_pt, codec_name, fmtp) = match params.whep_msid.preferred_video_codec
         {
             Some(VideoCodecCommon::HEVC) => (104, 105, "H265".to_owned(), None),
+            Some(VideoCodecCommon::AV1) => (
+                106,
+                107,
+                "AV1".to_owned(),
+                Some("level-idx=8;profile=0;tier=0".to_owned()),
+            ),
             Some(VideoCodecCommon::VP8) => (98, 99, "VP8".to_owned(), None),
             Some(VideoCodecCommon::VP9) => {
                 (100, 101, "VP9".to_owned(), Some("profile-id=0".to_owned()))
@@ -883,6 +889,21 @@ fn match_hevc(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     None
 }
 
+fn match_av1(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
+    for attr in &media.attributes {
+        if let SDPAttribute::RtpMap(rtpmap) = attr
+            && rtpmap.encoding_name.eq_ignore_ascii_case("AV1")
+            && rtpmap.clock_rate == 90_000
+        {
+            return Some((
+                rtpmap.payload_type,
+                find_fmtp_for_pt(media, rtpmap.payload_type),
+            ));
+        }
+    }
+    None
+}
+
 fn match_video_codec(
     media: &SDPMediaDescription,
     preferred: Option<VideoCodecCommon>,
@@ -895,6 +916,9 @@ fn match_video_codec(
             VideoCodecCommon::HEVC => {
                 match_hevc(media).map(|(pt, fmtp)| (pt, "H265".to_owned(), fmtp))
             }
+            VideoCodecCommon::AV1 => {
+                match_av1(media).map(|(pt, fmtp)| (pt, "AV1".to_owned(), fmtp))
+            }
             VideoCodecCommon::VP9 => {
                 match_vp9(media).map(|(pt, fmtp)| (pt, "VP9".to_owned(), fmtp))
             }
@@ -905,10 +929,11 @@ fn match_video_codec(
         };
     }
 
-    // Default server codec preference: H.264 -> H.265 -> VP9 -> VP8.
+    // Default server codec preference: H.264 -> H.265 -> AV1 -> VP9 -> VP8.
     match_h264(media)
         .map(|(pt, fmtp)| (pt, "H264".to_owned(), fmtp))
         .or_else(|| match_hevc(media).map(|(pt, fmtp)| (pt, "H265".to_owned(), fmtp)))
+        .or_else(|| match_av1(media).map(|(pt, fmtp)| (pt, "AV1".to_owned(), fmtp)))
         .or_else(|| match_vp9(media).map(|(pt, fmtp)| (pt, "VP9".to_owned(), fmtp)))
         .or_else(|| match_vp8(media).map(|(pt, fmtp)| (pt, "VP8".to_owned(), fmtp)))
 }
@@ -1896,5 +1921,29 @@ a=fmtp:99 apt=98\r\n";
         .unwrap();
         assert_eq!(whep_hevc.video.as_ref().unwrap().codec_name, "H265");
         assert!(whep_hevc.answer_sdp.contains("a=rtpmap:104 H265/90000\r\n"));
+
+        let whep_av1 = generate_whep_offer(WhepOfferParams {
+            local_ufrag: "whepUAv1",
+            local_pwd: "whepPassword123456789012",
+            cert_fingerprint: fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: false,
+            whep_msid: WhepMsidConfig {
+                preferred_video_codec: Some(VideoCodecCommon::AV1),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert_eq!(whep_av1.video.as_ref().unwrap().codec_name, "AV1");
+        assert!(whep_av1.answer_sdp.contains("a=rtpmap:106 AV1/90000\r\n"));
+        assert!(
+            whep_av1
+                .answer_sdp
+                .contains("a=fmtp:106 level-idx=8;profile=0;tier=0\r\n")
+        );
     }
 }

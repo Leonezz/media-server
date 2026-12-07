@@ -543,4 +543,83 @@ mod tests {
                 if frame_info.codec_id == VideoCodecCommon::HEVC && frame_info.frame_type == FrameType::KeyFrame
         )));
     }
+
+    #[test]
+    fn test_av1_av01_egress_to_ingest_roundtrip() {
+        use std::num::NonZeroU32;
+
+        use codec_av1::{
+            obu::{Av1Obu, Av1ObuType, encode_av1_obus},
+            seq::{Av1ColorConfig, Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
+        };
+        use codec_common::video::Av1VideoConfig;
+
+        let seq = Av1SequenceHeader {
+            seq_profile: Av1Profile::Main,
+            still_picture: false,
+            reduced_still_picture_header: false,
+            seq_level_idx_0: Av1Level::LEVEL_4_0,
+            seq_tier_0: Av1Tier::Main,
+            initial_display_delay_minus_1_0: None,
+            max_frame_width: NonZeroU32::new(1920).unwrap(),
+            max_frame_height: NonZeroU32::new(1080).unwrap(),
+            color_config: Av1ColorConfig::default(),
+            film_grain_params_present: false,
+        };
+        let vcfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
+        let kf_sample = encode_av1_obus(&[
+            seq.to_obu().unwrap(),
+            Av1Obu::new(
+                Av1ObuType::Frame,
+                Bytes::from_static(&[0x00, 0xCA, 0xFE, 0xBA, 0xBE]),
+            ),
+        ]);
+
+        let mut egress = MoqEgressEngine::new(2);
+        let mut ingest = MoqIngestEngine::new();
+        let mut out_frames = Vec::new();
+        for in_frame in [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(vcfg),
+                layer_id: None,
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV1,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::Av1 { frame: kf_sample },
+            },
+        ] {
+            for ev in egress.push_frame(&in_frame).unwrap() {
+                if let MoqEgressEvent::Object(obj) = ev {
+                    out_frames.extend(
+                        ingest
+                            .on_media_object(
+                                obj.track.track_name(),
+                                obj.group_id,
+                                obj.object_id,
+                                &obj.properties,
+                                obj.payload,
+                            )
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        let cat_json =
+            std::str::from_utf8(&egress.latest_catalog_object().unwrap().payload).unwrap();
+        assert!(cat_json.contains("av01.0.08M.08"));
+        assert!(out_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::VideoConfig { config, .. } if config.dimensions() == Some((1920, 1080))
+        )));
+        assert!(out_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::Video { frame_info, .. }
+                if frame_info.codec_id == VideoCodecCommon::AV1 && frame_info.frame_type == FrameType::KeyFrame
+        )));
+    }
 }

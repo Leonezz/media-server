@@ -23,6 +23,8 @@ pub enum CodecCommonError {
     Vp8Codec(#[from] codec_vp8::errors::Vp8CodecError),
     #[error("vp9 codec error: {0}")]
     Vp9Codec(#[from] codec_vp9::errors::Vp9CodecError),
+    #[error("av1 codec error: {0}")]
+    Av1Codec(#[from] codec_av1::errors::Av1CodecError),
     #[error("write audio config failed: {0:?}, {1}")]
     WriteAudioConfigFailed(Box<AudioConfig>, String),
     #[error("invalid sampling frequency index: {0}")]

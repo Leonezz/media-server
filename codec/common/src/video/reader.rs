@@ -70,6 +70,10 @@ pub fn parse_nal_units_zero_copy(
             codec_vp9::config::inspect_vp9_sample(&bytes)?;
             Ok(VideoFrameUnit::Vp9 { frame: bytes })
         }
+        VideoCodecCommon::AV1 => {
+            codec_av1::obu::split_av1_obus(bytes.clone())?;
+            Ok(VideoFrameUnit::Av1 { frame: bytes })
+        }
         _ => Err(CodecCommonError::InvalidCodecId(0)),
     }
 }

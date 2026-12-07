@@ -3,14 +3,15 @@ use std::{
     num::NonZeroU64,
 };
 
+use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
         AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
     },
     video::{
-        VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig,
-        Vp9VideoConfig,
+        Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+        Vp8VideoConfig, Vp9VideoConfig,
     },
 };
 use codec_vp8::frame::Vp8FrameHeader;
@@ -254,6 +255,39 @@ impl MoqIngestEngine {
                         ),
                         payload: unit,
                     });
+                } else if matches!(binding.codec, WebCodecsCodec::Av01(_)) {
+                    let av1_info = inspect_av1_sample(payload.clone())?;
+                    if let Some(ref seq) = av1_info.sequence_header {
+                        let raw_obus = av1_info
+                            .sequence_header_obu
+                            .as_ref()
+                            .map(|o| encode_av1_obus(std::slice::from_ref(o)));
+                        let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus);
+                        let sig = av1_cfg.av1c.config_obus.to_vec();
+                        if self.last_inband_hevc_sig.as_ref() != Some(&sig)
+                            && self.last_video_init_bytes.is_none()
+                        {
+                            self.last_inband_hevc_sig = Some(sig);
+                            out.push(MediaFrame::VideoConfig {
+                                timestamp_nano: pts_nano,
+                                config: Box::new(VideoConfig::from(av1_cfg)),
+                                layer_id: None,
+                            });
+                        }
+                    }
+                    let is_key = marked_key || av1_info.is_keyframe;
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::AV1,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: VideoFrameUnit::Av1 { frame: payload },
+                    });
                 } else if matches!(binding.codec, WebCodecsCodec::Vp8) {
                     let vp8_hdr = Vp8FrameHeader::inspect(&payload)?;
                     if let Some(kf) = vp8_hdr.keyframe() {
@@ -372,6 +406,7 @@ impl MoqIngestEngine {
                 MsfTrackRole::Video => {
                     meta.video_codec = Some(match &codec {
                         WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => VideoCodecCommon::HEVC,
+                        WebCodecsCodec::Av01(_) => VideoCodecCommon::AV1,
                         WebCodecsCodec::Vp8 => VideoCodecCommon::VP8,
                         WebCodecsCodec::Vp09(_) => VideoCodecCommon::VP9,
                         _ => VideoCodecCommon::AVC,
@@ -384,7 +419,11 @@ impl MoqIngestEngine {
 
                     let init_sig = match track.decoded_init_data()? {
                         Some(raw) => Some(raw),
-                        None if matches!(codec, WebCodecsCodec::Vp8 | WebCodecsCodec::Vp09(_)) => {
+                        None if matches!(
+                            codec,
+                            WebCodecsCodec::Vp8 | WebCodecsCodec::Vp09(_) | WebCodecsCodec::Av01(_)
+                        ) =>
+                        {
                             Some(
                                 format!(
                                     "{codec}-{}x{}",
