@@ -133,13 +133,13 @@ pub enum StreamHandle {
 
 fn create_webrtc_video_sequencer(codec_name: &str) -> Box<dyn RtpBufferedSequencer + Send + Sync> {
     if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
-        Box::new(RtpHevcSequencer::new_realtime(128))
+        Box::new(RtpHevcSequencer::new_passthru())
     } else if codec_name.eq_ignore_ascii_case("AV1") {
-        Box::new(RtpAv1Sequencer::new_realtime(128))
+        Box::new(RtpAv1Sequencer::new_passthru())
     } else if codec_name.eq_ignore_ascii_case("VP8") {
-        Box::new(RtpVp8Sequencer::new_realtime(128))
+        Box::new(RtpVp8Sequencer::new_passthru())
     } else if codec_name.eq_ignore_ascii_case("VP9") {
-        Box::new(RtpVp9Sequencer::new_realtime(128))
+        Box::new(RtpVp9Sequencer::new_passthru())
     } else {
         Box::new(RtpH264Sequencer::new(
             PacketizationMode::NonInterleaved,
@@ -1293,7 +1293,7 @@ impl WebRtcSession {
     }
 
     async fn send_periodic_rtcp_reports(&mut self) -> WebRtcServerResult<()> {
-        let now = SystemTime::now();
+        let now = Instant::now();
         match self.role {
             SessionRole::WhipPublish => {
                 if let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
@@ -1395,7 +1395,7 @@ impl WebRtcSession {
 
         let out = self
             .mux_engine
-            .on_incoming_packet(&plaintext, SystemTime::now())?;
+            .on_incoming_packet(&plaintext, Instant::now())?;
 
         match out {
             MuxedPacketOutput::Rtp(rtp_pkt) => {
@@ -1574,7 +1574,7 @@ impl WebRtcSession {
                     primary_ssrc,
                     video_pt,
                     &pkt,
-                    SystemTime::now(),
+                    now_inst,
                 ) {
                     InboundRtxResult::PaddingProbe => {
                         self.obs.on_rtx_rx(true);
@@ -1615,7 +1615,7 @@ impl WebRtcSession {
                 self.remote_video_ssrc = Some(ssrc);
             }
             self.mux_engine
-                .record_remote_rtp_for_receiver(local_rx_ssrc, &pkt, SystemTime::now());
+                .record_remote_rtp_for_receiver(local_rx_ssrc, &pkt, now_inst);
             if !self.mux_engine.has_track(ssrc) {
                 let codec_label = self
                     .negotiated
@@ -1627,7 +1627,7 @@ impl WebRtcSession {
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
                 self.mux_engine.set_track_codec(ssrc, pt, &codec_label);
                 if let Ok(b) = pkt.encode_to_bytes() {
-                    let _ = self.mux_engine.on_incoming_packet(&b, SystemTime::now());
+                    let _ = self.mux_engine.on_incoming_packet(&b, now_inst);
                 }
             }
             if !self.initial_remb_sent {
@@ -1663,7 +1663,7 @@ impl WebRtcSession {
                 self.remote_audio_ssrc = Some(ssrc);
             }
             self.mux_engine
-                .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, SystemTime::now());
+                .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, now_inst);
             let epoch = *self.session_media_epoch.get_or_insert(now_inst);
             let (base, anchor_offset_ns) = *self.audio_ts_anchor.get_or_insert_with(|| {
                 (
@@ -1786,11 +1786,12 @@ impl WebRtcSession {
                 if count > 0 {
                     self.mux_engine.record_retransmitted(media_ssrc, count);
                 }
-                let now = SystemTime::now();
+                let now_sys = SystemTime::now();
+                let now_inst = Instant::now();
                 for mut pkt in retransmit_packets {
-                    self.attach_rtp_header_extensions(&mut pkt, now);
+                    self.attach_rtp_header_extensions(&mut pkt, now_sys);
                     if is_rtx {
-                        self.mux_engine.on_outgoing_rtx(media_ssrc, &pkt, now);
+                        self.mux_engine.on_outgoing_rtx(media_ssrc, &pkt, now_inst);
                         self.obs.on_rtx_tx(1);
                     }
                     self.send_rtp_packet(&pkt, false).await?;
@@ -2113,7 +2114,7 @@ impl WebRtcSession {
             return Ok(());
         }
         if record_history {
-            self.mux_engine.on_outgoing_rtp(pkt, SystemTime::now());
+            self.mux_engine.on_outgoing_rtp(pkt, Instant::now());
         }
         let raw = pkt.encode_to_bytes()?;
         let protected = if let Some(ref mut srtp) = self.srtp {

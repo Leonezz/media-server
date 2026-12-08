@@ -1,33 +1,35 @@
-use crate::{
-    errors::{RtpSessionError, RtpSessionResult},
-    participant::RtpParticipant,
-    rtcp_observer::RtcpObserver,
-    rtp_observer::RtpObserver,
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
 };
-use num::ToPrimitive;
+
 use rtp_formats::rtcp::{
     RtcpPacket, RtcpPacketTrait, bye::RtcpByePacket, compound_packet::RtcpCompoundPacket,
     receiver_report::RtcpReceiverReport, report_block::ReportBlock,
     sdes::RtcpSourceDescriptionPacket, sender_report::RtcpSenderReport, simple_ntp::SimpleShortNtp,
 };
-use std::{
-    collections::HashMap,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
 use utils::random::{random_u32, uniform_random_f64};
+
+use crate::{
+    clock::ClockAnchor,
+    errors::{RtpSessionError, RtpSessionResult},
+    participant::RtpParticipant,
+    rtcp_observer::RtcpObserver,
+    rtp_observer::RtpObserver,
+};
 
 pub trait RtpSessionObserver: RtpObserver + RtcpObserver + Send + Sync {}
 
-pub(crate) struct RtcpContext {
+pub struct RtcpContext {
     ssrc: u32,
-    tp: SystemTime,
-    tn: SystemTime,
+    anchor: ClockAnchor,
+    tp: Instant,
+    tn: Instant,
     pmembers: u64,
     participants: HashMap<u32, RtpParticipant>,
     rtcp_bw: u64,
     avg_rtcp_size: u64,
     initial: bool,
-    about_to_send_bye: bool,
     rtp_clockrate: u64,
     session_observers: Vec<Box<dyn RtpSessionObserver>>,
     pub(crate) sr_tx_count: u64,
@@ -43,81 +45,54 @@ impl RtcpObserver for RtcpContext {
     fn on_rtcp_compound_packet_received(
         &mut self,
         packet: &rtp_formats::rtcp::compound_packet::RtcpCompoundPacket,
-        timestamp: SystemTime,
+        now: Instant,
     ) {
-        packet.packets().iter().for_each(|item| {
+        for item in packet.packets() {
             if let Some(ssrc) = item.sender_ssrc() {
-                self.add_participant(ssrc, None);
+                self.add_participant(ssrc, None, now);
                 self.participants
                     .entry(ssrc)
-                    .and_modify(|p| p.on_rtcp_compound_packet_sent(packet, timestamp));
+                    .and_modify(|p| p.on_rtcp_compound_packet_sent(packet, now));
             }
 
-            item.csrc_list().iter().for_each(|csrc| {
-                self.add_participant(*csrc, None);
+            for csrc in item.csrc_list() {
+                self.add_participant(csrc, None, now);
                 self.participants
-                    .entry(*csrc)
-                    .and_modify(|p| p.on_rtcp_compound_packet_sent(packet, timestamp));
-            });
+                    .entry(csrc)
+                    .and_modify(|p| p.on_rtcp_compound_packet_sent(packet, now));
+            }
 
             if let RtcpPacket::Bye(bye) = item {
-                bye.ssrc_list
-                    .iter()
-                    .for_each(|v| self.on_bye_packet_received(*v, bye.leave_reason.clone()));
+                for v in &bye.ssrc_list {
+                    self.on_bye_packet_received(*v, bye.leave_reason.clone(), now);
+                }
             }
             match item {
                 RtcpPacket::SenderReport(sr) => {
-                    self.sr_rx_count += 1;
-                    self.observe_incoming_report_blocks(&sr.report_blocks, timestamp);
+                    self.sr_rx_count = self.sr_rx_count.saturating_add(1);
+                    self.observe_incoming_report_blocks(&sr.report_blocks, now);
                 }
                 RtcpPacket::ReceiverReport(rr) => {
-                    self.rr_rx_count += 1;
-                    self.observe_incoming_report_blocks(&rr.report_blocks, timestamp);
+                    self.rr_rx_count = self.rr_rx_count.saturating_add(1);
+                    self.observe_incoming_report_blocks(&rr.report_blocks, now);
                 }
                 _ => {}
             }
-        });
-        self.update_avg_rtcp_size(packet.encoded_len().to_u64().unwrap());
+        }
+        self.update_avg_rtcp_size(packet.encoded_len() as u64);
 
-        self.session_observers
-            .iter_mut()
-            .for_each(|item| item.on_rtcp_compound_packet_received(packet, timestamp));
+        for item in &mut self.session_observers {
+            item.on_rtcp_compound_packet_received(packet, now);
+        }
     }
 
     fn on_rtcp_compound_packet_sent(
         &mut self,
         packet: &rtp_formats::rtcp::compound_packet::RtcpCompoundPacket,
-        timestamp: SystemTime,
+        now: Instant,
     ) {
-        let t_d = self.compute_deterministic_interval_ms();
-        let t = Self::compute_interval_ms(t_d) as u64;
-        if self.tn <= timestamp {
-            self.tp = timestamp;
-            self.tn = timestamp.checked_add(Duration::from_millis(t)).unwrap();
-        } else {
-            self.tn = self.tp.checked_add(Duration::from_millis(t)).unwrap();
-        }
-        self.initial = false;
-        self.update_avg_rtcp_size(packet.encoded_len().to_u64().unwrap());
-        for item in packet.packets() {
-            match item {
-                RtcpPacket::SenderReport(_) => self.sr_tx_count += 1,
-                RtcpPacket::ReceiverReport(_) => self.rr_tx_count += 1,
-                _ => {}
-            }
-        }
-        self.participants
-            .entry(self.ssrc)
-            .and_modify(|p| p.on_rtcp_compound_packet_received(packet, timestamp));
-        for (ssrc, p) in &mut self.participants {
-            if *ssrc != self.ssrc {
-                p.commit_report_interval();
-            }
-        }
-
-        self.session_observers
-            .iter_mut()
-            .for_each(|item| item.on_rtcp_compound_packet_sent(packet, timestamp));
+        let jitter = uniform_random_f64(0.5, 1.5);
+        self.on_rtcp_compound_packet_sent_with_jitter(packet, now, jitter);
     }
 }
 
@@ -125,38 +100,34 @@ impl RtpObserver for RtcpContext {
     fn on_rtp_packet_received(
         &mut self,
         packet: &rtp_formats::packet::RtpTrivialPacket,
-        timestamp: SystemTime,
+        now: Instant,
     ) {
-        self.add_participant(packet.header.ssrc, None);
-        packet.header.csrc_list.iter().for_each(|csrc| {
-            self.add_participant(*csrc, None);
-        });
+        self.add_participant(packet.header.ssrc, None, now);
+        for csrc in &packet.header.csrc_list {
+            self.add_participant(*csrc, None, now);
+        }
         self.participants.entry(packet.header.ssrc).and_modify(|p| {
-            p.on_rtp_packet_sent(packet, timestamp);
+            p.on_rtp_packet_sent(packet, now);
         });
-        packet.header.csrc_list.iter().for_each(|csrc| {
+        for csrc in &packet.header.csrc_list {
             self.participants
                 .entry(*csrc)
-                .and_modify(|p| p.on_rtp_packet_sent(packet, timestamp));
-        });
+                .and_modify(|p| p.on_rtp_packet_sent(packet, now));
+        }
 
-        self.session_observers
-            .iter_mut()
-            .for_each(|item| item.on_rtp_packet_received(packet, timestamp));
+        for item in &mut self.session_observers {
+            item.on_rtp_packet_received(packet, now);
+        }
     }
 
-    fn on_rtp_packet_sent(
-        &mut self,
-        packet: &rtp_formats::packet::RtpTrivialPacket,
-        timestamp: SystemTime,
-    ) {
+    fn on_rtp_packet_sent(&mut self, packet: &rtp_formats::packet::RtpTrivialPacket, now: Instant) {
         self.participants
             .entry(self.ssrc)
-            .and_modify(|p| p.on_rtp_packet_sent(packet, timestamp));
+            .and_modify(|p| p.on_rtp_packet_sent(packet, now));
 
-        self.session_observers
-            .iter_mut()
-            .for_each(|item| item.on_rtp_packet_sent(packet, timestamp));
+        for item in &mut self.session_observers {
+            item.on_rtp_packet_sent(packet, now);
+        }
     }
 }
 
@@ -167,17 +138,35 @@ impl RtcpContext {
         cname: Option<String>,
         ssrc: u32,
     ) -> Self {
+        Self::new_with_anchor(
+            session_bandwidth,
+            rtp_clockrate,
+            cname,
+            ssrc,
+            ClockAnchor::now(),
+            uniform_random_f64(0.5, 1.5),
+        )
+    }
+
+    pub fn new_with_anchor(
+        session_bandwidth: u64,
+        rtp_clockrate: u64,
+        cname: Option<String>,
+        ssrc: u32,
+        anchor: ClockAnchor,
+        initial_jitter_factor: f64,
+    ) -> Self {
         let mut ctx = RtcpContext {
             ssrc,
-            tp: UNIX_EPOCH,
-            tn: UNIX_EPOCH,
+            anchor,
+            tp: anchor.mono,
+            tn: anchor.mono,
             pmembers: 0,
             participants: HashMap::new(),
-            rtcp_bw: 0,
+            rtcp_bw: 1,
             avg_rtcp_size: 0,
             initial: true,
-            about_to_send_bye: false,
-            rtp_clockrate,
+            rtp_clockrate: rtp_clockrate.max(1),
             session_observers: Vec::new(),
             sr_tx_count: 0,
             rr_tx_count: 0,
@@ -188,31 +177,44 @@ impl RtcpContext {
             last_rtt_ms: None,
         };
 
-        ctx.reset(Some(ssrc), cname, session_bandwidth, rtp_clockrate);
+        ctx.reset_at(
+            Some(ssrc),
+            cname,
+            session_bandwidth,
+            rtp_clockrate,
+            anchor,
+            initial_jitter_factor,
+        );
         ctx
+    }
+
+    #[inline]
+    pub fn clock_anchor(&self) -> ClockAnchor {
+        self.anchor
     }
 
     pub fn with_observer(&mut self, observer: Box<dyn RtpSessionObserver>) {
         self.session_observers.push(observer);
     }
 
-    pub fn reset(
+    pub fn reset_at(
         &mut self,
         ssrc: Option<u32>,
         cname: Option<String>,
         session_bandwidth: u64,
         rtp_clockrate: u64,
+        anchor: ClockAnchor,
+        jitter_factor: f64,
     ) {
-        self.ssrc = ssrc.unwrap_or(random_u32());
-        self.tp = UNIX_EPOCH;
+        self.ssrc = ssrc.unwrap_or_else(random_u32);
+        self.anchor = anchor;
+        self.tp = anchor.mono;
         self.pmembers = 1;
-        self.rtcp_bw = session_bandwidth
-            .checked_mul(5)
-            .and_then(|v| v.checked_div(100))
-            .unwrap();
-        self.avg_rtcp_size = 0; // TODO(zhuwenq): calculate it
+        // Clamp `rtcp_bw >= 1` so low SDP `b=AS:` values never divide by zero.
+        self.rtcp_bw = (session_bandwidth.saturating_mul(5) / 100).max(1);
+        self.avg_rtcp_size = 0;
         self.initial = true;
-        self.about_to_send_bye = false;
+        self.rtp_clockrate = rtp_clockrate.max(1);
         self.sr_tx_count = 0;
         self.rr_tx_count = 0;
         self.sr_rx_count = 0;
@@ -223,16 +225,104 @@ impl RtcpContext {
         self.participants.clear();
         self.participants.insert(
             self.ssrc,
-            RtpParticipant::new(self.ssrc, cname, rtp_clockrate),
+            RtpParticipant::new_at(self.ssrc, cname, self.rtp_clockrate, anchor.mono),
         );
 
         let t_d = self.compute_deterministic_interval_ms();
-        self.tn = SystemTime::now()
-            .checked_add(Duration::from_millis(
-                Self::compute_interval_ms(t_d).to_u64().unwrap(),
-            ))
-            .unwrap();
-        self.rtp_clockrate = rtp_clockrate;
+        let interval_ms = Self::apply_jitter_ms(t_d, jitter_factor);
+        self.tn = anchor.mono + Duration::from_millis(interval_ms);
+    }
+
+    pub fn on_rtcp_compound_packet_sent_with_jitter(
+        &mut self,
+        packet: &RtcpCompoundPacket,
+        now: Instant,
+        jitter_factor: f64,
+    ) {
+        self.initial = false;
+        let t_d = self.compute_deterministic_interval_ms();
+        let t = Self::apply_jitter_ms(t_d, jitter_factor);
+        if self.tn <= now {
+            self.tp = now;
+            self.tn = now + Duration::from_millis(t);
+        } else {
+            self.tn = self.tp + Duration::from_millis(t);
+        }
+        self.update_avg_rtcp_size(packet.encoded_len() as u64);
+        for item in packet.packets() {
+            match item {
+                RtcpPacket::SenderReport(_) => {
+                    self.sr_tx_count = self.sr_tx_count.saturating_add(1)
+                }
+                RtcpPacket::ReceiverReport(_) => {
+                    self.rr_tx_count = self.rr_tx_count.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        self.participants
+            .entry(self.ssrc)
+            .and_modify(|p| p.on_rtcp_compound_packet_received(packet, now));
+        for (ssrc, p) in &mut self.participants {
+            if *ssrc != self.ssrc {
+                p.commit_report_interval();
+            }
+        }
+
+        for item in &mut self.session_observers {
+            item.on_rtcp_compound_packet_sent(packet, now);
+        }
+    }
+
+    #[inline]
+    pub fn poll_timeout(&self) -> Instant {
+        self.tn
+    }
+
+    #[inline]
+    pub fn timed_out(&self, now: Instant) -> bool {
+        now >= self.tn
+    }
+
+    /// Poll for a due periodic RTCP compound report (`SR` if local track has sent RTP, else `RR`) + `SDES`.
+    pub fn poll_rtcp(
+        &mut self,
+        now: Instant,
+        jitter_factor: f64,
+        extra_packets: Vec<RtcpPacket>,
+    ) -> RtpSessionResult<Option<RtcpCompoundPacket>> {
+        if now < self.tn {
+            return Ok(None);
+        }
+        self.prune_timed_out_participants(now, jitter_factor);
+        let compound = self.generate_rtcp_compound_packet(now, false, None, extra_packets)?;
+        self.on_rtcp_compound_packet_sent_with_jitter(&compound, now, jitter_factor);
+        Ok(Some(compound))
+    }
+
+    pub fn prune_timed_out_participants(&mut self, now: Instant, jitter_factor: f64) {
+        let t_d = self.compute_deterministic_interval_ms();
+        let t_ms = Self::apply_jitter_ms(t_d, jitter_factor);
+        let is_sender = self
+            .participants
+            .get(&self.ssrc)
+            .is_some_and(RtpParticipant::is_sender);
+        let self_ssrc = self.ssrc;
+
+        self.participants.retain(|ssrc, p| {
+            if *ssrc == self_ssrc {
+                return true;
+            }
+            let inactive_ms = now
+                .saturating_duration_since(p.latest_activity_at())
+                .as_millis();
+            if p.is_sender() && inactive_ms > u128::from(t_ms).saturating_mul(2) {
+                return false;
+            }
+            const M: u128 = 5;
+            !(is_sender && inactive_ms > u128::from(t_ms).saturating_mul(M))
+        });
+        self.pmembers = self.members_count();
     }
 
     fn senders_count(&self) -> u64 {
@@ -243,26 +333,30 @@ impl RtcpContext {
     }
 
     fn members_count(&self) -> u64 {
-        self.participants.values().filter(|p| !p.bye_sent()).count() as u64
+        self.participants
+            .values()
+            .filter(|p| !p.bye_sent())
+            .count()
+            .max(1) as u64
     }
 
-    fn add_participant(&mut self, ssrc: u32, cname: Option<String>) {
-        self.participants.entry(ssrc).or_insert(RtpParticipant::new(
-            ssrc,
-            cname,
-            self.rtp_clockrate,
-        ));
+    fn add_participant(&mut self, ssrc: u32, cname: Option<String>, now: Instant) {
+        let clockrate = self.rtp_clockrate;
+        self.participants
+            .entry(ssrc)
+            .or_insert_with(|| RtpParticipant::new_at(ssrc, cname, clockrate, now));
         self.pmembers = self.members_count();
     }
 
-    fn observe_incoming_report_blocks(&mut self, blocks: &[ReportBlock], timestamp: SystemTime) {
+    fn observe_incoming_report_blocks(&mut self, blocks: &[ReportBlock], now: Instant) {
+        let wall_now = self.anchor.wall_at(now);
         for rb in blocks {
             if rb.ssrc == self.ssrc {
                 self.peer_reported_fraction_lost = Some(rb.fraction_lost);
                 self.peer_reported_cumulative_lost = Some(rb.cumulative_packet_lost);
                 let lsr: u32 = rb.last_sender_report_timestamp.into();
                 if lsr != 0 {
-                    let now_compact: u32 = SimpleShortNtp::from(timestamp).into();
+                    let now_compact: u32 = SimpleShortNtp::from(wall_now).into();
                     let rtt_compact = now_compact
                         .wrapping_sub(lsr)
                         .wrapping_sub(rb.delay_since_last_sender_report);
@@ -297,30 +391,36 @@ impl RtcpContext {
     }
 
     fn compute_deterministic_interval_ms(&self) -> f64 {
-        let c: f64;
-        let n: f64;
         let senders = self.senders_count() as f64;
         let members = self.members_count() as f64;
-        if senders / members > 0.25 {
-            if self.participants.get(&self.ssrc).unwrap().is_sender() {
-                c = (self.avg_rtcp_size as f64) * 4.0 / (self.rtcp_bw as f64);
-                n = senders;
+        let rtcp_bw = (self.rtcp_bw.max(1)) as f64;
+        let avg_size = self.avg_rtcp_size as f64;
+        let self_is_sender = self
+            .participants
+            .get(&self.ssrc)
+            .is_some_and(RtpParticipant::is_sender);
+
+        let (c, n) = if senders / members > 0.25 {
+            if self_is_sender {
+                (avg_size * 4.0 / rtcp_bw, senders)
             } else {
-                c = (self.avg_rtcp_size as f64) * 4.0 / ((self.rtcp_bw as f64) * 3.0);
-                n = members - senders;
+                (
+                    avg_size * 4.0 / (rtcp_bw * 3.0),
+                    (members - senders).max(1.0),
+                )
             }
         } else {
-            c = (self.avg_rtcp_size as f64) / (self.rtcp_bw as f64);
-            n = members;
-        }
+            (avg_size / rtcp_bw, members)
+        };
 
         let t_min: f64 = if self.initial { 2500.0 } else { 5000.0 };
-        let t_d: f64 = t_min.max(c * n);
-        t_d
+        t_min.max(c * n)
     }
 
-    fn compute_interval_ms(t_d: f64) -> f64 {
-        uniform_random_f64(0.5 * t_d, 1.5 * t_d)
+    #[inline]
+    fn apply_jitter_ms(t_d: f64, jitter_factor: f64) -> u64 {
+        let factor = jitter_factor.clamp(0.5, 1.5);
+        (t_d * factor).max(1.0) as u64
     }
 
     fn update_avg_rtcp_size(&mut self, packet_size: u64) {
@@ -328,121 +428,55 @@ impl RtcpContext {
             ((packet_size as f64) / 16.0 + (15.0 * (self.avg_rtcp_size as f64)) / 16.0) as u64;
     }
 
-    pub fn timed_out(&self, current_timestamp: SystemTime) -> bool {
-        current_timestamp > self.tn
-    }
-
-    pub fn check_timeout(&mut self) {
-        let tc = SystemTime::now();
-        let t_d = self.compute_deterministic_interval_ms();
-        let t = Self::compute_interval_ms(t_d);
-        let is_sender = self.participants.get(&self.ssrc).unwrap().is_sender();
-        self.participants.retain(|ssrc, p| {
-            if ssrc.eq(&self.ssrc) {
-                return true;
-            }
-            if p.is_sender()
-                && tc
-                    .duration_since(
-                        p.get_latest_packet_sent_timestamp()
-                            .unwrap_or(p.get_joined_timestamp()),
-                    )
-                    .unwrap()
-                    .as_millis()
-                    .gt(&t.to_u128().unwrap().checked_mul(2).unwrap())
-            {
-                return false;
-            }
-
-            const M: u64 = 5;
-            !(is_sender
-                && tc
-                    .duration_since(
-                        p.get_latest_packet_sent_timestamp()
-                            .unwrap_or(p.get_joined_timestamp()),
-                    )
-                    .unwrap()
-                    .as_millis()
-                    .gt(&t.to_u128().unwrap().checked_mul(M.into()).unwrap()))
-        });
-    }
-
-    fn on_bye_packet_received(&mut self, _ssrc: u32, _reason: Option<String>) {
-        let tc = SystemTime::now();
-
+    fn on_bye_packet_received(&mut self, _ssrc: u32, _reason: Option<String>, now: Instant) {
+        let prev_pmembers = self.pmembers.max(1) as f64;
         let members_count = self.members_count();
+        let ratio = (members_count as f64) / prev_pmembers;
         self.pmembers = members_count;
 
-        // reverse reconsideration
-        self.tn = tc
-            .checked_add(Duration::from_millis(
-                (self
-                    .tn
-                    .duration_since(tc)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .to_f64()
-                    .unwrap()
-                    * members_count.to_f64().unwrap()
-                    / self.pmembers.to_f64().unwrap())
-                .to_u64()
-                .unwrap(),
-            ))
-            .unwrap();
-        self.tp = tc
-            .checked_sub(Duration::from_millis(
-                (tc.duration_since(self.tp)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .to_f64()
-                    .unwrap()
-                    * members_count.to_f64().unwrap()
-                    / self.pmembers.to_f64().unwrap())
-                .to_u64()
-                .unwrap(),
-            ))
-            .unwrap();
+        // RFC 3550 §6.3.4 reverse reconsideration over monotonic `Instant`
+        let remaining_ms = self.tn.saturating_duration_since(now).as_millis() as f64;
+        let elapsed_ms = now.saturating_duration_since(self.tp).as_millis() as f64;
+        self.tn = now + Duration::from_millis((remaining_ms * ratio) as u64);
+        self.tp = now
+            .checked_sub(Duration::from_millis((elapsed_ms * ratio) as u64))
+            .unwrap_or(self.anchor.mono);
     }
 
-    fn generate_report_blocks(
-        &self,
-        current_timestamp: SystemTime,
-    ) -> Vec<rtp_formats::rtcp::report_block::ReportBlock> {
+    fn generate_report_blocks(&self, now: Instant) -> Vec<ReportBlock> {
         self.participants
             .iter()
             .filter(|(ssrc, _)| **ssrc != self.ssrc)
             .take(31)
-            .map(|(_, v)| v.generate_report_block(current_timestamp))
+            .map(|(_, v)| v.generate_report_block(now))
             .collect()
     }
 
     fn generate_sender_report(
         &self,
         rtp_timestamp: u32,
-        current_timestamp: SystemTime,
+        now: Instant,
     ) -> RtpSessionResult<RtcpSenderReport> {
         let (pkt_count, byte_count) = self
             .participants
             .get(&self.ssrc)
             .map(|p| (p.rtp_packets_sent() as u32, p.rtp_bytes_sent() as u32))
             .unwrap_or((0, 0));
-        rtp_formats::rtcp::sender_report::RtcpSenderReport::builder()
+        let wall_now = self.anchor.wall_at(now);
+        RtcpSenderReport::builder()
             .ssrc(self.ssrc)
-            .ntp(current_timestamp.into())
+            .ntp(wall_now.into())
             .rtp_timestamp(rtp_timestamp)
             .sender_packet_count(pkt_count)
             .sender_octet_count(byte_count)
-            .report_blocks(self.generate_report_blocks(current_timestamp))
+            .report_blocks(self.generate_report_blocks(now))
             .build()
             .map_err(RtpSessionError::RtpFormatError)
     }
 
-    fn generate_receiver_report(
-        &self,
-        current_timestamp: SystemTime,
-    ) -> RtpSessionResult<RtcpReceiverReport> {
-        let mut rr = rtp_formats::rtcp::receiver_report::RtcpReceiverReport::builder()
-            .report_blocks(self.generate_report_blocks(current_timestamp))
+    fn generate_receiver_report(&self, now: Instant) -> RtpSessionResult<RtcpReceiverReport> {
+        let mut rr = RtcpReceiverReport::builder()
+            .report_blocks(self.generate_report_blocks(now))
             .build()
             .map_err(RtpSessionError::RtpFormatError)?;
         rr.sender_ssrc = self.ssrc;
@@ -450,21 +484,12 @@ impl RtcpContext {
     }
 
     fn generate_sdes(&self) -> RtpSessionResult<RtcpSourceDescriptionPacket> {
-        let cname = self
-            .participants
-            .get(&self.ssrc)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing self in participants, something must be wrong, self ssrc: {}",
-                    self.ssrc
-                )
-            })
-            .cname();
+        let cname = self.participants.get(&self.ssrc).and_then(|p| p.cname());
         let builder = RtcpSourceDescriptionPacket::builder();
         if let Some(cname) = cname {
             builder
                 .cname(self.ssrc, cname.clone())
-                .unwrap()
+                .map_err(RtpSessionError::RtpFormatError)?
                 .build()
                 .map_err(RtpSessionError::RtpFormatError)
         } else {
@@ -474,37 +499,29 @@ impl RtcpContext {
 
     pub fn generate_rtcp_compound_packet(
         &self,
-        current_timestamp: SystemTime,
+        now: Instant,
         bye: bool,
         bye_reason: Option<String>,
         with_packets: Vec<RtcpPacket>,
     ) -> RtpSessionResult<RtcpCompoundPacket> {
         let mut builder = RtcpCompoundPacket::builder();
-        let participant_self = self.participants.get(&self.ssrc).unwrap_or_else(|| {
-            panic!(
-                "missing self in participants, something must be wrong, self ssrc: {}",
-                self.ssrc
+        let participant_self = self.participants.get(&self.ssrc);
+        if let Some(p_self) = participant_self
+            && p_self.is_sender()
+            && let (Some(first_at), Some(first_rtp)) = (
+                p_self.first_rtp_sent_at(),
+                p_self.first_rtp_sent_timestamp_rtp(),
             )
-        });
-        if participant_self.is_sender() {
-            let first_rtp_sent_timestamp = participant_self.first_rtp_sent_timestamp();
-            let first_rtp_sent_timestamp_rtp = participant_self.first_rtp_sent_timestamp_rtp();
-            if let Some(first_rtp_sent_timestamp) = first_rtp_sent_timestamp
-                && let Some(first_rtp_sent_timestamp_rtp) = first_rtp_sent_timestamp_rtp
-            {
-                let elapsed_secs = current_timestamp
-                    .duration_since(first_rtp_sent_timestamp)
-                    .unwrap_or_default()
-                    .as_secs_f64();
-                let delta_ticks = (elapsed_secs * (self.rtp_clockrate as f64)) as u64;
-                let rtp_timestamp = first_rtp_sent_timestamp_rtp.wrapping_add(delta_ticks as u32);
-                builder = builder.packet(RtcpPacket::SenderReport(
-                    self.generate_sender_report(rtp_timestamp, current_timestamp)?,
-                ));
-            }
+        {
+            let elapsed_secs = now.saturating_duration_since(first_at).as_secs_f64();
+            let delta_ticks = (elapsed_secs * (self.rtp_clockrate as f64)) as u64;
+            let rtp_timestamp = first_rtp.wrapping_add(delta_ticks as u32);
+            builder = builder.packet(RtcpPacket::SenderReport(
+                self.generate_sender_report(rtp_timestamp, now)?,
+            ));
         } else {
             builder = builder.packet(RtcpPacket::ReceiverReport(
-                self.generate_receiver_report(current_timestamp)?,
+                self.generate_receiver_report(now)?,
             ));
         }
 
@@ -515,7 +532,7 @@ impl RtcpContext {
             if let Some(r) = bye_reason {
                 bye_packet_builder = bye_packet_builder.reason(r);
             }
-            builder = builder.packet(RtcpPacket::Bye(bye_packet_builder.build()?))
+            builder = builder.packet(RtcpPacket::Bye(bye_packet_builder.build()?));
         }
         builder.build().map_err(RtpSessionError::RtpFormatError)
     }

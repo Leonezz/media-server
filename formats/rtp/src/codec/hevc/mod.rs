@@ -535,6 +535,18 @@ impl RtpHevcSequencer {
         }
     }
 
+    pub fn new_passthru() -> Self {
+        Self {
+            seq: RtpTrivialSequencer::new_passthru(),
+            current_fu: None,
+            current_au: None,
+            vps: None,
+            sps: None,
+            pps: None,
+            ready: Vec::new(),
+        }
+    }
+
     fn flush_current_au(&mut self) {
         let Some(au) = self.current_au.take() else {
             return;

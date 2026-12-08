@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use observability::RateWindow;
@@ -17,9 +17,11 @@ use rtp_formats::{
         feedback::{RtcpFeedbackPacket, RtcpNackPacket, RtcpPliPacket, RtcpRembPacket},
     },
 };
+use utils::random::uniform_random_f64;
 use wire_codec::{WireDecode, WireFrame};
 
 use crate::{
+    clock::ClockAnchor,
     errors::RtpSessionResult,
     loss_detector::LossDetector,
     packet_history::PacketHistory,
@@ -125,8 +127,9 @@ struct RtpTrackState {
 
 /// Sans-IO multi-SSRC RTP/RTCP engine supporting RFC 5761 `rtcp-mux`,
 /// NACK retransmission history, RFC 4588 RTX encapsulation/decapsulation,
-/// receive loss detection, and AVPF feedback events.
+/// receive loss detection, and AVPF feedback events over monotonic [`Instant`] clocks.
 pub struct RtpMuxedEngine {
+    anchor: ClockAnchor,
     tracks: HashMap<u32, RtpTrackState>,
 }
 
@@ -138,9 +141,19 @@ impl Default for RtpMuxedEngine {
 
 impl RtpMuxedEngine {
     pub fn new() -> Self {
+        Self::with_clock_anchor(ClockAnchor::now())
+    }
+
+    pub fn with_clock_anchor(anchor: ClockAnchor) -> Self {
         Self {
+            anchor,
             tracks: HashMap::new(),
         }
+    }
+
+    #[inline]
+    pub fn clock_anchor(&self) -> ClockAnchor {
+        self.anchor
     }
 
     pub fn add_track(
@@ -154,7 +167,14 @@ impl RtpMuxedEngine {
         self.tracks.insert(
             ssrc,
             RtpTrackState {
-                rtcp_context: RtcpContext::new(session_bandwidth, clock_rate, cname, ssrc),
+                rtcp_context: RtcpContext::new_with_anchor(
+                    session_bandwidth,
+                    clock_rate,
+                    cname,
+                    ssrc,
+                    self.anchor,
+                    uniform_random_f64(0.5, 1.5),
+                ),
                 history: PacketHistory::new(history_capacity),
                 loss_detector: LossDetector::new(256),
                 payload_type: None,
@@ -176,6 +196,12 @@ impl RtpMuxedEngine {
 
     pub fn has_track(&self, ssrc: u32) -> bool {
         self.tracks.contains_key(&ssrc)
+    }
+
+    pub fn poll_track_rtcp_timeout(&self, ssrc: u32) -> Option<Instant> {
+        self.tracks
+            .get(&ssrc)
+            .map(|t| t.rtcp_context.poll_timeout())
     }
 
     pub fn set_track_codec(&mut self, ssrc: u32, payload_type: u8, codec: impl Into<String>) {
@@ -244,11 +270,11 @@ impl RtpMuxedEngine {
     }
 
     /// Record an outgoing primary RTP packet into the track's RTCP context and NACK history.
-    pub fn on_outgoing_rtp(&mut self, packet: &RtpTrivialPacket, now: SystemTime) {
+    pub fn on_outgoing_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
         if let Some(track) = self.tracks.get_mut(&packet.header.ssrc) {
             track.rtcp_context.on_rtp_packet_sent(packet, now);
             track.history.record(packet.clone());
-            track.tx_bytes.add(packet.encoded_len() as u64);
+            track.tx_bytes.add_at(packet.encoded_len() as u64, now);
         }
     }
 
@@ -258,15 +284,15 @@ impl RtpMuxedEngine {
         &mut self,
         media_ssrc: u32,
         rtx_packet: &RtpTrivialPacket,
-        now: SystemTime,
+        now: Instant,
     ) {
         let pkt_bytes = rtx_packet.encoded_len() as u64;
         if let Some(rtx_track) = self.tracks.get_mut(&rtx_packet.header.ssrc) {
             rtx_track.rtcp_context.on_rtp_packet_sent(rtx_packet, now);
-            rtx_track.tx_bytes.add(pkt_bytes);
+            rtx_track.tx_bytes.add_at(pkt_bytes, now);
         }
         if let Some(media_track) = self.tracks.get_mut(&media_ssrc) {
-            media_track.tx_bytes.add(pkt_bytes);
+            media_track.tx_bytes.add_at(pkt_bytes, now);
             if let Some(ref mut rtx) = media_track.outbound_rtx {
                 rtx.packets_tx = rtx.packets_tx.saturating_add(1);
                 rtx.bytes_tx = rtx.bytes_tx.saturating_add(pkt_bytes);
@@ -282,21 +308,20 @@ impl RtpMuxedEngine {
         remote_media_ssrc: Option<u32>,
         media_payload_type: u8,
         rtx_packet: &RtpTrivialPacket,
-        now: SystemTime,
+        now: Instant,
     ) -> InboundRtxResult {
         let pkt_bytes = rtx_packet.encoded_len() as u64;
         let rtx_ssrc = rtx_packet.header.ssrc;
 
-        // Track RTX SSRC in its own auxiliary RTCP receiver context if needed
         if let Some(rtx_track) = self.tracks.get_mut(&rtx_ssrc) {
             rtx_track
                 .rtcp_context
                 .on_rtp_packet_received(rtx_packet, now);
-            rtx_track.rx_bytes.add(pkt_bytes);
+            rtx_track.rx_bytes.add_at(pkt_bytes, now);
         }
 
         if let Some(local_track) = self.tracks.get_mut(&local_media_ssrc) {
-            local_track.rx_bytes.add(pkt_bytes);
+            local_track.rx_bytes.add_at(pkt_bytes, now);
             let st = local_track.inbound_rtx.get_or_insert(InboundRtxState {
                 rtx_payload_type: rtx_packet.header.payload_type,
                 remote_rtx_ssrc: Some(rtx_ssrc),
@@ -384,7 +409,7 @@ impl RtpMuxedEngine {
     pub fn on_incoming_packet(
         &mut self,
         data: &[u8],
-        now: SystemTime,
+        now: Instant,
     ) -> RtpSessionResult<MuxedPacketOutput> {
         if is_rtcp_packet(data) {
             let Some(frame_len) = RtcpCompoundPacket::peek_frame_len(data)? else {
@@ -478,15 +503,10 @@ impl RtpMuxedEngine {
                 let _ = track
                     .loss_detector
                     .on_packet_received(packet.header.sequence_number);
-                track.rx_bytes.add(data.len() as u64);
+                track.rx_bytes.add_at(data.len() as u64, now);
             }
             Ok(MuxedPacketOutput::Rtp(packet))
         }
-    }
-
-    /// Build a rate-limited NACK packet for due missing sequence numbers on `media_ssrc`.
-    pub fn build_nack(&mut self, sender_ssrc: u32, media_ssrc: u32) -> Option<RtcpNackPacket> {
-        self.build_nack_at(sender_ssrc, media_ssrc, Instant::now())
     }
 
     /// Build a rate-limited NACK packet at `now`, scaling per-sequence cooldown with measured RTT.
@@ -552,7 +572,7 @@ impl RtpMuxedEngine {
     pub fn build_rtcp_report(
         &mut self,
         ssrc: u32,
-        now: SystemTime,
+        now: Instant,
         extra_packets: Vec<RtcpPacket>,
     ) -> RtpSessionResult<Option<RtcpCompoundPacket>> {
         let Some(track) = self.tracks.get_mut(&ssrc) else {
@@ -587,11 +607,11 @@ impl RtpMuxedEngine {
         &mut self,
         local_ssrc: u32,
         packet: &RtpTrivialPacket,
-        now: SystemTime,
+        now: Instant,
     ) {
         if let Some(track) = self.tracks.get_mut(&local_ssrc) {
             track.rtcp_context.on_rtp_packet_received(packet, now);
-            track.rx_bytes.add(packet.encoded_len() as u64);
+            track.rx_bytes.add_at(packet.encoded_len() as u64, now);
         }
     }
 
@@ -672,8 +692,7 @@ impl RtpMuxedEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use rtp_formats::{
         header::RtpHeaderBuilder,
@@ -684,6 +703,8 @@ mod tests {
     };
     use tokio_util::bytes::Bytes;
     use wire_codec::WireEncode;
+
+    use super::*;
 
     #[test]
     fn test_rfc5761_demux() {
@@ -697,7 +718,9 @@ mod tests {
 
     #[test]
     fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
-        let mut engine = RtpMuxedEngine::new();
+        let t0 = Instant::now();
+        let anchor = ClockAnchor::new(t0, SystemTime::now());
+        let mut engine = RtpMuxedEngine::with_clock_anchor(anchor);
         let video_ssrc = 0x1122_3344;
         let rtx_ssrc = 0x9988_7766;
         let peer_ssrc = 0x5566_7788;
@@ -705,12 +728,12 @@ mod tests {
         engine.set_track_codec(video_ssrc, 96, "H264");
         engine.configure_outbound_rtx(video_ssrc, rtx_ssrc, 97, 90_000, Some("yams".into()));
 
-        let sr_send_time = SystemTime::now();
+        let sr_send_time = t0 + Duration::from_millis(100);
         for seq in 10..=14u16 {
             let hdr = RtpHeaderBuilder::new()
                 .payload_type(96)
                 .sequence_number(seq)
-                .timestamp(seq as u32 * 3000)
+                .timestamp(u32::from(seq) * 3000)
                 .ssrc(video_ssrc)
                 .build();
             let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[0xAA, 0xBB, 0xCC, 0xDD]));
@@ -722,7 +745,7 @@ mod tests {
             .unwrap()
             .expect("SR generated");
 
-        let lsr = SimpleShortNtp::from(sr_send_time);
+        let lsr = SimpleShortNtp::from(anchor.wall_at(sr_send_time));
         let dlsr = 16_384; // 250ms in 1/65536s units
         let rr_recv_time = sr_send_time + Duration::from_millis(280);
 
@@ -798,7 +821,7 @@ mod tests {
                     feedback_events[1],
                     RtpFeedbackEvent::Pli {
                         sender_ssrc: 0x5566_7788,
-                        media_ssrc: 0x1122_3344
+                        media_ssrc: 0x1122_3344,
                     }
                 ));
             }
@@ -806,8 +829,9 @@ mod tests {
         }
 
         let snap = engine
-            .inspect_outbound_track(video_ssrc, Instant::now())
-            .expect("outbound snapshot exists");
+            .inspect_outbound_track(video_ssrc, rr_recv_time)
+            .unwrap();
+        assert_eq!(snap.packets_tx, 4);
         assert_eq!(snap.sr_tx_count, 1);
         assert_eq!(snap.rr_rx_count, 1);
         assert_eq!(snap.nack_rx_count, 1);

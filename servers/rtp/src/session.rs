@@ -15,7 +15,7 @@ use std::{
     io,
     pin::Pin,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use tokio::sync::{
     RwLock,
@@ -191,7 +191,7 @@ impl RtpSession {
                         rtcp_context
                             .write()
                             .await
-                            .on_rtp_packet_sent(&packet, SystemTime::now());
+                            .on_rtp_packet_sent(&packet, Instant::now());
                         io.send(packet).await?;
                     }
                 }
@@ -203,7 +203,7 @@ impl RtpSession {
                 rtcp_context
                     .write()
                     .await
-                    .on_rtp_packet_received(&packet, SystemTime::now());
+                    .on_rtp_packet_received(&packet, Instant::now());
                 rtp_tx
                     .send_timeout(packet, Duration::from_secs(1))
                     .await
@@ -242,7 +242,7 @@ impl RtpSession {
                 rtcp_context
                     .write()
                     .await
-                    .on_rtcp_compound_packet_received(&packet, SystemTime::now());
+                    .on_rtcp_compound_packet_received(&packet, Instant::now());
             }
             match rtcp_rx.try_recv() {
                 Err(TryRecvError::Disconnected) => {
@@ -254,9 +254,12 @@ impl RtpSession {
                 }
             }
 
-            let now = SystemTime::now();
+            let now = Instant::now();
             {
-                rtcp_context.write().await.check_timeout();
+                rtcp_context
+                    .write()
+                    .await
+                    .prune_timed_out_participants(now, 1.0);
                 if !rtcp_context.read().await.timed_out(now) {
                     if send {
                         tokio::time::sleep(Duration::from_millis(100)).await;

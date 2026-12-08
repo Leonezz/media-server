@@ -218,6 +218,14 @@ impl RtpVp9Sequencer {
         }
     }
 
+    pub fn new_passthru() -> Self {
+        Self {
+            pkt_sequencer: RtpTrivialSequencer::new_passthru(),
+            in_flight: None,
+            ready: Vec::new(),
+        }
+    }
+
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
         if pkt.payload.is_empty() {
             return Ok(());

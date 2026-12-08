@@ -10,15 +10,19 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
-tokio-util = { workspace = true }
+thiserror = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 
+codec-aac = { workspace = true }
+codec-av1 = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 codec-hevc = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
-codec-av1 = { workspace = true }
 rtp-formats = { workspace = true }
+sdp-formats = { workspace = true }
 stream-center = { workspace = true }
+utils = { workspace = true }
 wire-codec = { workspace = true }

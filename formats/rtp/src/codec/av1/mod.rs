@@ -587,6 +587,16 @@ impl RtpAv1Sequencer {
         }
     }
 
+    pub fn new_passthru() -> Self {
+        Self {
+            seq: RtpTrivialSequencer::new_passthru(),
+            current_frag: None,
+            current_tu: None,
+            cached_seq: None,
+            ready: Vec::new(),
+        }
+    }
+
     fn ingest_complete_obu_bytes(
         &mut self,
         rtp_hdr: &RtpHeader,
