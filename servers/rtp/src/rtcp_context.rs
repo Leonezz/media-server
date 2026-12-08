@@ -31,7 +31,7 @@ pub struct RtcpContext {
     avg_rtcp_size: u64,
     initial: bool,
     rtp_clockrate: u64,
-    session_observers: Vec<Box<dyn RtpSessionObserver>>,
+    session_observers: Vec<Box<dyn RtpSessionObserver + Send + Sync>>,
     pub(crate) sr_tx_count: u64,
     pub(crate) rr_tx_count: u64,
     pub(crate) sr_rx_count: u64,
@@ -193,7 +193,7 @@ impl RtcpContext {
         self.anchor
     }
 
-    pub fn with_observer(&mut self, observer: Box<dyn RtpSessionObserver>) {
+    pub fn with_observer(&mut self, observer: Box<dyn RtpSessionObserver + Send + Sync>) {
         self.session_observers.push(observer);
     }
 
@@ -368,11 +368,11 @@ impl RtcpContext {
         }
     }
 
-    pub(crate) fn ssrc(&self) -> u32 {
+    pub fn ssrc(&self) -> u32 {
         self.ssrc
     }
 
-    pub(crate) fn clockrate(&self) -> u64 {
+    pub fn clockrate(&self) -> u64 {
         self.rtp_clockrate
     }
 

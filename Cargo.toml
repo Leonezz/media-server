@@ -30,7 +30,6 @@ members = [
     "codec/*",
     "formats/*",
     "servers/*",
-    "unifiedio",
     "utils",
     "wire",
     "observability",
@@ -132,8 +131,6 @@ stun-server = { path = "servers/stun" }
 turn-server = { path = "servers/turn" }
 webrtc-server = { path = "servers/webrtc" }
 server-utils = { path = "servers/utils" }
-
-unified-io = { path = "unifiedio" }
 
 utils = { path = "utils" }
 wire-codec = { path = "wire" }

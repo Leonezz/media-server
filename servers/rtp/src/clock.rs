@@ -30,6 +30,11 @@ impl ClockAnchor {
             self.wall.checked_sub(self.mono - now).unwrap_or(UNIX_EPOCH)
         }
     }
+
+    #[inline]
+    pub fn reanchor_at(&self, now: Instant) -> Self {
+        Self::new(now, self.wall_at(now))
+    }
 }
 
 impl Default for ClockAnchor {

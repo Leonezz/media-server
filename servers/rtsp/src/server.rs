@@ -1,7 +1,6 @@
 use observability::ObservabilityHub;
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use tokio::sync::mpsc::UnboundedSender;
-use unified_io::tcp::TcpIO;
 
 use crate::{
     config::RtspServerConfig, errors::RtspServerResult, middleware, obs::RtspSessionObs,
@@ -45,13 +44,14 @@ impl RtspServer {
             tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
         loop {
             let (tcp_stream, addr) = listener.accept().await?;
+            let _ = tcp_stream.set_nodelay(true);
             tracing::info!("got new rtsp connection, peer addr: {}", addr);
 
             let session_obs = RtspSessionObs::register(&self.obs_hub, addr);
 
             let mut session = RtspSession::new(
                 self.stream_center_event_sender.clone(),
-                Box::pin(TcpIO::new(tcp_stream)),
+                tcp_stream,
                 addr.to_owned(),
             )
             .with_observability(session_obs)

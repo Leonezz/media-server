@@ -1,6 +1,6 @@
 [package]
 name = "rtsp-server"
-description = "server and session for rtsp publish and play"
+description = "Sans-I/O RTSP server engine and async session driver for publish and play"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,32 +13,27 @@ crate-type = ["lib"]
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["full"] }
-futures = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
-num = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 url = { workspace = true }
 chrono = { workspace = true }
-scopeguard = { workspace = true }
 
+codec-common = { workspace = true }
+debug-tools = { workspace = true }
 observability = { workspace = true }
-unified-io = { workspace = true }
+rtp-adapter = { workspace = true }
+rtp-formats = { workspace = true }
+rtp-session = { workspace = true }
 rtsp-formats = { workspace = true }
 sdp-formats = { workspace = true }
-rtp-session = { workspace = true }
-rtp-formats = { workspace = true }
-utils = { workspace = true }
 server-utils = { workspace = true }
-codec-h264 = { workspace = true }
-codec-aac = { workspace = true }
-codec-common = { workspace = true }
 stream-center = { workspace = true }
-rtp-adapter = { workspace = true }
+utils = { workspace = true }
 wire-codec = { workspace = true }
 
-debug-tools = { workspace = true }
-
+[dev-dependencies]
+futures = { workspace = true }
 
 [lints.clippy]
 uninlined_format_args = "allow"

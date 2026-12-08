@@ -71,8 +71,8 @@
 
 ### 核心工程设计
 
-- **Sans-I/O 纯状态机协议栈**：核心复杂状态机（`IceAgent`、`StunEngine`、`TurnAllocationEngine`、`TurnClientEngine`、`MoqtSessionEngine`、`H3WebTransportServerSession`、`MoqIngestEngine` / `MoqEgressEngine`、`dimpl` DTLS 引擎、`quinn-proto` QUIC 引擎）均将协议逻辑、定时器推演与底层 Socket 读写彻底剥离，支持确定性单测、微秒级事件推进与高并发调度。
-- **统一异步传输与零拷贝编解码（`UnifiedIO` + `wire-codec`）**：通过 `Stream + Sink` 统一封装 TCP、UDP 与内存通道，配合 `WireDecode` / `WireEncode` / `WireFrame` 零拷贝单遍回填字节/位流契约（一份实现同时服务 UDP 数据报与 TCP 分片字节流）实现清晰的高性能分层解析。
+- **Sans-I/O 纯状态机协议栈**：核心复杂状态机（`RtmpServerHandshakeEngine`、`RtmpSessionEngine`、`RtspServerEngine`、`RtpTrackEngine`、`RtpMuxedEngine`、`RtpIngestTrackEngine` / `RtpEgressTrackEngine`、`IceAgent`、`StunEngine`、`TurnAllocationEngine`、`TurnClientEngine`、`MoqtSessionEngine`、`H3WebTransportServerSession`、`MoqIngestEngine` / `MoqEgressEngine`、`dimpl` DTLS 引擎、`quinn-proto` QUIC 引擎）均将协议逻辑、显式单调时钟推演与底层 Socket 读写彻底剥离，支持确定性单测、微秒级事件推进与高并发零锁调度。
+- **零拷贝单遍回填编解码与统一帧定界（`wire-codec`）**：基于 `WireDecode` / `WireEncode` / `WireFrame` 与 `FramedWireCodec` 零拷贝字节/位流契约，用同一份纯函数实现同时服务 UDP 数据报整包解析与 TCP 任意分片流式定界。
 - **中心化协议无关媒体总线（`StreamCenter`）**：所有推流协议统一解封装为 `MediaFrame` 进入中枢，所有拉流协议按需通过 `flv-adapter`、`rtp-adapter`、`moq-adapter` 实时重封装，实现任意异构协议的一推多拉互通。
 - **零锁热路径可观测性（`ObservabilityHub`）**：媒体转发热路径仅执行 `Relaxed` 原子递增、环形速率桶与线程局部 `HdrHistogram` 采样；控制面按需拉取实体快照（`Introspectable`）、SSE 实时事件流、Prometheus 指标、OpenTelemetry 链路追踪与按需 `SIGPROF` CPU 火焰图。
 
@@ -205,7 +205,7 @@ HTTP 服务默认监听 `0.0.0.0:8000`，统一承载直播分发、WebRTC 信�
 
 ## 4. Workspace 工程结构
 
-仓库采用 Cargo Workspace 组织（共 **42 个 Rust Crates** + **`studio/` 前端工程**）：
+仓库采用 Cargo Workspace 组织（共 **41 个 Rust Crates** + **`studio/` 前端工程**）：
 
 ```text
 media-server/
@@ -253,11 +253,10 @@ media-server/
 │   ├── http/                  #   http-server: Axum HTTP 服务（HTTP-FLV / WHIP / WHEP / REST / Metrics）
 │   ├── webrtc/                #   webrtc-server: ICE (Lite/Full) + ICE-TCP + DTLS-SRTP + RTX + Simulcast
 │   ├── moq/                   #   moq-server: quinn-proto QUIC + WebTransport H3 + MOQT 会话引擎
-│   ├── rtp/                   #   rtp-session: RTP/RTCP 会话状态与定时器任务管理
+│   ├── rtp/                   #   rtp-session: Sans-I/O RTP/RTCP 单轨与复用状态机、NACK/RTX 与单调时钟锚点
 │   ├── stun/                  #   stun-server: Sans-I/O STUN 客户端/服务端引擎与网络服务
 │   ├── turn/                  #   turn-server: Sans-I/O TURN 分配/中继引擎与网络服务
 │   └── utils/                 #   server-utils: 服务生命周期总线与统一鉴权中间件
-├── unifiedio/                 # TCP / UDP / Channel 统一异步 Stream + Sink 抽象
 ├── utils/                     # 乱序/分片重组缓冲特征、加密哈希、随机数与公共基础设施
 ├── debug_tools/               # 位流与协议报文转储调试辅助工具
 ├── stun_client/               # 独立 STUN 客户端应用组装层
