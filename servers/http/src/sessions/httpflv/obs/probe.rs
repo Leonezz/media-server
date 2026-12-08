@@ -185,8 +185,18 @@ impl HttpFlvSessionObs {
         ingested_at: Option<Instant>,
         is_coded_video: bool,
     ) {
+        self.on_chunk_flushed_at(Instant::now(), chunk_len, ingested_at, is_coded_video);
+    }
+
+    #[inline]
+    pub fn on_chunk_flushed_at(
+        &self,
+        now: Instant,
+        chunk_len: u64,
+        ingested_at: Option<Instant>,
+        is_coded_video: bool,
+    ) {
         if let Some(ref obs) = self.guard {
-            let now = Instant::now();
             obs.tx_bytes.add_at(chunk_len, now);
             if let Some(t0) = ingested_at {
                 obs.pipeline_latency
@@ -200,8 +210,13 @@ impl HttpFlvSessionObs {
 
     #[inline]
     pub fn on_trailing_bytes_flushed(&self, chunk_len: u64) {
+        self.on_trailing_bytes_flushed_at(Instant::now(), chunk_len);
+    }
+
+    #[inline]
+    pub fn on_trailing_bytes_flushed_at(&self, now: Instant, chunk_len: u64) {
         if let Some(ref obs) = self.guard {
-            obs.tx_bytes.add(chunk_len);
+            obs.tx_bytes.add_at(chunk_len, now);
         }
     }
 

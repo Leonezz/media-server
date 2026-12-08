@@ -1,12 +1,10 @@
-use std::{collections::HashMap, convert::Infallible};
+use std::collections::HashMap;
 
 use axum::http::{HeaderMap, header};
-use futures::StreamExt;
 use server_utils::{
     auth::{AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest},
     stream_properities::StreamProperties,
 };
-use tokio::sync::mpsc::{self};
 
 use crate::{
     errors::HttpServerError,
@@ -17,22 +15,23 @@ use crate::{
     },
 };
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 pub struct HttpFlvPullRequest {
-    #[serde(alias = "audioOnly")]
-    #[serde(alias = "audio_only")]
-    #[serde(alias = "audio-only")]
+    #[serde(alias = "audioOnly", alias = "audio_only", alias = "audio-only")]
     audio_only: Option<bool>,
-    #[serde(alias = "videoOnly")]
-    #[serde(alias = "video_only")]
-    #[serde(alias = "vudio-only")]
+    #[serde(alias = "videoOnly", alias = "video_only", alias = "vudio-only")]
     video_only: Option<bool>,
-    #[serde(alias = "backtrackGopCnt")]
-    #[serde(alias = "backtrack-gop-cnt")]
-    #[serde(alias = "backtrack_gop_cnt")]
+    #[serde(
+        alias = "backtrackGopCnt",
+        alias = "backtrack-gop-cnt",
+        alias = "backtrack_gop_cnt"
+    )]
     backtrack_gop_cnt: Option<usize>,
-    #[serde(alias = "ctx")]
-    _ctx: Option<String>,
+    #[serde(alias = "modex", alias = "modEx", alias = "mod_ex")]
+    mod_ex: Option<String>,
+    legacy: Option<String>,
+    #[serde(flatten)]
+    extra_query: HashMap<String, String>,
 }
 
 pub(crate) async fn serve(
@@ -47,23 +46,24 @@ pub(crate) async fn serve(
         stream,
         params
     );
-    if app.is_empty() || stream.is_empty() || !stream.ends_with(".flv") {
+    let stream_name = stream.strip_suffix(".flv").unwrap_or(&stream);
+    if app.is_empty() || stream_name.is_empty() {
         return Err(HttpServerError::BadRequest(format!(
             "bad app and stream, app: {}, stream: {}",
             app, stream
         )));
     }
-    let stream = stream.strip_suffix(".flv").unwrap();
 
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let auth_req = AuthRequest::new(AuthProtocol::HttpFlv, AuthAction::Play)
-        .with_stream(app.clone(), stream.to_string())
+        .with_stream(app.clone(), stream_name.to_owned())
         .with_credential(AuthCredential::from_header_or_query(
             auth_header,
-            &HashMap::new(),
-        ));
+            &params.extra_query,
+        ))
+        .with_query_params(params.extra_query.clone());
     match ctx.auth.authenticate(&auth_req).await {
         AuthDecision::Allow => {}
         AuthDecision::Unauthorized { reason, challenge } => {
@@ -76,40 +76,40 @@ pub(crate) async fn serve(
         }
     }
 
-    let stream_key = format!("{app}/{stream}");
+    let stream_key = format!("{app}/{stream_name}");
 
-    let mut ctx_params: HashMap<String, String> = HashMap::new();
-
+    let mut ctx_params = params.extra_query;
     if params.audio_only.unwrap_or(false) {
-        ctx_params.insert(super::params::AUDIO_ONLY_KEY.to_string(), "".to_string());
+        ctx_params.insert(super::params::AUDIO_ONLY_KEY.to_owned(), String::new());
     }
     if params.video_only.unwrap_or(false) {
-        ctx_params.insert(super::params::VIDEO_ONLY_KEY.to_string(), "".to_string());
+        ctx_params.insert(super::params::VIDEO_ONLY_KEY.to_owned(), String::new());
     }
     if let Some(cnt) = params.backtrack_gop_cnt {
-        ctx_params.insert(
-            super::params::BACKTRACK_GOP_KEY.to_string(),
-            cnt.to_string(),
-        );
+        ctx_params.insert(super::params::BACKTRACK_GOP_KEY.to_owned(), cnt.to_string());
+    }
+    if let Some(mod_ex) = params.mod_ex {
+        ctx_params.insert(super::params::MOD_EX_KEY.to_owned(), mod_ex);
+    }
+    if let Some(legacy) = params.legacy {
+        ctx_params.insert(super::params::LEGACY_KEY.to_owned(), legacy);
     }
 
-    let (response_sender, response_receiver) = mpsc::unbounded_channel();
     let chunk_size = 4_096;
     let session_obs = HttpFlvSessionObs::register(&ctx.observability, stream_key, chunk_size);
 
-    let mut session = HttpFlvSession::new(
+    let session = HttpFlvSession::new(
         HttpFlvSessionConfig {
             chunk_size,
-            write_timeout_ms: 10000,
-            read_timeout_ms: 10000,
+            write_timeout_ms: 10_000,
+            read_timeout_ms: 10_000,
         },
         ctx.stream_center_event_sender.clone(),
         StreamProperties {
-            app: app.to_string(),
-            stream_name: stream.to_string(),
+            app,
+            stream_name: stream_name.to_owned(),
             stream_context: ctx_params,
         },
-        response_sender,
     )
     .with_observability(session_obs);
 
@@ -120,23 +120,13 @@ pub(crate) async fn serve(
             return Err(err.into());
         }
     };
+    let body_stream = session.into_body_stream(subscribe_response)?;
     HttpFlvSessionObs::on_request_status("200");
-
-    tokio::spawn(async move {
-        let _ = session.serve_pull_request(subscribe_response).await;
-        let _ = session.unsubscribe_from_stream_center().await;
-    });
 
     Ok(axum::response::Response::builder()
         .status(axum::http::StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, "video/x-flv")
         .header(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(
-            axum::body::Body::from_stream(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(response_receiver)
-                    .map(|chunk| Ok::<axum::body::Bytes, Infallible>(chunk.freeze())),
-            )
-            .into_data_stream(),
-        )
+        .body(axum::body::Body::from_stream(body_stream).into_data_stream())
         .unwrap())
 }

@@ -1,0 +1,342 @@
+//! Pure Sans-I/O HTTP-FLV / Enhanced FLV stream muxing engine (`FlvStreamMuxEngine`).
+//!
+//! Encapsulates FLV file header generation, track filtering (`audioOnly`, `videoOnly`,
+//! `?legacy=1` MSE compatibility), `onMetaData` pruning, sequence-header startup gating,
+//! first-video-frame low-latency flush, and `chunk_size` byte coalescing with zero async
+//! dependencies or internal clock syscalls.
+
+use std::time::Instant;
+
+use codec_common::audio::{AudioCodecCommon, AudioConfig};
+use flv_formats::header::FLVHeader;
+use stream_center::gop::MediaFrame;
+use tokio_util::bytes::{Bytes, BytesMut};
+use wire_codec::{ByteWriter, WireEncode};
+
+use super::{errors::HttpFlvSessionResult, obs::HttpFlvSessionObs};
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlvStreamMuxConfig {
+    pub chunk_size: usize,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub emit_mod_ex: bool,
+    pub legacy_compat: bool,
+}
+
+impl Default for FlvStreamMuxConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: 4096,
+            has_video: true,
+            has_audio: true,
+            emit_mod_ex: false,
+            legacy_compat: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FlvStreamMuxEngine {
+    config: FlvStreamMuxConfig,
+    buf: BytesMut,
+    nalu_length_size: Option<u8>,
+    has_video_sequence_header: bool,
+    has_audio_sequence_header: bool,
+    first_video_frame_flushed: bool,
+    audio_suppressed_by_legacy: bool,
+}
+
+impl FlvStreamMuxEngine {
+    pub fn new(mut config: FlvStreamMuxConfig) -> HttpFlvSessionResult<Self> {
+        config.chunk_size = config.chunk_size.max(1);
+        if config.legacy_compat {
+            config.emit_mod_ex = false;
+        }
+
+        let mut buf = BytesMut::with_capacity(config.chunk_size.saturating_mul(2).max(64));
+        {
+            let flv_file_header = FLVHeader::new(config.has_audio, config.has_video);
+            buf.reserve(9 + 4);
+            let mut writer = ByteWriter::new(&mut buf);
+            flv_file_header.encode(&mut writer)?;
+            writer.write_u32_be(0);
+        }
+
+        Ok(Self {
+            config,
+            buf,
+            nalu_length_size: None,
+            has_video_sequence_header: !config.has_video,
+            has_audio_sequence_header: !config.has_audio,
+            first_video_frame_flushed: false,
+            audio_suppressed_by_legacy: false,
+        })
+    }
+
+    #[inline]
+    pub fn config(&self) -> FlvStreamMuxConfig {
+        self.config
+    }
+
+    #[inline]
+    pub fn pending_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Feed a single `MediaFrame` into the FLV muxer at `now`, returning a frozen HTTP body chunk
+    /// once either the first coded video frame is written or `chunk_size` bytes have accumulated.
+    pub fn push_frame(
+        &mut self,
+        mut frame: MediaFrame,
+        obs: &HttpFlvSessionObs,
+        now: Instant,
+    ) -> HttpFlvSessionResult<Option<Bytes>> {
+        match &mut frame {
+            MediaFrame::VideoConfig { .. } if !self.config.has_video => {
+                self.has_video_sequence_header = true;
+                return Ok(None);
+            }
+            MediaFrame::Video { .. } if !self.config.has_video => {
+                return Ok(None);
+            }
+            MediaFrame::AudioConfig { config, .. } => {
+                if !self.config.has_audio {
+                    self.has_audio_sequence_header = true;
+                    return Ok(None);
+                }
+                if self.config.legacy_compat && !matches!(config.as_ref(), AudioConfig::AAC(_)) {
+                    self.audio_suppressed_by_legacy = true;
+                    self.has_audio_sequence_header = true;
+                    return Ok(None);
+                }
+            }
+            MediaFrame::Audio { frame_info, .. } => {
+                if !self.config.has_audio {
+                    return Ok(None);
+                }
+                if self.config.legacy_compat && frame_info.codec_id != AudioCodecCommon::AAC {
+                    self.audio_suppressed_by_legacy = true;
+                    self.has_audio_sequence_header = true;
+                    return Ok(None);
+                }
+            }
+            MediaFrame::Metadata { metadata, .. } => {
+                if !self.config.has_video {
+                    metadata.video_codec = None;
+                    metadata.width = None;
+                    metadata.height = None;
+                    metadata.frame_rate = None;
+                }
+                if !self.config.has_audio || self.audio_suppressed_by_legacy {
+                    metadata.audio_codec = None;
+                    metadata.audio_sample_rate = None;
+                    metadata.audio_sample_size = None;
+                    metadata.audio_channels = None;
+                }
+            }
+            _ => {}
+        }
+
+        if !self.has_audio_sequence_header {
+            self.has_audio_sequence_header = frame.is_audio() && frame.is_sequence_header();
+        }
+        if !self.has_video_sequence_header {
+            self.has_video_sequence_header = frame.is_video() && frame.is_sequence_header();
+        }
+
+        if !self.has_audio_sequence_header
+            && !self.has_video_sequence_header
+            && !frame.is_metadata()
+        {
+            return Ok(None);
+        }
+
+        obs.on_frame_observed(&frame);
+        let (ingested_at, is_video_seq, is_audio_seq, is_video, is_audio, is_coded_video) =
+            HttpFlvSessionObs::inspect_frame_meta(&frame);
+
+        self.write_flv_tag(frame)?;
+        obs.on_tag_written(is_video_seq, is_audio_seq, is_video, is_audio);
+
+        let force_initial_flush = !self.first_video_frame_flushed && is_coded_video;
+        if !force_initial_flush && self.buf.len() < self.config.chunk_size {
+            return Ok(None);
+        }
+        if is_coded_video {
+            self.first_video_frame_flushed = true;
+        }
+
+        let chunk = self.buf.split().freeze();
+        self.buf.reserve(self.config.chunk_size);
+        obs.on_chunk_flushed_at(now, chunk.len() as u64, ingested_at, is_coded_video);
+        Ok(Some(chunk))
+    }
+
+    /// Flush any trailing buffered FLV tag bytes when the upstream stream closes cleanly.
+    pub fn flush_trailing(&mut self, obs: &HttpFlvSessionObs, now: Instant) -> Option<Bytes> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let chunk = self.buf.split().freeze();
+        obs.on_trailing_bytes_flushed_at(now, chunk.len() as u64);
+        Some(chunk)
+    }
+
+    fn write_flv_tag(&mut self, frame: MediaFrame) -> HttpFlvSessionResult<()> {
+        if let MediaFrame::VideoConfig { config, .. } = &frame {
+            self.nalu_length_size = config.nalu_length_size();
+        }
+        let tag = flv_adapter::media_frame_to_flv_tag_with_options(
+            &frame,
+            self.nalu_length_size.unwrap_or(4),
+            self.config.emit_mod_ex,
+        )?;
+        let mut writer = ByteWriter::new(&mut self.buf);
+        let tag_start = writer.len();
+        tag.encode(&mut writer)?;
+        let prev_tag_size = (writer.len() - tag_start) as u32;
+        writer.write_u32_be(prev_tag_size);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    use codec_vp8::vpcc::VpCodecConfigurationRecord;
+
+    use super::*;
+
+    fn make_vp8_config_frame() -> MediaFrame {
+        MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp8(Vp8VideoConfig {
+                width: Some(320),
+                height: Some(240),
+                vpcc: VpCodecConfigurationRecord::vp8_default(),
+            })),
+            layer_id: None,
+        }
+    }
+
+    fn make_vp8_video_frame(ts_ms: u64, is_key: bool) -> MediaFrame {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[
+                    0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00,
+                ]),
+            },
+        }
+    }
+
+    #[test]
+    fn gates_early_frames_flushes_first_video_immediately_and_coalesces_subsequent_chunks() {
+        let t0 = Instant::now();
+        let obs = HttpFlvSessionObs::noop();
+        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
+            chunk_size: 4096,
+            has_video: true,
+            has_audio: true,
+            emit_mod_ex: false,
+            legacy_compat: false,
+        })
+        .unwrap();
+
+        // 9B FLV Header + 4B PreviousTagSize0 buffered initially
+        assert_eq!(engine.pending_len(), 13);
+
+        // Coded frame before any sequence header is gated
+        assert!(
+            engine
+                .push_frame(make_vp8_video_frame(0, false), &obs, t0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(engine.pending_len(), 13);
+
+        // VideoConfig is buffered (< 4096 bytes) until first coded video frame arrives
+        assert!(
+            engine
+                .push_frame(make_vp8_config_frame(), &obs, t0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.pending_len() > 13);
+
+        // First coded video frame forces immediate TTFF flush even when < 4096 bytes!
+        let first_chunk = engine
+            .push_frame(make_vp8_video_frame(33, true), &obs, t0)
+            .unwrap()
+            .expect("first coded video frame must flush immediately");
+        assert_eq!(&first_chunk[..3], b"FLV");
+
+        // Second small video frame stays buffered until chunk_size or trailing flush
+        assert!(
+            engine
+                .push_frame(make_vp8_video_frame(66, false), &obs, t0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.pending_len() > 0);
+        let trailing = engine
+            .flush_trailing(&obs, t0)
+            .expect("trailing bytes flushed");
+        assert!(!trailing.is_empty());
+        assert_eq!(engine.pending_len(), 0);
+    }
+
+    #[test]
+    fn legacy_compat_filters_enhanced_opus_audio_and_disables_mod_ex() {
+        let t0 = Instant::now();
+        let obs = HttpFlvSessionObs::noop();
+        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
+            chunk_size: 4096,
+            has_video: true,
+            has_audio: true,
+            emit_mod_ex: true,
+            legacy_compat: true,
+        })
+        .unwrap();
+        assert!(!engine.config().emit_mod_ex);
+
+        let opus_cfg = MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: AudioFormat {
+                sample_rate: SampleRate::Hz48000,
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::Stereo,
+            },
+            config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+        };
+        let opus_pkt = MediaFrame::Audio {
+            frame_info: codec_common::audio::AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                20_000_000,
+            ),
+            payload: Bytes::from_static(&[0xF8, 0x01, 0x02]),
+        };
+
+        assert!(engine.push_frame(opus_cfg, &obs, t0).unwrap().is_none());
+        assert!(engine.push_frame(opus_pkt, &obs, t0).unwrap().is_none());
+        // Still only the 13-byte FLV header (no Enhanced Audio Opus tags written!)
+        assert_eq!(engine.pending_len(), 13);
+    }
+}
