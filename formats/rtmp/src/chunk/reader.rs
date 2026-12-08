@@ -1,7 +1,6 @@
 use std::{cmp::min, collections::HashMap};
 
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
-use utils::system::time::get_timestamp_ns;
 use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
 
 use crate::{
@@ -13,7 +12,7 @@ use crate::{
 use super::{
     ChunkBasicHeader, ChunkMessage, ChunkMessageCommonHeader, ChunkMessageHeaderType0,
     ChunkMessageHeaderType1, ChunkMessageHeaderType2, ChunkMessageType, Csid, RtmpChunkMessageBody,
-    RuntimeStat, consts::MAX_TIMESTAMP, errors::ChunkMessageResult,
+    consts::MAX_TIMESTAMP, errors::ChunkMessageResult,
 };
 
 #[derive(Debug, Default)]
@@ -74,6 +73,7 @@ pub struct Reader {
     context: ChunkStreamReadContext,
     chunk_size: usize,
     bytes_received: u32,
+    total_bytes_read: u64,
 }
 
 impl Reader {
@@ -82,12 +82,18 @@ impl Reader {
             context: HashMap::new(),
             chunk_size: 128,
             bytes_received: 0,
+            total_bytes_read: 0,
         }
     }
 
     #[inline]
     pub fn get_bytes_read(&self) -> u32 {
         self.bytes_received
+    }
+
+    #[inline]
+    pub fn total_bytes_read(&self) -> u64 {
+        self.total_bytes_read
     }
 
     pub fn set_chunk_size(&mut self, size: usize) -> usize {
@@ -145,11 +151,8 @@ impl Reader {
         ctx.message_stream_id = staged.message_stream_id;
 
         let bytes_read = (header_len + bytes_need) as u32;
-        if self.bytes_received.saturating_add(bytes_read) > 0xF000_0000 {
-            self.bytes_received = bytes_read;
-        } else {
-            self.bytes_received += bytes_read;
-        }
+        self.total_bytes_read = self.total_bytes_read.saturating_add(u64::from(bytes_read));
+        self.bytes_received = self.bytes_received.wrapping_add(bytes_read);
 
         let is_fresh = staged.reset_incomplete_chunk || ctx.incomplete_chunk.is_none();
         let bytes: Bytes = if is_fresh && bytes_need == staged.message_length as usize {
@@ -192,10 +195,6 @@ impl Reader {
             message_type_id: staged.message_type_id,
             message_stream_id: staged.message_stream_id,
             extended_timestamp_enabled: staged.extended_timestamp_enabled,
-            runtime_stat: RuntimeStat {
-                read_time_ns: get_timestamp_ns().unwrap_or(0),
-                ..Default::default()
-            },
         };
 
         let message_body = match common_header.message_type_id.try_into()? {

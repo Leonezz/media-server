@@ -523,6 +523,48 @@ impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
     }
 }
 
+impl WireDecodeWith<amf_formats::Version> for RtmpS2CCommands {
+    type Error = ChunkMessageError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        let mut peek = reader.clone();
+        let cmd_name = amf_formats::Value::read_string(&mut peek, version)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect s2c command name string".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
+
+        if cmd_name == s2c_command_names::ON_STATUS {
+            return OnStatusCommand::decode_with(reader, version).map(RtmpS2CCommands::OnStatus);
+        }
+
+        let tx_id = amf_formats::Value::read_number(&mut peek, version)?.unwrap_or(0.0);
+        if (tx_id - 1.0).abs() < f64::EPSILON {
+            let mut candidate = reader.clone();
+            if let Ok(resp) = ConnectCommandResponse::decode_with(&mut candidate, version)
+                && resp.properties.is_some()
+            {
+                *reader = candidate;
+                return Ok(RtmpS2CCommands::Connect(resp));
+            }
+        }
+
+        {
+            let mut candidate = reader.clone();
+            if let Ok(resp) = CreateStreamCommandResponse::decode_with(&mut candidate, version) {
+                *reader = candidate;
+                return Ok(RtmpS2CCommands::CreateStream(resp));
+            }
+        }
+
+        CallCommandResponse::decode_with(reader, version).map(RtmpS2CCommands::Call)
+    }
+}
+
 impl WireDecodeWith<(amf_formats::Version, RtmpS2CCommandsType)> for RtmpS2CCommands {
     type Error = ChunkMessageError;
 

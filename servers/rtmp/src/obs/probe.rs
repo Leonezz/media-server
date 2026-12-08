@@ -6,7 +6,7 @@ use rtmp_formats::commands::ConnectCommandRequestObject;
 use stream_center::gop::MediaFrame;
 use uuid::Uuid;
 
-use crate::chunk_stream::RtmpChunkStream;
+use crate::engine::RtmpEngineStats;
 
 use super::{
     models::{RtmpChunkSnapshot, RtmpConnectSnapshot, RtmpHandshakeSnapshot, RtmpModeRole},
@@ -93,9 +93,9 @@ impl RtmpSessionObs {
         );
     }
 
-    pub fn sync_chunk_and_io(&mut self, chunk_stream: &RtmpChunkStream) {
-        let cur_rx = chunk_stream.total_read_bytes();
-        let cur_tx = chunk_stream.total_wrote_bytes();
+    pub fn sync_engine(&mut self, stats: &RtmpEngineStats) {
+        let cur_rx = stats.total_rx_bytes;
+        let cur_tx = stats.total_tx_bytes;
         let rx_delta = cur_rx.saturating_sub(self.prev_read_bytes);
         let tx_delta = cur_tx.saturating_sub(self.prev_wrote_bytes);
         self.prev_read_bytes = cur_rx;
@@ -108,12 +108,11 @@ impl RtmpSessionObs {
             if tx_delta > 0 {
                 obs.io_tx.add(tx_delta);
             }
-            let (in_cs, out_cs, win_ack, peer_bw) = chunk_stream.chunk_params();
             obs.chunk.set(RtmpChunkSnapshot {
-                in_chunk_size: in_cs,
-                out_chunk_size: out_cs,
-                window_ack_size: win_ack,
-                peer_bandwidth: peer_bw,
+                in_chunk_size: stats.in_chunk_size,
+                out_chunk_size: stats.out_chunk_size,
+                window_ack_size: stats.window_ack_size,
+                peer_bandwidth: stats.peer_bandwidth,
             });
         }
     }
