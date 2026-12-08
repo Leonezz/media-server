@@ -46,6 +46,12 @@ pub enum RtmpModeSnapshot {
     Idle,
     Publish {
         stream_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        video_codec: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_codec: Option<String>,
+        #[serde(default)]
+        enhanced_flv: bool,
         video_sh_rx: u64,
         audio_sh_rx: u64,
         metadata_rx: u64,
@@ -55,6 +61,12 @@ pub enum RtmpModeSnapshot {
     Play {
         stream_id: String,
         subscribe_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        video_codec: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_codec: Option<String>,
+        #[serde(default)]
+        enhanced_flv: bool,
         video_fps_tx: f64,
         audio_fps_tx: f64,
         pipeline_latency: LatencyStats,

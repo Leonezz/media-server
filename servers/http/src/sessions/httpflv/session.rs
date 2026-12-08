@@ -1,7 +1,3 @@
-use codec_common::{
-    audio::{AudioCodecCommon, AudioConfig},
-    video::{H264VideoConfig, VideoConfig},
-};
 use flv_formats::header::FLVHeader;
 use server_utils::stream_properities::StreamProperties;
 use stream_center::{
@@ -16,7 +12,7 @@ use tokio_util::bytes::BytesMut;
 use uuid::Uuid;
 use wire_codec::{ByteWriter, WireEncode};
 
-use crate::routes::params::{AUDIO_ONLY_KEY, VIDEO_ONLY_KEY};
+use crate::routes::params::{AUDIO_ONLY_KEY, MOD_EX_KEY, VIDEO_ONLY_KEY};
 
 use super::{errors::HttpFlvSessionResult, obs::HttpFlvSessionObs};
 
@@ -38,6 +34,7 @@ pub struct HttpFlvSession {
 
     has_video: bool,
     has_audio: bool,
+    emit_mod_ex: bool,
     obs: HttpFlvSessionObs,
 }
 
@@ -57,6 +54,7 @@ impl HttpFlvSession {
             http_response_bytes_sender,
             has_audio: true,
             has_video: true,
+            emit_mod_ex: false,
             obs: HttpFlvSessionObs::noop(),
         }
     }
@@ -89,12 +87,18 @@ impl HttpFlvSession {
             .stream_context
             .contains_key(VIDEO_ONLY_KEY)
             && response.has_audio;
+        self.emit_mod_ex = self
+            .stream_properties
+            .stream_context
+            .get(MOD_EX_KEY)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         self.obs.on_connected(
             &stream_key,
             response.subscribe_id,
             self.has_video,
             self.has_audio,
+            self.emit_mod_ex,
         );
 
         let mut bytes = BytesMut::with_capacity(self._config.chunk_size as usize * 2);
@@ -123,29 +127,34 @@ impl HttpFlvSession {
                     break;
                 }
                 Some(mut frame) => {
-                    // Legacy FLV (`video/x-flv`) does not carry Opus audio; skip Opus frames cleanly
-                    // so WebRTC WHIP (H.264 + Opus) streams can be pulled via HTTP-FLV seamlessly.
                     match &mut frame {
-                        MediaFrame::AudioConfig { config, .. }
-                            if !self.has_audio
-                                || matches!(config.as_ref(), AudioConfig::Opus(_)) =>
-                        {
+                        MediaFrame::VideoConfig { .. } if !self.has_video => {
+                            has_video_sequence_header = true;
+                            continue;
+                        }
+                        MediaFrame::Video { .. } if !self.has_video => {
+                            continue;
+                        }
+                        MediaFrame::AudioConfig { .. } if !self.has_audio => {
                             has_audio_sequence_header = true;
                             continue;
                         }
-                        MediaFrame::Audio { frame_info, .. }
-                            if !self.has_audio || frame_info.codec_id == AudioCodecCommon::OPUS =>
-                        {
+                        MediaFrame::Audio { .. } if !self.has_audio => {
                             continue;
                         }
-                        MediaFrame::Metadata { metadata, .. }
-                            if !self.has_audio
-                                || metadata.audio_codec == Some(AudioCodecCommon::OPUS) =>
-                        {
-                            metadata.audio_codec = None;
-                            metadata.audio_sample_rate = None;
-                            metadata.audio_sample_size = None;
-                            metadata.audio_channels = None;
+                        MediaFrame::Metadata { metadata, .. } => {
+                            if !self.has_video {
+                                metadata.video_codec = None;
+                                metadata.width = None;
+                                metadata.height = None;
+                                metadata.frame_rate = None;
+                            }
+                            if !self.has_audio {
+                                metadata.audio_codec = None;
+                                metadata.audio_sample_rate = None;
+                                metadata.audio_sample_size = None;
+                                metadata.audio_channels = None;
+                            }
                         }
                         _ => {}
                     }
@@ -164,6 +173,7 @@ impl HttpFlvSession {
                         continue;
                     }
 
+                    self.obs.on_frame_observed(&frame);
                     let (
                         ingested_at,
                         is_video_seq,
@@ -221,24 +231,14 @@ impl HttpFlvSession {
         frame: MediaFrame,
         bytes_buffer: &mut BytesMut,
     ) -> HttpFlvSessionResult<()> {
-        if let MediaFrame::VideoConfig {
-            timestamp_nano: _,
-            config,
-            ..
-        } = &frame
-        {
-            self.nalu_length_size = match config.as_ref() {
-                VideoConfig::H264(H264VideoConfig {
-                    sps: _,
-                    pps: _,
-                    sps_ext: _,
-                    avc_decoder_configuration_record,
-                }) => avc_decoder_configuration_record
-                    .as_ref()
-                    .map(|v| v.length_size_minus_one.checked_add(1).unwrap()),
-            }
+        if let MediaFrame::VideoConfig { config, .. } = &frame {
+            self.nalu_length_size = config.nalu_length_size();
         }
-        let tag = flv_adapter::media_frame_to_flv_tag(&frame, self.nalu_length_size.unwrap_or(4))?;
+        let tag = flv_adapter::media_frame_to_flv_tag_with_options(
+            &frame,
+            self.nalu_length_size.unwrap_or(4),
+            self.emit_mod_ex,
+        )?;
         let mut writer = ByteWriter::new(bytes_buffer);
         let tag_start = writer.len();
         tag.encode(&mut writer)?;

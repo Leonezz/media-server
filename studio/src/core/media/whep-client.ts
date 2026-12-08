@@ -1,4 +1,9 @@
-import { preferH264OnTransceiver, waitIceGatheringComplete } from './webrtc-utils';
+import {
+  applyVideoCodecPreference,
+  getSupportedWebRtcVideoCodecs,
+  normalizeWebRtcVideoCodec,
+  waitIceGatheringComplete,
+} from './webrtc-utils';
 
 export interface WhepLayerSelectionInfo {
   active_layer?: string;
@@ -41,11 +46,26 @@ export async function startWhepPlay(opts: {
   app: string;
   stream: string;
   layer?: string;
+  preferredVideoCodec?: string;
   videoOnly?: boolean;
   audioOnly?: boolean;
   onStateChange?: (state: string) => void;
 }): Promise<WhepPlayerHandle> {
-  const { httpBaseUrl, app, stream, layer, videoOnly, audioOnly, onStateChange } = opts;
+  const {
+    httpBaseUrl,
+    app,
+    stream,
+    layer,
+    preferredVideoCodec,
+    videoOnly,
+    audioOnly,
+    onStateChange,
+  } = opts;
+  const normPref = normalizeWebRtcVideoCodec(preferredVideoCodec);
+  if (normPref === 'H265' && !getSupportedWebRtcVideoCodecs('recv').includes('H265')) {
+    throw new Error('当前浏览器 WebRTC 不支持 H.265/HEVC 解码，请使用 MoQ 或 HTTP-FLV 播放');
+  }
+
   const pc = new RTCPeerConnection();
   const remoteStream = new MediaStream();
 
@@ -58,7 +78,7 @@ export async function startWhepPlay(opts: {
 
   if (!audioOnly) {
     const vTrans = pc.addTransceiver('video', { direction: 'recvonly' });
-    preferH264OnTransceiver(vTrans);
+    applyVideoCodecPreference(vTrans, normPref ?? 'H264', 'recv');
   }
   if (!videoOnly) {
     pc.addTransceiver('audio', { direction: 'recvonly' });

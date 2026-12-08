@@ -5,6 +5,7 @@ pub mod bit_reader;
 pub mod bit_writer;
 pub mod byte_reader;
 pub mod byte_writer;
+pub mod cicp;
 pub mod ebsp;
 pub mod errors;
 pub mod nalu;

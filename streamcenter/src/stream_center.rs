@@ -937,7 +937,7 @@ mod tests {
 
         let make_vconfig = |ts_ms: u64, layer: &str| MediaFrame::VideoConfig {
             timestamp_nano: ts_ms * 1_000_000,
-            config: Box::new(VideoConfig::H264(H264VideoConfig {
+            config: Box::new(VideoConfig::from(H264VideoConfig {
                 sps: None,
                 pps: None,
                 sps_ext: None,

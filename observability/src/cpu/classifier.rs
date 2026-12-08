@@ -32,15 +32,27 @@ pub(crate) fn classify_symbol_module(sym: &str) -> Option<(&'static str, &'stati
     {
         return Some(("http", "HTTP-FLV / REST 服务 (http)"));
     }
+    if sym.contains("moq_server")
+        || sym.contains("moq_formats")
+        || sym.contains("moq_adapter")
+        || sym.contains("quinn_proto")
+    {
+        return Some(("moq", "MoQ / WebTransport 协议栈 (moq)"));
+    }
     if sym.contains("stream_center") {
         return Some(("streamcenter", "StreamCenter 路由与 GOP 缓存"));
     }
     if sym.contains("codec_h264")
+        || sym.contains("codec_hevc")
+        || sym.contains("codec_vp8")
+        || sym.contains("codec_vp9")
+        || sym.contains("codec_av1")
         || sym.contains("codec_aac")
+        || sym.contains("codec_opus")
         || sym.contains("codec_common")
         || sym.contains("wire_codec")
     {
-        return Some(("codec", "H.264 / AAC 码流解析 (codec)"));
+        return Some(("codec", "音视频编解码与码流解析 (codec)"));
     }
     if sym.contains("stun_server")
         || sym.contains("stun_formats")

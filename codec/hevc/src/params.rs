@@ -1,0 +1,841 @@
+//! ITU-T H.265 §7.3.2.1 `VPS` ([`HevcVps`]), §7.3.2.2 `SPS` ([`HevcSps`]), and §7.3.2.3 `PPS` ([`HevcPps`]).
+
+use std::num::NonZeroU32;
+
+use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+
+use crate::{
+    errors::{HevcCodecError, HevcCodecResult},
+    nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
+    ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
+};
+
+/// Validated 4-bit ITU-T H.265 `vps_video_parameter_set_id` (`0..=15`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcVpsId(u8);
+
+impl HevcVpsId {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> HevcCodecResult<Self> {
+        if val > 15 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "vps_video_parameter_set_id",
+                reason: format!("{val} > 15"),
+            });
+        }
+        Ok(Self(val))
+    }
+
+    pub fn try_from_u64(val: u64) -> HevcCodecResult<Self> {
+        if val > 15 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "vps_video_parameter_set_id",
+                reason: format!("{val} > 15"),
+            });
+        }
+        Ok(Self(val as u8))
+    }
+
+    #[inline]
+    pub const fn from_4bits(val: u8) -> Self {
+        Self(val & 0x0F)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for HevcVpsId {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<u64> for HevcVpsId {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::try_from_u64(value)
+    }
+}
+
+impl From<HevcVpsId> for u8 {
+    #[inline]
+    fn from(id: HevcVpsId) -> Self {
+        id.0
+    }
+}
+
+/// Validated 4-bit ITU-T H.265 `sps_seq_parameter_set_id` (`0..=15`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcSpsId(u8);
+
+impl HevcSpsId {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> HevcCodecResult<Self> {
+        Self::try_from_u64(u64::from(val))
+    }
+
+    pub fn try_from_u64(val: u64) -> HevcCodecResult<Self> {
+        if val > 15 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "sps_seq_parameter_set_id",
+                reason: format!("{val} > 15"),
+            });
+        }
+        Ok(Self(val as u8))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for HevcSpsId {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<u64> for HevcSpsId {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::try_from_u64(value)
+    }
+}
+
+impl From<HevcSpsId> for u8 {
+    #[inline]
+    fn from(id: HevcSpsId) -> Self {
+        id.0
+    }
+}
+
+/// Validated 6-bit ITU-T H.265 `pps_pic_parameter_set_id` (`0..=63`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcPpsId(u8);
+
+impl HevcPpsId {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> HevcCodecResult<Self> {
+        Self::try_from_u64(u64::from(val))
+    }
+
+    pub fn try_from_u64(val: u64) -> HevcCodecResult<Self> {
+        if val > 63 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "pps_pic_parameter_set_id",
+                reason: format!("{val} > 63"),
+            });
+        }
+        Ok(Self(val as u8))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for HevcPpsId {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<u64> for HevcPpsId {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::try_from_u64(value)
+    }
+}
+
+impl From<HevcPpsId> for u8 {
+    #[inline]
+    fn from(id: HevcPpsId) -> Self {
+        id.0
+    }
+}
+
+/// Validated 6-bit ITU-T H.265 `vps_max_layers_minus1` (`0..=63`, §7.4.3.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcMaxLayersMinus1(u8);
+
+impl HevcMaxLayersMinus1 {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> HevcCodecResult<Self> {
+        if val > 63 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "vps_max_layers_minus1",
+                reason: format!("{val} > 63"),
+            });
+        }
+        Ok(Self(val))
+    }
+
+    #[inline]
+    pub const fn from_6bits(val: u8) -> Self {
+        Self(val & 0x3F)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for HevcMaxLayersMinus1 {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<HevcMaxLayersMinus1> for u8 {
+    #[inline]
+    fn from(val: HevcMaxLayersMinus1) -> Self {
+        val.0
+    }
+}
+
+/// Validated ITU-T H.265 §7.4.3.2.1 sample bit depth (`8..=16`, `bit_depth_minus8` in `0..=8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcBitDepth(u8);
+
+impl Default for HevcBitDepth {
+    fn default() -> Self {
+        Self::BIT8
+    }
+}
+
+impl HevcBitDepth {
+    pub const BIT8: Self = Self(8);
+    pub const BIT10: Self = Self(10);
+    pub const BIT12: Self = Self(12);
+
+    pub fn try_new(bits: u8) -> HevcCodecResult<Self> {
+        if !(8..=16).contains(&bits) {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "bit_depth",
+                reason: format!("{bits} outside normative range 8..=16"),
+            });
+        }
+        Ok(Self(bits))
+    }
+
+    pub fn try_from_minus8(m8: u64) -> HevcCodecResult<Self> {
+        if m8 > 8 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "bit_depth_minus8",
+                reason: format!("{m8} > 8"),
+            });
+        }
+        Ok(Self((m8 as u8) + 8))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn minus8(self) -> u8 {
+        self.0 - 8
+    }
+}
+
+/// Validated 3-bit ITU-T H.265 PPS `num_extra_slice_header_bits` (`0..=7`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcExtraSliceHeaderBits(u8);
+
+impl HevcExtraSliceHeaderBits {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> HevcCodecResult<Self> {
+        if val > 7 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "num_extra_slice_header_bits",
+                reason: format!("{val} > 7"),
+            });
+        }
+        Ok(Self(val))
+    }
+
+    #[inline]
+    pub const fn from_3bits(val: u8) -> Self {
+        Self(val & 0x07)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for HevcExtraSliceHeaderBits {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<HevcExtraSliceHeaderBits> for u8 {
+    #[inline]
+    fn from(bits: HevcExtraSliceHeaderBits) -> Self {
+        bits.0
+    }
+}
+
+/// ITU-T H.265 Table 6-1 `chroma_format_idc` (`0..=3`).
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HevcChromaFormatIdc {
+    Monochrome = 0,
+    #[default]
+    Chroma420 = 1,
+    Chroma422 = 2,
+    Chroma444 = 3,
+}
+
+impl HevcChromaFormatIdc {
+    pub fn try_from_u8(val: u8) -> HevcCodecResult<Self> {
+        Self::try_from_u64(u64::from(val))
+    }
+
+    pub fn try_from_u64(val: u64) -> HevcCodecResult<Self> {
+        match val {
+            0 => Ok(Self::Monochrome),
+            1 => Ok(Self::Chroma420),
+            2 => Ok(Self::Chroma422),
+            3 => Ok(Self::Chroma444),
+            other => Err(HevcCodecError::InvalidParameterSet {
+                context: "SPS chroma_format_idc",
+                reason: format!("value {other} out of range 0..=3"),
+            }),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// `(SubWidthC, SubHeightC)` per ITU-T H.265 Table 6-1.
+    #[inline]
+    pub const fn sub_width_height_c(self, separate_colour_plane_flag: bool) -> (u32, u32) {
+        if separate_colour_plane_flag {
+            return (1, 1);
+        }
+        match self {
+            Self::Monochrome | Self::Chroma444 => (1, 1),
+            Self::Chroma420 => (2, 2),
+            Self::Chroma422 => (2, 1),
+        }
+    }
+}
+
+impl TryFrom<u8> for HevcChromaFormatIdc {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl TryFrom<u64> for HevcChromaFormatIdc {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::try_from_u64(value)
+    }
+}
+
+impl From<HevcChromaFormatIdc> for u8 {
+    #[inline]
+    fn from(chroma: HevcChromaFormatIdc) -> Self {
+        chroma.as_u8()
+    }
+}
+
+/// ITU-T H.265 §7.3.2.2.1 `conformance_window` cropping offsets (in chroma-subsampled units).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HevcConformanceWindow {
+    pub left_offset: u32,
+    pub right_offset: u32,
+    pub top_offset: u32,
+    pub bottom_offset: u32,
+}
+
+/// Parsed ITU-T H.265 §7.3.2.1 Video Parameter Set (`VPS_NUT`, type `32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HevcVps {
+    pub vps_id: HevcVpsId,
+    pub base_layer_internal_flag: bool,
+    pub base_layer_available_flag: bool,
+    /// Validated 6-bit `vps_max_layers_minus1` (`0..=63`).
+    pub max_layers_minus1: HevcMaxLayersMinus1,
+    pub max_sub_layers_minus1: HevcSubLayerCountMinus1,
+    pub temporal_id_nesting_flag: bool,
+    pub profile_tier_level: HevcProfileTierLevel,
+}
+
+impl Default for HevcVps {
+    fn default() -> Self {
+        Self {
+            vps_id: HevcVpsId::ZERO,
+            base_layer_internal_flag: true,
+            base_layer_available_flag: true,
+            max_layers_minus1: HevcMaxLayersMinus1::ZERO,
+            max_sub_layers_minus1: HevcSubLayerCountMinus1::ZERO,
+            temporal_id_nesting_flag: true,
+            profile_tier_level: HevcProfileTierLevel::default(),
+        }
+    }
+}
+
+impl HevcVps {
+    pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
+        if nalu.header.nal_unit_type != HevcNaluType::VpsNut {
+            return Err(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::VpsNut,
+                actual: nalu.header.nal_unit_type,
+            });
+        }
+        let rbsp = nalu.rbsp_payload();
+        let mut br = MsbBitReader::new(&rbsp);
+        let vps_id = HevcVpsId::from_4bits(br.read_u8(4)?);
+        let base_layer_internal_flag = br.read_bit()?;
+        let base_layer_available_flag = br.read_bit()?;
+        let max_layers_minus1 = HevcMaxLayersMinus1::from_6bits(br.read_u8(6)?);
+        let max_sub_layers_minus1 = HevcSubLayerCountMinus1::try_new(br.read_u8(3)?)?;
+        let temporal_id_nesting_flag = br.read_bit()?;
+        let _reserved_ffff = br.read_u16(16)?;
+        let profile_tier_level = HevcProfileTierLevel::parse_rbsp(&mut br, max_sub_layers_minus1)?;
+        Ok(Self {
+            vps_id,
+            base_layer_internal_flag,
+            base_layer_available_flag,
+            max_layers_minus1,
+            max_sub_layers_minus1,
+            temporal_id_nesting_flag,
+            profile_tier_level,
+        })
+    }
+
+    /// Encode a minimal valid ITU-T H.265 `VPS` NAL unit (EBSP-escaped, infallible).
+    pub fn to_nalu(&self) -> HevcNalUnit {
+        let mut bw = MsbBitWriter::with_capacity(24);
+        bw.write_bits(4, u64::from(self.vps_id.get()))
+            .expect("4-bit vps_id");
+        bw.write_bit(self.base_layer_internal_flag);
+        bw.write_bit(self.base_layer_available_flag);
+        bw.write_bits(6, u64::from(self.max_layers_minus1.get()))
+            .expect("6-bit max_layers_minus1");
+        bw.write_bits(3, u64::from(self.max_sub_layers_minus1.get()))
+            .expect("3-bit max_sub_layers_minus1");
+        bw.write_bit(self.temporal_id_nesting_flag);
+        bw.write_bits(16, 0xFFFF).expect("16-bit reserved_ffff");
+        self.profile_tier_level
+            .encode_rbsp(&mut bw, self.max_sub_layers_minus1);
+        bw.write_bit(false);
+        bw.write_ue(1).expect("ue(1)");
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_bits(6, 0).expect("6-bit max_layer_id");
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_rbsp_trailing_bits();
+        HevcNalUnit::new(
+            HevcNaluHeader::new(HevcNaluType::VpsNut),
+            bw.into_ebsp_bytes(),
+        )
+    }
+}
+
+impl TryFrom<&HevcNalUnit> for HevcVps {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(nalu: &HevcNalUnit) -> Result<Self, Self::Error> {
+        Self::from_nalu(nalu)
+    }
+}
+
+impl TryFrom<HevcNalUnit> for HevcVps {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(nalu: HevcNalUnit) -> Result<Self, Self::Error> {
+        Self::from_nalu(&nalu)
+    }
+}
+
+impl From<&HevcVps> for HevcNalUnit {
+    #[inline]
+    fn from(vps: &HevcVps) -> Self {
+        vps.to_nalu()
+    }
+}
+
+impl From<HevcVps> for HevcNalUnit {
+    #[inline]
+    fn from(vps: HevcVps) -> Self {
+        vps.to_nalu()
+    }
+}
+
+/// Parsed ITU-T H.265 §7.3.2.2.1 Sequence Parameter Set (`SPS_NUT`, type `33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HevcSps {
+    pub vps_id: HevcVpsId,
+    pub max_sub_layers_minus1: HevcSubLayerCountMinus1,
+    pub temporal_id_nesting_flag: bool,
+    pub profile_tier_level: HevcProfileTierLevel,
+    pub sps_id: HevcSpsId,
+    pub chroma_format_idc: HevcChromaFormatIdc,
+    pub separate_colour_plane_flag: bool,
+    pub pic_width_in_luma_samples: NonZeroU32,
+    pub pic_height_in_luma_samples: NonZeroU32,
+    pub conformance_window: Option<HevcConformanceWindow>,
+    pub bit_depth_luma: HevcBitDepth,
+    pub bit_depth_chroma: HevcBitDepth,
+}
+
+impl HevcSps {
+    pub const fn minimal_main(
+        pic_width_in_luma_samples: NonZeroU32,
+        pic_height_in_luma_samples: NonZeroU32,
+        profile_tier_level: HevcProfileTierLevel,
+    ) -> Self {
+        Self {
+            vps_id: HevcVpsId::ZERO,
+            max_sub_layers_minus1: HevcSubLayerCountMinus1::ZERO,
+            temporal_id_nesting_flag: true,
+            profile_tier_level,
+            sps_id: HevcSpsId::ZERO,
+            chroma_format_idc: HevcChromaFormatIdc::Chroma420,
+            separate_colour_plane_flag: false,
+            pic_width_in_luma_samples,
+            pic_height_in_luma_samples,
+            conformance_window: None,
+            bit_depth_luma: HevcBitDepth::BIT8,
+            bit_depth_chroma: HevcBitDepth::BIT8,
+        }
+    }
+
+    pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
+        if nalu.header.nal_unit_type != HevcNaluType::SpsNut {
+            return Err(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::SpsNut,
+                actual: nalu.header.nal_unit_type,
+            });
+        }
+        let rbsp = nalu.rbsp_payload();
+        let mut br = MsbBitReader::new(&rbsp);
+        let vps_id = HevcVpsId::from_4bits(br.read_u8(4)?);
+        let max_sub_layers_minus1 = HevcSubLayerCountMinus1::try_new(br.read_u8(3)?)?;
+        let temporal_id_nesting_flag = br.read_bit()?;
+        let profile_tier_level = HevcProfileTierLevel::parse_rbsp(&mut br, max_sub_layers_minus1)?;
+        let sps_id = HevcSpsId::try_from_u64(br.read_ue()?)?;
+        let chroma_format_idc = HevcChromaFormatIdc::try_from_u64(br.read_ue()?)?;
+        let separate_colour_plane_flag = if chroma_format_idc == HevcChromaFormatIdc::Chroma444 {
+            br.read_bit()?
+        } else {
+            false
+        };
+
+        let raw_w = u32::try_from(br.read_ue()?)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| HevcCodecError::InvalidParameterSet {
+                context: "SPS pic_width_in_luma_samples",
+                reason: "must be > 0 and fit in u32".to_owned(),
+            })?;
+        let raw_h = u32::try_from(br.read_ue()?)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| HevcCodecError::InvalidParameterSet {
+                context: "SPS pic_height_in_luma_samples",
+                reason: "must be > 0 and fit in u32".to_owned(),
+            })?;
+
+        let conformance_window = if br.read_bit()? {
+            Some(HevcConformanceWindow {
+                left_offset: br.read_ue()? as u32,
+                right_offset: br.read_ue()? as u32,
+                top_offset: br.read_ue()? as u32,
+                bottom_offset: br.read_ue()? as u32,
+            })
+        } else {
+            None
+        };
+
+        let bit_depth_luma = HevcBitDepth::try_from_minus8(br.read_ue()?)?;
+        let bit_depth_chroma = HevcBitDepth::try_from_minus8(br.read_ue()?)?;
+
+        Ok(Self {
+            vps_id,
+            max_sub_layers_minus1,
+            temporal_id_nesting_flag,
+            profile_tier_level,
+            sps_id,
+            chroma_format_idc,
+            separate_colour_plane_flag,
+            pic_width_in_luma_samples: raw_w,
+            pic_height_in_luma_samples: raw_h,
+            conformance_window,
+            bit_depth_luma,
+            bit_depth_chroma,
+        })
+    }
+
+    /// Display luma width after applying conformance window cropping (ITU-T H.265 §7.4.3.2.1 Eq. 7-8).
+    pub fn cropped_width(&self) -> u32 {
+        let w = self.pic_width_in_luma_samples.get();
+        let Some(cw) = self.conformance_window else {
+            return w;
+        };
+        let (sub_w, _) = self
+            .chroma_format_idc
+            .sub_width_height_c(self.separate_colour_plane_flag);
+        w.saturating_sub(sub_w.saturating_mul(cw.left_offset.saturating_add(cw.right_offset)))
+    }
+
+    /// Display luma height after applying conformance window cropping (ITU-T H.265 §7.4.3.2.1 Eq. 7-8).
+    pub fn cropped_height(&self) -> u32 {
+        let h = self.pic_height_in_luma_samples.get();
+        let Some(cw) = self.conformance_window else {
+            return h;
+        };
+        let (_, sub_h) = self
+            .chroma_format_idc
+            .sub_width_height_c(self.separate_colour_plane_flag);
+        h.saturating_sub(sub_h.saturating_mul(cw.top_offset.saturating_add(cw.bottom_offset)))
+    }
+
+    /// Encode a minimal valid ITU-T H.265 `SPS` NAL unit (EBSP-escaped, infallible).
+    pub fn to_nalu(&self) -> HevcNalUnit {
+        let mut bw = MsbBitWriter::with_capacity(32);
+        bw.write_bits(4, u64::from(self.vps_id.get()))
+            .expect("4-bit vps_id");
+        bw.write_bits(3, u64::from(self.max_sub_layers_minus1.get()))
+            .expect("3-bit max_sub_layers_minus1");
+        bw.write_bit(self.temporal_id_nesting_flag);
+        self.profile_tier_level
+            .encode_rbsp(&mut bw, self.max_sub_layers_minus1);
+        bw.write_ue(u64::from(self.sps_id.get())).expect("sps_id");
+        bw.write_ue(u64::from(self.chroma_format_idc.as_u8()))
+            .expect("chroma_format_idc");
+        if self.chroma_format_idc == HevcChromaFormatIdc::Chroma444 {
+            bw.write_bit(self.separate_colour_plane_flag);
+        }
+        bw.write_ue(u64::from(self.pic_width_in_luma_samples.get()))
+            .expect("pic_width_in_luma_samples");
+        bw.write_ue(u64::from(self.pic_height_in_luma_samples.get()))
+            .expect("pic_height_in_luma_samples");
+        if let Some(cw) = self.conformance_window {
+            bw.write_bit(true);
+            bw.write_ue(u64::from(cw.left_offset)).expect("left_offset");
+            bw.write_ue(u64::from(cw.right_offset))
+                .expect("right_offset");
+            bw.write_ue(u64::from(cw.top_offset)).expect("top_offset");
+            bw.write_ue(u64::from(cw.bottom_offset))
+                .expect("bottom_offset");
+        } else {
+            bw.write_bit(false);
+        }
+        bw.write_ue(u64::from(self.bit_depth_luma.minus8()))
+            .expect("bit_depth_luma");
+        bw.write_ue(u64::from(self.bit_depth_chroma.minus8()))
+            .expect("bit_depth_chroma");
+        bw.write_ue(4).expect("log2_max_pic_order_cnt_lsb_minus4");
+        bw.write_bit(false);
+        bw.write_ue(1).expect("ue(1)");
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_ue(0).expect("ue(0)");
+        for _ in 0..6 {
+            bw.write_ue(0).expect("ue(0)");
+        }
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_rbsp_trailing_bits();
+        HevcNalUnit::new(
+            HevcNaluHeader::new(HevcNaluType::SpsNut),
+            bw.into_ebsp_bytes(),
+        )
+    }
+}
+
+impl TryFrom<&HevcNalUnit> for HevcSps {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(nalu: &HevcNalUnit) -> Result<Self, Self::Error> {
+        Self::from_nalu(nalu)
+    }
+}
+
+impl TryFrom<HevcNalUnit> for HevcSps {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(nalu: HevcNalUnit) -> Result<Self, Self::Error> {
+        Self::from_nalu(&nalu)
+    }
+}
+
+impl From<&HevcSps> for HevcNalUnit {
+    #[inline]
+    fn from(sps: &HevcSps) -> Self {
+        sps.to_nalu()
+    }
+}
+
+impl From<HevcSps> for HevcNalUnit {
+    #[inline]
+    fn from(sps: HevcSps) -> Self {
+        sps.to_nalu()
+    }
+}
+
+/// Parsed ITU-T H.265 §7.3.2.3.1 Picture Parameter Set (`PPS_NUT`, type `34`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HevcPps {
+    pub pps_id: HevcPpsId,
+    pub sps_id: HevcSpsId,
+    pub dependent_slice_segments_enabled_flag: bool,
+    pub output_flag_present_flag: bool,
+    pub num_extra_slice_header_bits: HevcExtraSliceHeaderBits,
+}
+
+impl HevcPps {
+    pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
+        if nalu.header.nal_unit_type != HevcNaluType::PpsNut {
+            return Err(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::PpsNut,
+                actual: nalu.header.nal_unit_type,
+            });
+        }
+        let rbsp = nalu.rbsp_payload();
+        let mut br = MsbBitReader::new(&rbsp);
+        let pps_id = HevcPpsId::try_from_u64(br.read_ue()?)?;
+        let sps_id = HevcSpsId::try_from_u64(br.read_ue()?)?;
+        let dependent_slice_segments_enabled_flag = br.read_bit()?;
+        let output_flag_present_flag = br.read_bit()?;
+        let num_extra_slice_header_bits = HevcExtraSliceHeaderBits::from_3bits(br.read_u8(3)?);
+        Ok(Self {
+            pps_id,
+            sps_id,
+            dependent_slice_segments_enabled_flag,
+            output_flag_present_flag,
+            num_extra_slice_header_bits,
+        })
+    }
+
+    /// Encode a minimal valid ITU-T H.265 `PPS` NAL unit (EBSP-escaped, infallible).
+    pub fn to_nalu(&self) -> HevcNalUnit {
+        let mut bw = MsbBitWriter::with_capacity(12);
+        bw.write_ue(u64::from(self.pps_id.get())).expect("pps_id");
+        bw.write_ue(u64::from(self.sps_id.get())).expect("sps_id");
+        bw.write_bit(self.dependent_slice_segments_enabled_flag);
+        bw.write_bit(self.output_flag_present_flag);
+        bw.write_bits(3, u64::from(self.num_extra_slice_header_bits.get()))
+            .expect("3-bit num_extra_slice_header_bits");
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_se(0).expect("se(0)");
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_se(0).expect("se(0)");
+        bw.write_se(0).expect("se(0)");
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_ue(0).expect("ue(0)");
+        bw.write_bit(false);
+        bw.write_bit(false);
+        bw.write_rbsp_trailing_bits();
+        HevcNalUnit::new(
+            HevcNaluHeader::new(HevcNaluType::PpsNut),
+            bw.into_ebsp_bytes(),
+        )
+    }
+}
+
+impl TryFrom<&HevcNalUnit> for HevcPps {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(nalu: &HevcNalUnit) -> Result<Self, Self::Error> {
+        Self::from_nalu(nalu)
+    }
+}
+
+impl TryFrom<HevcNalUnit> for HevcPps {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(nalu: HevcNalUnit) -> Result<Self, Self::Error> {
+        Self::from_nalu(&nalu)
+    }
+}
+
+impl From<&HevcPps> for HevcNalUnit {
+    #[inline]
+    fn from(pps: &HevcPps) -> Self {
+        pps.to_nalu()
+    }
+}
+
+impl From<HevcPps> for HevcNalUnit {
+    #[inline]
+    fn from(pps: HevcPps) -> Self {
+        pps.to_nalu()
+    }
+}

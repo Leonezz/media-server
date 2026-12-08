@@ -1,6 +1,12 @@
 use std::{collections::VecDeque, num::NonZeroU64};
 
-use codec_common::{audio::AudioConfig, video::VideoConfig};
+use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
+use codec_common::{
+    audio::AudioConfig,
+    video::{Av1VideoConfig, VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
+};
+use codec_vp8::frame::Vp8FrameHeader;
+use codec_vp9::config::inspect_vp9_sample;
 use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument},
@@ -231,6 +237,52 @@ impl MoqEgressEngine {
                 frame_info,
                 payload,
             } => {
+                if self.video_config.is_none() {
+                    match payload {
+                        VideoFrameUnit::Vp8 { frame: vp8_raw } => {
+                            let cfg = Vp8FrameHeader::inspect(vp8_raw)
+                                .ok()
+                                .and_then(|h| {
+                                    h.keyframe().map(Vp8VideoConfig::from_keyframe_header)
+                                })
+                                .unwrap_or_default();
+                            self.video_config = Some(VideoConfig::Vp8(cfg));
+                            if let Some(cat_evs) = self.rebuild_catalog()? {
+                                out.extend(cat_evs);
+                            }
+                        }
+                        VideoFrameUnit::Vp9 { frame: vp9_raw } => {
+                            let cfg = inspect_vp9_sample(vp9_raw)
+                                .ok()
+                                .and_then(|h| {
+                                    h.intra_info()
+                                        .map(|i| Vp9VideoConfig::from_intra_info(h.profile, i))
+                                })
+                                .unwrap_or_default();
+                            self.video_config = Some(VideoConfig::Vp9(cfg));
+                            if let Some(cat_evs) = self.rebuild_catalog()? {
+                                out.extend(cat_evs);
+                            }
+                        }
+                        VideoFrameUnit::Av1 { frame: av1_raw } => {
+                            let cfg = inspect_av1_sample(av1_raw.clone())
+                                .ok()
+                                .and_then(|info| {
+                                    let seq = info.sequence_header?;
+                                    let obus =
+                                        info.sequence_header_obu.map(|o| encode_av1_obus(&[o]));
+                                    Some(Av1VideoConfig::from_sequence_header(&seq, obus))
+                                })
+                                .unwrap_or_default();
+                            self.video_config = Some(VideoConfig::from(cfg));
+                            if let Some(cat_evs) = self.rebuild_catalog()? {
+                                out.extend(cat_evs);
+                            }
+                        }
+                        VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. } => {}
+                    }
+                }
+
                 let is_key = frame.is_video_key_frame();
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
@@ -390,7 +442,7 @@ impl MoqEgressEngine {
                 .and_then(|m| m.video_data_rate)
                 .map(|kbps| (kbps * 1000.0) as u64);
             let (vtrack, extradata) = build_video_msf_track(vcfg, w, h, fps, br)?;
-            self.video_extradata = Some(extradata);
+            self.video_extradata = extradata;
             tracks.push(vtrack);
         }
         if let Some(acfg) = &self.audio_config {

@@ -1,16 +1,19 @@
 pub mod errors;
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
         AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
         SampleFormat, SampleRate,
     },
-    video::{H264VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
+use codec_hevc::hvcc::HevcDecoderConfigurationRecord;
 use codec_opus::{head::OpusHead, toc::OpusToc};
+use codec_vp8::vpcc::VpCodecConfigurationRecord;
 use errors::{FlvAdapterError, FlvAdapterResult};
 use flv_formats::tag::{
     FLVTag,
@@ -18,12 +21,12 @@ use flv_formats::tag::{
     audio_tag_header_info::AudioTagHeaderWithoutMultiTrack,
     enhanced::{
         ex_audio::ex_audio_header::{AudioFourCC, AudioPacketType, ExAudioTagHeader},
-        ex_video::ex_video_header::VideoPacketType,
+        ex_video::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoPacketType},
     },
     flv_tag_body::FLVTagBody,
     flv_tag_header::FLVTagType,
     on_meta_data::OnMetaData,
-    video_tag_header::{FrameTypeFLV, LegacyVideoTagHeader},
+    video_tag_header::{FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader},
     video_tag_header_info::VideoTagHeaderWithoutMultiTrack,
 };
 use num::ToPrimitive;
@@ -75,7 +78,22 @@ pub fn media_frame_to_flv_tag(
     frame: &MediaFrame,
     nalu_size_length: u8,
 ) -> FlvAdapterResult<FLVTag> {
+    media_frame_to_flv_tag_with_options(frame, nalu_size_length, true)
+}
+
+pub fn media_frame_to_flv_tag_with_options(
+    frame: &MediaFrame,
+    nalu_size_length: u8,
+    emit_mod_ex: bool,
+) -> FlvAdapterResult<FLVTag> {
     assert!(nalu_size_length == 1 || nalu_size_length == 2 || nalu_size_length == 4);
+    let mod_ex_nano = |ts_nano: u64| -> Option<u32> {
+        if !emit_mod_ex {
+            return None;
+        }
+        let sub = (ts_nano % 1_000_000) as u32;
+        (sub > 0).then_some(sub)
+    };
 
     let flv_dts_ms = frame.get_decode_timestamp_ms().to_u32().unwrap();
     match frame {
@@ -89,11 +107,10 @@ pub fn media_frame_to_flv_tag(
                     (AudioTagHeader::Legacy(legacy_header), len)
                 }
                 Err(_) => {
-                    let sub_ms_nano = (frame_info.timestamp_nano % 1_000_000) as u32;
                     let ex_header = ExAudioTagHeader::single_track(
                         frame_info.frame_type.try_into()?,
                         frame_info.codec_id.try_into()?,
-                        (sub_ms_nano > 0).then_some(sub_ms_nano),
+                        mod_ex_nano(frame_info.timestamp_nano),
                     );
                     let len = ex_header.encoded_len()?;
                     (AudioTagHeader::Enhanced(ex_header), len)
@@ -147,7 +164,6 @@ pub fn media_frame_to_flv_tag(
             frame_info,
             payload,
         } => {
-            let legacy_header: LegacyVideoTagHeader = frame_info.try_into()?;
             let bytes = payload
                 .encode_with_to_bytes(NaluPackaging::LengthPrefixed {
                     len_bytes: nalu_size_length,
@@ -158,10 +174,43 @@ pub fn media_frame_to_flv_tag(
                         err
                     ))
                 })?;
+
+            let (video_header, header_len) = if frame_info.codec_id == VideoCodecCommon::AVC {
+                let legacy_header: LegacyVideoTagHeader = frame_info.try_into()?;
+                let len = legacy_header.encoded_len();
+                (VideoTagHeader::Legacy(legacy_header), len)
+            } else {
+                let fourcc: VideoFourCC = frame_info.codec_id.try_into()?;
+                let cts_ms = frame_info
+                    .timestamp
+                    .pts_ms()
+                    .saturating_sub(frame_info.timestamp.dts_ms())
+                    as u32;
+                let (packet_type, composition_time) = match fourcc {
+                    VideoFourCC::AVC | VideoFourCC::HEVC if cts_ms == 0 => {
+                        (VideoPacketType::CodedFramesX, None)
+                    }
+                    VideoFourCC::AVC | VideoFourCC::HEVC => {
+                        (VideoPacketType::CodedFrames, Some(cts_ms))
+                    }
+                    VideoFourCC::VP8 | VideoFourCC::VP9 | VideoFourCC::AV1 => {
+                        (VideoPacketType::CodedFrames, None)
+                    }
+                };
+                let ex_header = ExVideoTagHeader::single_track(
+                    frame_info.frame_type.into(),
+                    packet_type,
+                    fourcc,
+                    composition_time,
+                    mod_ex_nano(frame_info.timestamp.dts()),
+                );
+                let len = ex_header.encoded_len()?;
+                (VideoTagHeader::Enhanced(ex_header), len)
+            };
+
             let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
                 tag_type: FLVTagType::Video,
-                data_size: legacy_header
-                    .encoded_len()
+                data_size: header_len
                     .checked_add(bytes.len())
                     .and_then(|v| v.to_u32())
                     .unwrap(),
@@ -174,9 +223,7 @@ pub fn media_frame_to_flv_tag(
                 body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
                     filter: None,
                     body: flv_formats::tag::flv_tag_body::FLVTagBody::Video {
-                        header: flv_formats::tag::video_tag_header::VideoTagHeader::Legacy(
-                            legacy_header,
-                        ),
+                        header: video_header,
                         body: bytes,
                     },
                 },
@@ -194,15 +241,10 @@ pub fn media_frame_to_flv_tag(
             );
             let span = debug_span!("video_config", ?frame_info);
             let _enter = span.enter();
-            let legacy_header: LegacyVideoTagHeader = (&frame_info).try_into()?;
             match config.as_ref() {
-                VideoConfig::H264(H264VideoConfig {
-                    sps: _,
-                    pps: _,
-                    sps_ext: _,
-                    avc_decoder_configuration_record,
-                }) => {
-                    if let Some(record) = avc_decoder_configuration_record {
+                VideoConfig::H264(h264_cfg) => {
+                    let legacy_header: LegacyVideoTagHeader = (&frame_info).try_into()?;
+                    if let Some(record) = &h264_cfg.avc_decoder_configuration_record {
                         let bytes = record.encode_to_bytes()?;
                         let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
                             tag_type: FLVTagType::Video,
@@ -221,10 +263,7 @@ pub fn media_frame_to_flv_tag(
                                 flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
                                     filter: None,
                                     body: flv_formats::tag::flv_tag_body::FLVTagBody::Video {
-                                        header:
-                                            flv_formats::tag::video_tag_header::VideoTagHeader::Legacy(
-                                                legacy_header,
-                                            ),
+                                        header: VideoTagHeader::Legacy(legacy_header),
                                         body: bytes,
                                     },
                                 },
@@ -235,6 +274,132 @@ pub fn media_frame_to_flv_tag(
                                 .to_string(),
                         ))
                     }
+                }
+                VideoConfig::Hevc(hevc_cfg) => {
+                    let hvcc = hevc_cfg.to_or_get_hvcc().ok_or_else(|| {
+                        FlvAdapterError::RemuxFailed(
+                            "missing hevc decoder configuration record for flv video config"
+                                .to_string(),
+                        )
+                    })?;
+                    let ex_header = ExVideoTagHeader::single_track(
+                        FrameTypeFLV::KeyFrame,
+                        VideoPacketType::SequenceStart,
+                        VideoFourCC::HEVC,
+                        None,
+                        mod_ex_nano(*timestamp_nano),
+                    );
+                    let hvcc_bytes = hvcc.encode_to_bytes()?;
+                    let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
+                        tag_type: FLVTagType::Video,
+                        data_size: ex_header
+                            .encoded_len()?
+                            .checked_add(hvcc_bytes.len())
+                            .and_then(|v| v.to_u32())
+                            .unwrap(),
+                        timestamp: flv_dts_ms,
+                        filter_enabled: false,
+                    };
+                    Ok(FLVTag {
+                        tag_header,
+                        body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
+                            filter: None,
+                            body: flv_formats::tag::flv_tag_body::FLVTagBody::Video {
+                                header: VideoTagHeader::Enhanced(ex_header),
+                                body: hvcc_bytes,
+                            },
+                        },
+                    })
+                }
+                VideoConfig::Av1(av1_cfg) => {
+                    let ex_header = ExVideoTagHeader::single_track(
+                        FrameTypeFLV::KeyFrame,
+                        VideoPacketType::SequenceStart,
+                        VideoFourCC::AV1,
+                        None,
+                        mod_ex_nano(*timestamp_nano),
+                    );
+                    let av1c_bytes = av1_cfg.av1c.encode_to_bytes()?;
+                    let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
+                        tag_type: FLVTagType::Video,
+                        data_size: ex_header
+                            .encoded_len()?
+                            .checked_add(av1c_bytes.len())
+                            .and_then(|v| v.to_u32())
+                            .unwrap(),
+                        timestamp: flv_dts_ms,
+                        filter_enabled: false,
+                    };
+                    Ok(FLVTag {
+                        tag_header,
+                        body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
+                            filter: None,
+                            body: flv_formats::tag::flv_tag_body::FLVTagBody::Video {
+                                header: VideoTagHeader::Enhanced(ex_header),
+                                body: av1c_bytes,
+                            },
+                        },
+                    })
+                }
+                VideoConfig::Vp8(vp8_cfg) => {
+                    let ex_header = ExVideoTagHeader::single_track(
+                        FrameTypeFLV::KeyFrame,
+                        VideoPacketType::SequenceStart,
+                        VideoFourCC::VP8,
+                        None,
+                        mod_ex_nano(*timestamp_nano),
+                    );
+                    let vpcc_bytes = vp8_cfg.vpcc.into_full_box().encode_to_bytes()?;
+                    let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
+                        tag_type: FLVTagType::Video,
+                        data_size: ex_header
+                            .encoded_len()?
+                            .checked_add(vpcc_bytes.len())
+                            .and_then(|v| v.to_u32())
+                            .unwrap(),
+                        timestamp: flv_dts_ms,
+                        filter_enabled: false,
+                    };
+                    Ok(FLVTag {
+                        tag_header,
+                        body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
+                            filter: None,
+                            body: flv_formats::tag::flv_tag_body::FLVTagBody::Video {
+                                header: VideoTagHeader::Enhanced(ex_header),
+                                body: vpcc_bytes,
+                            },
+                        },
+                    })
+                }
+                VideoConfig::Vp9(vp9_cfg) => {
+                    let ex_header = ExVideoTagHeader::single_track(
+                        FrameTypeFLV::KeyFrame,
+                        VideoPacketType::SequenceStart,
+                        VideoFourCC::VP9,
+                        None,
+                        mod_ex_nano(*timestamp_nano),
+                    );
+                    let vpcc_bytes = vp9_cfg.vpcc.into_full_box().encode_to_bytes()?;
+                    let tag_header = flv_formats::tag::flv_tag_header::FLVTagHeader {
+                        tag_type: FLVTagType::Video,
+                        data_size: ex_header
+                            .encoded_len()?
+                            .checked_add(vpcc_bytes.len())
+                            .and_then(|v| v.to_u32())
+                            .unwrap(),
+                        timestamp: flv_dts_ms,
+                        filter_enabled: false,
+                    };
+                    Ok(FLVTag {
+                        tag_header,
+                        body_with_filter: flv_formats::tag::flv_tag_body::FLVTagBodyWithFilter {
+                            filter: None,
+                            body: flv_formats::tag::flv_tag_body::FLVTagBody::Video {
+                                header: VideoTagHeader::Enhanced(ex_header),
+                                body: vpcc_bytes,
+                            },
+                        },
+                    })
                 }
             }
         }
@@ -278,11 +443,10 @@ pub fn media_frame_to_flv_tag(
                     })
                 }
                 AudioConfig::Opus(opus) => {
-                    let sub_ms_nano = (*timestamp_nano % 1_000_000) as u32;
                     let ex_header = ExAudioTagHeader::single_track(
                         AudioPacketType::SequenceStart,
                         AudioFourCC::OPUS,
-                        (sub_ms_nano > 0).then_some(sub_ms_nano),
+                        mod_ex_nano(*timestamp_nano),
                     );
                     let head_bytes = opus.to_opus_head()?.encode_to_bytes()?;
                     Ok(FLVTag {
@@ -442,6 +606,22 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                             let config = AvcDecoderConfigurationRecord::decode_from_bytes(body)?;
                             VideoConfig::from(config)
                         }
+                        VideoCodecCommon::HEVC => {
+                            let config = HevcDecoderConfigurationRecord::decode_from_bytes(body)?;
+                            VideoConfig::from(config)
+                        }
+                        VideoCodecCommon::AV1 => {
+                            let config = Av1CodecConfigurationRecord::decode_from_bytes(body)?;
+                            VideoConfig::from(config)
+                        }
+                        VideoCodecCommon::VP8 => {
+                            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
+                            VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc))
+                        }
+                        VideoCodecCommon::VP9 => {
+                            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
+                            VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(vpcc))
+                        }
                         other => {
                             return Err(FlvAdapterError::RemuxFailed(format!(
                                 "unsupported video sequence start codec in flv: {:?}",
@@ -450,13 +630,17 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                         }
                     };
                     tracing::debug!("got video config: {:#?}", video_config);
+                    let ts_nano = tag
+                        .tag_header
+                        .timestamp
+                        .to_u64()
+                        .and_then(|v| v.checked_mul(1_000_000))
+                        .and_then(|v| {
+                            v.checked_add(u64::from(tag_header_info.timestamp_nano.unwrap_or(0)))
+                        })
+                        .unwrap();
                     Ok(MediaFrame::VideoConfig {
-                        timestamp_nano: tag
-                            .tag_header
-                            .timestamp
-                            .to_u64()
-                            .and_then(|v| v.checked_mul(1_000_000))
-                            .unwrap(),
+                        timestamp_nano: ts_nano,
                         config: Box::new(video_config),
                         layer_id: None,
                     })
@@ -465,10 +649,12 @@ pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterRe
                     "mpeg2ts sequence start in flv is not supported".to_string(),
                 )),
                 _ => {
-                    let nalus = codec_common::video::reader::parse_to_nal_units(
-                        &body,
+                    let nalus = codec_common::video::reader::parse_nal_units_zero_copy(
+                        body,
                         tag_header_info.codec_id,
-                        Some(nalu_size_length),
+                        NaluPackaging::LengthPrefixed {
+                            len_bytes: nalu_size_length,
+                        },
                     )
                     .map_err(|err| {
                         FlvAdapterError::RemuxFailed(format!(
@@ -604,5 +790,346 @@ mod tests {
         assert_eq!(frame_info.format.channels, ChannelLayout::Stereo);
         assert_eq!(frame_info.timestamp_nano, 22_500_000);
         assert_eq!(&payload[..], &[0xFC, 0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn test_enhanced_flv_vp8_sequence_header_and_coded_frame_wire_roundtrip() {
+        let mut vpcc = VpCodecConfigurationRecord::vp8_default();
+        vpcc.video_full_range_flag = true;
+        let cfg_frame = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc))),
+            layer_id: None,
+        };
+        let flv_cfg_tag = media_frame_to_flv_tag(&cfg_frame, 4).unwrap();
+        let cfg_wire = flv_cfg_tag.encode_to_bytes().unwrap();
+        assert_eq!(
+            cfg_wire.len(),
+            11 + flv_cfg_tag.tag_header.data_size as usize
+        );
+
+        let parsed_cfg_tag = FLVTag::decode_from_bytes(cfg_wire).unwrap();
+        let MediaFrame::VideoConfig { config, .. } =
+            flv_tag_to_media_frame(parsed_cfg_tag, 4).unwrap()
+        else {
+            panic!("expected VideoConfig");
+        };
+        assert!(matches!(*config, VideoConfig::Vp8(ref c) if c.vpcc == vpcc));
+
+        // Keyframe 640x360 VP8 bitstream: tag (frame_type=0, ver=0, show=1, part0=2 -> 0x000050 LE = [0x50, 0x00, 0x00])
+        // + sync [0x9D, 0x01, 0x2A] + 640 LE [0x80, 0x02] + 360 LE [0x68, 0x01] + 2B part0
+        let raw_vp8_kf = Bytes::from_static(&[
+            0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01, 0x11, 0x22,
+        ]);
+        let video_frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(33_250_000),
+            ),
+            payload: codec_common::video::VideoFrameUnit::Vp8 {
+                frame: raw_vp8_kf.clone(),
+            },
+        };
+        let flv_vid_tag = media_frame_to_flv_tag(&video_frame, 4).unwrap();
+        let vid_wire = flv_vid_tag.encode_to_bytes().unwrap();
+        assert_eq!(
+            vid_wire.len(),
+            11 + flv_vid_tag.tag_header.data_size as usize
+        );
+
+        let parsed_vid_tag = FLVTag::decode_from_bytes(vid_wire).unwrap();
+        let MediaFrame::Video {
+            frame_info,
+            payload,
+        } = flv_tag_to_media_frame(parsed_vid_tag, 4).unwrap()
+        else {
+            panic!("expected Video frame");
+        };
+        assert_eq!(frame_info.codec_id, VideoCodecCommon::VP8);
+        assert_eq!(frame_info.frame_type, FrameType::KeyFrame);
+        assert_eq!(frame_info.timestamp.pts(), 33_250_000);
+        assert!(matches!(
+            payload,
+            codec_common::video::VideoFrameUnit::Vp8 { ref frame } if frame == &raw_vp8_kf
+        ));
+    }
+
+    #[test]
+    fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
+        use std::num::NonZeroU32;
+
+        use codec_vp9::header::{
+            Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
+            Vp9IntraFrameInfo, Vp9Profile,
+        };
+
+        let kf_hdr = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: codec_vp8::vpcc::VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Bt709,
+                        color_range: Vp9ColorRange::StudioSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(1280).unwrap(),
+                    height: NonZeroU32::new(720).unwrap(),
+                    render_width: NonZeroU32::new(1280).unwrap(),
+                    render_height: NonZeroU32::new(720).unwrap(),
+                },
+            },
+        };
+        let vp9_cfg = Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap());
+        let expected_vpcc = vp9_cfg.vpcc;
+        let cfg_frame = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp9(vp9_cfg)),
+            layer_id: None,
+        };
+        let flv_cfg = media_frame_to_flv_tag(&cfg_frame, 4).unwrap();
+        let cfg_wire = flv_cfg.encode_to_bytes().unwrap();
+        let parsed_cfg = FLVTag::decode_from_bytes(cfg_wire).unwrap();
+        let MediaFrame::VideoConfig { config, .. } = flv_tag_to_media_frame(parsed_cfg, 4).unwrap()
+        else {
+            panic!("expected VP9 VideoConfig");
+        };
+        assert!(matches!(*config, VideoConfig::Vp9(ref c) if c.vpcc == expected_vpcc));
+
+        let raw_vp9_kf = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x33, 0x44]).unwrap());
+        let vid_frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP9,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(40_000_000),
+            ),
+            payload: codec_common::video::VideoFrameUnit::Vp9 {
+                frame: raw_vp9_kf.clone(),
+            },
+        };
+        let flv_vid = media_frame_to_flv_tag(&vid_frame, 4).unwrap();
+        let vid_wire = flv_vid.encode_to_bytes().unwrap();
+        let parsed_vid = FLVTag::decode_from_bytes(vid_wire).unwrap();
+        let MediaFrame::Video {
+            frame_info,
+            payload,
+        } = flv_tag_to_media_frame(parsed_vid, 4).unwrap()
+        else {
+            panic!("expected VP9 Video");
+        };
+        assert_eq!(frame_info.codec_id, VideoCodecCommon::VP9);
+        assert_eq!(frame_info.frame_type, FrameType::KeyFrame);
+        assert!(matches!(
+            payload,
+            codec_common::video::VideoFrameUnit::Vp9 { ref frame } if frame == &raw_vp9_kf
+        ));
+    }
+
+    #[test]
+    fn test_enhanced_flv_hevc_sequence_header_and_coded_frame_wire_roundtrip() {
+        use std::num::NonZeroU32;
+
+        use codec_common::video::{HevcVideoConfig, VideoFrameUnit};
+        use codec_hevc::{
+            nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
+            params::{HevcPps, HevcSps, HevcVps},
+            ptl::HevcProfileTierLevel,
+        };
+
+        let vps = HevcVps::default();
+        let sps = HevcSps::minimal_main(
+            NonZeroU32::new(1920).unwrap(),
+            NonZeroU32::new(1080).unwrap(),
+            HevcProfileTierLevel::default(),
+        );
+        let pps = HevcPps::default();
+        let cfg_frame = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(HevcVideoConfig {
+                vps: Some(vps),
+                sps: Some(sps),
+                pps: Some(pps),
+                hvcc: None,
+            })),
+            layer_id: None,
+        };
+        let flv_cfg = media_frame_to_flv_tag(&cfg_frame, 4).unwrap();
+        let cfg_wire = flv_cfg.encode_to_bytes().unwrap();
+        let parsed_cfg = FLVTag::decode_from_bytes(cfg_wire).unwrap();
+        let MediaFrame::VideoConfig { config, .. } = flv_tag_to_media_frame(parsed_cfg, 4).unwrap()
+        else {
+            panic!("expected HEVC VideoConfig");
+        };
+        assert_eq!(config.dimensions(), Some((1920, 1080)));
+        assert_eq!(config.nalu_length_size(), Some(4));
+
+        // 1. CodedFramesX (CTS == 0) + IDR_W_RADL
+        let idr_nalu = HevcNalUnit::new(
+            HevcNaluHeader::new(HevcNaluType::IdrWRadl),
+            Bytes::from_static(&[0xAA, 0xBB, 0xCC]),
+        );
+        let kf_frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::HEVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(33_000_000),
+            ),
+            payload: VideoFrameUnit::Hevc {
+                nal_units: vec![idr_nalu.clone()],
+            },
+        };
+        let kf_wire = media_frame_to_flv_tag(&kf_frame, 4)
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let MediaFrame::Video {
+            frame_info: kf_info,
+            payload: kf_payload,
+        } = flv_tag_to_media_frame(FLVTag::decode_from_bytes(kf_wire).unwrap(), 4).unwrap()
+        else {
+            panic!("expected HEVC KeyFrame");
+        };
+        assert_eq!(kf_info.codec_id, VideoCodecCommon::HEVC);
+        assert_eq!(kf_info.frame_type, FrameType::KeyFrame);
+        assert_eq!(kf_info.timestamp.dts_ms(), 33);
+        assert_eq!(kf_info.timestamp.pts_ms(), 33);
+        assert!(
+            matches!(kf_payload, VideoFrameUnit::Hevc { ref nal_units } if nal_units == &[idr_nalu])
+        );
+
+        // 2. CodedFrames (CTS == 66ms B-frame offset)
+        let trail_nalu = HevcNalUnit::new(
+            HevcNaluHeader::new(HevcNaluType::TrailR),
+            Bytes::from_static(&[0x11, 0x22]),
+        );
+        let mut ts_b = MediaFrameTimestamp::with_timestamp_ms(66);
+        ts_b.apply_offset_ms(66); // DTS = 66ms, PTS = 132ms (CTS = 66ms)
+        let b_frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(VideoCodecCommon::HEVC, FrameType::CodedFrames, ts_b),
+            payload: VideoFrameUnit::Hevc {
+                nal_units: vec![trail_nalu.clone()],
+            },
+        };
+        let b_wire = media_frame_to_flv_tag(&b_frame, 4)
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let MediaFrame::Video {
+            frame_info: b_info,
+            payload: b_payload,
+        } = flv_tag_to_media_frame(FLVTag::decode_from_bytes(b_wire).unwrap(), 4).unwrap()
+        else {
+            panic!("expected HEVC B-frame");
+        };
+        assert_eq!(b_info.timestamp.dts_ms(), 66);
+        assert_eq!(b_info.timestamp.pts_ms(), 132);
+        assert!(
+            matches!(b_payload, VideoFrameUnit::Hevc { ref nal_units } if nal_units == &[trail_nalu])
+        );
+    }
+
+    #[test]
+    fn test_enhanced_flv_av1_sequence_header_and_coded_frame_wire_roundtrip() {
+        use std::num::NonZeroU32;
+
+        use codec_av1::{
+            obu::{Av1Obu, Av1ObuType, encode_av1_obus},
+            seq::{Av1ColorConfig, Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
+        };
+        use codec_common::video::{Av1VideoConfig, VideoFrameUnit};
+
+        let seq = Av1SequenceHeader {
+            seq_profile: Av1Profile::Main,
+            still_picture: false,
+            reduced_still_picture_header: false,
+            seq_level_idx_0: Av1Level::LEVEL_4_0,
+            seq_tier_0: Av1Tier::Main,
+            initial_display_delay_minus_1_0: None,
+            max_frame_width: NonZeroU32::new(1920).unwrap(),
+            max_frame_height: NonZeroU32::new(1080).unwrap(),
+            color_config: Av1ColorConfig::default(),
+            film_grain_params_present: false,
+        };
+        let av1_cfg = Av1VideoConfig::from_sequence_header(&seq, None);
+        let cfg_wire = media_frame_to_flv_tag(
+            &MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(av1_cfg)),
+                layer_id: None,
+            },
+            4,
+        )
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+        let MediaFrame::VideoConfig { config, .. } =
+            flv_tag_to_media_frame(FLVTag::decode_from_bytes(cfg_wire).unwrap(), 4).unwrap()
+        else {
+            panic!("expected AV1 VideoConfig");
+        };
+        assert_eq!(config.dimensions(), Some((1920, 1080)));
+        assert_eq!(config.nalu_length_size(), None);
+
+        let kf_obus = encode_av1_obus(&[
+            seq.to_obu().unwrap(),
+            Av1Obu::new(Av1ObuType::Frame, Bytes::from_static(&[0x00, 0xDE, 0xAD])),
+        ]);
+        let kf_wire = media_frame_to_flv_tag(
+            &MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV1,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(41_500_000),
+                ),
+                payload: VideoFrameUnit::Av1 {
+                    frame: kf_obus.clone(),
+                },
+            },
+            4,
+        )
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+        let MediaFrame::Video {
+            frame_info,
+            payload,
+        } = flv_tag_to_media_frame(FLVTag::decode_from_bytes(kf_wire).unwrap(), 4).unwrap()
+        else {
+            panic!("expected AV1 Video");
+        };
+        assert_eq!(frame_info.codec_id, VideoCodecCommon::AV1);
+        assert_eq!(frame_info.frame_type, FrameType::KeyFrame);
+        assert_eq!(frame_info.timestamp.pts(), 41_500_000);
+        assert!(matches!(payload, VideoFrameUnit::Av1 { ref frame } if frame == &kf_obus));
+    }
+
+    #[test]
+    fn test_enhanced_flv_without_mod_ex_writes_direct_fourcc_header_for_mpegts_js() {
+        // Sub-millisecond timestamp (22.5ms) with emit_mod_ex = false MUST omit ModEx (PacketType 7)
+        // so browser HTTP-FLV demuxers (mpegts.js 1.8.0) see FourCC directly at tag body bytes [1..5].
+        let opus_frame = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                22_500_000,
+            ),
+            payload: Bytes::from_static(&[0xFC, 0xAA, 0xBB]),
+        };
+        let no_modex_wire = media_frame_to_flv_tag_with_options(&opus_frame, 4, false)
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        // 11-byte FLVTagHeader, then body[0] = 0x91 (SoundFormat=9 ExHeader, PacketType=1 CodedFrames),
+        // body[1..5] = b"Opus", body[5..] = payload
+        assert_eq!(no_modex_wire[11], 0x91);
+        assert_eq!(&no_modex_wire[12..16], b"Opus");
+        assert_eq!(&no_modex_wire[16..], &[0xFC, 0xAA, 0xBB]);
     }
 }

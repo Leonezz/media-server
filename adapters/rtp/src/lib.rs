@@ -1,12 +1,17 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
-    video::{H264VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    video::{
+        Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+        Vp8VideoConfig, Vp9VideoConfig,
+    },
 };
 use rtp_formats::packet::{
     packetizer::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpPacketizerVideoItem,
-        RtpTrivialPacketizerAACItem, RtpTrivialPacketizerH264Item, RtpTrivialPacketizerOpusItem,
+        RtpTrivialPacketizerAACItem, RtpTrivialPacketizerAv1Item, RtpTrivialPacketizerH264Item,
+        RtpTrivialPacketizerHevcItem, RtpTrivialPacketizerOpusItem, RtpTrivialPacketizerVp8Item,
+        RtpTrivialPacketizerVp9Item,
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
@@ -21,6 +26,24 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
         } => match payload {
             VideoFrameUnit::H264 { nal_units } => Some(RtpPacketizerItem::Video(
                 RtpPacketizerVideoItem::H264(RtpTrivialPacketizerH264Item { nalus: nal_units }),
+            )),
+            VideoFrameUnit::Hevc { nal_units } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem { nalus: nal_units }),
+            )),
+            VideoFrameUnit::Av1 { frame } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Av1(RtpTrivialPacketizerAv1Item {
+                    frames: vec![frame],
+                }),
+            )),
+            VideoFrameUnit::Vp8 { frame } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Vp8(RtpTrivialPacketizerVp8Item {
+                    frames: vec![frame],
+                }),
+            )),
+            VideoFrameUnit::Vp9 { frame } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Vp9(RtpTrivialPacketizerVp9Item {
+                    frames: vec![frame],
+                }),
             )),
         },
         MediaFrame::Audio {
@@ -44,22 +67,60 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
             config,
             ..
         } => match *config {
-            VideoConfig::H264(H264VideoConfig {
-                sps,
-                pps,
-                sps_ext: _,
-                avc_decoder_configuration_record: _,
-            }) => {
+            VideoConfig::H264(h264_cfg) => {
                 let mut nal_units = Vec::new();
-                if let Some(sps) = sps {
+                if let Some(sps) = h264_cfg.sps {
                     nal_units.push((&sps).into());
                 }
-                if let Some(pps) = pps {
+                if let Some(pps) = h264_cfg.pps {
                     nal_units.push((&pps).into());
                 }
                 Some(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
                     RtpTrivialPacketizerH264Item { nalus: nal_units },
                 )))
+            }
+            VideoConfig::Hevc(hevc_cfg) => {
+                let mut nal_units = Vec::new();
+                if let Some(hvcc) = hevc_cfg.to_or_get_hvcc() {
+                    if let Some(vps) =
+                        hvcc.first_nalu_of_type(codec_hevc::nalu::HevcNaluType::VpsNut)
+                    {
+                        nal_units.push(vps);
+                    }
+                    if let Some(sps) =
+                        hvcc.first_nalu_of_type(codec_hevc::nalu::HevcNaluType::SpsNut)
+                    {
+                        nal_units.push(sps);
+                    }
+                    if let Some(pps) =
+                        hvcc.first_nalu_of_type(codec_hevc::nalu::HevcNaluType::PpsNut)
+                    {
+                        nal_units.push(pps);
+                    }
+                }
+                (!nal_units.is_empty()).then_some(RtpPacketizerItem::Video(
+                    RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem { nalus: nal_units }),
+                ))
+            }
+            VideoConfig::Av1(av1_cfg) => {
+                let config_obus = if !av1_cfg.av1c.config_obus.is_empty() {
+                    Some(av1_cfg.av1c.config_obus)
+                } else {
+                    av1_cfg
+                        .sequence_header
+                        .as_ref()
+                        .and_then(|s| codec_av1::obu::Av1Obu::try_from(s).ok())
+                        .map(|o| codec_av1::obu::encode_av1_obus(&[o]))
+                };
+                config_obus.map(|obus| {
+                    RtpPacketizerItem::Video(RtpPacketizerVideoItem::Av1(
+                        RtpTrivialPacketizerAv1Item { frames: vec![obus] },
+                    ))
+                })
+            }
+            VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => {
+                // VP8 & VP9 carry sequence dimensions in-band inside keyframe headers.
+                None
             }
         },
         MediaFrame::AudioConfig {
@@ -142,16 +203,76 @@ pub fn rtp_buffer_item_to_media_frame(
                     payload: VideoFrameUnit::H264 { nal_units },
                 }
             }
+            RtpBufferVideoItem::Hevc(hevc) => {
+                let is_irap = hevc.is_irap;
+                let mut nal_units = Vec::with_capacity(hevc.nal_units.len() + 3);
+                if is_irap {
+                    if let Some(vps) = hevc.vps {
+                        nal_units.push(vps);
+                    }
+                    if let Some(sps) = hevc.sps {
+                        nal_units.push(sps);
+                    }
+                    if let Some(pps) = hevc.pps {
+                        nal_units.push(pps);
+                    }
+                }
+                nal_units.extend(hevc.nal_units);
+                MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::HEVC,
+                        if is_irap {
+                            FrameType::KeyFrame
+                        } else {
+                            FrameType::CodedFrames
+                        },
+                        MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                    ),
+                    payload: VideoFrameUnit::Hevc { nal_units },
+                }
+            }
+            RtpBufferVideoItem::Av1(av1) => MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV1,
+                    if av1.is_keyframe {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                ),
+                payload: VideoFrameUnit::Av1 { frame: av1.frame },
+            },
+            RtpBufferVideoItem::Vp8(vp8) => MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    if vp8.is_keyframe {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                ),
+                payload: VideoFrameUnit::Vp8 { frame: vp8.frame },
+            },
+            RtpBufferVideoItem::Vp9(vp9) => MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP9,
+                    if vp9.is_keyframe {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                ),
+                payload: VideoFrameUnit::Vp9 { frame: vp9.frame },
+            },
         },
     }
 }
 
 /// Extract an H.264 `MediaFrame::VideoConfig` from an in-band `RtpBufferItem` that carries
-/// both SPS and PPS NAL units (e.g., WebRTC WHIP or RTSP streams without `sprop-parameter-sets`,
-/// or mid-stream resolution changes).
-///
-/// Returns `(sps_raw_bytes, pps_raw_bytes, MediaFrame::VideoConfig)` so callers can deduplicate
-/// and only emit to `StreamCenter` on the first keyframe or when SPS/PPS actually change.
+/// both SPS and PPS NAL units.
 pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u8>, MediaFrame)> {
     let RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) = item else {
         return None;
@@ -179,4 +300,100 @@ pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u
         layer_id: None,
     };
     Some((sps_bytes, pps_bytes, config_frame))
+}
+
+/// Unified codec-agnostic in-band `MediaFrame::VideoConfig` extractor for RTP ingest
+/// (WebRTC WHIP and RTSP `ANNOUNCE`).
+///
+/// Returns `(dedup_signature_bytes, MediaFrame::VideoConfig)` whenever an incoming keyframe or
+/// parameter-set unit carries sequence configuration (H.264 SPS+PPS, VP8 keyframe dimensions, etc.).
+pub fn extract_inband_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, MediaFrame)> {
+    match item {
+        RtpBufferItem::Video(RtpBufferVideoItem::H264(_)) => {
+            let (sps_bytes, pps_bytes, cfg_frame) = extract_h264_video_config(item)?;
+            let mut sig = Vec::with_capacity(4 + sps_bytes.len() + pps_bytes.len());
+            sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
+            sig.extend_from_slice(&sps_bytes);
+            sig.extend_from_slice(&pps_bytes);
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Hevc(hevc)) => {
+            let (Some(sps_nalu), Some(pps_nalu)) = (&hevc.sps, &hevc.pps) else {
+                return None;
+            };
+            let sps = codec_hevc::params::HevcSps::try_from(sps_nalu).ok()?;
+            let sps_bytes = sps_nalu.encode_to_bytes().ok()?;
+            let pps_bytes = pps_nalu.encode_to_bytes().ok()?;
+            let vps_bytes = hevc.vps.as_ref().and_then(|v| v.encode_to_bytes().ok());
+            let mut sig = Vec::with_capacity(12 + sps_bytes.len() + pps_bytes.len());
+            if let Some(ref vb) = vps_bytes {
+                sig.extend_from_slice(&(vb.len() as u32).to_be_bytes());
+                sig.extend_from_slice(vb);
+            }
+            sig.extend_from_slice(&(sps_bytes.len() as u32).to_be_bytes());
+            sig.extend_from_slice(&sps_bytes);
+            sig.extend_from_slice(&pps_bytes);
+
+            let hvcc = codec_hevc::hvcc::HevcDecoderConfigurationRecord::from_parameter_sets(
+                vps_bytes.into_iter().collect(),
+                vec![sps_bytes],
+                vec![pps_bytes],
+                &sps,
+            );
+            let cfg_frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(hvcc)),
+                layer_id: None,
+            };
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Av1(av1)) => {
+            let seq = av1.sequence_header.as_ref()?;
+            let raw_seq_obus = av1
+                .sequence_header_obu
+                .as_ref()
+                .map(|o| codec_av1::obu::encode_av1_obus(std::slice::from_ref(o)));
+            let cfg = Av1VideoConfig::from_sequence_header(seq, raw_seq_obus);
+            let sig = cfg.av1c.encode_to_vec().ok()?;
+            let cfg_frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(cfg)),
+                layer_id: None,
+            };
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Vp8(vp8)) => {
+            let kf = vp8.keyframe_header.as_ref()?;
+            let cfg = Vp8VideoConfig::from_keyframe_header(kf);
+            let mut sig = Vec::with_capacity(16);
+            sig.extend_from_slice(&cfg.width.unwrap_or(0).to_be_bytes());
+            sig.extend_from_slice(&cfg.height.unwrap_or(0).to_be_bytes());
+            if let Ok(vpcc_bytes) = cfg.vpcc.encode_to_vec() {
+                sig.extend_from_slice(&vpcc_bytes);
+            }
+            let cfg_frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(cfg)),
+                layer_id: None,
+            };
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Vp9(vp9)) => {
+            let info = vp9.intra_info.as_ref()?;
+            let cfg = Vp9VideoConfig::from_intra_info(vp9.profile, info);
+            let mut sig = Vec::with_capacity(16);
+            sig.extend_from_slice(&cfg.width.unwrap_or(0).to_be_bytes());
+            sig.extend_from_slice(&cfg.height.unwrap_or(0).to_be_bytes());
+            if let Ok(vpcc_bytes) = cfg.vpcc.encode_to_vec() {
+                sig.extend_from_slice(&vpcc_bytes);
+            }
+            let cfg_frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp9(cfg)),
+                layer_id: None,
+            };
+            Some((sig, cfg_frame))
+        }
+        RtpBufferItem::Audio(_) => None,
+    }
 }

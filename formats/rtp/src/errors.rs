@@ -60,6 +60,30 @@ pub enum RtpError {
     OpusPacketizationFailed(String),
     #[error("invalid opus sdp fmtp parameters: {0}")]
     OpusFmtpError(String),
+    #[error("vp8 rtp descriptor/sequence error: {0}")]
+    Vp8SequenceFailed(String),
+    #[error("vp8 packetization failed: {0}")]
+    Vp8PacketizationFailed(String),
+    #[error("invalid vp8 sdp fmtp parameters: {0}")]
+    Vp8FmtpError(String),
+    #[error("vp9 rtp descriptor/sequence error: {0}")]
+    Vp9SequenceFailed(String),
+    #[error("vp9 packetization failed: {0}")]
+    Vp9PacketizationFailed(String),
+    #[error("invalid vp9 sdp fmtp parameters: {0}")]
+    Vp9FmtpError(String),
+    #[error("hevc rtp sequence error: {0}")]
+    HevcSequenceFailed(String),
+    #[error("hevc packetization failed: {0}")]
+    HevcPacketizationFailed(String),
+    #[error("invalid hevc sdp fmtp parameters: {0}")]
+    HevcFmtpError(String),
+    #[error("av1 rtp sequence error: {0}")]
+    Av1SequenceFailed(String),
+    #[error("av1 packetization failed: {0}")]
+    Av1PacketizationFailed(String),
+    #[error("invalid av1 sdp fmtp parameters: {0}")]
+    Av1FmtpError(String),
 }
 
 pub type RtpResult<T> = Result<T, RtpError>;

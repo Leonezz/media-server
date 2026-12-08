@@ -85,9 +85,11 @@ export function WebRtcSessionInspector({
             {s.signaling.dtls_setup ? ` · setup:${s.signaling.dtls_setup}` : ''}
           </div>
           <div className="text-[11px] text-zinc-400">
-            V: mid={s.signaling.video_mid ?? '-'} PT={s.signaling.video_pt ?? '-'}
-            {s.signaling.video_rtx_pt !== undefined ? `+RTX(${s.signaling.video_rtx_pt})` : ''} · A:
-            mid={s.signaling.audio_mid ?? '-'} PT={s.signaling.audio_pt ?? '-'}
+            V: {s.signaling.video_codec ? `${s.signaling.video_codec} ` : ''}mid=
+            {s.signaling.video_mid ?? '-'} PT={s.signaling.video_pt ?? '-'}
+            {s.signaling.video_rtx_pt !== undefined ? `+RTX(${s.signaling.video_rtx_pt})` : ''} · A:{' '}
+            {s.signaling.audio_codec ? `${s.signaling.audio_codec} ` : ''}mid=
+            {s.signaling.audio_mid ?? '-'} PT={s.signaling.audio_pt ?? '-'}
           </div>
           {(s.signaling.video_msid || s.signaling.audio_msid) && (
             <div
@@ -319,7 +321,7 @@ export function WebRtcSessionInspector({
               TWCC 收包 / 反馈:{' '}
               <b className="text-zinc-200">{(s.media.twcc_pkts_rx ?? 0).toLocaleString()}</b> /{' '}
               <b className="text-emerald-300">{(s.media.twcc_feedback_tx ?? 0).toLocaleString()}</b>{' '}
-              · 带内 SPS/PPS 更新: {s.media.sps_pps_updates}
+              · 带内配置帧更新: {s.media.sps_pps_updates}
             </span>
           </div>
           {s.media.simulcast_layers && s.media.simulcast_layers.length > 0 && (

@@ -192,3 +192,86 @@ pub struct ExVideoTagHeader {
     pub video_command: Option<VideoCommand>,
     pub tracks: HashMap<u8, VideoTrackInfo>,
 }
+
+impl ExVideoTagHeader {
+    /// Bit 7 set (`0b1000_0000`) marks an Enhanced RTMP/FLV `ExVideoTagHeader`.
+    pub const IS_EX_HEADER_BIT: u8 = 0b1000_0000;
+
+    /// Construct a single-track Enhanced FLV video header (`track_id = 0`) with optional `ModEx`
+    /// sub-millisecond `timestamp_nano` offset and optional `composition_time` (for AVC/HEVC `CodedFrames`).
+    pub fn single_track(
+        frame_type: FrameTypeFLV,
+        packet_type: VideoPacketType,
+        codec: VideoFourCC,
+        composition_time: Option<u32>,
+        timestamp_nano: Option<u32>,
+    ) -> Self {
+        let mut tracks = HashMap::with_capacity(1);
+        tracks.insert(
+            0,
+            VideoTrackInfo {
+                codec,
+                composition_time,
+            },
+        );
+        Self {
+            packet_type,
+            frame_type,
+            packet_mod_ex: VideoModEx { timestamp_nano },
+            track_type: None,
+            video_command: None,
+            tracks,
+        }
+    }
+
+    pub fn encoded_len(&self) -> Result<usize, FLVError> {
+        // 1-byte header (+ 5-byte ModEx u8_size_minus_1 + u24_be_nano + u8_tail)
+        let mut len = 1usize;
+        if self.packet_mod_ex.timestamp_nano.is_some() {
+            len += 5;
+        }
+        if self.packet_type != VideoPacketType::Metadata
+            && self.frame_type == FrameTypeFLV::CommandFrame
+        {
+            if self.video_command.is_none() {
+                return Err(FLVError::InconsistentHeader(
+                    "ExVideoTagHeader CommandFrame requires video_command".to_owned(),
+                ));
+            }
+            return Ok(len + 1);
+        }
+
+        let track = match self.track_type {
+            None => {
+                len += 4; // 4-byte VideoFourCC
+                self.tracks.get(&0).ok_or_else(|| {
+                    FLVError::InconsistentHeader(
+                        "ExVideoTagHeader single-track mode requires track_id 0".to_owned(),
+                    )
+                })?
+            }
+            Some(AvMultiTrackType::OneTrack) => {
+                if self.tracks.len() != 1 {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExVideoTagHeader OneTrack mode requires exactly 1 track".to_owned(),
+                    ));
+                }
+                len += 1 + 4 + 1; // multitrack byte + 4-byte FourCC + 1-byte track_id
+                self.tracks.values().next().unwrap()
+            }
+            Some(other) => {
+                return Err(FLVError::InconsistentHeader(format!(
+                    "ExVideoTagHeader multi-track mode {:?} requires per-track payload framing",
+                    other
+                )));
+            }
+        };
+
+        if self.packet_type == VideoPacketType::CodedFrames
+            && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
+        {
+            len += 3; // 24-bit composition time offset
+        }
+        Ok(len)
+    }
+}

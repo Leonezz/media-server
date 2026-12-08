@@ -105,6 +105,7 @@ impl WebRtcSessionNode {
                 .map(|v| v.simulcast_layers.iter().map(|l| l.rid.clone()).collect())
                 .unwrap_or_default(),
             video_mid: negotiated.video.as_ref().map(|v| v.mid.clone()),
+            video_codec: negotiated.video.as_ref().map(|v| v.codec_name.clone()),
             video_pt: negotiated.video.as_ref().map(|v| v.payload_type),
             video_ssrc: negotiated.video.as_ref().map(|v| v.ssrc),
             video_rtx_pt: negotiated
@@ -120,6 +121,7 @@ impl WebRtcSessionNode {
             video_msid: negotiated.video.as_ref().and_then(|v| v.msid_summary()),
             video_fmtp: negotiated.video.as_ref().and_then(|v| v.fmtp.clone()),
             audio_mid: negotiated.audio.as_ref().map(|a| a.mid.clone()),
+            audio_codec: negotiated.audio.as_ref().map(|a| a.codec_name.clone()),
             audio_pt: negotiated.audio.as_ref().map(|a| a.payload_type),
             audio_ssrc: negotiated.audio.as_ref().map(|a| a.ssrc),
             audio_msid: negotiated.audio.as_ref().and_then(|a| a.msid_summary()),

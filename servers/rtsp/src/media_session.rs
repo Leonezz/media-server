@@ -8,10 +8,12 @@ use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use rtp_formats::{
     codec::{
+        av1::{RtpAv1Fmtp, RtpAv1Packetizer, RtpAv1Sequencer},
         h264::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::rfc6184::RtpH264Fmtp,
         },
+        hevc::{RtpHevcFmtp, RtpHevcPacketizer, RtpHevcSequencer},
         mpeg4_generic::{
             packet::{
                 packetizer::RtpMpeg4GenericPacketPacketizer, sequencer::RtpMpeg4GenericSequencer,
@@ -19,6 +21,8 @@ use rtp_formats::{
             parameters::rfc3640::RtpMpeg4Fmtp,
         },
         opus::{RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
+        vp8::{RtpVp8Fmtp, RtpVp8Packetizer, RtpVp8Sequencer},
+        vp9::{RtpVp9Fmtp, RtpVp9Packetizer, RtpVp9Sequencer},
     },
     packet::{
         RtpTrivialPacket,
@@ -119,7 +123,7 @@ pub struct RtspMediaSession {
     session_handler: RuntimeHandler,
 
     first_rtp_packet_timestamp: Option<u32>,
-    last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    last_inband_config_sig: Option<Vec<u8>>,
     rtp_clockrate: u64,
     #[allow(dead_code)]
     ssrc: u32,
@@ -141,15 +145,13 @@ impl RtspMediaSession {
         media_frame_receiver: tokio::sync::mpsc::Receiver<MediaFrame>,
     ) -> RtspServerResult<Self> {
         let fmtp = media_sdp.get_fmtp();
-        if fmtp.is_none() {
-            tracing::error!("fmtp not found in media attributes");
-            return Err(RtspServerError::InvalidMediaDescription(
-                "fmtp not found in media description".to_string(),
-            ));
-        }
         let ssrc = random_u32();
-        let rtp_packetizer =
-            Self::create_rtp_packetizer(ssrc, &fmtp.unwrap(), rtpmap.encoding_name.clone())?;
+        let rtp_packetizer = Self::create_rtp_packetizer(
+            ssrc,
+            rtpmap.payload_type,
+            fmtp.as_ref(),
+            rtpmap.encoding_name.clone(),
+        )?;
         let (rtp_command_tx, rtp_command_rx) =
             tokio::sync::mpsc::channel::<RtpSessionCommand>(1000);
 
@@ -213,7 +215,7 @@ impl RtspMediaSession {
             },
 
             first_rtp_packet_timestamp: None,
-            last_sps_pps: None,
+            last_inband_config_sig: None,
             rtp_clockrate,
             ssrc,
             track_obs,
@@ -321,7 +323,7 @@ impl RtspMediaSession {
             },
 
             first_rtp_packet_timestamp: None,
-            last_sps_pps: None,
+            last_inband_config_sig: None,
             ssrc,
             track_obs,
         })
@@ -360,32 +362,72 @@ impl RtspMediaSession {
 
     fn create_rtp_packetizer(
         ssrc: u32,
-        fmtp: &FormatParameters,
+        payload_type: u8,
+        fmtp: Option<&FormatParameters>,
         encoding_name: String,
     ) -> RtspServerResult<Box<dyn RtpTrivialPacketPacketizer + Send>> {
         tracing::info!(
-            "got {} encoding, creating packetizer with fmtp: {}",
+            "got {} encoding, creating packetizer with fmtp: {:?}",
             encoding_name,
             fmtp
         );
         match encoding_name.to_lowercase().as_str() {
             "h264" => {
+                let fmtp = fmtp.ok_or_else(|| {
+                    RtspServerError::InvalidMediaDescription(
+                        "fmtp not found in H264 media description".to_owned(),
+                    )
+                })?;
                 let h264_fmtp: RtpH264Fmtp = fmtp.try_into()?;
-                let packetizer = RtpH264PacketPacketizer::new(
+                let mut packetizer = RtpH264PacketPacketizer::new(
                     1400,
                     h264_fmtp.packetization_mode.unwrap_or_default(),
                     ssrc,
                 );
+                let mut hdr = packetizer.rtp_header().clone();
+                hdr.payload_type = payload_type;
+                packetizer.set_rtp_header(hdr);
                 Ok(Box::new(packetizer))
             }
+            "h265" | "hevc" => {
+                if let Some(f) = fmtp {
+                    let _hevc_fmtp: RtpHevcFmtp = f.params.parse()?;
+                }
+                Ok(Box::new(RtpHevcPacketizer::new(1400, ssrc, payload_type)))
+            }
+            "av1" => {
+                if let Some(f) = fmtp {
+                    let _av1_fmtp: RtpAv1Fmtp = f.params.parse()?;
+                }
+                Ok(Box::new(RtpAv1Packetizer::new(1400, ssrc, payload_type)))
+            }
+            "vp8" => {
+                if let Some(f) = fmtp {
+                    let _vp8_fmtp: RtpVp8Fmtp = f.params.parse()?;
+                }
+                Ok(Box::new(RtpVp8Packetizer::new(1400, ssrc, payload_type)))
+            }
+            "vp9" => {
+                if let Some(f) = fmtp {
+                    let _vp9_fmtp: RtpVp9Fmtp = f.params.parse()?;
+                }
+                Ok(Box::new(RtpVp9Packetizer::new(1400, ssrc, payload_type)))
+            }
             "mpeg4-generic" => {
+                let fmtp = fmtp.ok_or_else(|| {
+                    RtspServerError::InvalidMediaDescription(
+                        "fmtp not found in mpeg4-generic media description".to_owned(),
+                    )
+                })?;
                 let aac_fmtp: RtpMpeg4Fmtp = fmtp.params.parse()?;
                 let packetizer = RtpMpeg4GenericPacketPacketizer::new(1400, aac_fmtp, ssrc);
                 Ok(Box::new(packetizer))
             }
             "opus" => {
-                let _opus_fmtp: RtpOpusFmtp = fmtp.params.parse()?;
-                let packetizer = RtpOpusPacketizer::with_ssrc_and_payload_type(ssrc, fmtp.fmt);
+                if let Some(f) = fmtp {
+                    let _opus_fmtp: RtpOpusFmtp = f.params.parse()?;
+                }
+                let packetizer = RtpOpusPacketizer::with_ssrc_and_payload_type(ssrc, payload_type);
                 Ok(Box::new(packetizer))
             }
             _ => {
@@ -434,6 +476,20 @@ impl RtspMediaSession {
                 );
                 Ok(Box::new(unpacker))
             }
+            "h265" | "hevc" => {
+                if matches!(media_type, SDPMediaType::Video) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpHevcFmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpHevcSequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got hevc format for non-video media: {}",
+                        media_type
+                    )))
+                }
+            }
             "mpeg4-generic" => {
                 if matches!(media_type, SDPMediaType::Audio) {
                     let params = if let Some(fmtp) = fmtp {
@@ -470,6 +526,48 @@ impl RtspMediaSession {
                 } else {
                     Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
                         "got opus format for non-audio media: {}",
+                        media_type
+                    )))
+                }
+            }
+            "vp8" => {
+                if matches!(media_type, SDPMediaType::Video) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpVp8Fmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpVp8Sequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got vp8 format for non-video media: {}",
+                        media_type
+                    )))
+                }
+            }
+            "vp9" => {
+                if matches!(media_type, SDPMediaType::Video) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpVp9Fmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpVp9Sequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got vp9 format for non-video media: {}",
+                        media_type
+                    )))
+                }
+            }
+            "av1" => {
+                if matches!(media_type, SDPMediaType::Video) {
+                    if let Some(fmtp) = fmtp {
+                        let _parsed: RtpAv1Fmtp = fmtp.params.parse()?;
+                    }
+                    let unpacker = RtpAv1Sequencer::new(1024, 1);
+                    Ok(Box::new(unpacker))
+                } else {
+                    Err(RtspServerError::InvalidParamForRtpUnpacker(format!(
+                        "got av1 format for non-video media: {}",
                         media_type
                     )))
                 }
@@ -638,7 +736,7 @@ impl RtspMediaSession {
                             rtp_unpacker,
                             media_frame_sender,
                             &mut self.first_rtp_packet_timestamp,
-                            &mut self.last_sps_pps,
+                            &mut self.last_inband_config_sig,
                             fmtp,
                             rtpmap,
                             self.rtp_clockrate,
@@ -712,7 +810,7 @@ impl RtspMediaSession {
         rtp_unpacker: &mut Box<dyn RtpBufferedSequencer + Send>,
         media_frame_sender: &mut tokio::sync::mpsc::Sender<MediaFrame>,
         first_rtp_timestamp: &mut Option<u32>,
-        last_sps_pps: &mut Option<(Vec<u8>, Vec<u8>)>,
+        last_inband_config_sig: &mut Option<Vec<u8>>,
         fmtp: &Option<FormatParameters>,
         rtpmap: &RtpMap,
         rtp_clockrate: u64,
@@ -780,6 +878,26 @@ impl RtspMediaSession {
                                     })?;
                                     tracing::info!("publish h264 video sequence header to stream center succeed");
                                 }
+                                "h265" | "hevc" => {
+                                    let hevc_fmtp: RtpHevcFmtp = fmtp.params.parse()?;
+                                    if let Some(hevc_cfg) = hevc_fmtp.to_video_config()? {
+                                        let hevc_sequence_header = MediaFrame::VideoConfig {
+                                            timestamp_nano: 0,
+                                            config: Box::new(hevc_cfg.into()),
+                                            layer_id: None,
+                                        };
+                                        media_frame_sender
+                                            .send(hevc_sequence_header)
+                                            .await
+                                            .map_err(|err| {
+                                                RtspServerError::IoError(io::Error::other(format!(
+                                                    "channel send hevc sequence header to stream center failed: {}",
+                                                    err
+                                                )))
+                                            })?;
+                                        tracing::info!("publish hevc video sequence header from sprop fmtp succeed");
+                                    }
+                                }
                                 "mpeg4-generic" => {
                                     let aac_fmtp: RtpMpeg4Fmtp = fmtp.params.parse()?;
                                     let config: AudioSpecificConfig = (&aac_fmtp).try_into()?;
@@ -797,22 +915,19 @@ impl RtspMediaSession {
                                     })?;
                                     tracing::info!("publish aac audio sequence header to stream center succeed");
                                 }
-                                _ => {
-                                    unimplemented!()
-                                }
+                                _ => {}
                             }
                         }
                     }
                     for packet in ready_packets {
-                        if let Some((sps_bytes, pps_bytes, config_frame)) =
-                            rtp_adapter::extract_h264_video_config(&packet)
+                        if let Some((sig, config_frame)) =
+                            rtp_adapter::extract_inband_video_config(&packet)
                         {
-                            let changed = last_sps_pps.as_ref().is_none_or(|(s, p)| {
-                                s.as_slice() != sps_bytes.as_slice()
-                                    || p.as_slice() != pps_bytes.as_slice()
-                            });
+                            let changed = last_inband_config_sig
+                                .as_ref()
+                                .is_none_or(|prev| prev.as_slice() != sig.as_slice());
                             if changed {
-                                *last_sps_pps = Some((sps_bytes, pps_bytes));
+                                *last_inband_config_sig = Some(sig);
                                 track_obs.on_inband_config_updated();
                                 let _ = media_frame_sender.send(config_frame).await;
                             }

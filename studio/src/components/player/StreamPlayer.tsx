@@ -23,12 +23,22 @@ export function StreamPlayer({
   const activePlayerRequest = useStudioStore((s) => s.activePlayerRequest);
   const openDrawer = useStudioStore((s) => s.openDrawer);
 
-  const isOpusAudio = useMemo(() => {
+  const activeVideoCodec = useMemo(() => {
     const st = streams.find(
       (x) => x.meta.key === `${app}/${stream}` && x.lifecycle.state === 'active',
     );
-    return st?.snapshot.audio_config?.codec?.toUpperCase() === 'OPUS';
+    return (
+      st?.snapshot.video_config?.codec?.toUpperCase() ??
+      st?.snapshot.metadata?.video_codec?.toUpperCase()
+    );
   }, [app, stream, streams]);
+
+  const flvUnsupportedHint = useMemo(() => {
+    if (activeVideoCodec === 'VP8' || activeVideoCodec === 'VP9') {
+      return `mpegts.js 暂不支持 Enhanced FLV ${activeVideoCodec} 解复用，请使用左侧 WHEP / MoQ 播放`;
+    }
+    return undefined;
+  }, [activeVideoCodec]);
 
   const [collapsed, setCollapsed] = useState(false);
   const [showHud, setShowHud] = useState(true);
@@ -182,6 +192,7 @@ export function StreamPlayer({
               stream={stream}
               protocol="whep"
               backtrackGopCnt={1}
+              preferredVideoCodec={activeVideoCodec}
               showHud={showHud}
               muted={muted}
               autoStartNonce={whepNonce}
@@ -204,7 +215,8 @@ export function StreamPlayer({
               stream={stream}
               protocol="httpflv"
               backtrackGopCnt={activePlayerRequest?.backtrackGopCnt ?? 1}
-              forceFlvVideoOnly={Boolean(activePlayerRequest?.videoOnly || isOpusAudio)}
+              forceFlvVideoOnly={Boolean(activePlayerRequest?.videoOnly)}
+              unsupportedHint={flvUnsupportedHint}
               showHud={showHud}
               muted={whepPlaying || moqPlaying ? true : muted}
               autoStartNonce={flvNonce}

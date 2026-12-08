@@ -38,11 +38,14 @@ pub(crate) fn build_firefox_profile_json(
     let cat_http: CategoryPairHandle = profile
         .add_category("HTTP-FLV / REST", CategoryColor::Magenta)
         .into();
+    let cat_moq: CategoryPairHandle = profile
+        .add_category("MoQ (QUIC/WT)", CategoryColor::LightBlue)
+        .into();
     let cat_hub: CategoryPairHandle = profile
         .add_category("StreamCenter Hub", CategoryColor::Green)
         .into();
     let cat_codec: CategoryPairHandle = profile
-        .add_category("H.264 / AAC Codec", CategoryColor::Yellow)
+        .add_category("A/V Codecs & Wire", CategoryColor::Yellow)
         .into();
     let cat_ice: CategoryPairHandle = profile
         .add_category("STUN / TURN", CategoryColor::LightGreen)
@@ -63,6 +66,7 @@ pub(crate) fn build_firefox_profile_json(
             Some("rtmp") => cat_rtmp,
             Some("rtsp") => cat_rtsp,
             Some("http") => cat_http,
+            Some("moq") => cat_moq,
             Some("streamcenter") => cat_hub,
             Some("codec") => cat_codec,
             Some("ice_turn") => cat_ice,

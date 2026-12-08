@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/primitives';
-import { startMoqPublish, type MoqPublishHandle } from '@/core/media-clients';
+import {
+  probeSupportedMoqCodecs,
+  startMoqPublish,
+  type MoqAudioCodecKind,
+  type MoqCodecSupport,
+  type MoqPublishHandle,
+  type MoqVideoCodecKind,
+} from '@/core/media-clients';
 import { createSyntheticTestSource, type SyntheticTestSourceHandle } from '@/core/test-source';
 import { cn } from '@/lib/utils';
 import {
@@ -28,11 +35,25 @@ export function MoqPublishTab({
   const [sourceKind, setSourceKind] = useState<'test' | 'camera' | 'screen' | 'file'>('test');
   const [resPreset, setResPreset] = useState<WhipResPreset>('720p30');
   const [maxKbps, setMaxKbps] = useState<number>(1500);
+  const [videoCodec, setVideoCodec] = useState<MoqVideoCodecKind>('h264');
+  const [audioCodec, setAudioCodec] = useState<MoqAudioCodecKind>('opus');
+  const [codecSupport, setCodecSupport] = useState<MoqCodecSupport | null>(null);
   const [localFile, setLocalFile] = useState<File | null>(null);
   const [moqError, setMoqError] = useState<string | null>(null);
   const [moqBusy, setMoqBusy] = useState(false);
 
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const [w, h, fps] = parseWhipPreset(resPreset);
+    let cancelled = false;
+    void probeSupportedMoqCodecs(w, h, fps).then((sup) => {
+      if (!cancelled) setCodecSupport(sup);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [resPreset]);
 
   useEffect(() => {
     const el = previewVideoRef.current;
@@ -99,6 +120,8 @@ export function MoqPublishTab({
         height,
         fps,
         maxBitrateKbps: maxKbps,
+        videoCodec,
+        audioCodec,
         onStateChange: (st) => {
           useBrowserPublishStore.getState().setPublish({ stateLabel: st });
         },
@@ -179,7 +202,8 @@ export function MoqPublishTab({
         {!pubState.previewStream && (
           <div className="text-center space-y-1 p-4">
             <div className="text-zinc-300 font-medium">
-              WebTransport + WebCodecs (H.264/Opus → LOC + MSF Catalog)
+              WebTransport + WebCodecs ({videoCodec.toUpperCase()}
+              {audioCodec !== 'none' ? `/${audioCodec.toUpperCase()}` : ''} → LOC + MSF Catalog)
             </div>
             <div className="text-[11px] text-violet-300 mono-num truncate">
               WT {webtransportUrl}/{app}/{stream}
@@ -197,6 +221,50 @@ export function MoqPublishTab({
       </div>
 
       <div className="grid grid-cols-2 gap-2.5">
+        <div>
+          <label className="block text-[11px] text-zinc-400 mb-1">视频编码 (WebCodecs)</label>
+          <select
+            value={videoCodec}
+            disabled={pubState.active}
+            onChange={(e) => setVideoCodec(e.target.value as MoqVideoCodecKind)}
+            className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
+          >
+            {(
+              [
+                ['h264', 'H.264 (avc1)'],
+                ['vp8', 'VP8 (vp8)'],
+                ['vp9', 'VP9 (vp09)'],
+                ['av1', 'AV1 (av01)'],
+                ['hevc', 'HEVC (hvc1)'],
+              ] as const
+            ).map(([k, label]) => {
+              const sup = codecSupport ? codecSupport.video[k] : true;
+              return (
+                <option key={k} value={k} disabled={!sup}>
+                  {label}
+                  {sup ? '' : ' (不支持)'}
+                </option>
+              );
+            })}
+          </select>
+        </div>
+        <div>
+          <label className="block text-[11px] text-zinc-400 mb-1">音频编码 (WebCodecs)</label>
+          <select
+            value={audioCodec}
+            disabled={pubState.active}
+            onChange={(e) => setAudioCodec(e.target.value as MoqAudioCodecKind)}
+            className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
+          >
+            <option value="opus" disabled={codecSupport ? !codecSupport.audio.opus : false}>
+              Opus 48kHz 128k{codecSupport && !codecSupport.audio.opus ? ' (不支持)' : ''}
+            </option>
+            <option value="aac" disabled={codecSupport ? !codecSupport.audio.aac : false}>
+              AAC-LC (mp4a.40.2){codecSupport && !codecSupport.audio.aac ? ' (不支持)' : ''}
+            </option>
+            <option value="none">无音频 (仅推视频轨)</option>
+          </select>
+        </div>
         <div>
           <label className="block text-[11px] text-zinc-400 mb-1">分辨率与帧率</label>
           <select

@@ -1,6 +1,6 @@
 # YAMS — Yet Another Media Server
 
-**YAMS** 是一个基于 **Rust 2024 Edition** 构建的高性能、模块化、全协议实时流媒体服务器。项目以 **Sans-I/O 协议状态机**、**协议无关中心化媒体总线（`StreamCenter`）** 与 **零锁热路径全栈可观测性** 为核心设计理念，原生打通传统直播协议（**RTMP / Enhanced RTMP / HTTP-FLV / RTSP**）、超低延迟实时通信协议（**WebRTC WHIP/WHEP / ICE / DTLS-SRTP / Simulcast / RTX**）、下一代 **IETF Media over QUIC（MOQT / MSF / LOC / WebTransport）** 以及完整的 **STUN / TURN** NAT 穿透基础设施，并配套实时可视化调试与剖析控制台 **YAMS Studio**。
+**YAMS** 是一个基于 **Rust 2024 Edition** 构建的高性能、模块化、全协议实时流媒体服务器。项目以 **Sans-I/O 协议状态机**、**协议无关中心化媒体总线（`StreamCenter`）** 与 **零锁热路径全栈可观测性** 为核心设计理念，原生支持 **H.264/AVC、H.265/HEVC、VP8、VP9、AV1** 五种视频编码与 **AAC、Opus** 两种音频编码的规范级零拷贝位流解析，全面打通传统直播协议（**RTMP / Enhanced RTMP / HTTP-FLV / RTSP**）、超低延迟实时通信协议（**WebRTC WHIP/WHEP / ICE / DTLS-SRTP / Simulcast / RTX**）、下一代 **IETF Media over QUIC（MOQT / MSF / LOC / WebTransport）** 以及完整的 **STUN / TURN** NAT 穿透基础设施，并配套实时可视化调试与剖析控制台 **YAMS Studio**。
 
 ---
 
@@ -60,10 +60,11 @@
 │      ▼                                      ▼                                      ▼      │
 │ ┌──────────────────────┐       ┌─────────────────────────┐       ┌──────────────────────┐ │
 │ │ Codecs & Formats     │       │ NAT Traversal & Relay   │       │ Observability & UI   │ │
-│ │ • H.264 / AAC / Opus │       │ • STUN Client & Server  │       │ • ObservabilityHub   │ │
-│ │ • FLV / AMF0 & AMF3  │       │   (RFC 8489 / RFC 5780) │       │ • Prometheus / OTLP  │ │
-│ │ • RTP / RTCP / SDP   │       │ • TURN Dual-Stack Relay │       │ • SIGPROF Flamegraph │ │
-│ │ • MOQT / MSF / LOC   │       │   (RFC 8656 / RFC 8016) │       │ • YAMS Studio (:5173)│ │
+│ │ • H264/HEVC/VP8/9/AV1│       │ • STUN Client & Server  │       │ • ObservabilityHub   │ │
+│ │ • AAC / Opus / CICP  │       │   (RFC 8489 / RFC 5780) │       │ • Prometheus / OTLP  │ │
+│ │ • FLV / AMF0 & AMF3  │       │ • TURN Dual-Stack Relay │       │ • REST / SSE Events  │ │
+│ │ • RTP / RTCP / SDP   │       │   (RFC 8656 / RFC 8016) │       │ • SIGPROF Flamegraph │ │
+│ │ • MOQT / MSF / LOC   │       │ • ICE Lite/Full & TCP   │       │ • YAMS Studio (:5173)│ │
 │ └──────────────────────┘       └─────────────────────────┘       └──────────────────────┘ │
 └───────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -83,11 +84,11 @@
 
 | 功能模块 | 所属 Crate / 默认入口 | 核心能力描述 | 涉及标准与技术规范 |
 | :--- | :--- | :--- | :--- |
-| **RTMP / Enhanced RTMP 推拉流** | `rtmp-formats`<br>`rtmp-server`<br>`TCP :1935` | • 完整 C0/C1/C2 握手、Chunk Stream（fmt 0–3 动态分块复用）、Window Ack Size / Peer Bandwidth 流控与 User Control 事件<br>• 支持 `connect`、`createStream`、`publish`、`play`、`FCUnpublish`、`deleteStream`、`@setDataFrame` / `onMetaData` 全生命周期交互<br>• 支持 Enhanced RTMP `fourCcList` 与 `capsEx` 扩展能力协商 | • **Adobe RTMP Specification v1.0** (*Real-Time Messaging Protocol*)<br>• **Veovera Enhanced RTMP Specification v1 / v2** |
-| **HTTP-FLV 直播拉流** | `flv-formats`<br>`flv-adapter`<br>`http-server`<br>`GET /live_stream/v1/{app}/{stream}` | • 基于 HTTP 分块流式传输（Chunked Transfer）下发 FLV Header、音视频 Sequence Header、缓存 GOP 关键帧序列与实时音视频 Tag<br>• 支持跨域访问与浏览器 `mpegts.js` / `flv.js` MSE 低延迟播放 | • **Adobe Flash Video File Format Specification v10.1**<br>• **IETF RFC 9110** (*HTTP Semantics*)<br>• **IETF RFC 9112** (*HTTP/1.1 Chunked Transfer Coding*) |
-| **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP，支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
-| **WebRTC HTTP 信令接入（WHIP）与拉流（WHEP）** | `http-server`<br>`webrtc-server`<br>`TCP :8000`（信令）<br>`UDP/TCP :8080`（媒体） | • 标准 HTTP `POST` SDP Offer/Answer 协商，返回 `201 Created`、会话资源 `Location`、`ETag` 与 `Link: <turn/stun>; rel="ice-server"` 头<br>• 支持路径模式（`/webrtc/v1/whip/{app}/{stream}`、`/webrtc/v1/whep/{app}/{stream}`）与查询参数模式<br>• 支持 `PATCH`（`application/trickle-ice-sdpfrag`）增量候选注入、零中断 **ICE Restart** 及 `DELETE` 会话销毁 | • **IETF RFC 9725** (*WebRTC-HTTP Ingestion Protocol — WHIP*)<br>• **IETF `draft-ietf-wish-whep`** (*WebRTC HTTP Egress Protocol — WHEP*)<br>• **IETF RFC 8829** (*JSEP: JavaScript Session Establishment Protocol*)<br>• **IETF RFC 8840** (*Trickle ICE SDP Fragmentation*) |
-| **IETF Media over QUIC（MoQ）原生 QUIC 与 WebTransport 推拉流** | `moq-formats`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 单 UDP 端口双栈复用 **Native QUIC**（ALPN `moqt` / `moqt-23`）与浏览器 **HTTP/3 WebTransport**（ALPN `h3`，路径 `/moq/{app}/{stream}`）<br>• 完整实现 MOQT 控制流（`CLIENT_SETUP` / `SERVER_SETUP` / `GOAWAY` / `MAX_REQUEST_ID` / `REQUESTS_BLOCKED`）与每请求独立双向流（`SUBSCRIBE` / `PUBLISH` / `PUBLISH_NAMESPACE` / `SUBSCRIBE_NAMESPACE` / `FETCH` / `TRACK_STATUS` / `REQUEST_UPDATE`）<br>• 数据面支持单向流 `SUBGROUP_HEADER`（Video GOP-per-Group / Audio Frame-per-Group）与 `OBJECT_DATAGRAM`，支持 Standalone 及 Relative/Absolute Joining `FETCH` 追帧<br>• 自动生成并热轮换 `<= 14` 天有效期 ECDSA P-256 自签证书，通过 `/rest/v1/server-info` 下发 SHA-256 指纹供浏览器 `WebTransport` `serverCertificateHashes` 免 CA 直连 | • **IETF `draft-ietf-moq-transport`** (*Media over QUIC Transport — MOQT draft-23*)<br>• **IETF `draft-ietf-moq-msf`** (*MOQ Streaming Format — MSF Catalog*)<br>• **IETF `draft-ietf-moq-loc`** (*Low Overhead Media Container — LOC*)<br>• **IETF RFC 9000** (*QUIC: A UDP-Based Multiplexed and Secure Transport*)<br>• **IETF RFC 9114** (*HTTP/3*)<br>• **IETF RFC 9204** (*QPACK: Field Compression for HTTP/3*)<br>• **IETF RFC 9297** (*HTTP Datagrams and the Capsule Protocol*)<br>• **IETF `draft-ietf-webtrans-http3`** (*WebTransport over HTTP/3*)<br>• **W3C WebTransport API** |
+| **RTMP / Enhanced RTMP 推拉流** | `rtmp-formats`<br>`rtmp-server`<br>`TCP :1935` | • 完整 C0/C1/C2 握手、Chunk Stream（fmt 0–3 动态分块复用）、Window Ack Size / Peer Bandwidth 流控与 User Control 事件<br>• 支持 `connect`、`createStream`、`publish`、`play`、`FCUnpublish`、`deleteStream`、`@setDataFrame` / `onMetaData` 全生命周期交互<br>• 完整支持 Enhanced RTMP v1/v2 `fourCcList` / `capsEx` 协商与多编码 FourCC 推拉流（视频 `hvc1` HEVC、`av01` AV1、`vp09` VP9、`vp08` VP8 的 `SequenceStart` / `CodedFrames` / `CodedFramesX`；音频 `Opus` / `mp4a`；以及 `ModEx` 亚毫秒纳秒时间戳偏移封装） | • **Adobe RTMP Specification v1.0** (*Real-Time Messaging Protocol*)<br>• **Veovera Enhanced RTMP Specification v1 / v2** |
+| **HTTP-FLV / Enhanced FLV 直播拉流** | `flv-formats`<br>`flv-adapter`<br>`http-server`<br>`GET /live_stream/v1/{app}/{stream}` | • 基于 HTTP 分块流式传输（Chunked Transfer）下发 FLV Header、音视频 Sequence Header（`avcC` / `hvcC` / `vpcC` / `av1C` / `AudioSpecificConfig` / `OpusHead`）、缓存 GOP 关键帧序列与实时 Legacy / Enhanced FLV Tag<br>• 支持 `?legacy=1` 兼容查询参数（自动剥离 `ModEx` 亚毫秒头并过滤非传统 MSE 音频轨以适配 `mpegts.js` / `flv.js`），同时支持增强型 WebCodecs 解复用播放 | • **Adobe Flash Video File Format Specification v10.1**<br>• **Veovera Enhanced RTMP / FLV v1 / v2**<br>• **IETF RFC 9110** (*HTTP Semantics*)<br>• **IETF RFC 9112** (*HTTP/1.1 Chunked Transfer Coding*) |
+| **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• 全编码 SDP `a=rtpmap` / `a=fmtp` 协商与 RTP 收发：覆盖 `H264`、`H265`、`VP8`、`VP9`、`AV1`、`mpeg4-generic`（`AAC-hbr`）与 `opus`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP，支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
+| **WebRTC HTTP 信令接入（WHIP）与拉流（WHEP）** | `http-server`<br>`webrtc-server`<br>`TCP :8000`（信令）<br>`UDP/TCP :8080`（媒体） | • 标准 HTTP `POST` SDP Offer/Answer 协商，返回 `201 Created`、会话资源 `Location`、`ETag` 与 `Link: <turn/stun>; rel="ice-server"` 头<br>• 支持 `H264`、`H265`、`VP8`、`VP9`、`AV1` 全视频编码与 `opus` 音频动态 Payload Type、`fmtp` 参数匹配及带内序列参数集实时提取<br>• 支持路径模式（`/webrtc/v1/whip/{app}/{stream}`、`/webrtc/v1/whep/{app}/{stream}`）与查询参数模式<br>• 支持 `PATCH`（`application/trickle-ice-sdpfrag`）增量候选注入、零中断 **ICE Restart** 及 `DELETE` 会话销毁 | • **IETF RFC 9725** (*WebRTC-HTTP Ingestion Protocol — WHIP*)<br>• **IETF `draft-ietf-wish-whep`** (*WebRTC HTTP Egress Protocol — WHEP*)<br>• **IETF RFC 8829** (*JSEP: JavaScript Session Establishment Protocol*)<br>• **IETF RFC 8840** (*Trickle ICE SDP Fragmentation*) |
+| **IETF Media over QUIC（MoQ）原生 QUIC 与 WebTransport 推拉流** | `moq-formats`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 单 UDP 端口双栈复用 **Native QUIC**（ALPN `moqt` / `moqt-23`）与浏览器 **HTTP/3 WebTransport**（ALPN `h3`，路径 `/moq/{app}/{stream}`）<br>• 完整实现 MOQT 控制流（`CLIENT_SETUP` / `SERVER_SETUP` / `GOAWAY` / `MAX_REQUEST_ID` / `REQUESTS_BLOCKED`）与每请求独立双向流（`SUBSCRIBE` / `PUBLISH` / `PUBLISH_NAMESPACE` / `SUBSCRIBE_NAMESPACE` / `FETCH` / `TRACK_STATUS` / `REQUEST_UPDATE`）<br>• MSF Catalog 与 LOC 媒体桥接全面支持 `avc1.*`/`avc3.*`、`hvc1.*`/`hev1.*`、`vp8`、`vp09.*`、`av01.*`、`opus`（含 Base64 `OpusHead` `initData`）与 `mp4a.40.*`<br>• 数据面支持单向流 `SUBGROUP_HEADER`（Video GOP-per-Group / Audio Frame-per-Group）与 `OBJECT_DATAGRAM`，支持 Standalone 及 Relative/Absolute Joining `FETCH` 追帧<br>• 自动生成并热轮换 `<= 14` 天有效期 ECDSA P-256 自签证书，通过 `/rest/v1/server-info` 下发 SHA-256 指纹供浏览器 `WebTransport` `serverCertificateHashes` 免 CA 直连 | • **IETF `draft-ietf-moq-transport`** (*Media over QUIC Transport — MOQT draft-23*)<br>• **IETF `draft-ietf-moq-msf`** (*MOQ Streaming Format — MSF Catalog*)<br>• **IETF `draft-ietf-moq-loc`** (*Low Overhead Media Container — LOC*)<br>• **IETF RFC 9000** (*QUIC: A UDP-Based Multiplexed and Secure Transport*)<br>• **IETF RFC 9114** (*HTTP/3*)<br>• **IETF RFC 9204** (*QPACK: Field Compression for HTTP/3*)<br>• **IETF RFC 9297** (*HTTP Datagrams and the Capsule Protocol*)<br>• **IETF `draft-ietf-webtrans-http3`** (*WebTransport over HTTP/3*)<br>• **W3C WebTransport API** |
 
 ---
 
@@ -97,7 +98,7 @@
 | :--- | :--- | :--- | :--- |
 | **RTP / RTCP 核心会话与传输统计** | `rtp-formats`<br>`rtp-session` | • RTP 固定头、CSRC、扩展头、Padding 编解码，16-bit 序列号回绕（ROC）与扩展序列号解算<br>• RTCP 复合包解析与生成：`SR`（Sender Report，含 NTP↔RTP 时间戳映射）、`RR`（Receiver Report）、`SDES`（`CNAME`）、`BYE`、`APP`<br>• 精确实现区间丢包率计算、到达间隔抖动（Interarrival Jitter）平滑估算及 RTCP 发送定时器重评估（Timer Reconsideration）<br>• 支持单端口 RTP/RTCP 复用（`a=rtcp-mux`）与 `SSRC` / `ssrc-group`（`FID` / `SIM`）源属性协商 | • **IETF RFC 3550** (*RTP: A Transport Protocol for Real-Time Applications*, §6.3, Appendix A.1 / A.3 / A.8)<br>• **IETF RFC 5761** (*Multiplexing RTP Data and Control Packets on a Single Port*)<br>• **IETF RFC 5576** (*Source-Specific Media Attributes in SDP*) |
 | **RTP 头部扩展体系** | `rtp-formats`<br>`webrtc-formats` | • 同时支持 One-Byte（`0xBEDE`）与 Two-Byte（`0x1000`）RTP 头部扩展读写与动态 `a=extmap` URI 映射<br>• 已内置 `sdes:mid`、`sdes:rtp-stream-id`（RID）、`sdes:repaired-rtp-stream-id`（RTX 修复流关联）、`transport-wide-cc` 包级传输序号及 `abs-send-time`（6.18 固定点绝对发送时间） | • **IETF RFC 8285** (*A General Mechanism for RTP Header Extensions*)<br>• **IETF RFC 8843** (*BUNDLE — `sdes:mid`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description — `rtp-stream-id`*)<br>• **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** |
-| **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持立体声/单声道 Opus RTP 载荷透明打包与 `fmtp` 参数协商 | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
+| **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **H.265 / HEVC**：完整支持 Single NALU（`0..=47`）、聚合包（`AP`, Type `48`）、分片单元（`FU`, Type `49`）与 `PACI`（Type `50`），支持 `profile-space` / `profile-id` / `tier-flag` / `level-id` / `sprop-vps` / `sprop-sps` / `sprop-pps` SDP `fmtp` 编解码<br>• **VP8**：完整支持 1–6 字节扩展载荷描述符（`X` / `N` / `S` / `PID`、7/15-bit `PictureID`、`TL0PICIDX`、`TID`/`Y`/`KEYIDX`）、分片重组与丢包帧边界保护，支持 `max-fr` / `max-fs` `fmtp` 参数<br>• **VP9**：完整支持 Non-Flexible（`F=0`）与 Flexible（`F=1`，`1..=3` 项 `P_DIFF`）双模式描述符、时空层头（`TID`/`U`/`SID`/`D`）与 Scalability Structure（`SS`）编解码，支持 `profile-id` / `max-fr` / `max-fs` `fmtp` 参数<br>• **AV1**：完整支持 1 字节 `Aggregation Header`（`Z | Y | W | N`）、显式计数（`W=1..=3`）与 `leb128()` 动态长度（`W=0`）多 OBU 聚合及跨 RTP 包 OBU 分片重组，支持 `profile` / `level-idx` / `tier` `fmtp` 参数<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持 Opus RTP 载荷打包检视及全量 RFC 7587 `fmtp` 强类型双向协商（`maxplaybackrate`、`sprop-maxcapturerate`、`maxaveragebitrate`、`ptime`/`minptime`/`maxptime`、`stereo`/`sprop-stereo`、`cbr`、`useinbandfec`、`usedtx`） | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 7798** (*RTP Payload Format for High Efficiency Video Coding — HEVC*)<br>• **IETF RFC 7741** (*RTP Payload Format for VP8 Video*)<br>• **IETF RFC 9628** (*RTP Payload Format for VP9 Video*)<br>• **AOMedia RTP Payload Format for AV1 v1.0**<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
 | **丢包检测、乱序重排与重传恢复（NACK / RTX / PLI / FIR）** | `rtp-formats`<br>`webrtc-server` | • **上行入站（WHIP）**：基于 `RtpTrivialSequencer` 乱序重排缓冲与 `LossDetector` 间隙追踪生成周期性 RTCP Generic `NACK` 位图；支持 `video/rtx` 关联流（`a=fmtp:... apt=<pt>` + `a=ssrc-group:FID` 或 `repaired-rtp-stream-id`）OSN 原包恢复；遇关键帧丢失或首帧缺失主动发送 `PLI` / `FIR`<br>• **下行出站（WHEP）**：维护每轨道 RTP 历史发送环形缓存，收到客户端 `NACK` 后优先通过协商的 `RTX` SSRC/PT 重传，未协商 RTX 时自动回退原流重传 | • **IETF RFC 4585** (*Extended RTP Profile for RTCP-Based Feedback — RTP/AVPF: Generic NACK & PLI*)<br>• **IETF RFC 4588** (*RTP Retransmission Payload Format — RTX*)<br>• **IETF RFC 5104** (*Codec Control Messages in RTP/AVPF — FIR*) |
 | **带宽评估反馈（TWCC / REMB）与 MoQ 慢消费者防堆积控制** | `rtp-formats`<br>`webrtc-server`<br>`moq-server` | • **WebRTC 上行**：记录每个入站 RTP 包的传输层序号与微秒级到达时刻，周期构造 **TWCC**（Run Length Chunk / 1-bit & 2-bit Status Vector Chunk + Recv Delta）及 **REMB** 反馈包驱动推流端拥塞控制器<br>• **WebRTC 下行**：解析拉流端发回的 TWCC / REMB 反馈实时提取对端带宽估计并暴露至监控面板<br>• **MoQ 下行**：严格按 QUIC 流优先级调度（Control `0` > Audio `16` > Video `64+`），结合底层 `quinn-proto` 流发送缓冲排空回调追踪真实未确认视频 Group 数，超阈值时主动对陈旧 GOP 发出 `RESET_STREAM` 实现跳帧追赶零堆积 | • **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** (*Transport-Wide Congestion Control*)<br>• **IETF `draft-alvestrand-rmcat-remb-03`** (*RTCP Message for Receiver Estimated Maximum Bitrate*)<br>• **IETF RFC 9000** (*QUIC Stream Prioritization & `RESET_STREAM`*, §2.3, §4.5, §19.4) |
 | **WebRTC 多层联播（Simulcast）与媒体轨道语义（MSID）** | `webrtc-formats`<br>`webrtc-server`<br>`stream-center`<br>`http-server` | • 支持 WHIP 推流端 `a=rid` + `a=simulcast:recv ...` 多空间层协商，基于 RTP `sdes:rtp-stream-id`（及 `repaired-rtp-stream-id`）独立维护每层解包器、GOP 缓存与 PLI 目标路由<br>• WHEP 拉流端可通过 HTTP API（`POST/PATCH/DELETE /webrtc/v1/resource/{session_id}/layer`）动态选择目标层：中枢自动向目标层请求关键帧、在新层 IDR 到达前平滑保持当前层输出，并在切换瞬间重写 RTP Sequence Number、Timestamp 与 Marker 位保持解码器连续无花屏<br>• 支持会话级 `a=msid-semantic` 与媒体级 `a=msid` 协商、入站提取与跨中枢至 WHEP Answer 透传 | • **IETF RFC 8851** (*RTP Payload Format Restrictions — `a=rid`*)<br>• **IETF RFC 8853** (*Using Simulcast in SDP and RTP Sessions — `a=simulcast`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description*)<br>• **IETF RFC 8830** (*WebRTC MediaStream Identification in SDP — `msid`*) |
@@ -120,10 +121,14 @@
 
 | 功能模块 | 所属 Crate | 核心能力描述 | 涉及标准与技术规范 |
 | :--- | :--- | :--- | :--- |
-| **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`wire-codec` | • Annex-B（`0x000001` / `0x00000001`）起始码零拷贝切分、流式零分配 RBSP 防竞争字节（`0x000003`）位级读取（`RbspBitReader`）与加壳（`MsbBitWriter::into_ebsp_bytes`）、通用变长编码（`ue(v)` / `se(v)` / `te(v)` / `uvlc()` / `ns(n)` / `su(n)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（AVCC 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of Network Abstraction Layer Unit Structured Video in ISO Base Media File Format*) |
+| **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`wire-codec` | • Annex-B（`0x000001` / `0x00000001`）起始码零拷贝切分、流式零分配 RBSP 防竞争字节（`0x000003`）位级读取（`RbspBitReader`）与加壳（`MsbBitWriter::into_ebsp_bytes`）、通用变长编码（`ue(v)` / `se(v)` / `te(v)` / `uvlc()` / `ns(n)` / `su(n)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（`avcC` 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of NAL Unit Structured Video in ISOBMFF*) |
+| **H.265 / HEVC 视频语法与配置记录** | `codec-hevc`<br>`codec-common` | • 2 字节 NAL Unit Header（6-bit `HevcNaluType`、`HevcLayerId`、非零 3-bit `HevcTemporalIdPlus1`）与零拷贝 `HevcNalUnit` RBSP 解转义<br>• 完整解析与生成 `profile_tier_level()`、`HevcVps`、`HevcSps`（含 `conformance_window` 裁剪宽高换算与 `HevcBitDepth` 校验）及 `HevcPps`<br>• 完整实现 `HEVCDecoderConfigurationRecord`（`hvcC`）及 ISO/IEC 14496-15 Annex E.3 `hvc1.*` / `hev1.*` RFC 6381 参数串双向解析 | • **ITU-T Rec. H.265** / **ISO/IEC 23008-2** (*High Efficiency Video Coding*)<br>• **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**<br>• **IETF RFC 6381** |
+| **VP8 视频帧头、算术熵解码与 `vpcC`** | `codec-vp8`<br>`codec-common` | • RFC 6386 §7.3 布尔算术熵解码器（`Vp8BoolDecoder`）、§9.1–§9.2 3 字节未压缩帧标签、关键帧起始码（`0x9D 0x01 0x2A`）、14-bit 尺寸与上采样比例、`color_space` / `clamping_type` O(1) 零分配检视与零拷贝 `Vp8Frame` 分区切片<br>• 完整实现 WebM / ISO-BMFF `VPCodecConfigurationRecord`（8 字节裸 `vpcC` 与 12 字节 `VpcCFullBox` 自适应解析生成） | • **IETF RFC 6386** (*VP8 Data Format and Decoding Guide*)<br>• **WebM VP Codec ISO Media File Format Binding (`vpcC` v1)** |
+| **VP9 未压缩头、Superframe 与 `vp09.*`** | `codec-vp9`<br>`codec-common` | • VP9 Bitstream Spec §6.2 未压缩帧头解析与生成（Profile 0–3、8/10/12-bit、`ShowExistingFrame` / `KeyFrame` / `IntraOnly` / `InterFrame`、色彩空间至 CICP 三元组映射、编码尺寸与渲染尺寸）<br>• Annex B Superframe 索引零拷贝拆包（`split_superframe`）与打包（`pack_superframe`），以及 `vp09.PP.LL.DD...` WebCodecs 参数串双向解析 | • **WebM VP9 Bitstream & Decoding Process Specification (v0.6)**<br>• **WebM VP Codec ISO Media File Format Binding**<br>• **IETF RFC 6381** |
+| **AV1 OBU 流、序列头与 `av1C`** | `codec-av1`<br>`codec-common` | • AV1 §5.3 Open Bitstream Unit（`Av1ObuHeader`、可选扩展头 `temporal_id`/`spatial_id`、`leb128()` 长度定界）零拷贝流式切分与重封装<br>• AV1 §5.5 `sequence_header_obu()` 与 `color_config()` 跨字段规范校验解析与生成，Temporal Unit 关键帧快速检视<br>• 完整实现 AV1-ISOBMFF v1.2.0 `AV1CodecConfigurationRecord`（`av1C`）及 `av01.<profile>.<level><tier>.<bitDepth>...` RFC 6381 参数串双向解析 | • **AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0**<br>• **AOMedia AV1 Codec ISO Media File Format Binding v1.2.0**<br>• **IETF RFC 6381** |
 | **AAC（MPEG-4 Audio）全规格配置解析** | `codec-aac`<br>`codec-common` | • 完整解析与序列化 `AudioSpecificConfig`，覆盖全部标准 Audio Object Types（AAC Main / LC / SSR / LTP、SBR / HE-AAC、PS / HE-AAC v2、ER-AAC-ELD 等）<br>• 子配置完备支持：`GASpecificConfig`、`ProgramConfigElement`、`ELDSpecificConfig`、`SSCSpecificConfig`、`TTSSpecificConfig`、`CELPSpecificConfig`、`HVXCSpecificConfig`、`DSTSpecificConfig`、`ALSSpecificConfig`、`SLSSpecificConfig`、`StructuredAudioSpecificConfig`、`ErrorProtectionSpecificConfig` | • **ISO/IEC 14496-3** (*Information technology — Coding of audio-visual objects — Part 3: Audio*) |
-| **Opus 实时音频支持** | `codec-common`<br>`rtp-formats`<br>`moq-adapter` | • 支持 48 kHz 单/双声道 Opus 音频配置建模、WebRTC RTP 推拉流、MoQ LOC 帧级封装与跨协议直通分发 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7587** (*RTP Payload Format for Opus*) |
-| **容器格式、元数据与会话描述** | `amf-formats`<br>`flv-formats`<br>`sdp-formats`<br>`moq-formats`<br>`iana-formats` | • **AMF0 / AMF3**：完整支持 Number、Boolean、String、Object、ECMA Array、Strict Array、Date、XML、ByteArray 等类型编解码<br>• **FLV & Enhanced FLV**：传统 Audio/Video/ScriptData Tag、Enhanced FLV FourCC 多编码信令头及加密元数据头<br>• **SDP**：会话级与媒体级描述（`v=`、`o=`、`s=`、`c=`、`t=`、`m=`、`a=`）及可扩展强类型属性注册表（`SDPAttrManager`）<br>• **MSF & LOC**：MOQ Streaming Format JSON Catalog 生成解析、LOC 头部 TLV 扩展（含视频帧标记与音频电平扩展）及 WebCodecs 编解码器注册表字符串（`avc1.*` / `avc3.*` / `mp4a.40.*` / `opus` 等）互转 | • **Adobe AMF0 / AMF3 Specifications**<br>• **Adobe FLV v10.1** & **Veovera Enhanced RTMP v1/v2** & **IETF RFC 2630** (*Cryptographic Message Syntax*)<br>• **IETF RFC 8866** (*SDP: Session Description Protocol*, obsoletes RFC 4566)<br>• **IETF RFC 5234** (*ABNF*) & **IETF RFC 5322** (*Internet Message Format*)<br>• **IETF `draft-ietf-moq-msf`** & **`draft-ietf-moq-loc`**<br>• **IETF RFC 9626** (*Video Frame Marking RTP Header Extension*)<br>• **IETF RFC 6464** (*Client-to-Mixer Audio Level Indication*)<br>• **W3C WebCodecs Codec Registry**<br>• **IANA Address Family & Protocol Numbers** |
+| **Opus 规范级包帧、多声道头与容器封装** | `codec-opus`<br>`codec-common` | • RFC 6716 §3.1 32 项闭合 `OpusTocConfig`、§3.2 `Code 0..=3`（CBR/VBR、双字节帧长编码、多字节 Padding、120ms 时长上限校验）零拷贝 `OpusPacket` 与 O(1) `OpusPacketSummary`、§4.2.3 SILK LBRR 带内 FEC 与 DTX 检测<br>• RFC 7845 `OpusHead`（Q7.8 定点增益、Family 0 单/双声道、Family 1 `1..=8` 声道 Vorbis 环绕声布局、RFC 8486 Family 2/3 ACN/SN3D 与 S16LE Q15 投影矩阵 Ambisonics、Family 255 离散声道）与 `OpusTags`（含 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`）<br>• 完整实现 ISO-BMFF `OpusSpecificBox`（`dOps` 大端封装）与 `OpusHead` 无损互转 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7845** (*Ogg Encapsulation for the Opus Audio Codec*)<br>• **IETF RFC 8486** (*Ambisonics in an Ogg Opus Container*)<br>• **Xiph.Org Opus in ISO Base Media File Format (`dOps`)** |
+| **CICP 色彩空间、容器格式与会话描述** | `wire-codec`<br>`amf-formats`<br>`flv-formats`<br>`sdp-formats`<br>`moq-formats`<br>`iana-formats` | • **CICP 色彩码点**：强类型实现 ITU-T H.273 `CicpColorPrimaries`、`CicpTransferCharacteristics` 与 `CicpMatrixCoefficients`（严格拒绝规范保留禁用码点）<br>• **AMF0 / AMF3**：完整支持 Number、Boolean、String、Object、ECMA Array、Strict Array、Date、XML、ByteArray 等类型编解码<br>• **FLV & Enhanced FLV**：传统 Audio/Video/ScriptData Tag、Enhanced FLV 多编码 FourCC（`hvc1`/`av01`/`vp09`/`vp08`/`Opus`/`mp4a`）、`Multitrack`、`ModEx` 纳秒偏移及加密元数据头<br>• **SDP**：会话级与媒体级描述（`v=`、`o=`、`s=`、`c=`、`t=`、`m=`、`a=`）及可扩展强类型属性注册表（`SDPAttrManager`）<br>• **MSF & LOC**：MOQ Streaming Format JSON Catalog 生成解析、LOC 头部 TLV 扩展（含视频帧标记与音频电平扩展）及 WebCodecs 编解码器注册表字符串全编码互转 | • **ITU-T Rec. H.273** / **ISO/IEC 23091-2** (*CICP*)<br>• **Adobe AMF0 / AMF3 Specifications**<br>• **Adobe FLV v10.1** & **Veovera Enhanced RTMP v1/v2** & **IETF RFC 2630**<br>• **IETF RFC 8866** (*SDP*, obsoletes RFC 4566)<br>• **IETF RFC 5234** (*ABNF*) & **IETF RFC 5322**<br>• **IETF `draft-ietf-moq-msf`** & **`draft-ietf-moq-loc`**<br>• **IETF RFC 9626** & **IETF RFC 6464**<br>• **W3C WebCodecs Codec Registry** & **IANA Numbers** |
 
 ---
 
@@ -138,16 +143,18 @@
 
 #### 跨协议实时互转支持矩阵
 
-| 推流协议 (Ingest) ＼ 拉流协议 (Egress) | **HTTP-FLV** | **RTMP** | **RTSP** | **WebRTC (WHEP)** | **MoQ (QUIC / WT)** |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **RTMP / Enhanced RTMP** (`H.264 + AAC`) | ✅ | ✅ | ✅ | ✅ *(H.264 视频¹)* | ✅ *(H.264 + AAC)* |
-| **RTSP** (`H.264 + AAC / Opus`) | ✅ *(AAC²)* | ✅ *(AAC²)* | ✅ | ✅ *(H.264 + Opus¹)* | ✅ *(H.264 + AAC / Opus)* |
-| **WebRTC (WHIP)** (`H.264 + Opus`, 含 Simulcast) | ✅ *(H.264 视频²)* | ✅ *(H.264 视频²)* | ✅ | ✅ *(含 Simulcast 切层)* | ✅ *(H.264 + Opus)* |
-| **MoQ (QUIC / WebTransport)** (`H.264 + Opus / AAC`) | ✅ *(AAC²)* | ✅ *(AAC²)* | ✅ | ✅ *(H.264 + Opus¹)* | ✅ *(H.264 + Opus / AAC)* |
+记全视频编码集合 **`V_ALL = {H.264, HEVC, VP8, VP9, AV1}`**：
 
-> **说明**（当前无服务端音频转码，保持零转码超低延迟直通）：
-> 1. 浏览器标准 WebRTC `WHEP` 音频仅协商 `Opus`（RFC 7587）；当上游推流音频为 `AAC` 时，WHEP 正常下发 `H.264` 视频轨并自动跳过不兼容音频轨。
-> 2. 传统 `FLV` / `RTMP` 容器标准音频使用 `AAC`；当上游推流音频为 `Opus`（如浏览器 WHIP / MoQ WebCodecs 推流）时，HTTP-FLV / RTMP 正常下发 `H.264` 视频轨并跳过 Opus 音频轨，而 `MoQ`、`WHEP` 与 `RTSP` 可完整接收 `H.264 + Opus` 音视频。
+| 推流协议 (Ingest) ＼ 拉流协议 (Egress) | **HTTP-FLV / Enhanced FLV** | **RTMP / Enhanced RTMP** | **RTSP** | **WebRTC (WHEP)** | **MoQ (QUIC / WT)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **RTMP / Enhanced RTMP** (`V_ALL + AAC / Opus`) | ✅ *(V_ALL + AAC / Opus²)* | ✅ *(V_ALL + AAC / Opus)* | ✅ *(V_ALL + AAC / Opus)* | ✅ *(V_ALL + Opus¹)* | ✅ *(V_ALL + AAC / Opus)* |
+| **RTSP** (`V_ALL + AAC / Opus`) | ✅ *(V_ALL + AAC / Opus²)* | ✅ *(V_ALL + AAC / Opus)* | ✅ *(V_ALL + AAC / Opus)* | ✅ *(V_ALL + Opus¹)* | ✅ *(V_ALL + AAC / Opus)* |
+| **WebRTC (WHIP)** (`V_ALL + Opus`, 含 Simulcast) | ✅ *(V_ALL + Opus²)* | ✅ *(V_ALL + Opus)* | ✅ *(V_ALL + Opus)* | ✅ *(V_ALL + Opus，含 Simulcast 切层)* | ✅ *(V_ALL + Opus)* |
+| **MoQ (QUIC / WebTransport)** (`V_ALL + Opus / AAC`) | ✅ *(V_ALL + Opus / AAC²)* | ✅ *(V_ALL + Opus / AAC)* | ✅ *(V_ALL + Opus / AAC)* | ✅ *(V_ALL + Opus¹)* | ✅ *(V_ALL + Opus / AAC)* |
+
+> **说明**（当前无服务端视音频转码，保持零转码超低延迟直通）：
+> 1. 浏览器标准 WebRTC `WHEP` 音频仅协商 `Opus`（RFC 7587）；当上游推流音频为 `AAC` 时，WHEP 正常下发 `V_ALL` 任意协商视频轨并自动跳过不兼容的 `AAC` 音频轨。
+> 2. `RTMP` 与默认 `HTTP-FLV` 完整支持 Enhanced RTMP/FLV v1/v2 FourCC（`hvc1` / `av01` / `vp09` / `vp08` + `Opus` / `mp4a`）；对于不支持 Enhanced Audio `Opus` 或 `ModEx` 的传统 MSE 播放器（如 `mpegts.js`），可通过 `?legacy=1` 参数切换传统 FLV 兼容输出，或使用 YAMS Studio 内置的 Enhanced FLV WebCodecs 播放引擎完整播放 `VP8 / VP9 / AV1 + Opus`。
 
 ---
 
@@ -170,9 +177,9 @@
 - **Overview 全局态势与在线性能剖析**：实时展示全服上下行总吞吐、活跃流/会话分布、60s 滚动告警流、外链监控跳转（Grafana / Jaeger / Prometheus）以及可视化一键 **CPU 火焰图采样器**。
 - **Stream 实时流拓扑与协议深度检视**：
   - 自动绘制 `推流端 → StreamCenter 中枢 → 多协议拉流端` 动态有向拓扑图，直观呈现每条链路的码率、帧率、AV Sync 偏移、队列水位与卡顿率。
-  - 点击任意节点展开协议专属深度检视器（WebRTC ICE 候选对 / DTLS 指纹 / SRTP 套件 / NACK & RTX 效率 / TWCC 延迟、MoQ ALPN / Subgroup 统计 / `RESET_STREAM` 计数、RTMP Chunk 流控、RTSP 传输通道、HTTP-FLV 首帧耗时等）。
-  - **内置多源浏览器推流器**：支持 **WHIP (WebRTC)** 与 **MoQ (WebTransport + WebCodecs H.264/Opus → MSF + LOC)** 两种浏览器直推协议，内置 **合成彩条毫秒表 + 1kHz 整秒蜂鸣同步源**、摄像头麦克风、桌面屏幕共享与本地 MP4 文件循环推流四种信号源。
-  - **内置同屏多协议播放器**：同屏并排播放 **WHEP**（含 Simulcast 空间层实时切换按钮）、**MoQ (WebTransport + WebCodecs)** 与 **HTTP-FLV (`mpegts.js`)**，直观对比端到端毫秒表延迟与音画同步表现，并一键生成 FFmpeg / OBS 推拉流命令。
+  - 点击任意节点展开协议与编码深度检视器（`StreamCenter` 全编码 Profile / Level / Tier / BitDepth / Chroma / CICP 色彩空间与 `AAC` / `Opus` 音频参数、WebRTC ICE 候选对 / DTLS 指纹 / SRTP 套件 / NACK & RTX 效率 / TWCC 延迟、MoQ ALPN / Subgroup 统计 / `RESET_STREAM` 计数、RTMP Chunk 流控、RTSP 传输通道、HTTP-FLV 首帧耗时等）。
+  - **内置多编码多源浏览器推流器**：支持 **WHIP (WebRTC，可选 `H.264` / `HEVC` / `VP8` / `VP9` / `AV1` + `Opus`)** 与 **MoQ (WebTransport + WebCodecs，可选 `H.264` / `HEVC` / `VP8` / `VP9` / `AV1` + `Opus` / `AAC` → MSF + LOC)** 两种浏览器直推协议，自动探测浏览器硬件/软件编码能力，内置 **合成彩条毫秒表 + 1kHz 整秒蜂鸣同步源**、摄像头麦克风、桌面屏幕共享与本地 MP4 文件循环推流四种信号源。
+  - **内置同屏多协议多编码播放器**：同屏并排播放 **WHEP**（全视频编码 + Simulcast 空间层实时切换按钮）、**MoQ (WebTransport + WebCodecs VideoDecoder/AudioDecoder 全编码自适应)** 与 **HTTP-FLV**（`H.264`/`HEVC` 走 `mpegts.js` MSE 播放，`VP8`/`VP9`/`AV1` 与 Enhanced `Opus` 自动切换内置 **Enhanced FLV 流式解复用 + WebCodecs 渲染器**），直观对比端到端毫秒表延迟与音画同步表现，并按当前流编码动态生成匹配的 FFmpeg / OBS 推拉流命令。
 - **Compare 多协议横向对比**：在同一测试流下对齐采样各协议的首帧时间（TTFF）、转发延迟（均值 / P95）、卡顿占比与恢复开销。
 - **TURN 中继专题页** 与 **History 历史会话归档**：监控 TURN 分配池、通道绑定与中继流量，回溯已断开推拉流会话的退出原因与生命周期指标。
 
@@ -184,7 +191,7 @@ HTTP 服务默认监听 `0.0.0.0:8000`，统一承载直播分发、WebRTC 信�
 
 | 分类 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
-| **HTTP-FLV 拉流** | `GET /live_stream/v1/{app}/{stream}` | 拉取指定 `{app}/{stream}` 的实时 HTTP-FLV 流（支持可选 `.flv` 后缀） |
+| **HTTP-FLV 拉流** | `GET /live_stream/v1/{app}/{stream}` | 拉取指定 `{app}/{stream}` 的实时 Legacy / Enhanced HTTP-FLV 流（支持可选 `.flv` 后缀及 `?legacy=1` 传统 MSE 兼容模式） |
 | **WHIP 推流信令** | `POST /webrtc/v1/whip/{app}/{stream}`<br>`POST /webrtc/v1/whip?app={app}&stream={stream}` | 提交 `application/sdp` Offer 发起 WebRTC 推流，返回 `201 Created`、Answer SDP 与会话资源 `Location` |
 | **WHEP 拉流信令** | `POST /webrtc/v1/whep/{app}/{stream}`<br>`POST /webrtc/v1/whep?app={app}&stream={stream}` | 提交 `application/sdp` Offer 发起 WebRTC 拉流，返回 `201 Created`、Answer SDP 与会话资源 `Location` |
 | **WebRTC 会话管理** | `PATCH /webrtc/v1/resource/{session_id}`<br>`DELETE /webrtc/v1/resource/{session_id}` | `PATCH`（`application/trickle-ice-sdpfrag`）注入 Trickle ICE 候选或执行 ICE Restart；`DELETE` 主动销毁会话 |
@@ -198,13 +205,14 @@ HTTP 服务默认监听 `0.0.0.0:8000`，统一承载直播分发、WebRTC 信�
 
 ## 4. Workspace 工程结构
 
-仓库采用 Cargo Workspace 组织（共 **31 个 Rust Crates** + **`studio/` 前端工程**）：
+仓库采用 Cargo Workspace 组织（共 **42 个 Rust Crates** + **`studio/` 前端工程**）：
 
 ```text
 media-server/
 ├── Cargo.toml                 # Workspace 根配置、共享依赖、可选特性与 profiling 构建配置
 ├── config/
-│   └── config.example.ini     # 服务端完整示例配置文件
+│   ├── config.example.ini     # 服务端完整示例配置文件
+│   └── monitoring/            # Prometheus + Grafana + Jaeger OTLP 一键本地监控栈
 ├── src/                       # 四个命令行二进制入口封装
 │   ├── media_server.rs        #   -> yam_server 主流媒体服务器
 │   ├── stun_client.rs         #   -> stun_client STUN / NAT 行为探测工具
@@ -213,22 +221,27 @@ media-server/
 ├── yam_server/                # 主服务器装配、CLI/环境变量覆盖与端到端集成测试
 ├── streamcenter/              # 核心流媒体中枢（Pub/Sub、多 GOP 缓存、MixQueue、Simulcast 调度）
 ├── observability/             # 全栈可观测性原语（Counter/Rate/HdrHistogram/SSE/Prometheus/OTLP/pprof）
-├── adapters/                  # 跨协议媒体帧桥接适配层
-│   ├── flv/                   #   flv-adapter: MediaFrame <-> FLV Tag 互转
-│   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264 / AAC / Opus) 封包解包
-│   └── moq/                   #   moq-adapter: Sans-I/O MediaFrame <-> MSF Catalog + LOC Object 互转
-├── wire/                      # wire-codec: 零拷贝字节/位流读写器、单遍长度回填与 UDP/TCP 统一帧定界
-├── codec/                     # 视音频编解码语法与位流库
-│   ├── common/                #   codec-common: 通用视音频配置、时间戳与 Annex-B / AVCC 工具
-│   ├── h264/                  #   codec-h264: H.264 NALU / RBSP / SPS / PPS / VUI / HRD / AVCC
-│   └── aac/                   #   codec-aac: MPEG-4 AudioSpecificConfig 全规格解析
+├── adapters/                  # 跨协议媒体帧桥接适配层（3 个 Crates）
+│   ├── flv/                   #   flv-adapter: MediaFrame <-> Legacy & Enhanced FLV Tag 互转
+│   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264/HEVC/VP8/VP9/AV1/AAC/Opus) 封包解包
+│   └── moq/                   #   moq-adapter: Sans-I/O MediaFrame <-> MSF Catalog + LOC Object 全编码互转
+├── wire/                      # wire-codec: 零拷贝字节/位流读写器、单遍长度回填、CICP 码点与 UDP/TCP 统一帧定界
+├── codec/                     # 规范级零 I/O 视音频编解码语法与位流库（8 个 Crates）
+│   ├── common/                #   codec-common: 通用视音频配置、时间戳与多编码元数据抽象
+│   ├── h264/                  #   codec-h264: H.264 NALU / RBSP / SPS / PPS / VUI / HRD / avcC
+│   ├── hevc/                  #   codec-hevc: ITU-T H.265 2B NALU / PTL / VPS / SPS / PPS / hvcC / hvc1.*
+│   ├── vp8/                   #   codec-vp8: RFC 6386 布尔熵解码 / 帧头与分区检视 / vpcC v1 & FullBox
+│   ├── vp9/                   #   codec-vp9: VP9 §6.2 未压缩头 / Annex B Superframe / vp09.* 参数串
+│   ├── av1/                   #   codec-av1: AV1 OBU / leb128 / sequence_header_obu / av1C / av01.* 参数串
+│   ├── aac/                   #   codec-aac: MPEG-4 AudioSpecificConfig 全规格解析
+│   └── opus/                  #   codec-opus: RFC 6716 TOC & Code 0..3 / SILK LBRR / RFC 7845 OpusHead & OpusTags / RFC 8486 Ambisonics / dOps
 ├── formats/                   # 纯协议报文格式与 Sans-I/O 编解码层（11 个 Crates）
 │   ├── amf/                   #   amf-formats: AMF0 / AMF3 序列化与反序列化
-│   ├── flv/                   #   flv-formats: FLV 与 Enhanced FLV Tag 格式
+│   ├── flv/                   #   flv-formats: FLV 与 Enhanced FLV Tag（FourCC / Multitrack / ModEx）格式
 │   ├── rtmp/                  #   rtmp-formats: RTMP 握手、Chunk 与控制/命令消息
 │   ├── rtsp/                  #   rtsp-formats: RTSP 1.0 / 2.0 报文与传输头解析
 │   ├── sdp/                   #   sdp-formats: RFC 8866 SDP 核心解析与扩展注册框架
-│   ├── rtp/                   #   rtp-formats: RTP / RTCP / 头部扩展 / H.264 / AAC / Opus / RTX / TWCC / REMB
+│   ├── rtp/                   #   rtp-formats: RTP / RTCP / 头部扩展 / H.264 / HEVC / VP8 / VP9 / AV1 / AAC / Opus / RTX / TWCC / REMB
 │   ├── webrtc/                #   webrtc-formats: WebRTC SDP 扩展（ICE / DTLS / BUNDLE / MSID / RID / Simulcast）与 RFC 4571
 │   ├── stun/                  #   stun-formats: RFC 8489 / RFC 5780 / RFC 8445 STUN 报文与完整性校验
 │   ├── turn/                  #   turn-formats: RFC 8656 / RFC 8016 TURN 属性与 ChannelData 报文
@@ -310,15 +323,21 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency
   -c:a aac -ar 48000 -ac 2 -b:a 128k \
   -f flv rtmp://127.0.0.1:1935/live/camera_01
 
-# 2. FFmpeg RTSP (TCP Interleaved) 推流
+# 2. FFmpeg Enhanced RTMP 多编码推流（例如 HEVC / AV1 + Opus）
+ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=1000:sample_rate=48000 \
+  -c:v libx265 -pix_fmt yuv420p -g 60 -b:v 2000k \
+  -c:a libopus -ar 48000 -ac 2 -b:a 128k \
+  -f flv rtmp://127.0.0.1:1935/live/hevc_01
+
+# 3. FFmpeg RTSP (TCP Interleaved) 推流（支持 H.264 / HEVC / VP8 / VP9 / AV1 + Opus / AAC）
 ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=1000:sample_rate=48000 \
   -c:v libx264 -pix_fmt yuv420p -profile:v baseline -g 60 \
   -c:a libopus -ar 48000 -ac 2 \
   -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/live/camera_01
 
-# 3. FFplay 多协议拉流验证
-ffplay http://127.0.0.1:8000/live_stream/v1/live/camera_01      # HTTP-FLV 拉流
-ffplay rtmp://127.0.0.1:1935/live/camera_01                     # RTMP 拉流
+# 4. FFplay 多协议拉流验证
+ffplay http://127.0.0.1:8000/live_stream/v1/live/camera_01      # HTTP-FLV / Enhanced FLV 拉流
+ffplay rtmp://127.0.0.1:1935/live/camera_01                     # RTMP / Enhanced RTMP 拉流
 ffplay -rtsp_transport tcp rtsp://127.0.0.1:8554/live/camera_01 # RTSP 拉流
 ```
 
@@ -423,24 +442,30 @@ jaeger_url = http://127.0.0.1:16686
 | [RFC 5761](https://www.rfc-editor.org/rfc/rfc5761) | Multiplexing RTP Data and Control Packets on a Single Port (`rtcp-mux`) | `webrtc-formats`, `webrtc-server` |
 | [RFC 5764](https://www.rfc-editor.org/rfc/rfc5764) | Datagram Transport Layer Security (DTLS) Extension to Establish Keys for SRTP | `webrtc-server` |
 | [RFC 5780](https://www.rfc-editor.org/rfc/rfc5780) | NAT Behavior Discovery Using Session Traversal Utilities for NAT (STUN) | `stun-formats`, `stun-server`, `stun_client` |
-| [RFC 6184](https://www.rfc-editor.org/rfc/rfc6184) | RTP Payload Format for H.264 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server` |
+| [RFC 6184](https://www.rfc-editor.org/rfc/rfc6184) | RTP Payload Format for H.264 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | [RFC 6347](https://www.rfc-editor.org/rfc/rfc6347) | Datagram Transport Layer Security Version 1.2 (DTLS 1.2) | `webrtc-server` |
+| [RFC 6381](https://www.rfc-editor.org/rfc/rfc6381) | The `'Codecs'` and `'Profiles'` Parameters for `"Bucket"` Media Types | `codec-hevc`, `codec-vp9`, `codec-av1`, `moq-formats` |
+| [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386) | VP8 Data Format and Decoding Guide | `codec-vp8` |
 | [RFC 6464](https://www.rfc-editor.org/rfc/rfc6464) | A Real-time Transport Protocol (RTP) Header Extension for Client-to-Mixer Audio Level Indication | `moq-formats` (LOC header extension) |
 | [RFC 6544](https://www.rfc-editor.org/rfc/rfc6544) | TCP Candidates with Interactive Connectivity Establishment (ICE) | `webrtc-formats`, `webrtc-server` |
-| [RFC 6716](https://www.rfc-editor.org/rfc/rfc6716) | Definition of the Opus Audio Codec | `codec-common`, `rtp-adapter`, `moq-adapter` |
+| [RFC 6716](https://www.rfc-editor.org/rfc/rfc6716) | Definition of the Opus Audio Codec | `codec-opus`, `codec-common`, `rtp-adapter`, `moq-adapter` |
 | [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750) | The OAuth 2.0 Authorization Framework: Bearer Token Usage | `server-utils` |
 | [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541) | HPACK: Header Compression for HTTP/2 (Canonical Huffman Table reused by QPACK) | `moq-formats` |
-| [RFC 7587](https://www.rfc-editor.org/rfc/rfc7587) | RTP Payload Format for the Opus Speech and Audio Codec | `rtp-formats`, `rtp-adapter`, `webrtc-server` |
+| [RFC 7587](https://www.rfc-editor.org/rfc/rfc7587) | RTP Payload Format for the Opus Speech and Audio Codec | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | [RFC 7617](https://www.rfc-editor.org/rfc/rfc7617) | The 'Basic' HTTP Authentication Scheme | `server-utils` |
 | [RFC 7675](https://www.rfc-editor.org/rfc/rfc7675) | Session Traversal Utilities for NAT (STUN) Usage for Consent Freshness | `webrtc-server` |
 | [RFC 7714](https://www.rfc-editor.org/rfc/rfc7714) | AES-GCM Authenticated Encryption in the Secure Real-time Transport Protocol (SRTP) | `webrtc-server` |
+| [RFC 7741](https://www.rfc-editor.org/rfc/rfc7741) | RTP Payload Format for VP8 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
+| [RFC 7798](https://www.rfc-editor.org/rfc/rfc7798) | RTP Payload Format for High Efficiency Video Coding (HEVC) | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | [RFC 7826](https://www.rfc-editor.org/rfc/rfc7826) | Real-Time Streaming Protocol Version 2.0 (RTSP 2.0) | `rtsp-formats`, `rtsp-server` |
+| [RFC 7845](https://www.rfc-editor.org/rfc/rfc7845) | Ogg Encapsulation for the Opus Audio Codec (`OpusHead` & `OpusTags`) | `codec-opus`, `flv-adapter`, `moq-adapter` |
 | [RFC 7983](https://www.rfc-editor.org/rfc/rfc7983) | Multiplexing Scheme Updates for Secure Real-time Transport Protocol (SRTP) Extension for DTLS | `webrtc-server` |
 | [RFC 8016](https://www.rfc-editor.org/rfc/rfc8016) | Mobility with Traversal Using Relays around NAT (TURN) | `turn-formats`, `turn-server` |
 | [RFC 8122](https://www.rfc-editor.org/rfc/rfc8122) | Connection-Oriented Media Transport over the Transport Layer Security (TLS) Protocol in SDP | `webrtc-formats`, `webrtc-server` |
 | [RFC 8285](https://www.rfc-editor.org/rfc/rfc8285) | A General Mechanism for RTP Header Extensions | `rtp-formats`, `webrtc-formats`, `webrtc-server` |
 | [RFC 8445](https://www.rfc-editor.org/rfc/rfc8445) | Interactive Connectivity Establishment (ICE): A Protocol for Network Address Translator (NAT) Traversal | `stun-formats`, `webrtc-formats`, `webrtc-server` |
 | [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) | The Transport Layer Security (TLS) Protocol Version 1.3 | `moq-server` |
+| [RFC 8486](https://www.rfc-editor.org/rfc/rfc8486) | Ambisonics in an Ogg Opus Container (Channel Mapping Families 2 & 3) | `codec-opus` |
 | [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489) | Session Traversal Utilities for NAT (STUN) *(obsoletes RFC 5389)* | `stun-formats`, `stun-server`, `stun_client` |
 | [RFC 8656](https://www.rfc-editor.org/rfc/rfc8656) | Traversal Using Relays around NAT (TURN): Relay Extensions to STUN *(obsoletes RFC 5766 & RFC 6156)* | `turn-formats`, `turn-server`, `turn_server` |
 | [RFC 8829](https://www.rfc-editor.org/rfc/rfc8829) | JavaScript Session Establishment Protocol (JSEP) | `webrtc-formats`, `webrtc-server`, `http-server` |
@@ -458,6 +483,7 @@ jaeger_url = http://127.0.0.1:16686
 | [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204) | QPACK: Field Compression for HTTP/3 | `moq-formats` |
 | [RFC 9297](https://www.rfc-editor.org/rfc/rfc9297) | HTTP Datagrams and the Capsule Protocol | `moq-formats`, `moq-server` |
 | [RFC 9626](https://www.rfc-editor.org/rfc/rfc9626) | Video Frame Marking RTP Header Extension | `moq-formats` (LOC header extension) |
+| [RFC 9628](https://www.rfc-editor.org/rfc/rfc9628) | RTP Payload Format for VP9 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | [RFC 9725](https://www.rfc-editor.org/rfc/rfc9725) | WebRTC-HTTP Ingestion Protocol (WHIP) | `http-server`, `webrtc-server` |
 
 ### IETF Internet-Drafts
@@ -472,19 +498,27 @@ jaeger_url = http://127.0.0.1:16686
 | [`draft-holmer-rmcat-transport-wide-cc-extensions-01`](https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01) | RTP Extensions for Transport-Wide Congestion Control (TWCC) | `rtp-formats`, `webrtc-server` |
 | [`draft-alvestrand-rmcat-remb-03`](https://datatracker.ietf.org/doc/html/draft-alvestrand-rmcat-remb-03) | RTCP Message for Receiver Estimated Maximum Bitrate (REMB) | `rtp-formats`, `webrtc-server` |
 
-### ITU-T、ISO/IEC、W3C、CNCF 与行业规范
+### ITU-T、ISO/IEC、AOMedia、W3C、CNCF 与行业规范
 
 | 规范机构与编号 | 规范名称 | 对应模块 |
 | :--- | :--- | :--- |
 | **ITU-T Rec. H.264** / **ISO/IEC 14496-10** | Advanced Video Coding for Generic Audiovisual Services (AVC) | `codec-h264`, `codec-common` |
-| **ISO/IEC 14496-15** | Carriage of NAL Unit Structured Video in the ISO Base Media File Format (`AVCDecoderConfigurationRecord`) | `codec-h264`, `flv-adapter`, `moq-adapter` |
+| **ITU-T Rec. H.265** / **ISO/IEC 23008-2** | High Efficiency Video Coding (HEVC) | `codec-hevc`, `codec-common` |
+| **ITU-T Rec. H.273** / **ISO/IEC 23091-2** | Coding-Independent Code Points (CICP) for Video Signal Type Identification | `wire-codec`, `codec-vp8`, `codec-vp9`, `codec-av1` |
+| **ISO/IEC 14496-15** | Carriage of NAL Unit Structured Video in the ISO Base Media File Format (`avcC`, `hvcC`, Annex E.3) | `codec-h264`, `codec-hevc`, `flv-adapter`, `moq-adapter` |
 | **ISO/IEC 14496-3** | Coding of Audio-Visual Objects — Part 3: Audio (MPEG-4 AAC) | `codec-aac`, `codec-common` |
+| **AOMedia AV1 v1.0.0** | AV1 Bitstream & Decoding Process Specification (`OBU`, `sequence_header_obu`) | `codec-av1`, `codec-common` |
+| **AOMedia AV1-ISOBMFF v1.2.0** | AV1 Codec ISO Media File Format Binding (`AV1CodecConfigurationRecord` / `av1C` & `av01.*`) | `codec-av1`, `flv-adapter`, `moq-adapter` |
+| **AOMedia RTP AV1 v1.0** | RTP Payload Format for AV1 (Aggregation Header, OBU Elements & `fmtp`) | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
+| **WebM VP9 v0.6** | VP9 Bitstream & Decoding Process Specification (§6.2 Uncompressed Header & Annex B Superframes) | `codec-vp9`, `codec-common` |
+| **WebM VP-ISOBMFF** | VP Codec ISO Media File Format Binding (`VPCodecConfigurationRecord` / `vpcC` v1 & `vp09.*`) | `codec-vp8`, `codec-vp9`, `flv-adapter`, `moq-adapter` |
+| **Xiph.Org Opus-ISOBMFF** | Encapsulation of Opus in ISO Base Media File Format (`OpusSpecificBox` / `dOps`) | `codec-opus` |
 | **Adobe RTMP v1.0** | Real-Time Messaging Protocol Specification | `rtmp-formats`, `rtmp-server` |
 | **Adobe AMF0 / AMF3** | Action Message Format — AMF 0 & AMF 3 Specifications | `amf-formats`, `rtmp-formats`, `flv-formats` |
 | **Adobe FLV v10.1** | Adobe Flash Video File Format Specification Version 10.1 | `flv-formats`, `flv-adapter`, `http-server` |
-| **Veovera Enhanced RTMP v1 / v2** | Enhanced RTMP & Enhanced FLV Specification (FourCC Codec Signaling) | `flv-formats`, `rtmp-formats` |
+| **Veovera Enhanced RTMP v1 / v2** | Enhanced RTMP & Enhanced FLV Specification (FourCC Video/Audio, Multitrack & `ModEx`) | `flv-formats`, `flv-adapter`, `rtmp-formats`, `rtmp-server` |
 | **W3C WebTransport** | WebTransport API Specification | `moq-server`, `studio` |
-| **W3C WebCodecs** | WebCodecs API & WebCodecs Codec Registry | `moq-formats`, `studio` |
+| **W3C WebCodecs** | WebCodecs API & WebCodecs Codec Registry | `moq-formats`, `moq-adapter`, `studio` |
 | **W3C Media Source Extensions** | Media Source Extensions (MSE) | `studio` (`mpegts.js` HTTP-FLV playback) |
 | **W3C Server-Sent Events** | Server-Sent Events (`text/event-stream`) | `http-server`, `studio` |
 | **W3C Trace Context** | Trace Context (`traceparent`) | `observability`, `http-server` |

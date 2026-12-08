@@ -1,0 +1,135 @@
+//! Normative Zero-I/O VP9 codec structures built on [`wire_codec`]:
+//! - **VP9 Bitstream Spec §6.2**: Uncompressed frame header parser & writer ([`header::Vp9FrameHeader`], [`header::Vp9Profile`], [`header::Vp9ColorConfig`])
+//! - **VP9 Bitstream Spec Annex B**: Superframe index zero-copy splitter & packer ([`superframe::split_superframe`], [`superframe::pack_superframe`])
+//! - **WebM / ISO-BMFF / WebCodecs**: `vpcC` bridge & `vp09.PP.LL.DD...` codec string parameters ([`config::Vp09CodecStringParams`])
+
+pub mod config;
+pub mod errors;
+pub mod header;
+pub mod superframe;
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use tokio_util::bytes::Bytes;
+
+    use crate::{
+        config::{Vp09CodecStringParams, VpBitDepth, vpcc_from_vp9_intra_info},
+        errors::Vp9CodecError,
+        header::{
+            Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
+            Vp9IntraFrameInfo, Vp9Profile,
+        },
+        superframe::{pack_superframe, split_superframe},
+    };
+
+    #[test]
+    fn test_vp9_keyframe_profile0_and_profile2_10bit_and_interframe_roundtrip() {
+        // Profile 0 1920x1080 BT.709 keyframe
+        let kf0 = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Bt709,
+                        color_range: Vp9ColorRange::StudioSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(1920).unwrap(),
+                    height: NonZeroU32::new(1080).unwrap(),
+                    render_width: NonZeroU32::new(1920).unwrap(),
+                    render_height: NonZeroU32::new(1080).unwrap(),
+                },
+            },
+        };
+        let raw0 = kf0.encode_prefix_with_tail(&[0xAA, 0xBB]).unwrap();
+        let parsed0 = Vp9FrameHeader::inspect(&raw0).unwrap();
+        assert_eq!(parsed0, kf0);
+        assert!(parsed0.is_keyframe());
+
+        let vpcc = vpcc_from_vp9_intra_info(parsed0.profile, parsed0.intra_info().unwrap(), None);
+        let codec_params = Vp09CodecStringParams::from(&vpcc);
+        assert_eq!(codec_params.to_string(), "00.40.08.00.01.01.01.00");
+        assert_eq!(
+            "00.40.08.00.01.01.01.00"
+                .parse::<Vp09CodecStringParams>()
+                .unwrap(),
+            codec_params
+        );
+        assert_eq!(u8::from(Vp9ColorSpace::try_from(5u8).unwrap()), 5);
+        assert!(matches!(
+            Vp9ColorSpace::try_from(8u8),
+            Err(Vp9CodecError::InvalidColorSpace(8))
+        ));
+
+        // Profile 2 3840x2160 10-bit BT.2020 keyframe with distinct render size
+        let kf2 = Vp9FrameHeader {
+            profile: Vp9Profile::Profile2,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: true,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: VpBitDepth::Bit10,
+                        color_space: Vp9ColorSpace::Bt2020,
+                        color_range: Vp9ColorRange::FullSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(3840).unwrap(),
+                    height: NonZeroU32::new(2160).unwrap(),
+                    render_width: NonZeroU32::new(4096).unwrap(),
+                    render_height: NonZeroU32::new(2160).unwrap(),
+                },
+            },
+        };
+        let raw2 = kf2.encode_prefix_with_tail(&[0x55]).unwrap();
+        assert_eq!(Vp9FrameHeader::inspect(&raw2).unwrap(), kf2);
+
+        // Profile 0 + sRGB must be rejected per §6.2.2
+        let invalid_srgb = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Srgb,
+                        color_range: Vp9ColorRange::FullSwing,
+                        subsampling_x: false,
+                        subsampling_y: false,
+                    },
+                    width: NonZeroU32::new(640).unwrap(),
+                    height: NonZeroU32::new(360).unwrap(),
+                    render_width: NonZeroU32::new(640).unwrap(),
+                    render_height: NonZeroU32::new(360).unwrap(),
+                },
+            },
+        };
+        assert!(matches!(
+            invalid_srgb.encode_prefix_with_tail(&[]),
+            Err(Vp9CodecError::InvalidSrgbProfile(0))
+        ));
+    }
+
+    #[test]
+    fn test_vp9_annex_b_superframe_pack_and_zero_copy_split() {
+        let altref = Bytes::from(vec![0x82; 300]); // > 255 bytes -> 2-byte size entries
+        let visible = Bytes::from_static(&[0x86, 0x11, 0x22, 0x33]);
+        let packed = pack_superframe(&[altref.clone(), visible.clone()]).unwrap();
+        assert_eq!(packed.len(), 300 + 4 + (2 + 2 * 2));
+
+        let split = split_superframe(packed.clone()).unwrap();
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0], altref);
+        assert_eq!(split[1], visible);
+        // Zero-copy slice check
+        assert_eq!(split[0].as_ptr(), packed.as_ptr());
+    }
+}

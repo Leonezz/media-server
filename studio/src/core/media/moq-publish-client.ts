@@ -17,6 +17,109 @@ import {
   type MsfTrackDescriptor,
 } from './moq-wire';
 
+export type MoqVideoCodecKind = 'h264' | 'vp8' | 'vp9' | 'av1' | 'hevc';
+export type MoqAudioCodecKind = 'opus' | 'aac' | 'none';
+
+export interface MoqCodecSupport {
+  video: Record<MoqVideoCodecKind, boolean>;
+  audio: Record<Exclude<MoqAudioCodecKind, 'none'>, boolean>;
+}
+
+export function resolveMoqVideoCodecString(
+  kind: MoqVideoCodecKind,
+  width: number,
+  height: number,
+  fps: number,
+): string {
+  const highLoad = width * height > 1280 * 720 || fps > 30;
+  switch (kind) {
+    case 'h264':
+      return highLoad ? 'avc1.42002a' : 'avc1.42001f';
+    case 'vp8':
+      return 'vp8';
+    case 'vp9':
+      return highLoad ? 'vp09.00.40.08' : 'vp09.00.31.08';
+    case 'av1':
+      return width * height > 1920 * 1080 || fps > 30 ? 'av01.0.09M.08' : 'av01.0.08M.08';
+    case 'hevc':
+      return highLoad ? 'hvc1.1.6.L120.B0' : 'hvc1.1.6.L93.B0';
+  }
+}
+
+function buildBaseVideoEncoderConfig(
+  kind: MoqVideoCodecKind,
+  width: number,
+  height: number,
+  fps: number,
+  maxBitrateKbps: number,
+): VideoEncoderConfig {
+  const cfg: VideoEncoderConfig & { hevc?: { format: string } } = {
+    codec: resolveMoqVideoCodecString(kind, width, height, fps),
+    width,
+    height,
+    bitrate: maxBitrateKbps * 1000,
+    framerate: fps,
+    latencyMode: 'realtime',
+  };
+  if (kind === 'h264') {
+    cfg.avc = { format: 'avc' };
+  } else if (kind === 'hevc') {
+    cfg.hevc = { format: 'hevc' };
+  }
+  return cfg;
+}
+
+export async function probeSupportedMoqCodecs(
+  width = 1280,
+  height = 720,
+  fps = 30,
+): Promise<MoqCodecSupport> {
+  const video: Record<MoqVideoCodecKind, boolean> = {
+    h264: false,
+    vp8: false,
+    vp9: false,
+    av1: false,
+    hevc: false,
+  };
+  const audio: Record<Exclude<MoqAudioCodecKind, 'none'>, boolean> = {
+    opus: false,
+    aac: false,
+  };
+
+  if (typeof VideoEncoder !== 'undefined' && typeof VideoEncoder.isConfigSupported === 'function') {
+    for (const kind of ['h264', 'vp8', 'vp9', 'av1', 'hevc'] as const) {
+      try {
+        const base = buildBaseVideoEncoderConfig(kind, width, height, fps, 1500);
+        const res = await VideoEncoder.isConfigSupported(base);
+        video[kind] = Boolean(res.supported);
+      } catch {
+        video[kind] = false;
+      }
+    }
+  }
+
+  if (typeof AudioEncoder !== 'undefined' && typeof AudioEncoder.isConfigSupported === 'function') {
+    for (const [k, codec] of [
+      ['opus', 'opus'],
+      ['aac', 'mp4a.40.2'],
+    ] as const) {
+      try {
+        const res = await AudioEncoder.isConfigSupported({
+          codec,
+          sampleRate: 48000,
+          numberOfChannels: 2,
+          bitrate: 128000,
+        });
+        audio[k] = Boolean(res.supported);
+      } catch {
+        audio[k] = false;
+      }
+    }
+  }
+
+  return { video, audio };
+}
+
 export interface MoqPublishOptions {
   httpBaseUrl: string;
   app: string;
@@ -26,6 +129,8 @@ export interface MoqPublishOptions {
   height: number;
   fps: number;
   maxBitrateKbps: number;
+  videoCodec?: MoqVideoCodecKind;
+  audioCodec?: MoqAudioCodecKind;
   onStateChange?: (label: string) => void;
 }
 
@@ -37,9 +142,70 @@ const ALIAS_CATALOG = 1;
 const ALIAS_VIDEO = 2;
 const ALIAS_AUDIO = 3;
 
+// Standard 2-byte ISO/IEC 14496-3 AudioSpecificConfig for AAC-LC (AOT=2), 48kHz (idx=3), Stereo (ch=2)
+const DEFAULT_AAC_LC_48K_STEREO_ASC = new Uint8Array([0x11, 0x90]);
+
 export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPublishHandle> {
   if (typeof VideoEncoder === 'undefined') {
     throw new Error('当前浏览器不支持 WebCodecs VideoEncoder API');
+  }
+
+  const videoCodecKind: MoqVideoCodecKind = opts.videoCodec ?? 'h264';
+  const audioCodecKind: MoqAudioCodecKind = opts.audioCodec ?? 'opus';
+  const baseVideoCfg = buildBaseVideoEncoderConfig(
+    videoCodecKind,
+    opts.width,
+    opts.height,
+    opts.fps,
+    opts.maxBitrateKbps,
+  );
+
+  let selectedVideoCfg: VideoEncoderConfig = baseVideoCfg;
+  if (typeof VideoEncoder.isConfigSupported === 'function') {
+    let supported = false;
+    try {
+      const hwSup = await VideoEncoder.isConfigSupported({
+        ...baseVideoCfg,
+        hardwareAcceleration: 'prefer-hardware',
+      });
+      if (hwSup.supported && hwSup.config) {
+        selectedVideoCfg = hwSup.config;
+        supported = true;
+      }
+    } catch {
+      // try default acceleration below
+    }
+    if (!supported) {
+      const swSup = await VideoEncoder.isConfigSupported(baseVideoCfg).catch(() => ({
+        supported: false,
+        config: undefined,
+      }));
+      if (!swSup.supported) {
+        throw new Error(
+          `当前浏览器 WebCodecs VideoEncoder 不支持 ${videoCodecKind.toUpperCase()} (${baseVideoCfg.codec}) 编码`,
+        );
+      }
+      if (swSup.config) selectedVideoCfg = swSup.config;
+    }
+  }
+
+  const wantsAudio =
+    audioCodecKind !== 'none' &&
+    opts.mediaStream.getAudioTracks().length > 0 &&
+    typeof AudioEncoder !== 'undefined';
+  const targetAudioCodecStr = audioCodecKind === 'aac' ? 'mp4a.40.2' : 'opus';
+  if (wantsAudio && typeof AudioEncoder.isConfigSupported === 'function') {
+    const aSup = await AudioEncoder.isConfigSupported({
+      codec: targetAudioCodecStr,
+      sampleRate: 48000,
+      numberOfChannels: 2,
+      bitrate: 128000,
+    }).catch(() => ({ supported: false }));
+    if (!aSup.supported) {
+      throw new Error(
+        `当前浏览器 WebCodecs AudioEncoder 不支持 ${audioCodecKind.toUpperCase()} (${targetAudioCodecStr}) 编码，请切换为 Opus 或无音频`,
+      );
+    }
   }
 
   opts.onStateChange?.('WebTransport 握手中...');
@@ -77,52 +243,68 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   await announceTrack(0, 'catalog', ALIAS_CATALOG);
   await announceTrack(2, 'video', ALIAS_VIDEO);
 
-  const hasAudioTrack =
-    opts.mediaStream.getAudioTracks().length > 0 && typeof AudioEncoder !== 'undefined';
+  const hasAudioTrack = wantsAudio;
   if (hasAudioTrack) {
     await announceTrack(4, 'audio', ALIAS_AUDIO);
   }
 
   let catalogGroupId = 0;
   let lastCatalogB64: string | null = null;
-  const publishCatalogIfNeeded = async (avccBytes: Uint8Array | null) => {
+  let activeVideoCodecStr = selectedVideoCfg.codec;
+  let latestVideoDesc: Uint8Array | null = null;
+  let latestAudioDesc: Uint8Array | null =
+    audioCodecKind === 'aac' ? DEFAULT_AAC_LC_48K_STEREO_ASC : null;
+
+  const publishCatalogIfNeeded = async () => {
     const tracks: MsfTrackDescriptor[] = [];
-    if (avccBytes && avccBytes.length >= 4) {
-      const pHex = avccBytes[1].toString(16).padStart(2, '0');
-      const cHex = avccBytes[2].toString(16).padStart(2, '0');
-      const lHex = avccBytes[3].toString(16).padStart(2, '0');
-      tracks.push({
-        name: 'video',
-        packaging: 'loc',
-        role: 'video',
-        isLive: true,
-        streamMapping: 'group',
-        codec: `avc1.${pHex}${cHex}${lHex}`,
-        width: opts.width,
-        height: opts.height,
-        framerate: opts.fps,
-        bitrate: opts.maxBitrateKbps * 1000,
-        timescale: LOC_MICROSECOND_TIMESCALE,
-        initData: bytesToBase64(avccBytes),
-        renderGroup: 1,
-      });
+    let vCodec = activeVideoCodecStr;
+    if (videoCodecKind === 'h264' && latestVideoDesc && latestVideoDesc.length >= 4) {
+      const pHex = latestVideoDesc[1].toString(16).padStart(2, '0');
+      const cHex = latestVideoDesc[2].toString(16).padStart(2, '0');
+      const lHex = latestVideoDesc[3].toString(16).padStart(2, '0');
+      vCodec = `avc1.${pHex}${cHex}${lHex}`;
+    } else if (videoCodecKind === 'hevc' && !latestVideoDesc && vCodec.startsWith('hvc1.')) {
+      vCodec = `hev1.${vCodec.slice(5)}`;
     }
+
+    const vTrackDesc: MsfTrackDescriptor = {
+      name: 'video',
+      packaging: 'loc',
+      role: 'video',
+      isLive: true,
+      streamMapping: 'group',
+      codec: vCodec,
+      width: opts.width,
+      height: opts.height,
+      framerate: opts.fps,
+      bitrate: opts.maxBitrateKbps * 1000,
+      timescale: LOC_MICROSECOND_TIMESCALE,
+      renderGroup: 1,
+    };
+    if (latestVideoDesc && latestVideoDesc.length > 0) {
+      vTrackDesc.initData = bytesToBase64(latestVideoDesc);
+    }
+    tracks.push(vTrackDesc);
+
     if (hasAudioTrack) {
-      tracks.push({
+      const aTrackDesc: MsfTrackDescriptor = {
         name: 'audio',
         packaging: 'loc',
         role: 'audio',
         isLive: true,
         streamMapping: 'group',
-        codec: 'opus',
+        codec: targetAudioCodecStr,
         samplerate: 48000,
         channelConfig: '2',
         bitrate: 128000,
         timescale: LOC_MICROSECOND_TIMESCALE,
         renderGroup: 1,
-      });
+      };
+      if (latestAudioDesc && latestAudioDesc.length > 0) {
+        aTrackDesc.initData = bytesToBase64(latestAudioDesc);
+      }
+      tracks.push(aTrackDesc);
     }
-    if (tracks.length === 0) return;
 
     const snap: MsfCatalogSnapshot = {
       version: 1,
@@ -178,6 +360,13 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     audioSendChain = audioSendChain.then(fn).catch(() => {});
   };
 
+  // For VP8 / VP9 / AV1, publish the initial MSF Catalog immediately so audio is never blocked
+  // even when VideoEncoder omits out-of-band `decoderConfig.description`.
+  if (videoCodecKind === 'vp8' || videoCodecKind === 'vp9' || videoCodecKind === 'av1') {
+    await publishCatalogIfNeeded();
+    catalogReady = true;
+  }
+
   const vEncoder = new VideoEncoder({
     output: (chunk, meta) => {
       if (stopped) return;
@@ -194,11 +383,18 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
             ? new Uint8Array(desc)
             : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
       }
+      const metaCodec = meta?.decoderConfig?.codec;
 
       enqueueVideoSend(async () => {
         if (stopped) return;
-        if (descBytes) {
-          await publishCatalogIfNeeded(descBytes);
+        if (metaCodec) {
+          activeVideoCodecStr = metaCodec;
+        }
+        if (descBytes && descBytes.length > 0) {
+          latestVideoDesc = descBytes;
+        }
+        if (descBytes || !catalogReady || (isKey && metaCodec)) {
+          await publishCatalogIfNeeded();
           catalogReady = true;
         }
         if (isKey || videoWriter === null) {
@@ -246,37 +442,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     },
   });
 
-  // H.264 Level 3.1 (`1f`) caps at 1280x720@30; use Level 4.2 (`2a`) for 1080p or 60fps
-  const h264CodecId =
-    opts.width * opts.height > 1280 * 720 || opts.fps > 30 ? 'avc1.42002a' : 'avc1.42001f';
-
-  const baseVideoCfg: VideoEncoderConfig = {
-    codec: h264CodecId,
-    width: opts.width,
-    height: opts.height,
-    bitrate: opts.maxBitrateKbps * 1000,
-    framerate: opts.fps,
-    latencyMode: 'realtime',
-    avc: { format: 'avc' },
-  };
-  let configuredHw = false;
-  if (typeof VideoEncoder.isConfigSupported === 'function') {
-    try {
-      const hwSup = await VideoEncoder.isConfigSupported({
-        ...baseVideoCfg,
-        hardwareAcceleration: 'prefer-hardware',
-      });
-      if (hwSup.supported && hwSup.config) {
-        vEncoder.configure(hwSup.config);
-        configuredHw = true;
-      }
-    } catch {
-      // fallback to default config
-    }
-  }
-  if (!configuredHw) {
-    vEncoder.configure(baseVideoCfg);
-  }
+  vEncoder.configure(selectedVideoCfg);
 
   // Drive video frames via MediaStreamTrackProcessor if available, else Canvas pump
   let videoPumpTimer: number | null = null;
@@ -353,10 +519,20 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
 
   if (hasAudioTrack && aTrack && AudioProcCtor) {
     aEncoder = new AudioEncoder({
-      output: (chunk) => {
-        if (stopped || !catalogReady) return;
+      output: (chunk, meta) => {
+        if (stopped) return;
         const abuf = new Uint8Array(chunk.byteLength);
         chunk.copyTo(abuf);
+        let aDescBytes: Uint8Array | null = null;
+        const aDesc = meta?.decoderConfig?.description;
+        if (aDesc) {
+          aDescBytes =
+            aDesc instanceof ArrayBuffer
+              ? new Uint8Array(aDesc)
+              : new Uint8Array(aDesc.buffer, aDesc.byteOffset, aDesc.byteLength);
+        }
+        if (!catalogReady && !aDescBytes) return;
+
         const frameDurUs = chunk.duration && chunk.duration > 0 ? chunk.duration : 20_000;
         const wallStartPtsUs = Math.max(
           0,
@@ -367,7 +543,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
           ptsUs = wallStartPtsUs;
         } else {
           const expectedPtsUs = lastAudioPtsUs + frameDurUs;
-          // Keep sample-accurate 20ms stepping, but re-lock if WebAudio underruns > 35ms under CPU load
+          // Keep sample-accurate stepping, but re-lock if WebAudio underruns > 35ms under CPU load
           ptsUs =
             Math.abs(wallStartPtsUs - expectedPtsUs) > 35_000
               ? Math.max(lastAudioPtsUs + 1_000, wallStartPtsUs)
@@ -376,7 +552,14 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
         lastAudioPtsUs = ptsUs;
 
         enqueueAudioSend(async () => {
-          if (stopped || !catalogReady) return;
+          if (stopped) return;
+          if (aDescBytes && aDescBytes.length > 0) {
+            latestAudioDesc = aDescBytes;
+            if (catalogReady) {
+              await publishCatalogIfNeeded();
+            }
+          }
+          if (!catalogReady) return;
           const targetGroup = Math.max(0, currentVideoGroup);
           if (audioWriter === null || targetGroup !== audioGroup) {
             if (audioWriter) {
@@ -418,7 +601,7 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
     });
 
     aEncoder.configure({
-      codec: 'opus',
+      codec: targetAudioCodecStr,
       sampleRate: 48000,
       numberOfChannels: 2,
       bitrate: 128000,

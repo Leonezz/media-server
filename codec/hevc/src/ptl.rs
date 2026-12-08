@@ -1,0 +1,605 @@
+//! ITU-T H.265 §7.3.3 `profile_tier_level()` and ISO/IEC 14496-15 Annex E.3 RFC 6381 codec suffix
+//! formatting & parsing.
+
+use std::{fmt, str::FromStr};
+
+use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+
+use crate::errors::{HevcCodecError, HevcCodecResult};
+
+/// Closed 2-bit ITU-T H.265 `general_profile_space` (`0..=3`).
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HevcProfileSpace {
+    #[default]
+    General = 0,
+    A = 1,
+    B = 2,
+    C = 3,
+}
+
+impl HevcProfileSpace {
+    #[inline]
+    pub const fn from_2bits(val: u8) -> Self {
+        match val & 0x03 {
+            0 => Self::General,
+            1 => Self::A,
+            2 => Self::B,
+            _ => Self::C,
+        }
+    }
+
+    pub fn try_from_u8(val: u8) -> HevcCodecResult<Self> {
+        if val > 3 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "general_profile_space",
+                reason: format!("{val} out of 2-bit range 0..=3"),
+            });
+        }
+        Ok(Self::from_2bits(val))
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn rfc6381_prefix(self) -> &'static str {
+        match self {
+            Self::General => "",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+        }
+    }
+}
+
+impl TryFrom<u8> for HevcProfileSpace {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<HevcProfileSpace> for u8 {
+    #[inline]
+    fn from(space: HevcProfileSpace) -> Self {
+        space.as_u8()
+    }
+}
+
+/// ITU-T H.265 `general_tier_flag` (`0` = Main tier, `1` = High tier).
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HevcTier {
+    #[default]
+    Main = 0,
+    High = 1,
+}
+
+impl HevcTier {
+    #[inline]
+    pub const fn from_bool(high: bool) -> Self {
+        if high { Self::High } else { Self::Main }
+    }
+
+    #[inline]
+    pub const fn is_high(self) -> bool {
+        matches!(self, Self::High)
+    }
+}
+
+/// Validated non-named 5-bit ITU-T H.265 `general_profile_idc` (`0` or `12..=31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcOtherProfileIdc(u8);
+
+impl HevcOtherProfileIdc {
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl From<HevcOtherProfileIdc> for u8 {
+    #[inline]
+    fn from(other: HevcOtherProfileIdc) -> Self {
+        other.0
+    }
+}
+
+/// Closed 5-bit ITU-T H.265 Annex A `general_profile_idc` (`0..=31`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HevcProfileIdc {
+    #[default]
+    Main,
+    Main10,
+    MainStillPicture,
+    FormatRangeExtensions,
+    HighThroughput,
+    MultiviewMain,
+    ScalableMain,
+    Main3d,
+    ScreenContentCoding,
+    ScalableFormatRangeExtensions,
+    HighThroughputScreenContentCoding,
+    Other(HevcOtherProfileIdc),
+}
+
+impl HevcProfileIdc {
+    #[inline]
+    pub const fn from_5bits(val: u8) -> Self {
+        match val & 0x1F {
+            1 => Self::Main,
+            2 => Self::Main10,
+            3 => Self::MainStillPicture,
+            4 => Self::FormatRangeExtensions,
+            5 => Self::HighThroughput,
+            6 => Self::MultiviewMain,
+            7 => Self::ScalableMain,
+            8 => Self::Main3d,
+            9 => Self::ScreenContentCoding,
+            10 => Self::ScalableFormatRangeExtensions,
+            11 => Self::HighThroughputScreenContentCoding,
+            other => Self::Other(HevcOtherProfileIdc(other)),
+        }
+    }
+
+    pub fn try_from_u8(val: u8) -> HevcCodecResult<Self> {
+        if val > 31 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "general_profile_idc",
+                reason: format!("{val} out of 5-bit range 0..=31"),
+            });
+        }
+        Ok(Self::from_5bits(val))
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Main => 1,
+            Self::Main10 => 2,
+            Self::MainStillPicture => 3,
+            Self::FormatRangeExtensions => 4,
+            Self::HighThroughput => 5,
+            Self::MultiviewMain => 6,
+            Self::ScalableMain => 7,
+            Self::Main3d => 8,
+            Self::ScreenContentCoding => 9,
+            Self::ScalableFormatRangeExtensions => 10,
+            Self::HighThroughputScreenContentCoding => 11,
+            Self::Other(o) => o.0,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Main => "Main",
+            Self::Main10 => "Main 10",
+            Self::MainStillPicture => "Main Still Picture",
+            Self::FormatRangeExtensions => "Format Range Extensions",
+            Self::HighThroughput => "High Throughput",
+            Self::MultiviewMain => "Multiview Main",
+            Self::ScalableMain => "Scalable Main",
+            Self::Main3d => "3D Main",
+            Self::ScreenContentCoding => "Screen Content Coding",
+            Self::ScalableFormatRangeExtensions => "Scalable Format Range Extensions",
+            Self::HighThroughputScreenContentCoding => "High Throughput Screen Content Coding",
+            Self::Other(_) => "Other",
+        }
+    }
+}
+
+impl TryFrom<u8> for HevcProfileIdc {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<HevcProfileIdc> for u8 {
+    #[inline]
+    fn from(idc: HevcProfileIdc) -> Self {
+        idc.as_u8()
+    }
+}
+
+/// Exact 48-bit ITU-T H.265 `general_constraint_indicator_flags`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HevcConstraintFlags([u8; 6]);
+
+impl HevcConstraintFlags {
+    pub const ZERO: Self = Self([0; 6]);
+    pub const MAX_U48: u64 = 0xFFFF_FFFF_FFFF;
+
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 6]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn try_from_u64(val: u64) -> HevcCodecResult<Self> {
+        if val > Self::MAX_U48 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "general_constraint_indicator_flags",
+                reason: format!("{val:#x} exceeds 48-bit range"),
+            });
+        }
+        Ok(Self::from_u48(val))
+    }
+
+    #[inline]
+    pub const fn from_u48(val: u64) -> Self {
+        Self([
+            ((val >> 40) & 0xFF) as u8,
+            ((val >> 32) & 0xFF) as u8,
+            ((val >> 24) & 0xFF) as u8,
+            ((val >> 16) & 0xFF) as u8,
+            ((val >> 8) & 0xFF) as u8,
+            (val & 0xFF) as u8,
+        ])
+    }
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 6] {
+        &self.0
+    }
+
+    #[inline]
+    pub const fn as_u48(self) -> u64 {
+        ((self.0[0] as u64) << 40)
+            | ((self.0[1] as u64) << 32)
+            | ((self.0[2] as u64) << 24)
+            | ((self.0[3] as u64) << 16)
+            | ((self.0[4] as u64) << 8)
+            | (self.0[5] as u64)
+    }
+}
+
+impl From<[u8; 6]> for HevcConstraintFlags {
+    #[inline]
+    fn from(bytes: [u8; 6]) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<HevcConstraintFlags> for [u8; 6] {
+    #[inline]
+    fn from(flags: HevcConstraintFlags) -> Self {
+        flags.0
+    }
+}
+
+impl TryFrom<u64> for HevcConstraintFlags {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::try_from_u64(value)
+    }
+}
+
+impl From<HevcConstraintFlags> for u64 {
+    #[inline]
+    fn from(flags: HevcConstraintFlags) -> Self {
+        flags.as_u48()
+    }
+}
+
+/// ITU-T H.265 Annex A `general_level_idc` (`30 * level`, e.g. `93` = Level 3.1, `120` = Level 4.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcLevel(u8);
+
+impl Default for HevcLevel {
+    fn default() -> Self {
+        Self::L4_0
+    }
+}
+
+impl HevcLevel {
+    pub const L1_0: Self = Self(30);
+    pub const L2_0: Self = Self(60);
+    pub const L2_1: Self = Self(63);
+    pub const L3_0: Self = Self(90);
+    pub const L3_1: Self = Self(93);
+    pub const L4_0: Self = Self(120);
+    pub const L4_1: Self = Self(123);
+    pub const L5_0: Self = Self(150);
+    pub const L5_1: Self = Self(153);
+    pub const L5_2: Self = Self(156);
+    pub const L6_0: Self = Self(180);
+    pub const L6_1: Self = Self(183);
+    pub const L6_2: Self = Self(186);
+    pub const L8_5: Self = Self(255);
+
+    #[inline]
+    pub const fn new(idc: u8) -> Self {
+        Self(idc)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Human-readable level label (e.g. `"4.0"`, `"3.1"`, `"8.5"`).
+    pub fn label(self) -> Option<String> {
+        if self.0 == 0 {
+            None
+        } else if self.0 == 255 {
+            Some("8.5".to_owned())
+        } else {
+            Some(format!("{}.{}", self.0 / 30, (self.0 % 30) / 3))
+        }
+    }
+}
+
+impl From<u8> for HevcLevel {
+    #[inline]
+    fn from(idc: u8) -> Self {
+        Self::new(idc)
+    }
+}
+
+impl From<HevcLevel> for u8 {
+    #[inline]
+    fn from(level: HevcLevel) -> Self {
+        level.0
+    }
+}
+
+/// Validated ITU-T H.265 §7.4.3.1 `max_sub_layers_minus1` (`0..=6`; `7` is reserved and forbidden).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HevcSubLayerCountMinus1(u8);
+
+impl HevcSubLayerCountMinus1 {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> HevcCodecResult<Self> {
+        if val > 6 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "max_sub_layers_minus1",
+                reason: format!("{val} exceeds normative maximum 6"),
+            });
+        }
+        Ok(Self(val))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for HevcSubLayerCountMinus1 {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<HevcSubLayerCountMinus1> for u8 {
+    #[inline]
+    fn from(count: HevcSubLayerCountMinus1) -> Self {
+        count.0
+    }
+}
+
+/// Parsed ITU-T H.265 §7.3.3 `profile_tier_level(1, maxNumSubLayersMinus1)` and
+/// ISO/IEC 14496-15 Annex E.3 RFC 6381 `hvc1.<params>` / `hev1.<params>` representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HevcProfileTierLevel {
+    pub general_profile_space: HevcProfileSpace,
+    pub general_tier_flag: HevcTier,
+    pub general_profile_idc: HevcProfileIdc,
+    pub general_profile_compatibility_flags: u32,
+    pub general_constraint_indicator_flags: HevcConstraintFlags,
+    pub general_level_idc: HevcLevel,
+}
+
+impl Default for HevcProfileTierLevel {
+    fn default() -> Self {
+        Self {
+            general_profile_space: HevcProfileSpace::General,
+            general_tier_flag: HevcTier::Main,
+            general_profile_idc: HevcProfileIdc::Main,
+            general_profile_compatibility_flags: 0x6000_0000,
+            general_constraint_indicator_flags: HevcConstraintFlags::from_u48(0xB000_0000_0000),
+            general_level_idc: HevcLevel::L4_0,
+        }
+    }
+}
+
+impl HevcProfileTierLevel {
+    #[inline]
+    pub const fn profile_name(&self) -> &'static str {
+        self.general_profile_idc.name()
+    }
+
+    /// Format the canonical ISO/IEC 14496-15 Annex E.3 RFC 6381 codec parameter suffix
+    /// (after `"hvc1."` or `"hev1."`, e.g. `"1.6.L120.B0"`).
+    pub fn rfc6381_suffix(&self) -> String {
+        self.to_string()
+    }
+
+    pub fn parse_rbsp(
+        br: &mut MsbBitReader<'_>,
+        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
+    ) -> HevcCodecResult<Self> {
+        let general_profile_space = HevcProfileSpace::from_2bits(br.read_u8(2)?);
+        let general_tier_flag = HevcTier::from_bool(br.read_bit()?);
+        let general_profile_idc = HevcProfileIdc::from_5bits(br.read_u8(5)?);
+        let general_profile_compatibility_flags = br.read_u32(32)?;
+        let general_constraint_indicator_flags = HevcConstraintFlags::from_u48(br.read_bits(48)?);
+        let general_level_idc = HevcLevel::new(br.read_u8(8)?);
+
+        let mut sub_profile_present = [false; 7];
+        let mut sub_level_present = [false; 7];
+        let sub_cnt = max_num_sub_layers_minus1.get() as usize;
+        for i in 0..sub_cnt {
+            sub_profile_present[i] = br.read_bit()?;
+            sub_level_present[i] = br.read_bit()?;
+        }
+        if sub_cnt > 0 {
+            for _ in sub_cnt..8 {
+                let _reserved_zero_2bits = br.read_u8(2)?;
+            }
+        }
+        for i in 0..sub_cnt {
+            if sub_profile_present[i] {
+                let _ = br.read_bits(40)?;
+                let _ = br.read_bits(48)?;
+            }
+            if sub_level_present[i] {
+                let _ = br.read_u8(8)?;
+            }
+        }
+
+        Ok(Self {
+            general_profile_space,
+            general_tier_flag,
+            general_profile_idc,
+            general_profile_compatibility_flags,
+            general_constraint_indicator_flags,
+            general_level_idc,
+        })
+    }
+
+    pub(crate) fn encode_rbsp(
+        &self,
+        bw: &mut MsbBitWriter,
+        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
+    ) {
+        bw.write_bits(2, u64::from(self.general_profile_space.as_u8()))
+            .expect("2-bit profile_space");
+        bw.write_bit(self.general_tier_flag.is_high());
+        bw.write_bits(5, u64::from(self.general_profile_idc.as_u8()))
+            .expect("5-bit profile_idc");
+        bw.write_bits(32, u64::from(self.general_profile_compatibility_flags))
+            .expect("32-bit compatibility_flags");
+        bw.write_bits(48, self.general_constraint_indicator_flags.as_u48())
+            .expect("48-bit constraint_flags");
+        bw.write_bits(8, u64::from(self.general_level_idc.get()))
+            .expect("8-bit level_idc");
+
+        let sub_cnt = max_num_sub_layers_minus1.get() as usize;
+        for _ in 0..sub_cnt {
+            bw.write_bit(false);
+            bw.write_bit(false);
+        }
+        if sub_cnt > 0 {
+            for _ in sub_cnt..8 {
+                bw.write_bits(2, 0).expect("2-bit reserved_zero");
+            }
+        }
+    }
+
+    pub fn write_rbsp(
+        &self,
+        bw: &mut MsbBitWriter,
+        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
+    ) -> HevcCodecResult<()> {
+        self.encode_rbsp(bw, max_num_sub_layers_minus1);
+        Ok(())
+    }
+}
+
+impl fmt::Display for HevcProfileTierLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let space_prefix = self.general_profile_space.rfc6381_prefix();
+        let reversed_compat = self.general_profile_compatibility_flags.reverse_bits();
+        let tier_char = if self.general_tier_flag.is_high() {
+            'H'
+        } else {
+            'L'
+        };
+        write!(
+            f,
+            "{space_prefix}{}.{reversed_compat:X}.{tier_char}{}",
+            self.general_profile_idc.as_u8(),
+            self.general_level_idc.get()
+        )?;
+        let bytes = self.general_constraint_indicator_flags.as_bytes();
+        if let Some(last_nz) = bytes.iter().rposition(|&b| b != 0) {
+            for &b in &bytes[..=last_nz] {
+                write!(f, ".{b:X}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for HevcProfileTierLevel {
+    type Err = HevcCodecError;
+
+    /// Parse an ISO/IEC 14496-15 Annex E.3 RFC 6381 parameter string (with or without leading `"hvc1."`/`"hev1."`).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        let body = trimmed
+            .strip_prefix("hvc1.")
+            .or_else(|| trimmed.strip_prefix("hev1."))
+            .unwrap_or(trimmed);
+        let parts: Vec<&str> = body.split('.').collect();
+        if parts.len() < 3 || parts.len() > 9 {
+            return Err(HevcCodecError::InvalidCodecString(s.to_owned()));
+        }
+
+        let p0 = parts[0];
+        let (space, idc_str) = if let Some(rest) = p0.strip_prefix('A') {
+            (HevcProfileSpace::A, rest)
+        } else if let Some(rest) = p0.strip_prefix('B') {
+            (HevcProfileSpace::B, rest)
+        } else if let Some(rest) = p0.strip_prefix('C') {
+            (HevcProfileSpace::C, rest)
+        } else {
+            (HevcProfileSpace::General, p0)
+        };
+        let idc_u8: u8 = idc_str
+            .parse()
+            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
+        let general_profile_idc = HevcProfileIdc::try_from_u8(idc_u8)
+            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
+
+        let reversed_compat = u32::from_str_radix(parts[1], 16)
+            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
+        let general_profile_compatibility_flags = reversed_compat.reverse_bits();
+
+        let tl = parts[2];
+        let (general_tier_flag, lvl_str) = if let Some(rest) = tl.strip_prefix('L') {
+            (HevcTier::Main, rest)
+        } else if let Some(rest) = tl.strip_prefix('H') {
+            (HevcTier::High, rest)
+        } else {
+            return Err(HevcCodecError::InvalidCodecString(s.to_owned()));
+        };
+        let lvl_u8: u8 = lvl_str
+            .parse()
+            .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
+        let general_level_idc = HevcLevel::new(lvl_u8);
+
+        let mut c_bytes = [0u8; 6];
+        for (i, hex_b) in parts[3..].iter().enumerate() {
+            if i >= 6 {
+                return Err(HevcCodecError::InvalidCodecString(s.to_owned()));
+            }
+            c_bytes[i] = u8::from_str_radix(hex_b, 16)
+                .map_err(|_| HevcCodecError::InvalidCodecString(s.to_owned()))?;
+        }
+
+        Ok(Self {
+            general_profile_space: space,
+            general_tier_flag,
+            general_profile_idc,
+            general_profile_compatibility_flags,
+            general_constraint_indicator_flags: HevcConstraintFlags::from_bytes(c_bytes),
+            general_level_idc,
+        })
+    }
+}

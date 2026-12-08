@@ -1,0 +1,16 @@
+[package]
+name = "codec-hevc"
+description = "Normative ITU-T H.265 / HEVC NAL unit, VPS/SPS/PPS, ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (hvcC), and RFC 6381 codec string codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+
+wire-codec = { workspace = true }

@@ -50,7 +50,8 @@ export function summarizeEventTag(ev: EventRecord): { text: string; color: strin
     case 'stream.video_config_updated': {
       const w = ev.fields.width;
       const h = ev.fields.height;
-      return { text: w && h ? `SPS ${w}×${h}` : 'SPS更新', color: '#38bdf8' };
+      const codec = ev.fields.codec ? String(ev.fields.codec) : '配置';
+      return { text: w && h ? `${codec} ${w}×${h}` : `${codec}更新`, color: '#38bdf8' };
     }
     case 'stream.first_video_frame':
       return { text: 'V首帧', color: '#22d3ee' };

@@ -1,7 +1,8 @@
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
 use codec_common::{
     audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
-    video::{H264VideoConfig, VideoConfig},
+    video::{Av1VideoConfig, H264VideoConfig, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
@@ -10,7 +11,14 @@ use codec_h264::{
     pps::Pps,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
+use codec_hevc::{
+    hvcc::HevcDecoderConfigurationRecord,
+    nalu::{HevcNalUnit, HevcNaluType},
+    params::HevcSps,
+};
 use codec_opus::head::OpusHead;
+use codec_vp8::vpcc::VpCodecConfigurationRecord;
+use codec_vp9::config::Vp09CodecStringParams;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfPackaging, MsfStreamMapping, MsfTrack, MsfTrackRole},
@@ -26,6 +34,9 @@ pub type EncodedH264CatalogConfig = (WebCodecsCodec, Vec<u8>, Option<u32>, Optio
 
 /// `(nal_units, optional_inband_sps_pps_and_video_config)` parsed from an H.264 object payload.
 pub type ParsedH264ObjectPayload = (Vec<NalUnit>, Option<(Vec<u8>, Vec<u8>, VideoConfig)>);
+
+/// `(nal_units, optional_inband_signature_and_video_config)` parsed from an HEVC object payload.
+pub type ParsedHevcObjectPayload = (Vec<HevcNalUnit>, Option<(Vec<u8>, VideoConfig)>);
 
 /// Serialize an [`AvcDecoderConfigurationRecord`] into raw bytes and compute its `avc1.PPCCLL` codec identifier.
 pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264CatalogConfig> {
@@ -72,7 +83,7 @@ pub fn build_video_msf_track(
     height_override: Option<u32>,
     framerate: Option<f64>,
     bitrate: Option<u64>,
-) -> MoqAdapterResult<(MsfTrack, Bytes)> {
+) -> MoqAdapterResult<(MsfTrack, Option<Bytes>)> {
     match cfg {
         VideoConfig::H264(h264) => {
             let (codec, raw_avcc, sps_w, sps_h) = encode_h264_config(h264)?;
@@ -97,7 +108,123 @@ pub fn build_video_msf_track(
                 depends: Vec::new(),
             }
             .with_init_data_bytes(&raw_avcc);
-            Ok((track, Bytes::from(raw_avcc)))
+            Ok((track, Some(Bytes::from(raw_avcc))))
+        }
+        VideoConfig::Hevc(hevc) => {
+            let hvcc = hevc.to_or_get_hvcc().ok_or_else(|| {
+                MoqAdapterError::UnsupportedCodec(
+                    "HevcVideoConfig lacks both HevcDecoderConfigurationRecord and SPS".to_owned(),
+                )
+            })?;
+            let raw_hvcc = hvcc.encode_to_bytes()?;
+            let sps_dims = hevc
+                .sps
+                .as_ref()
+                .map(|s| (s.cropped_width(), s.cropped_height()));
+            let track = MsfTrack {
+                namespace: None,
+                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: Some(MsfStreamMapping::Group),
+                codec: Some(WebCodecsCodec::Hvc1(hvcc.profile_tier_level)),
+                width: width_override.or_else(|| sps_dims.map(|(w, _)| w)),
+                height: height_override.or_else(|| sps_dims.map(|(_, h)| h)),
+                framerate,
+                bitrate,
+                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            }
+            .with_init_data_bytes(&raw_hvcc);
+            Ok((track, Some(raw_hvcc)))
+        }
+        VideoConfig::Av1(av1) => {
+            let codec_params = Av01CodecStringParams::from(&av1.av1c);
+            let raw_av1c = av1.av1c.encode_to_bytes()?;
+            let dims = cfg.dimensions();
+            let track = MsfTrack {
+                namespace: None,
+                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: Some(MsfStreamMapping::Group),
+                codec: Some(WebCodecsCodec::Av01(codec_params)),
+                width: width_override.or_else(|| dims.map(|(w, _)| w)),
+                height: height_override.or_else(|| dims.map(|(_, h)| h)),
+                framerate,
+                bitrate,
+                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            }
+            .with_init_data_bytes(&raw_av1c);
+            Ok((track, Some(raw_av1c)))
+        }
+        VideoConfig::Vp8(vp8) => {
+            let mut track = MsfTrack {
+                namespace: None,
+                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: Some(MsfStreamMapping::Group),
+                codec: Some(WebCodecsCodec::Vp8),
+                width: width_override.or(vp8.width),
+                height: height_override.or(vp8.height),
+                framerate,
+                bitrate,
+                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            };
+            if vp8.vpcc != VpCodecConfigurationRecord::vp8_default() {
+                let raw = vp8.vpcc.into_full_box().encode_to_bytes()?;
+                track = track.with_init_data_bytes(&raw);
+                Ok((track, Some(raw)))
+            } else {
+                Ok((track, None))
+            }
+        }
+        VideoConfig::Vp9(vp9) => {
+            let codec_params = Vp09CodecStringParams::from(vp9.vpcc);
+            let raw = vp9.vpcc.into_full_box().encode_to_bytes()?;
+            let track = MsfTrack {
+                namespace: None,
+                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: Some(MsfStreamMapping::Group),
+                codec: Some(WebCodecsCodec::Vp09(codec_params)),
+                width: width_override.or(vp9.width),
+                height: height_override.or(vp9.height),
+                framerate,
+                bitrate,
+                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            }
+            .with_init_data_bytes(&raw);
+            Ok((track, Some(raw)))
         }
     }
 }
@@ -170,12 +297,86 @@ pub fn build_audio_msf_track(
     }
 }
 
-/// Decode a [`VideoConfig`] from an [`MsfTrack`] descriptor's `initData` if present.
+/// Decode a [`VideoConfig`] from an [`MsfTrack`] descriptor if sufficient codec / `initData` metadata is present.
 pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Option<VideoConfig>> {
-    let Some(raw) = track.decoded_init_data()? else {
-        return Ok(None);
-    };
-    decode_avcc_video_config(&raw).map(Some)
+    match &track.codec {
+        Some(WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_)) => {
+            let Some(raw) = track.decoded_init_data()? else {
+                return Ok(None);
+            };
+            let hvcc = HevcDecoderConfigurationRecord::decode_from_slice(&raw)?;
+            Ok(Some(VideoConfig::from(hvcc)))
+        }
+        Some(WebCodecsCodec::Av01(params)) => {
+            let mut av1_cfg = match track.decoded_init_data()? {
+                Some(raw) => {
+                    let av1c = Av1CodecConfigurationRecord::decode_from_slice(&raw)?;
+                    Av1VideoConfig::from_av1c(av1c)
+                }
+                None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params)),
+            };
+            if av1_cfg.width.is_none() {
+                av1_cfg.width = track.width;
+            }
+            if av1_cfg.height.is_none() {
+                av1_cfg.height = track.height;
+            }
+            Ok(Some(VideoConfig::from(av1_cfg)))
+        }
+        Some(WebCodecsCodec::Vp8) => {
+            let vpcc = match track.decoded_init_data()? {
+                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw)?,
+                None => VpCodecConfigurationRecord::vp8_default(),
+            };
+            Ok(Some(VideoConfig::Vp8(Vp8VideoConfig {
+                width: track.width,
+                height: track.height,
+                vpcc,
+            })))
+        }
+        Some(WebCodecsCodec::Vp09(params)) => {
+            let vpcc = match track.decoded_init_data()? {
+                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw)?,
+                None => VpCodecConfigurationRecord::from(*params),
+            };
+            Ok(Some(VideoConfig::Vp9(Vp9VideoConfig {
+                width: track.width,
+                height: track.height,
+                vpcc,
+            })))
+        }
+        _ => {
+            let Some(raw) = track.decoded_init_data()? else {
+                return Ok(None);
+            };
+            decode_avcc_video_config(&raw).map(Some)
+        }
+    }
+}
+
+pub fn decode_inline_loc_video_config(
+    codec: &WebCodecsCodec,
+    raw: &[u8],
+) -> MoqAdapterResult<VideoConfig> {
+    match codec {
+        WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => {
+            let hvcc = HevcDecoderConfigurationRecord::decode_from_slice(raw)?;
+            Ok(VideoConfig::from(hvcc))
+        }
+        WebCodecsCodec::Av01(_) => {
+            let av1c = Av1CodecConfigurationRecord::decode_from_slice(raw)?;
+            Ok(VideoConfig::from(av1c))
+        }
+        WebCodecsCodec::Vp8 => {
+            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(raw)?;
+            Ok(VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc)))
+        }
+        WebCodecsCodec::Vp09(_) => {
+            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(raw)?;
+            Ok(VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(vpcc)))
+        }
+        _ => decode_avcc_video_config(raw),
+    }
 }
 
 pub fn decode_avcc_video_config(raw: &[u8]) -> MoqAdapterResult<VideoConfig> {
@@ -306,6 +507,82 @@ pub fn parse_h264_payload_auto(
         } else {
             None
         };
+
+    Ok((nal_units, extracted_cfg))
+}
+
+/// Parse HEVC NAL units from either `hvc1` 4-byte length-prefixed or `hev1` Annex-B start-code framing,
+/// and extract any in-band `(dedup_signature, VideoConfig)` when `SPS` and `PPS` are present.
+pub fn parse_hevc_payload_auto(
+    payload: &[u8],
+    prefer_annexb: bool,
+) -> MoqAdapterResult<ParsedHevcObjectPayload> {
+    let payload_bytes = tokio_util::bytes::Bytes::copy_from_slice(payload);
+    let split_hvcc4 = || {
+        let mut reader = wire_codec::ByteReader::from_bytes(payload_bytes.clone());
+        wire_codec::nalu::split_length_prefixed_nalus(&mut reader, 4)
+    };
+    let use_annexb = if prefer_annexb {
+        looks_like_annexb(payload)
+    } else {
+        looks_like_annexb(payload) && split_hvcc4().is_err()
+    };
+
+    let raw_nalus = if use_annexb {
+        wire_codec::nalu::split_annexb_nalus(payload_bytes)
+    } else {
+        match split_hvcc4() {
+            Ok(v) => v,
+            Err(_) if looks_like_annexb(payload) => {
+                wire_codec::nalu::split_annexb_nalus(payload_bytes)
+            }
+            Err(e) => return Err(MoqAdapterError::Wire(e)),
+        }
+    };
+
+    let mut nal_units = Vec::with_capacity(raw_nalus.len());
+    let mut found_vps: Option<Bytes> = None;
+    let mut found_sps: Option<(HevcNalUnit, Bytes)> = None;
+    let mut found_pps: Option<Bytes> = None;
+
+    for raw in raw_nalus {
+        if raw.is_empty() {
+            continue;
+        }
+        let nalu = HevcNalUnit::decode_from_bytes(raw.clone())?;
+        match nalu.header.nal_unit_type {
+            HevcNaluType::VpsNut => found_vps = Some(raw),
+            HevcNaluType::SpsNut => found_sps = Some((nalu.clone(), raw)),
+            HevcNaluType::PpsNut => found_pps = Some(raw),
+            _ => {}
+        }
+        nal_units.push(nalu);
+    }
+
+    let extracted_cfg = if let (Some((sps_nalu, sps_raw)), Some(pps_raw)) = (found_sps, found_pps) {
+        if let Ok(sps) = HevcSps::try_from(&sps_nalu) {
+            let mut sig = Vec::with_capacity(12 + sps_raw.len() + pps_raw.len());
+            if let Some(ref vps_raw) = found_vps {
+                sig.extend_from_slice(&(vps_raw.len() as u32).to_be_bytes());
+                sig.extend_from_slice(vps_raw);
+            }
+            sig.extend_from_slice(&(sps_raw.len() as u32).to_be_bytes());
+            sig.extend_from_slice(&sps_raw);
+            sig.extend_from_slice(&pps_raw);
+
+            let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
+                found_vps.into_iter().collect(),
+                vec![sps_raw],
+                vec![pps_raw],
+                &sps,
+            );
+            Some((sig, VideoConfig::from(hvcc)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     Ok((nal_units, extracted_cfg))
 }

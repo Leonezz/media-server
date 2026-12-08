@@ -588,6 +588,10 @@ impl WebRtcServer {
                 .into_iter()
                 .map(|(id, appdata)| Msid::new(id, appdata))
                 .collect(),
+            preferred_video_codec: desc
+                .video_config
+                .as_ref()
+                .map(codec_common::video::VideoCodecCommon::from),
         };
 
         let negotiated = match req.offer_sdp.as_deref() {

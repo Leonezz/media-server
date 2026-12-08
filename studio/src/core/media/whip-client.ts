@@ -1,5 +1,11 @@
 import type { LocalWhipStatsSnapshot } from '@/types/observability';
-import { preferH264OnTransceiver, waitIceGatheringComplete } from './webrtc-utils';
+import {
+  applyVideoCodecPreference,
+  tuneOpusOfferSdp,
+  waitIceGatheringComplete,
+  type WebRtcAudioMode,
+  type WebRtcVideoCodecKind,
+} from './webrtc-utils';
 
 export interface WhipSessionHandle {
   pc: RTCPeerConnection;
@@ -17,6 +23,8 @@ export async function startWhipPublish(opts: {
   mediaStream: MediaStream;
   maxBitrateKbps?: number;
   simulcast?: boolean;
+  videoCodec?: WebRtcVideoCodecKind;
+  audioMode?: WebRtcAudioMode;
   onStateChange?: (state: string) => void;
   onStats?: (stats: LocalWhipStatsSnapshot) => void;
 }): Promise<WhipSessionHandle> {
@@ -27,6 +35,8 @@ export async function startWhipPublish(opts: {
     mediaStream,
     maxBitrateKbps = 1500,
     simulcast = false,
+    videoCodec = 'H264',
+    audioMode = 'opus_128k_stereo',
     onStateChange,
     onStats,
   } = opts;
@@ -61,21 +71,33 @@ export async function startWhipPublish(opts: {
         sendEncodings,
       });
       videoSender = transceiver.sender;
-      preferH264OnTransceiver(transceiver);
-    } else {
-      pc.addTransceiver(track, {
+      applyVideoCodecPreference(transceiver, videoCodec, 'send');
+    } else if (track.kind === 'audio' && audioMode !== 'none') {
+      const aTrans = pc.addTransceiver(track, {
         direction: 'sendonly',
         streams: [mediaStream],
+        sendEncodings: [
+          { maxBitrate: audioMode === 'opus_64k_mono' ? 64_000 : 128_000 },
+        ],
       });
+      void aTrans;
     }
   }
 
   onStateChange?.('offering');
   const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
+  const tunedOfferSdp = offer.sdp ? tuneOpusOfferSdp(offer.sdp, audioMode) : offer.sdp;
+  try {
+    await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
+  } catch {
+    await pc.setLocalDescription(offer);
+  }
   await waitIceGatheringComplete(pc, 1800);
 
-  const offerSdpText = pc.localDescription?.sdp ?? offer.sdp ?? '';
+  const offerSdpText = tuneOpusOfferSdp(
+    pc.localDescription?.sdp ?? tunedOfferSdp ?? offer.sdp ?? '',
+    audioMode,
+  );
   const endpoint = `${httpBaseUrl.replace(/\/+$/, '')}/webrtc/v1/whip/${encodeURIComponent(app)}/${encodeURIComponent(stream)}`;
   const res = await fetch(endpoint, {
     method: 'POST',

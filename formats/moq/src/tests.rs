@@ -501,3 +501,24 @@ fn test_h3_webtransport_qpack_and_huffman() {
         SessionErrorCode::MalformedPath
     );
 }
+
+#[test]
+fn test_webcodecs_codec_concrete_rfc6381_parsing_and_display() {
+    for valid in [
+        "hvc1.1.6.L120.B0",
+        "hev1.2.4.H153.B0",
+        "vp09.00.31.08.00.01.01.01.00",
+        "av01.0.08M.08",
+        "av01.0.13H.10.0.112.09.16.09.0",
+    ] {
+        let parsed = WebCodecsCodec::from_str(valid).unwrap();
+        assert!(!matches!(parsed, WebCodecsCodec::Custom(_)), "{valid}");
+        assert_eq!(parsed.to_string(), valid);
+    }
+
+    // Invalid AV1 High tier on Level < 4.0 falls back to Custom rather than constructing a malformed Av01
+    assert!(matches!(
+        WebCodecsCodec::from_str("av01.0.05H.08").unwrap(),
+        WebCodecsCodec::Custom(_)
+    ));
+}

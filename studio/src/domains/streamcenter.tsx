@@ -44,7 +44,7 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
           <div className="flex items-center justify-between">
             <span className="font-semibold text-zinc-200">视频编码规格</span>
             <span className="text-[11px] text-zinc-500 mono-num">
-              SPS 更新: {vc?.update_count ?? 0}
+              配置帧更新: {vc?.update_count ?? 0}
             </span>
           </div>
           {vc ? (
@@ -58,18 +58,32 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
               <div>
                 <div className="text-[11px] text-zinc-500">分辨率 / Level</div>
                 <div className="text-zinc-100 mt-0.5">
-                  {vc.width}×{vc.height} · L{(vc.level_idc / 10).toFixed(1)}
+                  {vc.width}×{vc.height}
+                  {vc.level_label
+                    ? ` · L${vc.level_label}${vc.tier === 'High' ? ' (High)' : ''}`
+                    : vc.codec === 'H264' && vc.level_idc > 0
+                      ? ` · L${(vc.level_idc / 10).toFixed(1)}`
+                      : ''}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-zinc-500">PPS / 位深</div>
+                <div className="text-[11px] text-zinc-500">参数集 / 位深</div>
                 <div className="text-zinc-200 mt-0.5">
-                  {vc.pps_present ? 'PPS ✓' : 'PPS ✗'} · {vc.bit_depth_luma}-bit
+                  {vc.codec === 'HEVC'
+                    ? `${vc.vps_present ? 'VPS ✓' : 'VPS ✗'} · ${vc.pps_present ? 'PPS ✓' : 'PPS ✗'}`
+                    : vc.codec === 'H264'
+                      ? vc.pps_present
+                        ? 'PPS ✓'
+                        : 'PPS ✗'
+                      : vc.codec === 'AV1'
+                        ? 'av1C ✓'
+                        : 'vpcC ✓'}{' '}
+                  · {vc.bit_depth_luma}-bit
                 </div>
               </div>
             </div>
           ) : (
-            <div className="text-zinc-500 py-1">尚未收到视频编码配置帧 (SPS/PPS)</div>
+            <div className="text-zinc-500 py-1">尚未收到视频编码配置帧</div>
           )}
         </div>
 
@@ -107,8 +121,8 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
 
       {metaMismatch && (
         <div className="px-3 py-1.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] mono-num">
-          Metadata 声明分辨率 ({s.metadata?.width}×{s.metadata?.height}) 与 SPS 实测 ({vc?.width}×
-          {vc?.height}) 不一致，系统以 SPS 实测为准
+          Metadata 声明分辨率 ({s.metadata?.width}×{s.metadata?.height}) 与码流头实测 ({vc?.width}×
+          {vc?.height}) 不一致，系统以码流头实测为准
         </div>
       )}
 

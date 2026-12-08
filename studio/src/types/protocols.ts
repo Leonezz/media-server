@@ -82,6 +82,7 @@ export interface WebRtcSignalingSnapshot {
   msid_semantic?: string;
   simulcast_rids?: string[];
   video_mid?: string;
+  video_codec?: string;
   video_pt?: number;
   video_ssrc?: number;
   video_rtx_pt?: number;
@@ -89,6 +90,7 @@ export interface WebRtcSignalingSnapshot {
   video_msid?: string;
   video_fmtp?: string;
   audio_mid?: string;
+  audio_codec?: string;
   audio_pt?: number;
   audio_ssrc?: number;
   audio_msid?: string;
@@ -309,6 +311,9 @@ export type RtmpModeSnapshot =
   | {
       mode: 'publish';
       stream_id: string;
+      video_codec?: string;
+      audio_codec?: string;
+      enhanced_flv?: boolean;
       video_sh_rx: number;
       audio_sh_rx: number;
       metadata_rx: number;
@@ -319,6 +324,9 @@ export type RtmpModeSnapshot =
       mode: 'play';
       stream_id: string;
       subscribe_id: string;
+      video_codec?: string;
+      audio_codec?: string;
+      enhanced_flv?: boolean;
       video_fps_tx: number;
       audio_fps_tx: number;
       pipeline_latency: LatencyStats;
@@ -344,6 +352,10 @@ export interface HttpFlvSessionSnapshot {
   chunk_size: number;
   has_video: boolean;
   has_audio: boolean;
+  video_codec?: string;
+  audio_codec?: string;
+  enhanced_flv?: boolean;
+  mod_ex_enabled?: boolean;
   video_sh_sent: boolean;
   audio_sh_sent: boolean;
   tx_bitrate_kbps: number;

@@ -1,5 +1,6 @@
-use std::{collections::BTreeMap, net::SocketAddr, time::Instant};
+use std::{collections::BTreeMap, net::SocketAddr, sync::atomic::Ordering, time::Instant};
 
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
 use rtmp_formats::commands::ConnectCommandRequestObject;
 use stream_center::gop::MediaFrame;
@@ -182,8 +183,48 @@ impl RtmpSessionObs {
     }
 
     #[inline]
+    fn record_frame_codecs(obs: &RtmpSessionNode, frame: &MediaFrame) {
+        match frame {
+            MediaFrame::VideoConfig { config, .. } => {
+                let c: VideoCodecCommon = config.as_ref().into();
+                obs.video_codec.set(c.get_codec_name().to_owned());
+                if c != VideoCodecCommon::AVC {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
+            }
+            MediaFrame::Video { frame_info, .. } => {
+                let c = frame_info.codec_id;
+                if obs.video_codec.get_cloned().is_none() {
+                    obs.video_codec.set(c.get_codec_name().to_owned());
+                }
+                if c != VideoCodecCommon::AVC {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
+            }
+            MediaFrame::AudioConfig { config, .. } => {
+                let c: AudioCodecCommon = config.as_ref().into();
+                obs.audio_codec.set(c.get_codec_name().to_owned());
+                if c == AudioCodecCommon::OPUS {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
+            }
+            MediaFrame::Audio { frame_info, .. } => {
+                let c = frame_info.codec_id;
+                if obs.audio_codec.get_cloned().is_none() {
+                    obs.audio_codec.set(c.get_codec_name().to_owned());
+                }
+                if c == AudioCodecCommon::OPUS {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
+            }
+            MediaFrame::Metadata { .. } => {}
+        }
+    }
+
+    #[inline]
     pub fn on_ingress_frame(&self, frame: &MediaFrame) {
         if let Some(ref obs) = self.guard {
+            Self::record_frame_codecs(obs, frame);
             match frame {
                 MediaFrame::VideoConfig { .. } => obs.video_sh_rx.inc(),
                 MediaFrame::AudioConfig { .. } => obs.audio_sh_rx.inc(),
@@ -195,18 +236,16 @@ impl RtmpSessionObs {
     }
 
     #[inline]
-    pub fn on_egress_frame_sent(
-        &self,
-        ingested_at: Option<Instant>,
-        is_coded_video: bool,
-        is_coded_audio: bool,
-    ) {
+    pub fn on_egress_frame_sent(&self, frame: &MediaFrame) {
         if let Some(ref obs) = self.guard {
+            Self::record_frame_codecs(obs, frame);
             let now = Instant::now();
-            if let Some(t0) = ingested_at {
+            if let Some(t0) = frame.ingested_at() {
                 obs.pipeline_latency
                     .record(now.saturating_duration_since(t0));
             }
+            let is_coded_video = frame.is_video() && !frame.is_sequence_header();
+            let is_coded_audio = frame.is_audio() && !frame.is_sequence_header();
             if is_coded_video {
                 obs.video_frames.add_at(1, now);
                 obs.delivery_stall.beat_at(now, 250);

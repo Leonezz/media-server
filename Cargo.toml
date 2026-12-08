@@ -104,6 +104,10 @@ codec-aac = { path = "codec/aac" }
 codec-common = { path = "codec/common" }
 codec-h264 = { path = "codec/h264" }
 codec-opus = { path = "codec/opus" }
+codec-vp8 = { path = "codec/vp8" }
+codec-vp9 = { path = "codec/vp9" }
+codec-hevc = { path = "codec/hevc" }
+codec-av1 = { path = "codec/av1" }
 
 debug-tools = { path = "debug_tools" }
 

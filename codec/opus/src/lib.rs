@@ -43,8 +43,11 @@ mod tests {
     #[test]
     fn test_toc_all_32_configs_and_256_bytes_roundtrip() {
         for raw in 0u8..=255 {
-            let toc = OpusToc::from_byte(raw);
-            assert_eq!(toc.to_byte(), raw);
+            let toc = OpusToc::from(raw);
+            assert_eq!(u8::from(toc), raw);
+            let params: (OpusMode, OpusBandwidth, OpusFrameDuration) = toc.config.into();
+            assert_eq!(OpusTocConfig::try_from(params).unwrap(), toc.config);
+            assert_eq!(u8::from(toc.config), raw >> 3);
             let rebuilt = OpusToc::from_parameters(
                 toc.mode(),
                 toc.bandwidth(),
@@ -54,6 +57,20 @@ mod tests {
             )
             .unwrap();
             assert_eq!(rebuilt, toc);
+        }
+
+        for code in 0u8..=3 {
+            let fc = OpusFrameCountCode::try_from(code).unwrap();
+            assert_eq!(u8::from(fc), code);
+        }
+        assert!(matches!(
+            OpusFrameCountCode::try_from(4),
+            Err(OpusCodecError::InvalidFrameCountCode(4))
+        ));
+
+        for raw in 0u8..=255 {
+            let entry = ChannelMapEntry::from(raw);
+            assert_eq!(u8::from(entry), raw);
         }
 
         assert!(matches!(

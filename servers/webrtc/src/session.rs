@@ -9,14 +9,19 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use codec_common::video::VideoCodecCommon;
 use dimpl::DtlsCertificate;
 use rtp_formats::{
     codec::{
+        av1::{RtpAv1Packetizer, RtpAv1Sequencer},
         h264::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::packetization_mode::PacketizationMode,
         },
+        hevc::{RtpHevcPacketizer, RtpHevcSequencer},
         opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
+        vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
+        vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
     },
     header::{
         RtpHeaderBuilder, RtpHeaderExtension, RtpHeaderExtensionEntry, decode_transport_wide_cc,
@@ -126,6 +131,62 @@ pub enum StreamHandle {
     Subscribe(SubscribeResponse),
 }
 
+fn create_webrtc_video_sequencer(codec_name: &str) -> Box<dyn RtpBufferedSequencer + Send + Sync> {
+    if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
+        Box::new(RtpHevcSequencer::new_realtime(128))
+    } else if codec_name.eq_ignore_ascii_case("AV1") {
+        Box::new(RtpAv1Sequencer::new_realtime(128))
+    } else if codec_name.eq_ignore_ascii_case("VP8") {
+        Box::new(RtpVp8Sequencer::new_realtime(128))
+    } else if codec_name.eq_ignore_ascii_case("VP9") {
+        Box::new(RtpVp9Sequencer::new_realtime(128))
+    } else {
+        Box::new(RtpH264Sequencer::new(
+            PacketizationMode::NonInterleaved,
+            Default::default(),
+            None,
+            None,
+        ))
+    }
+}
+
+fn create_webrtc_video_packetizer(
+    codec_name: &str,
+    ssrc: u32,
+    payload_type: u8,
+) -> Box<dyn RtpTrivialPacketPacketizer + Send + Sync> {
+    if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
+        Box::new(RtpHevcPacketizer::new(WEBRTC_MTU, ssrc, payload_type))
+    } else if codec_name.eq_ignore_ascii_case("AV1") {
+        Box::new(RtpAv1Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
+    } else if codec_name.eq_ignore_ascii_case("VP8") {
+        Box::new(RtpVp8Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
+    } else if codec_name.eq_ignore_ascii_case("VP9") {
+        Box::new(RtpVp9Packetizer::new(WEBRTC_MTU, ssrc, payload_type))
+    } else {
+        let mut pkt =
+            RtpH264PacketPacketizer::new(WEBRTC_MTU, PacketizationMode::NonInterleaved, ssrc);
+        let mut hdr = pkt.rtp_header().clone();
+        hdr.payload_type = payload_type;
+        pkt.set_rtp_header(hdr);
+        Box::new(pkt)
+    }
+}
+
+fn negotiated_video_codec_common(codec_name: &str) -> VideoCodecCommon {
+    if codec_name.eq_ignore_ascii_case("H265") || codec_name.eq_ignore_ascii_case("HEVC") {
+        VideoCodecCommon::HEVC
+    } else if codec_name.eq_ignore_ascii_case("AV1") {
+        VideoCodecCommon::AV1
+    } else if codec_name.eq_ignore_ascii_case("VP8") {
+        VideoCodecCommon::VP8
+    } else if codec_name.eq_ignore_ascii_case("VP9") {
+        VideoCodecCommon::VP9
+    } else {
+        VideoCodecCommon::AVC
+    }
+}
+
 struct InboundVideoLayer {
     /// `None` for single-layer WHIP streams; `Some(rid)` for Simulcast streams.
     layer_id: Option<String>,
@@ -136,16 +197,18 @@ struct InboundVideoLayer {
     rtx_ssrc: Option<u32>,
     pkt_sequencer: RtpTrivialSequencer,
     gap_watchdog: SequencerGapWatchdog,
-    h264_sequencer: RtpH264Sequencer,
+    video_sequencer: Box<dyn RtpBufferedSequencer + Send + Sync>,
     /// `(rtp_timestamp_base, epoch_offset_ns)` anchored to `session_media_epoch`.
     ts_anchor: Option<(u32, u64)>,
-    last_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    last_config_sig: Option<Vec<u8>>,
     width: Option<u32>,
     height: Option<u32>,
 }
 
 impl InboundVideoLayer {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        codec_name: &str,
         layer_id: Option<String>,
         rid: String,
         paused: bool,
@@ -163,14 +226,9 @@ impl InboundVideoLayer {
             rtx_ssrc,
             pkt_sequencer: RtpTrivialSequencer::new_realtime(128),
             gap_watchdog: SequencerGapWatchdog::new(Duration::from_millis(200)),
-            h264_sequencer: RtpH264Sequencer::new(
-                PacketizationMode::NonInterleaved,
-                Default::default(),
-                None,
-                None,
-            ),
+            video_sequencer: create_webrtc_video_sequencer(codec_name),
             ts_anchor: None,
-            last_sps_pps: None,
+            last_config_sig: None,
             width,
             height,
         }
@@ -209,7 +267,7 @@ pub struct WebRtcSession {
     remote_video_ssrc: Option<u32>,
     remote_audio_ssrc: Option<u32>,
     initial_remb_sent: bool,
-    video_packetizer: Option<RtpH264PacketPacketizer>,
+    video_packetizer: Option<Box<dyn RtpTrivialPacketPacketizer + Send + Sync>>,
     audio_packetizer: Option<RtpOpusPacketizer>,
     whep_available_layers: Vec<String>,
     whep_active_layer: Option<String>,
@@ -258,17 +316,18 @@ impl WebRtcSession {
 
         if let Some(ref v) = negotiated.video {
             mux_engine.add_track(v.ssrc, 90_000, 2_000_000, Some("yams-video".into()), 512);
-            mux_engine.set_track_codec(v.ssrc, v.payload_type, "H264");
+            mux_engine.set_track_codec(v.ssrc, v.payload_type, &v.codec_name);
             if role == SessionRole::WhipPublish {
                 if v.simulcast_layers.is_empty() {
                     if let Some(rem_v) = v.remote_ssrc {
                         mux_engine.add_track(rem_v, 90_000, 2_000_000, None, 256);
-                        mux_engine.set_track_codec(rem_v, v.payload_type, "H264");
+                        mux_engine.set_track_codec(rem_v, v.payload_type, &v.codec_name);
                     }
                     if let Some(rtx) = v.rtx {
                         mux_engine.configure_inbound_rtx(v.ssrc, rtx.payload_type, rtx.remote_ssrc);
                     }
                     video_layers.push(InboundVideoLayer::new(
+                        &v.codec_name,
                         None,
                         "main".to_owned(),
                         false,
@@ -288,11 +347,15 @@ impl WebRtcSession {
                                 Some(format!("yams-video-{}", sim_layer.rid)),
                                 256,
                             );
-                            mux_engine.set_track_codec(local_rx_ssrc, v.payload_type, "H264");
+                            mux_engine.set_track_codec(
+                                local_rx_ssrc,
+                                v.payload_type,
+                                &v.codec_name,
+                            );
                         }
                         if let Some(rem_v) = sim_layer.ssrc {
                             mux_engine.add_track(rem_v, 90_000, 2_000_000, None, 256);
-                            mux_engine.set_track_codec(rem_v, v.payload_type, "H264");
+                            mux_engine.set_track_codec(rem_v, v.payload_type, &v.codec_name);
                         }
                         if let Some(rtx) = v.rtx {
                             mux_engine.configure_inbound_rtx(
@@ -302,6 +365,7 @@ impl WebRtcSession {
                             );
                         }
                         video_layers.push(InboundVideoLayer::new(
+                            &v.codec_name,
                             Some(sim_layer.rid.clone()),
                             sim_layer.rid.clone(),
                             sim_layer.paused,
@@ -322,15 +386,11 @@ impl WebRtcSession {
                         Some("yams-video".into()),
                     );
                 }
-                let mut pkt = RtpH264PacketPacketizer::new(
-                    WEBRTC_MTU,
-                    PacketizationMode::NonInterleaved,
+                video_packetizer = Some(create_webrtc_video_packetizer(
+                    &v.codec_name,
                     v.ssrc,
-                );
-                let mut hdr = pkt.rtp_header().clone();
-                hdr.payload_type = v.payload_type;
-                pkt.set_rtp_header(hdr);
-                video_packetizer = Some(pkt);
+                    v.payload_type,
+                ));
             }
         }
         if let Some(ref a) = negotiated.audio {
@@ -1414,12 +1474,13 @@ impl WebRtcSession {
                     256,
                 );
                 self.mux_engine
-                    .set_track_codec(local_rx_ssrc, v.payload_type, "H264");
+                    .set_track_codec(local_rx_ssrc, v.payload_type, &v.codec_name);
                 if let Some(rtx) = v.rtx {
                     self.mux_engine
                         .configure_inbound_rtx(local_rx_ssrc, rtx.payload_type, None);
                 }
                 self.video_layers.push(InboundVideoLayer::new(
+                    &v.codec_name,
                     Some(rid.to_owned()),
                     rid.to_owned(),
                     false,
@@ -1556,9 +1617,15 @@ impl WebRtcSession {
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_rx_ssrc, &pkt, SystemTime::now());
             if !self.mux_engine.has_track(ssrc) {
+                let codec_label = self
+                    .negotiated
+                    .video
+                    .as_ref()
+                    .map_or("H264", |v| v.codec_name.as_str())
+                    .to_owned();
                 self.mux_engine
                     .add_track(ssrc, 90_000, 2_000_000, None, 256);
-                self.mux_engine.set_track_codec(ssrc, pt, "H264");
+                self.mux_engine.set_track_codec(ssrc, pt, &codec_label);
                 if let Ok(b) = pkt.encode_to_bytes() {
                     let _ = self.mux_engine.on_incoming_packet(&b, SystemTime::now());
                 }
@@ -1663,16 +1730,14 @@ impl WebRtcSession {
             let layer_tag = self.video_layers[layer_idx].layer_id.clone();
             let items = {
                 let layer = &mut self.video_layers[layer_idx];
-                if layer.h264_sequencer.enqueue(pkt).is_ok() {
-                    layer.h264_sequencer.try_dump()
+                if layer.video_sequencer.enqueue(pkt).is_ok() {
+                    layer.video_sequencer.try_dump()
                 } else {
                     Vec::new()
                 }
             };
             for item in items {
-                if let Some((sps_bytes, pps_bytes, config_frame)) =
-                    rtp_adapter::extract_h264_video_config(&item)
-                {
+                if let Some((sig, config_frame)) = rtp_adapter::extract_inband_video_config(&item) {
                     if let MediaFrame::VideoConfig { ref config, .. } = config_frame
                         && let Some((w, h)) = config.dimensions()
                     {
@@ -1680,14 +1745,11 @@ impl WebRtcSession {
                         self.video_layers[layer_idx].height = Some(h);
                     }
                     let changed = self.video_layers[layer_idx]
-                        .last_sps_pps
+                        .last_config_sig
                         .as_ref()
-                        .is_none_or(|(s, p)| {
-                            s.as_slice() != sps_bytes.as_slice()
-                                || p.as_slice() != pps_bytes.as_slice()
-                        });
+                        .is_none_or(|prev| prev.as_slice() != sig.as_slice());
                     if changed {
-                        self.video_layers[layer_idx].last_sps_pps = Some((sps_bytes, pps_bytes));
+                        self.video_layers[layer_idx].last_config_sig = Some(sig);
                         self.obs.on_sps_pps_updated();
                         if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
                             let _ = pub_resp
@@ -1914,6 +1976,12 @@ impl WebRtcSession {
     async fn send_media_frame(&mut self, frame: MediaFrame) -> WebRtcServerResult<()> {
         if let MediaFrame::Audio { frame_info, .. } = &frame
             && frame_info.codec_id != codec_common::audio::AudioCodecCommon::OPUS
+        {
+            return Ok(());
+        }
+        if let MediaFrame::Video { frame_info, .. } = &frame
+            && let Some(ref v) = self.negotiated.video
+            && frame_info.codec_id != negotiated_video_codec_common(&v.codec_name)
         {
             return Ok(());
         }

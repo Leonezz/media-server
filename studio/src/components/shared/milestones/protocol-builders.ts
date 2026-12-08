@@ -72,7 +72,7 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
     {
       id: 'sdp',
       title: `HTTP ${isPub ? 'WHIP' : 'WHEP'} SDP Offer/Answer 协商`,
-      detail: `201 Created · ETag "${s.signaling.etag}" · DTLS setup:${s.signaling.dtls_setup ?? 'passive'} · V(PT=${s.signaling.video_pt ?? '-'}) A(PT=${s.signaling.audio_pt ?? '-'})${s.signaling.transport_cc ? ` · TWCC ext=#${s.signaling.extmap?.transport_wide_cc ?? '-'}` : ''}`,
+      detail: `201 Created · ETag "${s.signaling.etag}" · DTLS setup:${s.signaling.dtls_setup ?? 'passive'} · V(${s.signaling.video_codec ? `${s.signaling.video_codec} ` : ''}PT=${s.signaling.video_pt ?? '-'}) A(${s.signaling.audio_codec ? `${s.signaling.audio_codec} ` : ''}PT=${s.signaling.audio_pt ?? '-'})${s.signaling.transport_cc ? ` · TWCC ext=#${s.signaling.extmap?.transport_wide_cc ?? '-'}` : ''}`,
       status: 'done',
       atUnixMs: t0,
       relMs: 0,
@@ -502,8 +502,8 @@ export function buildHttpFlvMilestones(ctx: ProtocolMilestoneContext): Milestone
     },
     {
       id: 'seq-hdr',
-      title: 'AVC / AAC Sequence Header 序列头注入',
-      detail: `视频头 ${s.video_sh_sent ? '已发 ✓' : '待发'} · 音频头 ${s.audio_sh_sent ? '已发 ✓' : s.has_audio ? '待发' : '无音轨'} · ScriptTag:${s.script_tags}`,
+      title: `${s.enhanced_flv ? 'Enhanced FLV (ExHeader FourCC)' : 'FLV'} 序列头注入`,
+      detail: `视频头 ${s.video_sh_sent ? `已发 ✓${s.video_codec ? ` (${s.video_codec})` : ''}` : '待发'} · 音频头 ${s.audio_sh_sent ? `已发 ✓${s.audio_codec ? ` (${s.audio_codec})` : ''}` : s.has_audio ? '待发' : '无音轨'} · ScriptTag:${s.script_tags}`,
       status: s.video_sh_sent || s.audio_sh_sent ? 'done' : 'active',
     },
     {

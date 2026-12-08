@@ -232,6 +232,7 @@ export async function startPersistentSession(
   opts: {
     httpBaseUrl: string;
     backtrackGopCnt: number;
+    preferredVideoCodec?: string;
     forceFlvVideoOnly: boolean;
   },
 ) {
@@ -270,6 +271,7 @@ export async function startPersistentSession(
         httpBaseUrl: opts.httpBaseUrl,
         app: sess.app,
         stream: sess.stream,
+        preferredVideoCodec: opts.preferredVideoCodec,
       });
       if (sess.attempt !== myAttempt) {
         await handle.stop().catch(() => {});

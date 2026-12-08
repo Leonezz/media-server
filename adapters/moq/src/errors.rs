@@ -12,10 +12,18 @@ pub enum MoqAdapterError {
     CodecCommon(#[from] codec_common::errors::CodecCommonError),
     #[error("h264 codec error: {0}")]
     H264(#[from] codec_h264::errors::H264CodecError),
+    #[error("hevc codec error: {0}")]
+    Hevc(#[from] codec_hevc::errors::HevcCodecError),
     #[error("aac codec error: {0}")]
     Aac(#[from] codec_aac::errors::AACCodecError),
     #[error("opus codec error: {0}")]
     Opus(#[from] codec_opus::errors::OpusCodecError),
+    #[error("vp8 codec error: {0}")]
+    Vp8(#[from] codec_vp8::errors::Vp8CodecError),
+    #[error("vp9 codec error: {0}")]
+    Vp9(#[from] codec_vp9::errors::Vp9CodecError),
+    #[error("av1 codec error: {0}")]
+    Av1(#[from] codec_av1::errors::Av1CodecError),
     #[error("wire codec error: {0}")]
     Wire(#[from] wire_codec::WireCodecError),
     #[error("unsupported or missing codec configuration: {0}")]

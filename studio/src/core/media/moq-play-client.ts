@@ -56,27 +56,32 @@ export async function startMoqPlay(opts: {
     audio: null,
   };
   let waitingForVideoKey = true;
+  let activeVideoSig = '';
+  let activeAudioSig = '';
 
   const ensureVideoDecoder = (codec: string, initDataB64?: string) => {
-    if (decoders.video && decoders.video.state !== 'closed') return;
-    decoders.video = new VideoDecoder({
-      output: (frame) => {
-        if (stopped) {
+    const sig = `${codec}|${initDataB64 ?? ''}`;
+    if (decoders.video && decoders.video.state !== 'closed' && activeVideoSig === sig) return;
+    if (!decoders.video || decoders.video.state === 'closed') {
+      decoders.video = new VideoDecoder({
+        output: (frame) => {
+          if (stopped) {
+            frame.close();
+            return;
+          }
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth || 1280;
+            canvas.height = frame.displayHeight || 720;
+          }
+          ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
           frame.close();
-          return;
-        }
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth || 1280;
-          canvas.height = frame.displayHeight || 720;
-        }
-        ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
-        frame.close();
-      },
-      error: (err) => {
-        console.error('MoQ VideoDecoder error:', err);
-        waitingForVideoKey = true;
-      },
-    });
+        },
+        error: (err) => {
+          console.error('MoQ VideoDecoder error:', err);
+          waitingForVideoKey = true;
+        },
+      });
+    }
 
     const cfg: VideoDecoderConfig = {
       codec,
@@ -85,8 +90,13 @@ export async function startMoqPlay(opts: {
     if (initDataB64) {
       cfg.description = base64ToBytes(initDataB64) as BufferSource;
     }
-    decoders.video.configure(cfg);
-    waitingForVideoKey = true;
+    try {
+      decoders.video.configure(cfg);
+      activeVideoSig = sig;
+      waitingForVideoKey = true;
+    } catch (err) {
+      console.error(`MoQ VideoDecoder configure(${codec}) failed:`, err);
+    }
   };
 
   const ensureAudioDecoder = (
@@ -96,37 +106,39 @@ export async function startMoqPlay(opts: {
     initDataB64?: string,
   ) => {
     if (typeof AudioDecoder === 'undefined' || !audioCtx || !audioDest) return;
-    if (decoders.audio && decoders.audio.state !== 'closed') return;
-
-    decoders.audio = new AudioDecoder({
-      output: (audioData) => {
-        if (stopped || !audioCtx || !audioDest) {
+    const sig = `${codec}|${sampleRate}|${channels}|${initDataB64 ?? ''}`;
+    if (decoders.audio && decoders.audio.state !== 'closed' && activeAudioSig === sig) return;
+    if (!decoders.audio || decoders.audio.state === 'closed') {
+      decoders.audio = new AudioDecoder({
+        output: (audioData) => {
+          if (stopped || !audioCtx || !audioDest) {
+            audioData.close();
+            return;
+          }
+          const numCh = audioData.numberOfChannels;
+          const numFrames = audioData.numberOfFrames;
+          const sr = audioData.sampleRate;
+          const audioBuf = audioCtx.createBuffer(numCh, numFrames, sr);
+          for (let ch = 0; ch < numCh; ch++) {
+            const chData = new Float32Array(numFrames);
+            audioData.copyTo(chData, { planeIndex: ch, format: 'f32-planar' });
+            audioBuf.copyToChannel(chData, ch);
+          }
           audioData.close();
-          return;
-        }
-        const numCh = audioData.numberOfChannels;
-        const numFrames = audioData.numberOfFrames;
-        const sr = audioData.sampleRate;
-        const audioBuf = audioCtx.createBuffer(numCh, numFrames, sr);
-        for (let ch = 0; ch < numCh; ch++) {
-          const chData = new Float32Array(numFrames);
-          audioData.copyTo(chData, { planeIndex: ch, format: 'f32-planar' });
-          audioBuf.copyToChannel(chData, ch);
-        }
-        audioData.close();
 
-        const src = audioCtx.createBufferSource();
-        src.buffer = audioBuf;
-        src.connect(audioDest);
-        const now = audioCtx.currentTime;
-        if (nextAudioPlayTime < now || nextAudioPlayTime > now + 0.35) {
-          nextAudioPlayTime = now + 0.02;
-        }
-        src.start(nextAudioPlayTime);
-        nextAudioPlayTime += audioBuf.duration;
-      },
-      error: (err) => console.error('MoQ AudioDecoder error:', err),
-    });
+          const src = audioCtx.createBufferSource();
+          src.buffer = audioBuf;
+          src.connect(audioDest);
+          const now = audioCtx.currentTime;
+          if (nextAudioPlayTime < now || nextAudioPlayTime > now + 0.35) {
+            nextAudioPlayTime = now + 0.02;
+          }
+          src.start(nextAudioPlayTime);
+          nextAudioPlayTime += audioBuf.duration;
+        },
+        error: (err) => console.error('MoQ AudioDecoder error:', err),
+      });
+    }
 
     const acfg: AudioDecoderConfig = {
       codec,
@@ -136,7 +148,12 @@ export async function startMoqPlay(opts: {
     if (initDataB64) {
       acfg.description = base64ToBytes(initDataB64) as BufferSource;
     }
-    decoders.audio.configure(acfg);
+    try {
+      decoders.audio.configure(acfg);
+      activeAudioSig = sig;
+    } catch (err) {
+      console.error(`MoQ AudioDecoder configure(${codec}) failed:`, err);
+    }
   };
 
   const subscribeTrack = async (

@@ -3,13 +3,19 @@ use std::{
     num::NonZeroU64,
 };
 
+use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
         AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
     },
-    video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    video::{
+        Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+        Vp8VideoConfig, Vp9VideoConfig,
+    },
 };
+use codec_vp8::frame::Vp8FrameHeader;
+use codec_vp9::config::inspect_vp9_sample;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LOC_MICROSECOND_TIMESCALE, LocHeaderView, LocProperty},
@@ -21,8 +27,8 @@ use tokio_util::bytes::Bytes;
 
 use crate::{
     codec_bridge::{
-        decode_audio_config_from_track, decode_avcc_video_config, decode_video_config_from_track,
-        parse_h264_payload_auto,
+        decode_audio_config_from_track, decode_inline_loc_video_config,
+        decode_video_config_from_track, parse_h264_payload_auto, parse_hevc_payload_auto,
     },
     errors::{MoqAdapterError, MoqAdapterResult},
 };
@@ -56,6 +62,8 @@ pub struct MoqIngestEngine {
     last_video_init_bytes: Option<Vec<u8>>,
     last_audio_init_bytes: Option<Vec<u8>>,
     last_inband_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    last_inband_hevc_sig: Option<Vec<u8>>,
+    last_inband_vp8_dims: Option<(u32, u32)>,
     fallback_pts_us: u64,
 }
 
@@ -128,7 +136,7 @@ impl MoqIngestEngine {
         let binding = if let Some(b) = self.tracks.get(track_name).cloned() {
             b
         } else if let Some(inline_codec) = &loc_view.codec_string {
-            let role = if inline_codec.is_h264() {
+            let role = if inline_codec.is_video() {
                 MsfTrackRole::Video
             } else {
                 MsfTrackRole::Audio
@@ -169,7 +177,7 @@ impl MoqIngestEngine {
                 if let Some(inline_vcfg) = &loc_view.video_config
                     && self.last_video_init_bytes.as_deref() != Some(inline_vcfg.as_ref())
                 {
-                    let vcfg = decode_avcc_video_config(inline_vcfg)?;
+                    let vcfg = decode_inline_loc_video_config(&binding.codec, inline_vcfg)?;
                     self.last_video_init_bytes = Some(inline_vcfg.to_vec());
                     out.push(MediaFrame::VideoConfig {
                         timestamp_nano: pts_nano,
@@ -178,49 +186,172 @@ impl MoqIngestEngine {
                     });
                 }
 
-                if !binding.codec.is_h264() {
-                    return Err(MoqAdapterError::UnsupportedCodec(format!(
-                        "video codec '{}' not yet supported in StreamCenter",
-                        binding.codec
-                    )));
-                }
+                let marked_key = loc_view.video_frame_marking.is_some_and(|m| m.independent);
 
-                let (nal_units, inband_cfg) =
-                    parse_h264_payload_auto(&payload, binding.codec.is_avc3_inband())?;
-                if nal_units.is_empty() {
-                    return Ok(out);
-                }
+                if binding.codec.is_h264() {
+                    let (nal_units, inband_cfg) =
+                        parse_h264_payload_auto(&payload, binding.codec.is_avc3_inband())?;
+                    if nal_units.is_empty() {
+                        return Ok(out);
+                    }
 
-                if let Some((sps_raw, pps_raw, vcfg)) = inband_cfg {
-                    let pair = (sps_raw, pps_raw);
-                    if self.last_inband_sps_pps.as_ref() != Some(&pair)
+                    if let Some((sps_raw, pps_raw, vcfg)) = inband_cfg {
+                        let pair = (sps_raw, pps_raw);
+                        if self.last_inband_sps_pps.as_ref() != Some(&pair)
+                            && self.last_video_init_bytes.is_none()
+                        {
+                            self.last_inband_sps_pps = Some(pair);
+                            out.push(MediaFrame::VideoConfig {
+                                timestamp_nano: pts_nano,
+                                config: Box::new(vcfg),
+                                layer_id: None,
+                            });
+                        }
+                    }
+
+                    let unit = VideoFrameUnit::H264 { nal_units };
+                    let is_key = marked_key || unit.has_idr() || (object_id.0 == 0 && marked_key);
+
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::AVC,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: unit,
+                    });
+                } else if binding.codec.is_hevc() {
+                    let (nal_units, inband_cfg) =
+                        parse_hevc_payload_auto(&payload, binding.codec.is_hev1_inband())?;
+                    if nal_units.is_empty() {
+                        return Ok(out);
+                    }
+                    if let Some((sig, vcfg)) = inband_cfg
+                        && self.last_inband_hevc_sig.as_ref() != Some(&sig)
                         && self.last_video_init_bytes.is_none()
                     {
-                        self.last_inband_sps_pps = Some(pair);
+                        self.last_inband_hevc_sig = Some(sig);
                         out.push(MediaFrame::VideoConfig {
                             timestamp_nano: pts_nano,
                             config: Box::new(vcfg),
                             layer_id: None,
                         });
                     }
+                    let unit = VideoFrameUnit::Hevc { nal_units };
+                    let is_key = marked_key || unit.has_idr();
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::HEVC,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: unit,
+                    });
+                } else if matches!(binding.codec, WebCodecsCodec::Av01(_)) {
+                    let av1_info = inspect_av1_sample(payload.clone())?;
+                    if let Some(ref seq) = av1_info.sequence_header {
+                        let raw_obus = av1_info
+                            .sequence_header_obu
+                            .as_ref()
+                            .map(|o| encode_av1_obus(std::slice::from_ref(o)));
+                        let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus);
+                        let sig = av1_cfg.av1c.config_obus.to_vec();
+                        if self.last_inband_hevc_sig.as_ref() != Some(&sig)
+                            && self.last_video_init_bytes.is_none()
+                        {
+                            self.last_inband_hevc_sig = Some(sig);
+                            out.push(MediaFrame::VideoConfig {
+                                timestamp_nano: pts_nano,
+                                config: Box::new(VideoConfig::from(av1_cfg)),
+                                layer_id: None,
+                            });
+                        }
+                    }
+                    let is_key = marked_key || av1_info.is_keyframe;
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::AV1,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: VideoFrameUnit::Av1 { frame: payload },
+                    });
+                } else if matches!(binding.codec, WebCodecsCodec::Vp8) {
+                    let vp8_hdr = Vp8FrameHeader::inspect(&payload)?;
+                    if let Some(kf) = vp8_hdr.keyframe() {
+                        let dims = kf.display_dimensions();
+                        if self.last_inband_vp8_dims != Some(dims) {
+                            self.last_inband_vp8_dims = Some(dims);
+                            out.push(MediaFrame::VideoConfig {
+                                timestamp_nano: pts_nano,
+                                config: Box::new(VideoConfig::Vp8(
+                                    Vp8VideoConfig::from_keyframe_header(kf),
+                                )),
+                                layer_id: None,
+                            });
+                        }
+                    }
+                    let is_key = marked_key || vp8_hdr.is_keyframe();
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::VP8,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: VideoFrameUnit::Vp8 { frame: payload },
+                    });
+                } else if matches!(binding.codec, WebCodecsCodec::Vp09(_)) {
+                    let vp9_hdr = inspect_vp9_sample(&payload)?;
+                    if let Some(info) = vp9_hdr.intra_info() {
+                        let dims = (info.render_width.get(), info.render_height.get());
+                        if self.last_inband_vp8_dims != Some(dims)
+                            && self.last_video_init_bytes.is_none()
+                        {
+                            self.last_inband_vp8_dims = Some(dims);
+                            out.push(MediaFrame::VideoConfig {
+                                timestamp_nano: pts_nano,
+                                config: Box::new(VideoConfig::Vp9(
+                                    Vp9VideoConfig::from_intra_info(vp9_hdr.profile, info),
+                                )),
+                                layer_id: None,
+                            });
+                        }
+                    }
+                    let is_key = marked_key || vp9_hdr.is_keyframe();
+                    out.push(MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::VP9,
+                            if is_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                        ),
+                        payload: VideoFrameUnit::Vp9 { frame: payload },
+                    });
+                } else {
+                    return Err(MoqAdapterError::UnsupportedCodec(format!(
+                        "video codec '{}' not yet supported in StreamCenter",
+                        binding.codec
+                    )));
                 }
-
-                let unit = VideoFrameUnit::H264 { nal_units };
-                let marked_key = loc_view.video_frame_marking.is_some_and(|m| m.independent);
-                let is_key = marked_key || unit.has_idr() || (object_id.0 == 0 && marked_key);
-
-                out.push(MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::AVC,
-                        if is_key {
-                            FrameType::KeyFrame
-                        } else {
-                            FrameType::CodedFrames
-                        },
-                        MediaFrameTimestamp::with_timestamp_nano(pts_nano),
-                    ),
-                    payload: unit,
-                });
             }
             MsfTrackRole::Audio => {
                 let codec_id = match binding.codec {
@@ -273,18 +404,47 @@ impl MoqIngestEngine {
 
             match role {
                 MsfTrackRole::Video => {
-                    meta.video_codec = Some(VideoCodecCommon::AVC);
+                    meta.video_codec = Some(match &codec {
+                        WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => VideoCodecCommon::HEVC,
+                        WebCodecsCodec::Av01(_) => VideoCodecCommon::AV1,
+                        WebCodecsCodec::Vp8 => VideoCodecCommon::VP8,
+                        WebCodecsCodec::Vp09(_) => VideoCodecCommon::VP9,
+                        _ => VideoCodecCommon::AVC,
+                    });
                     meta.width = track.width;
                     meta.height = track.height;
                     meta.frame_rate = track.framerate;
                     meta.video_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
                     has_meta = true;
 
-                    if let Some(raw_init) = track.decoded_init_data()?
-                        && self.last_video_init_bytes.as_ref() != Some(&raw_init)
+                    let init_sig = match track.decoded_init_data()? {
+                        Some(raw) => Some(raw),
+                        None if matches!(
+                            codec,
+                            WebCodecsCodec::Vp8 | WebCodecsCodec::Vp09(_) | WebCodecsCodec::Av01(_)
+                        ) =>
+                        {
+                            Some(
+                                format!(
+                                    "{codec}-{}x{}",
+                                    track.width.unwrap_or(0),
+                                    track.height.unwrap_or(0)
+                                )
+                                .into_bytes(),
+                            )
+                        }
+                        None => None,
+                    };
+                    if let Some(sig) = init_sig
+                        && self.last_video_init_bytes.as_ref() != Some(&sig)
                         && let Some(vcfg) = decode_video_config_from_track(track)?
                     {
-                        self.last_video_init_bytes = Some(raw_init);
+                        if let VideoConfig::Vp8(ref vp8) = vcfg
+                            && let (Some(w), Some(h)) = (vp8.width, vp8.height)
+                        {
+                            self.last_inband_vp8_dims = Some((w, h));
+                        }
+                        self.last_video_init_bytes = Some(sig);
                         frames.push(MediaFrame::VideoConfig {
                             timestamp_nano: 0,
                             config: Box::new(vcfg),
