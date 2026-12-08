@@ -220,7 +220,8 @@ impl WebRtcSessionObs {
                     );
                 }
                 IceEvent::SelectedPairUpdated { prev, current } => {
-                    let bind_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
+                    let bind_ms =
+                        now.saturating_duration_since(self.created_at).as_secs_f64() * 1000.0;
                     let pair_types = format!("{}->{}", current.local_type, current.remote_type);
                     let transport_label = current.transport_id.protocol_label().to_owned();
                     if let Some(n) = self.node() {
@@ -336,9 +337,9 @@ impl WebRtcSessionObs {
         }
     }
 
-    pub fn on_dtls_packet_rx(&mut self) {
+    pub fn on_dtls_packet_rx(&mut self, now: Instant) {
         if self.dtls_started_at.is_none() {
-            self.dtls_started_at = Some(Instant::now());
+            self.dtls_started_at = Some(now);
             if let Some(n) = self.node() {
                 n.dtls.set(DtlsStageSnapshot::Handshaking);
             }
@@ -347,14 +348,13 @@ impl WebRtcSessionObs {
 
     pub fn on_dtls_connected(
         &mut self,
+        now: Instant,
         profile: impl fmt::Debug,
         peer_fp: Option<&str>,
         expected_fp: Option<&str>,
     ) {
-        let handshake_ms = self
-            .dtls_started_at
-            .unwrap_or(self.created_at)
-            .elapsed()
+        let handshake_ms = now
+            .saturating_duration_since(self.dtls_started_at.unwrap_or(self.created_at))
             .as_secs_f64()
             * 1000.0;
         let profile_str = format!("{profile:?}");
@@ -521,7 +521,7 @@ impl WebRtcSessionObs {
         }
     }
 
-    pub fn on_pli_rx(&mut self, media_ssrc: u32) {
+    pub fn on_pli_rx(&mut self, now: Instant, media_ssrc: u32) {
         observability::counter!(
             "yams.webrtc.rtcp_feedback_total",
             "type" => "pli",
@@ -529,7 +529,7 @@ impl WebRtcSessionObs {
         )
         .increment(1);
         if self.pending_pli_at.is_none() {
-            self.pending_pli_at = Some(Instant::now());
+            self.pending_pli_at = Some(now);
         }
         observability::obs_event!(
             info,
@@ -541,7 +541,7 @@ impl WebRtcSessionObs {
         );
     }
 
-    pub fn on_fir_rx(&mut self, media_ssrc: u32) {
+    pub fn on_fir_rx(&mut self, now: Instant, media_ssrc: u32) {
         observability::counter!(
             "yams.webrtc.rtcp_feedback_total",
             "type" => "fir",
@@ -549,7 +549,7 @@ impl WebRtcSessionObs {
         )
         .increment(1);
         if self.pending_pli_at.is_none() {
-            self.pending_pli_at = Some(Instant::now());
+            self.pending_pli_at = Some(now);
         }
         observability::obs_event!(
             info,
@@ -580,13 +580,13 @@ impl WebRtcSessionObs {
 
     pub fn on_egress_frame_sent(
         &mut self,
+        now: Instant,
         ingested_at: Option<Instant>,
         is_coded_video: bool,
         is_keyframe: bool,
         mux: &RtpMuxedEngine,
         neg: &NegotiatedSession,
     ) {
-        let now = Instant::now();
         let pli_t0 = if is_keyframe {
             self.pending_pli_at.take()
         } else {
@@ -604,7 +604,7 @@ impl WebRtcSessionObs {
                     .record(now.saturating_duration_since(pli_start));
             }
         }
-        self.sample_tracks(mux, neg, None, None, &[]);
+        self.sample_tracks(now, mux, neg, None, None, &[]);
     }
 
     pub fn on_whep_layer_state(
@@ -630,6 +630,7 @@ impl WebRtcSessionObs {
 
     pub fn sample_tracks(
         &self,
+        now: Instant,
         mux: &RtpMuxedEngine,
         neg: &NegotiatedSession,
         rem_v: Option<u32>,
@@ -639,7 +640,6 @@ impl WebRtcSessionObs {
         let Some(n) = self.node() else {
             return;
         };
-        let now = Instant::now();
         match self.role {
             SessionRole::WhipPublish => {
                 if !sim_layers.is_empty() {
@@ -715,6 +715,7 @@ impl WebRtcSessionObs {
 
     pub fn close(
         &mut self,
+        now: Instant,
         mux: &RtpMuxedEngine,
         neg: &NegotiatedSession,
         rem_v: Option<u32>,
@@ -728,7 +729,7 @@ impl WebRtcSessionObs {
             "role" => role_label
         )
         .decrement(1.0);
-        self.sample_tracks(mux, neg, rem_v, rem_a, sim_layers);
+        self.sample_tracks(now, mux, neg, rem_v, rem_a, sim_layers);
         observability::obs_event!(
             info,
             node = %self.session_id,
