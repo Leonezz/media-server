@@ -43,6 +43,22 @@ impl Av1Profile {
     }
 }
 
+impl TryFrom<u8> for Av1Profile {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<Av1Profile> for u8 {
+    #[inline]
+    fn from(profile: Av1Profile) -> Self {
+        profile.as_u8()
+    }
+}
+
 /// Validated 5-bit AV1 `seq_level_idx` (`0..=31`, Annex A.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Av1Level(u8);
@@ -96,6 +112,22 @@ impl Av1Level {
             31 => Some("Max".to_owned()),
             _ => None,
         }
+    }
+}
+
+impl TryFrom<u8> for Av1Level {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<Av1Level> for u8 {
+    #[inline]
+    fn from(level: Av1Level) -> Self {
+        level.0
     }
 }
 
@@ -195,6 +227,22 @@ impl Av1BitDepth {
     }
 }
 
+impl TryFrom<u8> for Av1BitDepth {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<Av1BitDepth> for u8 {
+    #[inline]
+    fn from(bit_depth: Av1BitDepth) -> Self {
+        bit_depth.as_u8()
+    }
+}
+
 /// AV1 §6.4.2 2-bit `chroma_sample_position` (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,9 +265,35 @@ impl Av1ChromaSamplePosition {
         }
     }
 
+    pub fn try_from_u8(val: u8) -> Av1CodecResult<Self> {
+        if val > 3 {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "chroma_sample_position",
+                reason: format!("{val} out of 2-bit range 0..=3"),
+            });
+        }
+        Ok(Self::from_2bits(val))
+    }
+
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+impl TryFrom<u8> for Av1ChromaSamplePosition {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<Av1ChromaSamplePosition> for u8 {
+    #[inline]
+    fn from(pos: Av1ChromaSamplePosition) -> Self {
+        pos.as_u8()
     }
 }
 
@@ -515,7 +589,38 @@ impl Av1SequenceHeader {
 
     /// Encode a minimal conformant `OBU_SEQUENCE_HEADER` matching this configuration.
     pub fn to_obu(&self) -> Av1CodecResult<Av1Obu> {
+        if !self.still_picture && self.reduced_still_picture_header {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "reduced_still_picture_header",
+                reason: "reduced_still_picture_header=1 requires still_picture=1".to_owned(),
+            });
+        }
         self.seq_level_idx_0.validate_tier(self.seq_tier_0)?;
+        if self.max_frame_width.get() > 65_536 || self.max_frame_height.get() > 65_536 {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "max_frame_dimensions",
+                reason: format!(
+                    "{}x{} exceeds AV1 16-bit max_frame_width/height_minus_1 limit (65536)",
+                    self.max_frame_width, self.max_frame_height
+                ),
+            });
+        }
+        let cc = &self.color_config;
+        if cc.bit_depth == Av1BitDepth::Bit12 && self.seq_profile != Av1Profile::Professional {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "bit_depth",
+                reason: format!(
+                    "12-bit requires Professional profile (2), got {:?}",
+                    self.seq_profile
+                ),
+            });
+        }
+        if cc.mono_chrome && self.seq_profile == Av1Profile::High {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "mono_chrome",
+                reason: "High profile (1) does not allow mono_chrome=1".to_owned(),
+            });
+        }
         let mut bw = MsbBitWriter::with_capacity(16);
         bw.write_bits(3, u64::from(self.seq_profile.as_u8()))?;
         bw.write_bit(self.still_picture);
@@ -617,6 +722,42 @@ impl Av1SequenceHeader {
         bw.write_rbsp_trailing_bits();
 
         Ok(Av1Obu::new(Av1ObuType::SequenceHeader, bw.into_bytes()))
+    }
+}
+
+impl TryFrom<&Av1Obu> for Av1SequenceHeader {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(obu: &Av1Obu) -> Result<Self, Self::Error> {
+        Self::from_obu(obu)
+    }
+}
+
+impl TryFrom<Av1Obu> for Av1SequenceHeader {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(obu: Av1Obu) -> Result<Self, Self::Error> {
+        Self::from_obu(&obu)
+    }
+}
+
+impl TryFrom<&Av1SequenceHeader> for Av1Obu {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(seq: &Av1SequenceHeader) -> Result<Self, Self::Error> {
+        seq.to_obu()
+    }
+}
+
+impl TryFrom<Av1SequenceHeader> for Av1Obu {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(seq: Av1SequenceHeader) -> Result<Self, Self::Error> {
+        seq.to_obu()
     }
 }
 

@@ -18,27 +18,31 @@ mod tests {
     use crate::{
         errors::HevcCodecError,
         hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize},
-        nalu::{HevcNaluHeader, HevcNaluType},
-        params::{HevcConformanceWindow, HevcPps, HevcSps, HevcVps},
-        ptl::HevcProfileTierLevel,
+        nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
+        params::{HevcConformanceWindow, HevcMaxLayersMinus1, HevcPps, HevcSps, HevcVps},
+        ptl::{HevcConstraintFlags, HevcProfileTierLevel},
     };
 
     #[test]
     fn test_hevc_nalu_header_and_forbidden_zero_and_temporal_id_validation() {
-        let hdr = HevcNaluHeader::from_bytes([0x40, 0x01]).unwrap();
+        let hdr = HevcNaluHeader::try_from([0x40, 0x01]).unwrap();
         assert_eq!(hdr.nal_unit_type, HevcNaluType::VpsNut);
-        assert_eq!(hdr.to_bytes(), [0x40, 0x01]);
+        assert_eq!(<[u8; 2]>::from(hdr), [0x40, 0x01]);
+        assert!(HevcNaluType::try_from(64u8).is_err());
+        assert_eq!(u8::from(HevcNaluType::try_from(33u8).unwrap()), 33);
+        assert!(HevcMaxLayersMinus1::try_from(64u8).is_err());
+        assert!(HevcConstraintFlags::try_from(1u64 << 48).is_err());
 
         assert!(HevcNaluType::IdrWRadl.is_vcl());
         assert!(HevcNaluType::IdrWRadl.is_irap());
         assert!(HevcNaluType::IdrWRadl.is_idr());
 
         assert!(matches!(
-            HevcNaluHeader::from_bytes([0xC0, 0x01]),
+            HevcNaluHeader::try_from([0xC0, 0x01]),
             Err(HevcCodecError::NonZeroForbiddenBit)
         ));
         assert!(matches!(
-            HevcNaluHeader::from_bytes([0x40, 0x00]),
+            HevcNaluHeader::try_from([0x40, 0x00]),
             Err(HevcCodecError::InvalidTemporalIdPlus1(0))
         ));
     }
@@ -69,16 +73,23 @@ mod tests {
         });
         let pps = HevcPps::default();
 
-        let vps_nalu = vps.to_nalu().unwrap();
-        let sps_nalu = sps.to_nalu().unwrap();
-        let pps_nalu = pps.to_nalu().unwrap();
+        let vps_nalu = HevcNalUnit::from(&vps);
+        let sps_nalu = HevcNalUnit::from(&sps);
+        let pps_nalu = HevcNalUnit::from(&pps);
 
-        let parsed_vps = HevcVps::from_nalu(&vps_nalu).unwrap();
-        let parsed_sps = HevcSps::from_nalu(&sps_nalu).unwrap();
-        let parsed_pps = HevcPps::from_nalu(&pps_nalu).unwrap();
+        let parsed_vps = HevcVps::try_from(&vps_nalu).unwrap();
+        let parsed_sps = HevcSps::try_from(&sps_nalu).unwrap();
+        let parsed_pps = HevcPps::try_from(&pps_nalu).unwrap();
         assert_eq!(parsed_vps, vps);
         assert_eq!(parsed_sps, sps);
         assert_eq!(parsed_pps, pps);
+        assert!(matches!(
+            HevcPps::try_from(&sps_nalu),
+            Err(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::PpsNut,
+                actual: HevcNaluType::SpsNut,
+            })
+        ));
         assert_eq!(parsed_sps.cropped_width(), 1920);
         assert_eq!(parsed_sps.cropped_height(), 1080);
 
@@ -94,8 +105,8 @@ mod tests {
         let decoded_hvcc = HevcDecoderConfigurationRecord::decode_from_bytes(hvcc_bytes).unwrap();
         assert_eq!(decoded_hvcc, hvcc);
         assert_eq!(
-            HevcSps::from_nalu(
-                &decoded_hvcc
+            HevcSps::try_from(
+                decoded_hvcc
                     .first_nalu_of_type(HevcNaluType::SpsNut)
                     .unwrap()
             )

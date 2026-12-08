@@ -72,9 +72,35 @@ impl HevcParallelismType {
         }
     }
 
+    pub fn try_from_u8(val: u8) -> HevcCodecResult<Self> {
+        if val > 3 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "parallelismType",
+                reason: format!("{val} out of 2-bit range 0..=3"),
+            });
+        }
+        Ok(Self::from_2bits(val))
+    }
+
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+impl TryFrom<u8> for HevcParallelismType {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<HevcParallelismType> for u8 {
+    #[inline]
+    fn from(pt: HevcParallelismType) -> Self {
+        pt.as_u8()
     }
 }
 
@@ -104,9 +130,35 @@ impl HevcConstantFrameRate {
         }
     }
 
+    pub fn try_from_u8(val: u8) -> HevcCodecResult<Self> {
+        if val > 3 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "constantFrameRate",
+                reason: format!("{val} out of 2-bit range 0..=3"),
+            });
+        }
+        Ok(Self::from_2bits(val))
+    }
+
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+impl TryFrom<u8> for HevcConstantFrameRate {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<HevcConstantFrameRate> for u8 {
+    #[inline]
+    fn from(cfr: HevcConstantFrameRate) -> Self {
+        cfr.as_u8()
     }
 }
 
@@ -135,6 +187,22 @@ impl HevcSpatialSegmentationIdc {
     #[inline]
     pub const fn get(self) -> u16 {
         self.0
+    }
+}
+
+impl TryFrom<u16> for HevcSpatialSegmentationIdc {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<HevcSpatialSegmentationIdc> for u16 {
+    #[inline]
+    fn from(idc: HevcSpatialSegmentationIdc) -> Self {
+        idc.0
     }
 }
 
@@ -170,6 +238,22 @@ impl HevcTemporalLayerCount {
     #[inline]
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl TryFrom<u8> for HevcTemporalLayerCount {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<HevcTemporalLayerCount> for u8 {
+    #[inline]
+    fn from(count: HevcTemporalLayerCount) -> Self {
+        count.0
     }
 }
 

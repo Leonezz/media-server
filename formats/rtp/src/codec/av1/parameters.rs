@@ -5,7 +5,7 @@ use std::{fmt, str::FromStr};
 
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
-    seq::{Av1Level, Av1Profile, Av1Tier},
+    seq::{Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
 };
 
 use crate::errors::RtpError;
@@ -37,6 +37,24 @@ impl From<&Av1CodecConfigurationRecord> for RtpAv1Fmtp {
             profile: Some(av1c.seq_profile),
             level_idx: Some(av1c.seq_level_idx_0),
             tier: Some(av1c.seq_tier_0),
+        }
+    }
+}
+
+impl From<Av1CodecConfigurationRecord> for RtpAv1Fmtp {
+    #[inline]
+    fn from(av1c: Av1CodecConfigurationRecord) -> Self {
+        Self::from(&av1c)
+    }
+}
+
+impl From<&Av1SequenceHeader> for RtpAv1Fmtp {
+    #[inline]
+    fn from(seq: &Av1SequenceHeader) -> Self {
+        Self {
+            profile: Some(seq.seq_profile),
+            level_idx: Some(seq.seq_level_idx_0),
+            tier: Some(seq.seq_tier_0),
         }
     }
 }

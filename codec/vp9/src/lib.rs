@@ -53,7 +53,7 @@ mod tests {
         assert!(parsed0.is_keyframe());
 
         let vpcc = vpcc_from_vp9_intra_info(parsed0.profile, parsed0.intra_info().unwrap(), None);
-        let codec_params = Vp09CodecStringParams::from(vpcc);
+        let codec_params = Vp09CodecStringParams::from(&vpcc);
         assert_eq!(codec_params.to_string(), "00.40.08.00.01.01.01.00");
         assert_eq!(
             "00.40.08.00.01.01.01.00"
@@ -61,6 +61,11 @@ mod tests {
                 .unwrap(),
             codec_params
         );
+        assert_eq!(u8::from(Vp9ColorSpace::try_from(5u8).unwrap()), 5);
+        assert!(matches!(
+            Vp9ColorSpace::try_from(8u8),
+            Err(Vp9CodecError::InvalidColorSpace(8))
+        ));
 
         // Profile 2 3840x2160 10-bit BT.2020 keyframe with distinct render size
         let kf2 = Vp9FrameHeader {

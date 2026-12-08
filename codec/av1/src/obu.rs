@@ -90,6 +90,22 @@ impl Av1ObuType {
     }
 }
 
+impl TryFrom<u8> for Av1ObuType {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<Av1ObuType> for u8 {
+    #[inline]
+    fn from(obu_type: Av1ObuType) -> Self {
+        obu_type.as_u8()
+    }
+}
+
 /// Validated 3-bit AV1 §5.3.3 `temporal_id` (`0..=7`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Av1TemporalId(u8);
@@ -115,6 +131,22 @@ impl Av1TemporalId {
     }
 }
 
+impl TryFrom<u8> for Av1TemporalId {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<Av1TemporalId> for u8 {
+    #[inline]
+    fn from(tid: Av1TemporalId) -> Self {
+        tid.0
+    }
+}
+
 /// Validated 2-bit AV1 §5.3.3 `spatial_id` (`0..=3`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Av1SpatialId(u8);
@@ -137,6 +169,22 @@ impl Av1SpatialId {
     #[inline]
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl TryFrom<u8> for Av1SpatialId {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<Av1SpatialId> for u8 {
+    #[inline]
+    fn from(sid: Av1SpatialId) -> Self {
+        sid.0
     }
 }
 
@@ -173,6 +221,27 @@ impl Av1ObuExtensionHeader {
     #[inline]
     pub const fn to_byte(self) -> u8 {
         (self.temporal_id.get() << 5) | (self.spatial_id.get() << 3)
+    }
+}
+
+impl From<(Av1TemporalId, Av1SpatialId)> for Av1ObuExtensionHeader {
+    #[inline]
+    fn from((temporal_id, spatial_id): (Av1TemporalId, Av1SpatialId)) -> Self {
+        Self::new(temporal_id, spatial_id)
+    }
+}
+
+impl From<Av1ObuExtensionHeader> for (Av1TemporalId, Av1SpatialId) {
+    #[inline]
+    fn from(ext: Av1ObuExtensionHeader) -> Self {
+        (ext.temporal_id, ext.spatial_id)
+    }
+}
+
+impl From<Av1ObuExtensionHeader> for u8 {
+    #[inline]
+    fn from(ext: Av1ObuExtensionHeader) -> Self {
+        ext.to_byte()
     }
 }
 

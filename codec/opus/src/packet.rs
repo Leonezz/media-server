@@ -89,6 +89,13 @@ impl OpusFramePacking {
     }
 }
 
+impl From<OpusFramePacking> for OpusFrameCountCode {
+    #[inline]
+    fn from(packing: OpusFramePacking) -> Self {
+        packing.frame_count_code()
+    }
+}
+
 /// Zero-allocation O(1) packet header summary (TOC, frame count, 48 kHz sample count, packing mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpusPacketSummary {

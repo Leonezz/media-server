@@ -16,6 +16,13 @@ impl CicpReservedCode {
     }
 }
 
+impl From<CicpReservedCode> for u8 {
+    #[inline]
+    fn from(code: CicpReservedCode) -> Self {
+        code.0
+    }
+}
+
 /// Validated future-reserved CICP matrix coefficient code point (`15..=255`, excluding forbidden `3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CicpReservedMatrixCode(u8);
@@ -24,6 +31,13 @@ impl CicpReservedMatrixCode {
     #[inline]
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl From<CicpReservedMatrixCode> for u8 {
+    #[inline]
+    fn from(code: CicpReservedMatrixCode) -> Self {
+        code.0
     }
 }
 
@@ -104,6 +118,22 @@ impl CicpColorPrimaries {
             Self::Ebu3213 => 22,
             Self::FutureReserved(c) => c.0,
         }
+    }
+}
+
+impl TryFrom<u8> for CicpColorPrimaries {
+    type Error = WireCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<CicpColorPrimaries> for u8 {
+    #[inline]
+    fn from(cp: CicpColorPrimaries) -> Self {
+        cp.as_u8()
     }
 }
 
@@ -207,6 +237,22 @@ impl CicpTransferCharacteristics {
     }
 }
 
+impl TryFrom<u8> for CicpTransferCharacteristics {
+    type Error = WireCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<CicpTransferCharacteristics> for u8 {
+    #[inline]
+    fn from(tc: CicpTransferCharacteristics) -> Self {
+        tc.as_u8()
+    }
+}
+
 /// ITU-T H.273 Table 4 / ISO/IEC 23091-2 `MatrixCoefficients` (code `3` is forbidden; `0` is `Identity`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CicpMatrixCoefficients {
@@ -289,6 +335,49 @@ impl CicpMatrixCoefficients {
             Self::ChromaticityDerivedCl => 13,
             Self::ICtCp => 14,
             Self::FutureReserved(c) => c.0,
+        }
+    }
+}
+
+impl TryFrom<u8> for CicpMatrixCoefficients {
+    type Error = WireCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<CicpMatrixCoefficients> for u8 {
+    #[inline]
+    fn from(mc: CicpMatrixCoefficients) -> Self {
+        mc.as_u8()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
+
+    #[test]
+    fn test_cicp_try_from_and_into_u8_all_codes() {
+        for code in 0u8..=255 {
+            if matches!(code, 0 | 3) {
+                assert!(CicpColorPrimaries::try_from(code).is_err());
+                assert!(CicpTransferCharacteristics::try_from(code).is_err());
+            } else {
+                let cp = CicpColorPrimaries::try_from(code).unwrap();
+                assert_eq!(u8::from(cp), code);
+                let tc = CicpTransferCharacteristics::try_from(code).unwrap();
+                assert_eq!(u8::from(tc), code);
+            }
+
+            if code == 3 {
+                assert!(CicpMatrixCoefficients::try_from(code).is_err());
+            } else {
+                let mc = CicpMatrixCoefficients::try_from(code).unwrap();
+                assert_eq!(u8::from(mc), code);
+            }
         }
     }
 }

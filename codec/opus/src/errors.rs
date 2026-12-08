@@ -12,6 +12,9 @@ pub enum OpusCodecError {
     #[error("invalid RFC 6716 TOC 5-bit configuration index: {0} (must be 0..=31)")]
     InvalidTocConfigIndex(u8),
 
+    #[error("invalid RFC 6716 2-bit frame count code: {0} (must be 0..=3)")]
+    InvalidFrameCountCode(u8),
+
     #[error("odd payload byte count {0} in RFC 6716 Code 1 equal-size two-frame packet")]
     OddCode1PayloadLength(usize),
 

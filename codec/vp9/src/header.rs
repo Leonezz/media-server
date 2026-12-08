@@ -61,15 +61,16 @@ impl Vp9Profile {
 impl TryFrom<u8> for Vp9Profile {
     type Error = Vp9CodecError;
 
+    #[inline]
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::try_from_bits(value)
+        Self::try_from_u8(value)
     }
 }
 
-impl Vp9Profile {
+impl From<Vp9Profile> for u8 {
     #[inline]
-    fn try_from_bits(value: u8) -> Vp9CodecResult<Self> {
-        Self::try_from_u8(value)
+    fn from(profile: Vp9Profile) -> Self {
+        profile.as_u8()
     }
 }
 
@@ -142,6 +143,20 @@ impl Vp9ColorSpace {
         }
     }
 
+    pub const fn try_from_u8(val: u8) -> Vp9CodecResult<Self> {
+        match val {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::Bt601),
+            2 => Ok(Self::Bt709),
+            3 => Ok(Self::Smpte170),
+            4 => Ok(Self::Smpte240),
+            5 => Ok(Self::Bt2020),
+            6 => Ok(Self::Reserved),
+            7 => Ok(Self::Srgb),
+            other => Err(Vp9CodecError::InvalidColorSpace(other)),
+        }
+    }
+
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -187,6 +202,22 @@ impl Vp9ColorSpace {
                 CicpMatrixCoefficients::Unspecified,
             ),
         }
+    }
+}
+
+impl TryFrom<u8> for Vp9ColorSpace {
+    type Error = Vp9CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<Vp9ColorSpace> for u8 {
+    #[inline]
+    fn from(cs: Vp9ColorSpace) -> Self {
+        cs.as_u8()
     }
 }
 

@@ -86,8 +86,16 @@ impl Vp8Version {
 impl TryFrom<u8> for Vp8Version {
     type Error = Vp8CodecError;
 
+    #[inline]
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Self::try_from_bits(value)
+    }
+}
+
+impl From<Vp8Version> for u8 {
+    #[inline]
+    fn from(version: Vp8Version) -> Self {
+        version.as_u8()
     }
 }
 
@@ -117,8 +125,23 @@ impl Vp8Partition0Size {
 impl TryFrom<u32> for Vp8Partition0Size {
     type Error = Vp8CodecError;
 
+    #[inline]
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         Self::try_new(value)
+    }
+}
+
+impl From<Vp8Partition0Size> for u32 {
+    #[inline]
+    fn from(size: Vp8Partition0Size) -> Self {
+        size.0
+    }
+}
+
+impl From<Vp8Partition0Size> for usize {
+    #[inline]
+    fn from(size: Vp8Partition0Size) -> Self {
+        size.as_usize()
     }
 }
 
@@ -187,6 +210,27 @@ impl Vp8Dimension {
     pub const fn display_dimension(self, scale: Vp8UpscaleFactor) -> u32 {
         let (num, den) = scale.ratio();
         ((self.0.get() as u32) * num) / den
+    }
+}
+
+impl From<Vp8Dimension> for NonZeroU16 {
+    #[inline]
+    fn from(dim: Vp8Dimension) -> Self {
+        dim.0
+    }
+}
+
+impl From<Vp8Dimension> for u16 {
+    #[inline]
+    fn from(dim: Vp8Dimension) -> Self {
+        dim.0.get()
+    }
+}
+
+impl From<Vp8Dimension> for u32 {
+    #[inline]
+    fn from(dim: Vp8Dimension) -> Self {
+        u32::from(dim.0.get())
     }
 }
 

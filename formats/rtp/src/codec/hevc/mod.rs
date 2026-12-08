@@ -75,6 +75,22 @@ impl HevcFuHeader {
     }
 }
 
+impl TryFrom<u8> for HevcFuHeader {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+        Self::from_byte(byte)
+    }
+}
+
+impl From<HevcFuHeader> for u8 {
+    #[inline]
+    fn from(header: HevcFuHeader) -> Self {
+        header.to_byte()
+    }
+}
+
 /// Decoded RFC 7798 §4.4 HEVC RTP payload packet structure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HevcRtpPacket {
@@ -142,7 +158,7 @@ impl HevcRtpPacket {
                         "truncated RFC 7798 FU packet missing FU header".to_owned(),
                     ));
                 }
-                let fu_header = HevcFuHeader::from_byte(reader.read_u8()?)?;
+                let fu_header = HevcFuHeader::try_from(reader.read_u8()?)?;
                 let fragment = reader.read_remaining_bytes();
                 if fragment.is_empty() {
                     return Err(RtpError::HevcSequenceFailed(
@@ -707,15 +723,17 @@ mod tests {
 
     #[test]
     fn test_hevc_fu_header_rejects_both_start_and_end_set() {
-        assert!(HevcFuHeader::from_byte(0xC0 | 19).is_err());
+        assert!(HevcFuHeader::try_from(0xC0 | 19).is_err());
+        let valid = HevcFuHeader::try_from(0x80 | 19).unwrap();
+        assert_eq!(u8::from(valid), 0x80 | 19);
     }
 
     #[test]
     fn test_hevc_packetizer_ap_and_fu_fragmentation_and_sequencer_roundtrip() {
         let (vps, sps, pps, _) = sample_hevc_config();
-        let vps_nalu = vps.to_nalu().unwrap();
-        let sps_nalu = sps.to_nalu().unwrap();
-        let pps_nalu = pps.to_nalu().unwrap();
+        let vps_nalu = HevcNalUnit::from(&vps);
+        let sps_nalu = HevcNalUnit::from(&sps);
+        let pps_nalu = HevcNalUnit::from(&pps);
 
         let mut packetizer = RtpHevcPacketizer::with_mtu_and_ssrc(400, 0xCAFE_1234);
         packetizer.set_frame_timestamp(100);

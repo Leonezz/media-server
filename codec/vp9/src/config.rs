@@ -117,6 +117,13 @@ impl From<VpCodecConfigurationRecord> for Vp09CodecStringParams {
     }
 }
 
+impl From<&VpCodecConfigurationRecord> for Vp09CodecStringParams {
+    #[inline]
+    fn from(rec: &VpCodecConfigurationRecord) -> Self {
+        Self::from(*rec)
+    }
+}
+
 impl From<Vp09CodecStringParams> for VpCodecConfigurationRecord {
     fn from(p: Vp09CodecStringParams) -> Self {
         Self {
@@ -129,6 +136,13 @@ impl From<Vp09CodecStringParams> for VpCodecConfigurationRecord {
             transfer_characteristics: p.transfer_characteristics,
             matrix_coefficients: p.matrix_coefficients,
         }
+    }
+}
+
+impl From<&Vp09CodecStringParams> for VpCodecConfigurationRecord {
+    #[inline]
+    fn from(p: &Vp09CodecStringParams) -> Self {
+        Self::from(*p)
     }
 }
 

@@ -321,13 +321,15 @@ mod tests {
         let desc = Vp8PayloadDescriptor {
             non_reference: true,
             start_of_partition: true,
-            partition_index: Vp8PartitionIndex::try_new(2).unwrap(),
-            picture_id: Some(Vp8PictureId::try_fifteen_bit(0x3456).unwrap()),
-            tl0_pic_idx: Some(0x9A),
-            temporal_key: Some(Vp8TemporalKeyField::TemporalAndKeyIdx(
-                Vp8TemporalLayerIndex::try_new(2, true).unwrap(),
-                Vp8KeyIndex::try_new(19).unwrap(),
+            partition_index: Vp8PartitionIndex::try_from(2u8).unwrap(),
+            picture_id: Some(Vp8PictureId::from(
+                PictureId15::try_from(0x3456u16).unwrap(),
             )),
+            tl0_pic_idx: Some(0x9A),
+            temporal_key: Some(Vp8TemporalKeyField::from((
+                Vp8TemporalLayerIndex::try_new(2, true).unwrap(),
+                Vp8KeyIndex::try_from(19u8).unwrap(),
+            ))),
         };
         let encoded = desc.encode_to_bytes().unwrap();
         assert_eq!(encoded.len(), 6);

@@ -560,7 +560,7 @@ pub fn parse_hevc_payload_auto(
     }
 
     let extracted_cfg = if let (Some((sps_nalu, sps_raw)), Some(pps_raw)) = (found_sps, found_pps) {
-        if let Ok(sps) = HevcSps::from_nalu(&sps_nalu) {
+        if let Ok(sps) = HevcSps::try_from(&sps_nalu) {
             let mut sig = Vec::with_capacity(12 + sps_raw.len() + pps_raw.len());
             if let Some(ref vps_raw) = found_vps {
                 sig.extend_from_slice(&(vps_raw.len() as u32).to_be_bytes());

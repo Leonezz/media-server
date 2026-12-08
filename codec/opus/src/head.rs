@@ -76,8 +76,16 @@ impl Default for OpusHeadVersion {
 impl TryFrom<u8> for OpusHeadVersion {
     type Error = OpusCodecError;
 
+    #[inline]
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Self::try_from_byte(value)
+    }
+}
+
+impl From<OpusHeadVersion> for u8 {
+    #[inline]
+    fn from(version: OpusHeadVersion) -> Self {
+        version.raw()
     }
 }
 
@@ -163,6 +171,20 @@ impl ChannelMapEntry {
             Self::DecodedChannel(idx) => idx,
             Self::Silence => 255,
         }
+    }
+}
+
+impl From<u8> for ChannelMapEntry {
+    #[inline]
+    fn from(raw: u8) -> Self {
+        Self::from_byte(raw)
+    }
+}
+
+impl From<ChannelMapEntry> for u8 {
+    #[inline]
+    fn from(entry: ChannelMapEntry) -> Self {
+        entry.to_byte()
     }
 }
 

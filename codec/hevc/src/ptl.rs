@@ -55,6 +55,22 @@ impl HevcProfileSpace {
     }
 }
 
+impl TryFrom<u8> for HevcProfileSpace {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<HevcProfileSpace> for u8 {
+    #[inline]
+    fn from(space: HevcProfileSpace) -> Self {
+        space.as_u8()
+    }
+}
+
 /// ITU-T H.265 `general_tier_flag` (`0` = Main tier, `1` = High tier).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +100,13 @@ impl HevcOtherProfileIdc {
     #[inline]
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl From<HevcOtherProfileIdc> for u8 {
+    #[inline]
+    fn from(other: HevcOtherProfileIdc) -> Self {
+        other.0
     }
 }
 
@@ -171,16 +194,43 @@ impl HevcProfileIdc {
     }
 }
 
+impl TryFrom<u8> for HevcProfileIdc {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<HevcProfileIdc> for u8 {
+    #[inline]
+    fn from(idc: HevcProfileIdc) -> Self {
+        idc.as_u8()
+    }
+}
+
 /// Exact 48-bit ITU-T H.265 `general_constraint_indicator_flags`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HevcConstraintFlags([u8; 6]);
 
 impl HevcConstraintFlags {
     pub const ZERO: Self = Self([0; 6]);
+    pub const MAX_U48: u64 = 0xFFFF_FFFF_FFFF;
 
     #[inline]
     pub const fn from_bytes(bytes: [u8; 6]) -> Self {
         Self(bytes)
+    }
+
+    pub fn try_from_u64(val: u64) -> HevcCodecResult<Self> {
+        if val > Self::MAX_U48 {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "general_constraint_indicator_flags",
+                reason: format!("{val:#x} exceeds 48-bit range"),
+            });
+        }
+        Ok(Self::from_u48(val))
     }
 
     #[inline]
@@ -208,6 +258,36 @@ impl HevcConstraintFlags {
             | ((self.0[3] as u64) << 16)
             | ((self.0[4] as u64) << 8)
             | (self.0[5] as u64)
+    }
+}
+
+impl From<[u8; 6]> for HevcConstraintFlags {
+    #[inline]
+    fn from(bytes: [u8; 6]) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<HevcConstraintFlags> for [u8; 6] {
+    #[inline]
+    fn from(flags: HevcConstraintFlags) -> Self {
+        flags.0
+    }
+}
+
+impl TryFrom<u64> for HevcConstraintFlags {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::try_from_u64(value)
+    }
+}
+
+impl From<HevcConstraintFlags> for u64 {
+    #[inline]
+    fn from(flags: HevcConstraintFlags) -> Self {
+        flags.as_u48()
     }
 }
 
@@ -259,6 +339,20 @@ impl HevcLevel {
     }
 }
 
+impl From<u8> for HevcLevel {
+    #[inline]
+    fn from(idc: u8) -> Self {
+        Self::new(idc)
+    }
+}
+
+impl From<HevcLevel> for u8 {
+    #[inline]
+    fn from(level: HevcLevel) -> Self {
+        level.0
+    }
+}
+
 /// Validated ITU-T H.265 §7.4.3.1 `max_sub_layers_minus1` (`0..=6`; `7` is reserved and forbidden).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcSubLayerCountMinus1(u8);
@@ -279,6 +373,22 @@ impl HevcSubLayerCountMinus1 {
     #[inline]
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl TryFrom<u8> for HevcSubLayerCountMinus1 {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<HevcSubLayerCountMinus1> for u8 {
+    #[inline]
+    fn from(count: HevcSubLayerCountMinus1) -> Self {
+        count.0
     }
 }
 
@@ -362,17 +472,22 @@ impl HevcProfileTierLevel {
         })
     }
 
-    pub fn write_rbsp(
+    pub(crate) fn encode_rbsp(
         &self,
         bw: &mut MsbBitWriter,
         max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
-    ) -> HevcCodecResult<()> {
-        bw.write_bits(2, u64::from(self.general_profile_space.as_u8()))?;
+    ) {
+        bw.write_bits(2, u64::from(self.general_profile_space.as_u8()))
+            .expect("2-bit profile_space");
         bw.write_bit(self.general_tier_flag.is_high());
-        bw.write_bits(5, u64::from(self.general_profile_idc.as_u8()))?;
-        bw.write_bits(32, u64::from(self.general_profile_compatibility_flags))?;
-        bw.write_bits(48, self.general_constraint_indicator_flags.as_u48())?;
-        bw.write_bits(8, u64::from(self.general_level_idc.get()))?;
+        bw.write_bits(5, u64::from(self.general_profile_idc.as_u8()))
+            .expect("5-bit profile_idc");
+        bw.write_bits(32, u64::from(self.general_profile_compatibility_flags))
+            .expect("32-bit compatibility_flags");
+        bw.write_bits(48, self.general_constraint_indicator_flags.as_u48())
+            .expect("48-bit constraint_flags");
+        bw.write_bits(8, u64::from(self.general_level_idc.get()))
+            .expect("8-bit level_idc");
 
         let sub_cnt = max_num_sub_layers_minus1.get() as usize;
         for _ in 0..sub_cnt {
@@ -381,9 +496,17 @@ impl HevcProfileTierLevel {
         }
         if sub_cnt > 0 {
             for _ in sub_cnt..8 {
-                bw.write_bits(2, 0)?;
+                bw.write_bits(2, 0).expect("2-bit reserved_zero");
             }
         }
+    }
+
+    pub fn write_rbsp(
+        &self,
+        bw: &mut MsbBitWriter,
+        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
+    ) -> HevcCodecResult<()> {
+        self.encode_rbsp(bw, max_num_sub_layers_minus1);
         Ok(())
     }
 }

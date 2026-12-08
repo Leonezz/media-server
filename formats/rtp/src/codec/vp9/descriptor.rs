@@ -6,7 +6,7 @@ use tokio_util::bytes::Buf;
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
-    codec::vp8::descriptor::{PictureId7, PictureId15},
+    codec::vp8::descriptor::{PictureId7, PictureId15, Vp8PictureId},
     errors::RtpError,
 };
 
@@ -58,6 +58,47 @@ impl Vp9PictureId {
     }
 }
 
+impl From<PictureId7> for Vp9PictureId {
+    #[inline]
+    fn from(id: PictureId7) -> Self {
+        Self::SevenBit(id)
+    }
+}
+
+impl From<PictureId15> for Vp9PictureId {
+    #[inline]
+    fn from(id: PictureId15) -> Self {
+        Self::FifteenBit(id)
+    }
+}
+
+impl From<Vp8PictureId> for Vp9PictureId {
+    #[inline]
+    fn from(id: Vp8PictureId) -> Self {
+        match id {
+            Vp8PictureId::SevenBit(v) => Self::SevenBit(v),
+            Vp8PictureId::FifteenBit(v) => Self::FifteenBit(v),
+        }
+    }
+}
+
+impl From<Vp9PictureId> for Vp8PictureId {
+    #[inline]
+    fn from(id: Vp9PictureId) -> Self {
+        match id {
+            Vp9PictureId::SevenBit(v) => Self::SevenBit(v),
+            Vp9PictureId::FifteenBit(v) => Self::FifteenBit(v),
+        }
+    }
+}
+
+impl From<Vp9PictureId> for u16 {
+    #[inline]
+    fn from(id: Vp9PictureId) -> Self {
+        id.value()
+    }
+}
+
 /// Validated non-zero 7-bit RFC 9628 `P_DIFF` reference picture ID delta (`1..=127`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Vp9PDiff(NonZeroU8);
@@ -77,6 +118,38 @@ impl Vp9PDiff {
     #[inline]
     pub const fn get(self) -> u8 {
         self.0.get()
+    }
+}
+
+impl TryFrom<u8> for Vp9PDiff {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<NonZeroU8> for Vp9PDiff {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: NonZeroU8) -> Result<Self, Self::Error> {
+        Self::try_new(value.get())
+    }
+}
+
+impl From<Vp9PDiff> for u8 {
+    #[inline]
+    fn from(pd: Vp9PDiff) -> Self {
+        pd.get()
+    }
+}
+
+impl From<Vp9PDiff> for NonZeroU8 {
+    #[inline]
+    fn from(pd: Vp9PDiff) -> Self {
+        pd.0
     }
 }
 
@@ -140,6 +213,42 @@ impl Vp9PDiffList {
     }
 }
 
+impl TryFrom<&[u8]> for Vp9PDiffList {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(raw: &[u8]) -> Result<Self, Self::Error> {
+        Self::try_from_u8_slice(raw)
+    }
+}
+
+impl<const N: usize> TryFrom<[u8; N]> for Vp9PDiffList {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(raw: [u8; N]) -> Result<Self, Self::Error> {
+        Self::try_from_u8_slice(&raw)
+    }
+}
+
+impl TryFrom<&[Vp9PDiff]> for Vp9PDiffList {
+    type Error = RtpError;
+
+    fn try_from(raw: &[Vp9PDiff]) -> Result<Self, Self::Error> {
+        if raw.len() > 3 {
+            return Err(RtpError::Vp9SequenceFailed(format!(
+                "RFC 9628 allows at most 3 P_DIFF entries, got {}",
+                raw.len()
+            )));
+        }
+        let mut out = Self::EMPTY;
+        for &pd in raw {
+            out.push(pd)?;
+        }
+        Ok(out)
+    }
+}
+
 /// Temporal (`TID`) and Spatial (`SID`) layer header byte (`L = 1`, RFC 9628 §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Vp9LayerHeader {
@@ -198,6 +307,20 @@ impl Vp9LayerHeader {
     }
 }
 
+impl From<u8> for Vp9LayerHeader {
+    #[inline]
+    fn from(byte: u8) -> Self {
+        Self::from_byte(byte)
+    }
+}
+
+impl From<Vp9LayerHeader> for u8 {
+    #[inline]
+    fn from(header: Vp9LayerHeader) -> Self {
+        header.to_byte()
+    }
+}
+
 /// Concrete RFC 9628 §4.2 Non-Flexible (`F = 0`) vs Flexible (`F = 1`) mode fields (`Copy`, zero heap allocation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Vp9ReferenceMode {
@@ -242,6 +365,22 @@ impl Vp9SpatialResolution {
             width: w,
             height: h,
         })
+    }
+}
+
+impl From<(NonZeroU16, NonZeroU16)> for Vp9SpatialResolution {
+    #[inline]
+    fn from((width, height): (NonZeroU16, NonZeroU16)) -> Self {
+        Self { width, height }
+    }
+}
+
+impl TryFrom<(u16, u16)> for Vp9SpatialResolution {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from((width, height): (u16, u16)) -> Result<Self, Self::Error> {
+        Self::try_new(width, height)
     }
 }
 

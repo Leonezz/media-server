@@ -129,7 +129,9 @@ mod tests {
             rec
         );
 
-        let full = rec.into_full_box().encode_to_bytes().unwrap();
+        let full_box = VpcCFullBox::from(rec);
+        assert_eq!(VpCodecConfigurationRecord::from(full_box), rec);
+        let full = full_box.encode_to_bytes().unwrap();
         assert_eq!(full.len(), 12);
         assert_eq!(&full[..4], &[1, 0, 0, 0]);
         assert_eq!(VpcCFullBox::decode_from_slice(&full).unwrap().record, rec);
@@ -137,5 +139,14 @@ mod tests {
             VpCodecConfigurationRecord::decode_vpcc_flexible(&full).unwrap(),
             rec
         );
+
+        assert_eq!(u8::from(VpProfile::try_from(2u8).unwrap()), 2);
+        assert!(VpProfile::try_from(4u8).is_err());
+        assert_eq!(u8::from(VpLevel::try_from(31u8).unwrap()), 31);
+        assert!(VpLevel::try_from(12u8).is_err());
+        assert_eq!(u8::from(VpBitDepth::try_from(10u8).unwrap()), 10);
+        assert!(VpBitDepth::try_from(9u8).is_err());
+        assert_eq!(u8::from(VpChromaSubsampling::try_from(3u8).unwrap()), 3);
+        assert!(VpChromaSubsampling::try_from(4u8).is_err());
     }
 }

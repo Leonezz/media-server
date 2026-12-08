@@ -44,6 +44,22 @@ impl Vp8PartitionIndex {
     }
 }
 
+impl TryFrom<u8> for Vp8PartitionIndex {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<Vp8PartitionIndex> for u8 {
+    #[inline]
+    fn from(pid: Vp8PartitionIndex) -> Self {
+        pid.0
+    }
+}
+
 /// Validated 7-bit RTP PictureID (`0..=127`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PictureId7(u8);
@@ -69,6 +85,29 @@ impl PictureId7 {
     }
 }
 
+impl TryFrom<u8> for PictureId7 {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<PictureId7> for u8 {
+    #[inline]
+    fn from(id: PictureId7) -> Self {
+        id.0
+    }
+}
+
+impl From<PictureId7> for u16 {
+    #[inline]
+    fn from(id: PictureId7) -> Self {
+        u16::from(id.0)
+    }
+}
+
 /// Validated 15-bit RTP PictureID (`0..=32_767`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PictureId15(u16);
@@ -91,6 +130,29 @@ impl PictureId15 {
     #[inline]
     pub const fn get(self) -> u16 {
         self.0
+    }
+}
+
+impl TryFrom<u16> for PictureId15 {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<PictureId7> for PictureId15 {
+    #[inline]
+    fn from(id: PictureId7) -> Self {
+        Self(u16::from(id.0))
+    }
+}
+
+impl From<PictureId15> for u16 {
+    #[inline]
+    fn from(id: PictureId15) -> Self {
+        id.0
     }
 }
 
@@ -131,6 +193,27 @@ impl Vp8PictureId {
             Self::SevenBit(_) => 1,
             Self::FifteenBit(_) => 2,
         }
+    }
+}
+
+impl From<PictureId7> for Vp8PictureId {
+    #[inline]
+    fn from(id: PictureId7) -> Self {
+        Self::SevenBit(id)
+    }
+}
+
+impl From<PictureId15> for Vp8PictureId {
+    #[inline]
+    fn from(id: PictureId15) -> Self {
+        Self::FifteenBit(id)
+    }
+}
+
+impl From<Vp8PictureId> for u16 {
+    #[inline]
+    fn from(id: Vp8PictureId) -> Self {
+        id.value()
     }
 }
 
@@ -177,6 +260,22 @@ impl Vp8KeyIndex {
     }
 }
 
+impl TryFrom<u8> for Vp8KeyIndex {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<Vp8KeyIndex> for u8 {
+    #[inline]
+    fn from(idx: Vp8KeyIndex) -> Self {
+        idx.0
+    }
+}
+
 /// Concrete `T/K` extension byte contents (`T=1`, `K=1`, or both; `T=0 && K=0` is represented by `None`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Vp8TemporalKeyField {
@@ -202,6 +301,34 @@ impl Vp8TemporalKeyField {
             Self::KeyIdxOnly(k) => k.0,
             Self::TemporalAndKeyIdx(t, k) => (t.tid << 6) | ((t.layer_sync as u8) << 5) | k.0,
         }
+    }
+}
+
+impl From<Vp8TemporalLayerIndex> for Vp8TemporalKeyField {
+    #[inline]
+    fn from(t: Vp8TemporalLayerIndex) -> Self {
+        Self::TemporalOnly(t)
+    }
+}
+
+impl From<Vp8KeyIndex> for Vp8TemporalKeyField {
+    #[inline]
+    fn from(k: Vp8KeyIndex) -> Self {
+        Self::KeyIdxOnly(k)
+    }
+}
+
+impl From<(Vp8TemporalLayerIndex, Vp8KeyIndex)> for Vp8TemporalKeyField {
+    #[inline]
+    fn from((t, k): (Vp8TemporalLayerIndex, Vp8KeyIndex)) -> Self {
+        Self::TemporalAndKeyIdx(t, k)
+    }
+}
+
+impl From<Vp8TemporalKeyField> for u8 {
+    #[inline]
+    fn from(field: Vp8TemporalKeyField) -> Self {
+        field.to_byte()
     }
 }
 

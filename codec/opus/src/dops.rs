@@ -39,8 +39,16 @@ impl DopsVersion {
 impl TryFrom<u8> for DopsVersion {
     type Error = OpusCodecError;
 
+    #[inline]
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Self::try_from_byte(value)
+    }
+}
+
+impl From<DopsVersion> for u8 {
+    #[inline]
+    fn from(version: DopsVersion) -> Self {
+        version.raw()
     }
 }
 
@@ -82,6 +90,19 @@ impl From<&OpusHead> for OpusSpecificBox {
     }
 }
 
+impl From<OpusHead> for OpusSpecificBox {
+    fn from(head: OpusHead) -> Self {
+        Self {
+            version: DopsVersion::V0,
+            output_channel_count: head.output_channel_count,
+            pre_skip: head.pre_skip,
+            input_sample_rate: head.input_sample_rate,
+            output_gain: head.output_gain,
+            channel_mapping: head.channel_mapping,
+        }
+    }
+}
+
 impl From<&OpusSpecificBox> for OpusHead {
     fn from(dops: &OpusSpecificBox) -> Self {
         Self {
@@ -91,6 +112,19 @@ impl From<&OpusSpecificBox> for OpusHead {
             input_sample_rate: dops.input_sample_rate,
             output_gain: dops.output_gain,
             channel_mapping: dops.channel_mapping.clone(),
+        }
+    }
+}
+
+impl From<OpusSpecificBox> for OpusHead {
+    fn from(dops: OpusSpecificBox) -> Self {
+        Self {
+            version: OpusHeadVersion::V1,
+            output_channel_count: dops.output_channel_count,
+            pre_skip: dops.pre_skip,
+            input_sample_rate: dops.input_sample_rate,
+            output_gain: dops.output_gain,
+            channel_mapping: dops.channel_mapping,
         }
     }
 }

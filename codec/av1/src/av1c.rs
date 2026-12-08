@@ -11,7 +11,7 @@ use wire_codec::{
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
-    obu::{Av1ObuType, encode_av1_obus, split_av1_obus},
+    obu::{Av1Obu, Av1ObuType, encode_av1_obus, split_av1_obus},
     seq::{
         Av1BitDepth, Av1ChromaSamplePosition, Av1InitialDisplayDelay, Av1Level, Av1Profile,
         Av1SequenceHeader, Av1Tier,
@@ -85,7 +85,7 @@ impl Av1CodecConfigurationRecord {
 
     /// Build a record with an embedded `OBU_SEQUENCE_HEADER` synthesized from `seq` if `config_obus` is empty.
     pub fn from_parsed_sequence_header(seq: &Av1SequenceHeader) -> Av1CodecResult<Self> {
-        let obu = seq.to_obu()?;
+        let obu = Av1Obu::try_from(seq)?;
         Ok(Self::from_sequence_header(seq, encode_av1_obus(&[obu])))
     }
 
@@ -97,6 +97,24 @@ impl Av1CodecConfigurationRecord {
     /// Format the AV1-ISOBMFF §2.4 RFC 6381 suffix (`<profile>.<level><tier>.<bitDepth>...`, without leading `"av01."`).
     pub fn rfc6381_codec_suffix(&self) -> String {
         Av01CodecStringParams::from(self).to_string()
+    }
+}
+
+impl TryFrom<&Av1SequenceHeader> for Av1CodecConfigurationRecord {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(seq: &Av1SequenceHeader) -> Result<Self, Self::Error> {
+        Self::from_parsed_sequence_header(seq)
+    }
+}
+
+impl TryFrom<Av1SequenceHeader> for Av1CodecConfigurationRecord {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn try_from(seq: Av1SequenceHeader) -> Result<Self, Self::Error> {
+        Self::from_parsed_sequence_header(&seq)
     }
 }
 
@@ -243,6 +261,13 @@ impl From<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
     }
 }
 
+impl From<Av1CodecConfigurationRecord> for Av01CodecStringParams {
+    #[inline]
+    fn from(rec: Av1CodecConfigurationRecord) -> Self {
+        Self::from(&rec)
+    }
+}
+
 impl From<Av01CodecStringParams> for Av1CodecConfigurationRecord {
     fn from(p: Av01CodecStringParams) -> Self {
         Self {
@@ -257,6 +282,13 @@ impl From<Av01CodecStringParams> for Av1CodecConfigurationRecord {
             initial_presentation_delay_minus_one: None,
             config_obus: Bytes::new(),
         }
+    }
+}
+
+impl From<&Av01CodecStringParams> for Av1CodecConfigurationRecord {
+    #[inline]
+    fn from(p: &Av01CodecStringParams) -> Self {
+        Self::from(*p)
     }
 }
 

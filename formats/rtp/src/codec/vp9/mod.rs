@@ -339,14 +339,14 @@ mod tests {
                 Vp9ScalabilityStructure::try_new(
                     1,
                     Some(vec![
-                        Vp9SpatialResolution::try_new(640, 360).unwrap(),
-                        Vp9SpatialResolution::try_new(1280, 720).unwrap(),
+                        Vp9SpatialResolution::try_from((640u16, 360u16)).unwrap(),
+                        Vp9SpatialResolution::try_from((1280u16, 720u16)).unwrap(),
                     ]),
                     Some(vec![
                         Vp9PictureGroupEntry::try_new(
                             0,
                             true,
-                            Vp9PDiffList::try_from_u8_slice(&[1]).unwrap(),
+                            Vp9PDiffList::try_from([1u8]).unwrap(),
                         )
                         .unwrap(),
                     ]),
@@ -361,6 +361,10 @@ mod tests {
             Vp9PayloadDescriptor::decode_from_bytes(encoded).unwrap(),
             desc
         );
+        for raw in 0u8..=255 {
+            let lh = Vp9LayerHeader::from(raw);
+            assert_eq!(u8::from(lh), raw);
+        }
     }
 
     #[test]

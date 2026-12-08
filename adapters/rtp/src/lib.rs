@@ -109,7 +109,7 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
                     av1_cfg
                         .sequence_header
                         .as_ref()
-                        .and_then(|s| s.to_obu().ok())
+                        .and_then(|s| codec_av1::obu::Av1Obu::try_from(s).ok())
                         .map(|o| codec_av1::obu::encode_av1_obus(&[o]))
                 };
                 config_obus.map(|obus| {
@@ -321,7 +321,7 @@ pub fn extract_inband_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Med
             let (Some(sps_nalu), Some(pps_nalu)) = (&hevc.sps, &hevc.pps) else {
                 return None;
             };
-            let sps = codec_hevc::params::HevcSps::from_nalu(sps_nalu).ok()?;
+            let sps = codec_hevc::params::HevcSps::try_from(sps_nalu).ok()?;
             let sps_bytes = sps_nalu.encode_to_bytes().ok()?;
             let pps_bytes = pps_nalu.encode_to_bytes().ok()?;
             let vps_bytes = hevc.vps.as_ref().and_then(|v| v.encode_to_bytes().ok());

@@ -99,11 +99,28 @@ mod tests {
             film_grain_params_present: false,
         };
 
-        let seq_obu = seq.to_obu().unwrap();
-        let parsed_seq = Av1SequenceHeader::from_obu(&seq_obu).unwrap();
+        let seq_obu = Av1Obu::try_from(&seq).unwrap();
+        let parsed_seq = Av1SequenceHeader::try_from(&seq_obu).unwrap();
         assert_eq!(parsed_seq, seq);
+        assert!(matches!(
+            Av1SequenceHeader::try_from(Av1Obu::new(Av1ObuType::TemporalDelimiter, Bytes::new())),
+            Err(Av1CodecError::UnexpectedObuType {
+                expected: Av1ObuType::SequenceHeader,
+                actual: Av1ObuType::TemporalDelimiter,
+            })
+        ));
 
-        let av1c = Av1CodecConfigurationRecord::from_parsed_sequence_header(&seq).unwrap();
+        // Cross-field normative checks explain why Av1SequenceHeader -> Av1Obu is TryFrom:
+        let mut bad_reduced = seq.clone();
+        bad_reduced.still_picture = false;
+        bad_reduced.reduced_still_picture_header = true;
+        assert!(Av1Obu::try_from(&bad_reduced).is_err());
+
+        let mut bad_12bit_main = seq.clone();
+        bad_12bit_main.color_config.bit_depth = Av1BitDepth::Bit12;
+        assert!(Av1Obu::try_from(&bad_12bit_main).is_err());
+
+        let av1c = Av1CodecConfigurationRecord::try_from(&seq).unwrap();
         let av1c_bytes = av1c.encode_to_bytes().unwrap();
         let decoded_av1c = Av1CodecConfigurationRecord::decode_from_bytes(av1c_bytes).unwrap();
         assert_eq!(decoded_av1c, av1c);

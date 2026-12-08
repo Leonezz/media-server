@@ -48,19 +48,19 @@ impl RtpHevcFmtp {
         };
         let sps_nalu = HevcNalUnit::decode_from_bytes(first_sps_raw.clone())
             .map_err(|e| RtpError::HevcFmtpError(format!("invalid sprop-sps nalu: {e}")))?;
-        let sps = HevcSps::from_nalu(&sps_nalu)
+        let sps = HevcSps::try_from(&sps_nalu)
             .map_err(|e| RtpError::HevcFmtpError(format!("invalid sprop-sps rbsp: {e}")))?;
 
         let vps = self
             .sprop_vps
             .first()
             .and_then(|raw| HevcNalUnit::decode_from_bytes(raw.clone()).ok())
-            .and_then(|n| HevcVps::from_nalu(&n).ok());
+            .and_then(|n| HevcVps::try_from(n).ok());
         let pps = self
             .sprop_pps
             .first()
             .and_then(|raw| HevcNalUnit::decode_from_bytes(raw.clone()).ok())
-            .and_then(|n| HevcPps::from_nalu(&n).ok());
+            .and_then(|n| HevcPps::try_from(n).ok());
 
         let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
             self.sprop_vps.clone(),
@@ -101,6 +101,13 @@ impl From<&HevcVideoConfig> for RtpHevcFmtp {
         } else {
             Self::new()
         }
+    }
+}
+
+impl From<HevcVideoConfig> for RtpHevcFmtp {
+    #[inline]
+    fn from(cfg: HevcVideoConfig) -> Self {
+        Self::from(&cfg)
     }
 }
 

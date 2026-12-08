@@ -29,6 +29,9 @@ pub enum Vp9CodecError {
     #[error("invalid VP9 profile value: {0} (must be 0..=3)")]
     InvalidProfile(u8),
 
+    #[error("invalid VP9 3-bit color_space value: {0} (must be 0..=7)")]
+    InvalidColorSpace(u8),
+
     #[error("invalid VP9 Annex B superframe index: {0}")]
     InvalidSuperframe(String),
 

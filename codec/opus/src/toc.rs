@@ -142,6 +142,13 @@ impl OpusFrameDuration {
     }
 }
 
+impl From<OpusFrameDuration> for Duration {
+    #[inline]
+    fn from(dur: OpusFrameDuration) -> Self {
+        dur.as_duration()
+    }
+}
+
 /// Normative 32-entry 5-bit TOC `config` enumeration (`0..=31`, RFC 6716 §3.1 Table 2).
 ///
 /// Modeling `config` as a closed 32-variant enum makes out-of-range indices (`>= 32`) and
@@ -394,6 +401,31 @@ impl TryFrom<u8> for OpusTocConfig {
     }
 }
 
+impl From<OpusTocConfig> for u8 {
+    #[inline]
+    fn from(cfg: OpusTocConfig) -> Self {
+        cfg.index()
+    }
+}
+
+impl TryFrom<(OpusMode, OpusBandwidth, OpusFrameDuration)> for OpusTocConfig {
+    type Error = OpusCodecError;
+
+    #[inline]
+    fn try_from(
+        (mode, bandwidth, frame_duration): (OpusMode, OpusBandwidth, OpusFrameDuration),
+    ) -> Result<Self, Self::Error> {
+        Self::from_parameters(mode, bandwidth, frame_duration)
+    }
+}
+
+impl From<OpusTocConfig> for (OpusMode, OpusBandwidth, OpusFrameDuration) {
+    #[inline]
+    fn from(cfg: OpusTocConfig) -> Self {
+        cfg.parameters()
+    }
+}
+
 /// Single-stream TOC channel mode bit (`s` bit in RFC 6716 §3.1: `0` = mono, `1` = stereo).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -448,8 +480,35 @@ impl OpusFrameCountCode {
     }
 
     #[inline]
+    pub const fn try_from_u8(val: u8) -> OpusCodecResult<Self> {
+        match val {
+            0 => Ok(Self::SingleFrame),
+            1 => Ok(Self::TwoEqualFrames),
+            2 => Ok(Self::TwoDifferentFrames),
+            3 => Ok(Self::ArbitraryFrames),
+            other => Err(OpusCodecError::InvalidFrameCountCode(other)),
+        }
+    }
+
+    #[inline]
     pub const fn to_bits(self) -> u8 {
         self as u8
+    }
+}
+
+impl TryFrom<u8> for OpusFrameCountCode {
+    type Error = OpusCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<OpusFrameCountCode> for u8 {
+    #[inline]
+    fn from(code: OpusFrameCountCode) -> Self {
+        code.to_bits()
     }
 }
 

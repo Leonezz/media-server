@@ -108,7 +108,7 @@ impl HevcNaluType {
             Self::ReservedNonIrapVcl(v)
             | Self::ReservedVcl(v)
             | Self::ReservedNonVcl(v)
-            | Self::Unspecified(v) => v,
+            | Self::Unspecified(v) => v & 0x3F,
             Self::BlaWLp => 16,
             Self::BlaWRadl => 17,
             Self::BlaNLp => 18,
@@ -152,6 +152,22 @@ impl HevcNaluType {
     }
 }
 
+impl TryFrom<u8> for HevcNaluType {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<HevcNaluType> for u8 {
+    #[inline]
+    fn from(nalu_type: HevcNaluType) -> Self {
+        nalu_type.as_u8()
+    }
+}
+
 /// Validated 6-bit `nuh_layer_id` (`0..=63`, ITU-T H.265 §7.4.2.2).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcLayerId(u8);
@@ -169,6 +185,22 @@ impl HevcLayerId {
     #[inline]
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl TryFrom<u8> for HevcLayerId {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<HevcLayerId> for u8 {
+    #[inline]
+    fn from(layer_id: HevcLayerId) -> Self {
+        layer_id.0
     }
 }
 
@@ -201,6 +233,38 @@ impl HevcTemporalIdPlus1 {
     #[inline]
     pub const fn temporal_id(self) -> u8 {
         self.0.get() - 1
+    }
+}
+
+impl TryFrom<u8> for HevcTemporalIdPlus1 {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<NonZeroU8> for HevcTemporalIdPlus1 {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(value: NonZeroU8) -> Result<Self, Self::Error> {
+        Self::try_new(value.get())
+    }
+}
+
+impl From<HevcTemporalIdPlus1> for u8 {
+    #[inline]
+    fn from(tid_plus1: HevcTemporalIdPlus1) -> Self {
+        tid_plus1.get()
+    }
+}
+
+impl From<HevcTemporalIdPlus1> for NonZeroU8 {
+    #[inline]
+    fn from(tid_plus1: HevcTemporalIdPlus1) -> Self {
+        tid_plus1.0
     }
 }
 
@@ -244,6 +308,22 @@ impl HevcNaluHeader {
             | ((self.layer_id.get() as u16) << 3)
             | (self.temporal_id_plus1.get() as u16);
         word.to_be_bytes()
+    }
+}
+
+impl TryFrom<[u8; 2]> for HevcNaluHeader {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn try_from(bytes: [u8; 2]) -> Result<Self, Self::Error> {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl From<HevcNaluHeader> for [u8; 2] {
+    #[inline]
+    fn from(header: HevcNaluHeader) -> Self {
+        header.to_bytes()
     }
 }
 

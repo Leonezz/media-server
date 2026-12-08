@@ -3,7 +3,7 @@ pub mod writer;
 
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
-    obu::encode_av1_obus,
+    obu::{Av1Obu, encode_av1_obus},
     seq::{Av1Profile, Av1SequenceHeader, inspect_av1_sample},
 };
 use codec_h264::{
@@ -11,7 +11,7 @@ use codec_h264::{
 };
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
-    nalu::HevcNaluType,
+    nalu::{HevcNalUnit, HevcNaluType},
     params::{HevcPps, HevcSps, HevcVps},
 };
 use codec_vp8::{
@@ -134,21 +134,18 @@ impl HevcVideoConfig {
         let vps_nalus = self
             .vps
             .as_ref()
-            .and_then(|v| v.to_nalu().ok())
-            .and_then(|n| n.encode_to_bytes().ok())
+            .and_then(|v| HevcNalUnit::from(v).encode_to_bytes().ok())
             .into_iter()
             .collect();
-        let sps_nalus = sps
-            .to_nalu()
+        let sps_nalus = HevcNalUnit::from(sps)
+            .encode_to_bytes()
             .ok()
-            .and_then(|n| n.encode_to_bytes().ok())
             .into_iter()
             .collect();
         let pps_nalus = self
             .pps
             .as_ref()
-            .and_then(|p| p.to_nalu().ok())
-            .and_then(|n| n.encode_to_bytes().ok())
+            .and_then(|p| HevcNalUnit::from(p).encode_to_bytes().ok())
             .into_iter()
             .collect();
         Some(HevcDecoderConfigurationRecord::from_parameter_sets(
@@ -231,7 +228,7 @@ pub struct Av1VideoConfig {
 impl Av1VideoConfig {
     pub fn from_sequence_header(seq: &Av1SequenceHeader, config_obus: Option<Bytes>) -> Self {
         let obus = config_obus.unwrap_or_else(|| {
-            seq.to_obu()
+            Av1Obu::try_from(seq)
                 .map(|o| encode_av1_obus(&[o]))
                 .unwrap_or_default()
         });
@@ -377,13 +374,13 @@ impl From<HevcDecoderConfigurationRecord> for VideoConfig {
     fn from(value: HevcDecoderConfigurationRecord) -> Self {
         let vps = value
             .first_nalu_of_type(HevcNaluType::VpsNut)
-            .and_then(|n| HevcVps::from_nalu(&n).ok());
+            .and_then(|n| HevcVps::try_from(n).ok());
         let sps = value
             .first_nalu_of_type(HevcNaluType::SpsNut)
-            .and_then(|n| HevcSps::from_nalu(&n).ok());
+            .and_then(|n| HevcSps::try_from(n).ok());
         let pps = value
             .first_nalu_of_type(HevcNaluType::PpsNut)
-            .and_then(|n| HevcPps::from_nalu(&n).ok());
+            .and_then(|n| HevcPps::try_from(n).ok());
         Self::from(HevcVideoConfig {
             vps,
             sps,

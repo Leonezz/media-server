@@ -54,6 +54,22 @@ impl VpProfile {
     }
 }
 
+impl TryFrom<u8> for VpProfile {
+    type Error = Vp8CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<VpProfile> for u8 {
+    #[inline]
+    fn from(profile: VpProfile) -> Self {
+        profile.as_u8()
+    }
+}
+
 /// Normative WebM / W3C WebCodecs `VPCodecConfigurationRecord` level table.
 ///
 /// Per the VP Codec ISO Media File Format Binding specification, values outside
@@ -132,6 +148,22 @@ impl VpLevel {
     }
 }
 
+impl TryFrom<u8> for VpLevel {
+    type Error = Vp8CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<VpLevel> for u8 {
+    #[inline]
+    fn from(level: VpLevel) -> Self {
+        level.as_u8()
+    }
+}
+
 /// Validated `VPCodecConfigurationRecord` bit depth (`8`, `10`, or `12` bits per component).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -155,6 +187,22 @@ impl VpBitDepth {
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+impl TryFrom<u8> for VpBitDepth {
+    type Error = Vp8CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_u8(value)
+    }
+}
+
+impl From<VpBitDepth> for u8 {
+    #[inline]
+    fn from(bit_depth: VpBitDepth) -> Self {
+        bit_depth.as_u8()
     }
 }
 
@@ -187,6 +235,22 @@ impl VpChromaSubsampling {
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+}
+
+impl TryFrom<u8> for VpChromaSubsampling {
+    type Error = Vp8CodecError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_bits(value)
+    }
+}
+
+impl From<VpChromaSubsampling> for u8 {
+    #[inline]
+    fn from(subsampling: VpChromaSubsampling) -> Self {
+        subsampling.as_u8()
     }
 }
 
@@ -333,6 +397,22 @@ impl VpcCFlags {
     }
 }
 
+impl TryFrom<u32> for VpcCFlags {
+    type Error = Vp8CodecError;
+
+    #[inline]
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<VpcCFlags> for u32 {
+    #[inline]
+    fn from(flags: VpcCFlags) -> Self {
+        flags.0
+    }
+}
+
 /// 12-byte ISO-BMFF / Enhanced-FLV `vpcC` `FullBox` body (`version = 1` + 24-bit `flags` + [`VpCodecConfigurationRecord`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VpcCFullBox {
@@ -342,6 +422,20 @@ pub struct VpcCFullBox {
 
 impl VpcCFullBox {
     pub const LEN: usize = 4 + VpCodecConfigurationRecord::LEN;
+}
+
+impl From<VpCodecConfigurationRecord> for VpcCFullBox {
+    #[inline]
+    fn from(record: VpCodecConfigurationRecord) -> Self {
+        record.into_full_box()
+    }
+}
+
+impl From<VpcCFullBox> for VpCodecConfigurationRecord {
+    #[inline]
+    fn from(full_box: VpcCFullBox) -> Self {
+        full_box.record
+    }
 }
 
 impl WireDecode for VpcCFullBox {

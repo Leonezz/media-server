@@ -68,6 +68,46 @@ impl Av1ExplicitObuCount {
     }
 }
 
+impl TryFrom<u8> for Av1ExplicitObuCount {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::from_count(value as usize).ok_or_else(|| {
+            RtpError::Av1SequenceFailed(format!(
+                "AV1 explicit OBU count W={value} out of range 1..=3"
+            ))
+        })
+    }
+}
+
+impl TryFrom<usize> for Av1ExplicitObuCount {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        Self::from_count(value).ok_or_else(|| {
+            RtpError::Av1SequenceFailed(format!(
+                "AV1 explicit OBU count W={value} out of range 1..=3"
+            ))
+        })
+    }
+}
+
+impl From<Av1ExplicitObuCount> for u8 {
+    #[inline]
+    fn from(count: Av1ExplicitObuCount) -> Self {
+        count.as_u8()
+    }
+}
+
+impl From<Av1ExplicitObuCount> for usize {
+    #[inline]
+    fn from(count: Av1ExplicitObuCount) -> Self {
+        count.as_usize()
+    }
+}
+
 /// Normative 1-byte RTP Payload Format for AV1 §4.4 Aggregation Header (`Z | Y | W | N | 000`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Av1AggregationHeader {
@@ -115,6 +155,22 @@ impl Av1AggregationHeader {
     }
 }
 
+impl TryFrom<u8> for Av1AggregationHeader {
+    type Error = RtpError;
+
+    #[inline]
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+        Self::from_byte(byte)
+    }
+}
+
+impl From<Av1AggregationHeader> for u8 {
+    #[inline]
+    fn from(header: Av1AggregationHeader) -> Self {
+        header.to_byte()
+    }
+}
+
 /// Extract `(Av1AggregationHeader, Vec<Bytes>)` OBU element slices from an AV1 RTP payload.
 pub fn parse_av1_rtp_payload(
     payload: Bytes,
@@ -123,7 +179,7 @@ pub fn parse_av1_rtp_payload(
         return Err(RtpError::EmptyPayload);
     }
     let mut reader = ByteReader::from_bytes(payload);
-    let agg = Av1AggregationHeader::from_byte(reader.read_u8()?)?;
+    let agg = Av1AggregationHeader::try_from(reader.read_u8()?)?;
     let mut elements = Vec::new();
 
     match agg.explicit_obu_count {
@@ -543,7 +599,7 @@ impl RtpAv1Sequencer {
         let obu = Av1Obu::decode_from_bytes(raw)
             .map_err(|e| RtpError::Av1SequenceFailed(format!("invalid AV1 OBU in RTP: {e}")))?;
         if obu.header.obu_type == Av1ObuType::SequenceHeader
-            && let Ok(parsed) = Av1SequenceHeader::from_obu(&obu)
+            && let Ok(parsed) = Av1SequenceHeader::try_from(&obu)
         {
             self.cached_seq = Some((parsed, obu.clone()));
         }
@@ -699,13 +755,19 @@ mod tests {
 
     #[test]
     fn test_av1_aggregation_header_rejects_z_and_n_both_set() {
-        assert!(Av1AggregationHeader::from_byte(0x88).is_err());
+        assert!(Av1AggregationHeader::try_from(0x88).is_err());
+        let valid = Av1AggregationHeader::try_from(0x28).unwrap();
+        assert_eq!(u8::from(valid), 0x28);
+        assert_eq!(
+            usize::from(Av1ExplicitObuCount::try_from(2u8).unwrap()),
+            2usize
+        );
     }
 
     #[test]
     fn test_av1_packetizer_multi_obu_and_fragmentation_and_sequencer_roundtrip() {
         let seq = sample_av1_seq();
-        let seq_obu = seq.to_obu().unwrap();
+        let seq_obu = Av1Obu::try_from(&seq).unwrap();
 
         let mut packetizer = RtpAv1Packetizer::with_mtu_and_ssrc(350, 0xABCD_5678);
         packetizer.set_frame_timestamp(500);
