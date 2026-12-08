@@ -26,8 +26,8 @@ use crate::{
 };
 
 pub use descriptor::{
-    Vp8KeyIndex, Vp8PartitionIndex, Vp8PayloadDescriptor, Vp8PictureId, Vp8TemporalKeyField,
-    Vp8TemporalLayerIndex,
+    PictureId7, PictureId15, Vp8KeyIndex, Vp8PartitionIndex, Vp8PayloadDescriptor, Vp8PictureId,
+    Vp8TemporalKeyField, Vp8TemporalLayerIndex,
 };
 pub use parameters::RtpVp8Fmtp;
 
@@ -134,7 +134,7 @@ impl RtpTrivialPacketPacketizer for RtpVp8Packetizer {
             }
             let non_reference =
                 Vp8FrameHeader::inspect(&frame).is_ok_and(|h| !h.is_keyframe() && !h.show_frame);
-            let picture_id = Vp8PictureId::FifteenBit(self.next_picture_id & 0x7FFF);
+            let picture_id = Vp8PictureId::from_15bit_masked(self.next_picture_id);
             self.next_picture_id = (self.next_picture_id.wrapping_add(1)) & 0x7FFF;
 
             let total_len = frame.len();

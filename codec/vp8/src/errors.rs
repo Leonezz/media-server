@@ -38,6 +38,12 @@ pub enum Vp8CodecError {
     #[error("invalid VPx profile in vpcC: {0} (must be 0..=3)")]
     InvalidVpccProfile(u8),
 
+    #[error("invalid VPx level in vpcC: {0}")]
+    InvalidVpccLevel(u8),
+
+    #[error("invalid 24-bit vpcC FullBox flags: {0:#010x}")]
+    InvalidVpccFlags(u32),
+
     #[error("invalid VPx bit depth in vpcC: {0} (must be 8, 10, or 12)")]
     InvalidBitDepth(u8),
 

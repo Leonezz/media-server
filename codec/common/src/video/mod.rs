@@ -107,6 +107,24 @@ pub struct HevcVideoConfig {
 }
 
 impl HevcVideoConfig {
+    pub fn has_vps(&self) -> bool {
+        self.vps.is_some()
+            || self.hvcc.as_ref().is_some_and(|h| {
+                h.arrays
+                    .iter()
+                    .any(|a| a.nal_unit_type == HevcNaluType::VpsNut)
+            })
+    }
+
+    pub fn has_pps(&self) -> bool {
+        self.pps.is_some()
+            || self.hvcc.as_ref().is_some_and(|h| {
+                h.arrays
+                    .iter()
+                    .any(|a| a.nal_unit_type == HevcNaluType::PpsNut)
+            })
+    }
+
     /// Return the stored `HEVCDecoderConfigurationRecord`, or synthesize one from `(vps, sps, pps)` if `sps` is present.
     pub fn to_or_get_hvcc(&self) -> Option<HevcDecoderConfigurationRecord> {
         if let Some(ref hvcc) = self.hvcc {

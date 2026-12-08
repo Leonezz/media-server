@@ -1,10 +1,13 @@
 //! AV1 Bitstream Specification v1.0.0 §5.5.1 `sequence_header_obu()`, §5.5.2 `color_config()`,
 //! and §5.9.2 Temporal Unit keyframe inspection.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU8, NonZeroU32};
 
 use tokio_util::bytes::Bytes;
-use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+use wire_codec::{
+    BitRead, BitWrite, MsbBitReader, MsbBitWriter,
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+};
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
@@ -70,6 +73,56 @@ impl Av1Level {
 
     #[inline]
     pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Per AV1 Annex A.3, `High` tier is only defined for `seq_level_idx >= 8` (Level 4.0+).
+    #[inline]
+    pub const fn allows_high_tier(self) -> bool {
+        self.0 >= 8
+    }
+
+    pub fn validate_tier(self, tier: Av1Tier) -> Av1CodecResult<()> {
+        if tier.is_high() && !self.allows_high_tier() {
+            return Err(Av1CodecError::InvalidHighTierForLowLevel(self.0));
+        }
+        Ok(())
+    }
+
+    /// Human-readable level label (e.g. `"4.0"`, `"5.1"`, `"Max"`).
+    pub fn label(self) -> Option<String> {
+        match self.0 {
+            0..=23 => Some(format!("{}.{}", 2 + (self.0 >> 2), self.0 & 3)),
+            31 => Some("Max".to_owned()),
+            _ => None,
+        }
+    }
+}
+
+/// Validated AV1 4-bit `initial_display_delay_minus_1` (`0..=15`, representing `1..=16` frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Av1InitialDisplayDelay(NonZeroU8);
+
+impl Av1InitialDisplayDelay {
+    pub fn try_from_minus_1(minus_1: u8) -> Av1CodecResult<Self> {
+        if minus_1 > 15 {
+            return Err(Av1CodecError::InvalidInitialDisplayDelay(minus_1));
+        }
+        Ok(Self(NonZeroU8::new(minus_1 + 1).unwrap()))
+    }
+
+    #[inline]
+    pub const fn from_4bits_minus_1(minus_1: u8) -> Self {
+        Self(NonZeroU8::new((minus_1 & 0x0F) + 1).unwrap())
+    }
+
+    #[inline]
+    pub const fn minus_1(self) -> u8 {
+        self.0.get() - 1
+    }
+
+    #[inline]
+    pub const fn frames(self) -> NonZeroU8 {
         self.0
     }
 }
@@ -176,9 +229,9 @@ pub struct Av1ColorConfig {
     pub bit_depth: Av1BitDepth,
     pub mono_chrome: bool,
     pub color_description_present: bool,
-    pub color_primaries: u8,
-    pub transfer_characteristics: u8,
-    pub matrix_coefficients: u8,
+    pub color_primaries: CicpColorPrimaries,
+    pub transfer_characteristics: CicpTransferCharacteristics,
+    pub matrix_coefficients: CicpMatrixCoefficients,
     pub color_range: bool,
     pub subsampling_x: bool,
     pub subsampling_y: bool,
@@ -192,9 +245,9 @@ impl Default for Av1ColorConfig {
             bit_depth: Av1BitDepth::Bit8,
             mono_chrome: false,
             color_description_present: false,
-            color_primaries: 2,
-            transfer_characteristics: 2,
-            matrix_coefficients: 2,
+            color_primaries: CicpColorPrimaries::Unspecified,
+            transfer_characteristics: CicpTransferCharacteristics::Unspecified,
+            matrix_coefficients: CicpMatrixCoefficients::Unspecified,
             color_range: false,
             subsampling_x: true,
             subsampling_y: true,
@@ -212,7 +265,7 @@ pub struct Av1SequenceHeader {
     pub reduced_still_picture_header: bool,
     pub seq_level_idx_0: Av1Level,
     pub seq_tier_0: Av1Tier,
-    pub initial_display_delay_minus_1_0: Option<u8>,
+    pub initial_display_delay_minus_1_0: Option<Av1InitialDisplayDelay>,
     pub max_frame_width: NonZeroU32,
     pub max_frame_height: NonZeroU32,
     pub color_config: Av1ColorConfig,
@@ -284,7 +337,7 @@ impl Av1SequenceHeader {
                 }
                 let mut op_delay = None;
                 if initial_display_delay_present_flag && br.read_bit()? {
-                    op_delay = Some(br.read_u8(4)?);
+                    op_delay = Some(Av1InitialDisplayDelay::from_4bits_minus_1(br.read_u8(4)?));
                 }
                 if i == 0 {
                     seq_level_idx_0 = level_idx;
@@ -384,9 +437,17 @@ impl Av1SequenceHeader {
         let color_description_present = br.read_bit()?;
         let (color_primaries, transfer_characteristics, matrix_coefficients) =
             if color_description_present {
-                (br.read_u8(8)?, br.read_u8(8)?, br.read_u8(8)?)
+                (
+                    CicpColorPrimaries::try_from_u8(br.read_u8(8)?)?,
+                    CicpTransferCharacteristics::try_from_u8(br.read_u8(8)?)?,
+                    CicpMatrixCoefficients::try_from_u8(br.read_u8(8)?)?,
+                )
             } else {
-                (2, 2, 2)
+                (
+                    CicpColorPrimaries::Unspecified,
+                    CicpTransferCharacteristics::Unspecified,
+                    CicpMatrixCoefficients::Unspecified,
+                )
             };
 
         if mono_chrome {
@@ -406,31 +467,34 @@ impl Av1SequenceHeader {
             });
         }
 
-        let (color_range, subsampling_x, subsampling_y, chroma_sample_position) =
-            if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
-                (true, false, false, Av1ChromaSamplePosition::Unknown)
-            } else {
-                let cr = br.read_bit()?;
-                let (sx, sy) = match seq_profile {
-                    Av1Profile::Main => (true, true),
-                    Av1Profile::High => (false, false),
-                    Av1Profile::Professional => {
-                        if bit_depth == Av1BitDepth::Bit12 {
-                            let sx = br.read_bit()?;
-                            let sy = if sx { br.read_bit()? } else { false };
-                            (sx, sy)
-                        } else {
-                            (true, false)
-                        }
+        let (color_range, subsampling_x, subsampling_y, chroma_sample_position) = if color_primaries
+            == CicpColorPrimaries::Bt709
+            && transfer_characteristics == CicpTransferCharacteristics::Srgb
+            && matrix_coefficients == CicpMatrixCoefficients::Identity
+        {
+            (true, false, false, Av1ChromaSamplePosition::Unknown)
+        } else {
+            let cr = br.read_bit()?;
+            let (sx, sy) = match seq_profile {
+                Av1Profile::Main => (true, true),
+                Av1Profile::High => (false, false),
+                Av1Profile::Professional => {
+                    if bit_depth == Av1BitDepth::Bit12 {
+                        let sx = br.read_bit()?;
+                        let sy = if sx { br.read_bit()? } else { false };
+                        (sx, sy)
+                    } else {
+                        (true, false)
                     }
-                };
-                let csp = if sx && sy {
-                    Av1ChromaSamplePosition::from_2bits(br.read_u8(2)?)
-                } else {
-                    Av1ChromaSamplePosition::Unknown
-                };
-                (cr, sx, sy, csp)
+                }
             };
+            let csp = if sx && sy {
+                Av1ChromaSamplePosition::from_2bits(br.read_u8(2)?)
+            } else {
+                Av1ChromaSamplePosition::Unknown
+            };
+            (cr, sx, sy, csp)
+        };
 
         let separate_uv_delta_q = br.read_bit()?;
 
@@ -451,6 +515,7 @@ impl Av1SequenceHeader {
 
     /// Encode a minimal conformant `OBU_SEQUENCE_HEADER` matching this configuration.
     pub fn to_obu(&self) -> Av1CodecResult<Av1Obu> {
+        self.seq_level_idx_0.validate_tier(self.seq_tier_0)?;
         let mut bw = MsbBitWriter::with_capacity(16);
         bw.write_bits(3, u64::from(self.seq_profile.as_u8()))?;
         bw.write_bit(self.still_picture);
@@ -465,17 +530,17 @@ impl Av1SequenceHeader {
                 bw.write_bits(5, 0)?; // operating_points_cnt_minus_1 = 0
                 bw.write_bits(12, 0)?; // operating_point_idc[0] = 0
                 bw.write_bits(5, u64::from(self.seq_level_idx_0.get()))?;
-                if self.seq_level_idx_0.get() > 7 {
+                if self.seq_level_idx_0.allows_high_tier() {
                     bw.write_bit(self.seq_tier_0.is_high());
                 }
                 bw.write_bit(true); // initial_display_delay_present_for_this_op[0] = 1
-                bw.write_bits(4, u64::from(delay & 0x0F))?;
+                bw.write_bits(4, u64::from(delay.minus_1()))?;
             } else {
                 bw.write_bit(false); // initial_display_delay_present_flag = 0
                 bw.write_bits(5, 0)?; // operating_points_cnt_minus_1 = 0
                 bw.write_bits(12, 0)?; // operating_point_idc[0] = 0
                 bw.write_bits(5, u64::from(self.seq_level_idx_0.get()))?;
-                if self.seq_level_idx_0.get() > 7 {
+                if self.seq_level_idx_0.allows_high_tier() {
                     bw.write_bit(self.seq_tier_0.is_high());
                 }
             }
@@ -521,16 +586,16 @@ impl Av1SequenceHeader {
         }
         bw.write_bit(cc.color_description_present);
         if cc.color_description_present {
-            bw.write_bits(8, u64::from(cc.color_primaries))?;
-            bw.write_bits(8, u64::from(cc.transfer_characteristics))?;
-            bw.write_bits(8, u64::from(cc.matrix_coefficients))?;
+            bw.write_bits(8, u64::from(cc.color_primaries.as_u8()))?;
+            bw.write_bits(8, u64::from(cc.transfer_characteristics.as_u8()))?;
+            bw.write_bits(8, u64::from(cc.matrix_coefficients.as_u8()))?;
         }
         if cc.mono_chrome {
             bw.write_bit(cc.color_range);
         } else {
-            let is_srgb_identity = cc.color_primaries == 1
-                && cc.transfer_characteristics == 13
-                && cc.matrix_coefficients == 0;
+            let is_srgb_identity = cc.color_primaries == CicpColorPrimaries::Bt709
+                && cc.transfer_characteristics == CicpTransferCharacteristics::Srgb
+                && cc.matrix_coefficients == CicpMatrixCoefficients::Identity;
             if !is_srgb_identity {
                 bw.write_bit(cc.color_range);
                 if self.seq_profile == Av1Profile::Professional

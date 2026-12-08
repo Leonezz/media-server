@@ -9,7 +9,7 @@ use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord,
     nalu::{HevcNalUnit, HevcNaluType},
     params::{HevcPps, HevcSps, HevcVps},
-    ptl::HevcTier,
+    ptl::{HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcTier},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
@@ -19,19 +19,12 @@ use crate::errors::RtpError;
 /// Normative RFC 7798 §7.1 HEVC SDP `a=fmtp` parameter set.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RtpHevcFmtp {
-    /// `profile-space` (`0..=3`, default `0`).
-    pub profile_space: Option<u8>,
-    /// `profile-id` (`0..=31`, `general_profile_idc`).
-    pub profile_id: Option<u8>,
-    /// `tier-flag` (`0` = Main, `1` = High).
+    pub profile_space: Option<HevcProfileSpace>,
+    pub profile_id: Option<HevcProfileIdc>,
     pub tier_flag: Option<HevcTier>,
-    /// `level-id` (`0..=255`, `general_level_idc`).
-    pub level_id: Option<u8>,
-    /// `sprop-vps`: raw `VPS` NAL units decoded from comma-separated Base64.
+    pub level_id: Option<HevcLevel>,
     pub sprop_vps: Vec<Bytes>,
-    /// `sprop-sps`: raw `SPS` NAL units decoded from comma-separated Base64.
     pub sprop_sps: Vec<Bytes>,
-    /// `sprop-pps`: raw `PPS` NAL units decoded from comma-separated Base64.
     pub sprop_pps: Vec<Bytes>,
 }
 
@@ -96,7 +89,7 @@ impl From<&HevcVideoConfig> for RtpHevcFmtp {
                     .collect()
             };
             Self {
-                profile_space: (ptl.general_profile_space != 0)
+                profile_space: (ptl.general_profile_space != HevcProfileSpace::General)
                     .then_some(ptl.general_profile_space),
                 profile_id: Some(ptl.general_profile_idc),
                 tier_flag: Some(ptl.general_tier_flag),
@@ -154,23 +147,17 @@ impl FromStr for RtpHevcFmtp {
                     let ps: u8 = val.parse().map_err(|_| {
                         RtpError::HevcFmtpError(format!("invalid profile-space: {val}"))
                     })?;
-                    if ps > 3 {
-                        return Err(RtpError::HevcFmtpError(format!(
-                            "profile-space {ps} out of range 0..=3"
-                        )));
-                    }
-                    out.profile_space = Some(ps);
+                    let space = HevcProfileSpace::try_from_u8(ps)
+                        .map_err(|e| RtpError::HevcFmtpError(e.to_string()))?;
+                    out.profile_space = Some(space);
                 }
                 "profile-id" => {
                     let pid: u8 = val.parse().map_err(|_| {
                         RtpError::HevcFmtpError(format!("invalid profile-id: {val}"))
                     })?;
-                    if pid > 31 {
-                        return Err(RtpError::HevcFmtpError(format!(
-                            "profile-id {pid} out of range 0..=31"
-                        )));
-                    }
-                    out.profile_id = Some(pid);
+                    let prof = HevcProfileIdc::try_from_u8(pid)
+                        .map_err(|e| RtpError::HevcFmtpError(e.to_string()))?;
+                    out.profile_id = Some(prof);
                 }
                 "tier-flag" => match val {
                     "0" => out.tier_flag = Some(HevcTier::Main),
@@ -185,7 +172,7 @@ impl FromStr for RtpHevcFmtp {
                     let lid: u8 = val
                         .parse()
                         .map_err(|_| RtpError::HevcFmtpError(format!("invalid level-id: {val}")))?;
-                    out.level_id = Some(lid);
+                    out.level_id = Some(HevcLevel::new(lid));
                 }
                 "sprop-vps" => out.sprop_vps = decode_b64_nalus(val, "sprop-vps")?,
                 "sprop-sps" => out.sprop_sps = decode_b64_nalus(val, "sprop-sps")?,
@@ -201,16 +188,16 @@ impl fmt::Display for RtpHevcFmtp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::with_capacity(7);
         if let Some(ps) = self.profile_space {
-            parts.push(format!("profile-space={ps}"));
+            parts.push(format!("profile-space={}", ps.as_u8()));
         }
         if let Some(pid) = self.profile_id {
-            parts.push(format!("profile-id={pid}"));
+            parts.push(format!("profile-id={}", pid.as_u8()));
         }
         if let Some(tier) = self.tier_flag {
             parts.push(format!("tier-flag={}", u8::from(tier.is_high())));
         }
         if let Some(lid) = self.level_id {
-            parts.push(format!("level-id={lid}"));
+            parts.push(format!("level-id={}", lid.get()));
         }
         if !self.sprop_vps.is_empty() {
             parts.push(format!("sprop-vps={}", encode_b64_nalus(&self.sprop_vps)));

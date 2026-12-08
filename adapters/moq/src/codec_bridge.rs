@@ -128,7 +128,7 @@ pub fn build_video_msf_track(
                 role: Some(MsfTrackRole::Video),
                 is_live: true,
                 stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Hvc1(hvcc.rfc6381_codec_suffix())),
+                codec: Some(WebCodecsCodec::Hvc1(hvcc.profile_tier_level)),
                 width: width_override.or_else(|| sps_dims.map(|(w, _)| w)),
                 height: height_override.or_else(|| sps_dims.map(|(_, h)| h)),
                 framerate,
@@ -145,7 +145,7 @@ pub fn build_video_msf_track(
             Ok((track, Some(raw_hvcc)))
         }
         VideoConfig::Av1(av1) => {
-            let codec_suffix = av1.av1c.rfc6381_codec_suffix();
+            let codec_params = Av01CodecStringParams::from(&av1.av1c);
             let raw_av1c = av1.av1c.encode_to_bytes()?;
             let dims = cfg.dimensions();
             let track = MsfTrack {
@@ -155,7 +155,7 @@ pub fn build_video_msf_track(
                 role: Some(MsfTrackRole::Video),
                 is_live: true,
                 stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Av01(codec_suffix)),
+                codec: Some(WebCodecsCodec::Av01(codec_params)),
                 width: width_override.or_else(|| dims.map(|(w, _)| w)),
                 height: height_override.or_else(|| dims.map(|(_, h)| h)),
                 framerate,
@@ -201,7 +201,7 @@ pub fn build_video_msf_track(
             }
         }
         VideoConfig::Vp9(vp9) => {
-            let codec_str = Vp09CodecStringParams::from(vp9.vpcc).to_string();
+            let codec_params = Vp09CodecStringParams::from(vp9.vpcc);
             let raw = vp9.vpcc.into_full_box().encode_to_bytes()?;
             let track = MsfTrack {
                 namespace: None,
@@ -210,7 +210,7 @@ pub fn build_video_msf_track(
                 role: Some(MsfTrackRole::Video),
                 is_live: true,
                 stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Vp09(codec_str)),
+                codec: Some(WebCodecsCodec::Vp09(codec_params)),
                 width: width_override.or(vp9.width),
                 height: height_override.or(vp9.height),
                 framerate,
@@ -307,16 +307,13 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
             let hvcc = HevcDecoderConfigurationRecord::decode_from_slice(&raw)?;
             Ok(Some(VideoConfig::from(hvcc)))
         }
-        Some(WebCodecsCodec::Av01(params_str)) => {
+        Some(WebCodecsCodec::Av01(params)) => {
             let mut av1_cfg = match track.decoded_init_data()? {
                 Some(raw) => {
                     let av1c = Av1CodecConfigurationRecord::decode_from_slice(&raw)?;
                     Av1VideoConfig::from_av1c(av1c)
                 }
-                None => {
-                    let parsed: Av01CodecStringParams = params_str.parse()?;
-                    Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(parsed))
-                }
+                None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params)),
             };
             if av1_cfg.width.is_none() {
                 av1_cfg.width = track.width;
@@ -337,13 +334,10 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
                 vpcc,
             })))
         }
-        Some(WebCodecsCodec::Vp09(params_str)) => {
+        Some(WebCodecsCodec::Vp09(params)) => {
             let vpcc = match track.decoded_init_data()? {
                 Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw)?,
-                None => {
-                    let parsed: Vp09CodecStringParams = params_str.parse()?;
-                    VpCodecConfigurationRecord::from(parsed)
-                }
+                None => VpCodecConfigurationRecord::from(*params),
             };
             Ok(Some(VideoConfig::Vp9(Vp9VideoConfig {
                 width: track.width,

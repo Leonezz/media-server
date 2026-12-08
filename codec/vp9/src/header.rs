@@ -2,8 +2,11 @@
 
 use std::num::NonZeroU32;
 
-use codec_vp8::vpcc::{VpBitDepth, VpChromaSubsampling};
-use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+use codec_vp8::vpcc::{VpBitDepth, VpChromaSubsampling, VpProfile};
+use wire_codec::{
+    BitRead, BitWrite, MsbBitReader, MsbBitWriter,
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+};
 
 use crate::errors::{Vp9CodecError, Vp9CodecResult};
 
@@ -59,7 +62,38 @@ impl TryFrom<u8> for Vp9Profile {
     type Error = Vp9CodecError;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::try_from_bits(value)
+    }
+}
+
+impl Vp9Profile {
+    #[inline]
+    fn try_from_bits(value: u8) -> Vp9CodecResult<Self> {
         Self::try_from_u8(value)
+    }
+}
+
+impl From<VpProfile> for Vp9Profile {
+    #[inline]
+    fn from(p: VpProfile) -> Self {
+        match p {
+            VpProfile::Profile0 => Self::Profile0,
+            VpProfile::Profile1 => Self::Profile1,
+            VpProfile::Profile2 => Self::Profile2,
+            VpProfile::Profile3 => Self::Profile3,
+        }
+    }
+}
+
+impl From<Vp9Profile> for VpProfile {
+    #[inline]
+    fn from(p: Vp9Profile) -> Self {
+        match p {
+            Vp9Profile::Profile0 => Self::Profile0,
+            Vp9Profile::Profile1 => Self::Profile1,
+            Vp9Profile::Profile2 => Self::Profile2,
+            Vp9Profile::Profile3 => Self::Profile3,
+        }
     }
 }
 
@@ -114,14 +148,44 @@ impl Vp9ColorSpace {
     }
 
     /// Map VP9 `color_space` to ISO/IEC 23091-2 CICP `(colour_primaries, transfer_characteristics, matrix_coefficients)`.
-    pub const fn to_cicp_triplet(self) -> (u8, u8, u8) {
+    pub const fn to_cicp_triplet(
+        self,
+    ) -> (
+        CicpColorPrimaries,
+        CicpTransferCharacteristics,
+        CicpMatrixCoefficients,
+    ) {
         match self {
-            Self::Bt601 | Self::Smpte170 => (6, 6, 6),
-            Self::Bt709 => (1, 1, 1),
-            Self::Smpte240 => (7, 7, 7),
-            Self::Bt2020 => (9, 14, 9),
-            Self::Srgb => (1, 13, 0),
-            Self::Unknown | Self::Reserved => (2, 2, 2),
+            Self::Bt601 | Self::Smpte170 => (
+                CicpColorPrimaries::Bt601,
+                CicpTransferCharacteristics::Bt601,
+                CicpMatrixCoefficients::Bt601,
+            ),
+            Self::Bt709 => (
+                CicpColorPrimaries::Bt709,
+                CicpTransferCharacteristics::Bt709,
+                CicpMatrixCoefficients::Bt709,
+            ),
+            Self::Smpte240 => (
+                CicpColorPrimaries::Smpte240,
+                CicpTransferCharacteristics::Smpte240,
+                CicpMatrixCoefficients::Smpte240,
+            ),
+            Self::Bt2020 => (
+                CicpColorPrimaries::Bt2020,
+                CicpTransferCharacteristics::Bt2020_10Bit,
+                CicpMatrixCoefficients::Bt2020Ncl,
+            ),
+            Self::Srgb => (
+                CicpColorPrimaries::Bt709,
+                CicpTransferCharacteristics::Srgb,
+                CicpMatrixCoefficients::Identity,
+            ),
+            Self::Unknown | Self::Reserved => (
+                CicpColorPrimaries::Unspecified,
+                CicpTransferCharacteristics::Unspecified,
+                CicpMatrixCoefficients::Unspecified,
+            ),
         }
     }
 }

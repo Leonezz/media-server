@@ -44,39 +44,84 @@ impl Vp8PartitionIndex {
     }
 }
 
+/// Validated 7-bit RTP PictureID (`0..=127`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PictureId7(u8);
+
+impl PictureId7 {
+    pub fn try_new(id: u8) -> Result<Self, RtpError> {
+        if id > 0x7F {
+            return Err(RtpError::Vp8SequenceFailed(format!(
+                "7-bit PictureID {id} exceeds 127"
+            )));
+        }
+        Ok(Self(id))
+    }
+
+    #[inline]
+    pub const fn from_masked(id: u8) -> Self {
+        Self(id & 0x7F)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Validated 15-bit RTP PictureID (`0..=32_767`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PictureId15(u16);
+
+impl PictureId15 {
+    pub fn try_new(id: u16) -> Result<Self, RtpError> {
+        if id > 0x7FFF {
+            return Err(RtpError::Vp8SequenceFailed(format!(
+                "15-bit PictureID {id} exceeds 32767"
+            )));
+        }
+        Ok(Self(id))
+    }
+
+    #[inline]
+    pub const fn from_masked(id: u16) -> Self {
+        Self(id & 0x7FFF)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
 /// RFC 7741 §4.2 `PictureID` extension (`7-bit` when `M = 0`, `15-bit` when `M = 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Vp8PictureId {
     /// `M = 0`: 7-bit PictureID (`0..=127`).
-    SevenBit(u8),
+    SevenBit(PictureId7),
     /// `M = 1`: 15-bit PictureID (`0..=32_767`).
-    FifteenBit(u16),
+    FifteenBit(PictureId15),
 }
 
 impl Vp8PictureId {
     pub fn try_seven_bit(id: u8) -> Result<Self, RtpError> {
-        if id > 0x7F {
-            return Err(RtpError::Vp8SequenceFailed(format!(
-                "7-bit VP8 PictureID {id} exceeds 127"
-            )));
-        }
-        Ok(Self::SevenBit(id))
+        Ok(Self::SevenBit(PictureId7::try_new(id)?))
     }
 
     pub fn try_fifteen_bit(id: u16) -> Result<Self, RtpError> {
-        if id > 0x7FFF {
-            return Err(RtpError::Vp8SequenceFailed(format!(
-                "15-bit VP8 PictureID {id} exceeds 32767"
-            )));
-        }
-        Ok(Self::FifteenBit(id))
+        Ok(Self::FifteenBit(PictureId15::try_new(id)?))
+    }
+
+    #[inline]
+    pub const fn from_15bit_masked(id: u16) -> Self {
+        Self::FifteenBit(PictureId15::from_masked(id))
     }
 
     #[inline]
     pub const fn value(self) -> u16 {
         match self {
-            Self::SevenBit(v) => v as u16,
-            Self::FifteenBit(v) => v,
+            Self::SevenBit(v) => v.get() as u16,
+            Self::FifteenBit(v) => v.get(),
         }
     }
 
@@ -241,9 +286,9 @@ impl WireDecode for Vp8PayloadDescriptor {
             if (p0 & 0x80) != 0 {
                 let p1 = reader.read_u8()?;
                 let id15 = (u16::from(p0 & 0x7F) << 8) | u16::from(p1);
-                Some(Vp8PictureId::FifteenBit(id15))
+                Some(Vp8PictureId::FifteenBit(PictureId15::from_masked(id15)))
             } else {
-                Some(Vp8PictureId::SevenBit(p0 & 0x7F))
+                Some(Vp8PictureId::SevenBit(PictureId7::from_masked(p0)))
             }
         } else {
             None
@@ -303,10 +348,11 @@ impl WireEncode for Vp8PayloadDescriptor {
 
         if let Some(pid) = self.picture_id {
             match pid {
-                Vp8PictureId::SevenBit(id) => writer.write_u8(id & 0x7F),
+                Vp8PictureId::SevenBit(id) => writer.write_u8(id.get()),
                 Vp8PictureId::FifteenBit(id) => {
-                    writer.write_u8(0x80 | ((id >> 8) as u8 & 0x7F));
-                    writer.write_u8((id & 0xFF) as u8);
+                    let raw = id.get();
+                    writer.write_u8(0x80 | ((raw >> 8) as u8 & 0x7F));
+                    writer.write_u8((raw & 0xFF) as u8);
                 }
             }
         }

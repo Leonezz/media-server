@@ -441,48 +441,17 @@ mod tests {
         use codec_common::video::HevcVideoConfig;
         use codec_hevc::{
             nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
-            params::{HevcChromaFormatIdc, HevcPps, HevcSps, HevcVps},
-            ptl::{HevcProfileTierLevel, HevcTier},
+            params::{HevcPps, HevcSps, HevcVps},
+            ptl::HevcProfileTierLevel,
         };
 
-        let ptl = HevcProfileTierLevel {
-            general_profile_space: 0,
-            general_tier_flag: HevcTier::Main,
-            general_profile_idc: 1,
-            general_profile_compatibility_flags: 0x6000_0000,
-            general_constraint_indicator_flags: 0xB000_0000_0000,
-            general_level_idc: 120,
-        };
-        let vps = HevcVps {
-            vps_id: 0,
-            base_layer_internal_flag: true,
-            base_layer_available_flag: true,
-            max_layers_minus1: 0,
-            max_sub_layers_minus1: 0,
-            temporal_id_nesting_flag: true,
-            profile_tier_level: ptl.clone(),
-        };
-        let sps = HevcSps {
-            vps_id: 0,
-            max_sub_layers_minus1: 0,
-            temporal_id_nesting_flag: true,
-            profile_tier_level: ptl,
-            sps_id: 0,
-            chroma_format_idc: HevcChromaFormatIdc::Chroma420,
-            separate_colour_plane_flag: false,
-            pic_width_in_luma_samples: NonZeroU32::new(1920).unwrap(),
-            pic_height_in_luma_samples: NonZeroU32::new(1080).unwrap(),
-            conformance_window: None,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-        };
-        let pps = HevcPps {
-            pps_id: 0,
-            sps_id: 0,
-            dependent_slice_segments_enabled_flag: false,
-            output_flag_present_flag: false,
-            num_extra_slice_header_bits: 0,
-        };
+        let vps = HevcVps::default();
+        let sps = HevcSps::minimal_main(
+            NonZeroU32::new(1920).unwrap(),
+            NonZeroU32::new(1080).unwrap(),
+            HevcProfileTierLevel::default(),
+        );
+        let pps = HevcPps::default();
         let vcfg = VideoConfig::from(HevcVideoConfig {
             vps: Some(vps),
             sps: Some(sps),

@@ -116,6 +116,10 @@ pub struct VideoConfigSnapshot {
     pub profile_name: String,
     pub level_idc: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub level_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chroma_format: Option<String>,
     pub bit_depth_luma: u8,
     pub width: u64,
@@ -123,6 +127,8 @@ pub struct VideoConfigSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps_from_sps: Option<f64>,
     pub sps_bits: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vps_present: Option<bool>,
     pub pps_present: bool,
     pub update_count: u64,
 }
@@ -146,11 +152,15 @@ impl VideoConfigSnapshot {
                                 None
                             }
                         });
+                    let level_label = (sps.level_idc > 0)
+                        .then(|| format!("{}.{}", sps.level_idc / 10, sps.level_idc % 10));
                     Self {
                         codec: "H264".to_owned(),
                         profile_idc: sps.profile_idc,
                         profile_name: profile_name.to_owned(),
                         level_idc: sps.level_idc,
+                        level_label,
+                        tier: None,
                         chroma_format: sps.get_chroma_format_idc().map(|c| format!("{c:?}")),
                         bit_depth_luma: (sps.get_bit_depth_luma_minus8().unwrap_or(0) as u8)
                             .saturating_add(8),
@@ -158,57 +168,102 @@ impl VideoConfigSnapshot {
                         height: sps.get_video_height(),
                         fps_from_sps,
                         sps_bits: sps.rbsp_bits_len(),
+                        vps_present: None,
                         pps_present: pps.is_some(),
                         update_count,
                     }
                 } else {
+                    let (profile_idc, profile_name, level_idc) = h264_cfg
+                        .avc_decoder_configuration_record
+                        .as_ref()
+                        .map_or((0, "Unknown", 0), |rec| {
+                            (
+                                rec.avc_profile_indication,
+                                h264_profile_name(
+                                    rec.avc_profile_indication,
+                                    (rec.profile_compatibility & 0x40) != 0,
+                                ),
+                                rec.avc_level_indication,
+                            )
+                        });
+                    let level_label =
+                        (level_idc > 0).then(|| format!("{}.{}", level_idc / 10, level_idc % 10));
                     Self {
                         codec: "H264".to_owned(),
-                        profile_idc: 0,
-                        profile_name: "Unknown".to_owned(),
-                        level_idc: 0,
+                        profile_idc,
+                        profile_name: profile_name.to_owned(),
+                        level_idc,
+                        level_label,
+                        tier: None,
                         chroma_format: None,
                         bit_depth_luma: 8,
                         width: 0,
                         height: 0,
                         fps_from_sps: None,
                         sps_bits: 0,
-                        pps_present: pps.is_some(),
+                        vps_present: None,
+                        pps_present: pps.is_some()
+                            || h264_cfg
+                                .avc_decoder_configuration_record
+                                .as_ref()
+                                .is_some_and(|r| !r.picture_parameter_sets.is_empty()),
                         update_count,
                     }
                 }
             }
             VideoConfig::Hevc(hevc_cfg) => {
+                let vps_present = Some(hevc_cfg.has_vps());
+                let pps_present = hevc_cfg.has_pps();
                 if let Some(sps) = &hevc_cfg.sps {
                     let ptl = &sps.profile_tier_level;
                     Self {
                         codec: "HEVC".to_owned(),
-                        profile_idc: ptl.general_profile_idc,
-                        profile_name: hevc_profile_name(ptl.general_profile_idc).to_owned(),
-                        level_idc: ptl.general_level_idc,
+                        profile_idc: ptl.general_profile_idc.as_u8(),
+                        profile_name: ptl.profile_name().to_owned(),
+                        level_idc: ptl.general_level_idc.get(),
+                        level_label: ptl.general_level_idc.label(),
+                        tier: Some(
+                            if ptl.general_tier_flag.is_high() {
+                                "High"
+                            } else {
+                                "Main"
+                            }
+                            .to_owned(),
+                        ),
                         chroma_format: Some(format!("{:?}", sps.chroma_format_idc)),
-                        bit_depth_luma: sps.bit_depth_luma,
+                        bit_depth_luma: sps.bit_depth_luma.get(),
                         width: u64::from(sps.cropped_width()),
                         height: u64::from(sps.cropped_height()),
                         fps_from_sps: None,
                         sps_bits: 0,
-                        pps_present: hevc_cfg.pps.is_some(),
+                        vps_present,
+                        pps_present,
                         update_count,
                     }
                 } else if let Some(hvcc) = &hevc_cfg.hvcc {
                     let ptl = &hvcc.profile_tier_level;
                     Self {
                         codec: "HEVC".to_owned(),
-                        profile_idc: ptl.general_profile_idc,
-                        profile_name: hevc_profile_name(ptl.general_profile_idc).to_owned(),
-                        level_idc: ptl.general_level_idc,
+                        profile_idc: ptl.general_profile_idc.as_u8(),
+                        profile_name: ptl.profile_name().to_owned(),
+                        level_idc: ptl.general_level_idc.get(),
+                        level_label: ptl.general_level_idc.label(),
+                        tier: Some(
+                            if ptl.general_tier_flag.is_high() {
+                                "High"
+                            } else {
+                                "Main"
+                            }
+                            .to_owned(),
+                        ),
                         chroma_format: Some(format!("{:?}", hvcc.chroma_format)),
-                        bit_depth_luma: hvcc.bit_depth_luma,
+                        bit_depth_luma: hvcc.bit_depth_luma.get(),
                         width: 0,
                         height: 0,
                         fps_from_sps: None,
                         sps_bits: 0,
-                        pps_present: hevc_cfg.pps.is_some(),
+                        vps_present,
+                        pps_present,
                         update_count,
                     }
                 } else {
@@ -217,13 +272,16 @@ impl VideoConfigSnapshot {
                         profile_idc: 0,
                         profile_name: "Unknown".to_owned(),
                         level_idc: 0,
+                        level_label: None,
+                        tier: None,
                         chroma_format: None,
                         bit_depth_luma: 8,
                         width: 0,
                         height: 0,
                         fps_from_sps: None,
                         sps_bits: 0,
-                        pps_present: hevc_cfg.pps.is_some(),
+                        vps_present,
+                        pps_present,
                         update_count,
                     }
                 }
@@ -235,41 +293,57 @@ impl VideoConfigSnapshot {
                     profile_idc: av1.av1c.seq_profile.as_u8(),
                     profile_name: av1.profile_name().to_owned(),
                     level_idc: av1.av1c.seq_level_idx_0.get(),
+                    level_label: av1.av1c.seq_level_idx_0.label(),
+                    tier: Some(
+                        if av1.av1c.seq_tier_0.is_high() {
+                            "High"
+                        } else {
+                            "Main"
+                        }
+                        .to_owned(),
+                    ),
                     chroma_format: Some(av1.chroma_format_name().to_owned()),
                     bit_depth_luma: av1.av1c.bit_depth.as_u8(),
                     width: u64::from(w),
                     height: u64::from(h),
                     fps_from_sps: None,
                     sps_bits: 0,
+                    vps_present: None,
                     pps_present: false,
                     update_count,
                 }
             }
             VideoConfig::Vp8(vp8) => Self {
                 codec: "VP8".to_owned(),
-                profile_idc: vp8.vpcc.profile,
-                profile_name: format!("Profile {}", vp8.vpcc.profile),
-                level_idc: vp8.vpcc.level,
+                profile_idc: vp8.vpcc.profile.as_u8(),
+                profile_name: format!("Profile {}", vp8.vpcc.profile.as_u8()),
+                level_idc: vp8.vpcc.level.as_u8(),
+                level_label: vp8.vpcc.level.label().map(str::to_owned),
+                tier: None,
                 chroma_format: Some(format!("{:?}", vp8.vpcc.chroma_subsampling)),
                 bit_depth_luma: vp8.vpcc.bit_depth.as_u8(),
                 width: u64::from(vp8.width.unwrap_or(0)),
                 height: u64::from(vp8.height.unwrap_or(0)),
                 fps_from_sps: None,
                 sps_bits: 0,
+                vps_present: None,
                 pps_present: false,
                 update_count,
             },
             VideoConfig::Vp9(vp9) => Self {
                 codec: "VP9".to_owned(),
-                profile_idc: vp9.vpcc.profile,
-                profile_name: format!("Profile {}", vp9.vpcc.profile),
-                level_idc: vp9.vpcc.level,
+                profile_idc: vp9.vpcc.profile.as_u8(),
+                profile_name: format!("Profile {}", vp9.vpcc.profile.as_u8()),
+                level_idc: vp9.vpcc.level.as_u8(),
+                level_label: vp9.vpcc.level.label().map(str::to_owned),
+                tier: None,
                 chroma_format: Some(format!("{:?}", vp9.vpcc.chroma_subsampling)),
                 bit_depth_luma: vp9.vpcc.bit_depth.as_u8(),
                 width: u64::from(vp9.width.unwrap_or(0)),
                 height: u64::from(vp9.height.unwrap_or(0)),
                 fps_from_sps: None,
                 sps_bits: 0,
+                vps_present: None,
                 pps_present: false,
                 update_count,
             },
@@ -287,23 +361,6 @@ fn h264_profile_name(profile_idc: u8, constraint_set1: bool) -> &'static str {
         110 => "High 10",
         122 => "High 4:2:2",
         244 => "High 4:4:4 Predictive",
-        _ => "Other",
-    }
-}
-
-fn hevc_profile_name(profile_idc: u8) -> &'static str {
-    match profile_idc {
-        1 => "Main",
-        2 => "Main 10",
-        3 => "Main Still Picture",
-        4 => "Format Range Extensions",
-        5 => "High Throughput",
-        6 => "Multiview Main",
-        7 => "Scalable Main",
-        8 => "3D Main",
-        9 => "Screen-Extended",
-        10 => "Scalable Format Range Extensions",
-        11 => "High Throughput Screen-Extended",
         _ => "Other",
     }
 }

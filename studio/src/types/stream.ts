@@ -31,12 +31,15 @@ export interface VideoConfigSnapshot {
   profile_idc: number;
   profile_name: string;
   level_idc: number;
+  level_label?: string;
+  tier?: string;
   chroma_format?: string;
   bit_depth_luma: number;
   width: number;
   height: number;
   fps_from_sps?: number;
   sps_bits: number;
+  vps_present?: boolean;
   pps_present: boolean;
   update_count: number;
 }

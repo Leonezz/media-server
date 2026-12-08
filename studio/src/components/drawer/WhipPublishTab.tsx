@@ -1,7 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/primitives';
 import { LocalWhipPublisherPanel } from '@/components/shared/LocalWhipPublisherPanel';
-import { startWhipPublish, type WhipSessionHandle } from '@/core/media-clients';
+import {
+  getSupportedWebRtcVideoCodecs,
+  startWhipPublish,
+  type WebRtcAudioMode,
+  type WebRtcVideoCodecKind,
+  type WhipSessionHandle,
+} from '@/core/media-clients';
 import { ringSeriesStore } from '@/core/ring-series';
 import { createSyntheticTestSource, type SyntheticTestSourceHandle } from '@/core/test-source';
 import { cn } from '@/lib/utils';
@@ -23,9 +29,12 @@ export function WhipPublishTab({
   onOpenStream: () => void;
 }) {
   const pubState = useBrowserPublishStore();
+  const supportedVideoCodecs = useMemo(() => getSupportedWebRtcVideoCodecs('send'), []);
   const [sourceKind, setSourceKind] = useState<'test' | 'camera' | 'screen' | 'file'>('test');
   const [resPreset, setResPreset] = useState<WhipResPreset>('720p30');
   const [maxKbps, setMaxKbps] = useState<number>(1500);
+  const [videoCodec, setVideoCodec] = useState<WebRtcVideoCodecKind>('H264');
+  const [audioMode, setAudioMode] = useState<WebRtcAudioMode>('opus_128k_stereo');
   const [simulcast, setSimulcast] = useState<boolean>(false);
   const [localFile, setLocalFile] = useState<File | null>(null);
   const [whipError, setWhipError] = useState<string | null>(null);
@@ -94,6 +103,8 @@ export function WhipPublishTab({
         mediaStream: rawStream,
         maxBitrateKbps: maxKbps,
         simulcast,
+        videoCodec,
+        audioMode,
         onStateChange: (st) => {
           useBrowserPublishStore.getState().setPublish({ stateLabel: st });
         },
@@ -199,6 +210,46 @@ export function WhipPublishTab({
       </div>
 
       <div className="grid grid-cols-2 gap-2.5">
+        <div>
+          <label className="block text-[11px] text-zinc-400 mb-1">视频编码 (RTP)</label>
+          <select
+            value={videoCodec}
+            disabled={pubState.active}
+            onChange={(e) => setVideoCodec(e.target.value as WebRtcVideoCodecKind)}
+            className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
+          >
+            {(
+              [
+                ['H264', 'H.264 (AVC)'],
+                ['VP8', 'VP8'],
+                ['VP9', 'VP9'],
+                ['AV1', 'AV1'],
+                ['H265', 'H.265 (HEVC)'],
+              ] as const
+            ).map(([k, label]) => {
+              const sup = supportedVideoCodecs.includes(k);
+              return (
+                <option key={k} value={k} disabled={!sup}>
+                  {label}
+                  {sup ? '' : ' (当前浏览器不支持)'}
+                </option>
+              );
+            })}
+          </select>
+        </div>
+        <div>
+          <label className="block text-[11px] text-zinc-400 mb-1">音频编码模式</label>
+          <select
+            value={audioMode}
+            disabled={pubState.active}
+            onChange={(e) => setAudioMode(e.target.value as WebRtcAudioMode)}
+            className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
+          >
+            <option value="opus_128k_stereo">Opus 48kHz 128k 立体声 + FEC</option>
+            <option value="opus_64k_mono">Opus 48kHz 64k 单声道 + DTX</option>
+            <option value="none">无音频 (仅推视频轨)</option>
+          </select>
+        </div>
         <div>
           <label className="block text-[11px] text-zinc-400 mb-1">分辨率与帧率</label>
           <select

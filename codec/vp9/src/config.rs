@@ -4,9 +4,10 @@
 use std::{fmt, str::FromStr};
 
 pub use codec_vp8::vpcc::{
-    VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodecConfigurationRecord,
-    VpcCFullBox,
+    VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodecConfigurationRecord, VpLevel,
+    VpProfile, VpcCFlags, VpcCFullBox,
 };
+use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
 
 use crate::{
     errors::{Vp9CodecError, Vp9CodecResult},
@@ -14,20 +15,20 @@ use crate::{
     superframe::split_superframe,
 };
 
-/// Default VP9 level (`10` = Level 1.0) when level is not explicitly signaled out-of-band.
-pub const DEFAULT_VP9_LEVEL: u8 = 10;
+/// Default VP9 level (`L1_0` = `10`) when level is not explicitly signaled out-of-band.
+pub const DEFAULT_VP9_LEVEL: VpLevel = VpLevel::L1_0;
 
 /// Build a [`VpCodecConfigurationRecord`] from a VP9 [`Vp9Profile`] and [`Vp9IntraFrameInfo`].
 pub fn vpcc_from_vp9_intra_info(
     profile: Vp9Profile,
     info: &Vp9IntraFrameInfo,
-    level_override: Option<u8>,
+    level_override: Option<VpLevel>,
 ) -> VpCodecConfigurationRecord {
     let (cp, tc, mc) = info.color_config.color_space.to_cicp_triplet();
     let level =
         level_override.unwrap_or_else(|| estimate_vp9_level(info.width.get(), info.height.get()));
     VpCodecConfigurationRecord {
-        profile: profile.as_u8(),
+        profile: profile.into(),
         level,
         bit_depth: info.color_config.bit_depth,
         chroma_subsampling: info.color_config.vpcc_chroma_subsampling(),
@@ -44,27 +45,27 @@ pub fn inspect_vp9_sample(raw: &[u8]) -> Vp9CodecResult<Vp9FrameHeader> {
     Vp9FrameHeader::inspect(&subframes[0])
 }
 
-/// Estimate minimal WebM VP9 level (`10`, `11`, `20`, `21`, `30`, `31`, `40`, `41`, `50`, `51`, `60`) from coded dimensions.
-pub const fn estimate_vp9_level(width: u32, height: u32) -> u8 {
+/// Estimate minimal WebM VP9 [`VpLevel`] from coded dimensions.
+pub const fn estimate_vp9_level(width: u32, height: u32) -> VpLevel {
     let luma = (width as u64) * (height as u64);
     if luma <= 36_864 {
-        10
+        VpLevel::L1_0
     } else if luma <= 73_728 {
-        11
+        VpLevel::L1_1
     } else if luma <= 122_880 {
-        20
+        VpLevel::L2_0
     } else if luma <= 245_760 {
-        21
+        VpLevel::L2_1
     } else if luma <= 552_960 {
-        30
+        VpLevel::L3_0
     } else if luma <= 983_040 {
-        31
+        VpLevel::L3_1
     } else if luma <= 2_228_224 {
-        40
+        VpLevel::L4_0
     } else if luma <= 8_912_896 {
-        50
+        VpLevel::L5_0
     } else {
-        60
+        VpLevel::L6_0
     }
 }
 
@@ -73,51 +74,43 @@ pub const fn estimate_vp9_level(width: u32, height: u32) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Vp09CodecStringParams {
     pub profile: Vp9Profile,
-    pub level: u8,
+    pub level: VpLevel,
     pub bit_depth: VpBitDepth,
     pub chroma_subsampling: VpChromaSubsampling,
-    pub colour_primaries: u8,
-    pub transfer_characteristics: u8,
-    pub matrix_coefficients: u8,
+    pub colour_primaries: CicpColorPrimaries,
+    pub transfer_characteristics: CicpTransferCharacteristics,
+    pub matrix_coefficients: CicpMatrixCoefficients,
     pub video_full_range_flag: bool,
 }
 
 impl Default for Vp09CodecStringParams {
     fn default() -> Self {
-        Self::from(VpCodecConfigurationRecord {
-            profile: 0,
+        Self {
+            profile: Vp9Profile::Profile0,
             level: DEFAULT_VP9_LEVEL,
             bit_depth: VpBitDepth::Bit8,
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
+            colour_primaries: CicpColorPrimaries::Bt709,
+            transfer_characteristics: CicpTransferCharacteristics::Bt709,
+            matrix_coefficients: CicpMatrixCoefficients::Bt709,
             video_full_range_flag: false,
-            colour_primaries: 1,
-            transfer_characteristics: 1,
-            matrix_coefficients: 1,
-        })
+        }
     }
 }
 
 impl From<VpCodecConfigurationRecord> for Vp09CodecStringParams {
     fn from(rec: VpCodecConfigurationRecord) -> Self {
         Self {
-            profile: Vp9Profile::try_from_u8(rec.profile).unwrap_or(Vp9Profile::Profile0),
-            level: if rec.level == 0 {
+            profile: Vp9Profile::from(rec.profile),
+            level: if rec.level == VpLevel::Undefined {
                 DEFAULT_VP9_LEVEL
             } else {
                 rec.level
             },
             bit_depth: rec.bit_depth,
             chroma_subsampling: rec.chroma_subsampling,
-            colour_primaries: if rec.colour_primaries == 0 {
-                2
-            } else {
-                rec.colour_primaries
-            },
-            transfer_characteristics: if rec.transfer_characteristics == 0 {
-                2
-            } else {
-                rec.transfer_characteristics
-            },
+            colour_primaries: rec.colour_primaries,
+            transfer_characteristics: rec.transfer_characteristics,
             matrix_coefficients: rec.matrix_coefficients,
             video_full_range_flag: rec.video_full_range_flag,
         }
@@ -127,7 +120,7 @@ impl From<VpCodecConfigurationRecord> for Vp09CodecStringParams {
 impl From<Vp09CodecStringParams> for VpCodecConfigurationRecord {
     fn from(p: Vp09CodecStringParams) -> Self {
         Self {
-            profile: p.profile.as_u8(),
+            profile: p.profile.into(),
             level: p.level,
             bit_depth: p.bit_depth,
             chroma_subsampling: p.chroma_subsampling,
@@ -145,12 +138,12 @@ impl fmt::Display for Vp09CodecStringParams {
             f,
             "{:02}.{:02}.{:02}.{:02}.{:02}.{:02}.{:02}.{:02}",
             self.profile.as_u8(),
-            self.level,
+            self.level.as_u8(),
             self.bit_depth.as_u8(),
             self.chroma_subsampling.as_u8(),
-            self.colour_primaries,
-            self.transfer_characteristics,
-            self.matrix_coefficients,
+            self.colour_primaries.as_u8(),
+            self.transfer_characteristics.as_u8(),
+            self.matrix_coefficients.as_u8(),
             u8::from(self.video_full_range_flag),
         )
     }
@@ -173,16 +166,33 @@ impl FromStr for Vp09CodecStringParams {
         };
 
         let profile = Vp9Profile::try_from_u8(parse_u8(0)?)?;
-        let level = parse_u8(1)?;
+        let level_raw = parse_u8(1)?;
+        let level = if level_raw == 0 {
+            DEFAULT_VP9_LEVEL
+        } else {
+            VpLevel::try_from_u8(level_raw)?
+        };
         let bit_depth = VpBitDepth::try_from_u8(parse_u8(2)?)?;
         let chroma_subsampling = if parts.len() >= 4 {
             VpChromaSubsampling::try_from_bits(parse_u8(3)?)?
         } else {
             VpChromaSubsampling::Yuv420Vertical
         };
-        let colour_primaries = if parts.len() >= 5 { parse_u8(4)? } else { 1 };
-        let transfer_characteristics = if parts.len() >= 6 { parse_u8(5)? } else { 1 };
-        let matrix_coefficients = if parts.len() >= 7 { parse_u8(6)? } else { 1 };
+        let colour_primaries = if parts.len() >= 5 {
+            CicpColorPrimaries::try_from_u8(parse_u8(4)?)?
+        } else {
+            CicpColorPrimaries::Bt709
+        };
+        let transfer_characteristics = if parts.len() >= 6 {
+            CicpTransferCharacteristics::try_from_u8(parse_u8(5)?)?
+        } else {
+            CicpTransferCharacteristics::Bt709
+        };
+        let matrix_coefficients = if parts.len() >= 7 {
+            CicpMatrixCoefficients::try_from_u8(parse_u8(6)?)?
+        } else {
+            CicpMatrixCoefficients::Bt709
+        };
         let video_full_range_flag = if parts.len() >= 8 {
             match parse_u8(7)? {
                 0 => false,

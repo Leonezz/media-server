@@ -38,6 +38,9 @@ pub enum HevcCodecError {
 
     #[error("invalid HEVC lengthSizeMinusOne {0} (must encode 1, 2, or 4 bytes)")]
     InvalidNaluLengthSizeMinusOne(u8),
+
+    #[error("invalid HEVC RFC 6381 codec string: {0}")]
+    InvalidCodecString(String),
 }
 
 pub type HevcCodecResult<T> = Result<T, HevcCodecError>;

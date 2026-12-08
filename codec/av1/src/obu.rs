@@ -90,32 +90,89 @@ impl Av1ObuType {
     }
 }
 
+/// Validated 3-bit AV1 §5.3.3 `temporal_id` (`0..=7`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Av1TemporalId(u8);
+
+impl Av1TemporalId {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> Av1CodecResult<Self> {
+        if val > 7 {
+            return Err(Av1CodecError::InvalidTemporalId(val));
+        }
+        Ok(Self(val))
+    }
+
+    #[inline]
+    pub const fn from_3bits(val: u8) -> Self {
+        Self(val & 0x07)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Validated 2-bit AV1 §5.3.3 `spatial_id` (`0..=3`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Av1SpatialId(u8);
+
+impl Av1SpatialId {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(val: u8) -> Av1CodecResult<Self> {
+        if val > 3 {
+            return Err(Av1CodecError::InvalidSpatialId(val));
+        }
+        Ok(Self(val))
+    }
+
+    #[inline]
+    pub const fn from_2bits(val: u8) -> Self {
+        Self(val & 0x03)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
 /// Optional 1-byte AV1 §5.3.3 `obu_extension_header()` (`temporal_id` `0..=7`, `spatial_id` `0..=3`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Av1ObuExtensionHeader {
-    pub temporal_id: u8,
-    pub spatial_id: u8,
+    pub temporal_id: Av1TemporalId,
+    pub spatial_id: Av1SpatialId,
 }
 
 impl Av1ObuExtensionHeader {
-    pub const fn new(temporal_id: u8, spatial_id: u8) -> Self {
+    pub const fn new(temporal_id: Av1TemporalId, spatial_id: Av1SpatialId) -> Self {
         Self {
-            temporal_id: temporal_id & 0x07,
-            spatial_id: spatial_id & 0x03,
+            temporal_id,
+            spatial_id,
         }
+    }
+
+    pub fn try_from_ids(temporal_id: u8, spatial_id: u8) -> Av1CodecResult<Self> {
+        Ok(Self {
+            temporal_id: Av1TemporalId::try_new(temporal_id)?,
+            spatial_id: Av1SpatialId::try_new(spatial_id)?,
+        })
     }
 
     #[inline]
     pub const fn from_byte(b: u8) -> Self {
         Self {
-            temporal_id: (b >> 5) & 0x07,
-            spatial_id: (b >> 3) & 0x03,
+            temporal_id: Av1TemporalId::from_3bits(b >> 5),
+            spatial_id: Av1SpatialId::from_2bits(b >> 3),
         }
     }
 
     #[inline]
     pub const fn to_byte(self) -> u8 {
-        ((self.temporal_id & 0x07) << 5) | ((self.spatial_id & 0x03) << 3)
+        (self.temporal_id.get() << 5) | (self.spatial_id.get() << 3)
     }
 }
 

@@ -13,18 +13,21 @@ mod tests {
     use std::num::NonZeroU32;
 
     use tokio_util::bytes::Bytes;
-    use wire_codec::{WireDecode, WireEncode};
+    use wire_codec::{
+        WireDecode, WireEncode,
+        cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    };
 
     use crate::{
         av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams},
         errors::Av1CodecError,
         obu::{
-            Av1Obu, Av1ObuExtensionHeader, Av1ObuHeader, Av1ObuType, encode_av1_obus,
-            split_av1_obus,
+            Av1Obu, Av1ObuExtensionHeader, Av1ObuHeader, Av1ObuType, Av1SpatialId, Av1TemporalId,
+            encode_av1_obus, split_av1_obus,
         },
         seq::{
-            Av1BitDepth, Av1ChromaSamplePosition, Av1ColorConfig, Av1Level, Av1Profile,
-            Av1SequenceHeader, Av1Tier, inspect_av1_sample,
+            Av1BitDepth, Av1ChromaSamplePosition, Av1ColorConfig, Av1InitialDisplayDelay, Av1Level,
+            Av1Profile, Av1SequenceHeader, Av1Tier, inspect_av1_sample,
         },
     };
 
@@ -34,10 +37,12 @@ mod tests {
             Av1ObuHeader::decode_from_slice(&[0x80]),
             Err(Av1CodecError::NonZeroObuForbiddenBit)
         ));
+        assert!(Av1ObuExtensionHeader::try_from_ids(8, 0).is_err());
+        assert!(Av1ObuExtensionHeader::try_from_ids(0, 4).is_err());
 
         let td = Av1Obu::new(Av1ObuType::TemporalDelimiter, Bytes::new());
         let mut frame_hdr = Av1ObuHeader::new(Av1ObuType::Frame);
-        frame_hdr.extension = Some(Av1ObuExtensionHeader::new(2, 1));
+        frame_hdr.extension = Some(Av1ObuExtensionHeader::try_from_ids(2, 1).unwrap());
         // Payload starting with 0x00 => show_existing_frame=0, frame_type=00 (KEY_FRAME)
         let frame_obu = Av1Obu::with_header(frame_hdr, Bytes::from_static(&[0x00, 0xAA, 0xBB]));
 
@@ -48,31 +53,43 @@ mod tests {
         assert_eq!(parsed[1], frame_obu);
         assert_eq!(
             parsed[1].header.extension,
-            Some(Av1ObuExtensionHeader {
-                temporal_id: 2,
-                spatial_id: 1
-            })
+            Some(Av1ObuExtensionHeader::new(
+                Av1TemporalId::try_new(2).unwrap(),
+                Av1SpatialId::try_new(1).unwrap()
+            ))
         );
     }
 
     #[test]
     fn test_av1_sequence_header_av1c_and_rfc6381_codec_string_roundtrip() {
+        // High tier is forbidden below Level 4.0 (`seq_level_idx < 8`)
+        assert!(matches!(
+            "av01.0.05H.08".parse::<Av01CodecStringParams>(),
+            Err(Av1CodecError::InvalidHighTierForLowLevel(5))
+        ));
+        assert!(Av1InitialDisplayDelay::try_from_minus_1(16).is_err());
+
+        let level_5_1 = Av1Level::try_new(13).unwrap();
+        assert_eq!(level_5_1.label().as_deref(), Some("5.1"));
+
         let seq = Av1SequenceHeader {
             seq_profile: Av1Profile::Main,
             still_picture: false,
             reduced_still_picture_header: false,
-            seq_level_idx_0: Av1Level::try_new(13).unwrap(), // Level 5.1
+            seq_level_idx_0: level_5_1,
             seq_tier_0: Av1Tier::High,
-            initial_display_delay_minus_1_0: None,
+            initial_display_delay_minus_1_0: Some(
+                Av1InitialDisplayDelay::try_from_minus_1(3).unwrap(),
+            ),
             max_frame_width: NonZeroU32::new(3840).unwrap(),
             max_frame_height: NonZeroU32::new(2160).unwrap(),
             color_config: Av1ColorConfig {
                 bit_depth: Av1BitDepth::Bit10,
                 mono_chrome: false,
                 color_description_present: true,
-                color_primaries: 9,           // BT.2020
-                transfer_characteristics: 16, // PQ
-                matrix_coefficients: 9,       // BT.2020 NCL
+                color_primaries: CicpColorPrimaries::Bt2020,
+                transfer_characteristics: CicpTransferCharacteristics::Pq,
+                matrix_coefficients: CicpMatrixCoefficients::Bt2020Ncl,
                 color_range: false,
                 subsampling_x: true,
                 subsampling_y: true,

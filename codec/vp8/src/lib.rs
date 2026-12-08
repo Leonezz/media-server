@@ -13,7 +13,10 @@ pub mod vpcc;
 #[cfg(test)]
 mod tests {
     use tokio_util::bytes::Bytes;
-    use wire_codec::{WireDecode, WireEncode};
+    use wire_codec::{
+        WireDecode, WireEncode,
+        cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    };
 
     use crate::{
         errors::Vp8CodecError,
@@ -21,7 +24,10 @@ mod tests {
             Vp8Clamping, Vp8ColorSpace, Vp8Dimension, Vp8Frame, Vp8FrameHeader, Vp8FrameKind,
             Vp8KeyFrameHeader, Vp8Partition0Size, Vp8UpscaleFactor, Vp8Version,
         },
-        vpcc::{VpBitDepth, VpChromaSubsampling, VpCodecConfigurationRecord, VpcCFullBox},
+        vpcc::{
+            VpBitDepth, VpChromaSubsampling, VpCodecConfigurationRecord, VpLevel, VpProfile,
+            VpcCFullBox,
+        },
     };
 
     #[test]
@@ -107,14 +113,14 @@ mod tests {
     #[test]
     fn test_vpcc_bare_and_fullbox_flexible_roundtrip() {
         let rec = VpCodecConfigurationRecord {
-            profile: 0,
-            level: 0,
+            profile: VpProfile::Profile0,
+            level: VpLevel::Undefined,
             bit_depth: VpBitDepth::Bit8,
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: true,
-            colour_primaries: 1,
-            transfer_characteristics: 1,
-            matrix_coefficients: 1,
+            colour_primaries: CicpColorPrimaries::Bt709,
+            transfer_characteristics: CicpTransferCharacteristics::Bt709,
+            matrix_coefficients: CicpMatrixCoefficients::Bt709,
         };
         let bare = rec.encode_to_bytes().unwrap();
         assert_eq!(bare.len(), 8);

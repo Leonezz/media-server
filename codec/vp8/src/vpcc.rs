@@ -16,12 +16,121 @@
 //! ```
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteReader, ByteWriter, WireDecode, WireEncode,
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+};
 
 use crate::errors::{Vp8CodecError, Vp8CodecResult};
 
 /// Canonical ISO-BMFF `VPCodecConfigurationBox` (`vpcC`) `FullBox` version (`1`).
 pub const VPCC_FULLBOX_VERSION_1: u8 = 1;
+
+/// Closed 2-bit VPx profile (`0..=3`) in `VPCodecConfigurationRecord`.
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VpProfile {
+    #[default]
+    Profile0 = 0,
+    Profile1 = 1,
+    Profile2 = 2,
+    Profile3 = 3,
+}
+
+impl VpProfile {
+    pub fn try_from_u8(val: u8) -> Vp8CodecResult<Self> {
+        match val {
+            0 => Ok(Self::Profile0),
+            1 => Ok(Self::Profile1),
+            2 => Ok(Self::Profile2),
+            3 => Ok(Self::Profile3),
+            other => Err(Vp8CodecError::InvalidVpccProfile(other)),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Normative WebM / W3C WebCodecs `VPCodecConfigurationRecord` level table.
+///
+/// Per the VP Codec ISO Media File Format Binding specification, values outside
+/// `{0, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62, 255}` are undefined and forbidden.
+#[repr(u8)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VpLevel {
+    /// `0`: Undefined (mandatory for VP8; allowed for VP9 when level is unspecified).
+    #[default]
+    Undefined = 0,
+    L1_0 = 10,
+    L1_1 = 11,
+    L2_0 = 20,
+    L2_1 = 21,
+    L3_0 = 30,
+    L3_1 = 31,
+    L4_0 = 40,
+    L4_1 = 41,
+    L5_0 = 50,
+    L5_1 = 51,
+    L5_2 = 52,
+    L6_0 = 60,
+    L6_1 = 61,
+    L6_2 = 62,
+    /// `255`: Maximum parameters level.
+    MaxParams = 255,
+}
+
+impl VpLevel {
+    pub fn try_from_u8(val: u8) -> Vp8CodecResult<Self> {
+        match val {
+            0 => Ok(Self::Undefined),
+            10 => Ok(Self::L1_0),
+            11 => Ok(Self::L1_1),
+            20 => Ok(Self::L2_0),
+            21 => Ok(Self::L2_1),
+            30 => Ok(Self::L3_0),
+            31 => Ok(Self::L3_1),
+            40 => Ok(Self::L4_0),
+            41 => Ok(Self::L4_1),
+            50 => Ok(Self::L5_0),
+            51 => Ok(Self::L5_1),
+            52 => Ok(Self::L5_2),
+            60 => Ok(Self::L6_0),
+            61 => Ok(Self::L6_1),
+            62 => Ok(Self::L6_2),
+            255 => Ok(Self::MaxParams),
+            other => Err(Vp8CodecError::InvalidVpccLevel(other)),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Undefined => None,
+            Self::L1_0 => Some("1.0"),
+            Self::L1_1 => Some("1.1"),
+            Self::L2_0 => Some("2.0"),
+            Self::L2_1 => Some("2.1"),
+            Self::L3_0 => Some("3.0"),
+            Self::L3_1 => Some("3.1"),
+            Self::L4_0 => Some("4.0"),
+            Self::L4_1 => Some("4.1"),
+            Self::L5_0 => Some("5.0"),
+            Self::L5_1 => Some("5.1"),
+            Self::L5_2 => Some("5.2"),
+            Self::L6_0 => Some("6.0"),
+            Self::L6_1 => Some("6.1"),
+            Self::L6_2 => Some("6.2"),
+            Self::MaxParams => Some("Max"),
+        }
+    }
+}
 
 /// Validated `VPCodecConfigurationRecord` bit depth (`8`, `10`, or `12` bits per component).
 #[repr(u8)]
@@ -84,19 +193,14 @@ impl VpChromaSubsampling {
 /// 8-byte `VPCodecConfigurationRecord` (`vpcC` v1 payload body without the 4-byte `FullBox` header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VpCodecConfigurationRecord {
-    /// VPx profile (`0..=3`; always `0` for standard 8-bit 4:2:0 VP8).
-    pub profile: u8,
-    /// VPx level (`0` = undefined for VP8; e.g. `10`, `20`, `31`, `41` for VP9).
-    pub level: u8,
+    pub profile: VpProfile,
+    pub level: VpLevel,
     pub bit_depth: VpBitDepth,
     pub chroma_subsampling: VpChromaSubsampling,
     pub video_full_range_flag: bool,
-    /// ISO/IEC 23091-2 CICP colour primaries (`2` = unspecified, `1` = BT.709).
-    pub colour_primaries: u8,
-    /// ISO/IEC 23091-2 CICP transfer characteristics (`2` = unspecified).
-    pub transfer_characteristics: u8,
-    /// ISO/IEC 23091-2 CICP matrix coefficients (`2` = unspecified).
-    pub matrix_coefficients: u8,
+    pub colour_primaries: CicpColorPrimaries,
+    pub transfer_characteristics: CicpTransferCharacteristics,
+    pub matrix_coefficients: CicpMatrixCoefficients,
 }
 
 impl Default for VpCodecConfigurationRecord {
@@ -111,22 +215,15 @@ impl VpCodecConfigurationRecord {
     /// Canonical 8-bit 4:2:0 BT.601/unspecified `VPCodecConfigurationRecord` for VP8.
     pub const fn vp8_default() -> Self {
         Self {
-            profile: 0,
-            level: 0,
+            profile: VpProfile::Profile0,
+            level: VpLevel::Undefined,
             bit_depth: VpBitDepth::Bit8,
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: false,
-            colour_primaries: 2,
-            transfer_characteristics: 2,
-            matrix_coefficients: 2,
+            colour_primaries: CicpColorPrimaries::Unspecified,
+            transfer_characteristics: CicpTransferCharacteristics::Unspecified,
+            matrix_coefficients: CicpMatrixCoefficients::Unspecified,
         }
-    }
-
-    pub fn validate(&self) -> Vp8CodecResult<()> {
-        if self.profile > 3 {
-            return Err(Vp8CodecError::InvalidVpccProfile(self.profile));
-        }
-        Ok(())
     }
 
     /// Convert into a 12-byte `FullBox` (`version = 1, flags = 0` + 8-byte record) as emitted by
@@ -134,7 +231,7 @@ impl VpCodecConfigurationRecord {
     #[inline]
     pub const fn into_full_box(self) -> VpcCFullBox {
         VpcCFullBox {
-            flags: 0,
+            flags: VpcCFlags::ZERO,
             record: self,
         }
     }
@@ -158,18 +255,25 @@ impl WireDecode for VpCodecConfigurationRecord {
     type Error = Vp8CodecError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let profile = reader.read_u8()?;
-        if profile > 3 {
-            return Err(Vp8CodecError::InvalidVpccProfile(profile));
-        }
-        let level = reader.read_u8()?;
+        let profile = VpProfile::try_from_u8(reader.read_u8()?)?;
+        let level = VpLevel::try_from_u8(reader.read_u8()?)?;
         let b2 = reader.read_u8()?;
         let bit_depth = VpBitDepth::try_from_u8(b2 >> 4)?;
         let chroma_subsampling = VpChromaSubsampling::try_from_bits((b2 >> 1) & 0x07)?;
         let video_full_range_flag = (b2 & 0x01) != 0;
-        let colour_primaries = reader.read_u8()?;
-        let transfer_characteristics = reader.read_u8()?;
-        let matrix_coefficients = reader.read_u8()?;
+        let cp_raw = reader.read_u8()?;
+        let colour_primaries = if cp_raw == 0 {
+            CicpColorPrimaries::Unspecified
+        } else {
+            CicpColorPrimaries::try_from_u8(cp_raw)?
+        };
+        let tc_raw = reader.read_u8()?;
+        let transfer_characteristics = if tc_raw == 0 {
+            CicpTransferCharacteristics::Unspecified
+        } else {
+            CicpTransferCharacteristics::try_from_u8(tc_raw)?
+        };
+        let matrix_coefficients = CicpMatrixCoefficients::try_from_u8(reader.read_u8()?)?;
         let init_data_size = reader.read_u16_be()?;
         if init_data_size != 0 {
             return Err(Vp8CodecError::NonEmptyVpccCodecInitData(init_data_size));
@@ -191,16 +295,15 @@ impl WireEncode for VpCodecConfigurationRecord {
     type Error = Vp8CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.validate()?;
-        writer.write_u8(self.profile);
-        writer.write_u8(self.level);
+        writer.write_u8(self.profile.as_u8());
+        writer.write_u8(self.level.as_u8());
         let b2 = (self.bit_depth.as_u8() << 4)
             | (self.chroma_subsampling.as_u8() << 1)
             | u8::from(self.video_full_range_flag);
         writer.write_u8(b2);
-        writer.write_u8(self.colour_primaries);
-        writer.write_u8(self.transfer_characteristics);
-        writer.write_u8(self.matrix_coefficients);
+        writer.write_u8(self.colour_primaries.as_u8());
+        writer.write_u8(self.transfer_characteristics.as_u8());
+        writer.write_u8(self.matrix_coefficients.as_u8());
         writer.write_u16_be(0);
         Ok(())
     }
@@ -210,10 +313,30 @@ impl WireEncode for VpCodecConfigurationRecord {
     }
 }
 
+/// Validated 24-bit ISO-BMFF `FullBox` flags (`0..=0x00FF_FFFF`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VpcCFlags(u32);
+
+impl VpcCFlags {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_new(raw: u32) -> Vp8CodecResult<Self> {
+        if raw > 0x00FF_FFFF {
+            return Err(Vp8CodecError::InvalidVpccFlags(raw));
+        }
+        Ok(Self(raw))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// 12-byte ISO-BMFF / Enhanced-FLV `vpcC` `FullBox` body (`version = 1` + 24-bit `flags` + [`VpCodecConfigurationRecord`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VpcCFullBox {
-    pub flags: u32,
+    pub flags: VpcCFlags,
     pub record: VpCodecConfigurationRecord,
 }
 
@@ -229,7 +352,7 @@ impl WireDecode for VpcCFullBox {
         if version != VPCC_FULLBOX_VERSION_1 {
             return Err(Vp8CodecError::UnsupportedVpccBoxVersion(version));
         }
-        let flags = reader.read_u24_be()?;
+        let flags = VpcCFlags(reader.read_u24_be()?);
         let record = VpCodecConfigurationRecord::decode(reader)?;
         Ok(Self { flags, record })
     }
@@ -240,7 +363,7 @@ impl WireEncode for VpcCFullBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.write_u8(VPCC_FULLBOX_VERSION_1);
-        writer.write_u24_be(self.flags & 0x00FF_FFFF)?;
+        writer.write_u24_be(self.flags.get())?;
         self.record.encode(writer)
     }
 

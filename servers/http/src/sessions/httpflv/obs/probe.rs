@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::atomic::Ordering, time::Instant};
 
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
 use stream_center::gop::MediaFrame;
 use uuid::Uuid;
@@ -56,10 +57,12 @@ impl HttpFlvSessionObs {
         subscribe_id: Uuid,
         has_video: bool,
         has_audio: bool,
+        mod_ex_enabled: bool,
     ) {
         if let Some(ref obs) = self.guard {
             obs.subscribe_info
                 .set((subscribe_id.to_string(), has_video, has_audio));
+            obs.mod_ex_enabled.store(mod_ex_enabled, Ordering::Relaxed);
         }
         observability::gauge!(
             "yams.sessions.active",
@@ -80,6 +83,47 @@ impl HttpFlvSessionObs {
             kind = "httpflv.connected",
             subscribe_id = %subscribe_id,
         );
+    }
+
+    #[inline]
+    pub fn on_frame_observed(&self, frame: &MediaFrame) {
+        if let Some(ref obs) = self.guard {
+            match frame {
+                MediaFrame::VideoConfig { config, .. } => {
+                    let c: VideoCodecCommon = config.as_ref().into();
+                    obs.video_codec.set(c.get_codec_name().to_owned());
+                    if c != VideoCodecCommon::AVC {
+                        obs.enhanced_flv.store(true, Ordering::Relaxed);
+                    }
+                }
+                MediaFrame::Video { frame_info, .. } => {
+                    let c = frame_info.codec_id;
+                    if obs.video_codec.get_cloned().is_none() {
+                        obs.video_codec.set(c.get_codec_name().to_owned());
+                    }
+                    if c != VideoCodecCommon::AVC {
+                        obs.enhanced_flv.store(true, Ordering::Relaxed);
+                    }
+                }
+                MediaFrame::AudioConfig { config, .. } => {
+                    let c: AudioCodecCommon = config.as_ref().into();
+                    obs.audio_codec.set(c.get_codec_name().to_owned());
+                    if c == AudioCodecCommon::OPUS {
+                        obs.enhanced_flv.store(true, Ordering::Relaxed);
+                    }
+                }
+                MediaFrame::Audio { frame_info, .. } => {
+                    let c = frame_info.codec_id;
+                    if obs.audio_codec.get_cloned().is_none() {
+                        obs.audio_codec.set(c.get_codec_name().to_owned());
+                    }
+                    if c == AudioCodecCommon::OPUS {
+                        obs.enhanced_flv.store(true, Ordering::Relaxed);
+                    }
+                }
+                MediaFrame::Metadata { .. } => {}
+            }
+        }
     }
 
     #[inline]

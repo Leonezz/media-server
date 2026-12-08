@@ -188,7 +188,7 @@ export function StreamTopology({
       ? `${vc.codec} ${vc.profile_name} ${vc.width}×${vc.height}${
           ac ? ` · ${ac.codec} ${ac.sample_rate / 1000}kHz ${ac.channels}ch` : ' · 单视频轨'
         }`
-      : '等待编码配置帧 (SPS/PPS)';
+      : '等待视频编码配置帧';
 
     ns.push({
       id: 'hub-node',

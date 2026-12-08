@@ -14,8 +14,14 @@ type CliKind =
   | 'httpflv_play';
 type CliSourceKind = 'lavfi' | 'mp4' | 'camera';
 type CliResolution = '1920x1080' | '1280x720' | '960x540' | '640x360';
+type CliVideoCodec = 'h264' | 'hevc' | 'vp8' | 'vp9' | 'av1';
 type CliProfile = 'baseline' | 'main' | 'high';
-type CliAudioSpec = 'aac_128k' | 'aac_64k_mono' | 'none';
+type CliAudioSpec =
+  | 'aac_128k'
+  | 'aac_64k_mono'
+  | 'opus_128k'
+  | 'opus_64k_mono'
+  | 'none';
 
 const CLI_PRESETS: Array<{
   label: string;
@@ -53,6 +59,7 @@ export function CliCommandsTab({
   const [cliRes, setCliRes] = useState<CliResolution>('1280x720');
   const [cliFps, setCliFps] = useState<60 | 30 | 25 | 15>(30);
   const [cliKbps, setCliKbps] = useState<number>(1500);
+  const [cliVideoCodec, setCliVideoCodec] = useState<CliVideoCodec>('h264');
   const [cliProfile, setCliProfile] = useState<CliProfile>('baseline');
   const [cliGopSec, setCliGopSec] = useState<1 | 2 | 4>(1);
   const [cliAudio, setCliAudio] = useState<CliAudioSpec>('aac_128k');
@@ -86,14 +93,35 @@ export function CliCommandsTab({
       inputClause = `-f avfoundation -framerate ${cliFps} -video_size ${cliRes} -i "${devSpec}"`;
     }
 
-    const videoEnc = `-c:v libx264 -pix_fmt yuv420p -preset ultrafast -profile:v ${cliProfile} -tune zerolatency \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -keyint_min ${gopFrames} -sc_threshold 0`;
+    let videoEnc: string;
+    switch (cliVideoCodec) {
+      case 'hevc':
+        videoEnc = `-c:v libx265 -pix_fmt yuv420p -preset ultrafast -tune zerolatency \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -x265-params "keyint=${gopFrames}:min-keyint=${gopFrames}:bframes=0:repeat-headers=1"`;
+        break;
+      case 'vp8':
+        videoEnc = `-c:v libvpx -pix_fmt yuv420p -deadline realtime -cpu-used 5 \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -keyint_min ${gopFrames}`;
+        break;
+      case 'vp9':
+        videoEnc = `-c:v libvpx-vp9 -pix_fmt yuv420p -deadline realtime -cpu-used 6 -row-mt 1 \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -keyint_min ${gopFrames}`;
+        break;
+      case 'av1':
+        videoEnc = `-c:v libsvtav1 -pix_fmt yuv420p -preset 10 -svtav1-params "lp=2:pred-struct=1" \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames}`;
+        break;
+      default:
+        videoEnc = `-c:v libx264 -pix_fmt yuv420p -preset ultrafast -profile:v ${cliProfile} -tune zerolatency \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -keyint_min ${gopFrames} -sc_threshold 0`;
+        break;
+    }
 
     const audioEnc =
       cliAudio === 'none'
         ? '-an'
         : cliAudio === 'aac_64k_mono'
           ? '-c:a aac -ar 44100 -ac 1 -b:a 64k'
-          : '-c:a aac -ar 48000 -ac 2 -b:a 128k';
+          : cliAudio === 'opus_128k'
+            ? '-c:a libopus -ar 48000 -ac 2 -b:a 128k -application lowdelay'
+            : cliAudio === 'opus_64k_mono'
+              ? '-c:a libopus -ar 48000 -ac 1 -b:a 64k -application lowdelay'
+              : '-c:a aac -ar 48000 -ac 2 -b:a 128k';
 
     const playFlags = cliPlayLowDelay ? '-fflags nobuffer -flags low_delay -framedrop ' : '';
 
@@ -121,19 +149,19 @@ export function CliCommandsTab({
         ].join('\n');
       case 'obs':
         return [
-          `[OBS -> 设置 -> 直播 (RTMP)]`,
+          `[OBS -> 设置 -> 直播 (Enhanced RTMP v2 — 支持 H.264 / HEVC / AV1 / Opus / AAC)]`,
           `服务      : 自定义`,
           `服务器    : rtmp://${endpoints.host}:${endpoints.rtmpPort}/${app}`,
           `串流密钥  : ${stream}`,
           ``,
-          `[OBS -> 设置 -> 直播 (WHIP 超低延迟)]`,
+          `[OBS -> 设置 -> 直播 (WHIP 超低延迟 — 支持 H.264 / HEVC / VP8 / VP9 / AV1 + Opus)]`,
           `服务      : WHIP`,
           `服务器    : ${endpoints.httpBaseUrl}/webrtc/v1/whip/${app}/${stream}`,
           `兼容参数式: ${endpoints.httpBaseUrl}/webrtc/v1/whip?app=${app}&stream=${stream}`,
           ``,
           `[推荐编码参数 (${cliRes.replace('x', '×')} @ ${cliFps}fps)]`,
-          `编码器    : x264 | 码率控制: CBR ${cliKbps} Kbps | 关键帧间隔: ${cliGopSec} s`,
-          `CPU 预设  : ultrafast | 配置 (Profile): ${cliProfile} | 微调 (Tune): zerolatency (B帧=0)`,
+          `视频编码  : ${cliVideoCodec.toUpperCase()} | 码率控制: CBR ${cliKbps} Kbps | 关键帧间隔: ${cliGopSec} s`,
+          `低延迟建议: B帧=0${cliVideoCodec === 'h264' ? ` | Profile: ${cliProfile} | Tune: zerolatency` : ''}`,
         ].join('\n');
       case 'rtsp_play':
         return `ffplay -rtsp_transport tcp ${playFlags}"rtsp://${endpoints.host}:${endpoints.rtspPort}/${app}/${stream}"`;
@@ -154,6 +182,7 @@ export function CliCommandsTab({
     cliProfile,
     cliRes,
     cliSource,
+    cliVideoCodec,
     endpoints,
     stream,
   ]);
@@ -291,17 +320,34 @@ export function CliCommandsTab({
             </div>
 
             <div>
-              <label className="block text-[10px] text-zinc-500 mb-1">H.264 Profile</label>
+              <label className="block text-[10px] text-zinc-500 mb-1">视频编码</label>
               <select
-                value={cliProfile}
-                onChange={(e) => setCliProfile(e.target.value as CliProfile)}
+                value={cliVideoCodec}
+                onChange={(e) => setCliVideoCodec(e.target.value as CliVideoCodec)}
                 className="w-full h-7 px-1.5 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-200 mono-num"
               >
-                <option value="baseline">Baseline (WebRTC 兼容)</option>
-                <option value="main">Main</option>
-                <option value="high">High</option>
+                <option value="h264">H.264 (libx264)</option>
+                <option value="hevc">HEVC / H.265 (libx265)</option>
+                <option value="av1">AV1 (libsvtav1)</option>
+                <option value="vp9">VP9 (libvpx-vp9)</option>
+                <option value="vp8">VP8 (libvpx)</option>
               </select>
             </div>
+
+            {cliVideoCodec === 'h264' && (
+              <div>
+                <label className="block text-[10px] text-zinc-500 mb-1">H.264 Profile</label>
+                <select
+                  value={cliProfile}
+                  onChange={(e) => setCliProfile(e.target.value as CliProfile)}
+                  className="w-full h-7 px-1.5 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-200 mono-num"
+                >
+                  <option value="baseline">Baseline (WebRTC 兼容)</option>
+                  <option value="main">Main</option>
+                  <option value="high">High</option>
+                </select>
+              </div>
+            )}
 
             <div>
               <label className="block text-[10px] text-zinc-500 mb-1">GOP 关键帧间隔</label>
@@ -318,7 +364,7 @@ export function CliCommandsTab({
 
             {isPublishCli && (
               <div>
-                <label className="block text-[10px] text-zinc-500 mb-1">音频轨道</label>
+                <label className="block text-[10px] text-zinc-500 mb-1">音频编码</label>
                 <select
                   value={cliAudio}
                   onChange={(e) => setCliAudio(e.target.value as CliAudioSpec)}
@@ -326,6 +372,8 @@ export function CliCommandsTab({
                 >
                   <option value="aac_128k">AAC 48kHz 128k 立体声</option>
                   <option value="aac_64k_mono">AAC 44.1kHz 64k 单声道</option>
+                  <option value="opus_128k">Opus 48kHz 128k 立体声</option>
+                  <option value="opus_64k_mono">Opus 48kHz 64k 单声道</option>
                   <option value="none">无音频 (-an 纯视频)</option>
                 </select>
               </div>
@@ -352,7 +400,7 @@ export function CliCommandsTab({
         <div className="px-3 py-1.5 bg-zinc-900/80 border-b border-zinc-800 flex items-center justify-between gap-2">
           <span className="text-[11px] text-zinc-400 mono-num truncate">
             {isPublishCli
-              ? `FFmpeg 推流 · ${cliRes.replace('x', '×')}@${cliFps}fps · CBR ${cliKbps}k`
+              ? `FFmpeg 推流 · ${cliVideoCodec.toUpperCase()} · ${cliRes.replace('x', '×')}@${cliFps}fps · CBR ${cliKbps}k`
               : '参数化命令'}
           </span>
           <Button

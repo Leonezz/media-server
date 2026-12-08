@@ -1,15 +1,20 @@
 //! RFC 9628 §4.2 VP9 RTP Payload Descriptor (Non-Flexible & Flexible Modes + §4.2.1 Scalability Structure).
 
+use std::num::{NonZeroU8, NonZeroU16};
+
 use tokio_util::bytes::Buf;
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
-use crate::errors::RtpError;
+use crate::{
+    codec::vp8::descriptor::{PictureId7, PictureId15},
+    errors::RtpError,
+};
 
 /// RFC 9628 §4.2 `PictureID` (`7-bit` when `M = 0`, `15-bit` when `M = 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Vp9PictureId {
-    SevenBit(u8),
-    FifteenBit(u16),
+    SevenBit(PictureId7),
+    FifteenBit(PictureId15),
 }
 
 impl Vp9PictureId {
@@ -19,7 +24,7 @@ impl Vp9PictureId {
                 "7-bit VP9 PictureID {id} exceeds 127"
             )));
         }
-        Ok(Self::SevenBit(id))
+        Ok(Self::SevenBit(PictureId7::from_masked(id)))
     }
 
     pub fn try_fifteen_bit(id: u16) -> Result<Self, RtpError> {
@@ -28,14 +33,19 @@ impl Vp9PictureId {
                 "15-bit VP9 PictureID {id} exceeds 32767"
             )));
         }
-        Ok(Self::FifteenBit(id))
+        Ok(Self::FifteenBit(PictureId15::from_masked(id)))
+    }
+
+    #[inline]
+    pub const fn from_15bit_masked(id: u16) -> Self {
+        Self::FifteenBit(PictureId15::from_masked(id))
     }
 
     #[inline]
     pub const fn value(self) -> u16 {
         match self {
-            Self::SevenBit(v) => v as u16,
-            Self::FifteenBit(v) => v,
+            Self::SevenBit(v) => v.get() as u16,
+            Self::FifteenBit(v) => v.get(),
         }
     }
 
@@ -45,6 +55,88 @@ impl Vp9PictureId {
             Self::SevenBit(_) => 1,
             Self::FifteenBit(_) => 2,
         }
+    }
+}
+
+/// Validated non-zero 7-bit RFC 9628 `P_DIFF` reference picture ID delta (`1..=127`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Vp9PDiff(NonZeroU8);
+
+impl Vp9PDiff {
+    pub const ONE: Self = Self(NonZeroU8::new(1).unwrap());
+
+    pub fn try_new(val: u8) -> Result<Self, RtpError> {
+        if val == 0 || val > 0x7F {
+            return Err(RtpError::Vp9SequenceFailed(format!(
+                "RFC 9628 P_DIFF must be in 1..=127, got {val}"
+            )));
+        }
+        Ok(Self(NonZeroU8::new(val).unwrap()))
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+}
+
+/// Stack-allocated bounded list of `0..=3` RFC 9628 `P_DIFF` deltas (zero heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Vp9PDiffList {
+    items: [Vp9PDiff; 3],
+    len: u8,
+}
+
+impl Default for Vp9PDiffList {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Vp9PDiffList {
+    pub const EMPTY: Self = Self {
+        items: [Vp9PDiff::ONE; 3],
+        len: 0,
+    };
+
+    pub fn try_from_u8_slice(raw: &[u8]) -> Result<Self, RtpError> {
+        if raw.len() > 3 {
+            return Err(RtpError::Vp9SequenceFailed(format!(
+                "RFC 9628 allows at most 3 P_DIFF entries, got {}",
+                raw.len()
+            )));
+        }
+        let mut out = Self::EMPTY;
+        for &v in raw {
+            out.push(Vp9PDiff::try_new(v)?)?;
+        }
+        Ok(out)
+    }
+
+    pub fn push(&mut self, pd: Vp9PDiff) -> Result<(), RtpError> {
+        if self.len >= 3 {
+            return Err(RtpError::Vp9SequenceFailed(
+                "RFC 9628 allows at most 3 P_DIFF entries".to_owned(),
+            ));
+        }
+        self.items[self.len as usize] = pd;
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Vp9PDiff] {
+        &self.items[..self.len as usize]
     }
 }
 
@@ -106,8 +198,8 @@ impl Vp9LayerHeader {
     }
 }
 
-/// Concrete RFC 9628 §4.2 Non-Flexible (`F = 0`) vs Flexible (`F = 1`) mode fields.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Concrete RFC 9628 §4.2 Non-Flexible (`F = 0`) vs Flexible (`F = 1`) mode fields (`Copy`, zero heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Vp9ReferenceMode {
     /// `F = 0`: Non-flexible mode; when `layer` (`L = 1`) is present, a 1-byte `tl0_pic_idx` follows.
     NonFlexible {
@@ -118,8 +210,7 @@ pub enum Vp9ReferenceMode {
     /// `1..=3` explicit 7-bit reference `P_DIFF` deltas (`1..=127`) are carried.
     Flexible {
         layer: Option<Vp9LayerHeader>,
-        /// Empty (`P = 0`) for intra pictures, or `1..=3` entries (`P = 1`) for inter-predicted pictures.
-        p_diffs: Vec<u8>,
+        p_diffs: Vp9PDiffList,
     },
 }
 
@@ -132,27 +223,91 @@ impl Default for Vp9ReferenceMode {
     }
 }
 
+/// Non-zero spatial layer resolution inside RFC 9628 §4.2.1 Scalability Structure (`Y = 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Vp9SpatialResolution {
+    pub width: NonZeroU16,
+    pub height: NonZeroU16,
+}
+
+impl Vp9SpatialResolution {
+    pub fn try_new(width: u16, height: u16) -> Result<Self, RtpError> {
+        let w = NonZeroU16::new(width).ok_or_else(|| {
+            RtpError::Vp9SequenceFailed("VP9 SS spatial layer width cannot be 0".to_owned())
+        })?;
+        let h = NonZeroU16::new(height).ok_or_else(|| {
+            RtpError::Vp9SequenceFailed("VP9 SS spatial layer height cannot be 0".to_owned())
+        })?;
+        Ok(Self {
+            width: w,
+            height: h,
+        })
+    }
+}
+
 /// Single picture-group entry inside an RFC 9628 §4.2.1 Scalability Structure (`G = 1`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Vp9PictureGroupEntry {
-    pub tid: u8,
+    tid: u8,
     pub switching_up_point: bool,
-    /// `0..=3` reference `P_DIFF` bytes (`R` in `0..=3`).
-    pub p_diffs: Vec<u8>,
+    pub p_diffs: Vp9PDiffList,
+}
+
+impl Vp9PictureGroupEntry {
+    pub fn try_new(
+        tid: u8,
+        switching_up_point: bool,
+        p_diffs: Vp9PDiffList,
+    ) -> Result<Self, RtpError> {
+        if tid > 7 {
+            return Err(RtpError::Vp9SequenceFailed(format!(
+                "VP9 SS picture_group entry tid {tid} > 7"
+            )));
+        }
+        Ok(Self {
+            tid,
+            switching_up_point,
+            p_diffs,
+        })
+    }
+
+    #[inline]
+    pub const fn tid(&self) -> u8 {
+        self.tid
+    }
 }
 
 /// RFC 9628 §4.2.1 Scalability Structure (`SS`, present when `V = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Vp9ScalabilityStructure {
     /// `N_S` (`0..=7`), signaling `N_S + 1` spatial layers.
-    pub spatial_layers_minus_1: u8,
+    spatial_layers_minus_1: u8,
     /// Optional `(width, height)` for each of the `N_S + 1` spatial layers (`Y = 1`).
-    pub resolutions: Option<Vec<(u16, u16)>>,
+    pub resolutions: Option<Vec<Vp9SpatialResolution>>,
     /// Optional picture group description (`G = 1`, `0..=255` entries).
     pub picture_group: Option<Vec<Vp9PictureGroupEntry>>,
 }
 
 impl Vp9ScalabilityStructure {
+    pub fn try_new(
+        spatial_layers_minus_1: u8,
+        resolutions: Option<Vec<Vp9SpatialResolution>>,
+        picture_group: Option<Vec<Vp9PictureGroupEntry>>,
+    ) -> Result<Self, RtpError> {
+        let s = Self {
+            spatial_layers_minus_1,
+            resolutions,
+            picture_group,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+
+    #[inline]
+    pub const fn spatial_layers_minus_1(&self) -> u8 {
+        self.spatial_layers_minus_1
+    }
+
     pub fn validate(&self) -> Result<(), RtpError> {
         if self.spatial_layers_minus_1 > 7 {
             return Err(RtpError::Vp9SequenceFailed(format!(
@@ -169,19 +324,12 @@ impl Vp9ScalabilityStructure {
                 )));
             }
         }
-        if let Some(pg) = &self.picture_group {
-            if pg.len() > 255 {
-                return Err(RtpError::Vp9SequenceFailed(
-                    "VP9 SS picture_group length exceeds 255".to_owned(),
-                ));
-            }
-            for entry in pg {
-                if entry.tid > 7 || entry.p_diffs.len() > 3 {
-                    return Err(RtpError::Vp9SequenceFailed(
-                        "VP9 SS picture_group entry tid > 7 or R > 3".to_owned(),
-                    ));
-                }
-            }
+        if let Some(pg) = &self.picture_group
+            && pg.len() > 255
+        {
+            return Err(RtpError::Vp9SequenceFailed(
+                "VP9 SS picture_group length exceeds 255".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -209,7 +357,7 @@ impl Vp9ScalabilityStructure {
             for _ in 0..count {
                 let w = reader.read_u16_be()?;
                 let h = reader.read_u16_be()?;
-                v.push((w, h));
+                v.push(Vp9SpatialResolution::try_new(w, h)?);
             }
             Some(v)
         } else {
@@ -224,9 +372,9 @@ impl Vp9ScalabilityStructure {
                 let tid = (b >> 5) & 0x07;
                 let u = (b & 0x10) != 0;
                 let r = ((b >> 2) & 0x03) as usize;
-                let mut p_diffs = Vec::with_capacity(r);
+                let mut p_diffs = Vp9PDiffList::EMPTY;
                 for _ in 0..r {
-                    p_diffs.push(reader.read_u8()?);
+                    p_diffs.push(Vp9PDiff::try_new(reader.read_u8()?)?)?;
                 }
                 pg.push(Vp9PictureGroupEntry {
                     tid,
@@ -253,9 +401,9 @@ impl Vp9ScalabilityStructure {
             | ((self.picture_group.is_some() as u8) << 3);
         writer.write_u8(hdr);
         if let Some(res) = &self.resolutions {
-            for &(w, h) in res {
-                writer.write_u16_be(w);
-                writer.write_u16_be(h);
+            for r in res {
+                writer.write_u16_be(r.width.get());
+                writer.write_u16_be(r.height.get());
             }
         }
         if let Some(pg) = &self.picture_group {
@@ -265,8 +413,8 @@ impl Vp9ScalabilityStructure {
                     | ((entry.switching_up_point as u8) << 4)
                     | (((entry.p_diffs.len() as u8) & 0x03) << 2);
                 writer.write_u8(b);
-                for &pd in &entry.p_diffs {
-                    writer.write_u8(pd);
+                for pd in entry.p_diffs.as_slice() {
+                    writer.write_u8(pd.get());
                 }
             }
         }
@@ -293,21 +441,6 @@ pub struct Vp9PayloadDescriptor {
 
 impl Vp9PayloadDescriptor {
     pub fn validate(&self) -> Result<(), RtpError> {
-        if let Vp9ReferenceMode::Flexible { p_diffs, .. } = &self.reference_mode {
-            if p_diffs.len() > 3 {
-                return Err(RtpError::Vp9SequenceFailed(format!(
-                    "RFC 9628 allows at most 3 P_DIFF fields in flexible mode, got {}",
-                    p_diffs.len()
-                )));
-            }
-            for &pd in p_diffs {
-                if pd == 0 || pd > 0x7F {
-                    return Err(RtpError::Vp9SequenceFailed(format!(
-                        "RFC 9628 P_DIFF must be in 1..=127, got {pd}"
-                    )));
-                }
-            }
-        }
         if let Some(ss) = &self.scalability_structure {
             ss.validate()?;
         }
@@ -360,11 +493,11 @@ impl WireDecode for Vp9PayloadDescriptor {
             let p0 = reader.read_u8()?;
             if (p0 & 0x80) != 0 {
                 let p1 = reader.read_u8()?;
-                Some(Vp9PictureId::FifteenBit(
+                Some(Vp9PictureId::from_15bit_masked(
                     (u16::from(p0 & 0x7F) << 8) | u16::from(p1),
                 ))
             } else {
-                Some(Vp9PictureId::SevenBit(p0 & 0x7F))
+                Some(Vp9PictureId::SevenBit(PictureId7::from_masked(p0)))
             }
         } else {
             None
@@ -376,7 +509,7 @@ impl WireDecode for Vp9PayloadDescriptor {
             } else {
                 None
             };
-            let mut p_diffs = Vec::new();
+            let mut p_diffs = Vp9PDiffList::EMPTY;
             if has_p {
                 loop {
                     if p_diffs.len() >= 3 {
@@ -386,13 +519,8 @@ impl WireDecode for Vp9PayloadDescriptor {
                         ));
                     }
                     let pd_byte = reader.read_u8()?;
-                    let pd = pd_byte >> 1;
-                    if pd == 0 {
-                        return Err(RtpError::Vp9SequenceFailed(
-                            "RFC 9628 P_DIFF cannot be 0".to_owned(),
-                        ));
-                    }
-                    p_diffs.push(pd);
+                    let pd = Vp9PDiff::try_new(pd_byte >> 1)?;
+                    p_diffs.push(pd)?;
                     if (pd_byte & 0x01) == 0 {
                         break;
                     }
@@ -457,10 +585,11 @@ impl WireEncode for Vp9PayloadDescriptor {
 
         if let Some(pid) = self.picture_id {
             match pid {
-                Vp9PictureId::SevenBit(id) => writer.write_u8(id & 0x7F),
+                Vp9PictureId::SevenBit(id) => writer.write_u8(id.get()),
                 Vp9PictureId::FifteenBit(id) => {
-                    writer.write_u8(0x80 | ((id >> 8) as u8 & 0x7F));
-                    writer.write_u8((id & 0xFF) as u8);
+                    let raw = id.get();
+                    writer.write_u8(0x80 | ((raw >> 8) as u8 & 0x7F));
+                    writer.write_u8((raw & 0xFF) as u8);
                 }
             }
         }
@@ -476,9 +605,10 @@ impl WireEncode for Vp9PayloadDescriptor {
                 if let Some(lh) = layer {
                     writer.write_u8(lh.to_byte());
                 }
-                for (idx, &pd) in p_diffs.iter().enumerate() {
-                    let more = idx + 1 < p_diffs.len();
-                    writer.write_u8((pd << 1) | (more as u8));
+                let slice = p_diffs.as_slice();
+                for (idx, pd) in slice.iter().enumerate() {
+                    let more = idx + 1 < slice.len();
+                    writer.write_u8((pd.get() << 1) | (more as u8));
                 }
             }
         }

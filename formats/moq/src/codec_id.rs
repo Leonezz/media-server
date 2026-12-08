@@ -1,5 +1,8 @@
 use std::{fmt, str::FromStr};
 
+use codec_av1::av1c::Av01CodecStringParams;
+use codec_hevc::ptl::HevcProfileTierLevel;
+use codec_vp9::config::Vp09CodecStringParams;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Strongly-typed RFC 6381 / W3C WebCodecs codec registry string used in MSF catalogs and LOC `CODEC_STRING`.
@@ -18,15 +21,15 @@ pub enum WebCodecsCodec {
         level_idc: u8,
     },
     /// HEVC out-of-band config (`hvc1.<params>`).
-    Hvc1(String),
+    Hvc1(HevcProfileTierLevel),
     /// HEVC in-band config (`hev1.<params>`).
-    Hev1(String),
+    Hev1(HevcProfileTierLevel),
     /// VP8 (`vp8`).
     Vp8,
     /// VP9 (`vp09.<params>`).
-    Vp09(String),
+    Vp09(Vp09CodecStringParams),
     /// AV1 (`av01.<params>`).
-    Av01(String),
+    Av01(Av01CodecStringParams),
     /// MPEG-4 Audio / AAC (`mp4a.<oti_hex>[.<aot_decimal>]`, e.g. `mp4a.40.2` for AAC-LC).
     Mp4a {
         object_type_indication: u8,
@@ -99,11 +102,11 @@ impl fmt::Display for WebCodecsCodec {
                 f,
                 "avc3.{profile_idc:02x}{constraint_flags:02x}{level_idc:02x}"
             ),
-            Self::Hvc1(rest) => write!(f, "hvc1.{rest}"),
-            Self::Hev1(rest) => write!(f, "hev1.{rest}"),
+            Self::Hvc1(ptl) => write!(f, "hvc1.{ptl}"),
+            Self::Hev1(ptl) => write!(f, "hev1.{ptl}"),
             Self::Vp8 => write!(f, "vp8"),
-            Self::Vp09(rest) => write!(f, "vp09.{rest}"),
-            Self::Av01(rest) => write!(f, "av01.{rest}"),
+            Self::Vp09(params) => write!(f, "vp09.{params}"),
+            Self::Av01(params) => write!(f, "av01.{params}"),
             Self::Mp4a {
                 object_type_indication,
                 audio_object_type: Some(aot),
@@ -165,17 +168,25 @@ impl FromStr for WebCodecsCodec {
                 level_idc,
             });
         }
-        if let Some(rest) = trimmed.strip_prefix("hvc1.") {
-            return Ok(Self::Hvc1(rest.to_owned()));
+        if let Some(rest) = trimmed.strip_prefix("hvc1.")
+            && let Ok(ptl) = rest.parse::<HevcProfileTierLevel>()
+        {
+            return Ok(Self::Hvc1(ptl));
         }
-        if let Some(rest) = trimmed.strip_prefix("hev1.") {
-            return Ok(Self::Hev1(rest.to_owned()));
+        if let Some(rest) = trimmed.strip_prefix("hev1.")
+            && let Ok(ptl) = rest.parse::<HevcProfileTierLevel>()
+        {
+            return Ok(Self::Hev1(ptl));
         }
-        if let Some(rest) = trimmed.strip_prefix("vp09.") {
-            return Ok(Self::Vp09(rest.to_owned()));
+        if let Some(rest) = trimmed.strip_prefix("vp09.")
+            && let Ok(params) = rest.parse::<Vp09CodecStringParams>()
+        {
+            return Ok(Self::Vp09(params));
         }
-        if let Some(rest) = trimmed.strip_prefix("av01.") {
-            return Ok(Self::Av01(rest.to_owned()));
+        if let Some(rest) = trimmed.strip_prefix("av01.")
+            && let Ok(params) = rest.parse::<Av01CodecStringParams>()
+        {
+            return Ok(Self::Av01(params));
         }
         if let Some(rest) = trimmed.strip_prefix("mp4a.") {
             if let Some((oti_s, aot_s)) = rest.split_once('.') {

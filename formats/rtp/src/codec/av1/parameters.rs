@@ -85,6 +85,10 @@ impl FromStr for RtpAv1Fmtp {
                 _ => {}
             }
         }
+        if let (Some(lvl), Some(t)) = (out.level_idx, out.tier) {
+            lvl.validate_tier(t)
+                .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
+        }
         Ok(out)
     }
 }

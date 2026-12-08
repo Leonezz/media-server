@@ -5,8 +5,6 @@
 
 pub mod parameters;
 
-use std::num::NonZeroU8;
-
 use codec_av1::{
     obu::{
         Av1Obu, Av1ObuType, encode_av1_obus, read_av1_leb128, split_av1_obus, uleb128_encoded_len,
@@ -39,6 +37,37 @@ pub use parameters::RtpAv1Fmtp;
 pub const AV1_RTP_CLOCK_RATE: u64 = 90_000;
 const RTP_FIXED_HEADER_LEN: usize = 12;
 
+/// Closed 2-bit non-zero `W` field in [`Av1AggregationHeader`] (`1..=3` explicit OBU elements).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Av1ExplicitObuCount {
+    One = 1,
+    Two = 2,
+    Three = 3,
+}
+
+impl Av1ExplicitObuCount {
+    #[inline]
+    pub const fn from_count(count: usize) -> Option<Self> {
+        match count {
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            3 => Some(Self::Three),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+
 /// Normative 1-byte RTP Payload Format for AV1 §4.4 Aggregation Header (`Z | Y | W | N | 000`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Av1AggregationHeader {
@@ -48,7 +77,7 @@ pub struct Av1AggregationHeader {
     pub last_continues: bool,
     /// `W`: explicit OBU element count (`Some(1..=3)`), or `None` (`W == 0`) when every OBU element
     /// is preceded by a `leb128()` length field.
-    pub explicit_obu_count: Option<NonZeroU8>,
+    pub explicit_obu_count: Option<Av1ExplicitObuCount>,
     /// `N`: first packet of a new coded video sequence (MUST NOT be `true` when `first_is_continuation` is `true`).
     pub new_coded_video_sequence: bool,
 }
@@ -57,7 +86,7 @@ impl Av1AggregationHeader {
     pub fn from_byte(b: u8) -> Result<Self, RtpError> {
         let first_is_continuation = (b & 0x80) != 0;
         let last_continues = (b & 0x40) != 0;
-        let w = (b >> 4) & 0x03;
+        let w = ((b >> 4) & 0x03) as usize;
         let new_coded_video_sequence = (b & 0x08) != 0;
         if first_is_continuation && new_coded_video_sequence {
             return Err(RtpError::Av1SequenceFailed(
@@ -68,7 +97,7 @@ impl Av1AggregationHeader {
         Ok(Self {
             first_is_continuation,
             last_continues,
-            explicit_obu_count: NonZeroU8::new(w),
+            explicit_obu_count: Av1ExplicitObuCount::from_count(w),
             new_coded_video_sequence,
         })
     }
@@ -76,7 +105,7 @@ impl Av1AggregationHeader {
     #[inline]
     pub const fn to_byte(self) -> u8 {
         let w = match self.explicit_obu_count {
-            Some(nz) => nz.get() & 0x03,
+            Some(c) => c.as_u8(),
             None => 0,
         };
         ((self.first_is_continuation as u8) << 7)
@@ -99,7 +128,7 @@ pub fn parse_av1_rtp_payload(
 
     match agg.explicit_obu_count {
         Some(w) => {
-            let count = w.get() as usize;
+            let count = w.as_usize();
             for idx in 0..count {
                 if idx + 1 < count {
                     let elem_len = read_av1_leb128(&mut reader)
@@ -148,9 +177,7 @@ fn encode_av1_rtp_elements(
     elements: &[Bytes],
 ) -> Bytes {
     let count = elements.len();
-    let explicit_obu_count = (1..=3)
-        .contains(&count)
-        .then(|| NonZeroU8::new(count as u8).unwrap());
+    let explicit_obu_count = Av1ExplicitObuCount::from_count(count);
     let agg = Av1AggregationHeader {
         first_is_continuation,
         last_continues,

@@ -1275,7 +1275,7 @@ impl RtspRequestHandler for RtspSession {
                 codec_common::video::VideoConfig::Vp9(vp9_config) => {
                     let fmtp = FormatParameters {
                         fmt: payload_type,
-                        params: format!("profile-id={}", vp9_config.vpcc.profile),
+                        params: format!("profile-id={}", vp9_config.vpcc.profile.as_u8()),
                     };
                     video_sdp = video_sdp.fmtp(fmtp);
                 }

@@ -29,8 +29,8 @@ use crate::{
 };
 
 pub use descriptor::{
-    Vp9LayerHeader, Vp9PayloadDescriptor, Vp9PictureGroupEntry, Vp9PictureId, Vp9ReferenceMode,
-    Vp9ScalabilityStructure,
+    Vp9LayerHeader, Vp9PDiff, Vp9PDiffList, Vp9PayloadDescriptor, Vp9PictureGroupEntry,
+    Vp9PictureId, Vp9ReferenceMode, Vp9ScalabilityStructure, Vp9SpatialResolution,
 };
 pub use parameters::RtpVp9Fmtp;
 
@@ -137,7 +137,7 @@ impl RtpTrivialPacketPacketizer for RtpVp9Packetizer {
                 continue;
             }
             let is_key = inspect_vp9_sample(&frame).is_ok_and(|h| h.is_keyframe());
-            let picture_id = Vp9PictureId::FifteenBit(self.next_picture_id & 0x7FFF);
+            let picture_id = Vp9PictureId::from_15bit_masked(self.next_picture_id);
             self.next_picture_id = (self.next_picture_id.wrapping_add(1)) & 0x7FFF;
 
             let total_len = frame.len();
@@ -331,19 +331,28 @@ mod tests {
             picture_id: Some(Vp9PictureId::try_fifteen_bit(0x1234).unwrap()),
             reference_mode: Vp9ReferenceMode::Flexible {
                 layer: Some(Vp9LayerHeader::try_new(1, true, 0, false).unwrap()),
-                p_diffs: vec![1, 2],
+                p_diffs: Vp9PDiffList::try_from_u8_slice(&[1, 2]).unwrap(),
             },
             start_of_frame: true,
             end_of_frame: false,
-            scalability_structure: Some(Vp9ScalabilityStructure {
-                spatial_layers_minus_1: 1,
-                resolutions: Some(vec![(640, 360), (1280, 720)]),
-                picture_group: Some(vec![Vp9PictureGroupEntry {
-                    tid: 0,
-                    switching_up_point: true,
-                    p_diffs: vec![1],
-                }]),
-            }),
+            scalability_structure: Some(
+                Vp9ScalabilityStructure::try_new(
+                    1,
+                    Some(vec![
+                        Vp9SpatialResolution::try_new(640, 360).unwrap(),
+                        Vp9SpatialResolution::try_new(1280, 720).unwrap(),
+                    ]),
+                    Some(vec![
+                        Vp9PictureGroupEntry::try_new(
+                            0,
+                            true,
+                            Vp9PDiffList::try_from_u8_slice(&[1]).unwrap(),
+                        )
+                        .unwrap(),
+                    ]),
+                )
+                .unwrap(),
+            ),
             non_reference_for_upper_spatial: true,
         };
         let encoded = desc.encode_to_bytes().unwrap();

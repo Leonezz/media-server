@@ -271,16 +271,12 @@ impl RtmpSession {
                         if let MediaFrame::VideoConfig { config, .. } = message {
                             self.video_nalu_size_length = config.nalu_length_size();
                         }
-                        let ingested_at = message.ingested_at();
-                        let is_coded_video = message.is_video() && !message.is_sequence_header();
-                        let is_coded_audio = message.is_audio() && !message.is_sequence_header();
                         let tag = flv_adapter::media_frame_to_flv_tag(
                             message,
                             self.video_nalu_size_length.unwrap_or(4),
                         )?;
                         self.chunk_stream.write_tag(tag).await?;
-                        self.obs
-                            .on_egress_frame_sent(ingested_at, is_coded_video, is_coded_audio);
+                        self.obs.on_egress_frame_sent(message);
                     }
                     self.obs.sync_chunk_and_io(&self.chunk_stream);
                 }

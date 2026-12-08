@@ -4,12 +4,18 @@
 use std::{fmt, str::FromStr};
 
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteReader, ByteWriter, WireDecode, WireEncode,
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+};
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
     obu::{Av1ObuType, encode_av1_obus, split_av1_obus},
-    seq::{Av1BitDepth, Av1ChromaSamplePosition, Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
+    seq::{
+        Av1BitDepth, Av1ChromaSamplePosition, Av1InitialDisplayDelay, Av1Level, Av1Profile,
+        Av1SequenceHeader, Av1Tier,
+    },
 };
 
 pub const AV1C_VERSION: u8 = 1;
@@ -25,7 +31,7 @@ pub struct Av1CodecConfigurationRecord {
     pub chroma_subsampling_x: bool,
     pub chroma_subsampling_y: bool,
     pub chroma_sample_position: Av1ChromaSamplePosition,
-    pub initial_presentation_delay_minus_one: Option<u8>,
+    pub initial_presentation_delay_minus_one: Option<Av1InitialDisplayDelay>,
     /// Zero or more configOBUs in low-overhead bitstream format (typically `OBU_SEQUENCE_HEADER`).
     pub config_obus: Bytes,
 }
@@ -114,6 +120,7 @@ impl WireDecode for Av1CodecConfigurationRecord {
 
         let b2 = reader.read_u8()?;
         let seq_tier_0 = Av1Tier::from_bool(((b2 >> 7) & 0x01) != 0);
+        seq_level_idx_0.validate_tier(seq_tier_0)?;
         let high_bitdepth = ((b2 >> 6) & 0x01) != 0;
         let twelve_bit = ((b2 >> 5) & 0x01) != 0;
         let bit_depth = match (high_bitdepth, twelve_bit) {
@@ -134,7 +141,8 @@ impl WireDecode for Av1CodecConfigurationRecord {
 
         let b3 = reader.read_u8()?;
         let delay_present = ((b3 >> 4) & 0x01) != 0;
-        let initial_presentation_delay_minus_one = delay_present.then_some(b3 & 0x0F);
+        let initial_presentation_delay_minus_one =
+            delay_present.then(|| Av1InitialDisplayDelay::from_4bits_minus_1(b3 & 0x0F));
 
         let config_obus = reader.read_remaining_bytes();
 
@@ -157,6 +165,7 @@ impl WireEncode for Av1CodecConfigurationRecord {
     type Error = Av1CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.seq_level_idx_0.validate_tier(self.seq_tier_0)?;
         writer.write_u8(0x80 | AV1C_VERSION);
         let b1 = ((self.seq_profile.as_u8() & 0x07) << 5) | (self.seq_level_idx_0.get() & 0x1F);
         writer.write_u8(b1);
@@ -169,7 +178,7 @@ impl WireEncode for Av1CodecConfigurationRecord {
             | (self.chroma_sample_position.as_u8() & 0x03);
         writer.write_u8(b2);
         let b3 = match self.initial_presentation_delay_minus_one {
-            Some(d) => 0x10 | (d & 0x0F),
+            Some(d) => 0x10 | (d.minus_1() & 0x0F),
             None => 0x00,
         };
         writer.write_u8(b3);
@@ -193,22 +202,30 @@ pub struct Av01CodecStringParams {
     pub subsampling_x: bool,
     pub subsampling_y: bool,
     pub chroma_sample_position: Av1ChromaSamplePosition,
-    pub color_primaries: u8,
-    pub transfer_characteristics: u8,
-    pub matrix_coefficients: u8,
+    pub color_primaries: CicpColorPrimaries,
+    pub transfer_characteristics: CicpTransferCharacteristics,
+    pub matrix_coefficients: CicpMatrixCoefficients,
     pub full_range: bool,
 }
 
 impl From<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
     fn from(rec: &Av1CodecConfigurationRecord) -> Self {
-        let (cp, tc, mc, fr) = rec.parse_sequence_header().map_or((2, 2, 2, false), |s| {
+        let (cp, tc, mc, fr) = rec.parse_sequence_header().map_or(
             (
-                s.color_config.color_primaries,
-                s.color_config.transfer_characteristics,
-                s.color_config.matrix_coefficients,
-                s.color_config.color_range,
-            )
-        });
+                CicpColorPrimaries::Unspecified,
+                CicpTransferCharacteristics::Unspecified,
+                CicpMatrixCoefficients::Unspecified,
+                false,
+            ),
+            |s| {
+                (
+                    s.color_config.color_primaries,
+                    s.color_config.transfer_characteristics,
+                    s.color_config.matrix_coefficients,
+                    s.color_config.color_range,
+                )
+            },
+        );
         Self {
             profile: rec.seq_profile,
             level: rec.seq_level_idx_0,
@@ -250,9 +267,9 @@ impl fmt::Display for Av01CodecStringParams {
             && self.subsampling_x
             && self.subsampling_y
             && self.chroma_sample_position == Av1ChromaSamplePosition::Unknown
-            && self.color_primaries == 2
-            && self.transfer_characteristics == 2
-            && self.matrix_coefficients == 2
+            && self.color_primaries == CicpColorPrimaries::Unspecified
+            && self.transfer_characteristics == CicpTransferCharacteristics::Unspecified
+            && self.matrix_coefficients == CicpMatrixCoefficients::Unspecified
             && !self.full_range;
         if is_default_tail {
             write!(
@@ -275,9 +292,9 @@ impl fmt::Display for Av01CodecStringParams {
                 u8::from(self.subsampling_x),
                 u8::from(self.subsampling_y),
                 self.chroma_sample_position.as_u8(),
-                self.color_primaries,
-                self.transfer_characteristics,
-                self.matrix_coefficients,
+                self.color_primaries.as_u8(),
+                self.transfer_characteristics.as_u8(),
+                self.matrix_coefficients.as_u8(),
                 u8::from(self.full_range),
             )
         }
@@ -311,6 +328,7 @@ impl FromStr for Av01CodecStringParams {
             "H" | "h" => Av1Tier::High,
             _ => return Err(Av1CodecError::InvalidCodecString(s.to_owned())),
         };
+        level.validate_tier(tier)?;
 
         let bd_u8: u8 = parts[2]
             .parse()
@@ -326,9 +344,9 @@ impl FromStr for Av01CodecStringParams {
             subsampling_x: profile == Av1Profile::Main,
             subsampling_y: profile == Av1Profile::Main,
             chroma_sample_position: Av1ChromaSamplePosition::Unknown,
-            color_primaries: 2,
-            transfer_characteristics: 2,
-            matrix_coefficients: 2,
+            color_primaries: CicpColorPrimaries::Unspecified,
+            transfer_characteristics: CicpTransferCharacteristics::Unspecified,
+            matrix_coefficients: CicpMatrixCoefficients::Unspecified,
             full_range: false,
         };
 
@@ -350,15 +368,18 @@ impl FromStr for Av01CodecStringParams {
                 Av1ChromaSamplePosition::from_2bits(cs[2].wrapping_sub(b'0'));
         }
         if parts.len() >= 8 {
-            out.color_primaries = parts[5]
+            let cp_u8: u8 = parts[5]
                 .parse()
                 .map_err(|_| Av1CodecError::InvalidCodecString(s.to_owned()))?;
-            out.transfer_characteristics = parts[6]
+            let tc_u8: u8 = parts[6]
                 .parse()
                 .map_err(|_| Av1CodecError::InvalidCodecString(s.to_owned()))?;
-            out.matrix_coefficients = parts[7]
+            let mc_u8: u8 = parts[7]
                 .parse()
                 .map_err(|_| Av1CodecError::InvalidCodecString(s.to_owned()))?;
+            out.color_primaries = CicpColorPrimaries::try_from_u8(cp_u8)?;
+            out.transfer_characteristics = CicpTransferCharacteristics::try_from_u8(tc_u8)?;
+            out.matrix_coefficients = CicpMatrixCoefficients::try_from_u8(mc_u8)?;
         }
         if parts.len() >= 9 {
             out.full_range = parts[8] == "1";

@@ -18,7 +18,9 @@ export interface PlayerViewportProps {
   stream: string;
   protocol: PlayProto;
   backtrackGopCnt: number;
+  preferredVideoCodec?: string;
   forceFlvVideoOnly?: boolean;
+  unsupportedHint?: string;
   showHud: boolean;
   muted: boolean;
   autoStartNonce: number;
@@ -31,7 +33,9 @@ export function PlayerViewport({
   stream,
   protocol,
   backtrackGopCnt,
+  preferredVideoCodec,
   forceFlvVideoOnly = false,
+  unsupportedHint,
   showHud,
   muted,
   autoStartNonce,
@@ -79,15 +83,24 @@ export function PlayerViewport({
   useEffect(() => {
     if (autoStartNonce > 0 && autoStartNonce !== lastNonceRef.current) {
       lastNonceRef.current = autoStartNonce;
-      if (!sess.state.playing && !sess.state.connecting) {
+      if (!unsupportedHint && !sess.state.playing && !sess.state.connecting) {
         void startPersistentSession(sess, {
           httpBaseUrl,
           backtrackGopCnt,
+          preferredVideoCodec,
           forceFlvVideoOnly,
         });
       }
     }
-  }, [autoStartNonce, backtrackGopCnt, forceFlvVideoOnly, httpBaseUrl, sess]);
+  }, [
+    autoStartNonce,
+    backtrackGopCnt,
+    forceFlvVideoOnly,
+    httpBaseUrl,
+    preferredVideoCodec,
+    sess,
+    unsupportedHint,
+  ]);
 
   const vuPctL = Math.max(0, Math.min(100, ((snap.vu[0] + 60) / 60) * 100));
   const vuPctR = Math.max(0, Math.min(100, ((snap.vu[1] + 60) / 60) * 100));
@@ -169,8 +182,18 @@ export function PlayerViewport({
 
         {!snap.playing && (
           <div className="text-center px-3 py-2 space-y-2">
-            {snap.error ? (
-              <div className="text-[11px] text-rose-400 mono-num max-w-xs line-clamp-2" title={snap.error}>
+            {unsupportedHint ? (
+              <div
+                className="text-[11px] text-amber-300/90 max-w-xs leading-snug"
+                title={unsupportedHint}
+              >
+                {unsupportedHint}
+              </div>
+            ) : snap.error ? (
+              <div
+                className="text-[11px] text-rose-400 mono-num max-w-xs line-clamp-2"
+                title={snap.error}
+              >
                 {snap.error}
               </div>
             ) : (
@@ -181,11 +204,12 @@ export function PlayerViewport({
             <Button
               size="sm"
               variant="primary"
-              disabled={snap.connecting}
+              disabled={snap.connecting || Boolean(unsupportedHint)}
               onClick={() =>
                 void startPersistentSession(sess, {
                   httpBaseUrl,
                   backtrackGopCnt,
+                  preferredVideoCodec,
                   forceFlvVideoOnly,
                 })
               }
