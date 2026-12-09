@@ -98,6 +98,8 @@ impl IngestGapWatchdog {
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
     pub frames: Vec<MediaFrame>,
+    /// Per-frame 32-bit RTP timestamp matching `frames` 1:1 (`None` for out-of-band SDP `fmtp` config frames).
+    pub frame_rtp_timestamps: Vec<Option<u32>>,
     pub inband_config_updated: bool,
 }
 
@@ -243,11 +245,13 @@ impl RtpIngestTrackEngine {
             self.first_rtp_timestamp = Some(ready_items[0].get_presentation_timestamp_ms());
             if let Some(initial_cfg) = self.pending_initial_config.take() {
                 out.frames.push(initial_cfg);
+                out.frame_rtp_timestamps.push(None);
             }
         }
         let ts_base = self.first_rtp_timestamp.unwrap_or(0);
 
         for item in ready_items {
+            let item_rtp_ts = item.get_presentation_timestamp_ms();
             if let Some((sig, config_frame)) = extract_inband_video_config(&item) {
                 if let MediaFrame::VideoConfig { ref config, .. } = config_frame
                     && let Some(dims) = config.dimensions()
@@ -263,6 +267,7 @@ impl RtpIngestTrackEngine {
                     out.inband_config_updated = true;
                     out.frames
                         .push(config_frame.with_video_layer(self.layer_id.clone()));
+                    out.frame_rtp_timestamps.push(Some(item_rtp_ts));
                 }
             }
 
@@ -279,6 +284,7 @@ impl RtpIngestTrackEngine {
                 frame.set_decode_timestamp_ns(shifted_dts);
             }
             out.frames.push(frame);
+            out.frame_rtp_timestamps.push(Some(item_rtp_ts));
         }
 
         out
@@ -409,8 +415,13 @@ impl RtpIngestTrackEngine {
                 } else {
                     (RtpMpeg4Fmtp::default(), None)
                 };
+                let initial_buf = if params.max_displacement.unwrap_or(0) > 0 {
+                    10
+                } else {
+                    1
+                };
                 Ok((
-                    Box::new(RtpMpeg4GenericSequencer::new(params, 10_000, 10)),
+                    Box::new(RtpMpeg4GenericSequencer::new(params, 10_000, initial_buf)),
                     initial_cfg,
                 ))
             }
