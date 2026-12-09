@@ -14,6 +14,7 @@ thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tracing = { workspace = true }
 
+iana-formats = { workspace = true }
 observability = { workspace = true }
 rtp-formats = { workspace = true }
 utils = { workspace = true }

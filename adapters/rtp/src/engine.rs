@@ -584,7 +584,7 @@ mod tests {
         let t0 = Instant::now();
         let rtpmap = RtpMap {
             payload_type: 98,
-            encoding_name: "VP8".to_owned(),
+            encoding_name: iana_formats::media_types::SUBTYPE_VP8.to_owned(),
             clock_rate: 90_000,
             encoding_params: None,
         };
@@ -654,7 +654,7 @@ mod tests {
         let t0 = Instant::now();
         let rtpmap = RtpMap {
             payload_type: 111,
-            encoding_name: "opus".to_owned(),
+            encoding_name: iana_formats::media_types::SUBTYPE_OPUS.to_owned(),
             clock_rate: 48_000,
             encoding_params: Some(2),
         };

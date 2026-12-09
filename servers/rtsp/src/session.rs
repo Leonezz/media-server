@@ -7,6 +7,7 @@ use std::{
 };
 
 use chrono::TimeDelta;
+use iana_formats::media_types::{MIME_APPLICATION_SDP, mime_matches};
 use rtp_session::clock::ClockAnchor;
 use rtsp_formats::{
     consts::{methods::RtspMethod, status::RtspStatus},
@@ -369,7 +370,7 @@ where
         self.engine.set_sdp(sdp);
 
         Ok(RtspResponseBuilder::new()
-            .header(RtspHeader::ContentType, "application/sdp")
+            .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
             .header(RtspHeader::ContentBase, request.uri().as_str())
             .header(
                 RtspHeader::Expires,
@@ -392,7 +393,7 @@ where
             return Ok(resp);
         }
         let content_type = request.headers().get_unique(RtspHeader::ContentType);
-        if content_type.map(String::as_str) != Some("application/sdp") {
+        if !content_type.is_some_and(|ct| mime_matches(ct, MIME_APPLICATION_SDP)) {
             return Ok(rtsp_server_simple_response(
                 RtspStatus::UnsupportedMediaType,
             ));
@@ -796,7 +797,7 @@ a=control:streamid=0\r\n";
             .uri("rtsp://127.0.0.1:8554/live/tcp_test".parse().unwrap())
             .version(RtspVersion::V1)
             .header(RtspHeader::CSeq, "1")
-            .header(RtspHeader::ContentType, "application/sdp")
+            .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
             .body(TEST_SDP.to_owned())
             .build()
             .unwrap();
@@ -886,7 +887,7 @@ a=control:streamid=0\r\n";
             .uri("rtsp://127.0.0.1:8554/live/tcp_test".parse().unwrap())
             .version(RtspVersion::V1)
             .header(RtspHeader::CSeq, "1")
-            .header(RtspHeader::Accept, "application/sdp")
+            .header(RtspHeader::Accept, MIME_APPLICATION_SDP)
             .build()
             .unwrap();
         let res = send_and_recv_response(&mut play_client, describe).await;
@@ -1027,7 +1028,7 @@ a=control:streamid=0\r\n";
             .uri("rtsp://127.0.0.1:8554/live/obs_rtsp".parse().unwrap())
             .version(RtspVersion::V1)
             .header(RtspHeader::CSeq, "1")
-            .header(RtspHeader::ContentType, "application/sdp")
+            .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
             .body(TEST_SDP.to_owned())
             .build()
             .unwrap();

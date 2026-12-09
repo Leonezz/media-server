@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use iana_formats::{media_types::SUBTYPE_RTX, rtp_parameters::is_rfc5761_rtcp_packet_type};
 use observability::RateWindow;
 use rtp_formats::{
     codec::rtx::{RtxUnwrapOutcome, unwrap_rtx_packet, wrap_rtx_packet},
     header::RtpHeader,
     packet::RtpTrivialPacket,
-    payload_types::RTP_ENCODING_RTX,
     rtcp::{
         RtcpPacket,
         compound_packet::RtcpCompoundPacket,
@@ -39,7 +39,7 @@ const MAX_NACK_COOLDOWN: Duration = Duration::from_millis(250);
 /// RFC 5761 §4: distinguish RTCP from RTP on a muxed port.
 #[inline]
 pub fn is_rtcp_packet(buf: &[u8]) -> bool {
-    buf.len() >= 2 && (192..=223).contains(&buf[1])
+    buf.len() >= 2 && is_rfc5761_rtcp_packet_type(buf[1])
 }
 
 /// High-level AVPF feedback event extracted from incoming RTCP packets.
@@ -232,7 +232,7 @@ impl RtpMuxedEngine {
             });
         }
         self.add_track(rtx_ssrc, clock_rate, 512_000, cname, 1);
-        self.set_track_codec(rtx_ssrc, rtx_payload_type, RTP_ENCODING_RTX);
+        self.set_track_codec(rtx_ssrc, rtx_payload_type, SUBTYPE_RTX);
     }
 
     /// Bind inbound RFC 4588 RTX metadata (`rtx_payload_type`, optional `FID` `remote_rtx_ssrc`)
@@ -726,11 +726,7 @@ mod tests {
         let rtx_ssrc = 0x9988_7766;
         let peer_ssrc = 0x5566_7788;
         engine.add_track(video_ssrc, 90_000, 1_000_000, Some("yams".into()), 64);
-        engine.set_track_codec(
-            video_ssrc,
-            96,
-            rtp_formats::payload_types::RTP_ENCODING_H264,
-        );
+        engine.set_track_codec(video_ssrc, 96, iana_formats::media_types::SUBTYPE_H264);
         engine.configure_outbound_rtx(video_ssrc, rtx_ssrc, 97, 90_000, Some("yams".into()));
 
         let sr_send_time = t0 + Duration::from_millis(100);

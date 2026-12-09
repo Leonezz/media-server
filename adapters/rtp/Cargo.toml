@@ -21,6 +21,7 @@ codec-h264 = { workspace = true }
 codec-hevc = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
+iana-formats = { workspace = true }
 rtp-formats = { workspace = true }
 sdp-formats = { workspace = true }
 stream-center = { workspace = true }

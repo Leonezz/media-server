@@ -34,6 +34,7 @@ utils = { workspace = true }
 stream-center = { workspace = true }
 flv-adapter = { workspace = true }
 flv-formats = { workspace = true }
+iana-formats = { workspace = true }
 codec-common = { workspace = true }
 server-utils = { workspace = true }
 wire-codec = { workspace = true }

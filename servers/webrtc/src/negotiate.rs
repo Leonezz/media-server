@@ -4,10 +4,11 @@
 use std::net::IpAddr;
 
 use codec_common::video::VideoCodecCommon;
+use iana_formats::media_types::SUBTYPE_RTX;
 use rand::Rng;
 use rtp_formats::{
     codec::rtx::RtxFmtp,
-    payload_types::{RTP_ENCODING_RTX, RtpAudioCodec, RtpCodec, RtpVideoCodec},
+    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec},
 };
 use sdp_formats::{
     attributes::{
@@ -1005,7 +1006,7 @@ fn match_rtx_for_pt(
 ) -> Option<(u8, Option<u32>)> {
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && rtpmap.encoding_name.eq_ignore_ascii_case(RTP_ENCODING_RTX)
+            && rtpmap.encoding_name.eq_ignore_ascii_case(SUBTYPE_RTX)
             && rtpmap.clock_rate == clock_rate
         {
             let matched_fmtp = media.attributes.iter().find_map(|a| {
@@ -1284,7 +1285,7 @@ fn build_accepted_media<C: Into<RtpCodec> + Copy>(
             if let Some(rtx) = track.rtx {
                 attrs.push(SDPAttribute::RtpMap(RtpMap {
                     payload_type: rtx.payload_type,
-                    encoding_name: RTP_ENCODING_RTX.to_owned(),
+                    encoding_name: SUBTYPE_RTX.to_owned(),
                     clock_rate: u64::from(track.clock_rate),
                     encoding_params: None,
                 }));
@@ -1313,7 +1314,7 @@ fn build_accepted_media<C: Into<RtpCodec> + Copy>(
                 payload_type: track.payload_type,
                 encoding_name: audio_codec.as_sdp_name().to_owned(),
                 clock_rate: u64::from(track.clock_rate),
-                encoding_params: Some(2),
+                encoding_params: audio_codec.rtp_channels().map(u64::from),
             }));
             let fmtp_params = track
                 .fmtp

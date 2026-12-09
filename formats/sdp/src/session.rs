@@ -1,4 +1,14 @@
 //! @see: RFC 8866 SDP: Session Description Protocol
+use std::{
+    fmt::{self, Write as _},
+    str::FromStr,
+};
+
+use iana_formats::media_types::MediaTopLevelType;
+use tokio_util::bytes::Buf;
+use url::Url;
+use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+
 use crate::{
     CRLF,
     attributes::{
@@ -7,13 +17,6 @@ use crate::{
     errors::SDPError,
     reader::SessionDescriptionReader,
 };
-use std::{
-    fmt::{self, Write as _},
-    str::FromStr,
-};
-use tokio_util::bytes::Buf;
-use url::Url;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 /// 5.1. Protocol Version ("v=")
 /// v=0
@@ -329,32 +332,58 @@ pub enum SDPMediaType {
 
 impl fmt::Display for SDPMediaType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Self::Audio => "audio",
-                Self::Video => "video",
-                Self::Text => "text",
-                Self::Application => "application",
-                Self::Message => "message",
-                Self::Image => "image",
-                Self::Other(str) => str,
-            }
-        )
+        f.write_str(match self {
+            Self::Audio => MediaTopLevelType::Audio.as_str(),
+            Self::Video => MediaTopLevelType::Video.as_str(),
+            Self::Text => MediaTopLevelType::Text.as_str(),
+            Self::Application => MediaTopLevelType::Application.as_str(),
+            Self::Message => MediaTopLevelType::Message.as_str(),
+            Self::Image => MediaTopLevelType::Image.as_str(),
+            Self::Other(s) => s.as_str(),
+        })
     }
 }
 
 impl From<&str> for SDPMediaType {
     fn from(value: &str) -> Self {
-        match value {
-            "audio" => Self::Audio,
-            "video" => Self::Video,
-            "text" => Self::Text,
-            "application" => Self::Application,
-            "message" => Self::Message,
-            "image" => Self::Image,
-            other => Self::Other(other.to_owned()),
+        match MediaTopLevelType::parse_str(value) {
+            Some(MediaTopLevelType::Audio) => Self::Audio,
+            Some(MediaTopLevelType::Video) => Self::Video,
+            Some(MediaTopLevelType::Text) => Self::Text,
+            Some(MediaTopLevelType::Application) => Self::Application,
+            Some(MediaTopLevelType::Message) => Self::Message,
+            Some(MediaTopLevelType::Image) => Self::Image,
+            _ => Self::Other(value.to_owned()),
+        }
+    }
+}
+
+impl From<MediaTopLevelType> for SDPMediaType {
+    fn from(top: MediaTopLevelType) -> Self {
+        match top {
+            MediaTopLevelType::Audio => Self::Audio,
+            MediaTopLevelType::Video => Self::Video,
+            MediaTopLevelType::Text => Self::Text,
+            MediaTopLevelType::Application => Self::Application,
+            MediaTopLevelType::Message => Self::Message,
+            MediaTopLevelType::Image => Self::Image,
+            other => Self::Other(other.as_str().to_owned()),
+        }
+    }
+}
+
+impl TryFrom<&SDPMediaType> for MediaTopLevelType {
+    type Error = iana_formats::errors::IanaFormatError;
+
+    fn try_from(media: &SDPMediaType) -> Result<Self, Self::Error> {
+        match media {
+            SDPMediaType::Audio => Ok(Self::Audio),
+            SDPMediaType::Video => Ok(Self::Video),
+            SDPMediaType::Text => Ok(Self::Text),
+            SDPMediaType::Application => Ok(Self::Application),
+            SDPMediaType::Message => Ok(Self::Message),
+            SDPMediaType::Image => Ok(Self::Image),
+            SDPMediaType::Other(other) => other.parse(),
         }
     }
 }

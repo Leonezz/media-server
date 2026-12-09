@@ -31,6 +31,7 @@ ctr = { workspace = true }
 observability = { workspace = true }
 utils = { workspace = true }
 codec-common = { workspace = true }
+iana-formats = { workspace = true }
 sdp-formats = { workspace = true }
 stun-formats = { workspace = true }
 turn-formats = { workspace = true }

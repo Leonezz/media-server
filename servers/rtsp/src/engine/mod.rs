@@ -1263,7 +1263,10 @@ a=control:streamid=0\r\n";
             .uri("rtsp://127.0.0.1:8554/live/vp8".parse().unwrap())
             .version(RtspVersion::V1)
             .header(RtspHeader::CSeq, "2")
-            .header(RtspHeader::ContentType, "application/sdp")
+            .header(
+                RtspHeader::ContentType,
+                iana_formats::media_types::MIME_APPLICATION_SDP,
+            )
             .body(VP8_ANNOUNCE_SDP.to_owned())
             .build()
             .unwrap();

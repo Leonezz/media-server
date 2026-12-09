@@ -1,29 +1,34 @@
 use std::{fmt, str::FromStr};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use iana_formats::media_types::{
+    AUDIO_MPEG4_GENERIC, AUDIO_OPUS, MediaTypeInfo, MediaTypeStatic, SUBTYPE_AV1, SUBTYPE_H264,
+    SUBTYPE_H265, SUBTYPE_MPEG4_GENERIC, SUBTYPE_OPUS, SUBTYPE_RTX, SUBTYPE_VP8, SUBTYPE_VP9,
+    VIDEO_AV1, VIDEO_H264, VIDEO_H265, VIDEO_VP8, VIDEO_VP9,
+};
 
 use crate::{errors::RtpError, rtcp::payload_types::RtcpPayloadType};
 
 /// RFC 6184 H.264 / AVC IANA RTP media subtype (`"H264"`).
-pub const RTP_ENCODING_H264: &str = "H264";
+pub const RTP_ENCODING_H264: &str = SUBTYPE_H264;
 /// RFC 7798 H.265 / HEVC canonical IANA RTP media subtype (`"H265"`).
-pub const RTP_ENCODING_H265: &str = "H265";
-/// Non-canonical HEVC SDP alias (`"HEVC"`) accepted from legacy endpoints.
+pub const RTP_ENCODING_H265: &str = SUBTYPE_H265;
+/// Non-IANA legacy HEVC SDP alias (`"HEVC"`) accepted from non-conformant endpoints.
 pub const RTP_ENCODING_HEVC_ALIAS: &str = "HEVC";
 /// RFC 7741 VP8 IANA RTP media subtype (`"VP8"`).
-pub const RTP_ENCODING_VP8: &str = "VP8";
+pub const RTP_ENCODING_VP8: &str = SUBTYPE_VP8;
 /// RFC 9628 VP9 IANA RTP media subtype (`"VP9"`).
-pub const RTP_ENCODING_VP9: &str = "VP9";
-/// AOMedia AV1 RTP media subtype (`"AV1"`).
-pub const RTP_ENCODING_AV1: &str = "AV1";
+pub const RTP_ENCODING_VP9: &str = SUBTYPE_VP9;
+/// AOMedia AV1 IANA RTP media subtype (`"AV1"`).
+pub const RTP_ENCODING_AV1: &str = SUBTYPE_AV1;
 /// RFC 7587 Opus IANA RTP media subtype (`"opus"`).
-pub const RTP_ENCODING_OPUS: &str = "opus";
+pub const RTP_ENCODING_OPUS: &str = SUBTYPE_OPUS;
 /// RFC 3640 MPEG-4 Elementary Streams IANA RTP media subtype (`"mpeg4-generic"`).
-pub const RTP_ENCODING_MPEG4_GENERIC: &str = "mpeg4-generic";
-/// Short AAC encoding alias (`"aac"`).
+pub const RTP_ENCODING_MPEG4_GENERIC: &str = SUBTYPE_MPEG4_GENERIC;
+/// Non-IANA short AAC encoding alias (`"aac"`).
 pub const RTP_ENCODING_AAC_ALIAS: &str = "aac";
 /// RFC 4588 RTP Retransmission Payload Format IANA media subtype (`"rtx"`).
-pub const RTP_ENCODING_RTX: &str = "rtx";
+pub const RTP_ENCODING_RTX: &str = SUBTYPE_RTX;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,14 +48,18 @@ pub enum RtpVideoCodec {
 }
 
 impl RtpVideoCodec {
-    pub const fn as_sdp_name(self) -> &'static str {
+    pub const fn iana_media_type(self) -> &'static MediaTypeInfo {
         match self {
-            Self::H264 => RTP_ENCODING_H264,
-            Self::H265 => RTP_ENCODING_H265,
-            Self::Vp8 => RTP_ENCODING_VP8,
-            Self::Vp9 => RTP_ENCODING_VP9,
-            Self::Av1 => RTP_ENCODING_AV1,
+            Self::H264 => &VIDEO_H264::INFO,
+            Self::H265 => &VIDEO_H265::INFO,
+            Self::Vp8 => &VIDEO_VP8::INFO,
+            Self::Vp9 => &VIDEO_VP9::INFO,
+            Self::Av1 => &VIDEO_AV1::INFO,
         }
+    }
+
+    pub const fn as_sdp_name(self) -> &'static str {
+        self.iana_media_type().subtype
     }
 
     pub const fn default_payload_type(self) -> u8 {
@@ -68,7 +77,10 @@ impl RtpVideoCodec {
     }
 
     pub const fn clock_rate(self) -> u32 {
-        90_000
+        match self.iana_media_type().rtp_clock_rate {
+            Some(hz) => hz,
+            None => 90_000,
+        }
     }
 
     #[inline]
@@ -78,17 +90,17 @@ impl RtpVideoCodec {
 
     #[inline]
     const fn parse_str(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case(RTP_ENCODING_H264) {
+        if s.eq_ignore_ascii_case(SUBTYPE_H264) {
             Some(Self::H264)
-        } else if s.eq_ignore_ascii_case(RTP_ENCODING_H265)
+        } else if s.eq_ignore_ascii_case(SUBTYPE_H265)
             || s.eq_ignore_ascii_case(RTP_ENCODING_HEVC_ALIAS)
         {
             Some(Self::H265)
-        } else if s.eq_ignore_ascii_case(RTP_ENCODING_VP8) {
+        } else if s.eq_ignore_ascii_case(SUBTYPE_VP8) {
             Some(Self::Vp8)
-        } else if s.eq_ignore_ascii_case(RTP_ENCODING_VP9) {
+        } else if s.eq_ignore_ascii_case(SUBTYPE_VP9) {
             Some(Self::Vp9)
-        } else if s.eq_ignore_ascii_case(RTP_ENCODING_AV1) {
+        } else if s.eq_ignore_ascii_case(SUBTYPE_AV1) {
             Some(Self::Av1)
         } else {
             None
@@ -145,11 +157,15 @@ pub enum RtpAudioCodec {
 }
 
 impl RtpAudioCodec {
-    pub const fn as_sdp_name(self) -> &'static str {
+    pub const fn iana_media_type(self) -> &'static MediaTypeInfo {
         match self {
-            Self::Mpeg4Generic => RTP_ENCODING_MPEG4_GENERIC,
-            Self::Opus => RTP_ENCODING_OPUS,
+            Self::Mpeg4Generic => &AUDIO_MPEG4_GENERIC::INFO,
+            Self::Opus => &AUDIO_OPUS::INFO,
         }
+    }
+
+    pub const fn as_sdp_name(self) -> &'static str {
+        self.iana_media_type().subtype
     }
 
     pub const fn default_payload_type(self) -> u8 {
@@ -160,10 +176,14 @@ impl RtpAudioCodec {
     }
 
     pub const fn default_clock_rate(self) -> u32 {
-        match self {
-            Self::Mpeg4Generic => 1_000,
-            Self::Opus => 48_000,
+        match self.iana_media_type().rtp_clock_rate {
+            Some(hz) => hz,
+            None => 1_000,
         }
+    }
+
+    pub const fn rtp_channels(self) -> Option<u8> {
+        self.iana_media_type().rtp_channels
     }
 
     #[inline]
@@ -173,11 +193,11 @@ impl RtpAudioCodec {
 
     #[inline]
     const fn parse_str(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case(RTP_ENCODING_MPEG4_GENERIC)
+        if s.eq_ignore_ascii_case(SUBTYPE_MPEG4_GENERIC)
             || s.eq_ignore_ascii_case(RTP_ENCODING_AAC_ALIAS)
         {
             Some(Self::Mpeg4Generic)
-        } else if s.eq_ignore_ascii_case(RTP_ENCODING_OPUS) {
+        } else if s.eq_ignore_ascii_case(SUBTYPE_OPUS) {
             Some(Self::Opus)
         } else {
             None
@@ -228,11 +248,15 @@ pub enum RtpCodec {
 }
 
 impl RtpCodec {
-    pub const fn as_sdp_name(self) -> &'static str {
+    pub const fn iana_media_type(self) -> &'static MediaTypeInfo {
         match self {
-            Self::Video(v) => v.as_sdp_name(),
-            Self::Audio(a) => a.as_sdp_name(),
+            Self::Video(v) => v.iana_media_type(),
+            Self::Audio(a) => a.iana_media_type(),
         }
+    }
+
+    pub const fn as_sdp_name(self) -> &'static str {
+        self.iana_media_type().subtype
     }
 
     pub const fn default_payload_type(self) -> u8 {
