@@ -1,4 +1,5 @@
-//! Sans-IO DTLS 1.2 server wrapper built on `dimpl` (pure-Rust `rust-crypto` backend).
+//! Pure Sans-I/O DTLS 1.2 endpoint wrapper built on `dimpl` (pure-Rust `rust-crypto` backend)
+//! driven exclusively by caller-supplied monotonic [`Instant`] timestamps.
 
 use std::{sync::Arc, time::Instant};
 
@@ -14,7 +15,7 @@ use crate::{
 /// Result of driving the DTLS state machine on an incoming packet or timeout.
 #[derive(Debug, Default)]
 pub struct DtlsPollResult {
-    /// Outgoing DTLS records to send on the UDP socket.
+    /// Outgoing DTLS records to send on the active peer transport.
     pub outgoing_packets: Vec<Vec<u8>>,
     /// Next retransmission timeout deadline, if any.
     pub next_timeout: Option<Instant>,
@@ -28,70 +29,97 @@ pub struct DtlsPollResult {
     pub closed: bool,
 }
 
-/// Sans-IO DTLS endpoint for a single WebRTC session.
+/// Pure Sans-I/O DTLS endpoint for a single WebRTC session.
 pub struct DtlsSession {
     dtls: Dtls,
     is_server: bool,
     connected: bool,
+    closed: bool,
+    next_timeout: Option<Instant>,
     peer_fingerprint: Option<String>,
     poll_buf: Vec<u8>,
 }
 
 impl DtlsSession {
-    /// Create a DTLS 1.2 server session (`a=setup:passive`).
-    pub fn new_server(cert: DtlsCertificate) -> WebRtcServerResult<Self> {
+    /// Create a DTLS 1.2 server session (`a=setup:passive`) anchored at `now`.
+    pub fn new_server(cert: DtlsCertificate, now: Instant) -> WebRtcServerResult<Self> {
         let config = Arc::new(
             Config::builder()
                 .with_crypto_provider(rust_crypto::default_provider())
                 .build()
                 .map_err(|e| WebRtcServerError::Dtls(format!("dtls config failed: {}", e)))?,
         );
-        let dtls = Dtls::new_12(config, cert, Instant::now());
+        let dtls = Dtls::new_12(config, cert, now);
         Ok(Self {
             dtls,
             is_server: true,
             connected: false,
+            closed: false,
+            next_timeout: None,
             peer_fingerprint: None,
             poll_buf: vec![0u8; 4096],
         })
     }
 
-    /// Create a DTLS 1.2 client session (`a=setup:active`), used when the Offer specifies
-    /// `a=setup:passive` (RFC 8122 §4) as well as for loopback integration testing.
-    pub fn new_client(cert: DtlsCertificate) -> WebRtcServerResult<Self> {
+    /// Create a DTLS 1.2 client session (`a=setup:active`) anchored at `now`, used when the Offer
+    /// specifies `a=setup:passive` (RFC 8122 §4) as well as for loopback integration testing.
+    pub fn new_client(cert: DtlsCertificate, now: Instant) -> WebRtcServerResult<Self> {
         let config = Arc::new(
             Config::builder()
                 .with_crypto_provider(rust_crypto::default_provider())
                 .build()
                 .map_err(|e| WebRtcServerError::Dtls(format!("dtls config failed: {}", e)))?,
         );
-        let mut dtls = Dtls::new_12(config, cert, Instant::now());
+        let mut dtls = Dtls::new_12(config, cert, now);
         dtls.set_active(true);
         Ok(Self {
             dtls,
             is_server: false,
             connected: false,
+            closed: false,
+            next_timeout: Some(now),
             peer_fingerprint: None,
             poll_buf: vec![0u8; 4096],
         })
     }
 
+    #[inline]
     pub fn is_server(&self) -> bool {
         self.is_server
     }
 
+    #[inline]
     pub fn is_connected(&self) -> bool {
         self.connected
     }
 
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[inline]
+    pub fn next_timeout(&self) -> Option<Instant> {
+        if self.closed || self.connected {
+            None
+        } else {
+            self.next_timeout
+        }
+    }
+
+    #[inline]
     pub fn peer_fingerprint(&self) -> Option<&str> {
         self.peer_fingerprint.as_deref()
     }
 
-    /// Feed an incoming DTLS UDP datagram and drain all pending outputs.
-    pub fn handle_packet(&mut self, packet: &[u8]) -> WebRtcServerResult<DtlsPollResult> {
+    /// Feed an incoming DTLS datagram at `now` and drain all pending outputs.
+    pub fn handle_packet(
+        &mut self,
+        now: Instant,
+        packet: &[u8],
+    ) -> WebRtcServerResult<DtlsPollResult> {
         self.dtls
-            .handle_timeout(Instant::now())
+            .handle_timeout(now)
             .map_err(|e| WebRtcServerError::Dtls(format!("dtls timeout update failed: {}", e)))?;
         self.dtls
             .handle_packet(packet)
@@ -99,7 +127,7 @@ impl DtlsSession {
         self.drain_output()
     }
 
-    /// Drive timers/retransmissions and drain pending outputs.
+    /// Drive timers/retransmissions at `now` and drain pending outputs.
     pub fn handle_timeout(&mut self, now: Instant) -> WebRtcServerResult<DtlsPollResult> {
         self.dtls
             .handle_timeout(now)
@@ -118,6 +146,7 @@ impl DtlsSession {
                     self.poll_buf.resize(needed, 0);
                 }
                 Output::Timeout(deadline) => {
+                    self.next_timeout = Some(deadline);
                     result.next_timeout = Some(deadline);
                     break;
                 }
@@ -134,6 +163,8 @@ impl DtlsSession {
                     result.srtp_keys = Some((extract_km(&km), profile));
                 }
                 Output::CloseNotify => {
+                    self.closed = true;
+                    self.next_timeout = None;
                     result.closed = true;
                     break;
                 }
@@ -150,37 +181,38 @@ fn extract_km(km: &KeyingMaterial) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::cert::ServerCertificate;
 
     #[test]
     fn test_dtls12_loopback_handshake_and_srtp_key_export() {
+        let t0 = Instant::now();
         let server_cert = ServerCertificate::generate().unwrap();
         let client_cert = ServerCertificate::generate().unwrap();
 
-        let mut server = DtlsSession::new_server(server_cert.dtls_cert.clone()).unwrap();
-        let mut client = DtlsSession::new_client(client_cert.dtls_cert.clone()).unwrap();
+        let mut server = DtlsSession::new_server(server_cert.dtls_cert.clone(), t0).unwrap();
+        let mut client = DtlsSession::new_client(client_cert.dtls_cert.clone(), t0).unwrap();
 
         let mut server_keys = None;
         let mut client_keys = None;
 
-        // Kick off client flight 1 (ClientHello)
-        let mut to_server = client
-            .handle_timeout(Instant::now())
-            .unwrap()
-            .outgoing_packets;
+        let mut now = t0;
+        let mut to_server = client.handle_timeout(now).unwrap().outgoing_packets;
         let mut to_client = Vec::new();
 
         for _ in 0..16 {
+            now += Duration::from_millis(5);
             for pkt in to_server.drain(..) {
-                let res = server.handle_packet(&pkt).unwrap();
+                let res = server.handle_packet(now, &pkt).unwrap();
                 to_client.extend(res.outgoing_packets);
                 if let Some(k) = res.srtp_keys {
                     server_keys = Some(k);
                 }
             }
             for pkt in to_client.drain(..) {
-                let res = client.handle_packet(&pkt).unwrap();
+                let res = client.handle_packet(now, &pkt).unwrap();
                 to_server.extend(res.outgoing_packets);
                 if let Some(k) = res.srtp_keys {
                     client_keys = Some(k);
@@ -193,6 +225,8 @@ mod tests {
 
         assert!(server.is_connected());
         assert!(client.is_connected());
+        assert!(server.next_timeout().is_none());
+        assert!(client.next_timeout().is_none());
         assert_eq!(
             server.peer_fingerprint(),
             Some(client_cert.sha256_fingerprint.as_str())
@@ -207,5 +241,38 @@ mod tests {
         assert_eq!(sp, cp);
         assert_eq!(sk, ck);
         assert_eq!(sk.len(), sp.keying_material_len());
+    }
+
+    #[test]
+    fn test_dtls12_virtual_clock_retransmission_on_dropped_flight() {
+        let t0 = Instant::now();
+        let client_cert = ServerCertificate::generate().unwrap();
+        let mut client = DtlsSession::new_client(client_cert.dtls_cert, t0).unwrap();
+
+        // Flight 1 (ClientHello) sent and simulated as lost on the network
+        let flight1 = client.handle_timeout(t0).unwrap();
+        assert!(!flight1.outgoing_packets.is_empty());
+        let deadline = client
+            .next_timeout()
+            .expect("client must arm DTLS flight 1 retransmit timer");
+        assert!(deadline > t0);
+
+        // Before deadline: zero retransmission
+        let early = client
+            .handle_timeout(t0 + Duration::from_millis(1))
+            .unwrap();
+        assert!(early.outgoing_packets.is_empty());
+
+        // Advance virtual clock directly to deadline (zero wall-clock sleep!):
+        // ClientHello flight is deterministically retransmitted with incremented DTLS record
+        // sequence_number (RFC 6347 §4.2.4: bytes 5..11 advance 0 -> 1, handshake body 11.. identical)!
+        let retrans = client.handle_timeout(deadline).unwrap();
+        assert_eq!(retrans.outgoing_packets.len(), 1);
+        assert_eq!(flight1.outgoing_packets[0][10], 0);
+        assert_eq!(retrans.outgoing_packets[0][10], 1);
+        assert_eq!(
+            &retrans.outgoing_packets[0][11..],
+            &flight1.outgoing_packets[0][11..]
+        );
     }
 }

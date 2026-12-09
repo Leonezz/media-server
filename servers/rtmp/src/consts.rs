@@ -1,5 +1,6 @@
 pub const FMSVER: &str = "yam_server/rtmp";
 pub const FMS_CAPABILITIES: f64 = 31.0;
+pub const DEFAULT_WINDOW_ACK_SIZE: u32 = 2_500_000;
 
 pub mod response_code {
     pub const NET_CONNECTION_CONNECT_SUCCESS: &str = "NetConnection.Connect.Success";
@@ -10,6 +11,9 @@ pub mod response_code {
     pub const NET_STREAM_PLAY_NOT_FOUND: &str = "NetStream.Play.StreamNotFound";
     pub const NET_STREAM_PLAY_FAILED: &str = "NetStream.Play.Failed";
     pub const NET_STREAM_PUBLISH_REJECTED: &str = "NetStream.Publish.Rejected";
+    pub const NET_STREAM_PAUSE_NOTIFY: &str = "NetStream.Pause.Notify";
+    pub const NET_STREAM_UNPAUSE_NOTIFY: &str = "NetStream.Unpause.Notify";
+    pub const NET_STREAM_SEEK_FAILED: &str = "NetStream.Seek.Failed";
 
     // The NetConnection.call() method was not able to invoke the server-side method or command.
     // level: error

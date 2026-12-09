@@ -266,6 +266,17 @@ pub struct ConnectCommandRequest {
     pub optional_user_arguments: Option<HashMap<String, amf_formats::Value>>,
 }
 
+impl ConnectCommandRequest {
+    pub fn new(command_object: ConnectCommandRequestObject) -> Self {
+        Self {
+            command_name: consts::c2s_command_names::CONNECT.to_owned(),
+            transaction_id: 1,
+            command_object,
+            optional_user_arguments: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ConnectCommandResponse {
     // command_name: String, // "_result" or "_error"
@@ -298,6 +309,16 @@ pub struct CreateStreamCommandRequest {
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
 }
 
+impl CreateStreamCommandRequest {
+    pub fn new(transaction_id: f64) -> Self {
+        Self {
+            command_name: consts::c2s_command_names::CREATE_STREAM.to_owned(),
+            transaction_id,
+            command_object: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CreateStreamCommandResponse {
     // command_name: String, // "_result" or "_error"
@@ -326,12 +347,35 @@ pub struct PlayCommand {
     pub reset: bool,
 }
 
+impl PlayCommand {
+    pub fn new(stream_name: impl Into<String>, start: i64, duration: i64, reset: bool) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::PLAY.to_owned(),
+            _transaction_id: 0,
+            stream_name: stream_name.into(),
+            start,
+            duration,
+            reset,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Play2Command {
     _command_name: String, // "play2"
     _transaction_id: u8,   // 0
     // command_object is null
-    parameters: HashMap<String, amf_formats::Value>,
+    pub parameters: HashMap<String, amf_formats::Value>,
+}
+
+impl Play2Command {
+    pub fn new(parameters: HashMap<String, amf_formats::Value>) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::PLAY2.to_owned(),
+            _transaction_id: 0,
+            parameters,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -339,7 +383,17 @@ pub struct DeleteStreamCommand {
     _command_name: String, // "deleteStream"
     _transaction_id: u8,   // 0
     // command_object is null
-    stream_id: f64,
+    pub stream_id: f64,
+}
+
+impl DeleteStreamCommand {
+    pub fn new(stream_id: f64) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::DELETE_STREAM.to_owned(),
+            _transaction_id: 0,
+            stream_id,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -350,12 +404,32 @@ pub struct ReceiveAudioCommand {
     pub bool_flag: bool,
 }
 
+impl ReceiveAudioCommand {
+    pub fn new(bool_flag: bool) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::RECEIVE_AUDIO.to_owned(),
+            _transaction_id: 0,
+            bool_flag,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ReceiveVideoCommand {
     _command_name: String, // "receiveVideo"
     _transaction_id: u8,   // 0
     // command_object is null
     pub bool_flag: bool,
+}
+
+impl ReceiveVideoCommand {
+    pub fn new(bool_flag: bool) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::RECEIVE_VIDEO.to_owned(),
+            _transaction_id: 0,
+            bool_flag,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -367,12 +441,33 @@ pub struct PublishCommand {
     pub publishing_type: String, // "live", "record", "append"
 }
 
+impl PublishCommand {
+    pub fn new(publishing_name: impl Into<String>, publishing_type: impl Into<String>) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::PUBLISH.to_owned(),
+            _transaction_id: 0,
+            publishing_name: publishing_name.into(),
+            publishing_type: publishing_type.into(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SeekCommand {
     _command_name: String, // "seek"
     _transaction_id: u8,   // 0
     // command_object is null
-    milliseconds: u64,
+    pub milliseconds: u64,
+}
+
+impl SeekCommand {
+    pub fn new(milliseconds: u64) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::SEEK.to_owned(),
+            _transaction_id: 0,
+            milliseconds,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -380,8 +475,19 @@ pub struct PauseCommand {
     _command_name: String, // "pause"
     _transaction_id: u8,   // 0
     // command_object is null
-    pause_flag: bool, // pause or unpause
-    milliseconds: u64,
+    pub pause_flag: bool, // pause or unpause
+    pub milliseconds: u64,
+}
+
+impl PauseCommand {
+    pub fn new(pause_flag: bool, milliseconds: u64) -> Self {
+        Self {
+            _command_name: consts::c2s_command_names::PAUSE.to_owned(),
+            _transaction_id: 0,
+            pause_flag,
+            milliseconds,
+        }
+    }
 }
 
 #[derive(Debug)]

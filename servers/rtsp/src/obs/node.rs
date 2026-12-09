@@ -4,7 +4,7 @@ use std::{
 };
 
 use observability::{Counter, Introspectable, LatencyWindow, StallTracker, StateCell};
-use rtp_session::session::RtpSessionInspectHandle;
+use rtp_session::snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot};
 use rtsp_formats::header::transport::TransportHeader;
 
 use super::models::{
@@ -20,7 +20,8 @@ pub struct RtspTrackObs {
     pub payload_type: u8,
     pub is_record: bool,
     pub transport: StateCell<RtspTrackTransportSnapshot>,
-    pub rtp_handle: RtpSessionInspectHandle,
+    pub inbound_rtp: StateCell<RtpInboundTrackSnapshot>,
+    pub outbound_rtp: StateCell<RtpOutboundTrackSnapshot>,
     pub inband_config_updates: Counter,
     pub pipeline_latency: LatencyWindow,
     pub delivery_stall: StallTracker,
@@ -43,7 +44,6 @@ impl RtspTrackObs {
         payload_type: u8,
         is_record: bool,
         transport: &TransportHeader,
-        rtp_handle: RtpSessionInspectHandle,
     ) -> Self {
         Self {
             node_key: StateCell::new(),
@@ -55,7 +55,8 @@ impl RtspTrackObs {
             transport: StateCell::with_initial(RtspTrackTransportSnapshot::from_transport_header(
                 transport,
             )),
-            rtp_handle,
+            inbound_rtp: StateCell::new(),
+            outbound_rtp: StateCell::new(),
             inband_config_updates: Counter::new(),
             pipeline_latency: LatencyWindow::new(),
             delivery_stall: StallTracker::new(),
@@ -68,10 +69,25 @@ impl RtspTrackObs {
     }
 
     #[inline]
-    pub fn on_egress_frame_sent(&self, ingested_at: Option<Instant>, is_coded_video: bool) {
+    pub fn set_inbound_snapshot(&self, snapshot: RtpInboundTrackSnapshot) {
+        self.inbound_rtp.set(snapshot);
+    }
+
+    #[inline]
+    pub fn set_outbound_snapshot(&self, snapshot: RtpOutboundTrackSnapshot) {
+        self.outbound_rtp.set(snapshot);
+    }
+
+    #[inline]
+    pub fn on_egress_frame_sent(
+        &self,
+        now: Instant,
+        ingested_at: Option<Instant>,
+        is_coded_video: bool,
+    ) {
         if let Some(t0) = ingested_at {
             self.pipeline_latency
-                .record(Instant::now().saturating_duration_since(t0));
+                .record(now.saturating_duration_since(t0));
         }
         if is_coded_video {
             self.delivery_stall.beat(250);
@@ -110,12 +126,12 @@ impl RtspTrackObs {
             });
         let media = if self.is_record {
             RtspTrackDirectionSnapshot::Record {
-                rtp: self.rtp_handle.inspect_inbound(now),
+                rtp: self.inbound_rtp.get_cloned(),
                 inband_config_updates: self.inband_config_updates.get(),
             }
         } else {
             RtspTrackDirectionSnapshot::Play {
-                rtp: self.rtp_handle.inspect_outbound(now),
+                rtp: self.outbound_rtp.get_cloned(),
                 pipeline_latency: self.pipeline_latency.snapshot(),
                 delivery_stall: self.delivery_stall.snapshot(now),
             }

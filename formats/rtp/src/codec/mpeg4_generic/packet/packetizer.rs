@@ -62,6 +62,14 @@ impl RtpMpeg4GenericPacketPacketizer {
         self
     }
 
+    pub fn with_payload_type_and_clockrate(mut self, payload_type: u8, clock_rate: u64) -> Self {
+        self.rtp_header.payload_type = payload_type;
+        if clock_rate > 0 {
+            self.rtp_clockrate = clock_rate;
+        }
+        self
+    }
+
     fn packetize_fragmentated(
         &mut self,
         au_index: &mut u64,

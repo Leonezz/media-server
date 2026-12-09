@@ -30,7 +30,7 @@ impl WireDecode for C1S1Packet {
         let buf = reader.read_array::<1528>()?;
         Ok(C1S1Packet {
             timestamp: time::Duration::from_millis(time as u64),
-            _zeros: zero,
+            zeros: zero,
             random_bytes: buf,
         })
     }

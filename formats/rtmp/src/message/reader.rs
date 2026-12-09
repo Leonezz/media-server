@@ -42,11 +42,14 @@ impl WireDecodeWith<(amf_formats::Version, bool, &ChunkMessageCommonHeader)>
                         version,
                     )?)
                 } else {
-                    todo!()
+                    RtmpUserMessageBody::S2Command(commands::RtmpS2CCommands::decode_with(
+                        &mut payload_reader,
+                        version,
+                    )?)
                 }
             }
             RtmpMessageType::AMF0SharedObject | RtmpMessageType::AMF3SharedObject => {
-                todo!("no spec on this")
+                RtmpUserMessageBody::SharedObject()
             }
         };
 

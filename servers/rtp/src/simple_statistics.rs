@@ -80,7 +80,7 @@ impl RtcpObserver for RtpSessionSimpleStatistics {
     fn on_rtcp_compound_packet_received(
         &mut self,
         packet: &rtp_formats::rtcp::compound_packet::RtcpCompoundPacket,
-        _timestamp: std::time::SystemTime,
+        _now: std::time::Instant,
     ) {
         self.total_rtcp_compound_packets_received += 1;
         self.total_rtcp_packets_received += packet.packets().len() as u64;
@@ -93,7 +93,7 @@ impl RtcpObserver for RtpSessionSimpleStatistics {
     fn on_rtcp_compound_packet_sent(
         &mut self,
         packet: &rtp_formats::rtcp::compound_packet::RtcpCompoundPacket,
-        _timestamp: std::time::SystemTime,
+        _now: std::time::Instant,
     ) {
         self.total_rtcp_compound_packets_sent += 1;
         self.total_rtcp_packets_sent += packet.packets().len() as u64;
@@ -108,7 +108,7 @@ impl RtpObserver for RtpSessionSimpleStatistics {
     fn on_rtp_packet_received(
         &mut self,
         packet: &rtp_formats::packet::RtpTrivialPacket,
-        _timestamp: std::time::SystemTime,
+        _now: std::time::Instant,
     ) {
         self.total_rtp_packets_received += 1;
         self.total_rtp_bytes_received += packet.encoded_len() as u64;
@@ -117,7 +117,7 @@ impl RtpObserver for RtpSessionSimpleStatistics {
     fn on_rtp_packet_sent(
         &mut self,
         packet: &rtp_formats::packet::RtpTrivialPacket,
-        _timestamp: std::time::SystemTime,
+        _now: std::time::Instant,
     ) {
         self.total_rtp_packets_sent += 1;
         self.total_rtp_bytes_sent += packet.encoded_len() as u64;

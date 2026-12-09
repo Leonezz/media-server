@@ -1,6 +1,6 @@
 [package]
 name = "rtp-session"
-description = "server and session for rtp/rtcp send and receive"
+description = "Sans-I/O RTP/RTCP track and multiplexed session state machines"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,15 +12,13 @@ crate-type = ["lib"]
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["full"] }
-futures = { workspace = true }
 tracing = { workspace = true }
-num = { workspace = true }
-uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
+iana-formats = { workspace = true }
 observability = { workspace = true }
 rtp-formats = { workspace = true }
-unified-io = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+tokio-util = { workspace = true }

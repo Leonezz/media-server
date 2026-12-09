@@ -1,6 +1,6 @@
 [package]
 name = "iana-formats"
-description = "const definitions registered in IANA"
+description = "Normative definitions registered in IANA (address families, protocol numbers, media types, RTP parameters)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,4 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+thiserror = { workspace = true }

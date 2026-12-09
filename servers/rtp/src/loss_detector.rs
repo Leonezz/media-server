@@ -206,6 +206,11 @@ impl SequencerGapWatchdog {
         }
     }
 
+    #[inline]
+    pub fn next_timeout(&self) -> Option<Instant> {
+        self.watching.map(|(_, since)| since + self.max_wait)
+    }
+
     pub fn observe_and_poll(
         &mut self,
         now: Instant,

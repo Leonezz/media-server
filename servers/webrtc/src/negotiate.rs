@@ -4,8 +4,12 @@
 use std::net::IpAddr;
 
 use codec_common::video::VideoCodecCommon;
+use iana_formats::media_types::SUBTYPE_RTX;
 use rand::Rng;
-use rtp_formats::codec::rtx::RtxFmtp;
+use rtp_formats::{
+    codec::rtx::RtxFmtp,
+    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec},
+};
 use sdp_formats::{
     attributes::{
         SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension,
@@ -69,13 +73,13 @@ pub struct NegotiatedSimulcastLayer {
 }
 
 #[derive(Debug, Clone)]
-pub struct NegotiatedTrack {
+pub struct NegotiatedTrack<C = RtpCodec> {
     pub mid: String,
     pub payload_type: u8,
     pub clock_rate: u32,
     pub ssrc: u32,
     pub remote_ssrc: Option<u32>,
-    pub codec_name: String,
+    pub codec: C,
     pub fmtp: Option<String>,
     pub rtx: Option<NegotiatedRtx>,
     /// RFC 8830 `a=msid` bindings on this track (inbound remote `msid`s on WHIP, outbound local `msid`s on WHEP).
@@ -88,7 +92,7 @@ pub struct NegotiatedTrack {
     pub simulcast_layers: Vec<NegotiatedSimulcastLayer>,
 }
 
-impl NegotiatedTrack {
+impl<C> NegotiatedTrack<C> {
     /// Compact display string of all negotiated `a=msid` bindings on this track (e.g. `"s1 v0, s2 v0"`).
     pub fn msid_summary(&self) -> Option<String> {
         if self.msids.is_empty() {
@@ -96,6 +100,23 @@ impl NegotiatedTrack {
         }
         let parts: Vec<String> = self.msids.iter().map(Msid::to_value_string).collect();
         Some(parts.join(", "))
+    }
+
+    pub fn map_codec<U>(self, f: impl FnOnce(C) -> U) -> NegotiatedTrack<U> {
+        NegotiatedTrack {
+            mid: self.mid,
+            payload_type: self.payload_type,
+            clock_rate: self.clock_rate,
+            ssrc: self.ssrc,
+            remote_ssrc: self.remote_ssrc,
+            codec: f(self.codec),
+            fmtp: self.fmtp,
+            rtx: self.rtx,
+            msids: self.msids,
+            rids: self.rids,
+            simulcast: self.simulcast,
+            simulcast_layers: self.simulcast_layers,
+        }
     }
 }
 
@@ -143,8 +164,8 @@ pub struct NegotiatedSession {
     pub extmap: NegotiatedExtMap,
     pub transport_cc: bool,
     pub msid_semantic: MsidSemantic,
-    pub video: Option<NegotiatedTrack>,
-    pub audio: Option<NegotiatedTrack>,
+    pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
+    pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
     pub answer_sdp: String,
 }
 
@@ -215,8 +236,8 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
 
     let mut answer_media_sections = Vec::with_capacity(offer.media_description.len());
     let mut bundle_mids = Vec::new();
-    let mut negotiated_video: Option<NegotiatedTrack> = None;
-    let mut negotiated_audio: Option<NegotiatedTrack> = None;
+    let mut negotiated_video: Option<NegotiatedTrack<RtpVideoCodec>> = None;
+    let mut negotiated_audio: Option<NegotiatedTrack<RtpAudioCodec>> = None;
     let mut session_extmap = NegotiatedExtMap::default();
     let mut transport_cc_enabled = false;
 
@@ -234,18 +255,18 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                 let preferred = (params.role == SessionRole::WhepPlay)
                     .then_some(params.whep_msid.preferred_video_codec)
                     .flatten();
-                match_video_codec(m, preferred).map(|(pt, codec_name, fmtp)| {
+                match_video_codec(m, preferred).map(|(pt, codec, fmtp)| {
                     let ssrc: u32 = rng.random_range(100_000..u32::MAX - 2);
                     let rtx_ssrc = ssrc.wrapping_add(1);
                     let (remote_ssrc, remote_rtx_ssrc) = extract_media_ssrcs(m);
-                    let rtx = match_rtx_for_pt(m, pt, 90_000).map(|(rtx_pt, rtx_time_ms)| {
-                        NegotiatedRtx {
+                    let rtx = match_rtx_for_pt(m, pt, u64::from(codec.clock_rate())).map(
+                        |(rtx_pt, rtx_time_ms)| NegotiatedRtx {
                             payload_type: rtx_pt,
                             ssrc: rtx_ssrc,
                             remote_ssrc: remote_rtx_ssrc,
                             rtx_time_ms,
-                        }
-                    });
+                        },
+                    );
                     let msids = match params.role {
                         SessionRole::WhipPublish => extract_media_msids(m, remote_ssrc),
                         SessionRole::WhepPlay => resolve_outbound_msids(
@@ -264,10 +285,10 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                     let track = NegotiatedTrack {
                         mid: mid.clone(),
                         payload_type: pt,
-                        clock_rate: 90_000,
+                        clock_rate: codec.clock_rate(),
                         ssrc,
                         remote_ssrc,
-                        codec_name,
+                        codec,
                         fmtp,
                         rtx,
                         msids,
@@ -276,7 +297,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                         simulcast_layers,
                     };
                     negotiated_video = Some(track.clone());
-                    track
+                    track.map_codec(RtpCodec::Video)
                 })
             }
             SDPMediaType::Audio if params.has_audio && negotiated_audio.is_none() => match_opus(m)
@@ -295,10 +316,10 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                     let track = NegotiatedTrack {
                         mid: mid.clone(),
                         payload_type: pt,
-                        clock_rate: 48_000,
+                        clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
                         ssrc,
                         remote_ssrc,
-                        codec_name: "opus".to_string(),
+                        codec: RtpAudioCodec::Opus,
                         fmtp,
                         rtx: None,
                         msids,
@@ -307,7 +328,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                         simulcast_layers: Vec::new(),
                     };
                     negotiated_audio = Some(track.clone());
-                    track
+                    track.map_codec(RtpCodec::Audio)
                 }),
             _ => None,
         };
@@ -338,7 +359,6 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
                 transport_cc_enabled = true;
             }
             let answer_m = build_accepted_media(
-                media_type.clone(),
                 &track,
                 params.role,
                 dtls_setup,
@@ -484,36 +504,28 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
             &cname,
             &format!("video-{}", mid),
         );
-        let (payload_type, rtx_pt, codec_name, fmtp) = match params.whep_msid.preferred_video_codec
-        {
-            Some(VideoCodecCommon::HEVC) => (104, 105, "H265".to_owned(), None),
-            Some(VideoCodecCommon::AV1) => (
-                106,
-                107,
-                "AV1".to_owned(),
-                Some("level-idx=8;profile=0;tier=0".to_owned()),
+        let codec = params
+            .whep_msid
+            .preferred_video_codec
+            .and_then(|c| RtpVideoCodec::try_from(c).ok())
+            .unwrap_or(RtpVideoCodec::H264);
+        let fmtp = match codec {
+            RtpVideoCodec::H264 => Some(
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
             ),
-            Some(VideoCodecCommon::VP8) => (98, 99, "VP8".to_owned(), None),
-            Some(VideoCodecCommon::VP9) => {
-                (100, 101, "VP9".to_owned(), Some("profile-id=0".to_owned()))
-            }
-            _ => (
-                96,
-                97,
-                "H264".to_owned(),
-                Some(
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                        .to_owned(),
-                ),
-            ),
+            RtpVideoCodec::H265 | RtpVideoCodec::Vp8 => None,
+            RtpVideoCodec::Vp9 => Some("profile-id=0".to_owned()),
+            RtpVideoCodec::Av1 => Some("level-idx=8;profile=0;tier=0".to_owned()),
         };
+        let payload_type = codec.default_payload_type();
+        let rtx_pt = codec.default_rtx_payload_type();
         let track = NegotiatedTrack {
             mid,
             payload_type,
-            clock_rate: 90_000,
+            clock_rate: codec.clock_rate(),
             ssrc,
             remote_ssrc: None,
-            codec_name,
+            codec,
             fmtp,
             rtx: Some(NegotiatedRtx {
                 payload_type: rtx_pt,
@@ -527,7 +539,6 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
             simulcast_layers: Vec::new(),
         };
         media_sections.push(build_accepted_media(
-            SDPMediaType::Video,
             &track,
             SessionRole::WhepPlay,
             SetupRole::Actpass,
@@ -556,11 +567,11 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
         );
         let track = NegotiatedTrack {
             mid,
-            payload_type: 111,
-            clock_rate: 48_000,
+            payload_type: RtpAudioCodec::Opus.default_payload_type(),
+            clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
             ssrc: rng.random_range(100_000..u32::MAX),
             remote_ssrc: None,
-            codec_name: "opus".to_owned(),
+            codec: RtpAudioCodec::Opus,
             fmtp: Some("minptime=10;useinbandfec=1".to_owned()),
             rtx: None,
             msids,
@@ -569,7 +580,6 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
             simulcast_layers: Vec::new(),
         };
         media_sections.push(build_accepted_media(
-            SDPMediaType::Audio,
             &track,
             SessionRole::WhepPlay,
             SetupRole::Actpass,
@@ -837,7 +847,7 @@ fn find_fmtp_for_pt(media: &SDPMediaDescription, pt: u8) -> Option<String> {
 fn match_vp8(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && rtpmap.encoding_name.eq_ignore_ascii_case("VP8")
+            && RtpVideoCodec::Vp8.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 90_000
         {
             return Some((
@@ -853,7 +863,7 @@ fn match_vp9(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     let mut vp9_pts: Vec<(u8, Option<String>)> = Vec::new();
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && rtpmap.encoding_name.eq_ignore_ascii_case("VP9")
+            && RtpVideoCodec::Vp9.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 90_000
         {
             vp9_pts.push((
@@ -876,8 +886,7 @@ fn match_vp9(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
 fn match_hevc(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && (rtpmap.encoding_name.eq_ignore_ascii_case("H265")
-                || rtpmap.encoding_name.eq_ignore_ascii_case("HEVC"))
+            && RtpVideoCodec::H265.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 90_000
         {
             return Some((
@@ -892,7 +901,7 @@ fn match_hevc(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
 fn match_av1(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && rtpmap.encoding_name.eq_ignore_ascii_case("AV1")
+            && RtpVideoCodec::Av1.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 90_000
         {
             return Some((
@@ -907,42 +916,33 @@ fn match_av1(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
 fn match_video_codec(
     media: &SDPMediaDescription,
     preferred: Option<VideoCodecCommon>,
-) -> Option<(u8, String, Option<String>)> {
+) -> Option<(u8, RtpVideoCodec, Option<String>)> {
     if let Some(pref) = preferred {
-        return match pref {
-            VideoCodecCommon::AVC => {
-                match_h264(media).map(|(pt, fmtp)| (pt, "H264".to_owned(), fmtp))
-            }
-            VideoCodecCommon::HEVC => {
-                match_hevc(media).map(|(pt, fmtp)| (pt, "H265".to_owned(), fmtp))
-            }
-            VideoCodecCommon::AV1 => {
-                match_av1(media).map(|(pt, fmtp)| (pt, "AV1".to_owned(), fmtp))
-            }
-            VideoCodecCommon::VP9 => {
-                match_vp9(media).map(|(pt, fmtp)| (pt, "VP9".to_owned(), fmtp))
-            }
-            VideoCodecCommon::VP8 => {
-                match_vp8(media).map(|(pt, fmtp)| (pt, "VP8".to_owned(), fmtp))
-            }
-            _ => None,
-        };
+        let codec = RtpVideoCodec::try_from(pref).ok()?;
+        return match codec {
+            RtpVideoCodec::H264 => match_h264(media),
+            RtpVideoCodec::H265 => match_hevc(media),
+            RtpVideoCodec::Av1 => match_av1(media),
+            RtpVideoCodec::Vp9 => match_vp9(media),
+            RtpVideoCodec::Vp8 => match_vp8(media),
+        }
+        .map(|(pt, fmtp)| (pt, codec, fmtp));
     }
 
     // Default server codec preference: H.264 -> H.265 -> AV1 -> VP9 -> VP8.
     match_h264(media)
-        .map(|(pt, fmtp)| (pt, "H264".to_owned(), fmtp))
-        .or_else(|| match_hevc(media).map(|(pt, fmtp)| (pt, "H265".to_owned(), fmtp)))
-        .or_else(|| match_av1(media).map(|(pt, fmtp)| (pt, "AV1".to_owned(), fmtp)))
-        .or_else(|| match_vp9(media).map(|(pt, fmtp)| (pt, "VP9".to_owned(), fmtp)))
-        .or_else(|| match_vp8(media).map(|(pt, fmtp)| (pt, "VP8".to_owned(), fmtp)))
+        .map(|(pt, fmtp)| (pt, RtpVideoCodec::H264, fmtp))
+        .or_else(|| match_hevc(media).map(|(pt, fmtp)| (pt, RtpVideoCodec::H265, fmtp)))
+        .or_else(|| match_av1(media).map(|(pt, fmtp)| (pt, RtpVideoCodec::Av1, fmtp)))
+        .or_else(|| match_vp9(media).map(|(pt, fmtp)| (pt, RtpVideoCodec::Vp9, fmtp)))
+        .or_else(|| match_vp8(media).map(|(pt, fmtp)| (pt, RtpVideoCodec::Vp8, fmtp)))
 }
 
 fn match_h264(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     let mut h264_pts: Vec<(u8, Option<String>)> = Vec::new();
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && rtpmap.encoding_name.eq_ignore_ascii_case("H264")
+            && RtpVideoCodec::H264.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 90_000
         {
             let fmtp = media.attributes.iter().find_map(|a| {
@@ -979,7 +979,7 @@ fn match_h264(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
 fn match_opus(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && rtpmap.encoding_name.eq_ignore_ascii_case("opus")
+            && RtpAudioCodec::Opus.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 48_000
         {
             let fmtp = media.attributes.iter().find_map(|a| {
@@ -1006,7 +1006,7 @@ fn match_rtx_for_pt(
 ) -> Option<(u8, Option<u32>)> {
     for attr in &media.attributes {
         if let SDPAttribute::RtpMap(rtpmap) = attr
-            && rtpmap.encoding_name.eq_ignore_ascii_case("rtx")
+            && rtpmap.encoding_name.eq_ignore_ascii_case(SUBTYPE_RTX)
             && rtpmap.clock_rate == clock_rate
         {
             let matched_fmtp = media.attributes.iter().find_map(|a| {
@@ -1092,8 +1092,8 @@ fn resolve_outbound_msids(
 }
 
 fn collect_tracks_msid_semantic(
-    video: Option<&NegotiatedTrack>,
-    audio: Option<&NegotiatedTrack>,
+    video: Option<&NegotiatedTrack<RtpVideoCodec>>,
+    audio: Option<&NegotiatedTrack<RtpAudioCodec>>,
 ) -> MsidSemantic {
     let iter = video
         .into_iter()
@@ -1196,9 +1196,8 @@ fn extract_media_ssrcs(media: &SDPMediaDescription) -> (Option<u32>, Option<u32>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_accepted_media(
-    media_type: SDPMediaType,
-    track: &NegotiatedTrack,
+fn build_accepted_media<C: Into<RtpCodec> + Copy>(
+    track: &NegotiatedTrack<C>,
     role: SessionRole,
     dtls_setup: SetupRole,
     extmap: &NegotiatedExtMap,
@@ -1211,6 +1210,11 @@ fn build_accepted_media(
     emit_end_of_candidates: bool,
     cname: &str,
 ) -> SDPMediaDescription {
+    let codec: RtpCodec = track.codec.into();
+    let media_type = match codec {
+        RtpCodec::Video(_) => SDPMediaType::Video,
+        RtpCodec::Audio(_) => SDPMediaType::Audio,
+    };
     let mut attrs = vec![
         Mid(track.mid.clone()).into_attr(),
         RtcpMux.into_attr(),
@@ -1249,76 +1253,80 @@ fn build_accepted_media(
         SessionRole::WhepPlay => attrs.push(SDPAttribute::MediaDirection(MediaDirection::SendOnly)),
     }
 
-    if matches!(media_type, SDPMediaType::Video) {
-        attrs.push(SDPAttribute::RtpMap(RtpMap {
-            payload_type: track.payload_type,
-            encoding_name: track.codec_name.clone(),
-            clock_rate: u64::from(track.clock_rate),
-            encoding_params: None,
-        }));
-        let fmtp_params = if track.codec_name.eq_ignore_ascii_case("H264") {
-            Some(track.fmtp.clone().unwrap_or_else(|| {
-                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_string()
-            }))
-        } else {
-            track.fmtp.clone().filter(|s| !s.trim().is_empty())
-        };
-        if let Some(params) = fmtp_params {
-            attrs.push(SDPAttribute::Fmtp(FormatParameters {
-                fmt: track.payload_type,
-                params,
-            }));
-        }
-        attrs.push(RtcpFb::nack(track.payload_type).into_attr());
-        attrs.push(RtcpFb::nack_pli(track.payload_type).into_attr());
-        attrs.push(RtcpFb::ccm_fir(track.payload_type).into_attr());
-        attrs.push(RtcpFb::goog_remb(track.payload_type).into_attr());
-        if enable_transport_cc {
-            attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
-        }
-        if let Some(rtx) = track.rtx {
+    match codec {
+        RtpCodec::Video(video_codec) => {
             attrs.push(SDPAttribute::RtpMap(RtpMap {
-                payload_type: rtx.payload_type,
-                encoding_name: "rtx".to_string(),
-                clock_rate: track.clock_rate as u64,
+                payload_type: track.payload_type,
+                encoding_name: video_codec.as_sdp_name().to_owned(),
+                clock_rate: u64::from(track.clock_rate),
                 encoding_params: None,
             }));
-            let mut rtx_fmtp = RtxFmtp::new(track.payload_type);
-            if let Some(ms) = rtx.rtx_time_ms {
-                rtx_fmtp = rtx_fmtp.with_rtx_time(ms);
+            let fmtp_params = if video_codec == RtpVideoCodec::H264 {
+                Some(track.fmtp.clone().unwrap_or_else(|| {
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_string()
+                }))
+            } else {
+                track.fmtp.clone().filter(|s| !s.trim().is_empty())
+            };
+            if let Some(params) = fmtp_params {
+                attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                    fmt: track.payload_type,
+                    params,
+                }));
             }
-            attrs.push(SDPAttribute::Fmtp(FormatParameters {
-                fmt: rtx.payload_type,
-                params: rtx_fmtp.to_string(),
+            attrs.push(RtcpFb::nack(track.payload_type).into_attr());
+            attrs.push(RtcpFb::nack_pli(track.payload_type).into_attr());
+            attrs.push(RtcpFb::ccm_fir(track.payload_type).into_attr());
+            attrs.push(RtcpFb::goog_remb(track.payload_type).into_attr());
+            if enable_transport_cc {
+                attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
+            }
+            if let Some(rtx) = track.rtx {
+                attrs.push(SDPAttribute::RtpMap(RtpMap {
+                    payload_type: rtx.payload_type,
+                    encoding_name: SUBTYPE_RTX.to_owned(),
+                    clock_rate: u64::from(track.clock_rate),
+                    encoding_params: None,
+                }));
+                let mut rtx_fmtp = RtxFmtp::new(track.payload_type);
+                if let Some(ms) = rtx.rtx_time_ms {
+                    rtx_fmtp = rtx_fmtp.with_rtx_time(ms);
+                }
+                attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                    fmt: rtx.payload_type,
+                    params: rtx_fmtp.to_string(),
+                }));
+            }
+            if role == SessionRole::WhipPublish {
+                for rid in &track.rids {
+                    // Strip payload-type restrictions from flipped Answer `a=rid:<id> recv` if needed,
+                    // or flip directly while preserving valid restriction parameters.
+                    attrs.push(Rid::recv(&rid.id).into_attr());
+                }
+                if let Some(ref sc) = track.simulcast {
+                    attrs.push(sc.flipped().into_attr());
+                }
+            }
+        }
+        RtpCodec::Audio(audio_codec) => {
+            attrs.push(SDPAttribute::RtpMap(RtpMap {
+                payload_type: track.payload_type,
+                encoding_name: audio_codec.as_sdp_name().to_owned(),
+                clock_rate: u64::from(track.clock_rate),
+                encoding_params: audio_codec.rtp_channels().map(u64::from),
             }));
-        }
-        if role == SessionRole::WhipPublish {
-            for rid in &track.rids {
-                // Strip payload-type restrictions from flipped Answer `a=rid:<id> recv` if needed,
-                // or flip directly while preserving valid restriction parameters.
-                attrs.push(Rid::recv(&rid.id).into_attr());
+            let fmtp_params = track
+                .fmtp
+                .clone()
+                .unwrap_or_else(|| "minptime=10;useinbandfec=1".to_string());
+            attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                fmt: track.payload_type,
+                params: fmtp_params,
+            }));
+            if enable_transport_cc {
+                attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
             }
-            if let Some(ref sc) = track.simulcast {
-                attrs.push(sc.flipped().into_attr());
-            }
-        }
-    } else {
-        attrs.push(SDPAttribute::RtpMap(RtpMap {
-            payload_type: track.payload_type,
-            encoding_name: "opus".to_string(),
-            clock_rate: 48_000,
-            encoding_params: Some(2),
-        }));
-        let fmtp_params = track
-            .fmtp
-            .clone()
-            .unwrap_or_else(|| "minptime=10;useinbandfec=1".to_string());
-        attrs.push(SDPAttribute::Fmtp(FormatParameters {
-            fmt: track.payload_type,
-            params: fmtp_params,
-        }));
-        if enable_transport_cc {
-            attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
         }
     }
 
@@ -1858,7 +1866,7 @@ a=fmtp:99 apt=98\r\n";
         .unwrap();
 
         let v = whip.video.as_ref().unwrap();
-        assert_eq!(v.codec_name, "VP8");
+        assert_eq!(v.codec, RtpVideoCodec::Vp8);
         assert_eq!(v.payload_type, 98);
         assert_eq!(v.rtx.map(|r| r.payload_type), Some(99));
         assert!(whip.answer_sdp.contains("a=rtpmap:98 VP8/90000\r\n"));
@@ -1880,7 +1888,7 @@ a=fmtp:99 apt=98\r\n";
             },
         })
         .unwrap();
-        assert_eq!(whep_offer.video.as_ref().unwrap().codec_name, "VP8");
+        assert_eq!(whep_offer.video.as_ref().unwrap().codec, RtpVideoCodec::Vp8);
         assert!(whep_offer.answer_sdp.contains("a=rtpmap:98 VP8/90000\r\n"));
 
         let whep_vp9 = generate_whep_offer(WhepOfferParams {
@@ -1899,7 +1907,7 @@ a=fmtp:99 apt=98\r\n";
             },
         })
         .unwrap();
-        assert_eq!(whep_vp9.video.as_ref().unwrap().codec_name, "VP9");
+        assert_eq!(whep_vp9.video.as_ref().unwrap().codec, RtpVideoCodec::Vp9);
         assert!(whep_vp9.answer_sdp.contains("a=rtpmap:100 VP9/90000\r\n"));
         assert!(whep_vp9.answer_sdp.contains("a=fmtp:100 profile-id=0\r\n"));
 
@@ -1919,7 +1927,7 @@ a=fmtp:99 apt=98\r\n";
             },
         })
         .unwrap();
-        assert_eq!(whep_hevc.video.as_ref().unwrap().codec_name, "H265");
+        assert_eq!(whep_hevc.video.as_ref().unwrap().codec, RtpVideoCodec::H265);
         assert!(whep_hevc.answer_sdp.contains("a=rtpmap:104 H265/90000\r\n"));
 
         let whep_av1 = generate_whep_offer(WhepOfferParams {
@@ -1938,7 +1946,7 @@ a=fmtp:99 apt=98\r\n";
             },
         })
         .unwrap();
-        assert_eq!(whep_av1.video.as_ref().unwrap().codec_name, "AV1");
+        assert_eq!(whep_av1.video.as_ref().unwrap().codec, RtpVideoCodec::Av1);
         assert!(whep_av1.answer_sdp.contains("a=rtpmap:106 AV1/90000\r\n"));
         assert!(
             whep_av1

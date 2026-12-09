@@ -148,6 +148,21 @@ impl RtpTrivialSequencer {
         }
     }
 
+    /// Create a pass-through sequencer for depacketizers seated behind an outer reorder buffer
+    /// (suppresses duplicates `seq < expected_seq` while immediately advancing across upstream-skipped gaps).
+    pub fn new_passthru() -> Self {
+        Self {
+            capacity: 64,
+            initial_buffer_packets: 0,
+            gap_hold_limit: 1,
+            initialized: false,
+            initial_buffering: false,
+            expected_seq: 0,
+            pending: BTreeMap::new(),
+            overflow_ready: VecDeque::new(),
+        }
+    }
+
     pub fn timestamp_minmax(&self) -> Option<(u32, u32)> {
         let mut iter = self.pending.values().filter_map(|slot| match slot {
             SequencerSlot::Packet(pkt) => Some(pkt.header.timestamp),

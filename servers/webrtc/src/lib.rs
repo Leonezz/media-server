@@ -4,6 +4,7 @@ pub mod cert;
 pub mod config;
 pub mod demux;
 pub mod dtls;
+pub mod engine;
 pub mod errors;
 pub mod ice;
 pub mod negotiate;

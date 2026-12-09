@@ -1,6 +1,8 @@
 use std::{io, string};
 
 use thiserror::Error;
+
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
@@ -84,6 +86,12 @@ pub enum RtpError {
     Av1PacketizationFailed(String),
     #[error("invalid av1 sdp fmtp parameters: {0}")]
     Av1FmtpError(String),
+    #[error("unsupported rtp encoding name: {0}")]
+    UnsupportedEncodingName(String),
+    #[error("unsupported video codec for rtp: {0:?}")]
+    UnsupportedVideoCodec(VideoCodecCommon),
+    #[error("unsupported audio codec for rtp: {0:?}")]
+    UnsupportedAudioCodec(AudioCodecCommon),
 }
 
 pub type RtpResult<T> = Result<T, RtpError>;

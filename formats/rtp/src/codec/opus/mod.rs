@@ -147,6 +147,12 @@ impl RtpOpusSequencer {
             inner: RtpTrivialSequencer::new(capacity, initial_buffer_packets),
         }
     }
+
+    pub fn new_passthru() -> Self {
+        Self {
+            inner: RtpTrivialSequencer::new_passthru(),
+        }
+    }
 }
 
 impl RtpBufferedSequencer for RtpOpusSequencer {

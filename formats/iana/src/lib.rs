@@ -1,5 +1,8 @@
 pub mod address_family;
+pub mod errors;
+pub mod media_types;
 pub mod protocol_numbers;
+pub mod rtp_parameters;
 
 #[macro_export]
 macro_rules! rfc_url {

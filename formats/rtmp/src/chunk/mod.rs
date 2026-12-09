@@ -95,7 +95,7 @@ pub struct ChunkMessageHeaderType0 {
 /// |     message length (cont)     |message type id|
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///                 Chunk Message Header - Type 1
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChunkMessageHeaderType1 {
     timestamp_delta: u32, // 3 bytes
     message_length: u32,  // 3 bytes
@@ -109,17 +109,17 @@ pub struct ChunkMessageHeaderType1 {
 /// |                timestamp delta                |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///         Chunk Message Header - Type 2
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChunkMessageHeaderType2 {
     timestamp_delta: u32, // 3 bytes
 }
 
 // @see: 5.3.1.2.4. Type 3 - for one message split into multiple chunks
 /// there are no message header for this type
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChunkMessageHeaderType3 {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ChunkMessageHeader {
     Type0(ChunkMessageHeaderType0),
     Type1(ChunkMessageHeaderType1),
@@ -139,13 +139,7 @@ impl ChunkMessageHeader {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct RuntimeStat {
-    pub read_time_ns: u128,
-    pub process_time_ns: u128,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChunkMessageCommonHeader {
     pub basic_header: ChunkBasicHeader,
     pub timestamp: u32,
@@ -153,8 +147,6 @@ pub struct ChunkMessageCommonHeader {
     pub message_type_id: u8,
     pub message_stream_id: u32,
     pub extended_timestamp_enabled: bool,
-
-    pub runtime_stat: RuntimeStat,
 }
 
 // @see: 5.3.1. Chunk Format

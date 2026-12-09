@@ -2,7 +2,12 @@
 
 use std::{fmt, str::FromStr};
 
+use iana_formats::media_types::MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
+
 use crate::sdp_extension::rfc8445::Candidate;
+
+/// IANA MIME type for Trickle ICE SDP fragments (`application/trickle-ice-sdpfrag`, RFC 8840 §9).
+pub const TRICKLE_ICE_SDPFRAG_MIME: &str = MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrickleIceSdpFrag {

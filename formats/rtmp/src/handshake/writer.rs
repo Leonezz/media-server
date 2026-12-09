@@ -20,7 +20,7 @@ impl WireEncode for C1S1Packet {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.write_u32_be(self.timestamp.as_millis() as u32);
-        writer.write_u32_be(0);
+        writer.write_u32_be(self.zeros);
         writer.write_slice(&self.random_bytes);
         Ok(())
     }

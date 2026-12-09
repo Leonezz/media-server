@@ -71,8 +71,8 @@
 
 ### 核心工程设计
 
-- **Sans-I/O 纯状态机协议栈**：核心复杂状态机（`IceAgent`、`StunEngine`、`TurnAllocationEngine`、`TurnClientEngine`、`MoqtSessionEngine`、`H3WebTransportServerSession`、`MoqIngestEngine` / `MoqEgressEngine`、`dimpl` DTLS 引擎、`quinn-proto` QUIC 引擎）均将协议逻辑、定时器推演与底层 Socket 读写彻底剥离，支持确定性单测、微秒级事件推进与高并发调度。
-- **统一异步传输与零拷贝编解码（`UnifiedIO` + `wire-codec`）**：通过 `Stream + Sink` 统一封装 TCP、UDP 与内存通道，配合 `WireDecode` / `WireEncode` / `WireFrame` 零拷贝单遍回填字节/位流契约（一份实现同时服务 UDP 数据报与 TCP 分片字节流）实现清晰的高性能分层解析。
+- **Sans-I/O 纯状态机协议栈**：全协议核心状态机（`RtmpServerHandshakeEngine`、`RtmpSessionEngine`、`FlvStreamMuxEngine`、`RtspServerEngine`、`RtpTrackEngine`、`RtpMuxedEngine`、`RtpIngestTrackEngine` / `RtpEgressTrackEngine`、`WebRtcPeerEngine`、`IceAgent`、`StunEngine`、`TurnServerSessionEngine`、`TurnAllocationEngine`、`TurnClientEngine`、`MoqtSessionEngine`、`H3WebTransportServerSession`、`MoqIngestEngine` / `MoqEgressEngine`、`dimpl` DTLS 引擎、`quinn-proto` QUIC 引擎）均将协议逻辑、显式单调时钟推演与底层 Socket 读写彻底剥离，支持确定性单测、微秒级事件推进与高并发零锁调度。
+- **零拷贝单遍回填编解码与统一帧定界（`wire-codec`）**：基于 `WireDecode` / `WireEncode` / `WireFrame` 与 `FramedWireCodec` 零拷贝字节/位流契约，用同一份纯函数实现同时服务 UDP 数据报整包解析与 TCP 任意分片流式定界。
 - **中心化协议无关媒体总线（`StreamCenter`）**：所有推流协议统一解封装为 `MediaFrame` 进入中枢，所有拉流协议按需通过 `flv-adapter`、`rtp-adapter`、`moq-adapter` 实时重封装，实现任意异构协议的一推多拉互通。
 - **零锁热路径可观测性（`ObservabilityHub`）**：媒体转发热路径仅执行 `Relaxed` 原子递增、环形速率桶与线程局部 `HdrHistogram` 采样；控制面按需拉取实体快照（`Introspectable`）、SSE 实时事件流、Prometheus 指标、OpenTelemetry 链路追踪与按需 `SIGPROF` CPU 火焰图。
 
@@ -113,7 +113,7 @@
 | **ICE 连通性引擎（ICE-Lite & Full ICE）** | `webrtc-formats`<br>`webrtc-server` | • **双工作模式**：支持公网服务端零开销 **ICE-Lite** 被动响应模式，以及复杂局域网/对称 NAT 环境下的 **Full ICE** 主动探测模式（Host / Server-Reflexive / Peer-Reflexive / Relayed 全类型候选收集、RFC 8445 候选对优先级排序、周期性 Connectivity Check 状态机、`USE-CANDIDATE` 提名与 Tie-Breaker 角色冲突消解）<br>• **同意保活与多路复用**：实现周期性 STUN Consent Freshness 保活检测与超时保护，全面启用 `BUNDLE` 单传输通道音视频复用 | • **IETF RFC 8445** (*Interactive Connectivity Establishment — ICE*)<br>• **IETF RFC 7675** (*Session Traversal Utilities for NAT Usage for Consent Freshness*)<br>• **IETF RFC 8843** (*Negotiating Media Multiplexing Using SDP — BUNDLE*) |
 | **ICE-TCP 候选与流式帧定界** | `webrtc-formats`<br>`webrtc-server` | • 在 UDP 受限防火墙场景下提供 `tcptype passive` TCP 候选监听，使用 2 字节大端长度前缀在单条 TCP 连接上承载 STUN、DTLS 与 SRTP/SRTCP 报文 | • **IETF RFC 6544** (*TCP Candidates with Interactive Connectivity Establishment*)<br>• **IETF RFC 4571** (*Framing RTP and RTCP Packets over Connection-Oriented Transport*) |
 | **STUN 协议栈、服务端与 NAT 行为探测客户端** | `stun-formats`<br>`stun-server`<br>`stun_server`<br>`stun_client` | • 完整解析/序列化 20 字节 STUN 头部（Magic Cookie `0x2112A442`、96-bit Transaction ID）及全量 TLV 属性<br>• 支持短期与长期凭证认证：`MESSAGE-INTEGRITY`（HMAC-SHA1）、`MESSAGE-INTEGRITY-SHA256`（HMAC-SHA256）、`USERHASH`（匿名用户名 SHA-256）、`PASSWORD-ALGORITHMS` 与 `FINGERPRINT`（CRC-32 XOR `0x5354554e`）<br>• `stun_client` 支持 UDP/TCP、IPv4/IPv6 映射探测及基于 `CHANGE-REQUEST`、`RESPONSE-ORIGIN`、`OTHER-ADDRESS` 的 NAT 映射与过滤类型诊断 | • **IETF RFC 8489** (*Session Traversal Utilities for NAT — STUN*, obsoletes RFC 5389)<br>• **IETF RFC 5780** (*NAT Behavior Discovery Using STUN*) |
-| **TURN 双栈中继协议栈与中继服务器** | `turn-formats`<br>`turn-server`<br>`turn_server` | • Sans-I/O `TurnAllocationEngine`（服务端）与 `TurnClientEngine`（WebRTC Full-ICE 内嵌中继客户端）双向完备实现<br>• 支持 UDP 与 TCP 客户端传输、长期凭证 Nonce 挑战认证、5 元组隔离分配（`ALLOCATE` / `REFRESH`）、IPv4 与 IPv6 双栈中继地址申请（`REQUESTED-ADDRESS-FAMILY`）<br>• 支持对端 IP 级权限管理（`CREATE-PERMISSION`，300s 过期）、`SEND` / `DATA` 指示中继，以及低开销 4 字节头 `ChannelData`（`0x4000..=0x4FFF`）快速通道绑定（`CHANNEL-BIND`）<br>• 支持 `EVEN-PORT` 与 `RESERVATION-TOKEN` 连续奇偶端口对预留及 `MOBILITY-TICKET` 会话无缝迁移 | • **IETF RFC 8656** (*Traversal Using Relays around NAT — TURN*, obsoletes RFC 5766 & RFC 6156)<br>• **IETF RFC 8016** (*Mobility with Traversal Using Relays around NAT — MICE*) |
+| **TURN 双栈中继协议栈与中继服务器** | `turn-formats`<br>`turn-server`<br>`turn_server` | • Sans-I/O `TurnServerSessionEngine` / `TurnAllocationEngine`（服务端）与 `TurnClientEngine`（WebRTC Full-ICE 内嵌中继客户端）双向完备实现<br>• 支持 UDP 与 TCP 客户端传输、长期凭证 Nonce 挑战认证、5 元组隔离分配（`ALLOCATE` / `REFRESH`）、IPv4 与 IPv6 双栈中继地址申请（`REQUESTED-ADDRESS-FAMILY`）<br>• 支持对端 IP 级权限管理（`CREATE-PERMISSION`，300s 过期）、`SEND` / `DATA` 指示中继，以及低开销 4 字节头 `ChannelData`（`0x4000..=0x4FFF`）快速通道绑定（`CHANNEL-BIND`）<br>• 支持 `EVEN-PORT` 与 `RESERVATION-TOKEN` 连续奇偶端口对预留及 `MOBILITY-TICKET` 会话无缝迁移 | • **IETF RFC 8656** (*Traversal Using Relays around NAT — TURN*, obsoletes RFC 5766 & RFC 6156)<br>• **IETF RFC 8016** (*Mobility with Traversal Using Relays around NAT — MICE*) |
 
 ---
 
@@ -205,7 +205,7 @@ HTTP 服务默认监听 `0.0.0.0:8000`，统一承载直播分发、WebRTC 信�
 
 ## 4. Workspace 工程结构
 
-仓库采用 Cargo Workspace 组织（共 **42 个 Rust Crates** + **`studio/` 前端工程**）：
+仓库采用 Cargo Workspace 组织（共 **41 个 Rust Crates** + **`studio/` 前端工程**）：
 
 ```text
 media-server/
@@ -253,11 +253,10 @@ media-server/
 │   ├── http/                  #   http-server: Axum HTTP 服务（HTTP-FLV / WHIP / WHEP / REST / Metrics）
 │   ├── webrtc/                #   webrtc-server: ICE (Lite/Full) + ICE-TCP + DTLS-SRTP + RTX + Simulcast
 │   ├── moq/                   #   moq-server: quinn-proto QUIC + WebTransport H3 + MOQT 会话引擎
-│   ├── rtp/                   #   rtp-session: RTP/RTCP 会话状态与定时器任务管理
+│   ├── rtp/                   #   rtp-session: Sans-I/O RTP/RTCP 单轨与复用状态机、NACK/RTX 与单调时钟锚点
 │   ├── stun/                  #   stun-server: Sans-I/O STUN 客户端/服务端引擎与网络服务
 │   ├── turn/                  #   turn-server: Sans-I/O TURN 分配/中继引擎与网络服务
 │   └── utils/                 #   server-utils: 服务生命周期总线与统一鉴权中间件
-├── unifiedio/                 # TCP / UDP / Channel 统一异步 Stream + Sink 抽象
 ├── utils/                     # 乱序/分片重组缓冲特征、加密哈希、随机数与公共基础设施
 ├── debug_tools/               # 位流与协议报文转储调试辅助工具
 ├── stun_client/               # 独立 STUN 客户端应用组装层

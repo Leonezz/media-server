@@ -3,6 +3,7 @@ use rtp_formats::{
     errors::RtpError,
 };
 use thiserror::Error;
+
 #[derive(Debug, Error)]
 pub enum RtspServerError {
     #[error("io error: {0}")]
@@ -17,6 +18,10 @@ pub enum RtspServerError {
     StreamCenterError(#[from] stream_center::errors::StreamCenterError),
     #[error("sdp error: {0}")]
     SdpError(#[from] sdp_formats::errors::SDPError),
+    #[error("rtp session error: {0}")]
+    RtpSession(#[from] rtp_session::errors::RtpSessionError),
+    #[error("rtp adapter error: {0}")]
+    RtpAdapter(#[from] rtp_adapter::errors::RtpAdapterError),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("invalid media description: {0}")]
@@ -29,19 +34,11 @@ pub enum RtspServerError {
     InvalidH264SDPParameters(#[from] H264SDPError),
     #[error("invalid mpeg4-generic SDP Parameters: {0}")]
     InvalidMpeg4GenericSDPParameters(#[from] RtpMpeg4Error),
-    #[error("invalid param for rtp unpacker: {0}")]
-    InvalidParamForRtpUnpacker(String),
-    #[error("no rtp unpacket is set: {0}")]
-    NoRtpUnpacker(String),
-    #[error("unable to play video stream: {0}")]
-    UnableToPlayVideo(String),
-    #[error("unable to play audio stream: {0}")]
-    UnableToPlayAudio(String),
     #[error("codec parameters error: {0}")]
     CodecParametersError(String),
     #[error("rtp packetize failed: {0}")]
     RtpPacketizeFailed(#[from] RtpError),
-    #[error("Gracefully exit")]
+    #[error("gracefully exit")]
     GracefulExit,
 }
 

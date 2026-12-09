@@ -22,7 +22,6 @@ tokio-util = { workspace = true }
 num = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
-tokio-stream = { workspace = true }
 base64 = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
@@ -34,10 +33,12 @@ utils = { workspace = true }
 stream-center = { workspace = true }
 flv-adapter = { workspace = true }
 flv-formats = { workspace = true }
+iana-formats = { workspace = true }
 codec-common = { workspace = true }
 server-utils = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+codec-vp8 = { workspace = true }
 debug-tools = { workspace = true }
 tracing-subscriber = { workspace = true }

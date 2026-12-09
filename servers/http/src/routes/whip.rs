@@ -6,6 +6,9 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use iana_formats::media_types::{
+    MIME_APPLICATION_SDP, MIME_APPLICATION_TRICKLE_ICE_SDPFRAG, mime_matches, strip_mime_parameters,
+};
 use server_utils::{
     auth::{AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest},
     contracts::webrtc::{
@@ -33,23 +36,22 @@ where
             .headers()
             .get(header::CONTENT_TYPE)
             .ok_or_else(|| {
-                HttpServerError::InvalidRequestPayloadType(
-                    "expect application/sdp but no Content-Type header found".to_string(),
-                )
+                HttpServerError::InvalidRequestPayloadType(format!(
+                    "expect {} but no Content-Type header found",
+                    MIME_APPLICATION_SDP
+                ))
                 .into_response()
             })?
             .to_str()
             .map_err(|e| {
                 HttpServerError::BadRequest(format!("invalid Content-Type header: {}", e))
                     .into_response()
-            })?
-            .to_ascii_lowercase();
+            })?;
 
-        let mime = content_type.split(';').next().unwrap_or("").trim();
-        if mime != "application/sdp" {
+        if !mime_matches(content_type, MIME_APPLICATION_SDP) {
             return Err(HttpServerError::InvalidRequestPayloadType(format!(
-                "expect application/sdp, got {}",
-                content_type
+                "expect {}, got {}",
+                MIME_APPLICATION_SDP, content_type
             ))
             .into_response());
         }
@@ -94,11 +96,11 @@ where
 
         if bytes.is_empty() {
             if let Some(ct) = content_type {
-                let mime = ct.split(';').next().unwrap_or("").trim();
-                if !mime.is_empty() && mime != "application/sdp" {
+                let mime = strip_mime_parameters(&ct);
+                if !mime.is_empty() && !mime.eq_ignore_ascii_case(MIME_APPLICATION_SDP) {
                     return Err(HttpServerError::InvalidRequestPayloadType(format!(
-                        "expect application/sdp or empty body, got {}",
-                        ct
+                        "expect {} or empty body, got {}",
+                        MIME_APPLICATION_SDP, ct
                     ))
                     .into_response());
                 }
@@ -107,16 +109,16 @@ where
         }
 
         let Some(ct) = content_type else {
-            return Err(HttpServerError::InvalidRequestPayloadType(
-                "expect application/sdp for non-empty WHEP body".to_string(),
-            )
+            return Err(HttpServerError::InvalidRequestPayloadType(format!(
+                "expect {} for non-empty WHEP body",
+                MIME_APPLICATION_SDP
+            ))
             .into_response());
         };
-        let mime = ct.split(';').next().unwrap_or("").trim();
-        if mime != "application/sdp" {
+        if !mime_matches(&ct, MIME_APPLICATION_SDP) {
             return Err(HttpServerError::InvalidRequestPayloadType(format!(
-                "expect application/sdp, got {}",
-                ct
+                "expect {}, got {}",
+                MIME_APPLICATION_SDP, ct
             ))
             .into_response());
         }
@@ -211,7 +213,7 @@ pub(crate) fn build_sdp_created_response(
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/sdp"),
+        HeaderValue::from_static(MIME_APPLICATION_SDP),
     );
     if let Ok(loc) = HeaderValue::from_str(&format!("/webrtc/v1/resource/{}", session_id)) {
         headers.insert(header::LOCATION, loc);
@@ -392,21 +394,21 @@ pub(crate) async fn patch_resource(
         }
     };
 
-    let (payload, patch_kind) = match mime.as_str() {
-        "application/trickle-ice-sdpfrag" => (
+    let (payload, patch_kind) = if mime.eq_ignore_ascii_case(MIME_APPLICATION_TRICKLE_ICE_SDPFRAG) {
+        (
             WebRtcPatchPayload::TrickleIceSdpFrag(body_str),
             "trickle_ice",
-        ),
-        "application/sdp" => (WebRtcPatchPayload::AnswerSdp(body_str), "whep_answer"),
-        _ => {
-            return build_error_response(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                format!(
-                    "expect application/trickle-ice-sdpfrag or application/sdp, got {}",
-                    ct_raw
-                ),
-            );
-        }
+        )
+    } else if mime.eq_ignore_ascii_case(MIME_APPLICATION_SDP) {
+        (WebRtcPatchPayload::AnswerSdp(body_str), "whep_answer")
+    } else {
+        return build_error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!(
+                "expect {} or {}, got {}",
+                MIME_APPLICATION_TRICKLE_ICE_SDPFRAG, MIME_APPLICATION_SDP, ct_raw
+            ),
+        );
     };
 
     let if_match = headers
@@ -433,7 +435,7 @@ pub(crate) async fn patch_resource(
             let h = r.headers_mut();
             h.insert(
                 header::CONTENT_TYPE,
-                HeaderValue::from_static("application/trickle-ice-sdpfrag"),
+                HeaderValue::from_static(MIME_APPLICATION_TRICKLE_ICE_SDPFRAG),
             );
             if let Ok(et) = HeaderValue::from_str(&format!("\"{}\"", new_etag)) {
                 h.insert(header::ETAG, et);

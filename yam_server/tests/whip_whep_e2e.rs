@@ -338,7 +338,7 @@ async fn establish_ice_dtls_srtp_client(
 
     // 2. DTLS 1.2 client handshake
     sleep(Duration::from_millis(10)).await;
-    let mut dtls = DtlsSession::new_client(client_cert.dtls_cert).unwrap();
+    let mut dtls = DtlsSession::new_client(client_cert.dtls_cert, Instant::now()).unwrap();
     let first = dtls.handle_timeout(Instant::now()).unwrap();
     for pkt in first.outgoing_packets {
         sock.send(&pkt).await.unwrap();
@@ -350,7 +350,7 @@ async fn establish_ice_dtls_srtp_client(
             .await
             .expect("DTLS recv timeout")
             .unwrap();
-        let res = dtls.handle_packet(&buf[..n]).unwrap();
+        let res = dtls.handle_packet(Instant::now(), &buf[..n]).unwrap();
         for pkt in res.outgoing_packets {
             sock.send(&pkt).await.unwrap();
         }
@@ -1479,7 +1479,7 @@ async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
     ));
 
     // DTLS 1.2 over RFC 4571 TCP
-    let mut dtls = DtlsSession::new_client(whip_cert.dtls_cert).unwrap();
+    let mut dtls = DtlsSession::new_client(whip_cert.dtls_cert, Instant::now()).unwrap();
     for pkt in dtls
         .handle_timeout(Instant::now())
         .unwrap()
@@ -1494,7 +1494,7 @@ async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
             .expect("TCP DTLS timeout")
             .unwrap()
             .unwrap();
-        let res = dtls.handle_packet(&frame).unwrap();
+        let res = dtls.handle_packet(Instant::now(), &frame).unwrap();
         for pkt in res.outgoing_packets {
             tcp_framed.send(Bytes::from(pkt)).await.unwrap();
         }
@@ -1802,7 +1802,7 @@ async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
 
     // Complete DTLS handshake on the nominated Full-ICE path!
     let srv_addr: SocketAddr = format!("127.0.0.1:{srv_udp_port}").parse().unwrap();
-    let mut dtls = DtlsSession::new_client(client_cert.dtls_cert).unwrap();
+    let mut dtls = DtlsSession::new_client(client_cert.dtls_cert, Instant::now()).unwrap();
     for pkt in dtls
         .handle_timeout(Instant::now())
         .unwrap()
@@ -1823,7 +1823,7 @@ async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
             }
             continue;
         }
-        let res = dtls.handle_packet(&buf[..n]).unwrap();
+        let res = dtls.handle_packet(Instant::now(), &buf[..n]).unwrap();
         for pkt in res.outgoing_packets {
             client_udp.send_to(&pkt, srv_addr).await.unwrap();
         }

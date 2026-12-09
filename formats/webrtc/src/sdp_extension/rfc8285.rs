@@ -2,13 +2,16 @@
 
 use std::{fmt, str::FromStr};
 
+use iana_formats::rtp_parameters::{
+    RTP_HDREXT_SDES_MID, RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID, RTP_HDREXT_SDES_RTP_STREAM_ID,
+};
 use sdp_formats::{
     attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension},
     errors::SDPError,
 };
 
 /// RFC 8843 §15: Media Stream Identification (`mid`) RTP header extension URI.
-pub const EXTMAP_URI_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
+pub const EXTMAP_URI_MID: &str = RTP_HDREXT_SDES_MID;
 /// WebRTC `abs-send-time` 24-bit 6.18 NTP timestamp RTP header extension URI.
 pub const EXTMAP_URI_ABS_SEND_TIME: &str =
     "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
@@ -16,10 +19,9 @@ pub const EXTMAP_URI_ABS_SEND_TIME: &str =
 pub const EXTMAP_URI_TRANSPORT_WIDE_CC: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 /// RFC 8852 §4.1: `RtpStreamId` (`rid`) SDES RTP header extension URI for primary Simulcast packets.
-pub const EXTMAP_URI_RTP_STREAM_ID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
+pub const EXTMAP_URI_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_RTP_STREAM_ID;
 /// RFC 8852 §4.2: `RepairedRtpStreamId` SDES RTP header extension URI for Simulcast RTX packets.
-pub const EXTMAP_URI_REPAIRED_RTP_STREAM_ID: &str =
-    "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
+pub const EXTMAP_URI_REPAIRED_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtMap {

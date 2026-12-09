@@ -27,4 +27,5 @@ codec-av1 = { workspace = true }
 codec-common = { workspace = true }
 itertools = { workspace = true }
 base64 = { workspace = true }
+iana-formats = { workspace = true }
 sdp-formats = { workspace = true }

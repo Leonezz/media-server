@@ -4,27 +4,28 @@ pub mod consts;
 pub mod digest;
 pub mod errors;
 pub mod reader;
-pub mod server;
 pub mod writer;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct C0S0Packet {
-    version: Version,
+    pub version: Version,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct C1S1Packet {
-    timestamp: time::Duration,
-    _zeros: u32,
-    random_bytes: [u8; 1528],
+    pub timestamp: time::Duration,
+    pub zeros: u32,
+    pub random_bytes: [u8; 1528],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct C2S2Packet {
-    timestamp: time::Duration,
-    timestamp2: time::Duration,
-    random_echo: [u8; 1528],
+    pub timestamp: time::Duration,
+    pub timestamp2: time::Duration,
+    pub random_echo: [u8; 1528],
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Version {
     V0 = 0,
     V1 = 1,
@@ -82,7 +83,7 @@ pub enum HandshakeClientState {
     Done,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeServerState {
     Uninitialized,
     C0C1Recived,
