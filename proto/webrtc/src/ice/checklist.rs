@@ -4,7 +4,7 @@ use std::{collections::VecDeque, net::SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use stun_formats::header::TransactionId;
-use webrtc_formats::sdp_extension::rfc8445::{Candidate, CandidateType};
+use webrtc_formats::sdp_extension::rfc8445::{Candidate, CandidateTcpType, CandidateType};
 
 use crate::transport::TransportId;
 
@@ -24,6 +24,8 @@ pub struct LocalIceCandidate {
     pub transport_id: TransportId,
     /// Base socket address used for redundant pair pruning per RFC 8445 §6.1.2.4 (`host` for `srflx`).
     pub base_addr: SocketAddr,
+    /// Optional point-to-point remote socket address (used for active RFC 6544 TCP streams).
+    pub pinned_remote_addr: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +109,8 @@ impl Checklist {
             .map(|p| p.id)
     }
 
-    /// Insert or match a candidate pair `(local, remote)` with RFC 8445 §6.1.2.4 redundant base pruning.
+    /// Insert or match a candidate pair `(local, remote)` with RFC 8445 §6.1.2.4 redundant base pruning
+    /// and RFC 6544 §6.2 active-to-passive TCP pairing.
     pub fn upsert_pair(
         &mut self,
         local_idx: usize,
@@ -115,12 +118,22 @@ impl Checklist {
         remote: &Candidate,
         is_controlling: bool,
     ) -> Option<u64> {
-        if !local.candidate.is_udp() || !remote.is_udp() {
+        let udp_match = local.candidate.is_udp() && remote.is_udp();
+        let tcp_active_to_passive = local.candidate.is_tcp()
+            && local.candidate.tcp_type() == Some(CandidateTcpType::Active)
+            && remote.is_tcp()
+            && remote.tcp_type() == Some(CandidateTcpType::Passive);
+        if !udp_match && !tcp_active_to_passive {
             return None;
         }
         let local_addr = local.candidate.socket_addr()?;
         let remote_addr = remote.socket_addr()?;
         if local_addr.is_ipv4() != remote_addr.is_ipv4() {
+            return None;
+        }
+        if let Some(pinned) = local.pinned_remote_addr
+            && pinned != remote_addr
+        {
             return None;
         }
 

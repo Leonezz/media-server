@@ -26,7 +26,7 @@ use stun_formats::{
     builder::MessageBuilder,
     header::{MessageClass, TransactionId},
 };
-use stun_server::engine::{StunIntegrityParams, StunServerEngine, StunValidationError};
+use stun_server::engine::{StunServerEngine, StunValidationError};
 use tokio_util::bytes::BytesMut;
 use turn_formats::{
     attributes::rfc8656::{
@@ -241,7 +241,7 @@ impl<R> TurnServerSessionEngine<R> {
                     return Ok(TurnAuthVerdict::Reject(err_msg));
                 }
 
-                let integrity = StunIntegrityParams::from_secret(req_username, secret);
+                let integrity = stun_server::engine::integrity_from_secret(req_username, secret);
                 match StunServerEngine::validate_request(
                     &raw,
                     &integrity,

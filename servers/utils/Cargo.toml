@@ -19,3 +19,4 @@ uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 codec-common = { workspace = true }
 stream-center = { workspace = true }
 utils = { workspace = true }
+webrtc-proto = { workspace = true }

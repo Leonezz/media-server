@@ -564,6 +564,15 @@ impl RtpEgressTrackEngine {
         self.clock_rate
     }
 
+    /// Cache out-of-band `MediaFrame::VideoConfig` sequence headers (`SPS`/`PPS`/`VPS`/AV1 `SequenceHeader`)
+    /// inside the underlying codec packetizer without emitting packets or advancing RTP sequence numbers.
+    pub fn cache_config(&mut self, frame: MediaFrame) -> RtpAdapterResult<()> {
+        if let Some(item) = media_frame_to_rtp_packetizer_item(frame) {
+            self.packetizer.packetize(item)?;
+        }
+        Ok(())
+    }
+
     /// Packetize a single `MediaFrame` into zero or more ready-to-send `RtpTrivialPacket`s.
     pub fn packetize_frame(
         &mut self,

@@ -11,7 +11,7 @@ use rcgen::{
     SignatureAlgorithm, SigningKey,
 };
 
-use crate::errors::{WebRtcServerError, WebRtcServerResult};
+use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 
 /// Pure-Rust ECDSA P-256 signing key adapter for `rcgen` (zero C / ring / aws-lc-rs deps).
 struct PureRustP256Key {
@@ -35,11 +35,11 @@ impl PureRustP256Key {
         }
     }
 
-    fn private_key_pkcs8_der(&self) -> WebRtcServerResult<Vec<u8>> {
+    fn private_key_pkcs8_der(&self) -> WebRtcProtoResult<Vec<u8>> {
         let doc = self
             .signing_key
             .to_pkcs8_der()
-            .map_err(|e| WebRtcServerError::Cert(format!("pkcs8 encode failed: {}", e)))?;
+            .map_err(|e| WebRtcProtoError::Cert(format!("pkcs8 encode failed: {e}")))?;
         Ok(doc.as_bytes().to_vec())
     }
 }
@@ -61,19 +61,22 @@ impl SigningKey for PureRustP256Key {
     }
 }
 
-/// Server DTLS certificate bundle + pre-formatted SHA-256 SDP fingerprint.
+/// WebRTC DTLS certificate bundle + pre-formatted SHA-256 SDP fingerprint.
 #[derive(Debug, Clone)]
-pub struct ServerCertificate {
+pub struct WebRtcCertificate {
     pub dtls_cert: DtlsCertificate,
     pub sha256_fingerprint: String,
 }
 
-impl ServerCertificate {
-    pub fn generate() -> WebRtcServerResult<Self> {
+/// Backward-compatible alias used by `webrtc-server`.
+pub type ServerCertificate = WebRtcCertificate;
+
+impl WebRtcCertificate {
+    pub fn generate() -> WebRtcProtoResult<Self> {
         let key = PureRustP256Key::generate();
 
         let mut params = CertificateParams::new(Vec::<String>::new())
-            .map_err(|e| WebRtcServerError::Cert(format!("cert params failed: {}", e)))?;
+            .map_err(|e| WebRtcProtoError::Cert(format!("cert params failed: {e}")))?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::OrganizationName, "YAMS WebRTC");
         dn.push(DnType::CommonName, "yams-webrtc");
@@ -91,7 +94,7 @@ impl ServerCertificate {
 
         let cert = params
             .self_signed(&key)
-            .map_err(|e| WebRtcServerError::Cert(format!("self_signed failed: {}", e)))?;
+            .map_err(|e| WebRtcProtoError::Cert(format!("self_signed failed: {e}")))?;
 
         let cert_der = cert.der().to_vec();
         let key_der = key.private_key_pkcs8_der()?;
@@ -112,7 +115,7 @@ pub fn format_sha256_fingerprint(cert_der: &[u8]) -> String {
     let digest = utils::crypto::hash::sha256_hash(cert_der);
     digest
         .iter()
-        .map(|b| format!("{:02X}", b))
+        .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(":")
 }
@@ -123,10 +126,9 @@ mod tests {
 
     #[test]
     fn test_generate_self_signed_cert_and_fingerprint() {
-        let cert = ServerCertificate::generate().unwrap();
+        let cert = WebRtcCertificate::generate().unwrap();
         assert!(!cert.dtls_cert.certificate.is_empty());
         assert!(!cert.dtls_cert.private_key.is_empty());
-        // 32 bytes -> 32 * 2 + 31 colons = 95 chars
         assert_eq!(cert.sha256_fingerprint.len(), 95);
         assert_eq!(cert.sha256_fingerprint.split(':').count(), 32);
     }

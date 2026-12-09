@@ -1,0 +1,50 @@
+[package]
+name = "webrtc-client"
+description = "Pure Sans-I/O WebRTC client media engine and dual-backend WHIP/WHEP push & pull client (Full ICE + TURN Relay + ICE-TCP, DTLS-SRTP 1.2, SRTP/SRTCP, RFC 4588 RTX, Simulcast, Trickle ICE, Zero-Downtime ICE Restart, and zero-cost WireTap)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = ["hyper-client"]
+hyper-client = ["client-utils/hyper-client"]
+
+[dependencies]
+futures = { workspace = true }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt", "io-util"] }
+tokio-util = { workspace = true, features = ["codec"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+client-utils = { workspace = true, default-features = false }
+codec-common = { workspace = true }
+iana-formats = { workspace = true }
+rtp-adapter = { workspace = true }
+rtp-formats = { workspace = true }
+rtp-session = { workspace = true }
+sdp-formats = { workspace = true }
+stream-center = { workspace = true }
+webrtc-formats = { workspace = true }
+webrtc-proto = { workspace = true }
+wire-codec = { workspace = true }
+
+[dev-dependencies]
+codec-av1 = { workspace = true }
+codec-h264 = { workspace = true }
+codec-hevc = { workspace = true }
+codec-opus = { workspace = true }
+codec-vp8 = { workspace = true }
+codec-vp9 = { workspace = true }
+http-server = { workspace = true }
+observability = { workspace = true }
+server-utils = { workspace = true }
+stun-formats = { workspace = true }
+turn-server = { workspace = true }
+webrtc-server = { workspace = true }

@@ -1,4 +1,4 @@
-//! RFC 7983 first-byte demultiplexing for STUN / DTLS / RTP+RTCP on a single UDP port.
+//! RFC 7983 first-byte demultiplexing for STUN / DTLS / RTP+RTCP on a single UDP or ICE-TCP port.
 
 /// Packet classification per RFC 7983 Section 7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

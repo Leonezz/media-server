@@ -33,6 +33,7 @@ server-utils = { workspace = true }
 stream-center = { workspace = true }
 
 [dev-dependencies]
+client-utils = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 futures = { workspace = true }
@@ -49,5 +50,6 @@ tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-server = { workspace = true }
 utils = { workspace = true }
+webrtc-client = { workspace = true }
 webrtc-formats = { workspace = true }
 wire-codec = { workspace = true }

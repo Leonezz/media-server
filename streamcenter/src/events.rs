@@ -1,6 +1,9 @@
 use std::{collections::HashMap, net::SocketAddr, time::SystemTime};
 
-use codec_common::{audio::AudioConfig, video::VideoConfig};
+use codec_common::{
+    audio::AudioConfig,
+    video::{VideoCodecCommon, VideoConfig},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -35,6 +38,9 @@ pub struct StreamTrackIds {
     /// Ordered Simulcast `rid` identifiers advertised by the publisher (e.g. `["h", "m", "l"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub simulcast_rids: Vec<String>,
+    /// Video codec negotiated at signaling time (e.g. WHIP SDP Offer) before the first RTP keyframe arrives.
+    #[serde(skip)]
+    pub announced_video_codec: Option<VideoCodecCommon>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

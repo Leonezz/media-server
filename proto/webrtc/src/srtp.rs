@@ -14,7 +14,7 @@ use dimpl::SrtpProfile;
 use utils::crypto::hmac::sha1_hmac;
 use wire_codec::ByteReader;
 
-use crate::errors::{WebRtcServerError, WebRtcServerResult};
+use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 
 type Aes128Ctr128BE = ctr::Ctr128BE<Aes128>;
 type Aes256Ctr128BE = ctr::Ctr128BE<Aes256>;
@@ -45,11 +45,11 @@ impl SrtpContextPair {
         keying_material: &[u8],
         profile: SrtpProfile,
         is_server: bool,
-    ) -> WebRtcServerResult<Self> {
+    ) -> WebRtcProtoResult<Self> {
         let (key_len, salt_len) = profile_key_salt_lens(profile)?;
         let expected_len = key_len * 2 + salt_len * 2;
         if keying_material.len() < expected_len {
-            return Err(WebRtcServerError::Srtp(format!(
+            return Err(WebRtcProtoError::Srtp(format!(
                 "keying material too short: expected {}, got {}",
                 expected_len,
                 keying_material.len()
@@ -74,12 +74,22 @@ impl SrtpContextPair {
     }
 }
 
-fn profile_key_salt_lens(profile: SrtpProfile) -> WebRtcServerResult<(usize, usize)> {
+/// Format negotiated `dimpl::SrtpProfile` as its IANA DTLS-SRTP profile string.
+pub fn srtp_profile_name(profile: SrtpProfile) -> &'static str {
+    match profile {
+        SrtpProfile::AEAD_AES_128_GCM => "SRTP_AEAD_AES_128_GCM",
+        SrtpProfile::AEAD_AES_256_GCM => "SRTP_AEAD_AES_256_GCM",
+        SrtpProfile::AES128_CM_SHA1_80 => "SRTP_AES128_CM_HMAC_SHA1_80",
+        _ => "UNKNOWN_SRTP_PROFILE",
+    }
+}
+
+fn profile_key_salt_lens(profile: SrtpProfile) -> WebRtcProtoResult<(usize, usize)> {
     match profile {
         SrtpProfile::AES128_CM_SHA1_80 => Ok((16, 14)),
         SrtpProfile::AEAD_AES_128_GCM => Ok((16, 12)),
         SrtpProfile::AEAD_AES_256_GCM => Ok((32, 12)),
-        other => Err(WebRtcServerError::Srtp(format!(
+        other => Err(WebRtcProtoError::Srtp(format!(
             "unsupported SRTP profile: {:?}",
             other
         ))),
@@ -87,9 +97,6 @@ fn profile_key_salt_lens(profile: SrtpProfile) -> WebRtcServerResult<(usize, usi
 }
 
 /// RFC 3711 §4.3.1 / RFC 7714 §11 key derivation function (key_derivation_rate = 0).
-///
-/// The master salt (12 bytes for AES-GCM or 14 bytes for AES-CM) is copied into `iv[..len]`
-/// with trailing zero padding, and the 8-bit label is always XORed at byte index 7.
 fn derive_key(master_key: &[u8], master_salt: &[u8], label: u8, out_len: usize) -> Vec<u8> {
     let mut iv = [0u8; 16];
     iv[..master_salt.len()].copy_from_slice(master_salt);
@@ -121,7 +128,6 @@ struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    /// Returns `true` if `index` is not a duplicate and not older than the 64-packet window.
     fn check(&self, index: u64) -> bool {
         if !self.initialized || index > self.max_index {
             return true;
@@ -133,9 +139,6 @@ impl ReplayWindow {
         (self.bitmap & (1u64 << diff)) == 0
     }
 
-    /// Record `index` as received.
-    ///
-    /// MUST only be called after cryptographic authentication succeeds (RFC 3711 §3.3.2).
     fn update(&mut self, index: u64) {
         if !self.initialized {
             self.initialized = true;
@@ -175,8 +178,6 @@ struct SsrcState {
 }
 
 impl SsrcState {
-    /// Estimate ROC for an incoming/outgoing RTP sequence number `seq`.
-    /// Returns `None` if estimating ROC would underflow below 0 or overflow `u32::MAX`.
     fn estimate_roc(&self, seq: u16) -> Option<u32> {
         if !self.initialized {
             return Some(0);
@@ -218,16 +219,16 @@ enum CachedGcmCipher {
 }
 
 impl CachedGcmCipher {
-    fn from_key(profile: SrtpProfile, key: &[u8]) -> WebRtcServerResult<Self> {
+    fn from_key(profile: SrtpProfile, key: &[u8]) -> WebRtcProtoResult<Self> {
         match profile {
             SrtpProfile::AEAD_AES_128_GCM => {
                 let cipher = Aes128Gcm::new_from_slice(key)
-                    .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
+                    .map_err(|e| WebRtcProtoError::Srtp(e.to_string()))?;
                 Ok(Self::Aes128(Box::new(cipher)))
             }
             SrtpProfile::AEAD_AES_256_GCM => {
                 let cipher = Aes256Gcm::new_from_slice(key)
-                    .map_err(|e| WebRtcServerError::Srtp(e.to_string()))?;
+                    .map_err(|e| WebRtcProtoError::Srtp(e.to_string()))?;
                 Ok(Self::Aes256(Box::new(cipher)))
             }
             _ => Ok(Self::None),
@@ -240,21 +241,21 @@ impl CachedGcmCipher {
         nonce: &[u8; 12],
         aad: &[u8],
         payload: &mut [u8],
-    ) -> WebRtcServerResult<[u8; GCM_TAG_LEN]> {
+    ) -> WebRtcProtoResult<[u8; GCM_TAG_LEN]> {
         let nonce = Nonce::from(*nonce);
         let tag = match self {
             Self::Aes128(cipher) => cipher
                 .encrypt_inout_detached(&nonce, aad, payload.into())
                 .map_err(|e| {
-                    WebRtcServerError::Srtp(format!("AES-128-GCM encrypt failed: {}", e))
+                    WebRtcProtoError::Srtp(format!("AES-128-GCM encrypt failed: {}", e))
                 })?,
             Self::Aes256(cipher) => cipher
                 .encrypt_inout_detached(&nonce, aad, payload.into())
                 .map_err(|e| {
-                    WebRtcServerError::Srtp(format!("AES-256-GCM encrypt failed: {}", e))
+                    WebRtcProtoError::Srtp(format!("AES-256-GCM encrypt failed: {}", e))
                 })?,
             Self::None => {
-                return Err(WebRtcServerError::Srtp("GCM cipher not initialized".into()));
+                return Err(WebRtcProtoError::Srtp("GCM cipher not initialized".into()));
             }
         };
         let mut out = [0u8; GCM_TAG_LEN];
@@ -269,20 +270,20 @@ impl CachedGcmCipher {
         aad: &[u8],
         payload: &mut [u8],
         tag: &[u8],
-    ) -> WebRtcServerResult<()> {
+    ) -> WebRtcProtoResult<()> {
         let nonce = Nonce::from(*nonce);
         let tag_arr: [u8; GCM_TAG_LEN] = tag
             .try_into()
-            .map_err(|_| WebRtcServerError::Srtp("invalid GCM tag length".into()))?;
+            .map_err(|_| WebRtcProtoError::Srtp("invalid GCM tag length".into()))?;
         let tag = aes_gcm::Tag::from(tag_arr);
         match self {
             Self::Aes128(cipher) => cipher
                 .decrypt_inout_detached(&nonce, aad, payload.into(), &tag)
-                .map_err(|_| WebRtcServerError::Srtp("AES-128-GCM auth/decrypt failed".into())),
+                .map_err(|_| WebRtcProtoError::Srtp("AES-128-GCM auth/decrypt failed".into())),
             Self::Aes256(cipher) => cipher
                 .decrypt_inout_detached(&nonce, aad, payload.into(), &tag)
-                .map_err(|_| WebRtcServerError::Srtp("AES-256-GCM auth/decrypt failed".into())),
-            Self::None => Err(WebRtcServerError::Srtp("GCM cipher not initialized".into())),
+                .map_err(|_| WebRtcProtoError::Srtp("AES-256-GCM auth/decrypt failed".into())),
+            Self::None => Err(WebRtcProtoError::Srtp("GCM cipher not initialized".into())),
         }
     }
 }
@@ -308,10 +309,10 @@ impl SrtpContext {
         profile: SrtpProfile,
         master_key: &[u8],
         master_salt: &[u8],
-    ) -> WebRtcServerResult<Self> {
+    ) -> WebRtcProtoResult<Self> {
         let (key_len, salt_len) = profile_key_salt_lens(profile)?;
         if master_key.len() != key_len || master_salt.len() != salt_len {
-            return Err(WebRtcServerError::Srtp(
+            return Err(WebRtcProtoError::Srtp(
                 "master key/salt length mismatch for profile".into(),
             ));
         }
@@ -350,7 +351,7 @@ impl SrtpContext {
     }
 
     /// Encrypt a plaintext RTP packet into SRTP.
-    pub fn protect_rtp(&mut self, rtp: &[u8]) -> WebRtcServerResult<Vec<u8>> {
+    pub fn protect_rtp(&mut self, rtp: &[u8]) -> WebRtcProtoResult<Vec<u8>> {
         let (header_len, seq, ssrc) = parse_rtp_header_meta(rtp)?;
 
         let state = self.ssrc_states.entry(ssrc).or_default();
@@ -382,22 +383,22 @@ impl SrtpContext {
                 out.extend_from_slice(&full_tag[..SHA1_80_TAG_LEN]);
                 Ok(out)
             }
-            _ => Err(WebRtcServerError::Srtp("unsupported SRTP profile".into())),
+            _ => Err(WebRtcProtoError::Srtp("unsupported SRTP profile".into())),
         }
     }
 
     /// Decrypt and authenticate an SRTP packet into plaintext RTP.
-    pub fn unprotect_rtp(&mut self, srtp: &[u8]) -> WebRtcServerResult<Vec<u8>> {
+    pub fn unprotect_rtp(&mut self, srtp: &[u8]) -> WebRtcProtoResult<Vec<u8>> {
         let (header_len, seq, ssrc) = parse_rtp_header_meta(srtp)?;
 
         let (roc, index) = {
             let state = self.ssrc_states.entry(ssrc).or_default();
             let roc = state.estimate_roc(seq).ok_or_else(|| {
-                WebRtcServerError::Srtp("SRTP sequence number out of ROC range".into())
+                WebRtcProtoError::Srtp("SRTP sequence number out of ROC range".into())
             })?;
             let index = srtp_packet_index(roc, seq);
             if !state.replay.check(index) {
-                return Err(WebRtcServerError::Srtp("SRTP replay detected".into()));
+                return Err(WebRtcProtoError::Srtp("SRTP replay detected".into()));
             }
             (roc, index)
         };
@@ -405,7 +406,7 @@ impl SrtpContext {
         let plaintext = match self.profile {
             SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => {
                 if srtp.len() < header_len + GCM_TAG_LEN {
-                    return Err(WebRtcServerError::Srtp("SRTP GCM packet too short".into()));
+                    return Err(WebRtcProtoError::Srtp("SRTP GCM packet too short".into()));
                 }
                 let nonce = build_gcm_srtp_nonce(&self.srtp_salt, ssrc, roc, seq);
                 let tag_start = srtp.len() - GCM_TAG_LEN;
@@ -417,7 +418,7 @@ impl SrtpContext {
             }
             SrtpProfile::AES128_CM_SHA1_80 => {
                 if srtp.len() < header_len + SHA1_80_TAG_LEN {
-                    return Err(WebRtcServerError::Srtp(
+                    return Err(WebRtcProtoError::Srtp(
                         "SRTP HMAC-SHA1 packet too short".into(),
                     ));
                 }
@@ -430,7 +431,7 @@ impl SrtpContext {
                 auth_input.extend_from_slice(&roc.to_be_bytes());
                 let full_tag = sha1_hmac(&self.srtp_auth_key, &auth_input);
                 if !constant_time_eq(&full_tag[..SHA1_80_TAG_LEN], expected_tag) {
-                    return Err(WebRtcServerError::Srtp(
+                    return Err(WebRtcProtoError::Srtp(
                         "SRTP authentication tag mismatch".into(),
                     ));
                 }
@@ -442,7 +443,7 @@ impl SrtpContext {
                 cipher.apply_keystream(&mut out[header_len..]);
                 out
             }
-            _ => return Err(WebRtcServerError::Srtp("unsupported SRTP profile".into())),
+            _ => return Err(WebRtcProtoError::Srtp("unsupported SRTP profile".into())),
         };
 
         let state = self.ssrc_states.entry(ssrc).or_default();
@@ -452,9 +453,9 @@ impl SrtpContext {
     }
 
     /// Encrypt a plaintext RTCP compound packet into SRTCP.
-    pub fn protect_rtcp(&mut self, rtcp: &[u8]) -> WebRtcServerResult<Vec<u8>> {
+    pub fn protect_rtcp(&mut self, rtcp: &[u8]) -> WebRtcProtoResult<Vec<u8>> {
         if rtcp.len() < 8 {
-            return Err(WebRtcServerError::Srtp(
+            return Err(WebRtcProtoError::Srtp(
                 "RTCP packet shorter than 8 bytes".into(),
             ));
         }
@@ -490,21 +491,21 @@ impl SrtpContext {
                 out.extend_from_slice(&full_tag[..SHA1_80_TAG_LEN]);
                 Ok(out)
             }
-            _ => Err(WebRtcServerError::Srtp("unsupported SRTP profile".into())),
+            _ => Err(WebRtcProtoError::Srtp("unsupported SRTP profile".into())),
         }
     }
 
     /// Decrypt and authenticate an SRTCP packet into plaintext RTCP.
-    pub fn unprotect_rtcp(&mut self, srtcp: &[u8]) -> WebRtcServerResult<Vec<u8>> {
+    pub fn unprotect_rtcp(&mut self, srtcp: &[u8]) -> WebRtcProtoResult<Vec<u8>> {
         if srtcp.len() < 12 {
-            return Err(WebRtcServerError::Srtp("SRTCP packet too short".into()));
+            return Err(WebRtcProtoError::Srtp("SRTCP packet too short".into()));
         }
         let ssrc = ByteReader::from_slice(&srtcp[4..8]).read_u32_be().unwrap();
 
         match self.profile {
             SrtpProfile::AEAD_AES_128_GCM | SrtpProfile::AEAD_AES_256_GCM => {
                 if srtcp.len() < 8 + GCM_TAG_LEN + 4 {
-                    return Err(WebRtcServerError::Srtp("SRTCP GCM packet too short".into()));
+                    return Err(WebRtcProtoError::Srtp("SRTCP GCM packet too short".into()));
                 }
                 let idx_start = srtcp.len() - 4;
                 let e_and_index_bytes = &srtcp[idx_start..];
@@ -517,7 +518,7 @@ impl SrtpContext {
                 if let Some(window) = self.srtcp_replay.get(&ssrc)
                     && !window.check(index as u64)
                 {
-                    return Err(WebRtcServerError::Srtp("SRTCP replay detected".into()));
+                    return Err(WebRtcProtoError::Srtp("SRTCP replay detected".into()));
                 }
 
                 let tag_start = idx_start - GCM_TAG_LEN;
@@ -548,7 +549,7 @@ impl SrtpContext {
             }
             SrtpProfile::AES128_CM_SHA1_80 => {
                 if srtcp.len() < 8 + 4 + SHA1_80_TAG_LEN {
-                    return Err(WebRtcServerError::Srtp(
+                    return Err(WebRtcProtoError::Srtp(
                         "SRTCP HMAC-SHA1 packet too short".into(),
                     ));
                 }
@@ -563,7 +564,7 @@ impl SrtpContext {
                 if let Some(window) = self.srtcp_replay.get(&ssrc)
                     && !window.check(index as u64)
                 {
-                    return Err(WebRtcServerError::Srtp("SRTCP replay detected".into()));
+                    return Err(WebRtcProtoError::Srtp("SRTCP replay detected".into()));
                 }
 
                 let auth_part = &srtcp[..tag_start];
@@ -571,7 +572,7 @@ impl SrtpContext {
 
                 let full_tag = sha1_hmac(&self.srtcp_auth_key, auth_part);
                 if !constant_time_eq(&full_tag[..SHA1_80_TAG_LEN], expected_tag) {
-                    return Err(WebRtcServerError::Srtp(
+                    return Err(WebRtcProtoError::Srtp(
                         "SRTCP authentication tag mismatch".into(),
                     ));
                 }
@@ -590,15 +591,15 @@ impl SrtpContext {
                     .update(index as u64);
                 Ok(out)
             }
-            _ => Err(WebRtcServerError::Srtp("unsupported SRTP profile".into())),
+            _ => Err(WebRtcProtoError::Srtp("unsupported SRTP profile".into())),
         }
     }
 }
 
-fn parse_rtp_header_meta(rtp: &[u8]) -> WebRtcServerResult<(usize, u16, u32)> {
+fn parse_rtp_header_meta(rtp: &[u8]) -> WebRtcProtoResult<(usize, u16, u32)> {
     let mut reader = ByteReader::from_slice(rtp);
     if reader.remaining() < 12 {
-        return Err(WebRtcServerError::Srtp(
+        return Err(WebRtcProtoError::Srtp(
             "RTP packet shorter than 12 bytes".into(),
         ));
     }
@@ -611,18 +612,18 @@ fn parse_rtp_header_meta(rtp: &[u8]) -> WebRtcServerResult<(usize, u16, u32)> {
     let has_ext = (b0 & 0x10) != 0;
     reader
         .advance(cc * 4)
-        .map_err(|_| WebRtcServerError::Srtp("RTP CSRC list truncated".into()))?;
+        .map_err(|_| WebRtcProtoError::Srtp("RTP CSRC list truncated".into()))?;
     if has_ext {
         let _ext_profile = reader
             .read_u16_be()
-            .map_err(|_| WebRtcServerError::Srtp("RTP header extension truncated".into()))?;
+            .map_err(|_| WebRtcProtoError::Srtp("RTP header extension truncated".into()))?;
         let ext_words = reader
             .read_u16_be()
-            .map_err(|_| WebRtcServerError::Srtp("RTP header extension truncated".into()))?
+            .map_err(|_| WebRtcProtoError::Srtp("RTP header extension truncated".into()))?
             as usize;
-        reader.advance(ext_words * 4).map_err(|_| {
-            WebRtcServerError::Srtp("RTP header extension payload truncated".into())
-        })?;
+        reader
+            .advance(ext_words * 4)
+            .map_err(|_| WebRtcProtoError::Srtp("RTP header extension payload truncated".into()))?;
     }
     Ok((rtp.len() - reader.remaining(), seq, ssrc))
 }
@@ -724,27 +725,23 @@ mod tests {
             let mut server =
                 SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
 
-            // Client -> Server RTP
             let rtp = sample_rtp(42);
             let srtp = client.outbound.protect_rtp(&rtp).unwrap();
             assert_ne!(srtp, rtp);
             let decrypted = server.inbound.unprotect_rtp(&srtp).unwrap();
             assert_eq!(decrypted, rtp);
 
-            // Tampered SRTP must fail authentication
             let mut tampered = srtp.clone();
             let last = tampered.len() - 1;
             tampered[last] ^= 0x01;
             assert!(server.inbound.unprotect_rtp(&tampered).is_err());
 
-            // Server -> Client RTCP
             let rtcp = sample_rtcp();
             let srtcp = server.outbound.protect_rtcp(&rtcp).unwrap();
             assert_ne!(srtcp, rtcp);
             let decrypted_rtcp = client.inbound.unprotect_rtcp(&srtcp).unwrap();
             assert_eq!(decrypted_rtcp, rtcp);
 
-            // Tampered SRTCP must fail authentication
             let mut tampered_rtcp = srtcp.clone();
             tampered_rtcp[9] ^= 0x80;
             assert!(client.inbound.unprotect_rtcp(&tampered_rtcp).is_err());
@@ -758,27 +755,24 @@ mod tests {
         w.update(0);
         assert!(!w.check(0));
 
-        // Advance to 63; index 0 is at diff == 63 (still in window, already seen)
         assert!(w.check(63));
         w.update(63);
         assert!(!w.check(0));
-        assert!(w.check(1)); // diff == 62, unseen
+        assert!(w.check(1));
         w.update(1);
         assert!(!w.check(1));
 
-        // Advance to 64; index 0 is now at diff == 64 (outside window)
         assert!(w.check(64));
         w.update(64);
         assert!(!w.check(0));
-        assert!(!w.check(1)); // diff == 63, already seen
-        assert!(w.check(2)); // diff == 62, unseen
+        assert!(!w.check(1));
+        assert!(w.check(2));
 
-        // Large jump >= 64 resets bitmap
         assert!(w.check(200));
         w.update(200);
         assert!(!w.check(200));
-        assert!(w.check(137)); // diff == 63
-        assert!(!w.check(136)); // diff == 64
+        assert!(w.check(137));
+        assert!(!w.check(136));
     }
 
     #[test]
@@ -797,7 +791,6 @@ mod tests {
             let mut server =
                 SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
 
-            // Protect packets seq 10..=80
             let packets: Vec<(u16, Vec<u8>, Vec<u8>)> = (10u16..=80)
                 .map(|seq| {
                     let rtp = sample_rtp(seq);
@@ -806,14 +799,12 @@ mod tests {
                 })
                 .collect();
 
-            // Deliver seq 10, then replay seq 10 -> must fail
             assert_eq!(
                 server.inbound.unprotect_rtp(&packets[0].2).unwrap(),
                 packets[0].1
             );
             assert!(server.inbound.unprotect_rtp(&packets[0].2).is_err());
 
-            // Deliver seq 15 (skip 11..14), then deliver out-of-order seq 12 -> must succeed
             assert_eq!(
                 server.inbound.unprotect_rtp(&packets[5].2).unwrap(),
                 packets[5].1
@@ -822,32 +813,27 @@ mod tests {
                 server.inbound.unprotect_rtp(&packets[2].2).unwrap(),
                 packets[2].1
             );
-            // Replay out-of-order seq 12 -> must fail
             assert!(server.inbound.unprotect_rtp(&packets[2].2).is_err());
 
-            // Tampered packet at high seq (80) must fail auth and NOT advance replay window
             let mut tampered_high = packets[70].2.clone();
             let last = tampered_high.len() - 1;
             tampered_high[last] ^= 0xFF;
             assert!(server.inbound.unprotect_rtp(&tampered_high).is_err());
 
-            // seq 11 must still be accepted because tampered seq 80 did not advance window
             assert_eq!(
                 server.inbound.unprotect_rtp(&packets[1].2).unwrap(),
                 packets[1].1
             );
 
-            // Now deliver legitimate seq 80 -> seq 16 (diff == 64) must be rejected as too old,
-            // while seq 17 (diff == 63) is still accepted.
             assert_eq!(
                 server.inbound.unprotect_rtp(&packets[70].2).unwrap(),
                 packets[70].1
             );
-            assert!(server.inbound.unprotect_rtp(&packets[6].2).is_err()); // seq 16
+            assert!(server.inbound.unprotect_rtp(&packets[6].2).is_err());
             assert_eq!(
                 server.inbound.unprotect_rtp(&packets[7].2).unwrap(),
                 packets[7].1
-            ); // seq 17
+            );
         }
     }
 
@@ -866,12 +852,9 @@ mod tests {
         let p_1 = client.outbound.protect_rtp(&sample_rtp(1)).unwrap();
 
         assert!(server.inbound.unprotect_rtp(&p_65534).is_ok());
-        // Skip 65535, jump to 1 (ROC=1)
         assert!(server.inbound.unprotect_rtp(&p_1).is_ok());
-        // Out-of-order 65535 (ROC=0) and 0 (ROC=1) must succeed
         assert!(server.inbound.unprotect_rtp(&p_65535).is_ok());
         assert!(server.inbound.unprotect_rtp(&p_0).is_ok());
-        // Replaying any of them must fail
         assert!(server.inbound.unprotect_rtp(&p_65535).is_err());
         assert!(server.inbound.unprotect_rtp(&p_0).is_err());
         assert!(server.inbound.unprotect_rtp(&p_1).is_err());
@@ -898,22 +881,18 @@ mod tests {
                 .map(|_| server.outbound.protect_rtcp(&rtcp).unwrap())
                 .collect();
 
-            // Index 0 succeeds, replay fails
             assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[0]).unwrap(), rtcp);
             assert!(client.inbound.unprotect_rtcp(&srtcp_pkts[0]).is_err());
 
-            // Out-of-order: accept index 5, then index 3, then reject replay of index 3
             assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[5]).unwrap(), rtcp);
             assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[3]).unwrap(), rtcp);
             assert!(client.inbound.unprotect_rtcp(&srtcp_pkts[3]).is_err());
 
-            // Tampered index 69 fails auth and does NOT advance window
             let mut tampered = srtcp_pkts[69].clone();
             tampered[9] ^= 0xFF;
             assert!(client.inbound.unprotect_rtcp(&tampered).is_err());
             assert_eq!(client.inbound.unprotect_rtcp(&srtcp_pkts[2]).unwrap(), rtcp);
 
-            // Legitimate index 69 advances window -> index 5 (diff == 64) rejected, index 6 (diff == 63) accepted
             assert_eq!(
                 client.inbound.unprotect_rtcp(&srtcp_pkts[69]).unwrap(),
                 rtcp

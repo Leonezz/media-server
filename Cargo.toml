@@ -134,10 +134,12 @@ turn-formats = { path = "formats/turn" }
 webrtc-formats = { path = "formats/webrtc" }
 
 stun-proto = { path = "proto/stun" }
+webrtc-proto = { path = "proto/webrtc" }
 
 client-utils = { path = "clients/utils" }
 stun_client_core = { package = "stun-client", path = "clients/stun" }
 turn-client = { path = "clients/turn" }
+webrtc-client = { path = "clients/webrtc" }
 
 http-server = { path = "servers/http" }
 moq-server = { path = "servers/moq" }

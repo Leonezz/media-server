@@ -1,5 +1,7 @@
-//! WebRTC SDP Offer/Answer negotiation for WHIP (publish), WHEP client-offer,
-//! and WHEP server-generated Offer (empty `POST` + `PATCH application/sdp`).
+//! Bidirectional WebRTC SDP Offer/Answer negotiation for both servers and clients:
+//! - Server: WHIP Offer -> Answer, WHEP Client-Offer -> Answer, WHEP Server-Offer + Client-Answer
+//! - Client: WHIP Client-Offer (single-layer & Simulcast) + Server-Answer,
+//!   WHEP Client-Offer (multi-codec) + Server-Answer, and WHEP Server-Offer -> Client-Answer.
 
 use std::net::IpAddr;
 
@@ -21,7 +23,6 @@ use sdp_formats::{
         Sdp,
     },
 };
-use server_utils::contracts::webrtc::IceMode;
 use webrtc_formats::sdp_extension::{
     rfc4585::RtcpFb,
     rfc5576::{Ssrc, SsrcGroup, SsrcGroupSemantics},
@@ -35,16 +36,19 @@ use webrtc_formats::sdp_extension::{
     rfc8830::{Msid, MsidSemantic, sanitize_msid_token},
     rfc8843::{Group, Mid},
     rfc8851::{Rid, RidDirection},
-    rfc8853::Simulcast,
+    rfc8853::{Simulcast, SimulcastStream},
 };
 
-use crate::errors::{WebRtcServerError, WebRtcServerResult};
+use crate::{
+    errors::{WebRtcProtoError, WebRtcProtoResult},
+    types::IceMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
-    /// WHIP client publishes media to server (Answer is `recvonly`).
+    /// WHIP client publishes media to server (Client Offer is `sendonly`, Server Answer is `recvonly`).
     WhipPublish,
-    /// WHEP client plays media from server (Answer/Offer is `sendonly`).
+    /// WHEP client plays media from server (Server Answer/Offer is `sendonly`, Client Offer/Answer is `recvonly`).
     WhepPlay,
 }
 
@@ -52,15 +56,15 @@ pub enum SessionRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NegotiatedRtx {
     pub payload_type: u8,
-    /// Local SSRC used by server when sending RTX packets (`WHEP` play).
+    /// Local SSRC used when sending RTX packets.
     pub ssrc: u32,
-    /// Remote RTX SSRC advertised via `a=ssrc-group:FID <primary> <rtx>` (`WHIP` publish).
+    /// Remote RTX SSRC advertised via `a=ssrc-group:FID <primary> <rtx>`.
     pub remote_ssrc: Option<u32>,
     /// Optional `rtx-time` advertised in `a=fmtp:<rtx_pt> apt=<pt>;rtx-time=<ms>`.
     pub rtx_time_ms: Option<u32>,
 }
 
-/// Negotiated Simulcast layer metadata on a WHIP ingress video track.
+/// Negotiated Simulcast layer metadata on a WHIP video track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegotiatedSimulcastLayer {
     pub rid: String,
@@ -82,11 +86,11 @@ pub struct NegotiatedTrack<C = RtpCodec> {
     pub codec: C,
     pub fmtp: Option<String>,
     pub rtx: Option<NegotiatedRtx>,
-    /// RFC 8830 `a=msid` bindings on this track (inbound remote `msid`s on WHIP, outbound local `msid`s on WHEP).
+    /// RFC 8830 `a=msid` bindings on this track.
     pub msids: Vec<Msid>,
-    /// Offer's `a=rid` lines (when Simulcast is negotiated on WHIP).
+    /// `a=rid` lines (when Simulcast is negotiated on WHIP).
     pub rids: Vec<Rid>,
-    /// Offer's `a=simulcast` attribute (flipped to `recv` in WHIP Answer).
+    /// `a=simulcast` attribute.
     pub simulcast: Option<Simulcast>,
     /// Ordered Simulcast layers negotiated on this track (empty for single-layer streams).
     pub simulcast_layers: Vec<NegotiatedSimulcastLayer>,
@@ -197,7 +201,103 @@ pub struct WhepOfferParams<'a> {
     pub whep_msid: WhepMsidConfig,
 }
 
-/// Build local host candidates (`UDP` + optional `ICE-TCP` `tcptype passive`) with RFC 8445 §5.1.2.1 priorities.
+/// Client-side Simulcast layer specification for WHIP Offer construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhipSimulcastLayerSpec {
+    pub rid: String,
+    pub ssrc: u32,
+    pub rtx_ssrc: Option<u32>,
+    pub paused: bool,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub max_br: Option<u64>,
+}
+
+impl WhipSimulcastLayerSpec {
+    pub fn new(rid: impl Into<String>, ssrc: u32, rtx_ssrc: Option<u32>) -> Self {
+        Self {
+            rid: rid.into(),
+            ssrc,
+            rtx_ssrc,
+            paused: false,
+            max_width: None,
+            max_height: None,
+            max_br: None,
+        }
+    }
+
+    pub fn with_resolution(mut self, width: u32, height: u32, max_br: Option<u64>) -> Self {
+        self.max_width = Some(width);
+        self.max_height = Some(height);
+        self.max_br = max_br;
+        self
+    }
+
+    pub fn with_paused(mut self, paused: bool) -> Self {
+        self.paused = paused;
+        self
+    }
+}
+
+/// Parameters for constructing a client WHIP Offer (`a=sendonly`).
+pub struct WhipClientOfferParams<'a> {
+    pub local_ufrag: &'a str,
+    pub local_pwd: &'a str,
+    pub cert_fingerprint: &'a str,
+    pub local_candidates: &'a [Candidate],
+    pub stream_id: &'a str,
+    pub video_codec: Option<RtpVideoCodec>,
+    pub video_fmtp: Option<String>,
+    pub enable_video_rtx: bool,
+    pub simulcast_layers: &'a [WhipSimulcastLayerSpec],
+    pub audio_codec: Option<RtpAudioCodec>,
+    pub enable_trickle: bool,
+}
+
+/// Parameters for constructing a client WHEP Offer (`a=recvonly`).
+pub struct WhepClientOfferParams<'a> {
+    pub local_ufrag: &'a str,
+    pub local_pwd: &'a str,
+    pub cert_fingerprint: &'a str,
+    pub local_candidates: &'a [Candidate],
+    pub want_video: bool,
+    pub want_audio: bool,
+    pub preferred_video_codec: Option<RtpVideoCodec>,
+    pub enable_trickle: bool,
+}
+
+/// Parameters for negotiating a server-generated WHEP Offer into a client Answer (`PATCH application/sdp`).
+pub struct WhepClientAnswerParams<'a> {
+    pub server_offer_sdp: &'a str,
+    pub local_ufrag: &'a str,
+    pub local_pwd: &'a str,
+    pub cert_fingerprint: &'a str,
+    pub local_candidates: &'a [Candidate],
+    pub want_video: bool,
+    pub want_audio: bool,
+}
+
+/// Client-side negotiated WebRTC session state.
+#[derive(Debug, Clone)]
+pub struct ClientNegotiatedSession {
+    pub role: SessionRole,
+    /// Client's generated Offer SDP (Client-Offer mode) or Answer SDP (WHEP Server-Offer mode).
+    pub local_sdp: String,
+    pub remote_ufrag: String,
+    pub remote_pwd: String,
+    pub remote_fingerprint: Option<String>,
+    pub remote_candidates: Vec<Candidate>,
+    pub remote_ice_lite: bool,
+    /// Client's negotiated DTLS `a=setup` role (`SetupRole::Active` = DTLS client, `SetupRole::Passive` = DTLS server).
+    pub dtls_setup: SetupRole,
+    pub extmap: NegotiatedExtMap,
+    pub transport_cc: bool,
+    pub msid_semantic: MsidSemantic,
+    pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
+    pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+}
+
+/// Build server local host candidates (`UDP` + optional `ICE-TCP` `tcptype passive`) with RFC 8445 §5.1.2.1 priorities.
 pub fn build_local_candidates(
     candidate_ips: &[IpAddr],
     udp_port: u16,
@@ -213,16 +313,1072 @@ pub fn build_local_candidates(
     out
 }
 
+/// Build client local host candidates (`UDP` and/or RFC 6544 §4.5 `tcptype active` port `9`).
+pub fn build_client_local_candidates(
+    candidate_ips: &[IpAddr],
+    udp_port: Option<u16>,
+    advertise_tcp_active: bool,
+) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for (idx, &ip) in candidate_ips.iter().enumerate() {
+        if let Some(up) = udp_port {
+            out.push(Candidate::udp_host_indexed(idx, ip, up));
+        }
+        if advertise_tcp_active {
+            out.push(Candidate::tcp_active_host(idx, ip, 9));
+        }
+    }
+    out
+}
+
+fn default_video_fmtp(codec: RtpVideoCodec) -> Option<String> {
+    match codec {
+        RtpVideoCodec::H264 => Some(
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+        ),
+        RtpVideoCodec::H265 | RtpVideoCodec::Vp8 => None,
+        RtpVideoCodec::Vp9 => Some("profile-id=0".to_owned()),
+        RtpVideoCodec::Av1 => Some("level-idx=8;profile=0;tier=0".to_owned()),
+    }
+}
+
+/// Construct a client WHIP Offer SDP (`a=sendonly`, single-layer or RFC 8851/8853 Simulcast).
+pub fn build_whip_client_offer(
+    params: WhipClientOfferParams<'_>,
+) -> WebRtcProtoResult<ClientNegotiatedSession> {
+    if params.video_codec.is_none() && params.audio_codec.is_none() {
+        return Err(WebRtcProtoError::Negotiation(
+            "WHIP client offer requires at least one video or audio track".into(),
+        ));
+    }
+
+    let mut rng = rand::rng();
+    let sess_id: u64 = rng.random_range(1_000_000..9_999_999_999);
+    let cname = format!("yams-cli-{}", params.local_ufrag);
+    let stream_id = sanitize_msid_token(params.stream_id, "yams-whip");
+    let has_simulcast = params.simulcast_layers.len() >= 2;
+
+    let extmap = NegotiatedExtMap {
+        mid: Some(1),
+        abs_send_time: Some(3),
+        transport_wide_cc: Some(5),
+        rtp_stream_id: has_simulcast.then_some(10),
+        repaired_rtp_stream_id: (has_simulcast && params.enable_video_rtx).then_some(11),
+    };
+
+    let mut media_sections = Vec::new();
+    let mut bundle_mids = Vec::new();
+    let mut video_track = None;
+    let mut audio_track = None;
+
+    if let Some(v_codec) = params.video_codec {
+        let mid = "0".to_owned();
+        let is_first = bundle_mids.is_empty();
+        bundle_mids.push(mid.clone());
+
+        let pt = v_codec.default_payload_type();
+        let rtx_pt = v_codec.default_rtx_payload_type();
+        let fmtp = params.video_fmtp.or_else(|| default_video_fmtp(v_codec));
+        let msid = Msid::with_track(stream_id.clone(), "video0");
+
+        let (primary_ssrc, primary_rtx_ssrc, rids, simulcast, sim_layers) = if has_simulcast {
+            let mut rids = Vec::with_capacity(params.simulcast_layers.len());
+            let mut sc_streams = Vec::with_capacity(params.simulcast_layers.len());
+            let mut negotiated_layers = Vec::with_capacity(params.simulcast_layers.len());
+
+            for layer in params.simulcast_layers {
+                let mut rid_params = Vec::new();
+                if let Some(w) = layer.max_width {
+                    rid_params.push(format!("max-width={w}"));
+                }
+                if let Some(h) = layer.max_height {
+                    rid_params.push(format!("max-height={h}"));
+                }
+                if let Some(br) = layer.max_br {
+                    rid_params.push(format!("max-br={br}"));
+                }
+                let param_str = (!rid_params.is_empty()).then(|| rid_params.join(";"));
+                rids.push(Rid::new(layer.rid.clone(), RidDirection::Send, param_str));
+                sc_streams.push(SimulcastStream::single(layer.rid.clone(), layer.paused));
+                negotiated_layers.push(NegotiatedSimulcastLayer {
+                    rid: layer.rid.clone(),
+                    paused: layer.paused,
+                    max_width: layer.max_width,
+                    max_height: layer.max_height,
+                    max_br: layer.max_br,
+                    ssrc: Some(layer.ssrc),
+                    rtx_ssrc: if params.enable_video_rtx {
+                        layer.rtx_ssrc
+                    } else {
+                        None
+                    },
+                });
+            }
+            let first = &params.simulcast_layers[0];
+            (
+                first.ssrc,
+                if params.enable_video_rtx {
+                    first.rtx_ssrc.unwrap_or_else(|| first.ssrc.wrapping_add(1))
+                } else {
+                    0
+                },
+                rids,
+                Some(Simulcast {
+                    send: sc_streams,
+                    recv: Vec::new(),
+                }),
+                negotiated_layers,
+            )
+        } else {
+            let ssrc = params
+                .simulcast_layers
+                .first()
+                .map(|l| l.ssrc)
+                .unwrap_or_else(|| rng.random_range(100_000..u32::MAX - 4));
+            let rtx_ssrc = params
+                .simulcast_layers
+                .first()
+                .and_then(|l| l.rtx_ssrc)
+                .unwrap_or_else(|| ssrc.wrapping_add(1));
+            (ssrc, rtx_ssrc, Vec::new(), None, Vec::new())
+        };
+
+        let rtx = params.enable_video_rtx.then_some(NegotiatedRtx {
+            payload_type: rtx_pt,
+            ssrc: primary_rtx_ssrc,
+            remote_ssrc: None,
+            rtx_time_ms: Some(3000),
+        });
+
+        let track = NegotiatedTrack {
+            mid: mid.clone(),
+            payload_type: pt,
+            clock_rate: v_codec.clock_rate(),
+            ssrc: primary_ssrc,
+            remote_ssrc: None,
+            codec: v_codec,
+            fmtp: fmtp.clone(),
+            rtx,
+            msids: vec![msid.clone()],
+            rids: rids.clone(),
+            simulcast: simulcast.clone(),
+            simulcast_layers: sim_layers.clone(),
+        };
+
+        let mut attrs = vec![
+            Mid(mid).into_attr(),
+            RtcpMux.into_attr(),
+            RtcpRsize.into_attr(),
+            IceUfrag(params.local_ufrag.to_owned()).into_attr(),
+            IcePwd(params.local_pwd.to_owned()).into_attr(),
+        ];
+        if params.enable_trickle {
+            attrs.push(IceOptions::trickle().into_attr());
+        }
+        attrs.push(Fingerprint::sha256(params.cert_fingerprint).into_attr());
+        attrs.push(Setup(SetupRole::Actpass).into_attr());
+
+        if let Some(id) = extmap.mid {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_MID).into_attr());
+        }
+        if let Some(id) = extmap.abs_send_time {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_ABS_SEND_TIME).into_attr());
+        }
+        if let Some(id) = extmap.transport_wide_cc {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_TRANSPORT_WIDE_CC).into_attr());
+        }
+        if let Some(id) = extmap.rtp_stream_id {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_RTP_STREAM_ID).into_attr());
+        }
+        if let Some(id) = extmap.repaired_rtp_stream_id {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_REPAIRED_RTP_STREAM_ID).into_attr());
+        }
+
+        attrs.push(SDPAttribute::MediaDirection(MediaDirection::SendOnly));
+        attrs.push(msid.clone().into_attr());
+        attrs.push(SDPAttribute::RtpMap(RtpMap {
+            payload_type: pt,
+            encoding_name: v_codec.as_sdp_name().to_owned(),
+            clock_rate: u64::from(v_codec.clock_rate()),
+            encoding_params: None,
+        }));
+        if let Some(f) = fmtp {
+            attrs.push(SDPAttribute::Fmtp(FormatParameters { fmt: pt, params: f }));
+        }
+        attrs.push(RtcpFb::nack(pt).into_attr());
+        attrs.push(RtcpFb::nack_pli(pt).into_attr());
+        attrs.push(RtcpFb::ccm_fir(pt).into_attr());
+        attrs.push(RtcpFb::goog_remb(pt).into_attr());
+        attrs.push(RtcpFb::transport_cc(pt).into_attr());
+
+        let mut media_formats = vec![pt.to_string()];
+        if let Some(rtx_cfg) = rtx {
+            media_formats.push(rtx_cfg.payload_type.to_string());
+            attrs.push(SDPAttribute::RtpMap(RtpMap {
+                payload_type: rtx_cfg.payload_type,
+                encoding_name: SUBTYPE_RTX.to_owned(),
+                clock_rate: u64::from(v_codec.clock_rate()),
+                encoding_params: None,
+            }));
+            let mut rtx_fmtp = RtxFmtp::new(pt);
+            if let Some(ms) = rtx_cfg.rtx_time_ms {
+                rtx_fmtp = rtx_fmtp.with_rtx_time(ms);
+            }
+            attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                fmt: rtx_cfg.payload_type,
+                params: rtx_fmtp.to_string(),
+            }));
+        }
+
+        if has_simulcast {
+            let mut sim_ssrcs = Vec::with_capacity(sim_layers.len());
+            for layer in &sim_layers {
+                if let Some(s) = layer.ssrc {
+                    sim_ssrcs.push(s);
+                    if let Some(rs) = layer.rtx_ssrc {
+                        attrs.push(SsrcGroup::fid(s, rs).into_attr());
+                    }
+                    attrs.push(Ssrc::cname(s, &cname).into_attr());
+                    attrs.push(Ssrc::msid(s, &stream_id, "video0").into_attr());
+                    if let Some(rs) = layer.rtx_ssrc {
+                        attrs.push(Ssrc::cname(rs, &cname).into_attr());
+                    }
+                }
+            }
+            if sim_ssrcs.len() >= 2 {
+                attrs.push(
+                    SsrcGroup {
+                        semantics: SsrcGroupSemantics::Sim,
+                        ssrcs: sim_ssrcs,
+                    }
+                    .into_attr(),
+                );
+            }
+            for rid in rids {
+                attrs.push(rid.into_attr());
+            }
+            if let Some(sc) = simulcast {
+                attrs.push(sc.into_attr());
+            }
+        } else {
+            if let Some(rtx_cfg) = rtx {
+                attrs.push(SsrcGroup::fid(primary_ssrc, rtx_cfg.ssrc).into_attr());
+            }
+            attrs.push(Ssrc::cname(primary_ssrc, &cname).into_attr());
+            attrs.push(Ssrc::msid(primary_ssrc, &stream_id, "video0").into_attr());
+            if let Some(rtx_cfg) = rtx {
+                attrs.push(Ssrc::cname(rtx_cfg.ssrc, &cname).into_attr());
+            }
+        }
+
+        if is_first {
+            for cand in params.local_candidates {
+                attrs.push(cand.clone().into_attr());
+            }
+        }
+
+        media_sections.push(build_sdp_media_section(
+            SDPMediaType::Video,
+            media_formats,
+            attrs,
+        ));
+        video_track = Some(track);
+    }
+
+    if let Some(a_codec) = params.audio_codec {
+        let mid = if video_track.is_some() { "1" } else { "0" }.to_owned();
+        let is_first = bundle_mids.is_empty();
+        bundle_mids.push(mid.clone());
+
+        let pt = a_codec.default_payload_type();
+        let ssrc: u32 = rng.random_range(100_000..u32::MAX);
+        let fmtp = "minptime=10;useinbandfec=1".to_owned();
+        let msid = Msid::with_track(stream_id.clone(), "audio0");
+
+        let track = NegotiatedTrack {
+            mid: mid.clone(),
+            payload_type: pt,
+            clock_rate: a_codec.default_clock_rate(),
+            ssrc,
+            remote_ssrc: None,
+            codec: a_codec,
+            fmtp: Some(fmtp.clone()),
+            rtx: None,
+            msids: vec![msid.clone()],
+            rids: Vec::new(),
+            simulcast: None,
+            simulcast_layers: Vec::new(),
+        };
+
+        let mut attrs = vec![
+            Mid(mid).into_attr(),
+            RtcpMux.into_attr(),
+            RtcpRsize.into_attr(),
+            IceUfrag(params.local_ufrag.to_owned()).into_attr(),
+            IcePwd(params.local_pwd.to_owned()).into_attr(),
+        ];
+        if params.enable_trickle {
+            attrs.push(IceOptions::trickle().into_attr());
+        }
+        attrs.push(Fingerprint::sha256(params.cert_fingerprint).into_attr());
+        attrs.push(Setup(SetupRole::Actpass).into_attr());
+
+        if let Some(id) = extmap.mid {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_MID).into_attr());
+        }
+        if let Some(id) = extmap.abs_send_time {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_ABS_SEND_TIME).into_attr());
+        }
+        if let Some(id) = extmap.transport_wide_cc {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_TRANSPORT_WIDE_CC).into_attr());
+        }
+
+        attrs.push(SDPAttribute::MediaDirection(MediaDirection::SendOnly));
+        attrs.push(msid.into_attr());
+        attrs.push(SDPAttribute::RtpMap(RtpMap {
+            payload_type: pt,
+            encoding_name: a_codec.as_sdp_name().to_owned(),
+            clock_rate: u64::from(a_codec.default_clock_rate()),
+            encoding_params: a_codec.rtp_channels().map(u64::from),
+        }));
+        attrs.push(SDPAttribute::Fmtp(FormatParameters {
+            fmt: pt,
+            params: fmtp,
+        }));
+        attrs.push(RtcpFb::transport_cc(pt).into_attr());
+        attrs.push(Ssrc::cname(ssrc, &cname).into_attr());
+        attrs.push(Ssrc::msid(ssrc, &stream_id, "audio0").into_attr());
+
+        if is_first {
+            for cand in params.local_candidates {
+                attrs.push(cand.clone().into_attr());
+            }
+        }
+
+        media_sections.push(build_sdp_media_section(
+            SDPMediaType::Audio,
+            vec![pt.to_string()],
+            attrs,
+        ));
+        audio_track = Some(track);
+    }
+
+    let msid_semantic = collect_tracks_msid_semantic(video_track.as_ref(), audio_track.as_ref());
+    let mut session_attrs = Vec::new();
+    if params.enable_trickle {
+        session_attrs.push(IceOptions::trickle().into_attr());
+    }
+    session_attrs.push(Group::bundle(bundle_mids).into_attr());
+    session_attrs.push(msid_semantic.clone().into_attr());
+
+    let offer = build_sdp_root(sess_id, session_attrs, media_sections);
+
+    Ok(ClientNegotiatedSession {
+        role: SessionRole::WhipPublish,
+        local_sdp: offer.to_string(),
+        remote_ufrag: String::new(),
+        remote_pwd: String::new(),
+        remote_fingerprint: None,
+        remote_candidates: Vec::new(),
+        remote_ice_lite: false,
+        dtls_setup: SetupRole::Active,
+        extmap,
+        transport_cc: true,
+        msid_semantic,
+        video: video_track,
+        audio: audio_track,
+    })
+}
+
+/// Construct a client WHEP Offer SDP (`a=recvonly`) advertising all 5 supported video codecs
+/// (`H264`, `H265`, `AV1`, `VP9`, `VP8`) + per-codec RFC 4588 RTX + `Opus`.
+pub fn build_whep_client_offer(
+    params: WhepClientOfferParams<'_>,
+) -> WebRtcProtoResult<ClientNegotiatedSession> {
+    if !params.want_video && !params.want_audio {
+        return Err(WebRtcProtoError::Negotiation(
+            "WHEP client offer requires want_video or want_audio".into(),
+        ));
+    }
+
+    let mut rng = rand::rng();
+    let sess_id: u64 = rng.random_range(1_000_000..9_999_999_999);
+    let extmap = NegotiatedExtMap {
+        mid: Some(1),
+        abs_send_time: Some(3),
+        transport_wide_cc: Some(5),
+        rtp_stream_id: None,
+        repaired_rtp_stream_id: None,
+    };
+
+    let mut media_sections = Vec::new();
+    let mut bundle_mids = Vec::new();
+    let mut video_track = None;
+    let mut audio_track = None;
+
+    if params.want_video {
+        let mid = "0".to_owned();
+        let is_first = bundle_mids.is_empty();
+        bundle_mids.push(mid.clone());
+
+        let mut codecs = vec![
+            RtpVideoCodec::H264,
+            RtpVideoCodec::H265,
+            RtpVideoCodec::Av1,
+            RtpVideoCodec::Vp9,
+            RtpVideoCodec::Vp8,
+        ];
+        if let Some(pref) = params.preferred_video_codec {
+            codecs.retain(|&c| c != pref);
+            codecs.insert(0, pref);
+        }
+
+        let primary_codec = codecs[0];
+        let local_rx_ssrc: u32 = rng.random_range(100_000..u32::MAX - 2);
+
+        let mut attrs = vec![
+            Mid(mid.clone()).into_attr(),
+            RtcpMux.into_attr(),
+            RtcpRsize.into_attr(),
+            IceUfrag(params.local_ufrag.to_owned()).into_attr(),
+            IcePwd(params.local_pwd.to_owned()).into_attr(),
+        ];
+        if params.enable_trickle {
+            attrs.push(IceOptions::trickle().into_attr());
+        }
+        attrs.push(Fingerprint::sha256(params.cert_fingerprint).into_attr());
+        attrs.push(Setup(SetupRole::Actpass).into_attr());
+
+        if let Some(id) = extmap.mid {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_MID).into_attr());
+        }
+        if let Some(id) = extmap.abs_send_time {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_ABS_SEND_TIME).into_attr());
+        }
+        if let Some(id) = extmap.transport_wide_cc {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_TRANSPORT_WIDE_CC).into_attr());
+        }
+        attrs.push(SDPAttribute::MediaDirection(MediaDirection::RecvOnly));
+
+        let mut media_formats = Vec::with_capacity(codecs.len() * 2);
+        for c in &codecs {
+            let pt = c.default_payload_type();
+            let rtx_pt = c.default_rtx_payload_type();
+            media_formats.push(pt.to_string());
+            media_formats.push(rtx_pt.to_string());
+
+            attrs.push(SDPAttribute::RtpMap(RtpMap {
+                payload_type: pt,
+                encoding_name: c.as_sdp_name().to_owned(),
+                clock_rate: u64::from(c.clock_rate()),
+                encoding_params: None,
+            }));
+            if let Some(fmtp) = default_video_fmtp(*c) {
+                attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                    fmt: pt,
+                    params: fmtp,
+                }));
+            }
+            attrs.push(RtcpFb::nack(pt).into_attr());
+            attrs.push(RtcpFb::nack_pli(pt).into_attr());
+            attrs.push(RtcpFb::ccm_fir(pt).into_attr());
+            attrs.push(RtcpFb::goog_remb(pt).into_attr());
+            attrs.push(RtcpFb::transport_cc(pt).into_attr());
+
+            attrs.push(SDPAttribute::RtpMap(RtpMap {
+                payload_type: rtx_pt,
+                encoding_name: SUBTYPE_RTX.to_owned(),
+                clock_rate: u64::from(c.clock_rate()),
+                encoding_params: None,
+            }));
+            attrs.push(SDPAttribute::Fmtp(FormatParameters {
+                fmt: rtx_pt,
+                params: RtxFmtp::new(pt).to_string(),
+            }));
+        }
+
+        if is_first {
+            for cand in params.local_candidates {
+                attrs.push(cand.clone().into_attr());
+            }
+        }
+
+        media_sections.push(build_sdp_media_section(
+            SDPMediaType::Video,
+            media_formats,
+            attrs,
+        ));
+        video_track = Some(NegotiatedTrack {
+            mid,
+            payload_type: primary_codec.default_payload_type(),
+            clock_rate: primary_codec.clock_rate(),
+            ssrc: local_rx_ssrc,
+            remote_ssrc: None,
+            codec: primary_codec,
+            fmtp: default_video_fmtp(primary_codec),
+            rtx: Some(NegotiatedRtx {
+                payload_type: primary_codec.default_rtx_payload_type(),
+                ssrc: local_rx_ssrc.wrapping_add(1),
+                remote_ssrc: None,
+                rtx_time_ms: None,
+            }),
+            msids: Vec::new(),
+            rids: Vec::new(),
+            simulcast: None,
+            simulcast_layers: Vec::new(),
+        });
+    }
+
+    if params.want_audio {
+        let mid = if video_track.is_some() { "1" } else { "0" }.to_owned();
+        let is_first = bundle_mids.is_empty();
+        bundle_mids.push(mid.clone());
+
+        let pt = RtpAudioCodec::Opus.default_payload_type();
+        let local_rx_ssrc: u32 = rng.random_range(100_000..u32::MAX);
+
+        let mut attrs = vec![
+            Mid(mid.clone()).into_attr(),
+            RtcpMux.into_attr(),
+            RtcpRsize.into_attr(),
+            IceUfrag(params.local_ufrag.to_owned()).into_attr(),
+            IcePwd(params.local_pwd.to_owned()).into_attr(),
+        ];
+        if params.enable_trickle {
+            attrs.push(IceOptions::trickle().into_attr());
+        }
+        attrs.push(Fingerprint::sha256(params.cert_fingerprint).into_attr());
+        attrs.push(Setup(SetupRole::Actpass).into_attr());
+
+        if let Some(id) = extmap.mid {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_MID).into_attr());
+        }
+        if let Some(id) = extmap.abs_send_time {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_ABS_SEND_TIME).into_attr());
+        }
+        if let Some(id) = extmap.transport_wide_cc {
+            attrs.push(ExtMap::new(id as u16, EXTMAP_URI_TRANSPORT_WIDE_CC).into_attr());
+        }
+        attrs.push(SDPAttribute::MediaDirection(MediaDirection::RecvOnly));
+        attrs.push(SDPAttribute::RtpMap(RtpMap {
+            payload_type: pt,
+            encoding_name: RtpAudioCodec::Opus.as_sdp_name().to_owned(),
+            clock_rate: u64::from(RtpAudioCodec::Opus.default_clock_rate()),
+            encoding_params: RtpAudioCodec::Opus.rtp_channels().map(u64::from),
+        }));
+        attrs.push(SDPAttribute::Fmtp(FormatParameters {
+            fmt: pt,
+            params: "minptime=10;useinbandfec=1".to_owned(),
+        }));
+        attrs.push(RtcpFb::transport_cc(pt).into_attr());
+
+        if is_first {
+            for cand in params.local_candidates {
+                attrs.push(cand.clone().into_attr());
+            }
+        }
+
+        media_sections.push(build_sdp_media_section(
+            SDPMediaType::Audio,
+            vec![pt.to_string()],
+            attrs,
+        ));
+        audio_track = Some(NegotiatedTrack {
+            mid,
+            payload_type: pt,
+            clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
+            ssrc: local_rx_ssrc,
+            remote_ssrc: None,
+            codec: RtpAudioCodec::Opus,
+            fmtp: Some("minptime=10;useinbandfec=1".to_owned()),
+            rtx: None,
+            msids: Vec::new(),
+            rids: Vec::new(),
+            simulcast: None,
+            simulcast_layers: Vec::new(),
+        });
+    }
+
+    let mut session_attrs = Vec::new();
+    if params.enable_trickle {
+        session_attrs.push(IceOptions::trickle().into_attr());
+    }
+    session_attrs.push(Group::bundle(bundle_mids).into_attr());
+    session_attrs.push(MsidSemantic::wms_empty().into_attr());
+
+    let offer = build_sdp_root(sess_id, session_attrs, media_sections);
+
+    Ok(ClientNegotiatedSession {
+        role: SessionRole::WhepPlay,
+        local_sdp: offer.to_string(),
+        remote_ufrag: String::new(),
+        remote_pwd: String::new(),
+        remote_fingerprint: None,
+        remote_candidates: Vec::new(),
+        remote_ice_lite: false,
+        dtls_setup: SetupRole::Active,
+        extmap,
+        transport_cc: true,
+        msid_semantic: MsidSemantic::wms_empty(),
+        video: video_track,
+        audio: audio_track,
+    })
+}
+
+/// Apply the server's `201 Created` SDP Answer to a client-offered WHIP or WHEP session.
+pub fn apply_client_offer_answer(
+    session: &mut ClientNegotiatedSession,
+    server_answer_sdp: &str,
+) -> WebRtcProtoResult<()> {
+    let answer = Sdp::reader().read_from(server_answer_sdp)?;
+
+    let remote_ufrag = find_attr::<IceUfrag>(&answer)
+        .map(|u| u.0)
+        .ok_or_else(|| WebRtcProtoError::Negotiation("server answer missing a=ice-ufrag".into()))?;
+    let remote_pwd = find_attr::<IcePwd>(&answer)
+        .map(|p| p.0)
+        .ok_or_else(|| WebRtcProtoError::Negotiation("server answer missing a=ice-pwd".into()))?;
+    let remote_fingerprint = find_sha256_fingerprint(&answer);
+    if remote_fingerprint.is_none() {
+        return Err(WebRtcProtoError::Negotiation(
+            "server answer missing a=fingerprint".into(),
+        ));
+    }
+
+    let server_setup = find_attr::<Setup>(&answer)
+        .map(|s| s.0)
+        .unwrap_or(SetupRole::Passive);
+    let client_setup = match server_setup {
+        SetupRole::Passive => SetupRole::Active,
+        SetupRole::Active => SetupRole::Passive,
+        other => {
+            return Err(WebRtcProtoError::Negotiation(format!(
+                "invalid server answer a=setup:{other:?}"
+            )));
+        }
+    };
+
+    let mut merged_extmap = NegotiatedExtMap::default();
+    let mut twcc = false;
+
+    for m in &answer.media_description {
+        if m.media_line.port.port == 0 {
+            match m.media_line.media_type {
+                SDPMediaType::Video => session.video = None,
+                SDPMediaType::Audio => session.audio = None,
+                _ => {}
+            }
+            continue;
+        }
+
+        let media_ext = extract_extmap(&answer.attributes, &m.attributes);
+        if merged_extmap.mid.is_none() {
+            merged_extmap.mid = media_ext.mid;
+        }
+        if merged_extmap.abs_send_time.is_none() {
+            merged_extmap.abs_send_time = media_ext.abs_send_time;
+        }
+        if merged_extmap.transport_wide_cc.is_none() {
+            merged_extmap.transport_wide_cc = media_ext.transport_wide_cc;
+        }
+        if merged_extmap.rtp_stream_id.is_none() {
+            merged_extmap.rtp_stream_id = media_ext.rtp_stream_id;
+        }
+        if merged_extmap.repaired_rtp_stream_id.is_none() {
+            merged_extmap.repaired_rtp_stream_id = media_ext.repaired_rtp_stream_id;
+        }
+
+        match m.media_line.media_type {
+            SDPMediaType::Video => {
+                if let Some(ref mut v) = session.video {
+                    if let Some((pt, codec, fmtp)) = match_first_video_in_media(m) {
+                        v.payload_type = pt;
+                        v.codec = codec;
+                        v.clock_rate = codec.clock_rate();
+                        v.fmtp = fmtp;
+                        if media_ext.transport_wide_cc.is_some()
+                            && offer_supports_transport_cc(m, pt)
+                        {
+                            twcc = true;
+                        }
+                        let (rem_ssrc, rem_rtx_ssrc) = extract_media_ssrcs(m);
+                        if rem_ssrc.is_some() {
+                            v.remote_ssrc = rem_ssrc;
+                        }
+                        if session.role == SessionRole::WhepPlay {
+                            v.msids = extract_media_msids(m, rem_ssrc);
+                        }
+                        if let Some((ans_rtx_pt, rtx_time_ms)) =
+                            match_rtx_for_pt(m, pt, u64::from(codec.clock_rate()))
+                        {
+                            let local_rtx_ssrc = v
+                                .rtx
+                                .map(|r| r.ssrc)
+                                .unwrap_or_else(|| v.ssrc.wrapping_add(1));
+                            v.rtx = Some(NegotiatedRtx {
+                                payload_type: ans_rtx_pt,
+                                ssrc: local_rtx_ssrc,
+                                remote_ssrc: rem_rtx_ssrc,
+                                rtx_time_ms,
+                            });
+                        } else {
+                            v.rtx = None;
+                        }
+                    } else {
+                        session.video = None;
+                    }
+                }
+            }
+            SDPMediaType::Audio => {
+                if let Some(ref mut a) = session.audio {
+                    if let Some((pt, fmtp)) = match_opus(m) {
+                        a.payload_type = pt;
+                        a.fmtp = fmtp;
+                        if media_ext.transport_wide_cc.is_some()
+                            && offer_supports_transport_cc(m, pt)
+                        {
+                            twcc = true;
+                        }
+                        let (rem_ssrc, _) = extract_media_ssrcs(m);
+                        if rem_ssrc.is_some() {
+                            a.remote_ssrc = rem_ssrc;
+                        }
+                        if session.role == SessionRole::WhepPlay {
+                            a.msids = extract_media_msids(m, rem_ssrc);
+                        }
+                    } else {
+                        session.audio = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if session.video.is_none() && session.audio.is_none() {
+        return Err(WebRtcProtoError::Negotiation(
+            "server rejected all offered video and audio media tracks".into(),
+        ));
+    }
+
+    session.remote_ufrag = remote_ufrag;
+    session.remote_pwd = remote_pwd;
+    session.remote_fingerprint = remote_fingerprint;
+    session.remote_candidates = extract_candidates(&answer);
+    session.remote_ice_lite = find_attr::<IceLite>(&answer).is_some();
+    session.dtls_setup = client_setup;
+    session.extmap = merged_extmap;
+    session.transport_cc = twcc;
+    if session.role == SessionRole::WhepPlay {
+        session.msid_semantic = answer
+            .attributes
+            .iter()
+            .find_map(|a| MsidSemantic::try_from_attr(a).ok())
+            .unwrap_or_else(|| {
+                collect_tracks_msid_semantic(session.video.as_ref(), session.audio.as_ref())
+            });
+    }
+    Ok(())
+}
+
+/// Negotiate a server-generated WHEP Offer SDP (from empty `POST`) into a client `a=recvonly` Answer SDP.
+pub fn negotiate_whep_server_offer_as_client(
+    params: WhepClientAnswerParams<'_>,
+) -> WebRtcProtoResult<ClientNegotiatedSession> {
+    let offer = Sdp::reader().read_from(params.server_offer_sdp)?;
+
+    let remote_ufrag = find_attr::<IceUfrag>(&offer)
+        .map(|u| u.0)
+        .ok_or_else(|| WebRtcProtoError::Negotiation("server offer missing a=ice-ufrag".into()))?;
+    let remote_pwd = find_attr::<IcePwd>(&offer)
+        .map(|p| p.0)
+        .ok_or_else(|| WebRtcProtoError::Negotiation("server offer missing a=ice-pwd".into()))?;
+    let remote_fingerprint = find_sha256_fingerprint(&offer);
+    if remote_fingerprint.is_none() {
+        return Err(WebRtcProtoError::Negotiation(
+            "server offer missing a=fingerprint".into(),
+        ));
+    }
+    let remote_candidates = extract_candidates(&offer);
+    let remote_ice_lite = find_attr::<IceLite>(&offer).is_some();
+    let offer_trickle = find_attr::<IceOptions>(&offer).is_some_and(|o| o.has_trickle());
+
+    let client_dtls_setup = match find_attr::<Setup>(&offer).map(|s| s.0) {
+        Some(SetupRole::Active) => SetupRole::Passive,
+        Some(SetupRole::Passive | SetupRole::Actpass) | None => SetupRole::Active,
+        Some(SetupRole::Holdconn) => {
+            return Err(WebRtcProtoError::Negotiation(
+                "server offer a=setup:holdconn is not supported".into(),
+            ));
+        }
+    };
+
+    let mut rng = rand::rng();
+    let sess_id: u64 = rng.random_range(1_000_000..9_999_999_999);
+    let cname = format!("yams-cli-{}", params.local_ufrag);
+
+    let mut answer_media_sections = Vec::with_capacity(offer.media_description.len());
+    let mut bundle_mids = Vec::new();
+    let mut negotiated_video: Option<NegotiatedTrack<RtpVideoCodec>> = None;
+    let mut negotiated_audio: Option<NegotiatedTrack<RtpAudioCodec>> = None;
+    let mut session_extmap = NegotiatedExtMap::default();
+    let mut transport_cc_enabled = false;
+
+    for (idx, m) in offer.media_description.iter().enumerate() {
+        let mid = m
+            .attributes
+            .iter()
+            .find_map(|a| Mid::try_from_attr(a).ok())
+            .map(|m| m.0)
+            .unwrap_or_else(|| idx.to_string());
+
+        let matched = match &m.media_line.media_type {
+            SDPMediaType::Video
+                if params.want_video
+                    && m.media_line.port.port != 0
+                    && negotiated_video.is_none() =>
+            {
+                match_first_video_in_media(m).map(|(pt, codec, fmtp)| {
+                    let ssrc: u32 = rng.random_range(100_000..u32::MAX - 2);
+                    let rtx_ssrc = ssrc.wrapping_add(1);
+                    let (remote_ssrc, remote_rtx_ssrc) = extract_media_ssrcs(m);
+                    let rtx = match_rtx_for_pt(m, pt, u64::from(codec.clock_rate())).map(
+                        |(rtx_pt, rtx_time_ms)| NegotiatedRtx {
+                            payload_type: rtx_pt,
+                            ssrc: rtx_ssrc,
+                            remote_ssrc: remote_rtx_ssrc,
+                            rtx_time_ms,
+                        },
+                    );
+                    let msids = extract_media_msids(m, remote_ssrc);
+                    let track = NegotiatedTrack {
+                        mid: mid.clone(),
+                        payload_type: pt,
+                        clock_rate: codec.clock_rate(),
+                        ssrc,
+                        remote_ssrc,
+                        codec,
+                        fmtp,
+                        rtx,
+                        msids,
+                        rids: Vec::new(),
+                        simulcast: None,
+                        simulcast_layers: Vec::new(),
+                    };
+                    negotiated_video = Some(track.clone());
+                    track.map_codec(RtpCodec::Video)
+                })
+            }
+            SDPMediaType::Audio
+                if params.want_audio
+                    && m.media_line.port.port != 0
+                    && negotiated_audio.is_none() =>
+            {
+                match_opus(m).map(|(pt, fmtp)| {
+                    let ssrc: u32 = rng.random_range(100_000..u32::MAX);
+                    let (remote_ssrc, _) = extract_media_ssrcs(m);
+                    let msids = extract_media_msids(m, remote_ssrc);
+                    let track = NegotiatedTrack {
+                        mid: mid.clone(),
+                        payload_type: pt,
+                        clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
+                        ssrc,
+                        remote_ssrc,
+                        codec: RtpAudioCodec::Opus,
+                        fmtp,
+                        rtx: None,
+                        msids,
+                        rids: Vec::new(),
+                        simulcast: None,
+                        simulcast_layers: Vec::new(),
+                    };
+                    negotiated_audio = Some(track.clone());
+                    track.map_codec(RtpCodec::Audio)
+                })
+            }
+            _ => None,
+        };
+
+        if let Some(track) = matched {
+            let is_bundle_tag = bundle_mids.is_empty();
+            bundle_mids.push(mid.clone());
+            let media_extmap = extract_extmap(&offer.attributes, &m.attributes);
+            if session_extmap.mid.is_none() {
+                session_extmap.mid = media_extmap.mid;
+            }
+            if session_extmap.abs_send_time.is_none() {
+                session_extmap.abs_send_time = media_extmap.abs_send_time;
+            }
+            if session_extmap.transport_wide_cc.is_none() {
+                session_extmap.transport_wide_cc = media_extmap.transport_wide_cc;
+            }
+            let media_twcc = media_extmap.transport_wide_cc.is_some()
+                && offer_supports_transport_cc(m, track.payload_type);
+            if media_twcc {
+                transport_cc_enabled = true;
+            }
+            // Note: from the Answer builder's perspective, `SessionRole::WhipPublish` produces `a=recvonly`
+            // without outbound `a=msid`/`a=ssrc`, which matches a WHEP client's `recvonly` Answer!
+            let answer_m = build_accepted_media(
+                &track,
+                SessionRole::WhipPublish,
+                client_dtls_setup,
+                &media_extmap,
+                media_twcc,
+                offer_trickle,
+                params.local_ufrag,
+                params.local_pwd,
+                params.cert_fingerprint,
+                if is_bundle_tag {
+                    params.local_candidates
+                } else {
+                    &[]
+                },
+                false,
+                &cname,
+            );
+            answer_media_sections.push(answer_m);
+        } else {
+            answer_media_sections.push(build_rejected_media(m, &mid));
+        }
+    }
+
+    if negotiated_video.is_none() && negotiated_audio.is_none() {
+        return Err(WebRtcProtoError::Negotiation(
+            "no compatible video or audio codec found in WHEP server offer".into(),
+        ));
+    }
+
+    let mut session_attrs = Vec::new();
+    if offer_trickle {
+        session_attrs.push(IceOptions::trickle().into_attr());
+    }
+    if !bundle_mids.is_empty() {
+        session_attrs.push(Group::bundle(bundle_mids).into_attr());
+    }
+    session_attrs.push(MsidSemantic::wms_empty().into_attr());
+
+    let answer = build_sdp_root(sess_id, session_attrs, answer_media_sections);
+    let msid_semantic = offer
+        .attributes
+        .iter()
+        .find_map(|a| MsidSemantic::try_from_attr(a).ok())
+        .unwrap_or_else(|| {
+            collect_tracks_msid_semantic(negotiated_video.as_ref(), negotiated_audio.as_ref())
+        });
+
+    Ok(ClientNegotiatedSession {
+        role: SessionRole::WhepPlay,
+        local_sdp: answer.to_string(),
+        remote_ufrag,
+        remote_pwd,
+        remote_fingerprint,
+        remote_candidates,
+        remote_ice_lite,
+        dtls_setup: client_dtls_setup,
+        extmap: session_extmap,
+        transport_cc: transport_cc_enabled,
+        msid_semantic,
+        video: negotiated_video,
+        audio: negotiated_audio,
+    })
+}
+
+fn build_sdp_media_section(
+    media_type: SDPMediaType,
+    media_formats: Vec<String>,
+    attributes: Vec<SDPAttribute>,
+) -> SDPMediaDescription {
+    SDPMediaDescription {
+        media_line: SDPMediaLine {
+            media_type,
+            port: SDPRangedPort {
+                port: 9,
+                range: None,
+            },
+            protocol: SDPMediaProtocol::Other("UDP/TLS/RTP/SAVPF".to_owned()),
+            format: media_formats,
+        },
+        media_title: None,
+        connection_information: vec![SDPConnectionInformation {
+            net_type: SDPNetType::IN,
+            addr_type: SDPAddrType::IP4,
+            connection_address: SDPAddress {
+                address: "0.0.0.0".to_owned(),
+                ttl: None,
+                range: None,
+            },
+        }],
+        bandwidth: Vec::new(),
+        encryption_key: None,
+        attributes,
+    }
+}
+
+fn build_sdp_root(
+    sess_id: u64,
+    attributes: Vec<SDPAttribute>,
+    media_description: Vec<SDPMediaDescription>,
+) -> Sdp {
+    Sdp {
+        version: 0,
+        origin: SDPOrigin {
+            user_name: "yams".to_owned(),
+            session_id: sess_id,
+            session_version: 2,
+            net_type: SDPNetType::IN,
+            addr_type: SDPAddrType::IP4,
+            unicast_address: "127.0.0.1".to_owned(),
+        },
+        session_name: "-".to_owned(),
+        session_information: None,
+        uri: None,
+        email_address: Vec::new(),
+        phone_number: Vec::new(),
+        connection_information: None,
+        bandwidth_information: Vec::new(),
+        time_information: vec![SDPTimeInformation {
+            start_time: 0,
+            stop_time: 0,
+            repeat_times: Vec::new(),
+        }],
+        encryption_keys: None,
+        attributes,
+        media_description,
+    }
+}
+
+/// Match the first supported video codec in `m=` format preference order.
+fn match_first_video_in_media(
+    media: &SDPMediaDescription,
+) -> Option<(u8, RtpVideoCodec, Option<String>)> {
+    for fmt_str in &media.media_line.format {
+        let Ok(pt) = fmt_str.parse::<u8>() else {
+            continue;
+        };
+        for attr in &media.attributes {
+            if let SDPAttribute::RtpMap(rtpmap) = attr
+                && rtpmap.payload_type == pt
+                && rtpmap.clock_rate == 90_000
+                && let Ok(codec) = rtpmap.encoding_name.parse::<RtpVideoCodec>()
+            {
+                return Some((pt, codec, find_fmtp_for_pt(media, pt)));
+            }
+        }
+    }
+    match_video_codec(media, None)
+}
+
 /// Negotiate an incoming WebRTC Offer SDP into a server Answer SDP.
-pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<NegotiatedSession> {
+pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcProtoResult<NegotiatedSession> {
     let offer = Sdp::reader().read_from(params.offer_sdp)?;
 
     let remote_ufrag = find_attr::<IceUfrag>(&offer)
         .map(|u| u.0)
-        .ok_or_else(|| WebRtcServerError::Negotiation("offer missing a=ice-ufrag".into()))?;
+        .ok_or_else(|| WebRtcProtoError::Negotiation("offer missing a=ice-ufrag".into()))?;
     let remote_pwd = find_attr::<IcePwd>(&offer)
         .map(|p| p.0)
-        .ok_or_else(|| WebRtcServerError::Negotiation("offer missing a=ice-pwd".into()))?;
+        .ok_or_else(|| WebRtcProtoError::Negotiation("offer missing a=ice-pwd".into()))?;
     let remote_fingerprint = find_sha256_fingerprint(&offer);
     let remote_candidates = extract_candidates(&offer);
     let offer_trickle = find_attr::<IceOptions>(&offer).is_some_and(|o| o.has_trickle());
@@ -334,7 +1490,6 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
         };
 
         if let Some(track) = matched {
-            // RFC 8843 §7.3.2: only the first bundled `m=` section carries `a=candidate` attributes.
             let is_bundle_tag = bundle_mids.is_empty();
             bundle_mids.push(mid.clone());
             let media_extmap = extract_extmap(&offer.attributes, &m.attributes);
@@ -383,8 +1538,9 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
     }
 
     if negotiated_video.is_none() && negotiated_audio.is_none() {
-        return Err(WebRtcServerError::Negotiation(
-            "no compatible video (H.264/VP9/VP8) or audio (Opus) codec found in offer".into(),
+        return Err(WebRtcProtoError::Negotiation(
+            "no compatible video (H.264/H.265/AV1/VP9/VP8) or audio (Opus) codec found in offer"
+                .into(),
         ));
     }
 
@@ -400,8 +1556,6 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
     }
     let (answer_msid_semantic, session_msid_semantic) = match params.role {
         SessionRole::WhipPublish => {
-            // RFC 8830 §3.2 & §4: `recvonly` WHIP Answer sends no media streams (`WMS` empty),
-            // while recording the publisher's advertised `MsidSemantic` (or derived WMS set) for introspection.
             let remote_sem = offer
                 .attributes
                 .iter()
@@ -422,32 +1576,7 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
     };
     session_attrs.push(answer_msid_semantic.into_attr());
 
-    let answer = Sdp {
-        version: 0,
-        origin: SDPOrigin {
-            user_name: "yams".to_string(),
-            session_id: sess_id,
-            session_version: 2,
-            net_type: SDPNetType::IN,
-            addr_type: SDPAddrType::IP4,
-            unicast_address: "127.0.0.1".to_string(),
-        },
-        session_name: "-".to_string(),
-        session_information: None,
-        uri: None,
-        email_address: Vec::new(),
-        phone_number: Vec::new(),
-        connection_information: None,
-        bandwidth_information: Vec::new(),
-        time_information: vec![SDPTimeInformation {
-            start_time: 0,
-            stop_time: 0,
-            repeat_times: Vec::new(),
-        }],
-        encryption_keys: None,
-        attributes: session_attrs,
-        media_description: answer_media_sections,
-    };
+    let answer = build_sdp_root(sess_id, session_attrs, answer_media_sections);
 
     Ok(NegotiatedSession {
         role: params.role,
@@ -466,9 +1595,9 @@ pub fn negotiate_sdp(params: NegotiateParams<'_>) -> WebRtcServerResult<Negotiat
 }
 
 /// Generate a server-initiated WHEP Offer SDP for empty-`POST` requests (`draft-ietf-wish-whep` §4.1).
-pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<NegotiatedSession> {
+pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcProtoResult<NegotiatedSession> {
     if !params.has_video && !params.has_audio {
-        return Err(WebRtcServerError::Negotiation(
+        return Err(WebRtcProtoError::Negotiation(
             "cannot generate WHEP offer with neither video nor audio".into(),
         ));
     }
@@ -509,14 +1638,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
             .preferred_video_codec
             .and_then(|c| RtpVideoCodec::try_from(c).ok())
             .unwrap_or(RtpVideoCodec::H264);
-        let fmtp = match codec {
-            RtpVideoCodec::H264 => Some(
-                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
-            ),
-            RtpVideoCodec::H265 | RtpVideoCodec::Vp8 => None,
-            RtpVideoCodec::Vp9 => Some("profile-id=0".to_owned()),
-            RtpVideoCodec::Av1 => Some("level-idx=8;profile=0;tier=0".to_owned()),
-        };
+        let fmtp = default_video_fmtp(codec);
         let payload_type = codec.default_payload_type();
         let rtx_pt = codec.default_rtx_payload_type();
         let track = NegotiatedTrack {
@@ -605,32 +1727,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
     let msid_semantic = collect_tracks_msid_semantic(video_track.as_ref(), audio_track.as_ref());
     session_attrs.push(msid_semantic.clone().into_attr());
 
-    let offer = Sdp {
-        version: 0,
-        origin: SDPOrigin {
-            user_name: "yams".to_string(),
-            session_id: sess_id,
-            session_version: 2,
-            net_type: SDPNetType::IN,
-            addr_type: SDPAddrType::IP4,
-            unicast_address: "127.0.0.1".to_string(),
-        },
-        session_name: "-".to_string(),
-        session_information: None,
-        uri: None,
-        email_address: Vec::new(),
-        phone_number: Vec::new(),
-        connection_information: None,
-        bandwidth_information: Vec::new(),
-        time_information: vec![SDPTimeInformation {
-            start_time: 0,
-            stop_time: 0,
-            repeat_times: Vec::new(),
-        }],
-        encryption_keys: None,
-        attributes: session_attrs,
-        media_description: media_sections,
-    };
+    let offer = build_sdp_root(sess_id, session_attrs, media_sections);
 
     Ok(NegotiatedSession {
         role: SessionRole::WhepPlay,
@@ -652,23 +1749,22 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcServerResult<Ne
 pub fn apply_whep_answer(
     session: &mut NegotiatedSession,
     answer_sdp: &str,
-) -> WebRtcServerResult<()> {
+) -> WebRtcProtoResult<()> {
     let answer = Sdp::reader().read_from(answer_sdp)?;
 
     let remote_ufrag = find_attr::<IceUfrag>(&answer)
         .map(|u| u.0)
-        .ok_or_else(|| WebRtcServerError::Negotiation("answer missing a=ice-ufrag".into()))?;
+        .ok_or_else(|| WebRtcProtoError::Negotiation("answer missing a=ice-ufrag".into()))?;
     let remote_pwd = find_attr::<IcePwd>(&answer)
         .map(|p| p.0)
-        .ok_or_else(|| WebRtcServerError::Negotiation("answer missing a=ice-pwd".into()))?;
+        .ok_or_else(|| WebRtcProtoError::Negotiation("answer missing a=ice-pwd".into()))?;
     let remote_fingerprint = find_sha256_fingerprint(&answer);
     if remote_fingerprint.is_none() {
-        return Err(WebRtcServerError::Negotiation(
+        return Err(WebRtcProtoError::Negotiation(
             "answer missing a=fingerprint".into(),
         ));
     }
 
-    // Our server Offer sent `a=setup:actpass`; if client Answer chose `passive`, we become `active`!
     let client_setup = find_attr::<Setup>(&answer)
         .map(|s| s.0)
         .unwrap_or(SetupRole::Active);
@@ -676,7 +1772,7 @@ pub fn apply_whep_answer(
         SetupRole::Passive => SetupRole::Active,
         SetupRole::Active => SetupRole::Passive,
         other => {
-            return Err(WebRtcServerError::Negotiation(format!(
+            return Err(WebRtcProtoError::Negotiation(format!(
                 "invalid client answer a=setup:{:?}",
                 other
             )));
@@ -768,12 +1864,11 @@ fn find_sha256_fingerprint(sdp: &Sdp) -> Option<String> {
     fallback
 }
 
-/// Determine server's DTLS `a=setup` Answer role from client Offer (RFC 4145 §4.1 / RFC 8122 §4).
-fn negotiate_dtls_setup(offer: &Sdp) -> WebRtcServerResult<SetupRole> {
+fn negotiate_dtls_setup(offer: &Sdp) -> WebRtcProtoResult<SetupRole> {
     match find_attr::<Setup>(offer).map(|s| s.0) {
         Some(SetupRole::Passive) => Ok(SetupRole::Active),
         Some(SetupRole::Active | SetupRole::Actpass) | None => Ok(SetupRole::Passive),
-        Some(SetupRole::Holdconn) => Err(WebRtcServerError::Negotiation(
+        Some(SetupRole::Holdconn) => Err(WebRtcProtoError::Negotiation(
             "offer a=setup:holdconn is not supported".into(),
         )),
     }
@@ -929,7 +2024,6 @@ fn match_video_codec(
         .map(|(pt, fmtp)| (pt, codec, fmtp));
     }
 
-    // Default server codec preference: H.264 -> H.265 -> AV1 -> VP9 -> VP8.
     match_h264(media)
         .map(|(pt, fmtp)| (pt, RtpVideoCodec::H264, fmtp))
         .or_else(|| match_hevc(media).map(|(pt, fmtp)| (pt, RtpVideoCodec::H265, fmtp)))
@@ -945,15 +2039,7 @@ fn match_h264(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
             && RtpVideoCodec::H264.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 90_000
         {
-            let fmtp = media.attributes.iter().find_map(|a| {
-                if let SDPAttribute::Fmtp(f) = a
-                    && f.fmt == rtpmap.payload_type
-                {
-                    Some(f.params.clone())
-                } else {
-                    None
-                }
-            });
+            let fmtp = find_fmtp_for_pt(media, rtpmap.payload_type);
             h264_pts.push((rtpmap.payload_type, fmtp));
         }
     }
@@ -982,23 +2068,15 @@ fn match_opus(media: &SDPMediaDescription) -> Option<(u8, Option<String>)> {
             && RtpAudioCodec::Opus.matches_encoding_name(&rtpmap.encoding_name)
             && rtpmap.clock_rate == 48_000
         {
-            let fmtp = media.attributes.iter().find_map(|a| {
-                if let SDPAttribute::Fmtp(f) = a
-                    && f.fmt == rtpmap.payload_type
-                {
-                    Some(f.params.clone())
-                } else {
-                    None
-                }
-            });
-            return Some((rtpmap.payload_type, fmtp));
+            return Some((
+                rtpmap.payload_type,
+                find_fmtp_for_pt(media, rtpmap.payload_type),
+            ));
         }
     }
     None
 }
 
-/// Find an RFC 4588 `rtx/<clock_rate>` payload type whose `a=fmtp:<rtx_pt> apt=<primary_pt>`
-/// associates with `primary_pt`.
 fn match_rtx_for_pt(
     media: &SDPMediaDescription,
     primary_pt: u8,
@@ -1028,8 +2106,6 @@ fn match_rtx_for_pt(
     None
 }
 
-/// Extract inbound RFC 8830 `a=msid` attributes from `media`, falling back to RFC 5576
-/// `a=ssrc:<primary_ssrc> msid:...` for legacy WHIP publishers that omit media-level `a=msid`.
 fn extract_media_msids(media: &SDPMediaDescription, primary_ssrc: Option<u32>) -> Vec<Msid> {
     let mut out = Vec::new();
     for attr in &media.attributes {
@@ -1102,8 +2178,6 @@ fn collect_tracks_msid_semantic(
     MsidSemantic::wms_from_msids(iter)
 }
 
-/// Extract RFC 8851/8853 Simulcast layers (`a=rid` + `a=simulcast`) or legacy RFC 5576
-/// `a=ssrc-group:SIM` layers from a WHIP Offer `m=video` section.
 fn extract_simulcast_info(
     media: &SDPMediaDescription,
 ) -> (Vec<Rid>, Option<Simulcast>, Vec<NegotiatedSimulcastLayer>) {
@@ -1153,7 +2227,6 @@ fn extract_simulcast_info(
             });
         }
     } else if sim_ssrcs.len() >= 2 {
-        // Legacy `a=ssrc-group:SIM s1 s2 s3` fallback without `a=simulcast`
         const DEFAULT_NAMES: [&str; 3] = ["h", "m", "l"];
         for (idx, &ssrc) in sim_ssrcs.iter().enumerate() {
             let rid = DEFAULT_NAMES
@@ -1178,7 +2251,6 @@ fn extract_simulcast_info(
     (rids, simulcast, layers)
 }
 
-/// Extract `(primary_ssrc, rtx_ssrc)` from `a=ssrc-group:FID` or standalone `a=ssrc` lines.
 fn extract_media_ssrcs(media: &SDPMediaDescription) -> (Option<u32>, Option<u32>) {
     for attr in &media.attributes {
         if let Ok(group) = SsrcGroup::try_from_attr(attr)
@@ -1300,8 +2372,6 @@ fn build_accepted_media<C: Into<RtpCodec> + Copy>(
             }
             if role == SessionRole::WhipPublish {
                 for rid in &track.rids {
-                    // Strip payload-type restrictions from flipped Answer `a=rid:<id> recv` if needed,
-                    // or flip directly while preserving valid restriction parameters.
                     attrs.push(Rid::recv(&rid.id).into_attr());
                 }
                 if let Some(ref sc) = track.simulcast {
@@ -1348,7 +2418,6 @@ fn build_accepted_media<C: Into<RtpCodec> + Copy>(
                 None => attrs.push(Ssrc::msid_id_only(track.ssrc, stream_id).into_attr()),
             }
         }
-        // RFC 4588 / RFC 8830: RTX SSRC carries `cname` only (never `msid`!).
         if let Some(rtx) = track.rtx {
             attrs.push(Ssrc::cname(rtx.ssrc, cname).into_attr());
         }
@@ -1369,30 +2438,7 @@ fn build_accepted_media<C: Into<RtpCodec> + Copy>(
         media_formats.push(rtx.payload_type.to_string());
     }
 
-    SDPMediaDescription {
-        media_line: SDPMediaLine {
-            media_type,
-            port: SDPRangedPort {
-                port: 9,
-                range: None,
-            },
-            protocol: SDPMediaProtocol::Other("UDP/TLS/RTP/SAVPF".to_string()),
-            format: media_formats,
-        },
-        media_title: None,
-        connection_information: vec![SDPConnectionInformation {
-            net_type: SDPNetType::IN,
-            addr_type: SDPAddrType::IP4,
-            connection_address: SDPAddress {
-                address: "0.0.0.0".to_string(),
-                ttl: None,
-                range: None,
-            },
-        }],
-        bandwidth: Vec::new(),
-        encryption_key: None,
-        attributes: attrs,
-    }
+    build_sdp_media_section(media_type, media_formats, attrs)
 }
 
 fn build_rejected_media(offer_m: &SDPMediaDescription, mid: &str) -> SDPMediaDescription {
@@ -1512,7 +2558,6 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
         assert_eq!(whip_v.rtx.unwrap().payload_type, 103);
         assert_eq!(whip_v.rtx.unwrap().remote_ssrc, Some(222222));
 
-        // Verify BUNDLE single-section candidate placement (only m=0 has candidates, m=1 does not)
         let parsed = Sdp::reader().read_from(&whip.answer_sdp).unwrap();
         let m0_cands = parsed.media_description[0]
             .attributes
@@ -1524,10 +2569,9 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
             .iter()
             .filter(|a| Candidate::try_from_attr(a).is_ok())
             .count();
-        assert_eq!(m0_cands, 2); // 1 UDP + 1 TCP passive
+        assert_eq!(m0_cands, 2);
         assert_eq!(m1_cands, 0);
 
-        // Full ICE mode omits a=ice-lite
         let full_ans = negotiate_sdp(NegotiateParams {
             role: SessionRole::WhepPlay,
             offer_sdp: SAMPLE_OFFER,
@@ -1561,7 +2605,6 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n";
             "a=ssrc:{} msid:yams-srvUfrag video-0",
             full_v.ssrc
         )));
-        // RTX SSRC must never carry `msid`
         assert!(
             !full_ans
                 .answer_sdp
@@ -1638,9 +2681,8 @@ a=inactive\r\n";
         assert_eq!(offer_sess.remote_ufrag, "cliAnsUf");
         assert_eq!(offer_sess.dtls_setup, SetupRole::Passive);
         assert!(offer_sess.video.is_some());
-        // Client answer omitted PT 97 RTX -> gracefully downgraded to None!
         assert!(offer_sess.video.as_ref().unwrap().rtx.is_none());
-        assert!(offer_sess.audio.is_none()); // rejected by port 0 in client answer
+        assert!(offer_sess.audio.is_none());
     }
 
     #[test]
@@ -1696,11 +2738,9 @@ a=ssrc:777888 msid:- mic0\r\n";
         })
         .unwrap();
 
-        // WHIP recvonly Answer emits empty `a=msid-semantic: WMS` and no `a=msid:` lines
         assert!(whip.answer_sdp.contains("a=msid-semantic: WMS\r\n"));
         assert!(!whip.answer_sdp.contains("a=msid:"));
 
-        // Inbound publisher msids (multi-msid on video + RFC 5576 ssrc fallback with "-" on audio)
         let whip_v = whip.video.as_ref().unwrap();
         assert_eq!(
             whip_v.msids,
@@ -1716,7 +2756,6 @@ a=ssrc:777888 msid:- mic0\r\n";
             "WMS streamA streamB"
         );
 
-        // Forward those exact upstream msids into a WHEP Server-Offer
         let whep_offer = generate_whep_offer(WhepOfferParams {
             local_ufrag: "whepU",
             local_pwd: "whepPassword123456789012",
@@ -1745,7 +2784,6 @@ a=ssrc:777888 msid:- mic0\r\n";
         assert!(whep_offer.answer_sdp.contains("a=msid:streamB cam0\r\n"));
         assert!(whep_offer.answer_sdp.contains("a=msid:- mic0\r\n"));
         let whep_a = whep_offer.audio.as_ref().unwrap();
-        // No-stream ("-") audio track must NOT emit `a=ssrc:<id> msid:- ...`
         assert!(
             !whep_offer
                 .answer_sdp
@@ -1953,5 +2991,155 @@ a=fmtp:99 apt=98\r\n";
                 .answer_sdp
                 .contains("a=fmtp:106 level-idx=8;profile=0;tier=0\r\n")
         );
+    }
+
+    #[test]
+    fn test_client_whip_simulcast_and_whep_offer_answer_roundtrip_with_server() {
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let cli_fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+        let srv_fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+        let cli_cands = build_client_local_candidates(&ips, Some(51000), true);
+        let sim_specs = [
+            WhipSimulcastLayerSpec::new("h", 1001, Some(1002)).with_resolution(
+                1280,
+                720,
+                Some(2_500_000),
+            ),
+            WhipSimulcastLayerSpec::new("m", 2001, Some(2002)).with_resolution(
+                640,
+                360,
+                Some(800_000),
+            ),
+            WhipSimulcastLayerSpec::new("l", 3001, Some(3002))
+                .with_resolution(320, 180, Some(250_000))
+                .with_paused(true),
+        ];
+
+        let mut whip_cli = build_whip_client_offer(WhipClientOfferParams {
+            local_ufrag: "cliWhipU",
+            local_pwd: "cliWhipPassword1234567890",
+            cert_fingerprint: cli_fp,
+            local_candidates: &cli_cands,
+            stream_id: "live-cam",
+            video_codec: Some(RtpVideoCodec::Av1),
+            video_fmtp: None,
+            enable_video_rtx: true,
+            simulcast_layers: &sim_specs,
+            audio_codec: Some(RtpAudioCodec::Opus),
+            enable_trickle: true,
+        })
+        .unwrap();
+
+        let whip_srv = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &whip_cli.local_sdp,
+            local_ufrag: "srvWhipU",
+            local_pwd: "srvWhipPassword1234567890",
+            cert_fingerprint: srv_fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: Some(8000),
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap();
+        assert_eq!(whip_srv.video.as_ref().unwrap().codec, RtpVideoCodec::Av1);
+        assert_eq!(whip_srv.video.as_ref().unwrap().simulcast_layers.len(), 3);
+        assert_eq!(
+            whip_srv.video.as_ref().unwrap().simulcast_layers[0].ssrc,
+            Some(1001)
+        );
+        assert_eq!(
+            whip_srv.video.as_ref().unwrap().simulcast_layers[0].rtx_ssrc,
+            Some(1002)
+        );
+
+        apply_client_offer_answer(&mut whip_cli, &whip_srv.answer_sdp).unwrap();
+        assert_eq!(whip_cli.remote_ufrag, "srvWhipU");
+        assert!(whip_cli.remote_ice_lite);
+        assert_eq!(whip_cli.dtls_setup, SetupRole::Active);
+        assert_eq!(whip_cli.extmap.rtp_stream_id, Some(10));
+        assert_eq!(whip_cli.extmap.repaired_rtp_stream_id, Some(11));
+
+        // Now test WHEP Client-Offer negotiating AV1 from the server's active stream
+        let mut whep_cli = build_whep_client_offer(WhepClientOfferParams {
+            local_ufrag: "cliWhepU",
+            local_pwd: "cliWhepPassword1234567890",
+            cert_fingerprint: cli_fp,
+            local_candidates: &cli_cands,
+            want_video: true,
+            want_audio: true,
+            preferred_video_codec: None,
+            enable_trickle: true,
+        })
+        .unwrap();
+
+        let whep_srv = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhepPlay,
+            offer_sdp: &whep_cli.local_sdp,
+            local_ufrag: "srvWhepU",
+            local_pwd: "srvWhepPassword1234567890",
+            cert_fingerprint: srv_fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: Some(8000),
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig {
+                preferred_video_codec: Some(VideoCodecCommon::AV1),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        apply_client_offer_answer(&mut whep_cli, &whep_srv.answer_sdp).unwrap();
+        let whep_v = whep_cli.video.as_ref().unwrap();
+        assert_eq!(whep_v.codec, RtpVideoCodec::Av1);
+        assert_eq!(whep_v.payload_type, 106);
+        assert_eq!(whep_v.rtx.unwrap().payload_type, 107);
+        assert_eq!(
+            whep_v.remote_ssrc,
+            Some(whep_srv.video.as_ref().unwrap().ssrc)
+        );
+
+        // And test WHEP Server-Offer -> Client-Answer -> apply_whep_answer
+        let mut srv_offer_sess = generate_whep_offer(WhepOfferParams {
+            local_ufrag: "srvOffU",
+            local_pwd: "srvOffPassword12345678901",
+            cert_fingerprint: srv_fp,
+            candidate_ips: &ips,
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Full,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig {
+                preferred_video_codec: Some(VideoCodecCommon::HEVC),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let cli_ans_sess = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &srv_offer_sess.answer_sdp,
+            local_ufrag: "cliAnsU",
+            local_pwd: "cliAnsPassword12345678901",
+            cert_fingerprint: cli_fp,
+            local_candidates: &cli_cands,
+            want_video: true,
+            want_audio: true,
+        })
+        .unwrap();
+        assert!(!cli_ans_sess.remote_ice_lite);
+        assert_eq!(cli_ans_sess.dtls_setup, SetupRole::Active);
+        assert_eq!(
+            cli_ans_sess.video.as_ref().unwrap().codec,
+            RtpVideoCodec::H265
+        );
+        apply_whep_answer(&mut srv_offer_sess, &cli_ans_sess.local_sdp).unwrap();
+        assert_eq!(srv_offer_sess.remote_ufrag, "cliAnsU");
+        assert_eq!(srv_offer_sess.dtls_setup, SetupRole::Passive);
     }
 }

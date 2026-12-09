@@ -16,7 +16,6 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use server_utils::contracts::webrtc::IceMode;
     use stun_formats::{
         attributes::{
             RawAttribute,
@@ -33,7 +32,7 @@ mod tests {
     use stun_proto::tx_pool::extract_transaction_tag;
     use webrtc_formats::sdp_extension::rfc8445::Candidate;
 
-    use crate::transport::TransportId;
+    use crate::{transport::TransportId, types::IceMode};
 
     use super::*;
 
@@ -224,7 +223,6 @@ mod tests {
         let addr_a: SocketAddr = "10.0.0.1:50000".parse().unwrap();
         let addr_b: SocketAddr = "10.0.0.2:50001".parse().unwrap();
 
-        // Both start as Controlling (simulating a role-conflict edge case resolved via tie_breaker!)
         let mut agent_a = IceAgent::new(
             t0,
             IceAgentConfig {
@@ -262,7 +260,6 @@ mod tests {
         let mut to_b = agent_a.add_remote_candidates(t0, &cands_b).transmits;
         let mut to_a = agent_b.add_remote_candidates(t0, &cands_a).transmits;
 
-        // Verify session_tag is encoded into outbound TransactionId[0..4]!
         assert_eq!(extract_transaction_tag(&to_b[0].bytes), Some(0xAAAA_0001));
         assert_eq!(extract_transaction_tag(&to_a[0].bytes), Some(0xBBBB_0002));
 
@@ -292,11 +289,86 @@ mod tests {
             }
         }
 
-        // Exactly one flipped to Controlled and both reached Completed with nominated pairs!
         assert_ne!(agent_a.role(), agent_b.role());
         assert_eq!(agent_a.state(), IceState::Completed);
         assert_eq!(agent_b.state(), IceState::Completed);
         assert_eq!(agent_a.peer_addr(), Some(addr_b));
         assert_eq!(agent_b.peer_addr(), Some(addr_a));
+    }
+
+    #[test]
+    fn test_ice_tcp_active_client_to_passive_lite_server_nomination() {
+        let t0 = Instant::now();
+        let cli_tcp_addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let srv_tcp_addr: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+
+        let mut server = IceAgent::new(
+            t0,
+            IceAgentConfig {
+                mode: IceMode::Lite,
+                ..Default::default()
+            },
+        );
+        server.add_local_host_candidates(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 8000, Some(8000));
+
+        let mut client = IceAgent::new(
+            t0,
+            IceAgentConfig {
+                mode: IceMode::Full,
+                initial_role: IceRole::Controlling,
+                ..Default::default()
+            },
+        );
+        server.set_remote_credentials(
+            client.local_ufrag().to_owned(),
+            client.local_pwd().to_owned(),
+        );
+        client.set_remote_credentials(
+            server.local_ufrag().to_owned(),
+            server.local_pwd().to_owned(),
+        );
+
+        // Client only receives the server's TCP passive candidate (e.g., UDP blocked)
+        let srv_tcp_cands: Vec<Candidate> = server
+            .local_candidates()
+            .filter(|c| c.is_tcp())
+            .cloned()
+            .collect();
+        assert_eq!(srv_tcp_cands.len(), 1);
+        let initial_poll = client.add_remote_candidates(t0, &srv_tcp_cands);
+        assert!(initial_poll.transmits.is_empty());
+        assert_eq!(client.remote_tcp_passive_addrs(), vec![srv_tcp_addr]);
+
+        // Client connects active TCP stream #7 and registers it
+        let tcp_poll = client.register_tcp_active_connection(t0, 7, cli_tcp_addr, srv_tcp_addr);
+        assert_eq!(tcp_poll.transmits.len(), 1);
+        assert_eq!(tcp_poll.transmits[0].transport_id, TransportId::Tcp(7));
+        assert_eq!(tcp_poll.transmits[0].dst, srv_tcp_addr);
+
+        // Server processes check on server TCP connection #1 and replies 200 Binding Success
+        let srv_out = server.handle_packet(
+            t0 + Duration::from_millis(2),
+            TransportId::Tcp(1),
+            cli_tcp_addr,
+            &tcp_poll.transmits[0].bytes,
+        );
+        assert_eq!(server.state(), IceState::Completed);
+        assert_eq!(
+            server.selected_pair().map(|p| p.transport_id),
+            Some(TransportId::Tcp(1))
+        );
+
+        // Client receives Binding Success on TCP connection #7 -> nominated Completed!
+        let _cli_out = client.handle_packet(
+            t0 + Duration::from_millis(4),
+            TransportId::Tcp(7),
+            srv_tcp_addr,
+            &srv_out.poll.transmits[0].bytes,
+        );
+        assert_eq!(client.state(), IceState::Completed);
+        assert_eq!(
+            client.selected_pair().map(|p| p.transport_id),
+            Some(TransportId::Tcp(7))
+        );
     }
 }

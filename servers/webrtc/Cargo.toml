@@ -10,41 +10,28 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+dimpl = { workspace = true }
+futures = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec"] }
-futures = { workspace = true }
-socket2 = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v4"] }
-rand = { workspace = true }
-time = { workspace = true }
 
-dimpl = { workspace = true }
-rcgen = { workspace = true }
-p256 = { workspace = true }
-aes = { workspace = true }
-aes-gcm = { workspace = true }
-ctr = { workspace = true }
-
-observability = { workspace = true }
-utils = { workspace = true }
 codec-common = { workspace = true }
-iana-formats = { workspace = true }
-sdp-formats = { workspace = true }
-stun-formats = { workspace = true }
-turn-formats = { workspace = true }
-rtp-formats = { workspace = true }
-webrtc-formats = { workspace = true }
-stun-proto = { workspace = true }
-stun-server = { workspace = true }
-turn-client = { workspace = true }
-rtp-session = { workspace = true }
+observability = { workspace = true }
 rtp-adapter = { workspace = true }
-stream-center = { workspace = true }
+rtp-formats = { workspace = true }
+rtp-session = { workspace = true }
+sdp-formats = { workspace = true }
 server-utils = { workspace = true }
+stream-center = { workspace = true }
+stun-formats = { workspace = true }
+stun-proto = { workspace = true }
+utils = { workspace = true }
+webrtc-formats = { workspace = true }
+webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }

@@ -1,5 +1,5 @@
 //! Unified Sans-I/O `IceAgent` supporting both `IceMode::Lite` and `IceMode::Full`
-//! (RFC 8445, RFC 8489, RFC 7675 Consent Freshness, RFC 8838 Trickle ICE, and TURN Relay).
+//! (RFC 8445, RFC 8489, RFC 7675 Consent Freshness, RFC 8838 Trickle ICE, RFC 6544 ICE-TCP, and TURN Relay).
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -8,7 +8,6 @@ use std::{
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use server_utils::contracts::webrtc::{IceMode, IceServerConfig};
 use stun_formats::{
     attributes::{
         StunAttributeExt,
@@ -21,23 +20,28 @@ use stun_formats::{
     message::Message as StunMessage,
     methods::StunMethod,
 };
-use stun_proto::tx_pool::{
-    StunTransactionPool, StunTxConfig, StunTxTimeoutEvent, encode_tagged_transaction_id,
-};
-use stun_server::engine::{
-    StunDiscardReason, StunErrorKind, StunIntegrityParams, StunServerEngine, StunValidationError,
+use stun_proto::{
+    tx_pool::{
+        StunTransactionPool, StunTxConfig, StunTxTimeoutEvent, encode_tagged_transaction_id,
+    },
+    validation::{
+        StunDiscardReason, StunErrorKind, StunIntegrityParams, StunValidationError,
+        validate_stun_request,
+    },
 };
 use tokio_util::bytes::Bytes;
 use turn_client::engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent};
 use utils::random::random_fill;
 use webrtc_formats::sdp_extension::rfc8445::{
-    Candidate, CandidateType, TYPE_PREF_PRFLX, compute_candidate_priority, compute_local_preference,
+    Candidate, CandidateTcpType, CandidateType, TYPE_PREF_PRFLX, compute_candidate_priority,
+    compute_local_preference,
 };
 
 use crate::{
     demux::{DemuxKind, demux_packet},
     ice::checklist::{Checklist, ChecklistSnapshot, LocalIceCandidate, PairState},
     transport::TransportId,
+    types::{IceMode, IceServerConfig},
 };
 
 const ICE_KNOWN_REQUIRED_ATTRS: &[u16] = &[Priority::ATTR_TYPE, UseCandidate::ATTR_TYPE];
@@ -250,6 +254,7 @@ pub struct IceAgent {
     prev_local_creds: Option<(IceCredentials, Instant)>,
     remote_creds: Option<IceCredentials>,
     local_candidates: Vec<LocalIceCandidate>,
+    udp_gather_bases: Vec<(TransportId, SocketAddr)>,
     selected_pair: Option<SelectedPair>,
     establish_timeout: Duration,
     establish_deadline: Instant,
@@ -292,6 +297,7 @@ impl IceAgent {
             prev_local_creds: None,
             remote_creds: None,
             local_candidates: Vec::new(),
+            udp_gather_bases: Vec::new(),
             selected_pair: None,
             establish_timeout: config.establish_timeout,
             establish_deadline: now + config.establish_timeout,
@@ -339,6 +345,13 @@ impl IceAgent {
         self.selected_pair.as_ref().map(|p| p.peer_addr)
     }
 
+    pub fn local_addr_for(&self, transport_id: TransportId) -> Option<SocketAddr> {
+        self.local_candidates
+            .iter()
+            .find(|c| c.transport_id == transport_id)
+            .and_then(|c| c.candidate.socket_addr().or(Some(c.base_addr)))
+    }
+
     pub fn restart_count(&self) -> u64 {
         self.restart_count
     }
@@ -350,6 +363,19 @@ impl IceAgent {
 
     pub fn local_candidates(&self) -> impl Iterator<Item = &Candidate> {
         self.local_candidates.iter().map(|c| &c.candidate)
+    }
+
+    pub fn remote_tcp_passive_addrs(&self) -> Vec<SocketAddr> {
+        self.full
+            .as_ref()
+            .map(|f| {
+                f.remote_candidates
+                    .iter()
+                    .filter(|rc| rc.is_tcp() && rc.tcp_type() == Some(CandidateTcpType::Passive))
+                    .filter_map(Candidate::socket_addr)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn active_local_ufrags(&self) -> Vec<String> {
@@ -384,6 +410,14 @@ impl IceAgent {
         self.full.as_ref().map(|f| f.checklist.snapshot())
     }
 
+    pub fn set_ice_servers(&mut self, servers: Vec<IceServerConfig>) {
+        for s in servers {
+            if !self.ice_servers.contains(&s) {
+                self.ice_servers.push(s);
+            }
+        }
+    }
+
     pub fn set_remote_credentials(&mut self, ufrag: String, pwd: String) {
         if !ufrag.is_empty() && !pwd.is_empty() {
             self.remote_creds = Some(IceCredentials { ufrag, pwd });
@@ -415,10 +449,14 @@ impl IceAgent {
             };
             let cand = Candidate::udp_host_indexed(idx, ip, udp_port);
             let addr = SocketAddr::new(ip, udp_port);
+            if !self.udp_gather_bases.contains(&(tid, addr)) {
+                self.udp_gather_bases.push((tid, addr));
+            }
             self.local_candidates.push(LocalIceCandidate {
                 candidate: cand,
                 transport_id: tid,
                 base_addr: addr,
+                pinned_remote_addr: None,
             });
             if let Some(tp) = tcp_port {
                 let tcp_cand = Candidate::tcp_passive_host(idx, ip, tp);
@@ -426,8 +464,76 @@ impl IceAgent {
                     candidate: tcp_cand,
                     transport_id: TransportId::Tcp(0),
                     base_addr: SocketAddr::new(ip, tp),
+                    pinned_remote_addr: None,
                 });
             }
+        }
+    }
+
+    /// Register an active outbound RFC 6544 / RFC 4571 TCP connection (`TransportId::Tcp(conn_id)`)
+    /// connected to `remote_passive_addr`, pair it against matching remote passive TCP candidates,
+    /// and schedule a STUN connectivity check if remote credentials are set.
+    pub fn register_tcp_active_connection(
+        &mut self,
+        now: Instant,
+        conn_id: u64,
+        local_addr: SocketAddr,
+        remote_passive_addr: SocketAddr,
+    ) -> IcePoll {
+        let mut poll = IcePoll::default();
+        let idx = self.local_candidates.len();
+        let cand = Candidate::tcp_active_host(idx, local_addr.ip(), local_addr.port());
+        let lc = LocalIceCandidate {
+            candidate: cand.clone(),
+            transport_id: TransportId::Tcp(conn_id),
+            base_addr: local_addr,
+            pinned_remote_addr: Some(remote_passive_addr),
+        };
+        self.local_candidates.push(lc.clone());
+        poll.events.push(IceEvent::LocalCandidateGathered(cand));
+
+        let mut added_any = false;
+        if let Some(ref mut full) = self.full {
+            let is_ctrl = self.role == IceRole::Controlling;
+            for rc in &full.remote_candidates {
+                if full.checklist.upsert_pair(idx, &lc, rc, is_ctrl).is_some() {
+                    added_any = true;
+                }
+            }
+            if added_any && self.remote_creds.is_some() {
+                if self.state == IceState::New {
+                    self.state = IceState::Checking;
+                    poll.events.push(IceEvent::StateChanged(IceState::Checking));
+                }
+                if full.next_ta_at.is_none() {
+                    full.next_ta_at = Some(now);
+                }
+            }
+        }
+        if added_any && self.remote_creds.is_some() {
+            self.drive_ta_step(now, &mut poll);
+        }
+        poll
+    }
+
+    /// Replace local UDP `host` candidates with a newly bound `new_udp_port` (e.g. across a NAT rebinding + ICE Restart).
+    pub fn replace_local_udp_host_candidates(
+        &mut self,
+        candidate_ips: &[IpAddr],
+        new_udp_port: u16,
+    ) {
+        self.local_candidates.retain(|c| {
+            !(c.candidate.is_udp() && c.candidate.candidate_type == CandidateType::Host)
+        });
+        self.udp_gather_bases.clear();
+        self.add_local_host_candidates(candidate_ips, new_udp_port, None);
+    }
+
+    /// Register a local UDP socket base for STUN/TURN gathering without advertising a `host`
+    /// candidate (used for `iceTransportPolicy: "relay"`).
+    pub fn add_udp_gather_base(&mut self, transport_id: TransportId, base_addr: SocketAddr) {
+        if !self.udp_gather_bases.contains(&(transport_id, base_addr)) {
+            self.udp_gather_bases.push((transport_id, base_addr));
         }
     }
 
@@ -438,12 +544,17 @@ impl IceAgent {
             return poll;
         };
 
-        let host_bases: Vec<(TransportId, SocketAddr)> = self
+        let mut host_bases: Vec<(TransportId, SocketAddr)> = self
             .local_candidates
             .iter()
             .filter(|c| c.candidate.is_udp() && c.candidate.candidate_type == CandidateType::Host)
             .map(|c| (c.transport_id, c.base_addr))
             .collect();
+        for &base in &self.udp_gather_bases {
+            if !host_bases.contains(&base) {
+                host_bases.push(base);
+            }
+        }
 
         for server in &self.ice_servers {
             let Some(server_addr) = server.resolve_socket_addr() else {
@@ -457,6 +568,13 @@ impl IceAgent {
             };
 
             if server.is_turn() {
+                if full
+                    .turn_clients
+                    .iter()
+                    .any(|s| s.engine.server_addr() == server_addr)
+                {
+                    continue;
+                }
                 let cfg = TurnClientConfig {
                     server_addr,
                     username: server.username.clone().unwrap_or_default(),
@@ -521,7 +639,9 @@ impl IceAgent {
         let mut added_any = false;
 
         for rc in candidates {
-            if !rc.is_udp() || rc.socket_addr().is_none() {
+            let is_supported =
+                rc.is_udp() || (rc.is_tcp() && rc.tcp_type() == Some(CandidateTcpType::Passive));
+            if !is_supported || rc.socket_addr().is_none() {
                 continue;
             }
             if !full.remote_candidates.contains(rc) {
@@ -552,28 +672,18 @@ impl IceAgent {
         poll
     }
 
-    /// Perform a zero-downtime ICE Restart (RFC 8445 §4.4 / RFC 9725 §4.2):
-    /// rotates local `ufrag`/`pwd`, keeps previous local credentials valid for a 10s grace
-    /// window, preserves existing `selected_pair` so DTLS/SRTP media keeps flowing until a
-    /// new pair is nominated, and resets the Full-ICE checklist if active.
-    pub fn restart_ice(
-        &mut self,
-        now: Instant,
-        new_remote_ufrag: String,
-        new_remote_pwd: String,
-        new_candidates: &[Candidate],
-    ) -> (IceCredentials, IcePoll) {
-        let mut poll = IcePoll::default();
+    /// Initiate a client-side zero-downtime ICE Restart (RFC 8445 §4.4 / RFC 9725 §4.2) before
+    /// sending the Trickle ICE `PATCH` request: rotates local `ufrag`/`pwd` (retaining old local
+    /// credentials for a 10s grace window), keeps the active `selected_pair` warm for zero-drop
+    /// media continuity while the HTTP `PATCH` round-trip is in flight, and clears the checklist
+    /// awaiting [`Self::complete_ice_restart`] once the server's `200 OK` `sdpfrag` arrives.
+    pub fn begin_ice_restart(&mut self, now: Instant) -> IceCredentials {
         let old_creds = std::mem::replace(&mut self.local_creds, IceCredentials::generate());
         self.prev_local_creds = Some((old_creds, now + ICE_RESTART_GRACE_WINDOW));
-        self.remote_creds = Some(IceCredentials {
-            ufrag: new_remote_ufrag,
-            pwd: new_remote_pwd,
-        });
+        self.remote_creds = None;
         self.restart_count += 1;
         self.establish_deadline = now + self.establish_timeout;
 
-        // Allow re-nomination on the new generation while keeping current path warm
         if let Some(ref mut sel) = self.selected_pair {
             sel.nominated = false;
         }
@@ -586,13 +696,39 @@ impl IceAgent {
             full.next_ta_at = None;
         }
 
-        if !new_candidates.is_empty() {
-            let sub = self.add_remote_candidates(now, new_candidates);
-            poll.transmits.extend(sub.transmits);
-            poll.events.extend(sub.events);
-        }
+        self.local_creds.clone()
+    }
 
-        (self.local_creds.clone(), poll)
+    /// Complete a client-initiated ICE Restart after receiving the server's `200 OK`
+    /// `application/trickle-ice-sdpfrag` response carrying new remote credentials & candidates.
+    pub fn complete_ice_restart(
+        &mut self,
+        now: Instant,
+        new_remote_ufrag: String,
+        new_remote_pwd: String,
+        new_candidates: &[Candidate],
+    ) -> IcePoll {
+        self.remote_creds = Some(IceCredentials {
+            ufrag: new_remote_ufrag,
+            pwd: new_remote_pwd,
+        });
+        self.add_remote_candidates(now, new_candidates)
+    }
+
+    /// Perform a responder-side zero-downtime ICE Restart (RFC 8445 §4.4 / RFC 9725 §4.2):
+    /// rotates local `ufrag`/`pwd`, keeps previous local credentials valid for a 10s grace
+    /// window, preserves existing `selected_pair` so DTLS/SRTP media keeps flowing until a
+    /// new pair is nominated, and resets the Full-ICE checklist if active.
+    pub fn restart_ice(
+        &mut self,
+        now: Instant,
+        new_remote_ufrag: String,
+        new_remote_pwd: String,
+        new_candidates: &[Candidate],
+    ) -> (IceCredentials, IcePoll) {
+        let creds = self.begin_ice_restart(now);
+        let poll = self.complete_ice_restart(now, new_remote_ufrag, new_remote_pwd, new_candidates);
+        (creds, poll)
     }
 
     /// Wrap an outbound packet (DTLS / SRTP / SRTCP) through TURN relay `relay_index`.
@@ -619,7 +755,6 @@ impl IceAgent {
     ) -> IcePacketOutput {
         let mut out = IcePacketOutput::default();
 
-        // 1. Check if packet came from a configured TURN server in Full mode
         if let Some(turn_idx) = self.full.as_ref().and_then(|f| {
             f.turn_clients
                 .iter()
@@ -629,7 +764,6 @@ impl IceAgent {
             return out;
         }
 
-        // 2. Direct STUN packet processing
         self.handle_stun_packet_inner(now, transport_id, src_addr, raw, &mut out.poll);
         out
     }
@@ -672,6 +806,7 @@ impl IceAgent {
                         candidate: cand.clone(),
                         transport_id: TransportId::TurnRelay(turn_idx),
                         base_addr: relayed_addr,
+                        pinned_remote_addr: None,
                     };
                     self.local_candidates.push(lc.clone());
                     out.poll.events.push(IceEvent::LocalCandidateGathered(cand));
@@ -681,11 +816,16 @@ impl IceAgent {
                         for rc in &full.remote_candidates {
                             full.checklist.upsert_pair(idx, &lc, rc, is_ctrl);
                         }
-                        if full.checklist.has_pending_checks() && full.next_ta_at.is_none() {
+                        if self.remote_creds.is_some()
+                            && full.checklist.has_pending_checks()
+                            && full.next_ta_at.is_none()
+                        {
                             full.next_ta_at = Some(now);
                         }
                     }
-                    self.drive_ta_step(now, &mut out.poll);
+                    if self.remote_creds.is_some() {
+                        self.drive_ta_step(now, &mut out.poll);
+                    }
                 }
                 TurnClientEvent::PeerData { peer_addr, data } => {
                     peer_packets.push((peer_addr, data));
@@ -744,39 +884,42 @@ impl IceAgent {
         let primary_policy = build_short_term_policy(&self.local_creds, remote_ufrag);
 
         let mut used_signing_pwd = self.local_creds.pwd.clone();
-        let validated = match StunServerEngine::validate_request(
-            raw,
-            &primary_policy,
-            false,
-            ICE_KNOWN_REQUIRED_ATTRS,
-        ) {
-            Ok(v) => {
-                if let Some((old, _)) = self.prev_local_creds.take() {
-                    poll.events.push(IceEvent::PreviousUfragRetired(old.ufrag));
+        let validated =
+            match validate_stun_request(raw, &primary_policy, false, ICE_KNOWN_REQUIRED_ATTRS) {
+                Ok(v) => {
+                    if let Some((old, _)) = self.prev_local_creds.take() {
+                        poll.events.push(IceEvent::PreviousUfragRetired(old.ufrag));
+                    }
+                    v
                 }
-                v
-            }
-            Err(StunValidationError::ErrorResponse {
-                kind: StunErrorKind::Unauthenticated401,
-                response_bytes,
-            }) => {
-                // Check ICE Restart grace window credentials if still active
-                if let Some((ref prev_creds, grace_until)) = self.prev_local_creds
-                    && now < grace_until
-                {
-                    let prev_policy = StunIntegrityParams::ShortTerm {
-                        expected_username: None,
-                        local_ufrag_prefix: Some(prev_creds.ufrag.clone()),
-                        password: prev_creds.pwd.as_bytes().to_vec(),
-                    };
-                    if let Ok(v) = StunServerEngine::validate_request(
-                        raw,
-                        &prev_policy,
-                        false,
-                        ICE_KNOWN_REQUIRED_ATTRS,
-                    ) {
-                        used_signing_pwd = prev_creds.pwd.clone();
-                        v
+                Err(StunValidationError::ErrorResponse {
+                    kind: StunErrorKind::Unauthenticated401,
+                    response_bytes,
+                }) => {
+                    if let Some((ref prev_creds, grace_until)) = self.prev_local_creds
+                        && now < grace_until
+                    {
+                        let prev_policy = StunIntegrityParams::ShortTerm {
+                            expected_username: None,
+                            local_ufrag_prefix: Some(prev_creds.ufrag.clone()),
+                            password: prev_creds.pwd.as_bytes().to_vec(),
+                        };
+                        if let Ok(v) = validate_stun_request(
+                            raw,
+                            &prev_policy,
+                            false,
+                            ICE_KNOWN_REQUIRED_ATTRS,
+                        ) {
+                            used_signing_pwd = prev_creds.pwd.clone();
+                            v
+                        } else {
+                            poll.events.push(IceEvent::AuthFailed {
+                                src_addr,
+                                kind: StunErrorKind::Unauthenticated401,
+                            });
+                            self.emit_stun_reply(now, transport_id, src_addr, response_bytes, poll);
+                            return;
+                        }
                     } else {
                         poll.events.push(IceEvent::AuthFailed {
                             src_addr,
@@ -785,30 +928,22 @@ impl IceAgent {
                         self.emit_stun_reply(now, transport_id, src_addr, response_bytes, poll);
                         return;
                     }
-                } else {
-                    poll.events.push(IceEvent::AuthFailed {
-                        src_addr,
-                        kind: StunErrorKind::Unauthenticated401,
-                    });
+                }
+                Err(StunValidationError::ErrorResponse {
+                    kind,
+                    response_bytes,
+                }) => {
+                    poll.events.push(IceEvent::AuthFailed { src_addr, kind });
                     self.emit_stun_reply(now, transport_id, src_addr, response_bytes, poll);
                     return;
                 }
-            }
-            Err(StunValidationError::ErrorResponse {
-                kind,
-                response_bytes,
-            }) => {
-                poll.events.push(IceEvent::AuthFailed { src_addr, kind });
-                self.emit_stun_reply(now, transport_id, src_addr, response_bytes, poll);
-                return;
-            }
-            Err(StunValidationError::SilentDiscard(StunDiscardReason::BadFingerprint)) => {
-                return;
-            }
-            Err(StunValidationError::SilentDiscard(_)) => {
-                return;
-            }
-        };
+                Err(StunValidationError::SilentDiscard(StunDiscardReason::BadFingerprint)) => {
+                    return;
+                }
+                Err(StunValidationError::SilentDiscard(_)) => {
+                    return;
+                }
+            };
 
         let msg = &validated.message;
         if msg.message_method() != StunMethod::BINDING {
@@ -846,7 +981,6 @@ impl IceAgent {
         // Valid authenticated STUN Binding Request refreshes RFC 7675 consent!
         self.last_consent_at = Some(now);
 
-        // In Full mode, discover `prflx` if needed and schedule a Triggered Check (RFC 8445 §7.3.1.4)
         let mut remote_cand_type = CandidateType::Host;
         if let Some(ref mut full) = self.full {
             if let Some(existing_rc) = full
@@ -883,7 +1017,7 @@ impl IceAgent {
 
             if let Some(pair_id) = full.checklist.find_pair_id(transport_id, src_addr) {
                 full.checklist.push_triggered(pair_id);
-                if full.next_ta_at.is_none() {
+                if self.remote_creds.is_some() && full.next_ta_at.is_none() {
                     full.next_ta_at = Some(now);
                 }
             }
@@ -946,7 +1080,7 @@ impl IceAgent {
 
         self.emit_stun_reply(now, transport_id, src_addr, resp_bytes, poll);
 
-        if self.mode == IceMode::Full {
+        if self.mode == IceMode::Full && self.remote_creds.is_some() {
             self.drive_ta_step(now, poll);
         }
     }
@@ -975,7 +1109,6 @@ impl IceAgent {
             return;
         };
 
-        // For authenticated ICE connectivity checks & consent probes, verify MESSAGE-INTEGRITY with remote_pwd
         if matches!(
             peek_tag,
             FullTxTag::ConnectivityCheck { .. } | FullTxTag::ConsentProbe { .. }
@@ -1015,6 +1148,7 @@ impl IceAgent {
                         candidate: cand.clone(),
                         transport_id: base_transport,
                         base_addr,
+                        pinned_remote_addr: None,
                     };
                     self.local_candidates.push(lc.clone());
                     poll.events.push(IceEvent::LocalCandidateGathered(cand));
@@ -1024,11 +1158,16 @@ impl IceAgent {
                         for rc in &f.remote_candidates {
                             f.checklist.upsert_pair(idx, &lc, rc, is_ctrl);
                         }
-                        if f.checklist.has_pending_checks() && f.next_ta_at.is_none() {
+                        if self.remote_creds.is_some()
+                            && f.checklist.has_pending_checks()
+                            && f.next_ta_at.is_none()
+                        {
                             f.next_ta_at = Some(now);
                         }
                     }
-                    self.drive_ta_step(now, poll);
+                    if self.remote_creds.is_some() {
+                        self.drive_ta_step(now, poll);
+                    }
                 }
             }
             (
@@ -1079,7 +1218,6 @@ impl IceAgent {
                         );
                     }
 
-                    // If we are Controlling and check succeeded without USE-CANDIDATE yet, send nomination check!
                     if self.role == IceRole::Controlling && !is_nominated {
                         if let Some(ref mut f) = self.full {
                             f.checklist.push_triggered(pair_id);
@@ -1198,6 +1336,9 @@ impl IceAgent {
     }
 
     fn drive_ta_step(&mut self, now: Instant, poll: &mut IcePoll) {
+        if self.remote_creds.is_none() {
+            return;
+        }
         let pair_id = {
             let Some(ref mut full) = self.full else {
                 return;
@@ -1289,7 +1430,7 @@ impl IceAgent {
                 tx_id,
                 remote_addr,
                 raw_req.clone(),
-                false,
+                matches!(pair_tid, TransportId::Tcp(_)),
                 FullTxTag::ConnectivityCheck {
                     pair_id,
                     transport_id: pair_tid,
@@ -1408,7 +1549,6 @@ impl IceAgent {
             return poll;
         }
 
-        // 1. Retire expired ICE Restart grace-window credentials
         if let Some((_, grace_until)) = self.prev_local_creds
             && now >= grace_until
             && let Some((old, _)) = self.prev_local_creds.take()
@@ -1416,7 +1556,6 @@ impl IceAgent {
             poll.events.push(IceEvent::PreviousUfragRetired(old.ufrag));
         }
 
-        // 2. Initial establishment timeout vs RFC 7675 30s Consent Freshness timeout
         if self.selected_pair.is_none() {
             if now >= self.establish_deadline {
                 self.state = IceState::Failed;
@@ -1435,7 +1574,6 @@ impl IceAgent {
             return poll;
         }
 
-        // 3. Full-ICE STUN transaction retransmissions, TURN client refreshes, Ta checks, and 5s Consent probes
         let mut retransmits_to_send = Vec::new();
         let mut should_send_consent = false;
 
@@ -1495,7 +1633,7 @@ impl IceAgent {
             self.send_consent_probe(now, &mut poll);
         }
 
-        if self.mode == IceMode::Full {
+        if self.mode == IceMode::Full && self.remote_creds.is_some() {
             self.drive_ta_step(now, &mut poll);
         }
 
