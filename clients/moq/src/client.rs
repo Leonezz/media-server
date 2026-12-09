@@ -1,0 +1,643 @@
+//! Async single-loop Tokio Media over QUIC (`Raw QUIC` & `WebTransport/H3`) client (`MoqClient<T>`).
+//!
+//! Drives the pure Sans-I/O [`MoqClientEngine`] over a single bound UDP socket using one flat
+//! `tokio::select!` event loop (no split send/recv tasks or interior socket locks).
+
+use std::{
+    future::pending,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use client_utils::{
+    auth::ClientAuth,
+    sink::{ClientControl, MediaSink, TokioMpscMediaSink},
+    tap::{NoopTap, WireTap},
+};
+use moq_formats::{
+    primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, Location, TrackNamespace},
+    transport::{
+        messages::FetchMode,
+        params::{GroupOrder, SubscriptionFilter},
+    },
+};
+use moq_proto::{
+    moqt_engine::MoqtEngineConfig,
+    tls::{MoqCertVerification, build_quic_client_config},
+    underlay_engine::MoqUnderlayKind,
+};
+use stream_center::gop::MediaFrame;
+use tokio::{
+    net::{UdpSocket, lookup_host},
+    sync::mpsc,
+    time,
+};
+use tokio_util::bytes::BytesMut;
+
+use crate::{
+    engine::{
+        MoqClientEngine, MoqClientEngineEvent, MoqClientEngineParams, MoqFetchBatch,
+        MoqPublishMode, MoqSessionMode,
+    },
+    errors::{MoqClientError, MoqClientResult},
+    url::MoqTargetUrl,
+};
+
+/// Underlay selection policy when establishing a QUIC connection to a MoQ server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MoqUnderlayPreference {
+    /// Derive underlay from URL scheme (`https://` & `wt://` -> `WebTransport`; `moqt://`, `moq://`, `quic://` -> `RawQuic`).
+    #[default]
+    AutoUrl,
+    /// Force native Raw QUIC (`ALPN: moqt`, `moqt-23`).
+    RawQuic,
+    /// Force WebTransport over HTTP/3 (`ALPN: h3`).
+    WebTransport,
+}
+
+impl MoqUnderlayPreference {
+    pub const fn resolve(self, url_default: MoqUnderlayKind) -> MoqUnderlayKind {
+        match self {
+            Self::AutoUrl => url_default,
+            Self::RawQuic => MoqUnderlayKind::RawQuic,
+            Self::WebTransport => MoqUnderlayKind::WebTransport,
+        }
+    }
+}
+
+/// Extended control commands for active MoQ pull sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoqControl {
+    /// Standard cross-protocol control (`Stop`, `RequestKeyFrame`, `SelectLayer`).
+    Client(ClientControl),
+    /// Issue an in-session MOQT `FETCH` (`Standalone`, `RelativeJoining`, or `AbsoluteJoining`).
+    Fetch {
+        mode: FetchMode,
+        group_order: GroupOrder,
+    },
+}
+
+impl From<ClientControl> for MoqControl {
+    fn from(value: ClientControl) -> Self {
+        Self::Client(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MoqClientConfig {
+    pub underlay: MoqUnderlayPreference,
+    pub cert_verification: MoqCertVerification,
+    pub sni_server_name_override: Option<String>,
+    pub bind_address: Option<SocketAddr>,
+    pub auth: Option<ClientAuth>,
+    pub namespace_override: Option<TrackNamespace>,
+    pub setup_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub keep_alive_interval: Option<Duration>,
+    pub max_pending_video_groups: usize,
+    pub want_video: bool,
+    pub want_audio: bool,
+    pub subscription_filter: SubscriptionFilter,
+    pub group_order: GroupOrder,
+    pub publish_mode: MoqPublishMode,
+    pub audio_over_datagram: bool,
+}
+
+impl Default for MoqClientConfig {
+    fn default() -> Self {
+        Self {
+            underlay: MoqUnderlayPreference::AutoUrl,
+            cert_verification: MoqCertVerification::SkipVerification,
+            sni_server_name_override: None,
+            bind_address: None,
+            auth: None,
+            namespace_override: None,
+            setup_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            keep_alive_interval: Some(Duration::from_secs(10)),
+            max_pending_video_groups: 2,
+            want_video: true,
+            want_audio: true,
+            subscription_filter: SubscriptionFilter::LatestObject,
+            group_order: GroupOrder::Ascending,
+            publish_mode: MoqPublishMode::PublishTracks,
+            audio_over_datagram: false,
+        }
+    }
+}
+
+impl MoqClientConfig {
+    /// Configure W3C WebTransport `serverCertificateHashes` SHA-256 leaf fingerprint pinning.
+    pub fn with_pinned_sha256_hashes(mut self, hashes: Vec<String>) -> Self {
+        self.cert_verification = MoqCertVerification::PinnedSha256Hex(hashes);
+        self
+    }
+
+    /// Configure standard X.509 CA chain verification against `roots`.
+    pub fn with_root_store(mut self, roots: Arc<rustls::RootCertStore>) -> Self {
+        self.cert_verification = MoqCertVerification::RootStore(roots);
+        self
+    }
+}
+
+/// Single-loop async Media over QUIC client supporting `Raw QUIC` and `WebTransport/H3`
+/// pull (`SUBSCRIBE`), historical/joining `FETCH`, and push (`PUBLISH` & `PUBLISH_NAMESPACE`).
+pub struct MoqClient<T: WireTap = NoopTap> {
+    config: MoqClientConfig,
+    tap: Arc<Mutex<T>>,
+}
+
+impl Default for MoqClient<NoopTap> {
+    fn default() -> Self {
+        Self::new(MoqClientConfig::default())
+    }
+}
+
+impl MoqClient<NoopTap> {
+    pub fn new(config: MoqClientConfig) -> Self {
+        Self {
+            config,
+            tap: Arc::new(Mutex::new(NoopTap)),
+        }
+    }
+}
+
+impl<T: WireTap> MoqClient<T> {
+    pub fn with_tap<T2: WireTap>(self, tap: T2) -> MoqClient<T2> {
+        MoqClient {
+            config: self.config,
+            tap: Arc::new(Mutex::new(tap)),
+        }
+    }
+
+    pub fn config(&self) -> &MoqClientConfig {
+        &self.config
+    }
+
+    /// Pull live media (`SUBSCRIBE` `"catalog"` -> auto-subscribe `"video"` / `"audio"`) into a Tokio `MediaFrame` channel.
+    pub async fn pull(
+        &self,
+        url: &str,
+        frame_tx: mpsc::Sender<MediaFrame>,
+        control_rx: Option<mpsc::Receiver<ClientControl>>,
+    ) -> MoqClientResult<()> {
+        self.pull_into_sink(url, TokioMpscMediaSink::new(frame_tx), control_rx)
+            .await
+    }
+
+    /// Pull live media into any runtime-isolated [`MediaSink`].
+    pub async fn pull_into_sink<S: MediaSink>(
+        &self,
+        url: &str,
+        sink: S,
+        control_rx: Option<mpsc::Receiver<ClientControl>>,
+    ) -> MoqClientResult<()> {
+        let mapped_ctrl = match control_rx {
+            Some(mut rx) => {
+                let (tx, mapped) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    while let Some(c) = rx.recv().await {
+                        if tx.send(MoqControl::Client(c)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Some(mapped)
+            }
+            None => None,
+        };
+        self.pull_with_moq_control(url, sink, mapped_ctrl).await
+    }
+
+    /// Pull live media with full [`MoqControl`] support (`Stop`, `RequestKeyFrame`, `SelectLayer`, and live `Fetch`).
+    pub async fn pull_with_moq_control<S: MediaSink>(
+        &self,
+        url: &str,
+        mut sink: S,
+        mut control_rx: Option<mpsc::Receiver<MoqControl>>,
+    ) -> MoqClientResult<()> {
+        let mode = MoqSessionMode::PullSubscribe {
+            want_video: self.config.want_video,
+            want_audio: self.config.want_audio,
+            filter: self.config.subscription_filter,
+            group_order: self.config.group_order,
+        };
+        let (udp, mut engine) = self.bind_and_connect(url, mode).await?;
+        let mut tx_buf = Vec::with_capacity(65536);
+        let mut rx_buf = vec![0u8; 65536];
+
+        loop {
+            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+
+            for ev in engine.poll_events() {
+                match ev {
+                    MoqClientEngineEvent::Frame(item) => {
+                        if sink.send_frame(item).await.is_err() {
+                            engine.close(Instant::now(), "media sink closed");
+                            let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                            return Ok(());
+                        }
+                    }
+                    MoqClientEngineEvent::RequestRejected { code, reason, .. } => {
+                        engine.close(Instant::now(), "request rejected");
+                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Err(MoqClientError::RequestRejected { code, reason });
+                    }
+                    MoqClientEngineEvent::Closed { reason } => {
+                        return Err(MoqClientError::ConnectionClosed(reason));
+                    }
+                    MoqClientEngineEvent::SetupCompleted { .. }
+                    | MoqClientEngineEvent::FetchCompleted(_)
+                    | MoqClientEngineEvent::PublishReady
+                    | MoqClientEngineEvent::KeyframeRequested
+                    | MoqClientEngineEvent::Goaway { .. } => {}
+                }
+            }
+
+            let next_deadline = engine.drive(Instant::now());
+            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+
+            tokio::select! {
+                 biased;
+
+                ctrl = recv_optional_control(&mut control_rx) => {
+                    match ctrl {
+                        Some(MoqControl::Client(ClientControl::Stop)) => {
+                            engine.close(Instant::now(), "client stop");
+                            let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                            return Ok(());
+                        }
+                        Some(MoqControl::Client(ClientControl::RequestKeyFrame)) => {
+                            let _ = engine.request_keyframe(Instant::now());
+                        }
+                        Some(MoqControl::Client(ClientControl::SelectLayer(track_name))) => {
+                            engine.select_video_track(Instant::now(), track_name);
+                        }
+                        Some(MoqControl::Fetch { mode, group_order }) => {
+                            let _ = engine.send_fetch(Instant::now(), mode, group_order);
+                        }
+                        None => {
+                            control_rx = None;
+                        }
+                    }
+                }
+
+                recv_res = udp.recv_from(&mut rx_buf) => {
+                    let (n, src) = recv_res?;
+                    drain_inbound_udp(&udp, &mut engine, &mut rx_buf, n, src);
+                }
+
+                () = sleep_until_optional(next_deadline) => {
+                    engine.handle_timeout(Instant::now());
+                }
+            }
+        }
+    }
+
+    /// Execute a standalone MOQT `FETCH` for `track_name` in `[start, end]` inclusive, returning both
+    /// raw [`crate::engine::FetchedMoqObject`]s and depackaged [`client_utils::sink::SequencedMediaFrame`]s.
+    pub async fn fetch(
+        &self,
+        url: &str,
+        track_name: &str,
+        start: Location,
+        end: Location,
+    ) -> MoqClientResult<MoqFetchBatch> {
+        let mode = MoqSessionMode::PullFetch {
+            track_name: track_name.to_owned(),
+            start,
+            end,
+            group_order: self.config.group_order,
+        };
+        let (udp, mut engine) = self.bind_and_connect(url, mode).await?;
+        let mut tx_buf = Vec::with_capacity(65536);
+        let mut rx_buf = vec![0u8; 65536];
+        let overall_deadline = Instant::now() + self.config.idle_timeout;
+
+        loop {
+            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+
+            for ev in engine.poll_events() {
+                match ev {
+                    MoqClientEngineEvent::FetchCompleted(batch) => {
+                        engine.close(Instant::now(), "fetch complete");
+                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Ok(batch);
+                    }
+                    MoqClientEngineEvent::RequestRejected { code, reason, .. } => {
+                        engine.close(Instant::now(), "fetch rejected");
+                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Err(MoqClientError::RequestRejected { code, reason });
+                    }
+                    MoqClientEngineEvent::Closed { reason } => {
+                        return Err(MoqClientError::ConnectionClosed(reason));
+                    }
+                    MoqClientEngineEvent::SetupCompleted { .. }
+                    | MoqClientEngineEvent::Frame(_)
+                    | MoqClientEngineEvent::PublishReady
+                    | MoqClientEngineEvent::KeyframeRequested
+                    | MoqClientEngineEvent::Goaway { .. } => {}
+                }
+            }
+
+            if Instant::now() >= overall_deadline {
+                return Err(MoqClientError::Timeout("standalone FETCH"));
+            }
+
+            let next_deadline = engine
+                .drive(Instant::now())
+                .map(|d| d.min(overall_deadline))
+                .or(Some(overall_deadline));
+            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+
+            tokio::select! {
+                recv_res = udp.recv_from(&mut rx_buf) => {
+                    let (n, src) = recv_res?;
+                    drain_inbound_udp(&udp, &mut engine, &mut rx_buf, n, src);
+                }
+
+                () = sleep_until_optional(next_deadline) => {
+                    engine.handle_timeout(Instant::now());
+                }
+            }
+        }
+    }
+
+    /// Push live [`MediaFrame`]s (`PUBLISH` per track or `PUBLISH_NAMESPACE`) to a MoQ server.
+    pub async fn push(
+        &self,
+        url: &str,
+        frame_rx: mpsc::Receiver<MediaFrame>,
+        control_rx: Option<mpsc::Receiver<ClientControl>>,
+    ) -> MoqClientResult<()> {
+        self.push_with_keyframe_notify(url, frame_rx, control_rx, None)
+            .await
+    }
+
+    /// Push live [`MediaFrame`]s with an optional callback channel notified whenever a subscriber/server
+    /// sends `REQUEST_UPDATE` (`NewGroupRequest`).
+    pub async fn push_with_keyframe_notify(
+        &self,
+        url: &str,
+        frame_rx: mpsc::Receiver<MediaFrame>,
+        mut control_rx: Option<mpsc::Receiver<ClientControl>>,
+        keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
+    ) -> MoqClientResult<()> {
+        let mode = MoqSessionMode::Push {
+            publish_mode: self.config.publish_mode,
+            audio_over_datagram: self.config.audio_over_datagram,
+        };
+        let (udp, mut engine) = self.bind_and_connect(url, mode).await?;
+        let mut tx_buf = Vec::with_capacity(65536);
+        let mut rx_buf = vec![0u8; 65536];
+        let mut active_frame_rx = Some(frame_rx);
+        let mut drain_deadline: Option<Instant> = None;
+
+        loop {
+            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+
+            for ev in engine.poll_events() {
+                match ev {
+                    MoqClientEngineEvent::KeyframeRequested => {
+                        if let Some(tx) = &keyframe_req_tx {
+                            let _ = tx.send(());
+                        }
+                    }
+                    MoqClientEngineEvent::RequestRejected { code, reason, .. } => {
+                        engine.close(Instant::now(), "publish rejected");
+                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Err(MoqClientError::RequestRejected { code, reason });
+                    }
+                    MoqClientEngineEvent::Closed { reason } => {
+                        if active_frame_rx.is_none() {
+                            return Ok(());
+                        }
+                        return Err(MoqClientError::ConnectionClosed(reason));
+                    }
+                    MoqClientEngineEvent::SetupCompleted { .. }
+                    | MoqClientEngineEvent::Frame(_)
+                    | MoqClientEngineEvent::FetchCompleted(_)
+                    | MoqClientEngineEvent::PublishReady
+                    | MoqClientEngineEvent::Goaway { .. } => {}
+                }
+            }
+
+            if active_frame_rx.is_none() {
+                if engine.is_push_drain_complete() {
+                    engine.close(Instant::now(), "publish complete");
+                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                    return Ok(());
+                }
+                if let Some(dl) = drain_deadline
+                    && Instant::now() >= dl
+                {
+                    engine.close(Instant::now(), "publish drain timeout");
+                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                    return Ok(());
+                }
+            }
+
+            let mut next_deadline = engine.drive(Instant::now());
+            if let Some(dl) = drain_deadline {
+                next_deadline = Some(next_deadline.map_or(dl, |d| d.min(dl)));
+            }
+            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+
+            if active_frame_rx.is_none() && engine.is_push_drain_complete() {
+                engine.close(Instant::now(), "publish complete");
+                let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                return Ok(());
+            }
+
+            tokio::select! {
+                biased;
+
+                ctrl = recv_optional_control(&mut control_rx) => {
+                    match ctrl {
+                        Some(ClientControl::Stop) => {
+                            engine.close(Instant::now(), "client stop");
+                            let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                            return Ok(());
+                        }
+                        Some(ClientControl::RequestKeyFrame | ClientControl::SelectLayer(_)) => {}
+                        None => {
+                            control_rx = None;
+                        }
+                    }
+                }
+
+                recv_res = udp.recv_from(&mut rx_buf) => {
+                    let (n, src) = recv_res?;
+                    drain_inbound_udp(&udp, &mut engine, &mut rx_buf, n, src);
+                }
+
+                maybe_frame = recv_optional_frame(&mut active_frame_rx), if engine.is_setup_completed() => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            let now = Instant::now();
+                            engine.push_frame(now, &frame)?;
+                            if let Some(rx) = &mut active_frame_rx {
+                                for _ in 0..31 {
+                                    match rx.try_recv() {
+                                        Ok(next_f) => engine.push_frame(now, &next_f)?,
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            active_frame_rx = None;
+                            let now = Instant::now();
+                            drain_deadline = Some(now + Duration::from_secs(3));
+                            engine.begin_graceful_push_drain(now);
+                        }
+                    }
+                }
+
+                () = sleep_until_optional(next_deadline) => {
+                    engine.handle_timeout(Instant::now());
+                }
+            }
+        }
+    }
+
+    async fn bind_and_connect(
+        &self,
+        url: &str,
+        mode: MoqSessionMode,
+    ) -> MoqClientResult<(UdpSocket, MoqClientEngine<Arc<Mutex<T>>>)> {
+        let target = MoqTargetUrl::parse(url)?;
+        let resolved: Vec<SocketAddr> = lookup_host(target.socket_lookup_target())
+            .await
+            .map_err(|e| MoqClientError::DnsResolution(format!("{}: {e}", target.authority)))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(MoqClientError::DnsResolution(target.authority.clone()));
+        }
+
+        let remote_addr = match self.config.bind_address {
+            Some(bind) => resolved
+                .iter()
+                .copied()
+                .find(|a| a.is_ipv4() == bind.is_ipv4())
+                .unwrap_or(resolved[0]),
+            None => resolved[0],
+        };
+
+        let bind_addr = self.config.bind_address.unwrap_or_else(|| {
+            if remote_addr.is_ipv4() {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            }
+        });
+
+        let udp = UdpSocket::bind(bind_addr).await?;
+        let local_addr = udp.local_addr()?;
+
+        let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
+        let alpns = match resolved_underlay {
+            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],
+            MoqUnderlayKind::WebTransport => vec![ALPN_H3.to_vec()],
+        };
+
+        let quic_cfg = build_quic_client_config(
+            &alpns,
+            self.config.cert_verification.clone(),
+            self.config.idle_timeout,
+            self.config.keep_alive_interval,
+        )?;
+
+        let server_name = self
+            .config
+            .sni_server_name_override
+            .clone()
+            .unwrap_or_else(|| target.host.clone());
+        let namespace = self
+            .config
+            .namespace_override
+            .clone()
+            .unwrap_or(target.namespace);
+
+        let engine = MoqClientEngine::connect(
+            Instant::now(),
+            quic_cfg,
+            MoqClientEngineParams {
+                local_addr,
+                remote_addr,
+                server_name,
+                authority: target.authority,
+                path_and_query: target.path_and_query,
+                namespace,
+                mode,
+                auth: self.config.auth.clone(),
+                moqt_cfg: MoqtEngineConfig {
+                    setup_timeout: self.config.setup_timeout,
+                    max_pending_video_groups: self.config.max_pending_video_groups,
+                    server_implementation: format!("yams-moq-client/{}", env!("CARGO_PKG_VERSION")),
+                },
+            },
+            self.tap.clone(),
+        )?;
+
+        Ok((udp, engine))
+    }
+}
+
+async fn flush_transmits<T: WireTap>(
+    udp: &UdpSocket,
+    engine: &mut MoqClientEngine<T>,
+    tx_buf: &mut Vec<u8>,
+) -> MoqClientResult<()> {
+    let now = Instant::now();
+    while let Some((dst, size)) = engine.poll_transmit(now, tx_buf) {
+        udp.send_to(&tx_buf[..size], dst).await?;
+    }
+    Ok(())
+}
+
+fn drain_inbound_udp<T: WireTap>(
+    udp: &UdpSocket,
+    engine: &mut MoqClientEngine<T>,
+    rx_buf: &mut [u8],
+    first_len: usize,
+    first_src: SocketAddr,
+) {
+    let now = Instant::now();
+    engine.handle_datagram(now, first_src, BytesMut::from(&rx_buf[..first_len]));
+    for _ in 0..32 {
+        match udp.try_recv_from(rx_buf) {
+            Ok((n, src)) => {
+                engine.handle_datagram(Instant::now(), src, BytesMut::from(&rx_buf[..n]));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn recv_optional_control<C>(rx: &mut Option<mpsc::Receiver<C>>) -> Option<C> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => pending().await,
+    }
+}
+
+async fn recv_optional_frame(rx: &mut Option<mpsc::Receiver<MediaFrame>>) -> Option<MediaFrame> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => pending().await,
+    }
+}
+
+async fn sleep_until_optional(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => {
+            let now = Instant::now();
+            if d > now {
+                time::sleep(d - now).await;
+            }
+        }
+        None => pending().await,
+    }
+}

@@ -7,29 +7,23 @@ use std::{
 use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::{
     primitives::{
-        ALPN_H3, ALPN_MOQT, FullTrackName, GroupId, MoqtVersion, ObjectId, PublisherPriority,
-        RequestId, TrackAlias, TrackNamespace,
+        ALPN_H3, ALPN_MOQT, FullTrackName, GroupId, Location, MoqtVersion, ObjectId,
+        PublisherPriority, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::{
         error_codes::{SessionErrorCode, StreamResetErrorCode},
         messages::{
-            ControlStreamMessage, PublishRequest, RequestStreamMessage, SetupMessage,
+            ControlStreamMessage, FetchMode, PublishRequest, RequestStreamMessage, SetupMessage,
             SubscribeRequest,
         },
         params::{GroupOrder, SetupOption},
     },
-    webtransport::{H3Frame, H3UniStreamType, qpack::HeaderField, write_wt_bi_header},
+    webtransport::H3UniStreamType,
 };
-use quinn_proto::{
-    ClientConfig as QuinnClientConfig, DatagramEvent, Dir, Endpoint, EndpointConfig, Side, StreamId,
-};
-use rustls::{
-    ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-};
+use moq_proto::tls::{MoqCertVerification, build_quic_client_config};
+use quinn_proto::{DatagramEvent, Dir, Endpoint, EndpointConfig, Side, StreamId};
 use tokio_util::bytes::{Bytes, BytesMut};
-use wire_codec::{ByteWriter, WireEncode};
+use wire_codec::WireEncode;
 
 use crate::{
     cert::build_quic_server_config,
@@ -40,67 +34,6 @@ use crate::{
         underlay_engine::MoqUnderlayKind,
     },
 };
-
-#[derive(Debug)]
-struct CertSha256PinVerifier {
-    expected_sha256_hex: String,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl ServerCertVerifier for CertSha256PinVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let digest = utils::crypto::hash::sha256_hash(end_entity.as_ref());
-        let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        if actual == self.expected_sha256_hex {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(TlsError::General(
-                "certificate SHA-256 hash mismatch".into(),
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 
 #[test]
 fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
@@ -333,7 +266,6 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
     let mut t = Instant::now();
     let cfg = MoqServerConfig::default();
@@ -353,41 +285,85 @@ fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
         );
         let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut client_tls = RustlsClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(CertSha256PinVerifier {
-                expected_sha256_hex: cert_hash.clone(),
-                provider,
-            }))
-            .with_no_client_auth();
-        client_tls.alpn_protocols = vec![alpn.to_vec()];
-        let quic_client_crypto =
-            quinn_proto::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
-        let client_cfg = QuinnClientConfig::new(Arc::new(quic_client_crypto));
+        let client_cfg = build_quic_client_config(
+            &[alpn.to_vec()],
+            MoqCertVerification::PinnedSha256Hex(vec![cert_hash.clone()]),
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
 
-        let (client_ch, mut client_conn) = client_ep
+        let (client_ch, client_conn) = client_ep
             .connect(t, client_cfg, server_addr, "localhost")
             .unwrap();
+        let mut client_driver = QuicMoqConnectionDriver::new_client(
+            client_conn,
+            "localhost:4443",
+            "/moq/live/demo",
+            None,
+            true,
+            MoqtEngineConfig::default(),
+        );
 
         let mut server_driver: Option<(quinn_proto::ConnectionHandle, QuicMoqConnectionDriver)> =
             None;
         let mut scratch = Vec::with_capacity(65536);
         let mut resp_buf = Vec::with_capacity(4096);
-        let mut client_sent_setup = false;
         let mut server_setup_done = false;
+        let mut client_setup_done = false;
+        let mut fetch_sent = false;
+        let mut fetch_rx_count = 0usize;
+        let mut fetch_done = false;
 
-        for _step in 0..40 {
+        let ns = TrackNamespace::from_yams_stream("live", "demo");
+        let vid_track = FullTrackName::new(ns, "video");
+
+        for _step in 0..50 {
             t += Duration::from_millis(1);
 
+            let cpoll = client_driver.drive(t);
+            for ep_ev in cpoll.endpoint_events {
+                if let Some(rev) = client_ep.handle_event(client_ch, ep_ev) {
+                    client_driver.handle_connection_event(rev);
+                }
+            }
+            for mev in cpoll.moqt_events {
+                match mev {
+                    MoqtSessionEvent::SetupCompleted { .. } => {
+                        client_setup_done = true;
+                        if !fetch_sent && let Some(moqt) = client_driver.moqt_mut() {
+                            fetch_sent = true;
+                            let req_id = moqt
+                                .send_fetch(
+                                    FetchMode::Standalone {
+                                        track: vid_track.clone(),
+                                        start: Location::ZERO,
+                                        end: Location {
+                                            group: GroupId(0),
+                                            object: ObjectId(1),
+                                        },
+                                    },
+                                    SubscriberPriority(64),
+                                    GroupOrder::Ascending,
+                                    Vec::new(),
+                                )
+                                .expect("even client RequestId(0)");
+                            assert_eq!(req_id, RequestId(0));
+                        }
+                    }
+                    MoqtSessionEvent::InboundFetchObject { payload, .. } => {
+                        assert!(!payload.is_empty());
+                        fetch_rx_count += 1;
+                    }
+                    MoqtSessionEvent::FetchStreamFinished { .. } => {
+                        fetch_done = true;
+                    }
+                    _ => {}
+                }
+            }
+
             // Client -> Server packets
-            loop {
-                scratch.clear();
-                let Some(tx) = client_conn.poll_transmit(t, 1, &mut scratch) else {
-                    break;
-                };
+            while let Some(tx) = client_driver.poll_transmit(t, 1, &mut scratch) {
                 let pkt = BytesMut::from(&scratch[..tx.size]);
                 resp_buf.clear();
                 if let Some(ev) = server_ep.handle(
@@ -430,10 +406,33 @@ fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
                     }
                 }
                 for mev in dpoll.moqt_events {
-                    if matches!(mev, MoqtSessionEvent::SetupCompleted { .. }) {
-                        server_setup_done = true;
+                    match mev {
+                        MoqtSessionEvent::SetupCompleted { .. } => {
+                            server_setup_done = true;
+                        }
+                        MoqtSessionEvent::FetchRequested { request, .. } => {
+                            if let Some(moqt) = drv.moqt_mut() {
+                                let objs = vec![PackagedMoqObject {
+                                    track: MoqStandardTrackKind::Video,
+                                    group_id: GroupId(0),
+                                    object_id: ObjectId(0),
+                                    publisher_priority: PublisherPriority(96),
+                                    properties: Vec::new(),
+                                    payload: Bytes::from_static(b"fetched-gop-obj"),
+                                    is_keyframe: true,
+                                }];
+                                moqt.fulfill_fetch(
+                                    request.request_id,
+                                    GroupOrder::Ascending,
+                                    Location::ZERO,
+                                    &objs,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                let _ = drv.drive(t);
 
                 // Server -> Client packets
                 while let Some(tx) = drv.poll_transmit(t, 1, &mut scratch) {
@@ -447,78 +446,19 @@ fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
                         pkt,
                         &mut resp_buf,
                     ) {
-                        client_conn.handle_event(cev);
+                        client_driver.handle_connection_event(cev);
                     }
                 }
             }
 
-            // Drive client connection & initiate MOQT SETUP once connected
-            while let Some(cev) = client_conn.poll() {
-                if matches!(cev, quinn_proto::Event::Connected) && !client_sent_setup {
-                    client_sent_setup = true;
-                    let setup_msg = ControlStreamMessage::Setup(SetupMessage {
-                        options: vec![
-                            SetupOption::Path("/moq/live/demo".into()),
-                            SetupOption::MoqtImplementation("test-client".into()),
-                        ],
-                    })
-                    .encode_to_bytes()
-                    .unwrap();
-
-                    if alpn == ALPN_MOQT {
-                        let c_bi = client_conn.streams().open(Dir::Bi).unwrap();
-                        client_conn.send_stream(c_bi).write(&setup_msg).unwrap();
-                    } else {
-                        // WebTransport over H3: send H3 control stream + Extended CONNECT + WT bi-stream
-                        let c_uni = client_conn.streams().open(Dir::Uni).unwrap();
-                        client_conn
-                            .send_stream(c_uni)
-                            .write(&H3Frame::encode_server_control_stream_init())
-                            .unwrap();
-
-                        let connect_bi = client_conn.streams().open(Dir::Bi).unwrap();
-                        let h3_req = H3Frame::Headers(vec![
-                            HeaderField::new(":method", "CONNECT"),
-                            HeaderField::new(":protocol", "webtransport"),
-                            HeaderField::new(":scheme", "https"),
-                            HeaderField::new(":authority", "localhost:4443"),
-                            HeaderField::new(":path", "/moq/live/demo"),
-                            HeaderField::new("wt-available-protocols", "\"moqt-23\""),
-                        ])
-                        .encode_to_bytes()
-                        .unwrap();
-                        client_conn.send_stream(connect_bi).write(&h3_req).unwrap();
-
-                        let wt_ctrl_bi = client_conn.streams().open(Dir::Bi).unwrap();
-                        let mut wt_payload = BytesMut::new();
-                        write_wt_bi_header(
-                            u64::from(connect_bi),
-                            &mut ByteWriter::new(&mut wt_payload),
-                        )
-                        .unwrap();
-                        wt_payload.extend_from_slice(&setup_msg);
-                        client_conn
-                            .send_stream(wt_ctrl_bi)
-                            .write(&wt_payload)
-                            .unwrap();
-                    }
-                }
-            }
-
-            while let Some(ep_ev) = client_conn.poll_endpoint_events() {
-                if let Some(rev) = client_ep.handle_event(client_ch, ep_ev) {
-                    client_conn.handle_event(rev);
-                }
-            }
-
-            if server_setup_done {
+            if server_setup_done && client_setup_done && fetch_done {
                 break;
             }
         }
 
         assert!(
-            server_setup_done,
-            "MOQT SETUP failed to complete over ALPN {:?}",
+            server_setup_done && client_setup_done && fetch_done && fetch_rx_count == 1,
+            "MOQT SETUP + FETCH failed over ALPN {:?} (srv={server_setup_done}, cli={client_setup_done}, fetch={fetch_done}, count={fetch_rx_count})",
             String::from_utf8_lossy(alpn)
         );
         let (_, drv) = server_driver.unwrap();
@@ -528,6 +468,7 @@ fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
             MoqUnderlayKind::RawQuic
         };
         assert_eq!(drv.underlay_kind(), Some(expected_kind));
+        assert_eq!(client_driver.underlay_kind(), Some(expected_kind));
         assert_eq!(H3UniStreamType::WebTransport.to_wire(), 0x54);
     }
 }

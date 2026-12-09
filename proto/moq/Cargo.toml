@@ -1,0 +1,23 @@
+[package]
+name = "moq-proto"
+description = "Server- and client-agnostic Sans-I/O Media over QUIC (Raw QUIC, WebTransport/H3, and MOQT) transport engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+quinn-proto = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
+
+moq-adapter = { workspace = true }
+moq-formats = { workspace = true }
+utils = { workspace = true }
+wire-codec = { workspace = true }

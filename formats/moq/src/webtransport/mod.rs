@@ -97,8 +97,9 @@ impl H3Frame {
     pub const TYPE_SETTINGS: u64 = 0x04;
     pub const TYPE_GOAWAY: u64 = 0x07;
 
-    /// Build the canonical server HTTP/3 Control Stream initial bytes (`StreamType(0x00)` + `SETTINGS`).
-    pub fn encode_server_control_stream_init() -> Bytes {
+    /// Build the canonical HTTP/3 Control Stream initial bytes (`StreamType(0x00)` + `SETTINGS`)
+    /// advertising Extended CONNECT, H3 Datagrams, and WebTransport support.
+    pub fn encode_control_stream_init() -> Bytes {
         let mut buf = BytesMut::with_capacity(64);
         let mut writer = ByteWriter::new(&mut buf);
         write_varint_u64(&mut writer, H3UniStreamType::ID_CONTROL).unwrap();
@@ -115,6 +116,12 @@ impl H3Frame {
         ]);
         settings.encode(&mut writer).unwrap();
         buf.freeze()
+    }
+
+    /// Backwards-compatible alias for [`Self::encode_control_stream_init`].
+    #[inline]
+    pub fn encode_server_control_stream_init() -> Bytes {
+        Self::encode_control_stream_init()
     }
 
     #[inline]
@@ -310,6 +317,33 @@ impl WebTransportConnectRequest {
         })
     }
 
+    /// Encode a client HTTP/3 Extended `CONNECT` (`:protocol = webtransport`) `HEADERS` frame.
+    pub fn encode_request(&self) -> MoqFormatResult<Bytes> {
+        let path = if self.path.is_empty() {
+            "/"
+        } else {
+            self.path.as_str()
+        };
+        let mut headers = vec![
+            HeaderField::new(":method", "CONNECT"),
+            HeaderField::new(":protocol", "webtransport"),
+            HeaderField::new(":scheme", "https"),
+            HeaderField::new(":authority", self.authority.clone()),
+            HeaderField::new(":path", path),
+            HeaderField::new("sec-webtransport-http3-draft02", "1"),
+        ];
+        if !self.available_protocols.is_empty() {
+            let formatted = self
+                .available_protocols
+                .iter()
+                .map(|p| format!("\"{p}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            headers.push(HeaderField::new("wt-available-protocols", formatted));
+        }
+        H3Frame::Headers(headers).encode_to_bytes()
+    }
+
     pub fn encode_accept_response(selected_protocol: Option<&str>) -> MoqFormatResult<Bytes> {
         let mut headers = vec![
             HeaderField::new(":status", "200"),
@@ -319,6 +353,51 @@ impl WebTransportConnectRequest {
             headers.push(HeaderField::new("wt-protocol", format!("\"{proto}\"")));
         }
         H3Frame::Headers(headers).encode_to_bytes()
+    }
+}
+
+/// Parsed server HTTP/3 response headers to a client WebTransport Extended `CONNECT` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebTransportConnectResponse {
+    pub status: u16,
+    pub selected_protocol: Option<String>,
+}
+
+impl WebTransportConnectResponse {
+    pub fn from_headers(headers: &[HeaderField]) -> MoqFormatResult<Self> {
+        let mut status = None;
+        let mut selected_protocol = None;
+
+        for h in headers {
+            match h.name.as_str() {
+                ":status" => {
+                    let code = h.value.parse::<u16>().map_err(|_| {
+                        MoqFormatError::WebTransportFraming(format!(
+                            "invalid :status header '{}'",
+                            h.value
+                        ))
+                    })?;
+                    status = Some(code);
+                }
+                "wt-protocol" => {
+                    let cleaned = h.value.trim().trim_matches('"');
+                    if !cleaned.is_empty() {
+                        selected_protocol = Some(cleaned.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let status = status.ok_or_else(|| {
+            MoqFormatError::WebTransportFraming(
+                "WebTransport CONNECT response missing :status pseudo-header".to_owned(),
+            )
+        })?;
+        Ok(Self {
+            status,
+            selected_protocol,
+        })
     }
 }
 

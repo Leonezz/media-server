@@ -376,6 +376,13 @@ impl MoqSessionTask {
                     eg.subscribed_tracks.retain(|t| t.request_id != request_id);
                 }
             }
+            MoqtSessionEvent::FetchAccepted { .. }
+            | MoqtSessionEvent::PublishNamespaceAccepted { .. }
+            | MoqtSessionEvent::PublishAccepted { .. }
+            | MoqtSessionEvent::RequestRejected { .. }
+            | MoqtSessionEvent::InboundFetchObject { .. }
+            | MoqtSessionEvent::FetchStreamFinished { .. }
+            | MoqtSessionEvent::GoawayReceived { .. } => {}
         }
     }
 
@@ -719,6 +726,19 @@ impl MoqSessionTask {
                     }
                     return;
                 };
+                if !self
+                    .authorize_action(AuthAction::Play, &stream_id, &req.parameters)
+                    .await
+                {
+                    if let Some(moqt) = self.driver.moqt_mut() {
+                        moqt.reject_request(
+                            req.request_id,
+                            RequestErrorCode::Unauthorized,
+                            "fetch unauthorized",
+                        );
+                    }
+                    return;
+                }
                 if self.ensure_egress_binding(&stream_id).await.is_err() {
                     if let Some(moqt) = self.driver.moqt_mut() {
                         moqt.reject_request(
@@ -906,6 +926,20 @@ impl MoqSessionTask {
 
         while let Ok(frame) = media_receiver.try_recv() {
             let _ = packager.push_frame(&frame);
+        }
+        if packager
+            .largest_location(MoqStandardTrackKind::Video)
+            .is_none()
+            && packager
+                .largest_location(MoqStandardTrackKind::Audio)
+                .is_none()
+            && let Ok(Some(first)) =
+                tokio::time::timeout(Duration::from_millis(60), media_receiver.recv()).await
+        {
+            let _ = packager.push_frame(&first);
+            while let Ok(frame) = media_receiver.try_recv() {
+                let _ = packager.push_frame(&frame);
+            }
         }
 
         if let Some(obs) = &mut self.obs {

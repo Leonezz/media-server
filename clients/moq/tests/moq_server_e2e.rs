@@ -1,0 +1,881 @@
+//! End-to-end `moq-client` (`push` + `pull` + `fetch`) <-> `moq-server` + `StreamCenter`
+//! closed-loop integration tests.
+//!
+//! Verifies:
+//! 1. All 5 video codecs (`H.264/AVC`, `HEVC`, `AV1`, `VP9`, `VP8`) + both `Opus` and `AAC` audio
+//!    across dual QUIC underlays (`Raw QUIC` `moqt://` <-> `WebTransport/H3` `https://`), asserting
+//!    W3C `serverCertificateHashes` SHA-256 pinning and full `WireTap` telemetry (`QuicEstablished`,
+//!    `MoqtControl`, `MsfCatalog`, `MoqObject`, and 1:1 `FrameLineage`).
+//! 2. `MoqPublishMode::PublishNamespace` (`PUBLISH_NAMESPACE` -> server-initiated odd-`RequestId`
+//!    `SUBSCRIBE`s) + unreliable `OBJECT_DATAGRAM` audio delivery (`subgroup_id == None`) +
+//!    subscriber `ClientControl::RequestKeyFrame` (`REQUEST_UPDATE` `NewGroupRequest`).
+//! 3. Standalone historical GOP range `MoqClient::fetch` (`FETCH` -> `FETCH_OK` -> `FETCH_HEADER`)
+//!    and MOQT `AuthToken` Bearer authentication (`RequestErrorCode::Unauthorized` rejection
+//!    without token for both `PUBLISH` and `FETCH`, success with `ClientAuth::Bearer`).
+
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+    sync::Arc,
+    time::Duration,
+};
+
+use client_utils::{
+    auth::ClientAuth,
+    sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
+    tap::{
+        MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
+        TapTransportKind,
+    },
+};
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_av1::{
+    obu::{Av1Obu, Av1ObuType, encode_av1_obus},
+    seq::{Av1ColorConfig, Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
+};
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    audio::{
+        AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+        SampleFormat, SampleRate,
+    },
+    video::{
+        Av1VideoConfig, HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo,
+        VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig,
+    },
+};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    nalu::NalUnit,
+    pps::Pps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
+use codec_hevc::{
+    nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
+    params::{HevcPps, HevcSps, HevcVps},
+    ptl::HevcProfileTierLevel,
+};
+use codec_vp8::vpcc::{VpBitDepth, VpCodecConfigurationRecord};
+use codec_vp9::header::{
+    Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
+    Vp9IntraFrameInfo, Vp9Profile,
+};
+use futures::StreamExt;
+use moq_client::{
+    client::{MoqClient, MoqClientConfig},
+    engine::MoqPublishMode,
+    errors::MoqClientError,
+};
+use moq_formats::{
+    primitives::{GroupId, Location, ObjectId},
+    transport::error_codes::RequestErrorCode,
+};
+use moq_server::{config::MoqServerConfig, server::MoqServer};
+use server_utils::auth::{
+    AuthCredential, AuthDecision, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
+};
+use stream_center::{
+    events::StreamCenterEvent, gop::MediaFrame, stream_center::StreamCenter,
+    stream_source::StreamIdentifier,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, interval, timeout},
+};
+use tokio_util::bytes::Bytes;
+use wire_codec::WireDecode;
+
+struct TestMoqEnv {
+    port: u16,
+    cert_hashes: Vec<String>,
+    sc_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+}
+
+impl TestMoqEnv {
+    async fn start(auth: Option<SharedAuthMiddleware>) -> Self {
+        let mut stream_center = StreamCenter::new();
+        let sc_tx = stream_center.get_event_sender();
+        tokio::spawn(async move {
+            let _ = stream_center.run().await;
+        });
+
+        let mut moq_srv = MoqServer::new(
+            MoqServerConfig {
+                enable: true,
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 0,
+                ..Default::default()
+            },
+            sc_tx.clone(),
+        )
+        .unwrap();
+        if let Some(auth_mw) = auth {
+            moq_srv = moq_srv.with_auth(auth_mw);
+        }
+        let port = moq_srv.bind().unwrap();
+        let cert_hashes = moq_srv.cert_hashes_handle().current_sha256_hashes();
+        tokio::spawn(async move {
+            let _ = moq_srv.run().await;
+        });
+
+        Self {
+            port,
+            cert_hashes,
+            sc_tx,
+        }
+    }
+
+    fn raw_quic_url(&self, app: &str, stream: &str) -> String {
+        format!("moqt://127.0.0.1:{}/moq/{app}/{stream}", self.port)
+    }
+
+    fn webtransport_url(&self, app: &str, stream: &str) -> String {
+        format!("https://127.0.0.1:{}/moq/{app}/{stream}", self.port)
+    }
+
+    async fn wait_stream_ready(&self, app: &str, stream: &str) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.sc_tx
+                .send(StreamCenterEvent::Describe {
+                    stream_id: StreamIdentifier {
+                        app: app.to_owned(),
+                        stream_name: stream.to_owned(),
+                    },
+                    result_sender: tx,
+                })
+                .unwrap();
+            if let Ok(Ok(desc)) = rx.await
+                && (desc.video_config.is_some() || desc.audio_conifg.is_some())
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for '{app}/{stream}' to register in StreamCenter"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+fn build_h264_sps_pps_320x192() -> (NalUnit, NalUnit, AvcDecoderConfigurationRecord) {
+    let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+        0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+    ]))
+    .unwrap();
+    let pps =
+        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+    let parsed_sps = Sps::try_from(&sps).unwrap();
+    let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+    (sps, pps, avcc)
+}
+
+fn build_video_generator(
+    video_codec: VideoCodecCommon,
+) -> (VideoConfig, Box<dyn Fn(u64) -> MediaFrame + Send>) {
+    match video_codec {
+        VideoCodecCommon::AVC => {
+            let (sps, pps, avcc) = build_h264_sps_pps_320x192();
+            let idr = NalUnit::decode_from_bytes(Bytes::from_static(&[
+                0x65, 0x88, 0x84, 0x00, 0x10, 0xAA, 0xBB, 0xCC,
+            ]))
+            .unwrap();
+            (
+                VideoConfig::from(avcc),
+                Box::new(move |ts_ms| MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![sps.clone(), pps.clone(), idr.clone()],
+                    },
+                }),
+            )
+        }
+        VideoCodecCommon::HEVC => {
+            let vps = HevcVps::default();
+            let sps = HevcSps::minimal_main(
+                NonZeroU32::new(640).unwrap(),
+                NonZeroU32::new(360).unwrap(),
+                HevcProfileTierLevel::default(),
+            );
+            let pps = HevcPps::default();
+            let cfg = VideoConfig::from(HevcVideoConfig {
+                vps: Some(vps),
+                sps: Some(sps),
+                pps: Some(pps),
+                hvcc: None,
+            });
+            (
+                cfg,
+                Box::new(|ts_ms| MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::HEVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::Hevc {
+                        nal_units: vec![HevcNalUnit::new(
+                            HevcNaluHeader::new(HevcNaluType::IdrWRadl),
+                            Bytes::from(vec![0x77; 256]),
+                        )],
+                    },
+                }),
+            )
+        }
+        VideoCodecCommon::AV1 => {
+            let seq = Av1SequenceHeader {
+                seq_profile: Av1Profile::Main,
+                still_picture: false,
+                reduced_still_picture_header: false,
+                seq_level_idx_0: Av1Level::LEVEL_4_0,
+                seq_tier_0: Av1Tier::Main,
+                initial_display_delay_minus_1_0: None,
+                max_frame_width: NonZeroU32::new(640).unwrap(),
+                max_frame_height: NonZeroU32::new(360).unwrap(),
+                color_config: Av1ColorConfig::default(),
+                film_grain_params_present: false,
+            };
+            let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
+            let obus = encode_av1_obus(&[
+                seq.to_obu().unwrap(),
+                Av1Obu::new(Av1ObuType::Frame, Bytes::from(vec![0x33; 256])),
+            ]);
+            (
+                cfg,
+                Box::new(move |ts_ms| MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AV1,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::Av1 {
+                        frame: obus.clone(),
+                    },
+                }),
+            )
+        }
+        VideoCodecCommon::VP9 => {
+            let kf_hdr = Vp9FrameHeader {
+                profile: Vp9Profile::Profile0,
+                kind: Vp9FrameHeaderKind::KeyFrame {
+                    show_frame: true,
+                    error_resilient_mode: false,
+                    info: Vp9IntraFrameInfo {
+                        color_config: Vp9ColorConfig {
+                            bit_depth: VpBitDepth::Bit8,
+                            color_space: Vp9ColorSpace::Bt709,
+                            color_range: Vp9ColorRange::StudioSwing,
+                            subsampling_x: true,
+                            subsampling_y: true,
+                        },
+                        width: NonZeroU32::new(640).unwrap(),
+                        height: NonZeroU32::new(360).unwrap(),
+                        render_width: NonZeroU32::new(640).unwrap(),
+                        render_height: NonZeroU32::new(360).unwrap(),
+                    },
+                },
+            };
+            let vp9_cfg =
+                Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap());
+            let raw_vp9 = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x55; 256]).unwrap());
+            (
+                VideoConfig::Vp9(vp9_cfg),
+                Box::new(move |ts_ms| MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::VP9,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::Vp9 {
+                        frame: raw_vp9.clone(),
+                    },
+                }),
+            )
+        }
+        VideoCodecCommon::VP8 => {
+            let cfg = VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(
+                VpCodecConfigurationRecord::vp8_default(),
+            ));
+            let mut raw = vec![0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01];
+            raw.resize(256, 0x2A);
+            let raw_bytes = Bytes::from(raw);
+            (
+                cfg,
+                Box::new(move |ts_ms| MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::VP8,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: raw_bytes.clone(),
+                    },
+                }),
+            )
+        }
+        other => unreachable!("{other:?}"),
+    }
+}
+
+fn build_audio_generator(
+    audio_codec: AudioCodecCommon,
+) -> (MediaFrame, Box<dyn Fn(u64, u8) -> MediaFrame + Send>) {
+    let afmt = AudioFormat {
+        sample_rate: SampleRate::Hz48000,
+        sample_format: SampleFormat::S16,
+        channels: ChannelLayout::Stereo,
+    };
+    match audio_codec {
+        AudioCodecCommon::OPUS => (
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: afmt,
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            },
+            Box::new(move |ts_ms, tag| MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ts_ms * 1_000_000,
+                ),
+                payload: Bytes::from(vec![0xFC, tag, tag.wrapping_add(1), tag.wrapping_add(2)]),
+            }),
+        ),
+        AudioCodecCommon::AAC => {
+            // AAC-LC 48kHz Stereo AudioSpecificConfig (`0x11, 0x90`)
+            let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
+            (
+                MediaFrame::AudioConfig {
+                    timestamp_nano: 0,
+                    audio_format: afmt,
+                    config: Box::new(AudioConfig::AAC(Box::new(asc))),
+                },
+                Box::new(move |ts_ms, tag| MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::AAC,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        ts_ms * 1_000_000,
+                    ),
+                    payload: Bytes::from(vec![0x21, 0x10, 0x04, 0x60, tag]),
+                }),
+            )
+        }
+        other => unreachable!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
+    let env = TestMoqEnv::start(None).await;
+
+    let cases = [
+        (VideoCodecCommon::AVC, AudioCodecCommon::OPUS, true),
+        (VideoCodecCommon::HEVC, AudioCodecCommon::AAC, false),
+        (VideoCodecCommon::AV1, AudioCodecCommon::OPUS, true),
+        (VideoCodecCommon::VP9, AudioCodecCommon::AAC, false),
+        (VideoCodecCommon::VP8, AudioCodecCommon::OPUS, true),
+    ];
+
+    for (idx, (vcodec, acodec, raw_push_wt_pull)) in cases.into_iter().enumerate() {
+        let stream_name = format!("codec_case_{idx}");
+        let (push_url, pull_url, expected_pub_underlay, expected_sub_underlay) = if raw_push_wt_pull
+        {
+            (
+                env.raw_quic_url("live", &stream_name),
+                env.webtransport_url("live", &stream_name),
+                "raw_quic",
+                "webtransport",
+            )
+        } else {
+            (
+                env.webtransport_url("live", &stream_name),
+                env.raw_quic_url("live", &stream_name),
+                "webtransport",
+                "raw_quic",
+            )
+        };
+
+        let (vcfg, make_vf) = build_video_generator(vcodec);
+        let (acfg_frame, make_af) = build_audio_generator(acodec);
+
+        let pub_tap = MemoryTap::new();
+        let pub_client = MoqClient::new(
+            MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+        )
+        .with_tap(pub_tap.clone());
+
+        let (pub_frame_tx, pub_frame_rx) = mpsc::channel(64);
+        let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(8);
+        let push_task = tokio::spawn(async move {
+            pub_client
+                .push(&push_url, pub_frame_rx, Some(pub_ctrl_rx))
+                .await
+        });
+
+        // Prime initial VideoConfig + AudioConfig + GOP 0 + GOP 1 so StreamCenter registers and caches the stream
+        pub_frame_tx
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(vcfg),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+        pub_frame_tx.send(acfg_frame).await.unwrap();
+        pub_frame_tx.send(make_vf(0)).await.unwrap();
+        pub_frame_tx.send(make_af(0, 1)).await.unwrap();
+        pub_frame_tx.send(make_vf(33)).await.unwrap();
+        pub_frame_tx.send(make_af(20, 2)).await.unwrap();
+        env.wait_stream_ready("live", &stream_name).await;
+
+        let sub_tap = MemoryTap::new();
+        let sub_client = MoqClient::new(
+            MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+        )
+        .with_tap(sub_tap.clone());
+        let (sink, mut sub_rx) = FuturesMpscMediaSink::channel(64);
+        let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
+
+        let pull_task = tokio::spawn(async move {
+            sub_client
+                .pull_into_sink(&pull_url, sink, Some(sub_ctrl_rx))
+                .await
+        });
+
+        let mut got_vcfg = false;
+        let mut got_acfg = false;
+        let mut got_video: Vec<SequencedMediaFrame> = Vec::new();
+        let mut got_audio: Vec<SequencedMediaFrame> = Vec::new();
+        let mut ts_ms = 66u64;
+        let mut tick = interval(Duration::from_millis(25));
+        let deadline = Instant::now() + Duration::from_secs(6);
+
+        while Instant::now() < deadline
+            && (!got_vcfg || !got_acfg || got_video.is_empty() || got_audio.is_empty())
+        {
+            tokio::select! {
+                maybe_item = sub_rx.next() => {
+                    let Some(item) = maybe_item else { break; };
+                    match &item.frame {
+                        MediaFrame::VideoConfig { .. } => got_vcfg = true,
+                        MediaFrame::AudioConfig { .. } => got_acfg = true,
+                        MediaFrame::Video { frame_info, .. } => {
+                            assert_eq!(frame_info.codec_id, vcodec);
+                            got_video.push(item);
+                        }
+                        MediaFrame::Audio { frame_info, .. } => {
+                            assert_eq!(frame_info.codec_id, acodec);
+                            got_audio.push(item);
+                        }
+                        MediaFrame::Metadata { .. } => {}
+                    }
+                }
+                _ = tick.tick() => {
+                    let _ = pub_frame_tx.try_send(make_vf(ts_ms));
+                    let _ = pub_frame_tx.try_send(make_af(ts_ms, (ts_ms & 0xFF) as u8));
+                    ts_ms += 33;
+                }
+            }
+        }
+
+        assert!(got_vcfg, "missing VideoConfig for {vcodec:?}");
+        assert!(got_acfg, "missing AudioConfig for {acodec:?}");
+        assert!(!got_video.is_empty(), "missing Video frame for {vcodec:?}");
+        assert!(!got_audio.is_empty(), "missing Audio frame for {acodec:?}");
+
+        let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
+        drop(pub_frame_tx);
+        let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
+        timeout(Duration::from_secs(3), pull_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(3), push_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Verify publisher & subscriber WireTap events
+        let pub_events = pub_tap.snapshot();
+        assert!(pub_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Handshake(TapHandshakeEvent::QuicEstablished { underlay, .. })
+                if *underlay == expected_pub_underlay
+        )));
+        assert!(pub_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction: TapDir::Tx,
+                msg_kind: "PUBLISH",
+                ..
+            })
+        )));
+
+        let sub_events = sub_tap.snapshot();
+        assert!(sub_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Handshake(TapHandshakeEvent::QuicEstablished { underlay, .. })
+                if *underlay == expected_sub_underlay
+        )));
+        assert!(
+            sub_events.iter().any(|(_, e)| matches!(
+                e,
+                TapEvent::Signaling(TapSignalingEvent::MsfCatalog { .. })
+            ))
+        );
+        assert!(sub_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::TransportUnit {
+                direction: TapDir::Rx,
+                kind: TapTransportKind::MoqObject {
+                    subgroup_id: Some(0),
+                    ..
+                },
+                ..
+            }
+        )));
+        let first_video_seq = got_video[0].frame_seq;
+        assert!(sub_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. })
+                if *frame_seq == first_video_seq
+        )));
+    }
+}
+
+#[tokio::test]
+async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
+    let env = TestMoqEnv::start(None).await;
+    let push_url = env.raw_quic_url("live", "pub_ns_dgram");
+    let pull_url = env.webtransport_url("live", "pub_ns_dgram");
+
+    let (vcfg, make_vf) = build_video_generator(VideoCodecCommon::AVC);
+    let (acfg_frame, make_af) = build_audio_generator(AudioCodecCommon::OPUS);
+
+    let pub_tap = MemoryTap::new();
+    let mut pub_cfg = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    pub_cfg.publish_mode = MoqPublishMode::PublishNamespace;
+    pub_cfg.audio_over_datagram = true;
+    let pub_client = MoqClient::new(pub_cfg).with_tap(pub_tap.clone());
+
+    let (pub_frame_tx, pub_frame_rx) = mpsc::channel(64);
+    let push_task =
+        tokio::spawn(async move { pub_client.push(&push_url, pub_frame_rx, None).await });
+
+    pub_frame_tx
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_frame_tx.send(acfg_frame).await.unwrap();
+    pub_frame_tx.send(make_vf(0)).await.unwrap();
+    pub_frame_tx.send(make_af(0, 10)).await.unwrap();
+    env.wait_stream_ready("live", "pub_ns_dgram").await;
+
+    let sub_tap = MemoryTap::new();
+    let sub_client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+    )
+    .with_tap(sub_tap.clone());
+    let (sink, mut sub_rx) = FuturesMpscMediaSink::channel(64);
+    let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
+    let pull_task = tokio::spawn(async move {
+        sub_client
+            .pull_into_sink(&pull_url, sink, Some(sub_ctrl_rx))
+            .await
+    });
+
+    let mut got_video = false;
+    let mut got_audio = false;
+    let mut ts_ms = 33u64;
+    let mut tick = interval(Duration::from_millis(25));
+    let deadline = Instant::now() + Duration::from_secs(6);
+
+    while Instant::now() < deadline && (!got_video || !got_audio) {
+        tokio::select! {
+            maybe_item = sub_rx.next() => {
+                let Some(item) = maybe_item else { break; };
+                match item.frame {
+                    MediaFrame::Video { .. } => got_video = true,
+                    MediaFrame::Audio { .. } => got_audio = true,
+                    _ => {}
+                }
+            }
+            _ = tick.tick() => {
+                let _ = pub_frame_tx.try_send(make_vf(ts_ms));
+                let _ = pub_frame_tx.try_send(make_af(ts_ms, (ts_ms & 0xFF) as u8));
+                ts_ms += 33;
+            }
+        }
+    }
+
+    assert!(got_video, "missing video over PUBLISH_NAMESPACE");
+    assert!(
+        got_audio,
+        "missing audio delivered via OBJECT_DATAGRAM over PUBLISH_NAMESPACE"
+    );
+
+    // Issue ClientControl::RequestKeyFrame -> verifies subscriber transmits REQUEST_UPDATE(NewGroupRequest)
+    sub_ctrl_tx
+        .send(ClientControl::RequestKeyFrame)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+    drop(pub_frame_tx);
+    timeout(Duration::from_secs(3), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(3), push_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Verify publisher emitted PUBLISH_NAMESPACE + OBJECT_DATAGRAM (`subgroup_id: None`)
+    let pub_events = pub_tap.snapshot();
+    assert!(pub_events.iter().any(|(_, e)| matches!(
+        e,
+        TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+            direction: TapDir::Tx,
+            msg_kind: "PUBLISH_NAMESPACE",
+            ..
+        })
+    )));
+    assert!(pub_events.iter().any(|(_, e)| matches!(
+        e,
+        TapEvent::TransportUnit {
+            direction: TapDir::Tx,
+            kind: TapTransportKind::MoqObject {
+                subgroup_id: None,
+                ..
+            },
+            ..
+        }
+    )));
+
+    // Verify subscriber transmitted REQUEST_UPDATE on RequestKeyFrame
+    let sub_events = sub_tap.snapshot();
+    assert!(sub_events.iter().any(|(_, e)| matches!(
+        e,
+        TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+            direction: TapDir::Tx,
+            msg_kind: "REQUEST_UPDATE",
+            ..
+        })
+    )));
+}
+
+#[derive(Debug)]
+struct StaticMoqBearerAuth {
+    expected_token: String,
+}
+
+impl AuthMiddleware for StaticMoqBearerAuth {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest) -> AuthFuture<'a> {
+        Box::pin(async move {
+            match &request.credential {
+                AuthCredential::Bearer(tok) if tok == &self.expected_token => AuthDecision::Allow,
+                _ => AuthDecision::unauthorized("missing or invalid MOQT bearer token"),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_moq_standalone_fetch_and_bearer_token_auth() {
+    let auth_mw: SharedAuthMiddleware = Arc::new(StaticMoqBearerAuth {
+        expected_token: "moq-secret-2026".to_owned(),
+    });
+    let env = TestMoqEnv::start(Some(auth_mw)).await;
+    let _ = &env.sc_tx;
+
+    let raw_url = env.raw_quic_url("live", "auth_fetch_stream");
+    let wt_url = env.webtransport_url("live", "auth_fetch_stream");
+
+    let (vcfg, make_vf) = build_video_generator(VideoCodecCommon::AVC);
+    let (acfg_frame, make_af) = build_audio_generator(AudioCodecCommon::OPUS);
+
+    // 1. Unauthenticated publish must fail with `RequestErrorCode::Unauthorized`
+    let unauth_pub = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+    );
+    let (bad_tx, bad_rx) = mpsc::channel(8);
+    bad_tx
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg.clone()),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    bad_tx.send(make_vf(0)).await.unwrap();
+    let unauth_pub_err = timeout(
+        Duration::from_secs(4),
+        unauth_pub.push(&raw_url, bad_rx, None),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(
+            unauth_pub_err,
+            MoqClientError::RequestRejected {
+                code: RequestErrorCode::Unauthorized,
+                ..
+            }
+        ),
+        "expected Unauthorized on unauthenticated publish, got {unauth_pub_err:?}"
+    );
+
+    // 2. Authenticated publish with `ClientAuth::Bearer` succeeds and caches 2 GOPs
+    let mut auth_cfg =
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    auth_cfg.auth = Some(ClientAuth::Bearer {
+        token: "moq-secret-2026".to_owned(),
+    });
+    let auth_pub = MoqClient::new(auth_cfg.clone());
+    let (pub_tx, pub_rx) = mpsc::channel(32);
+    let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(4);
+    let push_url = raw_url.clone();
+    let push_task =
+        tokio::spawn(async move { auth_pub.push(&push_url, pub_rx, Some(pub_ctrl_rx)).await });
+
+    pub_tx
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_tx.send(acfg_frame).await.unwrap();
+    pub_tx.send(make_vf(0)).await.unwrap();
+    pub_tx.send(make_af(0, 1)).await.unwrap();
+    pub_tx.send(make_vf(40)).await.unwrap();
+    pub_tx.send(make_af(20, 2)).await.unwrap();
+    pub_tx.send(make_vf(80)).await.unwrap();
+    pub_tx.send(make_af(40, 3)).await.unwrap();
+    env.wait_stream_ready("live", "auth_fetch_stream").await;
+
+    // Keep live frames ticking at 20ms while standalone FETCH sessions attach so StreamCenter flushes GOP cache
+    let pump_tx = pub_tx.clone();
+    let pump_handle = tokio::spawn(async move {
+        let mut ts = 120u64;
+        let mut tick = interval(Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            if pump_tx.send(make_vf(ts)).await.is_err() {
+                break;
+            }
+            if pump_tx.send(make_af(ts, (ts & 0xFF) as u8)).await.is_err() {
+                break;
+            }
+            ts += 40;
+        }
+    });
+
+    // 3. Unauthenticated standalone FETCH over WebTransport must be rejected with `Unauthorized`
+    let unauth_fetch_client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+    );
+    let unauth_fetch_err = timeout(
+        Duration::from_secs(4),
+        unauth_fetch_client.fetch(
+            &wt_url,
+            "video",
+            Location {
+                group: GroupId(0),
+                object: ObjectId(0),
+            },
+            Location {
+                group: GroupId(2),
+                object: ObjectId(10),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(
+            unauth_fetch_err,
+            MoqClientError::RequestRejected {
+                code: RequestErrorCode::Unauthorized,
+                ..
+            }
+        ),
+        "expected Unauthorized on unauthenticated FETCH, got {unauth_fetch_err:?}"
+    );
+
+    // 4. Authenticated standalone FETCH over WebTransport retrieves cached video GOP objects + depackaged frames
+    let fetch_tap = MemoryTap::new();
+    let auth_fetch_client = MoqClient::new(auth_cfg).with_tap(fetch_tap.clone());
+    let batch = timeout(
+        Duration::from_secs(4),
+        auth_fetch_client.fetch(
+            &wt_url,
+            "video",
+            Location {
+                group: GroupId(0),
+                object: ObjectId(0),
+            },
+            Location {
+                group: GroupId(2),
+                object: ObjectId(10),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(
+        !batch.objects.is_empty(),
+        "expected standalone FETCH to return cached GOP video objects"
+    );
+    assert!(
+        batch
+            .frames
+            .iter()
+            .any(|f| matches!(f.frame, MediaFrame::VideoConfig { .. })),
+        "expected standalone FETCH batch to include VideoConfig from MSF catalog"
+    );
+    assert!(
+        batch
+            .frames
+            .iter()
+            .any(|f| matches!(f.frame, MediaFrame::Video { .. })),
+        "expected standalone FETCH batch to include depackaged H.264 Video frames"
+    );
+
+    pump_handle.abort();
+    let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
+    drop(pub_tx);
+    timeout(Duration::from_secs(3), push_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

@@ -1,21 +1,23 @@
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
-use moq_formats::primitives::MoqtVersion;
+use moq_formats::{primitives::MoqtVersion, transport::params::AuthToken};
 use quinn_proto::{
     Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError, StreamEvent,
     StreamId, Transmit, VarInt, WriteError,
 };
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 
-use crate::engine::{
+use crate::{
     moqt_engine::{
-        MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction,
-        OutboundUniContext,
+        MoqtControlTrace, MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent,
+        MoqtTransportAction, OutboundUniContext,
     },
-    underlay_engine::{MoqUnderlayKind, UnderlayAction, UnderlayEvent, UnderlayFramingEngine},
+    underlay_engine::{
+        MoqEndpointRole, MoqUnderlayKind, UnderlayAction, UnderlayEvent, UnderlayFramingEngine,
+    },
 };
 
 #[derive(Debug, Default)]
@@ -40,8 +42,14 @@ impl OutboundStreamBuffer {
 }
 
 #[derive(Debug)]
+enum PendingBiOpenKind {
+    Control,
+    Request(moq_formats::primitives::RequestId),
+}
+
+#[derive(Debug)]
 struct PendingBiOpen {
-    request_id: moq_formats::primitives::RequestId,
+    kind: PendingBiOpenKind,
     initial_bytes: Bytes,
 }
 
@@ -56,16 +64,23 @@ struct PendingUniOpen {
 pub struct DriverPoll {
     pub endpoint_events: Vec<EndpointEvent>,
     pub moqt_events: Vec<MoqtSessionEvent>,
+    pub control_traces: Vec<MoqtControlTrace>,
     pub next_timeout: Option<Instant>,
     pub is_closed: bool,
     pub close_reason: Option<String>,
 }
 
 /// Unified Sans-I/O driver coupling `quinn_proto::Connection` + [`UnderlayFramingEngine`] + [`MoqtSessionEngine`]
-/// with full QUIC flow-control backpressure buffering (`Blocked` -> `Writable`) and stream-limit queuing.
+/// symmetrically for both server and client endpoints, with full QUIC flow-control backpressure buffering
+/// (`Blocked` -> `Writable`) and stream-limit queuing.
 pub struct QuicMoqConnectionDriver {
+    role: MoqEndpointRole,
     conn: Connection,
     wt_path_prefix: String,
+    client_authority: String,
+    client_path: String,
+    client_setup_auth: Option<AuthToken>,
+    record_wire_traces: bool,
     moqt_cfg: MoqtEngineConfig,
     underlay: Option<UnderlayFramingEngine>,
     moqt: Option<MoqtSessionEngine>,
@@ -73,7 +88,9 @@ pub struct QuicMoqConnectionDriver {
 
     readable_streams: BTreeSet<StreamId>,
     send_buffers: HashMap<StreamId, OutboundStreamBuffer>,
-    pending_server_h3_ctrl: Option<Bytes>,
+    in_flight_fin_streams: HashSet<StreamId>,
+    pending_h3_ctrl_uni: Option<Bytes>,
+    pending_client_wt_connect_bi: Option<Bytes>,
     pending_bi_opens: VecDeque<PendingBiOpen>,
     pending_uni_opens: VecDeque<PendingUniOpen>,
 
@@ -82,26 +99,71 @@ pub struct QuicMoqConnectionDriver {
 }
 
 impl QuicMoqConnectionDriver {
+    /// Construct a server-role connection driver.
     pub fn new(
         conn: Connection,
         wt_path_prefix: impl Into<String>,
         moqt_cfg: MoqtEngineConfig,
     ) -> Self {
         Self {
+            role: MoqEndpointRole::Server,
             conn,
             wt_path_prefix: wt_path_prefix.into(),
+            client_authority: String::new(),
+            client_path: String::new(),
+            client_setup_auth: None,
+            record_wire_traces: false,
             moqt_cfg,
             underlay: None,
             moqt: None,
             alpn_string: String::new(),
             readable_streams: BTreeSet::new(),
             send_buffers: HashMap::new(),
-            pending_server_h3_ctrl: None,
+            in_flight_fin_streams: HashSet::new(),
+            pending_h3_ctrl_uni: None,
+            pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
             pending_uni_opens: VecDeque::new(),
             closed: false,
             close_reason: None,
         }
+    }
+
+    /// Construct a client-role connection driver.
+    pub fn new_client(
+        conn: Connection,
+        authority: impl Into<String>,
+        path: impl Into<String>,
+        setup_auth_token: Option<AuthToken>,
+        record_wire_traces: bool,
+        moqt_cfg: MoqtEngineConfig,
+    ) -> Self {
+        Self {
+            role: MoqEndpointRole::Client,
+            conn,
+            wt_path_prefix: String::new(),
+            client_authority: authority.into(),
+            client_path: path.into(),
+            client_setup_auth: setup_auth_token,
+            record_wire_traces,
+            moqt_cfg,
+            underlay: None,
+            moqt: None,
+            alpn_string: String::new(),
+            readable_streams: BTreeSet::new(),
+            send_buffers: HashMap::new(),
+            in_flight_fin_streams: HashSet::new(),
+            pending_h3_ctrl_uni: None,
+            pending_client_wt_connect_bi: None,
+            pending_bi_opens: VecDeque::new(),
+            pending_uni_opens: VecDeque::new(),
+            closed: false,
+            close_reason: None,
+        }
+    }
+
+    pub const fn role(&self) -> MoqEndpointRole {
+        self.role
     }
 
     pub fn connection(&self) -> &Connection {
@@ -132,6 +194,29 @@ impl QuicMoqConnectionDriver {
 
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
+    }
+
+    /// Returns `true` if any outbound stream data or `FIN` is still queued locally or awaiting peer QUIC `ACK`.
+    pub fn has_pending_outbound_data(&self) -> bool {
+        !self.send_buffers.is_empty()
+            || self.pending_h3_ctrl_uni.is_some()
+            || self.pending_client_wt_connect_bi.is_some()
+            || !self.pending_bi_opens.is_empty()
+            || !self.pending_uni_opens.is_empty()
+            || !self.in_flight_fin_streams.is_empty()
+    }
+
+    pub fn close(&mut self, now: Instant, code: u64, reason: &str) {
+        if self.closed {
+            return;
+        }
+        self.conn.close(
+            now,
+            VarInt::from_u64(code).unwrap_or(VarInt::MAX),
+            Bytes::copy_from_slice(reason.as_bytes()),
+        );
+        self.closed = true;
+        self.close_reason = Some(reason.to_owned());
     }
 
     pub fn handle_connection_event(&mut self, ev: quinn_proto::ConnectionEvent) {
@@ -188,7 +273,9 @@ impl QuicMoqConnectionDriver {
                         Dir::Bi => self.try_open_queued_bi_streams(),
                         Dir::Uni => self.try_open_queued_uni_streams(),
                     },
-                    StreamEvent::Finished { .. } | StreamEvent::Stopped { .. } => {}
+                    StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. } => {
+                        self.in_flight_fin_streams.remove(&id);
+                    }
                 },
                 Event::DatagramReceived => {
                     while let Some(dgram) = self.conn.datagrams().recv() {
@@ -199,16 +286,27 @@ impl QuicMoqConnectionDriver {
             }
         }
 
-        // 2. Drain all readable QUIC streams into UnderlayFramingEngine in deterministic StreamId order
-        let ready_ids: Vec<StreamId> = std::mem::take(&mut self.readable_streams)
+        // 2. Drain all readable QUIC streams into UnderlayFramingEngine, prioritizing
+        // Bidirectional control/request streams ahead of Unidirectional data streams.
+        let mut ready_ids: Vec<StreamId> = std::mem::take(&mut self.readable_streams)
             .into_iter()
             .collect();
+        ready_ids.sort_by_key(|sid| match sid.dir() {
+            Dir::Bi => (0u8, u64::from(*sid)),
+            Dir::Uni => (1u8, u64::from(*sid)),
+        });
         for sid in ready_ids {
             self.drain_readable_stream(now, sid, &mut out);
         }
 
         // 3. Drain any pending actions/events produced by MoqtSessionEngine (including caller mutations)
         self.pump_moqt_engine(now, &mut out);
+
+        if self.record_wire_traces
+            && let Some(moqt) = &mut self.moqt
+        {
+            out.control_traces.extend(moqt.drain_wire_traces());
+        }
 
         // 4. Collect EndpointEvents to feed back into `quinn_proto::Endpoint`
         while let Some(ep_ev) = self.conn.poll_endpoint_events() {
@@ -245,7 +343,18 @@ impl QuicMoqConnectionDriver {
 
         self.alpn_string = String::from_utf8_lossy(&alpn_bytes).into_owned();
 
-        match UnderlayFramingEngine::from_alpn(&alpn_bytes, &self.wt_path_prefix) {
+        let ul_res = match self.role {
+            MoqEndpointRole::Server => {
+                UnderlayFramingEngine::from_alpn(&alpn_bytes, &self.wt_path_prefix)
+            }
+            MoqEndpointRole::Client => UnderlayFramingEngine::new_client_from_alpn(
+                &alpn_bytes,
+                &self.client_authority,
+                &self.client_path,
+            ),
+        };
+
+        match ul_res {
             Ok(mut ul) => {
                 let poll = ul.on_connection_established();
                 self.underlay = Some(ul);
@@ -308,17 +417,28 @@ impl QuicMoqConnectionDriver {
     fn apply_underlay_poll(
         &mut self,
         now: Instant,
-        poll: crate::engine::underlay_engine::UnderlayPoll,
+        poll: crate::underlay_engine::UnderlayPoll,
         out: &mut DriverPoll,
     ) {
         for act in poll.actions {
             match act {
-                UnderlayAction::OpenServerControlUni { initial_bytes } => {
+                UnderlayAction::OpenH3ControlUni { initial_bytes } => {
                     if let Some(sid) = self.conn.streams().open(Dir::Uni) {
                         let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
                         self.enqueue_stream_write(sid, initial_bytes, false);
                     } else {
-                        self.pending_server_h3_ctrl = Some(initial_bytes);
+                        self.pending_h3_ctrl_uni = Some(initial_bytes);
+                    }
+                }
+                UnderlayAction::OpenClientWtConnectBi { initial_bytes } => {
+                    if let Some(sid) = self.conn.streams().open(Dir::Bi) {
+                        let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
+                        if let Some(ul) = &mut self.underlay {
+                            ul.register_client_wt_connect_stream(sid);
+                        }
+                        self.enqueue_stream_write(sid, initial_bytes, false);
+                    } else {
+                        self.pending_client_wt_connect_bi = Some(initial_bytes);
                     }
                 }
                 UnderlayAction::WriteRawQuicStream {
@@ -344,17 +464,27 @@ impl QuicMoqConnectionDriver {
         for ev in poll.events {
             match ev {
                 UnderlayEvent::SessionReady {
-                    kind: _,
+                    kind,
                     version,
                     path,
                 } => {
                     if self.moqt.is_none() {
-                        self.moqt = Some(MoqtSessionEngine::new(
-                            now,
-                            version,
-                            path,
-                            self.moqt_cfg.clone(),
-                        ));
+                        let engine = match self.role {
+                            MoqEndpointRole::Server => {
+                                MoqtSessionEngine::new(now, version, path, self.moqt_cfg.clone())
+                            }
+                            MoqEndpointRole::Client => MoqtSessionEngine::new_client(
+                                now,
+                                kind,
+                                version,
+                                Some(self.client_authority.clone()),
+                                path,
+                                self.client_setup_auth.take(),
+                                self.record_wire_traces,
+                                self.moqt_cfg.clone(),
+                            ),
+                        };
+                        self.moqt = Some(engine);
                     }
                 }
                 UnderlayEvent::AppBiStreamData {
@@ -405,12 +535,19 @@ impl QuicMoqConnectionDriver {
 
             for act in poll.actions {
                 match act {
+                    MoqtTransportAction::OpenControlBiStream { initial_bytes } => {
+                        self.pending_bi_opens.push_front(PendingBiOpen {
+                            kind: PendingBiOpenKind::Control,
+                            initial_bytes,
+                        });
+                        self.try_open_queued_bi_streams();
+                    }
                     MoqtTransportAction::OpenBiRequestStream {
                         request_id,
                         initial_bytes,
                     } => {
                         self.pending_bi_opens.push_back(PendingBiOpen {
-                            request_id,
+                            kind: PendingBiOpenKind::Request(request_id),
                             initial_bytes,
                         });
                         self.try_open_queued_bi_streams();
@@ -442,6 +579,7 @@ impl QuicMoqConnectionDriver {
                     }
                     MoqtTransportAction::ResetStream { stream_id, code } => {
                         self.send_buffers.remove(&stream_id);
+                        self.in_flight_fin_streams.remove(&stream_id);
                         let _ = self
                             .conn
                             .send_stream(stream_id)
@@ -484,34 +622,57 @@ impl QuicMoqConnectionDriver {
     }
 
     fn try_open_queued_bi_streams(&mut self) {
+        if let Some(wt_req) = self.pending_client_wt_connect_bi.take() {
+            if let Some(sid) = self.conn.streams().open(Dir::Bi) {
+                let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
+                if let Some(ul) = &mut self.underlay {
+                    ul.register_client_wt_connect_stream(sid);
+                }
+                self.enqueue_stream_write(sid, wt_req, false);
+            } else {
+                self.pending_client_wt_connect_bi = Some(wt_req);
+                return;
+            }
+        }
+
         while !self.pending_bi_opens.is_empty() {
             let Some(sid) = self.conn.streams().open(Dir::Bi) else {
                 break;
             };
             let item = self.pending_bi_opens.pop_front().unwrap();
-            let prefix = self
-                .underlay
-                .as_ref()
-                .and_then(|u| u.encode_local_stream_open_prefix(Dir::Bi).ok().flatten());
+            let prefix = if let Some(ul) = &mut self.underlay {
+                ul.register_local_app_bi_stream(sid);
+                ul.encode_local_stream_open_prefix(Dir::Bi).ok().flatten()
+            } else {
+                None
+            };
             let mut full = BytesMut::new();
             if let Some(p) = prefix {
                 full.extend_from_slice(&p);
             }
             full.extend_from_slice(&item.initial_bytes);
             if let Some(moqt) = &mut self.moqt {
-                moqt.register_opened_bi_stream(item.request_id, sid);
+                match item.kind {
+                    PendingBiOpenKind::Control => {
+                        let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
+                        moqt.register_opened_control_stream(sid);
+                    }
+                    PendingBiOpenKind::Request(req_id) => {
+                        moqt.register_opened_bi_stream(req_id, sid);
+                    }
+                }
             }
             self.enqueue_stream_write(sid, full.freeze(), false);
         }
     }
 
     fn try_open_queued_uni_streams(&mut self) {
-        if let Some(h3_ctrl) = self.pending_server_h3_ctrl.take() {
+        if let Some(h3_ctrl) = self.pending_h3_ctrl_uni.take() {
             if let Some(sid) = self.conn.streams().open(Dir::Uni) {
                 let _ = self.conn.send_stream(sid).set_priority(i32::MAX);
                 self.enqueue_stream_write(sid, h3_ctrl, false);
             } else {
-                self.pending_server_h3_ctrl = Some(h3_ctrl);
+                self.pending_h3_ctrl_uni = Some(h3_ctrl);
                 return;
             }
         }
@@ -580,7 +741,15 @@ impl QuicMoqConnectionDriver {
 
         if buf.fin_pending {
             match send.finish() {
-                Ok(()) | Err(FinishError::ClosedStream | FinishError::Stopped(_)) => {
+                Ok(()) => {
+                    self.in_flight_fin_streams.insert(sid);
+                    self.send_buffers.remove(&sid);
+                    if let Some(moqt) = &mut self.moqt {
+                        moqt.notify_uni_stream_flushed(sid);
+                    }
+                }
+                Err(FinishError::ClosedStream | FinishError::Stopped(_)) => {
+                    self.in_flight_fin_streams.remove(&sid);
                     self.send_buffers.remove(&sid);
                     if let Some(moqt) = &mut self.moqt {
                         moqt.notify_uni_stream_flushed(sid);

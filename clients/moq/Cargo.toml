@@ -1,0 +1,39 @@
+[package]
+name = "moq-client"
+description = "Pure Sans-I/O Media over QUIC (MOQT + MSF + LOC) client engine and dual-underlay (Raw QUIC & WebTransport/H3) push, pull, and FETCH client with zero-cost WireTap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+quinn-proto = { workspace = true }
+rustls = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+client-utils = { workspace = true, default-features = false }
+moq-adapter = { workspace = true }
+moq-formats = { workspace = true }
+moq-proto = { workspace = true }
+stream-center = { workspace = true }
+wire-codec = { workspace = true }
+
+[dev-dependencies]
+codec-aac = { workspace = true }
+codec-av1 = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+codec-hevc = { workspace = true }
+codec-vp8 = { workspace = true }
+codec-vp9 = { workspace = true }
+futures = { workspace = true }
+moq-server = { workspace = true }
+server-utils = { workspace = true }
