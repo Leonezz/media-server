@@ -41,6 +41,16 @@ impl ChunkBasicHeader {
             ChunkBasicHeaderType::Type3 => 3,
         }
     }
+
+    #[inline]
+    pub const fn fmt(&self) -> u8 {
+        self.fmt
+    }
+
+    #[inline]
+    pub const fn chunk_stream_id(&self) -> Csid {
+        self.chunk_stream_id
+    }
 }
 
 impl ChunkBasicHeader {

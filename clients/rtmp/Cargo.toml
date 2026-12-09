@@ -1,0 +1,43 @@
+[package]
+name = "rtmp-client"
+description = "Sans-I/O RTMP / Enhanced-RTMP client handshake and Play/Publish session engines with TCP/RTMPS driver and zero-cost WireTap lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+rand = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+amf-formats = { workspace = true }
+client-utils = { workspace = true, default-features = false }
+flv-adapter = { workspace = true }
+flv-formats = { workspace = true }
+rtmp-formats = { workspace = true }
+stream-center = { workspace = true }
+wire-codec = { workspace = true }
+
+[dev-dependencies]
+codec-aac = { workspace = true }
+codec-av1 = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+codec-hevc = { workspace = true }
+codec-opus = { workspace = true }
+codec-vp8 = { workspace = true }
+codec-vp9 = { workspace = true }
+futures = { workspace = true }
+p256 = { workspace = true }
+rcgen = { workspace = true }
+rtmp-server = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }

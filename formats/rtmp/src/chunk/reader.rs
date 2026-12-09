@@ -5,7 +5,8 @@ use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
 
 use crate::{
     chunk::errors::ChunkMessageError,
-    message::{self, RtmpMessageType},
+    commands::{RtmpS2CCommands, RtmpS2CCommandsType},
+    message::{self, RtmpMessageType, RtmpUserMessageBody},
     protocol_control, user_control,
 };
 
@@ -14,6 +15,23 @@ use super::{
     ChunkMessageHeaderType1, ChunkMessageHeaderType2, ChunkMessageType, Csid, RtmpChunkMessageBody,
     consts::MAX_TIMESTAMP, errors::ChunkMessageResult,
 };
+
+#[derive(Debug, Clone)]
+pub struct RawInboundChunk {
+    pub csid: u32,
+    pub msid: u32,
+    pub msg_type_id: u8,
+    pub timestamp: u32,
+    pub fmt: u8,
+    pub raw_header: Bytes,
+    pub raw_chunk_data: Bytes,
+}
+
+#[derive(Debug)]
+pub struct InboundChunkStep {
+    pub raw_chunk: Option<RawInboundChunk>,
+    pub completed: Option<(ChunkMessage, Option<Bytes>)>,
+}
 
 #[derive(Debug, Default)]
 pub struct ChunkPayload {
@@ -106,6 +124,169 @@ impl Reader {
         if let Some(ctx) = self.context.get_mut(&csid) {
             ctx.incomplete_chunk = None;
         }
+    }
+
+    /// Read one RTMP wire chunk on the client side (Server-to-Client direction), using
+    /// `pending_txs` (`transaction_id -> RtmpS2CCommandsType`) for unambiguous `_result`/`_error`
+    /// decoding, and optionally capturing exact wire chunk headers/payloads when `capture_raw` is
+    /// `true`.
+    pub fn read_s2c_step(
+        &mut self,
+        src: &mut BytesMut,
+        pending_txs: &HashMap<u64, RtmpS2CCommandsType>,
+        capture_raw: bool,
+    ) -> ChunkMessageResult<Option<InboundChunkStep>> {
+        let (staged, header_len) = {
+            let mut lookahead = ByteReader::from_slice(&src[..]);
+            let Some(staged) = self.stage_common_header(&mut lookahead)? else {
+                return Ok(None);
+            };
+            let header_len = src.len() - lookahead.remaining();
+            (staged, header_len)
+        };
+
+        let csid = staged.basic_header.chunk_stream_id;
+        let rem_before = if staged.reset_incomplete_chunk {
+            staged.message_length as usize
+        } else {
+            self.context
+                .get(&csid)
+                .and_then(|c| c.incomplete_chunk.as_ref())
+                .map_or(staged.message_length as usize, |ic| ic.remaining_length)
+        };
+
+        let bytes_need = min(self.chunk_size, rem_before);
+        if src.len() < header_len + bytes_need {
+            return Ok(None);
+        }
+
+        let raw_chunk = if capture_raw {
+            Some(RawInboundChunk {
+                csid,
+                msid: staged.message_stream_id,
+                msg_type_id: staged.message_type_id,
+                timestamp: staged.timestamp as u32,
+                fmt: staged.basic_header.fmt,
+                raw_header: Bytes::copy_from_slice(&src[..header_len]),
+                raw_chunk_data: Bytes::copy_from_slice(&src[header_len..header_len + bytes_need]),
+            })
+        } else {
+            None
+        };
+
+        src.advance(header_len);
+
+        let ctx = self.context.entry(csid).or_default();
+        ctx.timestamp = staged.timestamp;
+        ctx.timestamp_delta = staged.timestamp_delta;
+        ctx.extended_timestamp_enabled = staged.extended_timestamp_enabled;
+        ctx.header_was_absolute = staged.header_was_absolute;
+        ctx.message_length = staged.message_length;
+        ctx.message_type_id = staged.message_type_id;
+        ctx.message_stream_id = staged.message_stream_id;
+
+        let bytes_read = (header_len + bytes_need) as u32;
+        self.total_bytes_read = self.total_bytes_read.saturating_add(u64::from(bytes_read));
+        self.bytes_received = self.bytes_received.wrapping_add(bytes_read);
+
+        let is_fresh = staged.reset_incomplete_chunk || ctx.incomplete_chunk.is_none();
+        let bytes: Bytes = if is_fresh && bytes_need == staged.message_length as usize {
+            ctx.incomplete_chunk = None;
+            let payload = Bytes::copy_from_slice(&src[..bytes_need]);
+            src.advance(bytes_need);
+            payload
+        } else {
+            if is_fresh {
+                ctx.incomplete_chunk = Some(ChunkPayload {
+                    payload: BytesMut::with_capacity(staged.message_length as usize),
+                    total_length: staged.message_length as usize,
+                    remaining_length: staged.message_length as usize,
+                });
+            }
+
+            let chunk = ctx.incomplete_chunk.as_mut().expect("this cannot be none");
+            chunk.remaining_length -= bytes_need;
+            chunk.payload.extend_from_slice(&src[..bytes_need]);
+            src.advance(bytes_need);
+
+            if chunk.remaining_length > 0 {
+                return Ok(Some(InboundChunkStep {
+                    raw_chunk,
+                    completed: None,
+                }));
+            }
+
+            ctx.incomplete_chunk
+                .take()
+                .expect("this cannot be none")
+                .payload
+                .freeze()
+        };
+
+        let raw_msg_payload = capture_raw.then(|| bytes.clone());
+        let common_header = ChunkMessageCommonHeader {
+            basic_header: staged.basic_header,
+            timestamp: staged.timestamp as u32,
+            message_length: staged.message_length,
+            message_type_id: staged.message_type_id,
+            message_stream_id: staged.message_stream_id,
+            extended_timestamp_enabled: staged.extended_timestamp_enabled,
+        };
+
+        let message_body = match common_header.message_type_id.try_into()? {
+            ChunkMessageType::ProtocolControl(message_type) => {
+                RtmpChunkMessageBody::ProtocolControl(
+                    protocol_control::ProtocolControlMessage::decode_with_from_bytes(
+                        bytes,
+                        message_type,
+                    )?,
+                )
+            }
+            ChunkMessageType::UserControl => RtmpChunkMessageBody::UserControl(
+                user_control::UserControlEvent::decode_from_bytes(bytes)?,
+            ),
+            ChunkMessageType::RtmpUserMessage(message_type) => {
+                let amf_version = match message_type {
+                    RtmpMessageType::AMF3Command
+                    | RtmpMessageType::AMF3Data
+                    | RtmpMessageType::AMF3SharedObject => amf_formats::Version::Amf3,
+                    _ => amf_formats::Version::Amf0,
+                };
+                let user_body = match message_type {
+                    RtmpMessageType::AMF0Command | RtmpMessageType::AMF3Command => {
+                        let mut r = ByteReader::from_bytes(bytes);
+                        if message_type == RtmpMessageType::AMF3Command && r.has_remaining() {
+                            // Leading 0x00 selector byte before AMF3 command values when present
+                            let mut peek = r.clone();
+                            if peek.read_u8().ok() == Some(0) {
+                                let _ = r.read_u8();
+                            }
+                        }
+                        RtmpUserMessageBody::S2Command(RtmpS2CCommands::decode_with_tx_context(
+                            &mut r,
+                            amf_version,
+                            pending_txs,
+                        )?)
+                    }
+                    _ => message::RtmpUserMessageBody::decode_with_from_bytes(
+                        bytes,
+                        (amf_version, false, &common_header),
+                    )?,
+                };
+                RtmpChunkMessageBody::RtmpUserMessage(Box::new(user_body))
+            }
+        };
+
+        Ok(Some(InboundChunkStep {
+            raw_chunk,
+            completed: Some((
+                ChunkMessage {
+                    header: common_header,
+                    chunk_message_body: message_body,
+                },
+                raw_msg_payload,
+            )),
+        }))
     }
 
     pub fn read(

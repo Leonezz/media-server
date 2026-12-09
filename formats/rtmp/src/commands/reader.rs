@@ -1,4 +1,4 @@
-use std::backtrace::Backtrace;
+use std::{backtrace::Backtrace, collections::HashMap};
 
 use num::ToPrimitive;
 use tokio_util::{bytes::Buf, either::Either};
@@ -33,7 +33,6 @@ impl WireInspectWith<amf_formats::Version> for RtmpC2SCommands {
             c2s_command_names::CONNECT => Ok(RtmpC2SCommands::Connect(
                 ConnectCommandRequest::decode_wire_with(reader, header)?,
             )),
-            c2s_command_names::CLOSE => todo!(),
             c2s_command_names::CREATE_STREAM => Ok(RtmpC2SCommands::CreateStream(
                 CreateStreamCommandRequest::decode_wire_with(reader, header)?,
             )),
@@ -46,7 +45,6 @@ impl WireInspectWith<amf_formats::Version> for RtmpC2SCommands {
             c2s_command_names::DELETE_STREAM => Ok(RtmpC2SCommands::DeleteStream(
                 DeleteStreamCommand::decode_wire_with(reader, header)?,
             )),
-            c2s_command_names::CLOSE_STREAM => todo!(),
             c2s_command_names::RECEIVE_AUDIO => Ok(RtmpC2SCommands::ReceiveAudio(
                 ReceiveAudioCommand::decode_wire_with(reader, header)?,
             )),
@@ -62,9 +60,10 @@ impl WireInspectWith<amf_formats::Version> for RtmpC2SCommands {
             c2s_command_names::PAUSE => Ok(RtmpC2SCommands::Pause(PauseCommand::decode_wire_with(
                 reader, header,
             )?)),
-            procedure_name => Ok(RtmpC2SCommands::Call(CallCommandRequest::decode_wire_with(
+            // `close`, `closeStream`, `releaseStream`, `FCPublish`, `FCUnpublish`, and custom RPCs
+            _ => Ok(RtmpC2SCommands::Call(CallCommandRequest::decode_wire_with(
                 reader,
-                (header, procedure_name.to_owned()),
+                (header, command_name),
             )?)),
         }
     }
@@ -664,7 +663,7 @@ impl WireInspectWith<(amf_formats::Version, String)> for CallCommandRequest {
                     backtrace: Backtrace::capture(),
                 }
             })?;
-        let command_object = amf_formats::Value::read_object(reader, header.0)?;
+        let command_object = amf_formats::Value::read_object(reader, header.0).unwrap_or(None);
 
         let optional_arguments = if reader.has_remaining() {
             amf_formats::Value::decode_wire_with(reader, header.0).ok()
@@ -688,6 +687,38 @@ impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
         header: (amf_formats::Version, String),
     ) -> Result<Self, Self::Error> {
         Self::decode_wire_with(reader, header)
+    }
+}
+
+impl RtmpS2CCommands {
+    /// Decode a Server-to-Client AMF command message using the client's pending
+    /// `transaction_id -> RtmpS2CCommandsType` map to disambiguate `_result` and `_error` replies.
+    pub fn decode_with_tx_context<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        version: amf_formats::Version,
+        pending_txs: &HashMap<u64, RtmpS2CCommandsType>,
+    ) -> Result<Self, ChunkMessageError> {
+        let mut peek = reader.clone();
+        let cmd_name = amf_formats::Value::read_string(&mut peek, version)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect s2c command name string".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
+
+        if cmd_name == s2c_command_names::ON_STATUS {
+            return OnStatusCommand::decode_with(reader, version).map(RtmpS2CCommands::OnStatus);
+        }
+
+        if (cmd_name == s2c_command_names::RESULT || cmd_name == s2c_command_names::ERROR)
+            && let Ok(Some(tx_f64)) = amf_formats::Value::read_number(&mut peek, version)
+            && tx_f64 >= 0.0
+            && let Some(&expected_kind) = pending_txs.get(&(tx_f64.round() as u64))
+        {
+            return Self::decode_with(reader, (version, expected_kind));
+        }
+
+        Self::decode_with(reader, version)
     }
 }
 
@@ -968,13 +999,17 @@ impl WireInspectWith<amf_formats::Version> for CreateStreamCommandResponse {
                 backtrace: Backtrace::capture(),
             }
         })?;
-        let command_object = amf_formats::Value::read_object(reader, header)?;
-        let stream_id = amf_formats::Value::read_number(reader, header)?.ok_or_else(|| {
-            ChunkMessageError::UnexpectedAmfType {
-                amf_type: "expect number type".to_owned(),
-                backtrace: Backtrace::capture(),
+        let command_object = amf_formats::Value::read_object(reader, header).unwrap_or(None);
+        let stream_id = match amf_formats::Value::read_number(reader, header) {
+            Ok(Some(id)) => id,
+            _ if command_name == s2c_command_names::ERROR => 0.0,
+            _ => {
+                return Err(ChunkMessageError::UnexpectedAmfType {
+                    amf_type: "expect numeric stream_id in createStream _result".to_owned(),
+                    backtrace: Backtrace::capture(),
+                });
             }
-        })?;
+        };
         Ok(CreateStreamCommandResponse {
             success: command_name == s2c_command_names::RESULT,
             transaction_id,
@@ -1088,12 +1123,6 @@ fn decode_on_status_tail<C: ByteCursor>(
                     backtrace: Backtrace::capture(),
                 });
             };
-            if map.get("description").is_none() {
-                return Err(ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect a description field".to_string(),
-                    backtrace: Backtrace::capture(),
-                });
-            }
         }
     }
     Ok(OnStatusCommand {
