@@ -5,7 +5,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    BitRead, BitWrite, MsbBitReader, MsbBitWriter,
+    BitRead, BitWrite, InspectLabel, MsbBitReader, MsbBitWriter,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -16,7 +16,7 @@ use crate::{
 
 /// AV1 §6.4.1 `seq_profile` (`0..=2`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum Av1Profile {
     /// Profile `0` (`Main`: 8/10-bit 4:2:0 or Monochrome).
     #[default]
@@ -115,6 +115,12 @@ impl Av1Level {
     }
 }
 
+impl InspectLabel for Av1Level {
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.label().map(std::borrow::Cow::Owned)
+    }
+}
+
 impl TryFrom<u8> for Av1Level {
     type Error = Av1CodecError;
 
@@ -159,9 +165,11 @@ impl Av1InitialDisplayDelay {
     }
 }
 
+impl InspectLabel for Av1InitialDisplayDelay {}
+
 /// AV1 `seq_tier` (`0` = Main `'M'`, `1` = High `'H'`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum Av1Tier {
     #[default]
     Main = 0,
@@ -190,11 +198,14 @@ impl Av1Tier {
 
 /// AV1 §5.5.2 `BitDepth` (`8`, `10`, or `12` bits).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum Av1BitDepth {
     #[default]
+    #[inspect(label = "8-bit")]
     Bit8 = 8,
+    #[inspect(label = "10-bit")]
     Bit10 = 10,
+    #[inspect(label = "12-bit")]
     Bit12 = 12,
 }
 
@@ -245,7 +256,7 @@ impl From<Av1BitDepth> for u8 {
 
 /// AV1 §6.4.2 2-bit `chroma_sample_position` (`0..=3`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum Av1ChromaSamplePosition {
     #[default]
     Unknown = 0,

@@ -1,3 +1,5 @@
+use wire_codec::WireSchema;
+
 pub mod reader;
 pub mod writer;
 
@@ -11,14 +13,19 @@ pub mod writer;
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |               |
 /// +-+-+-+-+-+-+-+-+
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "flv_header")]
+#[wire_scope(type_flags)]
+#[wire_transient(type_flags_reserved_5bits)]
+#[wire_transient(type_flags_reserved_1bit)]
 pub struct FLVHeader {
     flv_marker: [u8; 3], // should always be flv
     flv_version: u8,     // flv version
     // reserved: 5 bits,       // should be 0
     has_audio: bool, // 1 means there are audio tags
     // type_flags_reserved: bits, // should be 0
-    has_video: bool,  // 1 means there are video tags
+    has_video: bool, // 1 means there are video tags
+    #[wire(unit = "bytes")]
     data_offset: u32, // serves as header bytes length
 }
 

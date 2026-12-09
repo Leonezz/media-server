@@ -73,6 +73,12 @@ pub trait ByteCursor {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(u16) -> Result<T, E>;
 
+    fn try_map_u32_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>;
+
     fn try_map_array<const N: usize, T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -282,6 +288,16 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
         F: FnOnce(u16) -> Result<T, E>,
     {
         f(self.read_u16_be()?)
+    }
+
+    #[inline(always)]
+    fn try_map_u32_be<T, E, F>(&mut self, _field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>,
+    {
+        f(self.read_u32_be()?)
     }
 
     #[inline(always)]
@@ -954,6 +970,55 @@ impl ByteCursor for InspectByteReader {
                     None,
                     span,
                     BitCoding::BytesBe(2),
+                    SyntaxValue::UInt(u64::from(raw)),
+                    None,
+                    NodeStatus::Invalid,
+                );
+                self.builder.push_diagnostic(id, span, err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn try_map_u32_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>,
+    {
+        let desc = field.descriptor();
+        let start = match self.slice_raw(desc, None, BitCoding::BytesBe(4), 4) {
+            Ok(s) => s,
+            Err(e) => return Err(E::from(e)),
+        };
+        self.logical_bits += 32;
+        let raw = u32::from_be_bytes([
+            self.root[start],
+            self.root[start + 1],
+            self.root[start + 2],
+            self.root[start + 3],
+        ]);
+        let span = BitSpan::from_byte_range(start, start + 4);
+        match f(raw) {
+            Ok(val) => {
+                let meaning = val.inspect_label();
+                self.builder.push_node(
+                    desc,
+                    None,
+                    span,
+                    BitCoding::BytesBe(4),
+                    SyntaxValue::UInt(u64::from(raw)),
+                    meaning,
+                    NodeStatus::Ok,
+                );
+                Ok(val)
+            }
+            Err(err) => {
+                let id = self.builder.push_node(
+                    desc,
+                    None,
+                    span,
+                    BitCoding::BytesBe(4),
                     SyntaxValue::UInt(u64::from(raw)),
                     None,
                     NodeStatus::Invalid,

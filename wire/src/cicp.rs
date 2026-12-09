@@ -42,9 +42,10 @@ impl From<CicpReservedMatrixCode> for u8 {
 }
 
 /// ITU-T H.273 Table 2 / ISO/IEC 23091-2 `ColourPrimaries` (codes `0` and `3` are forbidden).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, crate::InspectLabel)]
 pub enum CicpColorPrimaries {
     /// `1`: ITU-R BT.709-6 / sRGB / IEC 61966-2-1.
+    #[inspect(label = "BT.709")]
     Bt709,
     /// `2`: Unspecified (image characteristics unknown or determined by application).
     #[default]
@@ -54,18 +55,22 @@ pub enum CicpColorPrimaries {
     /// `5`: ITU-R BT.470-6 System B, G (BT.601 625).
     Bt470Bg,
     /// `6`: ITU-R BT.601-7 525 / SMPTE 170M.
+    #[inspect(label = "BT.601")]
     Bt601,
     /// `7`: SMPTE 240M.
     Smpte240,
     /// `8`: Generic film (colour filters using Illuminant C).
     GenericFilm,
     /// `9`: ITU-R BT.2020-2 / BT.2100.
+    #[inspect(label = "BT.2020")]
     Bt2020,
     /// `10`: SMPTE ST 428-1 (CIE 1931 XYZ).
     Xyz,
     /// `11`: SMPTE RP 431-2 (DCI-P3).
+    #[inspect(label = "DCI-P3")]
     Smpte431,
     /// `12`: SMPTE EG 432-1 (Display P3).
+    #[inspect(label = "Display P3")]
     Smpte432,
     /// `22`: EBU Tech. 3213-E.
     Ebu3213,
@@ -138,9 +143,10 @@ impl From<CicpColorPrimaries> for u8 {
 }
 
 /// ITU-T H.273 Table 3 / ISO/IEC 23091-2 `TransferCharacteristics` (codes `0` and `3` are forbidden).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, crate::InspectLabel)]
 pub enum CicpTransferCharacteristics {
     /// `1`: ITU-R BT.709-6.
+    #[inspect(label = "BT.709")]
     Bt709,
     /// `2`: Unspecified.
     #[default]
@@ -150,6 +156,7 @@ pub enum CicpTransferCharacteristics {
     /// `5`: Assumed display gamma 2.8 (ITU-R BT.470-6 System B, G).
     Gamma28,
     /// `6`: ITU-R BT.601-7 / SMPTE 170M.
+    #[inspect(label = "BT.601")]
     Bt601,
     /// `7`: SMPTE 240M.
     Smpte240,
@@ -164,16 +171,21 @@ pub enum CicpTransferCharacteristics {
     /// `12`: ITU-R BT.1361-0 extended colour gamut.
     Bt1361,
     /// `13`: IEC 61966-2-1 sRGB / sYCC.
+    #[inspect(label = "sRGB")]
     Srgb,
     /// `14`: ITU-R BT.2020-2 (10-bit system).
+    #[inspect(label = "BT.2020 10-bit")]
     Bt2020_10Bit,
     /// `15`: ITU-R BT.2020-2 (12-bit system).
+    #[inspect(label = "BT.2020 12-bit")]
     Bt2020_12Bit,
     /// `16`: SMPTE ST 2084 / ITU-R BT.2100 Perceptual Quantizer (`PQ`).
+    #[inspect(label = "PQ (SMPTE 2084)")]
     Pq,
     /// `17`: SMPTE ST 428-1.
     Smpte428,
     /// `18`: ARIB STD-B67 / ITU-R BT.2100 Hybrid Log-Gamma (`HLG`).
+    #[inspect(label = "HLG")]
     Hlg,
     /// `19..=255`: Future ISO/IEC-reserved code points.
     FutureReserved(CicpReservedCode),
@@ -254,28 +266,33 @@ impl From<CicpTransferCharacteristics> for u8 {
 }
 
 /// ITU-T H.273 Table 4 / ISO/IEC 23091-2 `MatrixCoefficients` (code `3` is forbidden; `0` is `Identity`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, crate::InspectLabel)]
 pub enum CicpMatrixCoefficients {
     /// `0`: Identity (`GBR` / `sRGB` / `XYZ`).
     Identity,
     /// `1`: ITU-R BT.709-6.
+    #[inspect(label = "BT.709")]
     Bt709,
     /// `2`: Unspecified.
     #[default]
     Unspecified,
     /// `4`: United States Federal Communications Commission (`FCC`).
+    #[inspect(label = "FCC")]
     Fcc,
     /// `5`: ITU-R BT.470-6 System B, G.
     Bt470Bg,
     /// `6`: ITU-R BT.601-7 / SMPTE 170M.
+    #[inspect(label = "BT.601")]
     Bt601,
     /// `7`: SMPTE 240M.
     Smpte240,
     /// `8`: YCgCo.
     YCgCo,
     /// `9`: ITU-R BT.2020-2 non-constant luminance (`NCL`).
+    #[inspect(label = "BT.2020 NCL")]
     Bt2020Ncl,
     /// `10`: ITU-R BT.2020-2 constant luminance (`CL`).
+    #[inspect(label = "BT.2020 CL")]
     Bt2020Cl,
     /// `11`: SMPTE ST 2085.
     Smpte2085,

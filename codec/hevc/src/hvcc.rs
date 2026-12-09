@@ -1,7 +1,12 @@
 //! ISO/IEC 14496-15 §8.3.3.1.2 `HEVCDecoderConfigurationRecord` (`hvcC`).
 
+use std::borrow::Cow;
+
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireCodecError, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
+    WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
+};
 
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
@@ -17,11 +22,14 @@ pub const HVCC_CONFIGURATION_VERSION: u8 = 1;
 
 /// Validated length-prefixed NALU size byte width (`1`, `2`, or `4` bytes; `lengthSizeMinusOne == 2` is invalid in `hvcC`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HevcNaluLengthSize {
+    #[inspect(label = "1 byte")]
     OneByte = 1,
+    #[inspect(label = "2 bytes")]
     TwoBytes = 2,
     #[default]
+    #[inspect(label = "4 bytes")]
     FourBytes = 4,
 }
 
@@ -48,7 +56,7 @@ impl HevcNaluLengthSize {
 
 /// Closed 2-bit ISO/IEC 14496-15 §8.3.3.1.2 `parallelismType` (`0..=3`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HevcParallelismType {
     /// `0`: Mixed-type parallel decoding or parallelism type unknown.
     #[default]
@@ -106,7 +114,7 @@ impl From<HevcParallelismType> for u8 {
 
 /// Closed 2-bit ISO/IEC 14496-15 §8.3.3.1.2 `constantFrameRate` (`0..=3`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HevcConstantFrameRate {
     /// `0`: Unknown whether stream is of constant frame rate.
     #[default]
@@ -206,6 +214,8 @@ impl From<HevcSpatialSegmentationIdc> for u16 {
     }
 }
 
+impl InspectLabel for HevcSpatialSegmentationIdc {}
+
 /// Validated 3-bit ISO/IEC 14496-15 `numTemporalLayers` (`0..=7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcTemporalLayerCount(u8);
@@ -257,16 +267,41 @@ impl From<HevcTemporalLayerCount> for u8 {
     }
 }
 
+impl InspectLabel for HevcTemporalLayerCount {}
+
 /// NALU array inside `HEVCDecoderConfigurationRecord` (e.g. `VPS`, `SPS`, `PPS`, or `SEI`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "hevc_parameter_set_array")]
+#[wire_scope(array_header)]
+#[wire_transient(reserved_1bit)]
+#[wire_transient(num_nalus)]
+#[wire_transient(nal_unit_length, unit = "bytes")]
 pub struct HevcParameterSetArray {
     pub array_completeness: bool,
+    #[wire(rename = "NAL_unit_type")]
     pub nal_unit_type: HevcNaluType,
     pub nalus: Vec<Bytes>,
 }
 
 /// Normative ISO/IEC 14496-15 §8.3.3.1.2 `HEVCDecoderConfigurationRecord` (`hvcC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "hevc_decoder_configuration_record")]
+#[wire_scope(general_profile_flags)]
+#[wire_scope(min_spatial_segmentation_bytes)]
+#[wire_scope(parallelism_byte)]
+#[wire_scope(chroma_format_byte)]
+#[wire_scope(bit_depth_luma_byte)]
+#[wire_scope(bit_depth_chroma_byte)]
+#[wire_scope(frame_rate_and_length_byte)]
+#[wire_transient(
+    configuration_version,
+    doc = "MUST be 1 per ISO/IEC 14496-15 §8.3.3.1.2"
+)]
+#[wire_transient(reserved_4bits)]
+#[wire_transient(reserved_6bits)]
+#[wire_transient(reserved_5bits)]
+#[wire_transient(num_of_arrays)]
+#[wire_computed(rfc6381_codec, doc = "ISO/IEC 14496-15 Annex E.3 codec string")]
 pub struct HevcDecoderConfigurationRecord {
     pub profile_tier_level: HevcProfileTierLevel,
     pub min_spatial_segmentation_idc: HevcSpatialSegmentationIdc,
@@ -278,6 +313,7 @@ pub struct HevcDecoderConfigurationRecord {
     pub constant_frame_rate: HevcConstantFrameRate,
     pub num_temporal_layers: HevcTemporalLayerCount,
     pub temporal_id_nested: bool,
+    #[wire(rename = "lengthSizeMinusOne")]
     pub length_size: HevcNaluLengthSize,
     pub arrays: Vec<HevcParameterSetArray>,
 }
@@ -363,64 +399,146 @@ impl HevcDecoderConfigurationRecord {
     }
 }
 
-impl WireDecode for HevcDecoderConfigurationRecord {
+impl WireInspect for HevcParameterSetArray {
     type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let version = reader.read_u8()?;
-        if version != HVCC_CONFIGURATION_VERSION {
-            return Err(HevcCodecError::UnsupportedHvccVersion(version));
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let (array_completeness, nal_unit_type) =
+            c.msb_fields::<1, _, _, HevcCodecError, _>(f.array_header, |b| {
+                let array_completeness = b.bit(f.array_completeness)?;
+                let _reserved = b.bit(f.reserved_1bit)?;
+                let nal_unit_type = b.try_map_bits(f.nal_unit_type, 6, |v| {
+                    Ok::<_, HevcCodecError>(HevcNaluType::from_6bits(v as u8))
+                })?;
+                Ok((array_completeness, nal_unit_type))
+            })?;
+        let num_nalus = c.u16_be(f.num_nalus)? as usize;
+        let mut nalus = Vec::with_capacity(num_nalus);
+        for idx in 0..num_nalus {
+            nalus.push(c.scope_indexed(f.nalus, idx as u32, |nc| {
+                let nalu_len = nc.u16_be(f.nal_unit_length)? as usize;
+                nc.bytes(f.nalus, nalu_len)
+            })?);
         }
-        let b1 = reader.read_u8()?;
-        let general_profile_space = HevcProfileSpace::from_2bits((b1 >> 6) & 0x03);
-        let general_tier_flag = HevcTier::from_bool(((b1 >> 5) & 0x01) != 0);
-        let general_profile_idc = HevcProfileIdc::from_5bits(b1 & 0x1F);
-        let general_profile_compatibility_flags = reader.read_u32_be()?;
-        let general_constraint_indicator_flags =
-            HevcConstraintFlags::from_bytes(reader.read_array::<6>()?);
-        let general_level_idc = HevcLevel::new(reader.read_u8()?);
-
-        let min_spatial_segmentation_idc =
-            HevcSpatialSegmentationIdc::from_12bits(reader.read_u16_be()?);
-        let parallelism_type = HevcParallelismType::from_2bits(reader.read_u8()?);
-        let chroma_format = HevcChromaFormatIdc::try_from_u64(u64::from(reader.read_u8()? & 0x03))?;
-        let bit_depth_luma = HevcBitDepth::try_from_minus8(u64::from(reader.read_u8()? & 0x07))?;
-        let bit_depth_chroma = HevcBitDepth::try_from_minus8(u64::from(reader.read_u8()? & 0x07))?;
-        let avg_frame_rate = reader.read_u16_be()?;
-        let b21 = reader.read_u8()?;
-        let constant_frame_rate = HevcConstantFrameRate::from_2bits((b21 >> 6) & 0x03);
-        let num_temporal_layers = HevcTemporalLayerCount::from_3bits((b21 >> 3) & 0x07);
-        let temporal_id_nested = ((b21 >> 2) & 0x01) != 0;
-        let length_size = HevcNaluLengthSize::try_from_minus_one(b21 & 0x03)?;
-
-        let num_arrays = reader.read_u8()? as usize;
-        let mut arrays = Vec::with_capacity(num_arrays);
-        for _ in 0..num_arrays {
-            let hdr = reader.read_u8()?;
-            let array_completeness = (hdr & 0x80) != 0;
-            let nal_unit_type = HevcNaluType::from_6bits(hdr & 0x3F);
-            let num_nalus = reader.read_u16_be()? as usize;
-            let mut nalus = Vec::with_capacity(num_nalus);
-            for _ in 0..num_nalus {
-                let nalu_len = reader.read_u16_be()? as usize;
-                nalus.push(reader.read_bytes(nalu_len)?);
-            }
-            arrays.push(HevcParameterSetArray {
-                array_completeness,
-                nal_unit_type,
-                nalus,
-            });
-        }
-
         Ok(Self {
-            profile_tier_level: HevcProfileTierLevel {
+            array_completeness,
+            nal_unit_type,
+            nalus,
+        })
+    }
+}
+
+impl WireInspect for HevcDecoderConfigurationRecord {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let ptl_f = &HevcProfileTierLevel::F;
+
+        let _version = c.try_map_u8(f.configuration_version, |version| {
+            if version != HVCC_CONFIGURATION_VERSION {
+                return Err(HevcCodecError::UnsupportedHvccVersion(version));
+            }
+            Ok(version)
+        })?;
+
+        let profile_tier_level = c.scope(f.profile_tier_level, |pc| {
+            let (general_profile_space, general_tier_flag, general_profile_idc) =
+                pc.msb_fields::<1, _, _, HevcCodecError, _>(f.general_profile_flags, |b| {
+                    let space = b.try_map_bits(ptl_f.general_profile_space, 2, |v| {
+                        Ok::<_, HevcCodecError>(HevcProfileSpace::from_2bits(v as u8))
+                    })?;
+                    let tier = b.try_map_bit(ptl_f.general_tier_flag, |bit| {
+                        Ok::<_, HevcCodecError>(HevcTier::from_bool(bit))
+                    })?;
+                    let idc = b.try_map_bits(ptl_f.general_profile_idc, 5, |v| {
+                        Ok::<_, HevcCodecError>(HevcProfileIdc::from_5bits(v as u8))
+                    })?;
+                    Ok((space, tier, idc))
+                })?;
+            let general_profile_compatibility_flags =
+                pc.u32_be(ptl_f.general_profile_compatibility_flags)?;
+            let constraint_bytes = pc.bytes(ptl_f.general_constraint_indicator_flags, 6)?;
+            let mut arr = [0u8; 6];
+            arr.copy_from_slice(&constraint_bytes);
+            let general_constraint_indicator_flags = HevcConstraintFlags::from_bytes(arr);
+            let general_level_idc = HevcLevel::new(pc.u8(ptl_f.general_level_idc)?);
+            Ok::<_, HevcCodecError>(HevcProfileTierLevel {
                 general_profile_space,
                 general_tier_flag,
                 general_profile_idc,
                 general_profile_compatibility_flags,
                 general_constraint_indicator_flags,
                 general_level_idc,
-            },
+            })
+        })?;
+
+        let min_spatial_segmentation_idc =
+            c.msb_fields::<2, _, _, HevcCodecError, _>(f.min_spatial_segmentation_bytes, |b| {
+                let _reserved = b.u8_bits(f.reserved_4bits, 4)?;
+                b.try_map_bits(f.min_spatial_segmentation_idc, 12, |v| {
+                    Ok::<_, HevcCodecError>(HevcSpatialSegmentationIdc::from_12bits(v as u16))
+                })
+            })?;
+
+        let parallelism_type =
+            c.msb_fields::<1, _, _, HevcCodecError, _>(f.parallelism_byte, |b| {
+                let _reserved = b.u8_bits(f.reserved_6bits, 6)?;
+                b.try_map_bits(f.parallelism_type, 2, |v| {
+                    Ok::<_, HevcCodecError>(HevcParallelismType::from_2bits(v as u8))
+                })
+            })?;
+
+        let chroma_format =
+            c.msb_fields::<1, _, _, HevcCodecError, _>(f.chroma_format_byte, |b| {
+                let _reserved = b.u8_bits(f.reserved_6bits, 6)?;
+                b.try_map_bits(f.chroma_format, 2, HevcChromaFormatIdc::try_from_u64)
+            })?;
+
+        let bit_depth_luma =
+            c.msb_fields::<1, _, _, HevcCodecError, _>(f.bit_depth_luma_byte, |b| {
+                let _reserved = b.u8_bits(f.reserved_5bits, 5)?;
+                b.try_map_bits(f.bit_depth_luma, 3, HevcBitDepth::try_from_minus8)
+            })?;
+
+        let bit_depth_chroma =
+            c.msb_fields::<1, _, _, HevcCodecError, _>(f.bit_depth_chroma_byte, |b| {
+                let _reserved = b.u8_bits(f.reserved_5bits, 5)?;
+                b.try_map_bits(f.bit_depth_chroma, 3, HevcBitDepth::try_from_minus8)
+            })?;
+
+        let avg_frame_rate = c.u16_be(f.avg_frame_rate)?;
+
+        let (constant_frame_rate, num_temporal_layers, temporal_id_nested, length_size) =
+            c.msb_fields::<1, _, _, HevcCodecError, _>(f.frame_rate_and_length_byte, |b| {
+                let cfr = b.try_map_bits(f.constant_frame_rate, 2, |v| {
+                    Ok::<_, HevcCodecError>(HevcConstantFrameRate::from_2bits(v as u8))
+                })?;
+                let layers = b.try_map_bits(f.num_temporal_layers, 3, |v| {
+                    Ok::<_, HevcCodecError>(HevcTemporalLayerCount::from_3bits(v as u8))
+                })?;
+                let nested = b.bit(f.temporal_id_nested)?;
+                let len_size = b.try_map_bits(f.length_size, 2, |v| {
+                    HevcNaluLengthSize::try_from_minus_one(v as u8)
+                })?;
+                Ok((cfr, layers, nested, len_size))
+            })?;
+
+        let num_arrays = c.u8(f.num_of_arrays)? as usize;
+        let mut arrays = Vec::with_capacity(num_arrays);
+        for idx in 0..num_arrays {
+            arrays.push(c.scope_indexed(
+                f.arrays,
+                idx as u32,
+                HevcParameterSetArray::decode_wire,
+            )?);
+        }
+
+        let rec = Self {
+            profile_tier_level,
             min_spatial_segmentation_idc,
             parallelism_type,
             chroma_format,
@@ -432,7 +550,23 @@ impl WireDecode for HevcDecoderConfigurationRecord {
             temporal_id_nested,
             length_size,
             arrays,
-        })
+        };
+        c.computed(f.rfc6381_codec, || {
+            (
+                SyntaxValue::Text(Cow::Owned(rec.rfc6381_codec_suffix())),
+                None,
+            )
+        });
+        Ok(rec)
+    }
+}
+
+impl WireDecode for HevcDecoderConfigurationRecord {
+    type Error = HevcCodecError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

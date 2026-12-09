@@ -14,7 +14,7 @@ mod tests {
 
     use tokio_util::bytes::Bytes;
     use wire_codec::{
-        WireDecode, WireEncode,
+        WireDecode, WireEncode, WireInspect,
         cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
     };
 
@@ -122,6 +122,14 @@ mod tests {
 
         let av1c = Av1CodecConfigurationRecord::try_from(&seq).unwrap();
         let av1c_bytes = av1c.encode_to_bytes().unwrap();
+        let report = Av1CodecConfigurationRecord::inspect_bytes(av1c_bytes.clone());
+        assert!(report.is_ok(), "tree:\n{}", report.tree);
+        assert_eq!(
+            report.tree.find_by_path("rfc6381_codec").unwrap().value,
+            wire_codec::SyntaxValue::Text(std::borrow::Cow::Borrowed(
+                "av01.0.13H.10.0.112.09.16.09.0"
+            ))
+        );
         let decoded_av1c = Av1CodecConfigurationRecord::decode_from_bytes(av1c_bytes).unwrap();
         assert_eq!(decoded_av1c, av1c);
         assert_eq!(decoded_av1c.parse_sequence_header().as_ref(), Some(&seq));

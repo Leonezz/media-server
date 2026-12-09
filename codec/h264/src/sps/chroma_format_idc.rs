@@ -1,11 +1,16 @@
+use wire_codec::InspectLabel;
+
 use crate::errors::H264CodecError;
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum ChromaFormatIdc {
     Monochrome = 0,
+    #[inspect(label = "4:2:0")]
     Chroma420 = 1,
+    #[inspect(label = "4:2:2")]
     Chroma422 = 2,
+    #[inspect(label = "4:4:4")]
     Chroma444 = 3,
 }
 

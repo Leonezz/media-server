@@ -1,21 +1,24 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::errors::RtpError;
 
 use super::payload_types::RtcpPayloadType;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtcp_common_header")]
+#[wire_scope(flags)]
 pub struct RtcpCommonHeader {
     pub version: u8,
     pub padding: bool,
+    #[wire(rename = "RC")]
     pub count: u8,
     pub payload_type: RtcpPayloadType,
     /// The length of this RTCP packet in 32-bit words minus one,
-    /// including the header and any padding.
-    /// (The offset of one makes zero a valid length and avoids
-    /// a possible infinite loop in scanning a compound RTCP packet,
-    /// while counting 32-bit words avoids a validity check for a multiple of 4.)
+    #[wire(unit = "words - 1")]
     pub length: u16,
 }
 
@@ -23,18 +26,37 @@ impl RtcpCommonHeader {
     pub const LEN: usize = 4;
 }
 
+impl WireInspect for RtcpCommonHeader {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let (version, padding, count) = c.msb_fields::<1, _, _, RtpError, _>(f.flags, |b| {
+            Ok((
+                b.u8_bits(f.version, 2)?,
+                b.bit(f.padding)?,
+                b.u8_bits(f.count, 5)?,
+            ))
+        })?;
+        let payload_type = c.try_map_u8(f.payload_type, RtcpPayloadType::try_from)?;
+        let length = c.u16_be(f.length)?;
+        Ok(Self {
+            version,
+            padding,
+            count,
+            payload_type,
+            length,
+        })
+    }
+}
+
 impl WireDecode for RtcpCommonHeader {
     type Error = RtpError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let word = reader.read_u32_be()?;
-        Ok(Self {
-            version: ((word >> 30) & 0b11) as u8,
-            padding: ((word >> 29) & 0b1) == 0b1,
-            count: ((word >> 24) & 0b1_1111) as u8,
-            payload_type: (((word >> 16) & 0b1111_1111) as u8).try_into()?,
-            length: (word & 0xFFFF) as u16,
-        })
+        Self::decode_wire(reader)
     }
 }
 

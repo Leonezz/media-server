@@ -1,10 +1,13 @@
 //! RFC 8489 §5 STUN Message Header.
 
-use std::{fmt, ops::Deref};
+use std::{borrow::Cow, fmt, ops::Deref};
 
 use tokio_util::bytes::Buf;
 use utils::random::random_fill;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{errors::StunMessageError, methods::StunMethod};
 
@@ -164,11 +167,24 @@ impl fmt::Display for TransactionId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl InspectLabel for MessageType {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Owned(format!(
+            "{} {}",
+            self.method, self.message_class
+        )))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "stun_header")]
 pub struct MessageHeader {
+    #[wire(hex)]
     pub stun_message_type: MessageType,
     /// Size of the message body in bytes (excluding the 20-byte header), always multiple of 4.
+    #[wire(unit = "bytes")]
     pub message_length: u16,
+    #[wire(hex)]
     pub magic_cookie: u32,
     pub transaction_id: TransactionId,
 }
@@ -244,39 +260,57 @@ impl fmt::Display for MessageHeader {
     }
 }
 
-impl WireDecode for MessageHeader {
+impl WireInspect for MessageHeader {
     type Error = StunMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let message_type = reader.read_u16_be()?;
-        if (message_type >> 14) != 0 {
-            return Err(StunMessageError::SyntaxError(format!(
-                "first two bits must be 0: 0x{:04x}",
-                message_type
-            )));
-        }
-        let stun_message_type = MessageType::from(message_type);
-        let message_length = reader.read_u16_be()?;
-        if (message_length & 0b11) != 0 {
-            return Err(StunMessageError::SyntaxError(format!(
-                "message length is not multiple of 4: {}",
-                message_length
-            )));
-        }
-        let magic_cookie = reader.read_u32_be()?;
-        if magic_cookie != STUN_MAGIC_COOKIE {
-            return Err(StunMessageError::SyntaxError(format!(
-                "wrong magic cookie: 0x{:08x}",
-                magic_cookie
-            )));
-        }
-        let tx = reader.read_array::<12>()?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let stun_message_type = c.try_map_u16_be(f.stun_message_type, |message_type| {
+            if (message_type >> 14) != 0 {
+                return Err(StunMessageError::SyntaxError(format!(
+                    "first two bits must be 0: 0x{:04x}",
+                    message_type
+                )));
+            }
+            Ok(MessageType::from(message_type))
+        })?;
+        let message_length = c.try_map_u16_be(f.message_length, |len| {
+            if (len & 0b11) != 0 {
+                return Err(StunMessageError::SyntaxError(format!(
+                    "message length is not multiple of 4: {}",
+                    len
+                )));
+            }
+            Ok(len)
+        })?;
+        let magic_cookie = c.try_map_u32_be(f.magic_cookie, |cookie| {
+            if cookie != STUN_MAGIC_COOKIE {
+                return Err(StunMessageError::SyntaxError(format!(
+                    "wrong magic cookie: 0x{:08x}",
+                    cookie
+                )));
+            }
+            Ok(cookie)
+        })?;
+        let tx_bytes = c.bytes(f.transaction_id, 12)?;
+        let mut tx = [0u8; 12];
+        tx.copy_from_slice(&tx_bytes);
         Ok(Self {
             stun_message_type,
             message_length,
             magic_cookie,
             transaction_id: TransactionId(tx),
         })
+    }
+}
+
+impl WireDecode for MessageHeader {
+    type Error = StunMessageError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

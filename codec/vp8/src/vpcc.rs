@@ -17,7 +17,8 @@
 
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    ByteReader, ByteWriter, WireDecode, WireEncode,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -28,12 +29,16 @@ pub const VPCC_FULLBOX_VERSION_1: u8 = 1;
 
 /// Closed 2-bit VPx profile (`0..=3`) in `VPCodecConfigurationRecord`.
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
 pub enum VpProfile {
     #[default]
+    #[inspect(label = "Profile 0")]
     Profile0 = 0,
+    #[inspect(label = "Profile 1")]
     Profile1 = 1,
+    #[inspect(label = "Profile 2")]
     Profile2 = 2,
+    #[inspect(label = "Profile 3")]
     Profile3 = 3,
 }
 
@@ -148,6 +153,12 @@ impl VpLevel {
     }
 }
 
+impl InspectLabel for VpLevel {
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.label().map(std::borrow::Cow::Borrowed)
+    }
+}
+
 impl TryFrom<u8> for VpLevel {
     type Error = Vp8CodecError;
 
@@ -166,11 +177,14 @@ impl From<VpLevel> for u8 {
 
 /// Validated `VPCodecConfigurationRecord` bit depth (`8`, `10`, or `12` bits per component).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
 pub enum VpBitDepth {
     #[default]
+    #[inspect(label = "8-bit")]
     Bit8 = 8,
+    #[inspect(label = "10-bit")]
     Bit10 = 10,
+    #[inspect(label = "12-bit")]
     Bit12 = 12,
 }
 
@@ -208,16 +222,20 @@ impl From<VpBitDepth> for u8 {
 
 /// Validated `VPCodecConfigurationRecord` 3-bit chroma subsampling code (`0..=3`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum VpChromaSubsampling {
     /// `0`: 4:2:0 vertical.
     #[default]
+    #[inspect(label = "4:2:0 vertical")]
     Yuv420Vertical = 0,
     /// `1`: 4:2:0 colocated with luma `(0, 0)`.
+    #[inspect(label = "4:2:0 colocated")]
     Yuv420Colocated = 1,
     /// `2`: 4:2:2.
+    #[inspect(label = "4:2:2")]
     Yuv422 = 2,
     /// `3`: 4:4:4.
+    #[inspect(label = "4:4:4")]
     Yuv444 = 3,
 }
 
@@ -255,15 +273,24 @@ impl From<VpChromaSubsampling> for u8 {
 }
 
 /// 8-byte `VPCodecConfigurationRecord` (`vpcC` v1 payload body without the 4-byte `FullBox` header).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "vpcc_record")]
+#[wire_scope(pixel_format)]
+#[wire_transient(codec_initialization_data_size, doc = "MUST be 0 for VP8/VP9")]
 pub struct VpCodecConfigurationRecord {
     pub profile: VpProfile,
     pub level: VpLevel,
+    #[wire(rename = "bitDepth")]
     pub bit_depth: VpBitDepth,
+    #[wire(rename = "chromaSubsampling")]
     pub chroma_subsampling: VpChromaSubsampling,
+    #[wire(rename = "videoFullRangeFlag")]
     pub video_full_range_flag: bool,
+    #[wire(rename = "colourPrimaries")]
     pub colour_primaries: CicpColorPrimaries,
+    #[wire(rename = "transferCharacteristics")]
     pub transfer_characteristics: CicpTransferCharacteristics,
+    #[wire(rename = "matrixCoefficients")]
     pub matrix_coefficients: CicpMatrixCoefficients,
 }
 
@@ -315,33 +342,47 @@ impl VpCodecConfigurationRecord {
     }
 }
 
-impl WireDecode for VpCodecConfigurationRecord {
+impl WireInspect for VpCodecConfigurationRecord {
     type Error = Vp8CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let profile = VpProfile::try_from_u8(reader.read_u8()?)?;
-        let level = VpLevel::try_from_u8(reader.read_u8()?)?;
-        let b2 = reader.read_u8()?;
-        let bit_depth = VpBitDepth::try_from_u8(b2 >> 4)?;
-        let chroma_subsampling = VpChromaSubsampling::try_from_bits((b2 >> 1) & 0x07)?;
-        let video_full_range_flag = (b2 & 0x01) != 0;
-        let cp_raw = reader.read_u8()?;
-        let colour_primaries = if cp_raw == 0 {
-            CicpColorPrimaries::Unspecified
-        } else {
-            CicpColorPrimaries::try_from_u8(cp_raw)?
-        };
-        let tc_raw = reader.read_u8()?;
-        let transfer_characteristics = if tc_raw == 0 {
-            CicpTransferCharacteristics::Unspecified
-        } else {
-            CicpTransferCharacteristics::try_from_u8(tc_raw)?
-        };
-        let matrix_coefficients = CicpMatrixCoefficients::try_from_u8(reader.read_u8()?)?;
-        let init_data_size = reader.read_u16_be()?;
-        if init_data_size != 0 {
-            return Err(Vp8CodecError::NonEmptyVpccCodecInitData(init_data_size));
-        }
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let profile = c.try_map_u8(f.profile, VpProfile::try_from_u8)?;
+        let level = c.try_map_u8(f.level, VpLevel::try_from_u8)?;
+        let (bit_depth, chroma_subsampling, video_full_range_flag) = c
+            .msb_fields::<1, _, _, Vp8CodecError, _>(f.pixel_format, |b| {
+                let bit_depth =
+                    b.try_map_bits(f.bit_depth, 4, |v| VpBitDepth::try_from_u8(v as u8))?;
+                let chroma_subsampling = b.try_map_bits(f.chroma_subsampling, 3, |v| {
+                    VpChromaSubsampling::try_from_bits(v as u8)
+                })?;
+                let video_full_range_flag = b.bit(f.video_full_range_flag)?;
+                Ok((bit_depth, chroma_subsampling, video_full_range_flag))
+            })?;
+        let colour_primaries = c.try_map_u8(f.colour_primaries, |cp_raw| {
+            if cp_raw == 0 {
+                Ok(CicpColorPrimaries::Unspecified)
+            } else {
+                CicpColorPrimaries::try_from_u8(cp_raw)
+            }
+        })?;
+        let transfer_characteristics = c.try_map_u8(f.transfer_characteristics, |tc_raw| {
+            if tc_raw == 0 {
+                Ok(CicpTransferCharacteristics::Unspecified)
+            } else {
+                CicpTransferCharacteristics::try_from_u8(tc_raw)
+            }
+        })?;
+        let matrix_coefficients = c.try_map_u8(f.matrix_coefficients, |v| {
+            CicpMatrixCoefficients::try_from_u8(v)
+        })?;
+        let _init_data_size = c.try_map_u16_be(f.codec_initialization_data_size, |sz| {
+            if sz != 0 {
+                return Err(Vp8CodecError::NonEmptyVpccCodecInitData(sz));
+            }
+            Ok(sz)
+        })?;
         Ok(Self {
             profile,
             level,
@@ -352,6 +393,15 @@ impl WireDecode for VpCodecConfigurationRecord {
             transfer_characteristics,
             matrix_coefficients,
         })
+    }
+}
+
+impl WireDecode for VpCodecConfigurationRecord {
+    type Error = Vp8CodecError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -413,9 +463,14 @@ impl From<VpcCFlags> for u32 {
     }
 }
 
+impl InspectLabel for VpcCFlags {}
+
 /// 12-byte ISO-BMFF / Enhanced-FLV `vpcC` `FullBox` body (`version = 1` + 24-bit `flags` + [`VpCodecConfigurationRecord`]).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "vpcc_full_box")]
+#[wire_transient(version, doc = "ISO-BMFF FullBox version (MUST be 1)")]
 pub struct VpcCFullBox {
+    #[wire(hex)]
     pub flags: VpcCFlags,
     pub record: VpCodecConfigurationRecord,
 }
@@ -438,17 +493,30 @@ impl From<VpcCFullBox> for VpCodecConfigurationRecord {
     }
 }
 
+impl WireInspect for VpcCFullBox {
+    type Error = Vp8CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let _version = c.try_map_u8(f.version, |version| {
+            if version != VPCC_FULLBOX_VERSION_1 {
+                return Err(Vp8CodecError::UnsupportedVpccBoxVersion(version));
+            }
+            Ok(version)
+        })?;
+        let flags = VpcCFlags(c.u24_be(f.flags)?);
+        let record = c.scope(f.record, VpCodecConfigurationRecord::decode_wire)?;
+        Ok(Self { flags, record })
+    }
+}
+
 impl WireDecode for VpcCFullBox {
     type Error = Vp8CodecError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let version = reader.read_u8()?;
-        if version != VPCC_FULLBOX_VERSION_1 {
-            return Err(Vp8CodecError::UnsupportedVpccBoxVersion(version));
-        }
-        let flags = VpcCFlags(reader.read_u24_be()?);
-        let record = VpCodecConfigurationRecord::decode(reader)?;
-        Ok(Self { flags, record })
+        Self::decode_wire(reader)
     }
 }
 

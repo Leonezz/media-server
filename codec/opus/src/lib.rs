@@ -20,7 +20,7 @@ mod tests {
     use std::num::NonZeroU8;
 
     use tokio_util::bytes::{Bytes, BytesMut};
-    use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+    use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireInspect};
 
     use crate::{
         dops::{DopsVersion, OpusSpecificBox},
@@ -296,6 +296,16 @@ mod tests {
             },
         };
         let f2_bytes = foa_head_f2.encode_to_bytes().unwrap();
+        let f2_report = OpusHead::inspect_bytes(f2_bytes.clone());
+        assert!(f2_report.is_ok(), "tree:\n{}", f2_report.tree);
+        assert_eq!(
+            f2_report
+                .tree
+                .find_by_path("magic_signature")
+                .unwrap()
+                .role(),
+            wire_codec::FieldRole::Transient
+        );
         assert_eq!(OpusHead::decode_from_bytes(f2_bytes).unwrap(), foa_head_f2);
 
         // Family 3 Projection Ambisonics: C=4, N=2, M=2 => N+M=4 => 4*4 = 16 S16LE Q15 matrix entries

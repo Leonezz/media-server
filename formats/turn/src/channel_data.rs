@@ -1,7 +1,10 @@
 use std::fmt;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::errors::{TurnMessageError, TurnMessageResult};
 
@@ -21,9 +24,12 @@ pub const TURN_CHANNEL_DATA_HEADER_LEN: usize = 4;
 // |                               +-------------------------------+
 // |                               |
 // +-------------------------------+
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "turn_channel_data")]
 pub struct ChannelData {
+    #[wire(hex)]
     pub channel_number: u16,
+    #[wire(unit = "bytes")]
     pub length: u16,
     pub application_data: Vec<u8>,
 }
@@ -57,24 +63,37 @@ impl ChannelData {
     }
 }
 
-impl WireDecode for ChannelData {
+impl WireInspect for ChannelData {
     type Error = TurnMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let first_byte = reader.peek_u8()?;
-        if !(TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX)
-            .contains(&first_byte)
-        {
-            return Err(TurnMessageError::NotChannelData(first_byte));
-        }
-        let channel_number = reader.read_u16_be()?;
-        let length = reader.read_u16_be()?;
-        let application_data = reader.read_vec(length as usize)?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let channel_number = c.try_map_u16_be(f.channel_number, |ch| {
+            let first_byte = (ch >> 8) as u8;
+            if !(TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX)
+                .contains(&first_byte)
+            {
+                return Err(TurnMessageError::NotChannelData(first_byte));
+            }
+            Ok(ch)
+        })?;
+        let length = c.u16_be(f.length)?;
+        let application_data = c.bytes(f.application_data, length as usize)?.to_vec();
         Ok(Self {
             channel_number,
             length,
             application_data,
         })
+    }
+}
+
+impl WireDecode for ChannelData {
+    type Error = TurnMessageError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

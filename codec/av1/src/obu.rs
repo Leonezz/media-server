@@ -2,7 +2,10 @@
 //! and §4.10.5 `leb128()` low-overhead bitstream splitting/serialization.
 
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
+};
 
 use crate::errors::{Av1CodecError, Av1CodecResult};
 
@@ -25,25 +28,35 @@ pub const fn uleb128_encoded_len(mut val: u64) -> usize {
 }
 
 /// Closed 4-bit AV1 §6.2.2 `obu_type` (`0..=15`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Av1ObuType {
     /// `1`: `OBU_SEQUENCE_HEADER`
+    #[inspect(label = "OBU_SEQUENCE_HEADER")]
     SequenceHeader,
     /// `2`: `OBU_TEMPORAL_DELIMITER`
+    #[inspect(label = "OBU_TEMPORAL_DELIMITER")]
     TemporalDelimiter,
     /// `3`: `OBU_FRAME_HEADER`
+    #[inspect(label = "OBU_FRAME_HEADER")]
     FrameHeader,
     /// `4`: `OBU_TILE_GROUP`
+    #[inspect(label = "OBU_TILE_GROUP")]
     TileGroup,
     /// `5`: `OBU_METADATA`
+    #[inspect(label = "OBU_METADATA")]
     Metadata,
     /// `6`: `OBU_FRAME`
+    #[inspect(label = "OBU_FRAME")]
     Frame,
     /// `7`: `OBU_REDUNDANT_FRAME_HEADER`
+    #[inspect(label = "OBU_REDUNDANT_FRAME_HEADER")]
     RedundantFrameHeader,
     /// `8`: `OBU_TILE_LIST`
+    #[inspect(label = "OBU_TILE_LIST")]
     TileList,
     /// `15`: `OBU_PADDING`
+    #[inspect(label = "OBU_PADDING")]
     Padding,
     /// `0` or `9..=14`: Reserved OBU types.
     Reserved(u8),
@@ -147,6 +160,8 @@ impl From<Av1TemporalId> for u8 {
     }
 }
 
+impl InspectLabel for Av1TemporalId {}
+
 /// Validated 2-bit AV1 §5.3.3 `spatial_id` (`0..=3`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Av1SpatialId(u8);
@@ -188,8 +203,13 @@ impl From<Av1SpatialId> for u8 {
     }
 }
 
+impl InspectLabel for Av1SpatialId {}
+
 /// Optional 1-byte AV1 §5.3.3 `obu_extension_header()` (`temporal_id` `0..=7`, `spatial_id` `0..=3`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "obu_extension_header")]
+#[wire_scope(bits)]
+#[wire_transient(extension_header_reserved_3bits)]
 pub struct Av1ObuExtensionHeader {
     pub temporal_id: Av1TemporalId,
     pub spatial_id: Av1SpatialId,
@@ -245,11 +265,36 @@ impl From<Av1ObuExtensionHeader> for u8 {
     }
 }
 
+impl WireInspect for Av1ObuExtensionHeader {
+    type Error = Av1CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        c.msb_fields::<1, _, _, Av1CodecError, _>(f.bits, |b| {
+            let temporal_id = Av1TemporalId::from_3bits(b.u8_bits(f.temporal_id, 3)?);
+            let spatial_id = Av1SpatialId::from_2bits(b.u8_bits(f.spatial_id, 2)?);
+            let _reserved = b.u8_bits(f.extension_header_reserved_3bits, 3)?;
+            Ok(Self {
+                temporal_id,
+                spatial_id,
+            })
+        })
+    }
+}
+
 /// Normative 1- or 2-byte AV1 §5.3.2 `obu_header()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "obu_header")]
+#[wire_scope(bits)]
+#[wire_transient(obu_forbidden_bit, doc = "MUST be 0 per AV1 §5.3.2")]
+#[wire_transient(obu_extension_flag)]
+#[wire_transient(obu_reserved_1bit)]
 pub struct Av1ObuHeader {
     pub obu_type: Av1ObuType,
+    #[wire(rename = "obu_extension_header")]
     pub extension: Option<Av1ObuExtensionHeader>,
+    #[wire(rename = "obu_has_size_field")]
     pub has_size_field: bool,
 }
 
@@ -284,19 +329,30 @@ impl Av1ObuHeader {
     }
 }
 
-impl WireDecode for Av1ObuHeader {
+impl WireInspect for Av1ObuHeader {
     type Error = Av1CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let b0 = reader.read_u8()?;
-        if (b0 & 0x80) != 0 {
-            return Err(Av1CodecError::NonZeroObuForbiddenBit);
-        }
-        let obu_type = Av1ObuType::from_4bits((b0 >> 3) & 0x0F);
-        let has_ext = (b0 & 0x04) != 0;
-        let has_size_field = (b0 & 0x02) != 0;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let (obu_type, has_ext, has_size_field) =
+            c.msb_fields::<1, _, _, Av1CodecError, _>(f.bits, |b| {
+                let _forbidden = b.try_map_bit(f.obu_forbidden_bit, |bit| {
+                    if bit {
+                        return Err(Av1CodecError::NonZeroObuForbiddenBit);
+                    }
+                    Ok(bit)
+                })?;
+                let obu_type = b.try_map_bits(f.obu_type, 4, |v| {
+                    Ok::<_, Av1CodecError>(Av1ObuType::from_4bits(v as u8))
+                })?;
+                let has_ext = b.bit(f.obu_extension_flag)?;
+                let has_size_field = b.bit(f.has_size_field)?;
+                let _reserved = b.bit(f.obu_reserved_1bit)?;
+                Ok((obu_type, has_ext, has_size_field))
+            })?;
         let extension = if has_ext {
-            Some(Av1ObuExtensionHeader::from_byte(reader.read_u8()?))
+            Some(c.scope(f.extension, Av1ObuExtensionHeader::decode_wire)?)
         } else {
             None
         };
@@ -305,6 +361,15 @@ impl WireDecode for Av1ObuHeader {
             extension,
             has_size_field,
         })
+    }
+}
+
+impl WireDecode for Av1ObuHeader {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -322,8 +387,15 @@ impl WireEncode for Av1ObuHeader {
 }
 
 /// Zero-copy AV1 Open Bitstream Unit (`Av1ObuHeader` + OBU payload [`Bytes`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "av1_obu")]
+#[wire_transient(
+    obu_size,
+    unit = "bytes",
+    doc = "AV1 §4.10.5 leb128() OBU payload byte length"
+)]
 pub struct Av1Obu {
+    #[wire(rename = "obu_header")]
     pub header: Av1ObuHeader,
     pub payload: Bytes,
 }
@@ -377,24 +449,37 @@ impl Av1Obu {
     }
 }
 
+impl WireInspect for Av1Obu {
+    type Error = Av1CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
+        let payload = if header.has_size_field {
+            let raw = c.uleb128(f.obu_size)?;
+            let size = u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))?
+                as usize;
+            if c.remaining() < size {
+                return Err(Av1CodecError::TruncatedObu {
+                    declared_len: size,
+                    remaining: c.remaining(),
+                });
+            }
+            c.bytes(f.payload, size)?
+        } else {
+            c.remaining_bytes(f.payload)
+        };
+        Ok(Self { header, payload })
+    }
+}
+
 impl WireDecode for Av1Obu {
     type Error = Av1CodecError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let header = Av1ObuHeader::decode(reader)?;
-        let payload = if header.has_size_field {
-            let size = read_av1_leb128(reader)? as usize;
-            if reader.remaining() < size {
-                return Err(Av1CodecError::TruncatedObu {
-                    declared_len: size,
-                    remaining: reader.remaining(),
-                });
-            }
-            reader.read_bytes(size)?
-        } else {
-            reader.read_remaining_bytes()
-        };
-        Ok(Self { header, payload })
+        Self::decode_wire(reader)
     }
 }
 

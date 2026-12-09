@@ -2,11 +2,12 @@ use iana_formats::rtp_parameters::{
     RTCP_PT_APP, RTCP_PT_BYE, RTCP_PT_PSFB, RTCP_PT_RR, RTCP_PT_RTPFB, RTCP_PT_SDES, RTCP_PT_SR,
     RtcpPacketType,
 };
+use wire_codec::InspectLabel;
 
 use crate::errors::RtpError;
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, InspectLabel)]
 pub enum RtcpPayloadType {
     #[default]
     SenderReport = RTCP_PT_SR,

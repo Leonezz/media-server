@@ -20,12 +20,16 @@
 //! ```
 
 use std::{
+    borrow::Cow,
     fmt,
     num::{NonZeroU8, NonZeroU32},
 };
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::errors::{OpusCodecError, OpusCodecResult};
 
@@ -89,6 +93,8 @@ impl From<OpusHeadVersion> for u8 {
     }
 }
 
+impl InspectLabel for OpusHeadVersion {}
+
 /// Signed Q7.8 fixed-point decibel gain (`1/256 dB` resolution, RFC 7845 §5.1.1 & §5.2.1).
 ///
 /// Used both for `OpusHead` / `dOps` `output_gain` and for `OpusTags` `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`.
@@ -142,6 +148,12 @@ impl Q7_8Db {
 impl fmt::Display for Q7_8Db {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:+.2} dB", self.to_db())
+    }
+}
+
+impl InspectLabel for Q7_8Db {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Owned(format!("{:.2} dB", self.to_db())))
     }
 }
 
@@ -506,39 +518,51 @@ impl OpusChannelMapping {
             }
         }
     }
+}
 
-    pub(crate) fn decode_table<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+#[derive(WireSchema)]
+#[wire(name = "channel_mapping_table")]
+#[wire_transient(stream_count)]
+#[wire_transient(coupled_count)]
+#[wire_transient(mapping_entry)]
+#[wire_transient(demixing_matrix_q15)]
+#[wire_transient(raw_mapping)]
+struct OpusChannelMappingSchema {}
+
+impl OpusChannelMapping {
+    pub(crate) fn decode_table_wire<C: ByteCursor>(
+        c: &mut C,
         family: u8,
         output_channel_count: NonZeroU8,
     ) -> OpusCodecResult<Self> {
-        let c = output_channel_count.get();
+        let mf = &OpusChannelMappingSchema::F;
+        let ch = output_channel_count.get();
         if family == 0 {
             let m = Self::Family0;
             m.validate(output_channel_count)?;
             return Ok(m);
         }
 
-        let raw_n = reader.read_u8()?;
-        let stream_count =
+        let stream_count = c.try_map_u8(mf.stream_count, |raw_n| {
             NonZeroU8::new(raw_n).ok_or_else(|| OpusCodecError::InvalidChannelMapping {
                 family,
                 reason: "stream_count must be >= 1".to_owned(),
-            })?;
-        let coupled_count = reader.read_u8()?;
+            })
+        })?;
+        let coupled_count = c.u8(mf.coupled_count)?;
         let total_decoded = validate_stream_counts(family, stream_count, coupled_count)? as usize;
 
         let parsed = match family {
             1 => {
-                let layout = VorbisSurroundLayout::from_channel_count(c).ok_or_else(|| {
+                let layout = VorbisSurroundLayout::from_channel_count(ch).ok_or_else(|| {
                     OpusCodecError::InvalidChannelMapping {
                         family: 1,
                         reason: format!(
-                            "Vorbis channel mapping family 1 requires 1..=8 channels, got {c}"
+                            "Vorbis channel mapping family 1 requires 1..=8 channels, got {ch}"
                         ),
                     }
                 })?;
-                let mapping = read_mapping_entries(reader, c as usize)?;
+                let mapping = read_mapping_entries_wire(c, ch as usize)?;
                 Self::Family1Vorbis {
                     layout,
                     stream_count,
@@ -551,10 +575,10 @@ impl OpusChannelMapping {
                     .ok_or_else(|| OpusCodecError::InvalidChannelMapping {
                         family: 2,
                         reason: format!(
-                            "RFC 8486 Family 2 requires (K+1)^2 or (K+1)^2+2 channels, got {c}"
+                            "RFC 8486 Family 2 requires (K+1)^2 or (K+1)^2+2 channels, got {ch}"
                         ),
                     })?;
-                let mapping = read_mapping_entries(reader, c as usize)?;
+                let mapping = read_mapping_entries_wire(c, ch as usize)?;
                 Self::Family2Ambisonics {
                     layout,
                     stream_count,
@@ -567,13 +591,13 @@ impl OpusChannelMapping {
                     .ok_or_else(|| OpusCodecError::InvalidChannelMapping {
                         family: 3,
                         reason: format!(
-                            "RFC 8486 Family 3 requires (K+1)^2 or (K+1)^2+2 channels, got {c}"
+                            "RFC 8486 Family 3 requires (K+1)^2 or (K+1)^2+2 channels, got {ch}"
                         ),
                     })?;
-                let coeff_count = (c as usize) * total_decoded;
+                let coeff_count = (ch as usize) * total_decoded;
                 let mut demixing_matrix_q15 = Vec::with_capacity(coeff_count);
                 for _ in 0..coeff_count {
-                    demixing_matrix_q15.push(reader.read_i16_le()?);
+                    demixing_matrix_q15.push(c.i16_le(mf.demixing_matrix_q15)?);
                 }
                 Self::Family3ProjectionAmbisonics {
                     layout,
@@ -583,7 +607,7 @@ impl OpusChannelMapping {
                 }
             }
             255 => {
-                let mapping = read_mapping_entries(reader, c as usize)?;
+                let mapping = read_mapping_entries_wire(c, ch as usize)?;
                 Self::Family255Discrete {
                     stream_count,
                     coupled_count,
@@ -594,7 +618,7 @@ impl OpusChannelMapping {
                 family: other,
                 stream_count,
                 coupled_count,
-                raw_mapping: reader.read_remaining_vec(),
+                raw_mapping: c.remaining_bytes(mf.raw_mapping).to_vec(),
             },
         };
         parsed.validate(output_channel_count)?;
@@ -668,13 +692,14 @@ impl OpusChannelMapping {
     }
 }
 
-fn read_mapping_entries<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn read_mapping_entries_wire<C: ByteCursor>(
+    c: &mut C,
     count: usize,
 ) -> OpusCodecResult<Vec<ChannelMapEntry>> {
+    let mf = &OpusChannelMappingSchema::F;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        out.push(ChannelMapEntry::from_byte(reader.read_u8()?));
+        out.push(ChannelMapEntry::from_byte(c.u8(mf.mapping_entry)?));
     }
     Ok(out)
 }
@@ -735,13 +760,18 @@ fn validate_mapping_entries(
 }
 
 /// RFC 7845 §5.1 Opus Identification Header (`OpusHead`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "opus_head")]
+#[wire_transient(magic_signature, doc = "MUST be b\"OpusHead\"")]
+#[wire_transient(mapping_family)]
 pub struct OpusHead {
     pub version: OpusHeadVersion,
     pub output_channel_count: NonZeroU8,
     /// Number of samples (at 48 kHz) to discard from decoder output at startup.
+    #[wire(unit = "samples")]
     pub pre_skip: u16,
     /// Informational original input sample rate in Hz (`None` = `0` / unspecified per RFC 7845 §5.1.1).
+    #[wire(unit = "Hz")]
     pub input_sample_rate: Option<NonZeroU32>,
     /// Output gain in Q7.8 dB ([`Q7_8Db::UNITY`] for `0 dB`).
     pub output_gain: Q7_8Db,
@@ -863,25 +893,29 @@ impl OpusHead {
     }
 }
 
-impl WireDecode for OpusHead {
+impl WireInspect for OpusHead {
     type Error = OpusCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let magic = reader.read_array::<8>()?;
-        if &magic != OPUS_HEAD_MAGIC {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let magic = c.bytes(f.magic_signature, 8)?;
+        if magic.as_ref() != OPUS_HEAD_MAGIC {
             return Err(OpusCodecError::InvalidMagicSignature {
                 expected: "OpusHead",
             });
         }
-        let version = OpusHeadVersion::try_from_byte(reader.read_u8()?)?;
-        let output_channel_count =
-            NonZeroU8::new(reader.read_u8()?).ok_or(OpusCodecError::InvalidChannelCount(0))?;
-        let pre_skip = reader.read_u16_le()?;
-        let input_sample_rate = NonZeroU32::new(reader.read_u32_le()?);
-        let output_gain = Q7_8Db::from_raw(reader.read_i16_le()?);
-        let mapping_family = reader.read_u8()?;
-        let channel_mapping =
-            OpusChannelMapping::decode_table(reader, mapping_family, output_channel_count)?;
+        let version = c.try_map_u8(f.version, OpusHeadVersion::try_from_byte)?;
+        let output_channel_count = c.try_map_u8(f.output_channel_count, |ch| {
+            NonZeroU8::new(ch).ok_or(OpusCodecError::InvalidChannelCount(0))
+        })?;
+        let pre_skip = c.u16_le(f.pre_skip)?;
+        let input_sample_rate = NonZeroU32::new(c.u32_le(f.input_sample_rate)?);
+        let output_gain = Q7_8Db::from_raw(c.i16_le(f.output_gain)?);
+        let mapping_family = c.u8(f.mapping_family)?;
+        let channel_mapping = c.scope(f.channel_mapping, |mc| {
+            OpusChannelMapping::decode_table_wire(mc, mapping_family, output_channel_count)
+        })?;
 
         let head = Self {
             version,
@@ -893,6 +927,15 @@ impl WireDecode for OpusHead {
         };
         head.validate()?;
         Ok(head)
+    }
+}
+
+impl WireDecode for OpusHead {
+    type Error = OpusCodecError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
