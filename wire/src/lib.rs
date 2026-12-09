@@ -1,6 +1,8 @@
 //! Zero-copy byte/bitstream reader, single-pass backpatching writer, stream framer,
 //! and variable-length coding primitives shared across all YAMS `codec/*` and `formats/*` crates.
 
+extern crate self as wire_codec;
+
 pub mod bit_reader;
 pub mod bit_writer;
 pub mod byte_reader;
@@ -8,6 +10,7 @@ pub mod byte_writer;
 pub mod cicp;
 pub mod ebsp;
 pub mod errors;
+pub mod inspect;
 pub mod nalu;
 pub mod traits;
 
@@ -16,11 +19,19 @@ pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
 pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
 pub use byte_writer::{ByteWriter, U8Slot, U16BeSlot, U24BeSlot, U32BeSlot};
 pub use errors::{WireCodecError, WireCodecResult};
+pub use inspect::{
+    BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos, BitSpan,
+    ByteCursor, ComputedSpec, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, InspectBitReader,
+    InspectByteReader, InspectLabel, InspectReport, NodeId, NodeStatus, RbspBitCursor, ScopeSpec,
+    ScopeTarget, StructSchema, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, WireInspect,
+    WireInspectWith, inspect_rbsp, subslice_byte_range,
+};
 pub use nalu::NaluPackaging;
 pub use traits::{
     BitDecode, BitDecodeWith, BitEncode, BitEncodeWith, DEFAULT_MAX_WIRE_FRAME_LEN,
     FramedWireCodec, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame,
 };
+pub use wire_macros::{InspectLabel, WireSchema};
 
 #[cfg(test)]
 mod tests {

@@ -4,12 +4,16 @@
 use std::{borrow::Cow, num::NonZeroU8};
 
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, ebsp::unescape_ebsp_to_rbsp};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
+    WireDecode, WireEncode, WireInspect, WireSchema, ebsp::unescape_ebsp_to_rbsp,
+};
 
 use crate::errors::{HevcCodecError, HevcCodecResult};
 
 /// Closed 6-bit ITU-T H.265 Table 7-1 NAL unit type (`0..=63`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum HevcNaluType {
     TrailN,
     TrailR,
@@ -22,6 +26,7 @@ pub enum HevcNaluType {
     RaslN,
     RaslR,
     /// `10..=15`: Reserved non-IRAP VCL NAL unit types.
+    #[inspect(label = "RSV_VCL_N")]
     ReservedNonIrapVcl(u8),
     BlaWLp,
     BlaWRadl,
@@ -32,6 +37,7 @@ pub enum HevcNaluType {
     RsvIrapVcl22,
     RsvIrapVcl23,
     /// `24..=31`: Reserved non-IRAP VCL NAL unit types.
+    #[inspect(label = "RSV_VCL")]
     ReservedVcl(u8),
     VpsNut,
     SpsNut,
@@ -43,8 +49,10 @@ pub enum HevcNaluType {
     PrefixSeiNut,
     SuffixSeiNut,
     /// `41..=47`: Reserved non-VCL NAL unit types.
+    #[inspect(label = "RSV_NVCL")]
     ReservedNonVcl(u8),
     /// `48..=63`: Unspecified non-VCL NAL unit types (`48` = RTP AP, `49` = RTP FU, `50` = RTP PACI in RFC 7798).
+    #[inspect(label = "UNSPEC")]
     Unspecified(u8),
 }
 
@@ -204,6 +212,8 @@ impl From<HevcLayerId> for u8 {
     }
 }
 
+impl InspectLabel for HevcLayerId {}
+
 /// Validated non-zero 3-bit `nuh_temporal_id_plus1` (`1..=7`, ITU-T H.265 §7.4.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcTemporalIdPlus1(NonZeroU8);
@@ -268,11 +278,31 @@ impl From<HevcTemporalIdPlus1> for NonZeroU8 {
     }
 }
 
+impl InspectLabel for HevcTemporalIdPlus1 {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        let label = match self.temporal_id() {
+            0 => "TemporalId 0",
+            1 => "TemporalId 1",
+            2 => "TemporalId 2",
+            3 => "TemporalId 3",
+            4 => "TemporalId 4",
+            5 => "TemporalId 5",
+            _ => "TemporalId 6",
+        };
+        Some(Cow::Borrowed(label))
+    }
+}
+
 /// Normative 2-byte ITU-T H.265 §7.3.1.2 `nal_unit_header()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "hevc_nalu_header")]
+#[wire_scope(nalu_header)]
+#[wire_transient(forbidden_zero_bit, doc = "ITU-T H.265 §7.4.2.2: must be 0")]
 pub struct HevcNaluHeader {
     pub nal_unit_type: HevcNaluType,
+    #[wire(rename = "nuh_layer_id")]
     pub layer_id: HevcLayerId,
+    #[wire(rename = "nuh_temporal_id_plus1")]
     pub temporal_id_plus1: HevcTemporalIdPlus1,
 }
 
@@ -327,14 +357,47 @@ impl From<HevcNaluHeader> for [u8; 2] {
     }
 }
 
+impl WireInspect for HevcNaluHeader {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        c.msb_fields::<2, _, _, HevcCodecError, _>(f.nalu_header, |b| {
+            b.try_map_bit(f.forbidden_zero_bit, |bit| {
+                if bit {
+                    Err(HevcCodecError::NonZeroForbiddenBit)
+                } else {
+                    Ok(false)
+                }
+            })?;
+            let nal_unit_type =
+                b.try_map_bits(f.nal_unit_type, 6, |v| HevcNaluType::try_from_u8(v as u8))?;
+            let layer_id = b.try_map_bits(f.layer_id, 6, |v| HevcLayerId::try_new(v as u8))?;
+            let temporal_id_plus1 = b.try_map_bits(f.temporal_id_plus1, 3, |v| {
+                HevcTemporalIdPlus1::try_new(v as u8)
+            })?;
+            Ok(Self {
+                nal_unit_type,
+                layer_id,
+                temporal_id_plus1,
+            })
+        })
+        .map_err(|err| match err {
+            HevcCodecError::Wire(WireCodecError::UnexpectedEof { .. }) => {
+                HevcCodecError::TruncatedNalHeader
+            }
+            other => other,
+        })
+    }
+}
+
 impl WireDecode for HevcNaluHeader {
     type Error = HevcCodecError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        if reader.remaining() < Self::LEN {
-            return Err(HevcCodecError::TruncatedNalHeader);
-        }
-        Self::from_bytes(reader.read_array::<2>()?)
+        Self::decode_wire(reader)
     }
 }
 
@@ -352,9 +415,11 @@ impl WireEncode for HevcNaluHeader {
 }
 
 /// Zero-copy ITU-T H.265 NAL unit (`2`-byte header + EBSP body [`Bytes`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "hevc_nalu")]
 pub struct HevcNalUnit {
     pub header: HevcNaluHeader,
+    #[wire(rename = "ebsp_payload")]
     pub payload: Bytes,
 }
 
@@ -374,13 +439,24 @@ impl HevcNalUnit {
     }
 }
 
+impl WireInspect for HevcNalUnit {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let header = HevcNaluHeader::decode_wire(c)?;
+        let payload = c.remaining_bytes(f.payload);
+        Ok(Self { header, payload })
+    }
+}
+
 impl WireDecode for HevcNalUnit {
     type Error = HevcCodecError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let header = HevcNaluHeader::decode(reader)?;
-        let payload = reader.read_remaining_bytes();
-        Ok(Self { header, payload })
+        Self::decode_wire(reader)
     }
 }
 

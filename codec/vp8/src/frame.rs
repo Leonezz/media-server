@@ -1,10 +1,13 @@
 //! RFC 6386 §9.1 & §9.2 VP8 Uncompressed Data Chunk, Keyframe Start Code, Dimension/Upscale
 //! Headers, and Zero-Copy [`Vp8Frame`].
 
-use std::num::NonZeroU16;
+use std::{borrow::Cow, num::NonZeroU16};
 
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
+    WireDecode, WireEncode, WireInspect, WireSchema,
+};
 
 use crate::{
     bool_decoder::Vp8BoolDecoder,
@@ -22,9 +25,11 @@ pub const MAX_VP8_DIMENSION: u16 = 0x3FFF;
 
 /// VP8 frame prediction type (`frame_type` bit 0 in RFC 6386 §9.1: `0` = keyframe, `1` = interframe).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum Vp8FrameType {
+    #[inspect(label = "KeyFrame (0)")]
     KeyFrame = 0,
+    #[inspect(label = "InterFrame (1)")]
     InterFrame = 1,
 }
 
@@ -48,16 +53,20 @@ impl Vp8FrameType {
 ///
 /// Values `4..=7` are undefined in RFC 6386 §9.1 and rejected by [`Self::try_from_bits`].
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
 pub enum Vp8Version {
     /// `0`: Bicubic subpixel interpolation, normal loop filter.
     #[default]
+    #[inspect(label = "v0 (Bicubic, Normal Loop)")]
     BicubicNormalLoop = 0,
     /// `1`: Bilinear subpixel interpolation, simple loop filter.
+    #[inspect(label = "v1 (Bilinear, Simple Loop)")]
     BilinearSimpleLoop = 1,
     /// `2`: Bilinear subpixel interpolation, no loop filter.
+    #[inspect(label = "v2 (Bilinear, No Loop)")]
     BilinearNoLoop = 2,
     /// `3`: No subpixel reconstruction filters, no loop filter.
+    #[inspect(label = "v3 (No Subpixel, No Loop)")]
     NoSubpixelNoLoop = 3,
 }
 
@@ -145,18 +154,24 @@ impl From<Vp8Partition0Size> for usize {
     }
 }
 
+impl InspectLabel for Vp8Partition0Size {}
+
 /// 2-bit horizontal or vertical display upscaling ratio (`0..=3`, RFC 6386 §9.1).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum Vp8UpscaleFactor {
     /// `0`: `1:1` (no upscaling).
     #[default]
+    #[inspect(label = "1:1")]
     None = 0,
     /// `1`: `5:4` upscaling.
+    #[inspect(label = "5:4")]
     FiveFourths = 1,
     /// `2`: `5:3` upscaling.
+    #[inspect(label = "5:3")]
     FiveThirds = 2,
     /// `3`: `2:1` upscaling.
+    #[inspect(label = "2:1")]
     Two = 3,
 }
 
@@ -234,6 +249,8 @@ impl From<Vp8Dimension> for u32 {
     }
 }
 
+impl InspectLabel for Vp8Dimension {}
+
 /// RFC 6386 §9.2 Partition 0 `color_space` bit (`L(1)`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -279,10 +296,17 @@ impl Vp8Clamping {
 }
 
 /// Parsed RFC 6386 §9.1 & §9.2 keyframe header fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "keyframe_header")]
+#[wire_scope(horizontal_size_code)]
+#[wire_scope(vertical_size_code)]
+#[wire_transient(start_code, doc = "RFC 6386 3-byte keyframe sync code 0x9D 0x01 0x2A")]
+#[wire_computed(display_dimensions, doc = "Upscaled display width x height")]
 pub struct Vp8KeyFrameHeader {
+    #[wire(unit = "px")]
     pub width: Vp8Dimension,
     pub horizontal_scale: Vp8UpscaleFactor,
+    #[wire(unit = "px")]
     pub height: Vp8Dimension,
     pub vertical_scale: Vp8UpscaleFactor,
     /// Arithmetic-coded `color_space` (`L(1)`) from Partition 0 when Partition 0 is non-empty.
@@ -332,11 +356,17 @@ impl Vp8FrameKind {
 }
 
 /// Parsed RFC 6386 §9.1 uncompressed VP8 frame header (`3` bytes for interframes, `10` bytes for keyframes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "vp8_frame_header")]
+#[wire_scope(frame_tag)]
+#[wire_scope(keyframe_header)]
+#[wire_transient(frame_type, doc = "0 = keyframe, 1 = interframe")]
 pub struct Vp8FrameHeader {
     pub version: Vp8Version,
     pub show_frame: bool,
+    #[wire(unit = "bytes")]
     pub first_partition_size: Vp8Partition0Size,
+    #[wire(skip)]
     pub kind: Vp8FrameKind,
 }
 
@@ -345,46 +375,73 @@ impl Vp8FrameHeader {
     ///
     /// Suitable for both complete VP8 frames and the leading RTP fragment of a VP8 frame (`S=1, PID=0`).
     pub fn inspect(raw: &[u8]) -> Vp8CodecResult<Self> {
-        if raw.is_empty() {
-            return Err(Vp8CodecError::EmptyFrame);
-        }
         let mut reader = ByteReader::from_slice(raw);
-        Self::decode_header(&mut reader)
+        Self::decode_wire(&mut reader)
     }
 
-    fn decode_header<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Vp8CodecResult<Self> {
-        let b0 = reader.read_u8()?;
-        let b1 = reader.read_u8()?;
-        let b2 = reader.read_u8()?;
-        let frame_tag = u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16);
+    fn decode_header<C: ByteCursor>(c: &mut C) -> Vp8CodecResult<Self> {
+        if !c.has_remaining() {
+            return Err(Vp8CodecError::EmptyFrame);
+        }
 
-        let frame_type = Vp8FrameType::from_bit((frame_tag & 0x01) as u8);
-        let version = Vp8Version::try_from_bits(((frame_tag >> 1) & 0x07) as u8)?;
-        let show_frame = ((frame_tag >> 4) & 0x01) != 0;
-        let first_partition_size = Vp8Partition0Size::try_new(frame_tag >> 5)?;
+        let f = &Self::F;
+        let kf_fields = &Vp8KeyFrameHeader::F;
+
+        let (frame_type, version, show_frame, first_partition_size) = c
+            .lsb_fields::<3, _, _, Vp8CodecError, _>(f.frame_tag, |b| {
+                let frame_type = b.try_map_bit(f.frame_type, |bit| {
+                    Ok::<_, Vp8CodecError>(Vp8FrameType::from_bit(u8::from(bit)))
+                })?;
+                let version =
+                    b.try_map_bits(f.version, 3, |v| Vp8Version::try_from_bits(v as u8))?;
+                let show_frame = b.bit(f.show_frame)?;
+                let first_partition_size = b.try_map_bits(f.first_partition_size, 19, |v| {
+                    Vp8Partition0Size::try_new(v as u32)
+                })?;
+                Ok((frame_type, version, show_frame, first_partition_size))
+            })?;
 
         let kind = match frame_type {
             Vp8FrameType::InterFrame => Vp8FrameKind::Inter,
-            Vp8FrameType::KeyFrame => {
-                let sync = reader.read_array::<3>()?;
-                if sync != VP8_KEYFRAME_START_CODE {
-                    return Err(Vp8CodecError::InvalidStartCode(sync[0], sync[1], sync[2]));
-                }
-                let raw_w = reader.read_u16_le()?;
-                let raw_h = reader.read_u16_le()?;
-                let width = Vp8Dimension::try_new("width", raw_w & MAX_VP8_DIMENSION)?;
-                let horizontal_scale = Vp8UpscaleFactor::from_2bits((raw_w >> 14) as u8);
-                let height = Vp8Dimension::try_new("height", raw_h & MAX_VP8_DIMENSION)?;
-                let vertical_scale = Vp8UpscaleFactor::from_2bits((raw_h >> 14) as u8);
+            Vp8FrameType::KeyFrame => c.scope(f.keyframe_header, |kc| {
+                kc.try_map_array::<3, _, Vp8CodecError, _>(kf_fields.start_code, |sync| {
+                    if sync != VP8_KEYFRAME_START_CODE {
+                        Err(Vp8CodecError::InvalidStartCode(sync[0], sync[1], sync[2]))
+                    } else {
+                        Ok(sync)
+                    }
+                })?;
+
+                let (width, horizontal_scale) = kc.lsb_fields::<2, _, _, Vp8CodecError, _>(
+                    kf_fields.horizontal_size_code,
+                    |b| {
+                        let w = b.try_map_bits(kf_fields.width, 14, |v| {
+                            Vp8Dimension::try_new("width", v as u16)
+                        })?;
+                        let scale = b.try_map_bits(kf_fields.horizontal_scale, 2, |v| {
+                            Ok::<_, Vp8CodecError>(Vp8UpscaleFactor::from_2bits(v as u8))
+                        })?;
+                        Ok((w, scale))
+                    },
+                )?;
+
+                let (height, vertical_scale) = kc.lsb_fields::<2, _, _, Vp8CodecError, _>(
+                    kf_fields.vertical_size_code,
+                    |b| {
+                        let h = b.try_map_bits(kf_fields.height, 14, |v| {
+                            Vp8Dimension::try_new("height", v as u16)
+                        })?;
+                        let scale = b.try_map_bits(kf_fields.vertical_scale, 2, |v| {
+                            Ok::<_, Vp8CodecError>(Vp8UpscaleFactor::from_2bits(v as u8))
+                        })?;
+                        Ok((h, scale))
+                    },
+                )?;
 
                 let (color_space, clamping) =
-                    if first_partition_size.get() > 0 && reader.has_remaining() {
-                        let peek_len = reader.remaining().min(2);
+                    if first_partition_size.get() > 0 && kc.has_remaining() {
                         let mut scratch = [0u8; 2];
-                        let mut sub = reader.clone();
-                        for slot in &mut scratch[..peek_len] {
-                            *slot = sub.read_u8()?;
-                        }
+                        let peek_len = kc.peek_up_to(&mut scratch);
                         if let Some(mut bd) = Vp8BoolDecoder::new(&scratch[..peek_len]) {
                             let cs = Vp8ColorSpace::from_bool(bd.read_bool(128));
                             let cl = Vp8Clamping::from_bool(bd.read_bool(128));
@@ -396,15 +453,20 @@ impl Vp8FrameHeader {
                         (None, None)
                     };
 
-                Vp8FrameKind::Key(Vp8KeyFrameHeader {
+                let kf = Vp8KeyFrameHeader {
                     width,
                     horizontal_scale,
                     height,
                     vertical_scale,
                     color_space,
                     clamping,
-                })
-            }
+                };
+                kc.computed(kf_fields.display_dimensions, || {
+                    let (dw, dh) = kf.display_dimensions();
+                    (SyntaxValue::Text(Cow::Owned(format!("{dw}x{dh}"))), None)
+                });
+                Ok::<_, Vp8CodecError>(Vp8FrameKind::Key(kf))
+            })?,
         };
 
         Ok(Self {
@@ -454,10 +516,13 @@ impl Vp8FrameHeader {
 }
 
 /// Zero-copy parsed RFC 6386 VP8 compressed frame (`header` + compressed partition payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "vp8_frame")]
 pub struct Vp8Frame {
+    #[wire(skip)]
     pub header: Vp8FrameHeader,
     /// Compressed data bytes following the 3-byte (inter) or 10-byte (keyframe) uncompressed header.
+    #[wire(rename = "compressed_partitions")]
     pub compressed_data: Bytes,
 }
 
@@ -505,16 +570,33 @@ impl Vp8Frame {
     }
 }
 
+impl WireInspect for Vp8FrameHeader {
+    type Error = Vp8CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    #[inline]
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_header(c)
+    }
+}
+
+impl WireInspect for Vp8Frame {
+    type Error = Vp8CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let header = Vp8FrameHeader::decode_header(c)?;
+        let compressed_data = c.remaining_bytes(Self::F.compressed_data);
+        Self::new(header, compressed_data)
+    }
+}
+
 impl WireDecode for Vp8Frame {
     type Error = Vp8CodecError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        if !reader.has_remaining() {
-            return Err(Vp8CodecError::EmptyFrame);
-        }
-        let header = Vp8FrameHeader::decode_header(reader)?;
-        let compressed_data = reader.read_remaining_bytes();
-        Self::new(header, compressed_data)
+        Self::decode_wire(reader)
     }
 }
 

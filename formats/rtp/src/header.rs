@@ -1,13 +1,19 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    borrow::Cow,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use tokio_util::bytes::{Buf, Bytes};
 use utils::system::time::get_timestamp_ms;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
+};
 
 use crate::errors::{RtpError, RtpResult};
 
 // @see: RFC 3550 5.1 RTP Fixed Header Fields
-/// this is not likely to useful
+/// RFC 3550 §5.1 RTP fixed header with optional CSRC list and RFC 8285 header extension.
 ///
 ///  0                   1                   2                   3
 ///  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -21,8 +27,11 @@ use crate::errors::{RtpError, RtpResult};
 /// |             contributing source (CSRC) identifiers            |
 /// |                               ....                            |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtp_header")]
+#[wire_scope(flags)]
 pub struct RtpHeader {
+    /// RTP protocol version (RFC 3550 §5.1, expected 2).
     pub version: u8,
     pub padding: bool,
     pub extension: bool,
@@ -30,8 +39,11 @@ pub struct RtpHeader {
     pub marker: bool,
     pub payload_type: u8,
     pub sequence_number: u16,
+    #[wire(unit = "90kHz ticks")]
     pub timestamp: u32,
+    #[wire(hex)]
     pub ssrc: u32,
+    #[wire(rename = "csrc", hex)]
     pub csrc_list: Vec<u32>,
     pub header_extension: Option<RtpHeaderExtension>,
 }
@@ -57,16 +69,28 @@ impl Default for RtpHeader {
 pub const ONE_BYTE_EXTENSION_PROFILE: u16 = 0xBEDE;
 pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire_scope(header)]
+#[wire_transient(len_minus_1)]
+#[wire_transient(length, unit = "bytes")]
 pub struct RtpHeaderExtensionEntry {
     pub id: u8,
     pub payload: Bytes,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtp_header_extension")]
+#[wire_scope(extension_data)]
+#[wire_scope(entry)]
+#[wire_transient(padding_zero)]
+#[wire_transient(terminator_0xf0, hex)]
+#[wire_transient(trailing_padding)]
+#[wire_transient(opaque_bytes)]
 pub struct RtpHeaderExtension {
+    #[wire(hex)]
     pub profile_defined: u16,
     /// Length in 32-bit words (RFC 3550 Section 5.3.1).
+    #[wire(unit = "words")]
     pub length: u16,
     pub bytes: Bytes,
 }
@@ -301,18 +325,115 @@ impl RtpHeaderExtension {
     }
 }
 
-impl WireDecode for RtpHeaderExtension {
-    type Error = RtpError;
+#[derive(Clone, Copy)]
+struct RtpExtProfile(u16);
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let profile_defined = reader.read_u16_be()?;
-        let length = reader.read_u16_be()?;
-        let bytes = reader.read_bytes((length as usize) * 4)?;
+impl InspectLabel for RtpExtProfile {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        if self.0 == ONE_BYTE_EXTENSION_PROFILE {
+            Some(Cow::Borrowed("RFC 8285 One-Byte (0xBEDE)"))
+        } else if (self.0 & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE {
+            Some(Cow::Borrowed("RFC 8285 Two-Byte (0x100x)"))
+        } else {
+            None
+        }
+    }
+}
+
+impl WireInspect for RtpHeaderExtension {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let ef = &RtpHeaderExtensionEntry::F;
+
+        let profile_defined = c
+            .try_map_u16_be(f.profile_defined, |v| Ok::<_, RtpError>(RtpExtProfile(v)))?
+            .0;
+        let length = c.u16_be(f.length)?;
+        let byte_len = (length as usize) * 4;
+
+        if !C::TRACING {
+            let bytes = c.bytes(f.bytes, byte_len)?;
+            return Ok(Self {
+                profile_defined,
+                length,
+                bytes,
+            });
+        }
+
+        let bytes = c.sub_bytes(f.extension_data, byte_len, |sub| {
+            let raw_copy = {
+                let mut tmp = vec![0u8; byte_len];
+                let n = sub.peek_up_to(&mut tmp);
+                Bytes::from(tmp[..n].to_vec())
+            };
+            if profile_defined == ONE_BYTE_EXTENSION_PROFILE {
+                let mut entry_idx = 0u32;
+                while sub.has_remaining() {
+                    let mut peek = [0u8; 1];
+                    sub.peek_up_to(&mut peek);
+                    if peek[0] == 0 {
+                        sub.u8(f.padding_zero)?;
+                        continue;
+                    }
+                    if (peek[0] >> 4) == 15 {
+                        sub.u8(f.terminator_0xf0)?;
+                        if sub.has_remaining() {
+                            let _ = sub.remaining_bytes(f.trailing_padding);
+                        }
+                        break;
+                    }
+                    sub.scope_indexed(f.entry, entry_idx, |es| {
+                        let (_, len_minus_one) =
+                            es.msb_fields::<1, _, _, RtpError, _>(ef.header, |b| {
+                                let id = b.u8_bits(ef.id, 4)?;
+                                let l = b.u8_bits(ef.len_minus_1, 4)?;
+                                Ok((id, l))
+                            })?;
+                        let _ = es.bytes(ef.payload, usize::from(len_minus_one) + 1)?;
+                        Ok::<_, RtpError>(())
+                    })?;
+                    entry_idx += 1;
+                }
+            } else if (profile_defined & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE {
+                let mut entry_idx = 0u32;
+                while sub.has_remaining() {
+                    let mut peek = [0u8; 1];
+                    sub.peek_up_to(&mut peek);
+                    if peek[0] == 0 {
+                        sub.u8(f.padding_zero)?;
+                        continue;
+                    }
+                    sub.scope_indexed(f.entry, entry_idx, |es| {
+                        let _id = es.u8(ef.id)?;
+                        let len = usize::from(es.u8(ef.length)?);
+                        let _ = es.bytes(ef.payload, len)?;
+                        Ok::<_, RtpError>(())
+                    })?;
+                    entry_idx += 1;
+                }
+            } else if sub.has_remaining() {
+                let _ = sub.remaining_bytes(f.opaque_bytes);
+            }
+            Ok::<_, RtpError>(raw_copy)
+        })?;
+
         Ok(Self {
             profile_defined,
             length,
             bytes,
         })
+    }
+}
+
+impl WireDecode for RtpHeaderExtension {
+    type Error = RtpError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -332,31 +453,35 @@ impl WireEncode for RtpHeaderExtension {
     }
 }
 
-impl WireDecode for RtpHeader {
+impl WireInspect for RtpHeader {
     type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let first_byte = reader.read_u8()?;
-        let version = (first_byte >> 6) & 0b11;
-        let padding = ((first_byte >> 5) & 0b1) == 0b1;
-        let extension = ((first_byte >> 4) & 0b1) == 0b1;
-        let csrc_count = first_byte & 0b1111;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let (version, padding, extension, csrc_count, marker, payload_type) = c
+            .msb_fields::<2, _, _, RtpError, _>(f.flags, |b| {
+                Ok((
+                    b.u8_bits(f.version, 2)?,
+                    b.bit(f.padding)?,
+                    b.bit(f.extension)?,
+                    b.u8_bits(f.csrc_count, 4)?,
+                    b.bit(f.marker)?,
+                    b.u8_bits(f.payload_type, 7)?,
+                ))
+            })?;
 
-        let second_byte = reader.read_u8()?;
-        let marker = ((second_byte >> 7) & 0b1) == 0b1;
-        let payload_type = second_byte & 0b0111_1111;
-
-        let sequence_number = reader.read_u16_be()?;
-        let timestamp = reader.read_u32_be()?;
-        let ssrc = reader.read_u32_be()?;
+        let sequence_number = c.u16_be(f.sequence_number)?;
+        let timestamp = c.u32_be(f.timestamp)?;
+        let ssrc = c.u32_be(f.ssrc)?;
 
         let mut csrc_list = Vec::with_capacity(csrc_count as usize);
-        for _ in 0..csrc_count {
-            csrc_list.push(reader.read_u32_be()?);
+        for idx in 0..csrc_count {
+            csrc_list.push(c.u32_be_indexed(f.csrc_list, u32::from(idx))?);
         }
 
         let header_extension = if extension {
-            Some(RtpHeaderExtension::decode(reader)?)
+            Some(c.scope(f.header_extension, RtpHeaderExtension::decode_wire)?)
         } else {
             None
         };
@@ -374,6 +499,15 @@ impl WireDecode for RtpHeader {
             csrc_list,
             header_extension,
         })
+    }
+}
+
+impl WireDecode for RtpHeader {
+    type Error = RtpError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -566,5 +700,90 @@ mod tests {
                 .and_then(|p| decode_transport_wide_cc(&p)),
             Some(0xABCD)
         );
+    }
+
+    #[test]
+    fn test_rtp_header_wire_inspect_bit_spans_rfc8285_entries_and_truncation() {
+        use wire_codec::{BitHit, BitOrder, BitPos, NodeStatus, SyntaxValue};
+
+        let ext = RtpHeaderExtension::from_one_byte_entries(&[
+            RtpHeaderExtensionEntry {
+                id: 1,
+                payload: Bytes::from_static(&[0xAA]),
+            },
+            RtpHeaderExtensionEntry {
+                id: 3,
+                payload: Bytes::from_static(&[0x12, 0x34]),
+            },
+        ])
+        .unwrap();
+
+        let mut builder = RtpHeaderBuilder::new();
+        builder
+            .payload_type(96)
+            .marker(true)
+            .sequence_number(4096)
+            .timestamp(180_000)
+            .ssrc(0xCAFE_BABE)
+            .csrc(0x1111_1111)
+            .unwrap()
+            .csrc(0x2222_2222)
+            .unwrap()
+            .extension(ext);
+        let wire = builder.build().encode_to_bytes().unwrap();
+
+        let report = RtpHeader::inspect_bytes(wire.clone());
+        assert!(report.is_ok(), "tree:\n{}", report.tree);
+
+        let ver = report.tree.find_by_path("flags.version").unwrap();
+        assert_eq!(ver.span.start, BitPos::new(0, 0));
+        assert_eq!(ver.span.end, BitPos::new(0, 2));
+        assert_eq!(ver.span.bit_order, BitOrder::Msb0);
+        assert_eq!(ver.value, SyntaxValue::UInt(2));
+        assert_eq!(ver.role(), wire_codec::FieldRole::Stored);
+        assert_eq!(
+            ver.doc(),
+            Some("RTP protocol version (RFC 3550 §5.1, expected 2).")
+        );
+
+        let ssrc_node = report.tree.find_by_path("ssrc").unwrap();
+        assert_eq!(ssrc_node.display_hint(), wire_codec::DisplayHint::Hex);
+        assert_eq!(ssrc_node.formatted_value(), "0xcafebabe");
+        assert_eq!(RtpHeader::SCHEMA.name(), "rtp_header");
+
+        let pt = report.tree.find_by_path("flags.payload_type").unwrap();
+        assert_eq!(pt.span.start, BitPos::new(1, 1));
+        assert_eq!(pt.span.end, BitPos::new(2, 0));
+        assert_eq!(pt.value, SyntaxValue::UInt(96));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(1, 5)),
+            BitHit::Node(pt.id)
+        );
+
+        let csrc1 = report.tree.find_by_path("csrc[1]").unwrap();
+        assert_eq!(csrc1.span.byte_range(), 16..20);
+        assert_eq!(csrc1.value, SyntaxValue::UInt(0x2222_2222));
+
+        // Nested RFC 8285 One-Byte entry[1] starts after:
+        // 12B fixed + 8B CSRC + 4B ext header + 2B entry[0] = byte 26!
+        let e1_id = report
+            .tree
+            .find_by_path("header_extension.extension_data.entry[1].header.id")
+            .unwrap();
+        assert_eq!(e1_id.span.start, BitPos::new(26, 0));
+        assert_eq!(e1_id.span.end, BitPos::new(26, 4));
+        assert_eq!(e1_id.value, SyntaxValue::UInt(3));
+
+        // Truncate mid-CSRC[1] (keep only 18 bytes: 2 of 4 bytes of csrc[1])
+        let truncated = RtpHeader::inspect_slice(&wire[..18]);
+        assert!(truncated.parsed.is_err());
+        assert_eq!(
+            truncated.tree.find_by_path("csrc[0]").unwrap().status,
+            NodeStatus::Ok
+        );
+        let trunc_csrc1 = truncated.tree.find_by_path("csrc[1]").unwrap();
+        assert_eq!(trunc_csrc1.status, NodeStatus::Truncated);
+        assert_eq!(trunc_csrc1.span.byte_range(), 16..18);
+        assert_eq!(truncated.tree.diagnostics.len(), 1);
     }
 }
