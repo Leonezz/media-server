@@ -82,12 +82,27 @@ impl WireInspectWith<u8> for ExAudioTagHeader {
         let mut tracks: HashMap<u8, AudioTrackInfo> = HashMap::new();
 
         loop {
+            if !tracks.is_empty() && !cursor.has_remaining() {
+                break;
+            }
             match audio_multi_track_type {
                 None => {
                     tracks.insert(
                         0,
                         AudioTrackInfo {
                             codec: audio_four_cc,
+                            payload: None,
+                        },
+                    );
+                    break;
+                }
+                Some(AvMultiTrackType::OneTrack) => {
+                    let track_id = cursor.u8(f.track_id)?;
+                    tracks.insert(
+                        track_id,
+                        AudioTrackInfo {
+                            codec: audio_four_cc,
+                            payload: None,
                         },
                     );
                     break;
@@ -98,18 +113,15 @@ impl WireInspectWith<u8> for ExAudioTagHeader {
                     }
 
                     let track_id = cursor.u8(f.track_id)?;
+                    let track_data_size = cursor.u24_be(f.track_data_size)? as usize;
+                    let payload = Some(cursor.bytes(f.track_payload, track_data_size)?);
                     tracks.insert(
                         track_id,
                         AudioTrackInfo {
                             codec: audio_four_cc,
+                            payload,
                         },
                     );
-                    if multi_track_type != AvMultiTrackType::OneTrack {
-                        let track_data_size = cursor.u24_be(f.track_data_size)? as usize;
-                        cursor.advance(f.track_payload, track_data_size)?;
-                    } else {
-                        break;
-                    }
                 }
             }
         }

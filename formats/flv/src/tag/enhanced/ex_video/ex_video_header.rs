@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use tokio_util::bytes::Bytes;
 use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{
@@ -183,6 +184,9 @@ pub struct VideoModEx {
 pub struct VideoTrackInfo {
     pub codec: VideoFourCC,
     pub composition_time: Option<u32>,
+    /// Per-track payload slice when `track_type` is `ManyTracks` or `ManyTracksManyCodecs`.
+    /// `None` in non-multitrack and `OneTrack` modes where the payload resides in `FLVTagBody::Video.body`.
+    pub payload: Option<Bytes>,
 }
 
 #[derive(Debug, Clone, WireSchema)]
@@ -227,6 +231,7 @@ impl ExVideoTagHeader {
             VideoTrackInfo {
                 codec,
                 composition_time,
+                payload: None,
             },
         );
         Self {
@@ -256,14 +261,25 @@ impl ExVideoTagHeader {
             return Ok(len + 1);
         }
 
-        let track = match self.track_type {
+        let cts_len_for = |codec: VideoFourCC| -> usize {
+            if self.packet_type == VideoPacketType::CodedFrames
+                && matches!(codec, VideoFourCC::AVC | VideoFourCC::HEVC)
+            {
+                3
+            } else {
+                0
+            }
+        };
+
+        match self.track_type {
             None => {
-                len += 4; // 4-byte VideoFourCC
-                self.tracks.get(&0).ok_or_else(|| {
+                let track = self.tracks.get(&0).ok_or_else(|| {
                     FLVError::InconsistentHeader(
                         "ExVideoTagHeader single-track mode requires track_id 0".to_owned(),
                     )
-                })?
+                })?;
+                len += 4 + cts_len_for(track.codec);
+                Ok(len)
             }
             Some(AvMultiTrackType::OneTrack) => {
                 if self.tracks.len() != 1 {
@@ -271,22 +287,57 @@ impl ExVideoTagHeader {
                         "ExVideoTagHeader OneTrack mode requires exactly 1 track".to_owned(),
                     ));
                 }
-                len += 1 + 4 + 1; // multitrack byte + 4-byte FourCC + 1-byte track_id
-                self.tracks.values().next().unwrap()
+                let track = self.tracks.values().next().unwrap();
+                len += 1 + 4 + 1 + cts_len_for(track.codec);
+                Ok(len)
             }
-            Some(other) => {
-                return Err(FLVError::InconsistentHeader(format!(
-                    "ExVideoTagHeader multi-track mode {:?} requires per-track payload framing",
-                    other
-                )));
+            Some(AvMultiTrackType::ManyTracks) => {
+                if self.tracks.is_empty() {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExVideoTagHeader ManyTracks mode requires at least 1 track".to_owned(),
+                    ));
+                }
+                let first_codec = self.tracks.values().next().unwrap().codec;
+                // 1 multitrack byte + 4-byte shared FourCC
+                len += 1 + 4;
+                for track in self.tracks.values() {
+                    if track.codec != first_codec {
+                        return Err(FLVError::InconsistentHeader(
+                            "ExVideoTagHeader ManyTracks requires identical codec across tracks"
+                                .to_owned(),
+                        ));
+                    }
+                    let payload = track.payload.as_ref().ok_or_else(|| {
+                        FLVError::InconsistentHeader(
+                            "ExVideoTagHeader ManyTracks requires per-track payload".to_owned(),
+                        )
+                    })?;
+                    // track_id (1B) + sizeOfVideoTrack (3B) + optional CTS (3B) + payload
+                    len += 1 + 3 + cts_len_for(track.codec) + payload.len();
+                }
+                Ok(len)
             }
-        };
-
-        if self.packet_type == VideoPacketType::CodedFrames
-            && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
-        {
-            len += 3; // 24-bit composition time offset
+            Some(AvMultiTrackType::ManyTracksManyCodecs) => {
+                if self.tracks.is_empty() {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExVideoTagHeader ManyTracksManyCodecs requires at least 1 track"
+                            .to_owned(),
+                    ));
+                }
+                // 1 multitrack byte
+                len += 1;
+                for track in self.tracks.values() {
+                    let payload = track.payload.as_ref().ok_or_else(|| {
+                        FLVError::InconsistentHeader(
+                            "ExVideoTagHeader ManyTracksManyCodecs requires per-track payload"
+                                .to_owned(),
+                        )
+                    })?;
+                    // FourCC (4B) + track_id (1B) + sizeOfVideoTrack (3B) + optional CTS (3B) + payload
+                    len += 4 + 1 + 3 + cts_len_for(track.codec) + payload.len();
+                }
+                Ok(len)
+            }
         }
-        Ok(len)
     }
 }

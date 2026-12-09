@@ -60,11 +60,21 @@ impl WireInspectWith<u8> for ExVideoTagHeader {
             && video_frame_type == FrameTypeFLV::CommandFrame
         {
             video_command = Some(cursor.try_map_u8(f.video_command, VideoCommand::try_from)?);
+            return Ok(ExVideoTagHeader {
+                packet_type: video_packet_type,
+                frame_type: video_frame_type,
+                packet_mod_ex: VideoModEx { timestamp_nano },
+                track_type: None,
+                video_command,
+                tracks: HashMap::new(),
+            });
         } else if video_packet_type == VideoPacketType::Multitrack {
             let mtt = cursor.try_map_u8(f.track_type, |byte| {
                 let mtt: AvMultiTrackType = ((byte >> 4) & 0b1111).try_into()?;
                 let pkt: VideoPacketType = (byte & 0b1111).try_into()?;
-                assert!(pkt != VideoPacketType::Multitrack);
+                if pkt == VideoPacketType::Multitrack {
+                    return Err(FLVError::UnknownVideoPacketType(pkt.into()));
+                }
                 video_packet_type = pkt;
                 Ok::<_, FLVError>(mtt)
             })?;
@@ -80,42 +90,71 @@ impl WireInspectWith<u8> for ExVideoTagHeader {
         let mut tracks: HashMap<u8, VideoTrackInfo> = HashMap::new();
 
         loop {
-            let (track_id, track_data_size) = match video_multi_track_type {
-                None => (0_u8, None),
+            if !tracks.is_empty() && !cursor.has_remaining() {
+                break;
+            }
+            match video_multi_track_type {
+                None => {
+                    let mut composition_time = None;
+                    if video_packet_type == VideoPacketType::CodedFrames
+                        && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
+                    {
+                        composition_time = Some(cursor.u24_be(f.composition_time)?);
+                    }
+                    tracks.insert(
+                        0,
+                        VideoTrackInfo {
+                            codec: video_four_cc,
+                            composition_time,
+                            payload: None,
+                        },
+                    );
+                    break;
+                }
+                Some(AvMultiTrackType::OneTrack) => {
+                    let id = cursor.u8(f.track_id)?;
+                    let mut composition_time = None;
+                    if video_packet_type == VideoPacketType::CodedFrames
+                        && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
+                    {
+                        composition_time = Some(cursor.u24_be(f.composition_time)?);
+                    }
+                    tracks.insert(
+                        id,
+                        VideoTrackInfo {
+                            codec: video_four_cc,
+                            composition_time,
+                            payload: None,
+                        },
+                    );
+                    break;
+                }
                 Some(multi_track_type) => {
                     if multi_track_type == AvMultiTrackType::ManyTracksManyCodecs {
                         video_four_cc = cursor.try_map_u32_be(f.four_cc, VideoFourCC::try_from)?;
                     }
                     let id = cursor.u8(f.track_id)?;
-                    let mut size = None;
-                    if multi_track_type != AvMultiTrackType::OneTrack {
-                        size = Some(cursor.u24_be(f.track_data_size)? as usize);
-                    }
-                    (id, size)
-                }
-            };
-
-            let mut composition_time = None;
-            if video_packet_type == VideoPacketType::CodedFrames
-                && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
-            {
-                composition_time = Some(cursor.u24_be(f.composition_time)?);
-            }
-
-            tracks.insert(
-                track_id,
-                VideoTrackInfo {
-                    codec: video_four_cc,
-                    composition_time,
-                },
-            );
-
-            match track_data_size {
-                None => {
-                    break;
-                }
-                Some(size) => {
-                    cursor.advance(f.track_payload, size)?;
+                    let size = cursor.u24_be(f.track_data_size)? as usize;
+                    let (composition_time, payload) =
+                        cursor.sub_bytes(f.track_data_size, size, |sub| {
+                            let mut composition_time = None;
+                            if video_packet_type == VideoPacketType::CodedFrames
+                                && (video_four_cc == VideoFourCC::AVC
+                                    || video_four_cc == VideoFourCC::HEVC)
+                            {
+                                composition_time = Some(sub.u24_be(f.composition_time)?);
+                            }
+                            let payload = Some(sub.remaining_bytes(f.track_payload));
+                            Ok::<_, FLVError>((composition_time, payload))
+                        })?;
+                    tracks.insert(
+                        id,
+                        VideoTrackInfo {
+                            codec: video_four_cc,
+                            composition_time,
+                            payload,
+                        },
+                    );
                 }
             }
         }

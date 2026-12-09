@@ -13,7 +13,7 @@ pub mod writer;
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// |               |
 /// +-+-+-+-+-+-+-+-+
-#[derive(Debug, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "flv_header")]
 #[wire_scope(type_flags)]
 #[wire_transient(type_flags_reserved_5bits)]
@@ -30,13 +30,35 @@ pub struct FLVHeader {
 }
 
 impl FLVHeader {
+    pub const LEN: usize = 9;
+
     pub fn new(has_audio: bool, has_video: bool) -> Self {
         Self {
             flv_marker: *b"FLV",
             flv_version: 1,
             has_audio,
             has_video,
-            data_offset: 9,
+            data_offset: Self::LEN as u32,
         }
+    }
+
+    #[inline]
+    pub const fn version(&self) -> u8 {
+        self.flv_version
+    }
+
+    #[inline]
+    pub const fn has_audio(&self) -> bool {
+        self.has_audio
+    }
+
+    #[inline]
+    pub const fn has_video(&self) -> bool {
+        self.has_video
+    }
+
+    #[inline]
+    pub const fn data_offset(&self) -> u32 {
+        self.data_offset
     }
 }

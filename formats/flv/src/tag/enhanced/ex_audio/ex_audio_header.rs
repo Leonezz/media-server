@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use codec_common::FrameType;
+use tokio_util::bytes::Bytes;
 use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{
@@ -194,7 +195,9 @@ pub struct AudioModEx {
 #[derive(Debug, Clone)]
 pub struct AudioTrackInfo {
     pub codec: AudioFourCC,
-    // payload: BytesMut,
+    /// Per-track payload slice when `track_type` is `ManyTracks` or `ManyTracksManyCodecs`.
+    /// `None` in non-multitrack and `OneTrack` modes where the payload resides in `FLVTagBody::Audio.body`.
+    pub payload: Option<Bytes>,
 }
 
 #[derive(Debug, Clone, Default, WireSchema)]
@@ -227,7 +230,13 @@ impl ExAudioTagHeader {
         timestamp_nano: Option<u32>,
     ) -> Self {
         let mut tracks = HashMap::with_capacity(1);
-        tracks.insert(0, AudioTrackInfo { codec });
+        tracks.insert(
+            0,
+            AudioTrackInfo {
+                codec,
+                payload: None,
+            },
+        );
         Self {
             packet_type,
             packet_mod_ex: AudioModEx { timestamp_nano },
@@ -262,11 +271,50 @@ impl ExAudioTagHeader {
                 // 1 initial byte + 1 multitrack byte + 4-byte FourCC + 1 track_id byte
                 7
             }
-            Some(other) => {
-                return Err(FLVError::InconsistentHeader(format!(
-                    "ExAudioTagHeader multi-track mode {:?} requires per-track payload framing",
-                    other
-                )));
+            Some(AvMultiTrackType::ManyTracks) => {
+                if self.tracks.is_empty() {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExAudioTagHeader ManyTracks mode requires at least 1 track".to_owned(),
+                    ));
+                }
+                let first_codec = self.tracks.values().next().unwrap().codec;
+                // 1 initial byte + 1 multitrack byte + 4-byte shared FourCC
+                let mut len = 6usize;
+                for track in self.tracks.values() {
+                    if track.codec != first_codec {
+                        return Err(FLVError::InconsistentHeader(
+                            "ExAudioTagHeader ManyTracks requires identical codec across tracks"
+                                .to_owned(),
+                        ));
+                    }
+                    let payload = track.payload.as_ref().ok_or_else(|| {
+                        FLVError::InconsistentHeader(
+                            "ExAudioTagHeader ManyTracks requires per-track payload".to_owned(),
+                        )
+                    })?;
+                    len += 1 + 3 + payload.len();
+                }
+                len
+            }
+            Some(AvMultiTrackType::ManyTracksManyCodecs) => {
+                if self.tracks.is_empty() {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExAudioTagHeader ManyTracksManyCodecs requires at least 1 track"
+                            .to_owned(),
+                    ));
+                }
+                // 1 initial byte + 1 multitrack byte
+                let mut len = 2usize;
+                for track in self.tracks.values() {
+                    let payload = track.payload.as_ref().ok_or_else(|| {
+                        FLVError::InconsistentHeader(
+                            "ExAudioTagHeader ManyTracksManyCodecs requires per-track payload"
+                                .to_owned(),
+                        )
+                    })?;
+                    len += 4 + 1 + 3 + payload.len();
+                }
+                len
             }
         };
         Ok(mod_ex_len + track_len)
