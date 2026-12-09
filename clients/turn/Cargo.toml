@@ -1,0 +1,25 @@
+[package]
+name = "turn-client"
+description = "Sans-I/O RFC 8656 TURN client engine and thin single-loop Tokio relay session with zero-cost WireTap capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
+
+client-utils = { workspace = true, default-features = false }
+iana-formats = { workspace = true }
+observability = { workspace = true }
+stun-formats = { workspace = true }
+stun-proto = { workspace = true }
+turn-formats = { workspace = true }
+utils = { workspace = true }

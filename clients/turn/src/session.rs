@@ -1,0 +1,471 @@
+//! Thin single-loop Tokio TURN UDP client session driving [`TurnClientEngine`]
+//! with zero-cost [`WireTap`] telemetry.
+
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+use tokio::{net::UdpSocket, sync::mpsc};
+use tokio_util::bytes::Bytes;
+
+use client_utils::tap::{
+    NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapSequencer, TapTransportKind, WireTap,
+};
+
+use crate::{
+    engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent, TurnClientPoll},
+    errors::{TurnClientError, TurnClientResult},
+};
+
+#[derive(Debug)]
+pub enum TurnSessionCommand {
+    SendToPeer {
+        peer_addr: SocketAddr,
+        payload: Bytes,
+    },
+    Deallocate,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayedPeerDatagram {
+    pub peer_addr: SocketAddr,
+    pub payload: Bytes,
+}
+
+/// Handle to a running [`TurnClientSession`].
+#[derive(Debug, Clone)]
+pub struct TurnClientHandle {
+    relayed_addr: SocketAddr,
+    mapped_addr: Option<SocketAddr>,
+    cmd_tx: mpsc::Sender<TurnSessionCommand>,
+}
+
+impl TurnClientHandle {
+    pub fn relayed_addr(&self) -> SocketAddr {
+        self.relayed_addr
+    }
+
+    pub fn mapped_addr(&self) -> Option<SocketAddr> {
+        self.mapped_addr
+    }
+
+    pub async fn send_to_peer(
+        &self,
+        peer_addr: SocketAddr,
+        payload: impl Into<Bytes>,
+    ) -> TurnClientResult<()> {
+        self.cmd_tx
+            .send(TurnSessionCommand::SendToPeer {
+                peer_addr,
+                payload: payload.into(),
+            })
+            .await
+            .map_err(|_| TurnClientError::Closed)
+    }
+
+    pub async fn deallocate(&self) -> TurnClientResult<()> {
+        self.cmd_tx
+            .send(TurnSessionCommand::Deallocate)
+            .await
+            .map_err(|_| TurnClientError::Closed)
+    }
+}
+
+/// Thin single-loop Tokio TURN UDP client session (zero internal spawned tasks; caller drives `run().await`).
+pub struct TurnClientSession<T: WireTap = NoopTap> {
+    socket: UdpSocket,
+    engine: TurnClientEngine,
+    cmd_rx: mpsc::Receiver<TurnSessionCommand>,
+    inbound_tx: mpsc::Sender<RelayedPeerDatagram>,
+    tap: T,
+    seq: TapSequencer,
+}
+
+impl TurnClientSession<NoopTap> {
+    pub async fn allocate(
+        local_bind: SocketAddr,
+        config: TurnClientConfig,
+    ) -> TurnClientResult<(TurnClientHandle, mpsc::Receiver<RelayedPeerDatagram>, Self)> {
+        Self::allocate_with_tap(local_bind, config, NoopTap).await
+    }
+}
+
+impl<T: WireTap> TurnClientSession<T> {
+    /// Bind `local_bind`, complete TURN `ALLOCATE` (including `401` challenge-response),
+    /// and return `(TurnClientHandle, inbound_peer_rx, TurnClientSession)` ready for `session.run().await`.
+    pub async fn allocate_with_tap(
+        local_bind: SocketAddr,
+        config: TurnClientConfig,
+        mut tap: T,
+    ) -> TurnClientResult<(TurnClientHandle, mpsc::Receiver<RelayedPeerDatagram>, Self)> {
+        let socket = UdpSocket::bind(local_bind).await?;
+        let server_addr = config.server_addr;
+        let mut engine = TurnClientEngine::new(config);
+        let seq = TapSequencer::new();
+
+        let initial_pkt = engine.start_allocate(Instant::now());
+        socket.send_to(&initial_pkt, server_addr).await?;
+        if T::ENABLED {
+            tap.on_event(
+                Instant::now(),
+                TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                    stage: "allocate_tx",
+                    server_addr,
+                    relayed_addr: None,
+                    detail: format!("len={}", initial_pkt.len()),
+                }),
+            );
+        }
+
+        let mut recv_buf = vec![0u8; 4096];
+        let (relayed_addr, mapped_addr) = loop {
+            let next_deadline = engine
+                .next_timeout()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+            tokio::select! {
+                recv = socket.recv_from(&mut recv_buf) => {
+                    let (n, src) = recv?;
+                    let now = Instant::now();
+                    let poll = engine.handle_packet(now, src, &recv_buf[..n]);
+                    for tx in &poll.transmits {
+                        socket.send_to(tx, server_addr).await?;
+                    }
+                    let mut allocated = None;
+                    for ev in poll.events {
+                        match ev {
+                            TurnClientEvent::Allocated { relayed_addr, mapped_addr, lifetime, .. } => {
+                                if T::ENABLED {
+                                    tap.on_event(
+                                        now,
+                                        TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                                            stage: "allocated",
+                                            server_addr,
+                                            relayed_addr: Some(relayed_addr),
+                                            detail: format!("lifetime={}s", lifetime.as_secs()),
+                                        }),
+                                    );
+                                }
+                                allocated = Some((relayed_addr, mapped_addr));
+                            }
+                            TurnClientEvent::Failed { reason } => {
+                                return Err(TurnClientError::AllocationFailed(reason));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(res) = allocated {
+                        break res;
+                    }
+                }
+                _ = tokio::time::sleep_until(next_deadline.into()) => {
+                    let now = Instant::now();
+                    let poll = engine.handle_timeout(now);
+                    for tx in &poll.transmits {
+                        socket.send_to(tx, server_addr).await?;
+                    }
+                    for ev in poll.events {
+                        if let TurnClientEvent::Failed { reason } = ev {
+                            return Err(TurnClientError::AllocationFailed(reason));
+                        }
+                    }
+                }
+            }
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (inbound_tx, inbound_rx) = mpsc::channel(128);
+        let handle = TurnClientHandle {
+            relayed_addr,
+            mapped_addr,
+            cmd_tx,
+        };
+        let session = Self {
+            socket,
+            engine,
+            cmd_rx,
+            inbound_tx,
+            tap,
+            seq,
+        };
+        Ok((handle, inbound_rx, session))
+    }
+
+    /// Run the single-loop TURN relay & maintenance driver until deallocation or error.
+    pub async fn run(mut self) -> TurnClientResult<()> {
+        let server_addr = self.engine.server_addr();
+        let mut recv_buf = vec![0u8; 65_536];
+
+        loop {
+            let next_deadline = self
+                .engine
+                .next_timeout()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+
+            tokio::select! {
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(TurnSessionCommand::SendToPeer { peer_addr, payload }) => {
+                            let now = Instant::now();
+                            let ch = self.engine.confirmed_channel_for_peer(peer_addr);
+                            let pkts = self.engine.send_to_peer(now, peer_addr, &payload);
+                            for pkt in &pkts {
+                                self.socket.send_to(pkt, server_addr).await?;
+                            }
+                            if T::ENABLED {
+                                let id = self.seq.next_unit_id();
+                                self.tap.on_event(
+                                    now,
+                                    TapEvent::TransportUnit {
+                                        id,
+                                        direction: TapDir::Tx,
+                                        kind: TapTransportKind::TurnData {
+                                            peer_addr,
+                                            channel_number: ch,
+                                        },
+                                        payload,
+                                    },
+                                );
+                            }
+                        }
+                        Some(TurnSessionCommand::Deallocate) | None => {
+                            let now = Instant::now();
+                            if let Some(pkt) = self.engine.start_deallocate(now) {
+                                let _ = self.socket.send_to(&pkt, server_addr).await;
+                            }
+                            if T::ENABLED {
+                                self.tap.on_event(
+                                    now,
+                                    TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                                        stage: "deallocate",
+                                        server_addr,
+                                        relayed_addr: self.engine.relayed_addr(),
+                                        detail: String::new(),
+                                    }),
+                                );
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                recv = self.socket.recv_from(&mut recv_buf) => {
+                    let (n, src) = recv?;
+                    let now = Instant::now();
+                    let poll = self.engine.handle_packet(now, src, &recv_buf[..n]);
+                    if self.dispatch_poll(now, server_addr, poll).await? {
+                        return Ok(());
+                    }
+                }
+                _ = tokio::time::sleep_until(next_deadline.into()) => {
+                    let now = Instant::now();
+                    let poll = self.engine.handle_timeout(now);
+                    if self.dispatch_poll(now, server_addr, poll).await? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dispatch_poll(
+        &mut self,
+        now: Instant,
+        server_addr: SocketAddr,
+        poll: TurnClientPoll,
+    ) -> TurnClientResult<bool> {
+        for tx in &poll.transmits {
+            self.socket.send_to(tx, server_addr).await?;
+        }
+        for ev in poll.events {
+            match ev {
+                TurnClientEvent::PeerData { peer_addr, data } => {
+                    let payload = Bytes::from(data);
+                    if T::ENABLED {
+                        let id = self.seq.next_unit_id();
+                        let ch = self.engine.confirmed_channel_for_peer(peer_addr);
+                        self.tap.on_event(
+                            now,
+                            TapEvent::TransportUnit {
+                                id,
+                                direction: TapDir::Rx,
+                                kind: TapTransportKind::TurnData {
+                                    peer_addr,
+                                    channel_number: ch,
+                                },
+                                payload: payload.clone(),
+                            },
+                        );
+                    }
+                    let _ = self
+                        .inbound_tx
+                        .send(RelayedPeerDatagram { peer_addr, payload })
+                        .await;
+                }
+                TurnClientEvent::ChannelBound {
+                    channel_number,
+                    peer_addr,
+                } => {
+                    if T::ENABLED {
+                        self.tap.on_event(
+                            now,
+                            TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                                stage: "channel_bound",
+                                server_addr,
+                                relayed_addr: self.engine.relayed_addr(),
+                                detail: format!("ch=0x{channel_number:04x} peer={peer_addr}"),
+                            }),
+                        );
+                    }
+                }
+                TurnClientEvent::Closed => return Ok(true),
+                TurnClientEvent::Failed { reason } => {
+                    return Err(TurnClientError::AllocationFailed(reason));
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client_utils::tap::MemoryTap;
+    use stun_formats::{
+        attributes::rfc8489::{Nonce, Realm, XorMappedAddress},
+        builder::MessageBuilder,
+        message::Message as StunMessage,
+    };
+    use turn_formats::{
+        attributes::rfc8656::{Data, Lifetime, XorPeerAddress, XorRelayedAddress},
+        methods,
+    };
+
+    #[tokio::test]
+    async fn test_turn_client_session_allocate_relay_and_wire_tap() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let relay_addr: SocketAddr = "127.0.0.1:55111".parse().unwrap();
+        let peer_addr: SocketAddr = "127.0.0.1:59999".parse().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let key = utils::crypto::hash::md5_hash(b"bob:yams.turn:pass");
+
+            // 1. Unauthed ALLOCATE -> 401
+            let (n1, client_addr) = server_sock.recv_from(&mut buf).await.unwrap();
+            let req1 = StunMessage::decode(&buf[..n1]).unwrap();
+            let err401 = MessageBuilder::new()
+                .method(methods::ALLOCATE)
+                .error()
+                .transaction_id(*req1.transaction_id())
+                .attr(&stun_formats::attributes::rfc8489::ErrorCode::new(
+                    stun_formats::error_codes::ERROR_CODE_UNAUTHENTICATED,
+                ))
+                .unwrap()
+                .attr(&Realm("yams.turn".into()))
+                .unwrap()
+                .attr(&Nonce("n1".into()))
+                .unwrap()
+                .with_fingerprint()
+                .build()
+                .unwrap()
+                .encode()
+                .unwrap();
+            server_sock.send_to(&err401, client_addr).await.unwrap();
+
+            // 2. Authed ALLOCATE -> 200 OK
+            let (n2, _) = server_sock.recv_from(&mut buf).await.unwrap();
+            let req2 = StunMessage::decode(&buf[..n2]).unwrap();
+            let ok200 = MessageBuilder::new()
+                .method(methods::ALLOCATE)
+                .success()
+                .transaction_id(*req2.transaction_id())
+                .attr(&XorRelayedAddress::new(relay_addr))
+                .unwrap()
+                .attr(&XorMappedAddress(client_addr))
+                .unwrap()
+                .attr(&Lifetime::new(600))
+                .unwrap()
+                .with_integrity_key(key.to_vec())
+                .with_fingerprint()
+                .build()
+                .unwrap()
+                .encode()
+                .unwrap();
+            server_sock.send_to(&ok200, client_addr).await.unwrap();
+
+            // 3. Receive CHANNEL-BIND + SEND Indication -> reply CHANNEL-BIND OK + DATA Indication
+            let (n3, _) = server_sock.recv_from(&mut buf).await.unwrap();
+            let ch_req = StunMessage::decode(&buf[..n3]).unwrap();
+            assert_eq!(ch_req.message_method(), methods::CHANNEL_BIND);
+            let (_n4, _) = server_sock.recv_from(&mut buf).await.unwrap();
+
+            let ch_ok = MessageBuilder::new()
+                .method(methods::CHANNEL_BIND)
+                .success()
+                .transaction_id(*ch_req.transaction_id())
+                .with_integrity_key(key.to_vec())
+                .with_fingerprint()
+                .build()
+                .unwrap()
+                .encode()
+                .unwrap();
+            server_sock.send_to(&ch_ok, client_addr).await.unwrap();
+
+            let data_ind = MessageBuilder::new()
+                .method(methods::DATA)
+                .indication()
+                .transaction_id(stun_formats::header::TransactionId::new_random())
+                .attr(&XorPeerAddress::new(peer_addr))
+                .unwrap()
+                .attr(&Data::new(b"pong-from-peer".to_vec()))
+                .unwrap()
+                .build()
+                .unwrap()
+                .encode()
+                .unwrap();
+            server_sock.send_to(&data_ind, client_addr).await.unwrap();
+        });
+
+        let tap = MemoryTap::new();
+        let cfg = TurnClientConfig::new(server_addr, "bob", "pass");
+        let (handle, mut rx, session) =
+            TurnClientSession::allocate_with_tap("127.0.0.1:0".parse().unwrap(), cfg, tap.clone())
+                .await
+                .unwrap();
+        assert_eq!(handle.relayed_addr(), relay_addr);
+
+        let runner = tokio::spawn(session.run());
+        handle
+            .send_to_peer(peer_addr, Bytes::from_static(b"ping-to-peer"))
+            .await
+            .unwrap();
+
+        let inbound = rx.recv().await.unwrap();
+        assert_eq!(inbound.peer_addr, peer_addr);
+        assert_eq!(&inbound.payload[..], b"pong-from-peer");
+
+        handle.deallocate().await.unwrap();
+        runner.await.unwrap().unwrap();
+        server_task.await.unwrap();
+
+        let events = tap.snapshot();
+        assert!(events.iter().any(|(_, ev)| matches!(
+            ev,
+            TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                stage: "allocated",
+                ..
+            })
+        )));
+        assert!(events.iter().any(|(_, ev)| matches!(
+            ev,
+            TapEvent::TransportUnit {
+                direction: TapDir::Rx,
+                kind: TapTransportKind::TurnData { .. },
+                ..
+            }
+        )));
+    }
+}

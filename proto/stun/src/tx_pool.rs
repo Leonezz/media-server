@@ -10,11 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio_util::bytes::Bytes;
+
 use stun_formats::{
     header::{STUN_MAGIC_COOKIE, TransactionId},
     message::Message,
 };
-use tokio_util::bytes::Bytes;
 
 /// Encode a 32-bit routing tag into the upper 4 bytes of a 96-bit STUN `TransactionId`,
 /// preserving 64 bits of cryptographic randomness in the lower 8 bytes.
@@ -309,7 +310,6 @@ mod tests {
         });
         let dst: SocketAddr = "192.0.2.1:3478".parse().unwrap();
 
-        // Tx 1 completes on first attempt -> RTT is measured
         let id1 = TransactionId::new_random();
         pool.start_request(t0, id1, dst, vec![0u8; 20], false, "first");
         let resp1 = MessageBuilder::new()
@@ -324,12 +324,10 @@ mod tests {
         assert_eq!(done1.rtt, Some(Duration::from_millis(42)));
         assert_eq!(done1.transmissions, 1);
 
-        // Tx 2 retransmits twice then times out
         let id2 = TransactionId::new_random();
         pool.start_request(t0, id2, dst, vec![0u8; 20], false, "second");
         assert_eq!(pool.next_timeout(), Some(t0 + Duration::from_millis(500)));
 
-        // t = 500ms -> 2nd transmission, next wait = 2 * 500ms = 1000ms
         let ev1 = pool.handle_timeout(t0 + Duration::from_millis(500));
         assert!(matches!(
             ev1.as_slice(),
@@ -337,7 +335,6 @@ mod tests {
         ));
         assert_eq!(pool.next_timeout(), Some(t0 + Duration::from_millis(1500)));
 
-        // t = 1500ms -> 3rd (last) transmission, next wait = Rm * 500ms = 2000ms
         let ev2 = pool.handle_timeout(t0 + Duration::from_millis(1500));
         assert!(matches!(
             ev2.as_slice(),
@@ -345,7 +342,6 @@ mod tests {
         ));
         assert_eq!(pool.next_timeout(), Some(t0 + Duration::from_millis(3500)));
 
-        // t = 3500ms -> TimedOut
         let ev3 = pool.handle_timeout(t0 + Duration::from_millis(3500));
         assert!(matches!(
             ev3.as_slice(),

@@ -27,7 +27,7 @@ use stream_center::{
     events::{EndpointInfo, StreamCenterEvent, StreamTrackIds},
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
-use stun_server::tx_pool::extract_transaction_tag;
+use stun_proto::tx_pool::extract_transaction_tag;
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, oneshot},

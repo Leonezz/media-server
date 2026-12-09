@@ -1,0 +1,45 @@
+[package]
+name = "client-utils"
+description = "Shared zero-cost WireTap capture, runtime-isolated media sinks, Basic/Digest auth, TLS stream, and dual-backend HTTP client utilities for clients/*"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = ["hyper-client"]
+hyper-client = [
+    "dep:http",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+]
+
+[dependencies]
+base64 = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, optional = true, features = ["tokio", "client", "http1"] }
+md-5 = { workspace = true }
+rand = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+sha2 = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt", "macros"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+
+stream-center = { workspace = true }
+
+[dev-dependencies]
+p256 = { workspace = true }
+rcgen = { workspace = true }

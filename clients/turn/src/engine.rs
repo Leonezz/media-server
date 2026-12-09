@@ -3,13 +3,16 @@
 //! Drives `ALLOCATE` (including `401` / `438` long-term credential challenge-response),
 //! automatic 80%-lifetime `REFRESH`, per-peer `CREATE-PERMISSION` & `CHANNEL-BIND`
 //! (`0x4000..=0x4FFF`), and `ChannelData` / `SEND` / `DATA` relay framing.
-//! Designed to be embedded directly inside `IceAgent` (`IceMode::Full`) or driven standalone.
+//! Designed to be embedded directly inside `IceAgent` (`IceMode::Full`) or driven standalone
+//! via [`crate::session::TurnClientSession`].
 
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
+
+use tokio_util::bytes::Bytes;
 
 use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
 use stun_formats::{
@@ -19,11 +22,10 @@ use stun_formats::{
     header::{MessageClass, TransactionId},
     message::Message as StunMessage,
 };
-use stun_server::tx_pool::{
+use stun_proto::tx_pool::{
     StunTransactionPool, StunTransmit, StunTxConfig, StunTxTimeoutEvent,
     encode_tagged_transaction_id,
 };
-use tokio_util::bytes::Bytes;
 use turn_formats::{
     attributes::rfc8656::{
         ChannelNumber, Data, Lifetime, RequestedTransport, XorPeerAddress, XorRelayedAddress,
@@ -201,6 +203,12 @@ impl TurnClientEngine {
 
     pub fn expiry_at(&self) -> Option<Instant> {
         self.expiry_at
+    }
+
+    pub fn confirmed_channel_for_peer(&self, peer_addr: SocketAddr) -> Option<u16> {
+        self.peer_channels
+            .get(&peer_addr)
+            .and_then(|c| c.confirmed.then_some(c.channel_number))
     }
 
     pub fn bound_channels(&self) -> impl Iterator<Item = (u16, SocketAddr)> + '_ {
@@ -602,7 +610,6 @@ impl TurnClientEngine {
             .map(|e| e.code)
             .unwrap_or(0);
 
-        // Handle 401 Unauthenticated / 438 Stale Nonce challenge-response retry once
         if (code == ERROR_CODE_UNAUTHENTICATED || code == ERROR_CODE_STALE_NONCE)
             && !self.config.username.is_empty()
         {
@@ -788,7 +795,6 @@ mod tests {
 
         let mut client = TurnClientEngine::new(TurnClientConfig::new(server, "alice", "secret"));
 
-        // 1. Initial unauthenticated ALLOCATE -> server replies 401 with Realm + Nonce
         let alloc1 = client.start_allocate(t0);
         let msg1 = StunMessage::decode(&alloc1).unwrap();
         assert!(!msg1.has_authentication());
@@ -815,7 +821,6 @@ mod tests {
         let key = utils::crypto::hash::md5_hash(b"alice:yams.turn:secret");
         assert!(StunMessage::verify_integrity(&poll1.transmits[0], &key));
 
-        // 2. Server replies 200 ALLOCATE Success
         let alloc_ok = MessageBuilder::new()
             .method(methods::ALLOCATE)
             .success()
@@ -841,7 +846,6 @@ mod tests {
             [TurnClientEvent::Allocated { rtt: Some(_), .. }]
         ));
 
-        // 3. First send_to_peer triggers CHANNEL-BIND + SEND Indication
         let pkts = client.send_to_peer(t0 + Duration::from_millis(30), peer, b"hello");
         assert_eq!(pkts.len(), 2);
         let ch_req = StunMessage::decode(&pkts[0]).unwrap();
@@ -859,7 +863,6 @@ mod tests {
             .unwrap();
         client.handle_packet(t0 + Duration::from_millis(40), server, &ch_ok);
 
-        // 4. Subsequent send_to_peer uses 4-byte ChannelData (0x4000), and inbound ChannelData decodes cleanly
         let cd_pkts = client.send_to_peer(t0 + Duration::from_millis(45), peer, b"world");
         assert_eq!(cd_pkts.len(), 1);
         assert_eq!(&cd_pkts[0][..4], &[0x40, 0x00, 0x00, 0x05]);

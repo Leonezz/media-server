@@ -37,8 +37,9 @@ stun-formats = { workspace = true }
 turn-formats = { workspace = true }
 rtp-formats = { workspace = true }
 webrtc-formats = { workspace = true }
+stun-proto = { workspace = true }
 stun-server = { workspace = true }
-turn-server = { workspace = true }
+turn-client = { workspace = true }
 rtp-session = { workspace = true }
 rtp-adapter = { workspace = true }
 stream-center = { workspace = true }

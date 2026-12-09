@@ -1,6 +1,6 @@
 [package]
 name = "stun_client"
-description = "a simple stun client tool based on stun-formats and stun-server Sans-I/O client"
+description = "a simple stun client tool based on stun-formats and clients/stun"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 
-stun-server = { workspace = true }
+stun_client_core = { workspace = true }
 stun-formats = { workspace = true }
 utils = { workspace = true }

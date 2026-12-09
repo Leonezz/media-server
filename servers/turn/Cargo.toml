@@ -1,6 +1,6 @@
 [package]
 name = "turn-server"
-description = "Sans-I/O client/allocation engines and server for TURN protocol (RFC 8656)"
+description = "Sans-I/O allocation/session engines and server for TURN protocol (RFC 8656)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

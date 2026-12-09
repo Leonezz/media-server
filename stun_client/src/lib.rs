@@ -1,11 +1,11 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 
+use stun_client_core::client::StunClient;
 use stun_formats::{
     attributes::rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
     header::{MessageClass, TransactionId},
     message::Message,
 };
-use stun_server::client::StunClient;
 use tokio::select;
 
 use crate::config::AppConfig;

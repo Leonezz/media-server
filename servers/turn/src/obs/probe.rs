@@ -8,17 +8,9 @@ use std::{
 use observability::{NodeGuard, ObservabilityHub};
 use uuid::Uuid;
 
-use crate::{
-    channel_binding::ChannelBinding,
-    client_engine::{TurnClientEngine, TurnClientEvent},
-    five_tuple::FiveTuple,
-    permission::Permission,
-};
+use crate::{channel_binding::ChannelBinding, five_tuple::FiveTuple, permission::Permission};
 
-use super::{
-    models::TurnChannelBindingSnapshot,
-    node::{TurnAllocationNode, TurnClientNode},
-};
+use super::node::TurnAllocationNode;
 
 /// Cloneable runtime probe attached to [`crate::allocation::Allocation`] and its relay tasks.
 #[derive(Debug, Clone, Default)]
@@ -214,131 +206,6 @@ impl TurnAllocationObs {
     ) {
         if let Some(ref node) = self.node {
             node.sync_sub_tables(perms, chans);
-        }
-    }
-}
-
-/// Observability probe for [`TurnClientEngine`] (`KIND = "turn_client"`).
-#[derive(Debug, Default)]
-pub struct TurnClientObs {
-    obs_id: Option<String>,
-    guard: Option<NodeGuard<TurnClientNode>>,
-}
-
-impl TurnClientObs {
-    pub const fn noop() -> Self {
-        Self {
-            obs_id: None,
-            guard: None,
-        }
-    }
-
-    pub fn register(hub: &ObservabilityHub, server_addr: SocketAddr, username: &str) -> Self {
-        let obs_id = Uuid::now_v7().to_string();
-        let mut labels = BTreeMap::new();
-        labels.insert("server".to_owned(), server_addr.to_string());
-        let guard = hub.register(
-            &obs_id,
-            labels,
-            TurnClientNode::new(server_addr.to_string(), username.to_owned()),
-        );
-        observability::gauge!("yams.turn.client_allocations_active").increment(1.0);
-        Self {
-            obs_id: Some(obs_id),
-            guard: Some(guard),
-        }
-    }
-
-    #[inline]
-    pub fn on_tx_bytes(&self, len: usize) {
-        if let Some(ref g) = self.guard {
-            g.tx_bytes.add(len as u64);
-        }
-    }
-
-    #[inline]
-    pub fn on_rx_bytes(&self, len: usize) {
-        if let Some(ref g) = self.guard {
-            g.rx_bytes.add(len as u64);
-        }
-    }
-
-    pub fn on_event(&self, _now: Instant, engine: &TurnClientEngine, event: &TurnClientEvent) {
-        let Some(ref g) = self.guard else {
-            return;
-        };
-        let state_label = match engine.state() {
-            crate::client_engine::TurnClientState::Idle => "idle",
-            crate::client_engine::TurnClientState::Allocating => "allocating",
-            crate::client_engine::TurnClientState::Active => "active",
-            crate::client_engine::TurnClientState::Refreshing => "refreshing",
-            crate::client_engine::TurnClientState::Deallocating => "deallocating",
-            crate::client_engine::TurnClientState::Closed => "closed",
-            crate::client_engine::TurnClientState::Failed => "failed",
-        };
-        g.state.set(state_label.to_owned());
-        if let Some(exp) = engine.expiry_at() {
-            g.expiry_instant.set(exp);
-        }
-
-        match event {
-            TurnClientEvent::Allocated {
-                relayed_addr,
-                mapped_addr,
-                rtt,
-                ..
-            } => {
-                g.relayed_addr.set(relayed_addr.to_string());
-                if let Some(m) = mapped_addr {
-                    g.mapped_addr.set(m.to_string());
-                }
-                if let Some(d) = rtt {
-                    g.stun_rtt.record(*d);
-                }
-                if let Some(ref id) = self.obs_id {
-                    observability::obs_event!(
-                        info,
-                        node = %id,
-                        domain = "turn",
-                        kind = "turn.client_allocated",
-                        relayed_addr = %relayed_addr,
-                    );
-                }
-            }
-            TurnClientEvent::Refreshed { rtt: Some(d), .. } => {
-                g.stun_rtt.record(*d);
-            }
-            TurnClientEvent::Refreshed { rtt: None, .. } => {}
-            TurnClientEvent::ChannelBound { .. } => {
-                let mut list: Vec<TurnChannelBindingSnapshot> = engine
-                    .bound_channels()
-                    .map(|(ch, peer)| TurnChannelBindingSnapshot {
-                        channel_number: ch,
-                        peer_addr: peer.to_string(),
-                    })
-                    .collect();
-                list.sort_by_key(|b| b.channel_number);
-                g.bound_channels.set(list);
-            }
-            TurnClientEvent::Failed { reason } => {
-                if let Some(ref id) = self.obs_id {
-                    observability::obs_event!(
-                        warn,
-                        node = %id,
-                        domain = "turn",
-                        kind = "turn.client_failed",
-                        reason = %reason,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub fn close(&mut self, reason: &str) {
-        if let Some(guard) = self.guard.take() {
-            observability::gauge!("yams.turn.client_allocations_active").decrement(1.0);
-            guard.close_with(reason);
         }
     }
 }

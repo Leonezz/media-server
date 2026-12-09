@@ -27,8 +27,10 @@ path = "src/turn_server.rs"
 members = [
     ".",
     "adapters/*",
+    "clients/*",
     "codec/*",
     "formats/*",
+    "proto/*",
     "servers/*",
     "utils",
     "wire",
@@ -99,6 +101,12 @@ fxprof-processed-profile = "0.8"
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
+http = "1.6"
+http-body = "1.0"
+http-body-util = "0.1"
+hyper = "1.13"
+hyper-util = "0.1"
+smallvec = "1.16"
 
 observability = { path = "observability" }
 
@@ -124,6 +132,12 @@ sdp-formats = { path = "formats/sdp" }
 stun-formats = { path = "formats/stun" }
 turn-formats = { path = "formats/turn" }
 webrtc-formats = { path = "formats/webrtc" }
+
+stun-proto = { path = "proto/stun" }
+
+client-utils = { path = "clients/utils" }
+stun_client_core = { package = "stun-client", path = "clients/stun" }
+turn-client = { path = "clients/turn" }
 
 http-server = { path = "servers/http" }
 moq-server = { path = "servers/moq" }

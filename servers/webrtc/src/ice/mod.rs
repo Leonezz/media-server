@@ -30,7 +30,7 @@ mod tests {
         header::{MessageClass, TransactionId},
         message::Message as StunMessage,
     };
-    use stun_server::tx_pool::extract_transaction_tag;
+    use stun_proto::tx_pool::extract_transaction_tag;
     use webrtc_formats::sdp_extension::rfc8445::Candidate;
 
     use crate::transport::TransportId;

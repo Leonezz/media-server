@@ -21,17 +21,14 @@ use stun_formats::{
     message::Message as StunMessage,
     methods::StunMethod,
 };
-use stun_server::{
-    engine::{
-        StunDiscardReason, StunErrorKind, StunIntegrityParams, StunServerEngine,
-        StunValidationError,
-    },
-    tx_pool::{
-        StunTransactionPool, StunTxConfig, StunTxTimeoutEvent, encode_tagged_transaction_id,
-    },
+use stun_proto::tx_pool::{
+    StunTransactionPool, StunTxConfig, StunTxTimeoutEvent, encode_tagged_transaction_id,
+};
+use stun_server::engine::{
+    StunDiscardReason, StunErrorKind, StunIntegrityParams, StunServerEngine, StunValidationError,
 };
 use tokio_util::bytes::Bytes;
-use turn_server::client_engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent};
+use turn_client::engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent};
 use utils::random::random_fill;
 use webrtc_formats::sdp_extension::rfc8445::{
     Candidate, CandidateType, TYPE_PREF_PRFLX, compute_candidate_priority, compute_local_preference,
