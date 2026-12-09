@@ -824,4 +824,113 @@ mod tests {
         assert_eq!(rebuilt.sps.as_ref().unwrap().cropped_width(), 1280);
         assert_eq!(rebuilt.sps.as_ref().unwrap().cropped_height(), 720);
     }
+
+    #[test]
+    fn test_rtsp_describe_sdp_hevc_fmtp_to_base64_sps_end_to_end_inspect() {
+        use std::borrow::Cow;
+
+        use rtsp_formats::response::RtspResponse;
+        use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, TextInspectWith};
+
+        use super::parameters::HevcFmtpSdpInspector;
+
+        let (_, _, _, cfg) = sample_hevc_config();
+        let fmtp = RtpHevcFmtp::from(&cfg);
+        let sdp_body = format!(
+            "v=0\r\n\
+             o=- 1001 1 IN IP4 127.0.0.1\r\n\
+             s=yams-live\r\n\
+             t=0 0\r\n\
+             m=video 0 RTP/AVP 96\r\n\
+             a=rtpmap:96 H265/90000\r\n\
+             a=fmtp:96 {fmtp}\r\n"
+        );
+        let raw_rtsp = format!(
+            "RTSP/1.0 200 OK\r\n\
+             CSeq: 2\r\n\
+             Content-Type: application/sdp\r\n\
+             Content-Length: {}\r\n\
+             \r\n\
+             {sdp_body}",
+            sdp_body.len()
+        );
+
+        let report = RtspResponse::inspect_text_with(&raw_rtsp, &HevcFmtpSdpInspector);
+        assert!(report.is_ok(), "tree:\n{}", report.tree);
+
+        // 1. RTSP status line token span
+        let status_node = report.tree.find_by_path("status_line.status").unwrap();
+        assert_eq!(status_node.value, SyntaxValue::UInt(200));
+        assert_eq!(status_node.meaning.as_deref(), Some("OK"));
+        assert_eq!(&raw_rtsp[status_node.span.byte_range()], "200");
+
+        // 2. Embedded SDP `a=rtpmap:96 H265/90000` span directly in RTSP packet coordinates
+        let clock_node = report
+            .tree
+            .find_by_path("body.media_description[0].attributes[0].rtpmap.clock_rate")
+            .unwrap();
+        assert_eq!(clock_node.value, SyntaxValue::UInt(90_000));
+        assert_eq!(clock_node.unit(), Some("Hz"));
+        assert_eq!(&raw_rtsp[clock_node.span.byte_range()], "90000");
+        assert_eq!(
+            report
+                .tree
+                .node_at_bit(BitPos::new(clock_node.span.start.byte + 2, 0)),
+            BitHit::Node(clock_node.id)
+        );
+
+        // 3. Decoupled `HevcFmtpSdpInspector` expansion of `a=fmtp:96 ...`
+        let prof_node = report
+            .tree
+            .find_by_path("body.media_description[0].attributes[1].fmtp.hevc_fmtp.profile-id")
+            .unwrap();
+        assert_eq!(prof_node.value, SyntaxValue::UInt(1));
+        assert_eq!(prof_node.meaning.as_deref(), Some("Main"));
+        assert_eq!(&raw_rtsp[prof_node.span.byte_range()], "1");
+
+        let sprop_sps_node = report
+            .tree
+            .find_by_path("body.media_description[0].attributes[1].fmtp.hevc_fmtp.sprop-sps[0]")
+            .unwrap();
+        let b64_slice = &raw_rtsp[sprop_sps_node.span.byte_range()];
+        assert!(!b64_slice.is_empty() && !b64_slice.contains(';'));
+
+        // 4. Transformed Base64 -> binary RBSP `HevcSps` attachment with 0x03 escapes & cropped resolution!
+        let attachments: Vec<_> = report.tree.attachments_for(sprop_sps_node.id).collect();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].label, "base64_hevc_sps");
+        let sps_tree = &attachments[0].tree;
+        assert!(!sps_tree.ebsp_escapes.is_empty());
+        assert_eq!(
+            sps_tree
+                .find_by_path("nalu_header.nal_unit_type")
+                .unwrap()
+                .meaning
+                .as_deref(),
+            Some("SPS_NUT")
+        );
+        assert_eq!(
+            sps_tree
+                .find_by_path("sps_rbsp.cropped_resolution")
+                .unwrap()
+                .value,
+            SyntaxValue::Text(Cow::Borrowed("1280x720"))
+        );
+
+        // 5. Invalid `profile-id=99` pins diagnostic directly to the `"99"` token in the RTSP packet
+        let bad_rtsp = raw_rtsp.replace("profile-id=1", "profile-id=99");
+        let bad_len = sdp_body.len() + 1;
+        let bad_rtsp = bad_rtsp.replace(
+            &format!("Content-Length: {}", sdp_body.len()),
+            &format!("Content-Length: {bad_len}"),
+        );
+        let bad_rep = RtspResponse::inspect_text_with(&bad_rtsp, &HevcFmtpSdpInspector);
+        let bad_prof = bad_rep
+            .tree
+            .find_by_path("body.media_description[0].attributes[1].fmtp.hevc_fmtp.profile-id")
+            .unwrap();
+        assert_eq!(bad_prof.status, NodeStatus::Invalid);
+        assert_eq!(&bad_rtsp[bad_prof.span.byte_range()], "99");
+        assert_eq!(bad_rep.tree.diagnostics[0].node_id, bad_prof.id);
+    }
 }

@@ -1,66 +1,84 @@
 use codec_h264::{errors::H264CodecError, nalu::NalUnit, nalu_header::NaluHeader};
 use num::ToPrimitive;
-use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
+use wire_codec::{ByteCursor, ByteReader, ByteWriter, FieldSpec, WireDecodeWith, WireEncode};
 
 use super::errors::RtpH264Result;
 
-pub fn read_aggregated_trivial_nal_units<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+pub fn read_aggregated_trivial_nal_units<C: ByteCursor>(
+    cursor: &mut C,
+    size_field: FieldSpec,
+    hdr_field: FieldSpec,
+    nal_field: FieldSpec,
 ) -> RtpH264Result<Vec<NalUnit>> {
     let mut result = Vec::new();
-    while reader.has_remaining() {
-        let nal_size = reader.read_u16_be()? as usize;
+    while cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        let nal_size = cursor.u16_be(size_field)? as usize;
         if nal_size == 0 {
             return Err(H264CodecError::SyntaxError(
                 "empty NALU in STAP aggregation packet".to_owned(),
             )
             .into());
         }
-        let header: NaluHeader = reader.read_u8()?.try_into()?;
-        let nal_unit = NalUnit::decode_with(reader, (header, nal_size - 1))?;
+        let header: NaluHeader = cursor.u8(hdr_field)?.try_into()?;
+        let body = cursor.bytes(nal_field, nal_size - 1)?;
+        let mut r = ByteReader::new(body);
+        let nal_unit = NalUnit::decode_with(&mut r, (header, nal_size - 1))?;
         result.push(nal_unit);
     }
     Ok(result)
 }
 
-pub fn read_aggregated_mtap16_nal_units<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+pub fn read_aggregated_mtap16_nal_units<C: ByteCursor>(
+    cursor: &mut C,
+    size_field: FieldSpec,
+    don_field: FieldSpec,
+    ts_field: FieldSpec,
+    hdr_field: FieldSpec,
+    nal_field: FieldSpec,
 ) -> RtpH264Result<Vec<(NalUnit, u8, u16)>> {
     let mut result = Vec::new();
-    while reader.has_remaining() {
-        let nal_size = reader.read_u16_be()? as usize;
+    while cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        let nal_size = cursor.u16_be(size_field)? as usize;
         if nal_size < 4 {
             return Err(H264CodecError::SyntaxError(format!(
                 "invalid MTAP16 nal_size: {nal_size}"
             ))
             .into());
         }
-        let decode_order_number_diff = reader.read_u8()?;
-        let timestamp_offset = reader.read_u16_be()?;
-        let header: NaluHeader = reader.read_u8()?.try_into()?;
-        let nal_unit = NalUnit::decode_with(reader, (header, nal_size - 4))?;
+        let decode_order_number_diff = cursor.u8(don_field)?;
+        let timestamp_offset = cursor.u16_be(ts_field)?;
+        let header: NaluHeader = cursor.u8(hdr_field)?.try_into()?;
+        let body = cursor.bytes(nal_field, nal_size - 4)?;
+        let mut r = ByteReader::new(body);
+        let nal_unit = NalUnit::decode_with(&mut r, (header, nal_size - 4))?;
         result.push((nal_unit, decode_order_number_diff, timestamp_offset));
     }
     Ok(result)
 }
 
-pub fn read_aggregated_mtap24_nal_units<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+pub fn read_aggregated_mtap24_nal_units<C: ByteCursor>(
+    cursor: &mut C,
+    size_field: FieldSpec,
+    don_field: FieldSpec,
+    ts_field: FieldSpec,
+    hdr_field: FieldSpec,
+    nal_field: FieldSpec,
 ) -> RtpH264Result<Vec<(NalUnit, u8, u32)>> {
     let mut result = Vec::new();
-    while reader.has_remaining() {
-        let nal_size = reader.read_u16_be()? as usize;
+    while cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        let nal_size = cursor.u16_be(size_field)? as usize;
         if nal_size < 5 {
             return Err(H264CodecError::SyntaxError(format!(
                 "invalid MTAP24 nal_size: {nal_size}"
             ))
             .into());
         }
-        let decode_order_number_diff = reader.read_u8()?;
-        let timestamp_offset = reader.read_u24_be()?;
-        let header: NaluHeader = reader.read_u8()?.try_into()?;
-        let nal_unit = NalUnit::decode_with(reader, (header, nal_size - 5))?;
+        let decode_order_number_diff = cursor.u8(don_field)?;
+        let timestamp_offset = cursor.u24_be(ts_field)?;
+        let header: NaluHeader = cursor.u8(hdr_field)?.try_into()?;
+        let body = cursor.bytes(nal_field, nal_size - 5)?;
+        let mut r = ByteReader::new(body);
+        let nal_unit = NalUnit::decode_with(&mut r, (header, nal_size - 5))?;
         result.push((nal_unit, decode_order_number_diff, timestamp_offset));
     }
     Ok(result)

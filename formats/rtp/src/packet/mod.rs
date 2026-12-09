@@ -4,7 +4,10 @@ pub mod sequencer;
 
 use packetizer::RtpTrivialPacketBuilder;
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::{
     errors::RtpError,
@@ -71,16 +74,24 @@ impl RtpPacketTrait for RtpTrivialPacket {
     }
 }
 
-impl WireDecode for RtpTrivialPacket {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtp_trivial_packet")]
+#[wire_scope(header)]
+#[wire_transient(payload)]
+struct RtpTrivialPacketSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let header = RtpHeader::decode(reader)?;
-        if !reader.has_remaining() {
+impl WireInspect for RtpTrivialPacket {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtpTrivialPacketSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &RtpTrivialPacketSchema::F;
+        let header = cursor.scope(f.header, RtpHeader::decode_wire)?;
+        if cursor.peek_up_to(&mut [0u8; 1]) == 0 {
             return Err(RtpError::EmptyPayload);
         }
-        let payload_size = reader.remaining();
-        let payload = reader.read_remaining_bytes();
+        let payload = cursor.remaining_bytes(f.payload);
+        let payload_size = payload.len();
 
         if header.padding {
             let padding_size = *payload.last().unwrap() as usize;
@@ -94,6 +105,14 @@ impl WireDecode for RtpTrivialPacket {
         } else {
             Ok(Self { header, payload })
         }
+    }
+}
+
+impl WireDecode for RtpTrivialPacket {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

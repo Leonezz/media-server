@@ -1,20 +1,41 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith, WireFrame};
+use wire_codec::{
+    ByteCursor, ByteReader, StructSchema, WireDecode, WireFrame, WireInspect, WireInspectWith,
+    WireSchema,
+};
 
 use crate::errors::FLVError;
 
 use super::{FLVTag, FLVTagBodyWithFilter, FLVTagHeader, flv_tag_header::FLVTagType};
 
-impl WireDecode for FLVTag {
-    type Error = FLVError;
+#[derive(WireSchema)]
+#[wire(name = "flv_tag")]
+#[wire_scope(tag_header)]
+#[wire_scope(body_with_filter)]
+struct FLVTagSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let tag_header = FLVTagHeader::decode(reader)?;
-        let tag_body = FLVTagBodyWithFilter::decode_with(reader, &tag_header)?;
+impl WireInspect for FLVTag {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &FLVTagSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &FLVTagSchema::F;
+        let tag_header = cursor.scope(f.tag_header, FLVTagHeader::decode_wire)?;
+        let tag_body = cursor.scope(f.body_with_filter, |c| {
+            FLVTagBodyWithFilter::decode_wire_with(c, &tag_header)
+        })?;
         Ok(FLVTag {
             tag_header,
             body_with_filter: tag_body,
         })
+    }
+}
+
+impl WireDecode for FLVTag {
+    type Error = FLVError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

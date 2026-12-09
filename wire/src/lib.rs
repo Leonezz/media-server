@@ -22,9 +22,10 @@ pub use errors::{WireCodecError, WireCodecResult};
 pub use inspect::{
     BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos, BitSpan,
     ByteCursor, ComputedSpec, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, InspectBitReader,
-    InspectByteReader, InspectLabel, InspectReport, NodeId, NodeStatus, RbspBitCursor, ScopeSpec,
-    ScopeTarget, StructSchema, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, WireInspect,
-    WireInspectWith, inspect_rbsp, subslice_byte_range,
+    InspectByteReader, InspectLabel, InspectReport, InspectTextReader, NodeId, NodeStatus,
+    PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema, SyntaxAttachment,
+    SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, TextCursor, TextInspect,
+    TextInspectWith, WireInspect, WireInspectWith, inspect_rbsp, subslice_byte_range,
 };
 pub use nalu::NaluPackaging;
 pub use traits::{

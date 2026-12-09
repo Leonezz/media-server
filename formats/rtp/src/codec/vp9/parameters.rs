@@ -4,6 +4,7 @@ use std::{fmt, num::NonZeroU32, str::FromStr};
 
 use codec_vp9::header::Vp9Profile;
 use sdp_formats::attributes::fmtp::FormatParameters;
+use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::RtpError;
 
@@ -45,12 +46,21 @@ fn parse_nonzero_u32(key: &str, raw: &str) -> Result<NonZeroU32, RtpError> {
     })
 }
 
-impl FromStr for RtpVp9Fmtp {
-    type Err = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtp_vp9_fmtp")]
+#[wire_transient(profile_id)]
+#[wire_transient(max_fr)]
+#[wire_transient(max_fs)]
+struct RtpVp9FmtpSchema;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl TextInspect for RtpVp9Fmtp {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtpVp9FmtpSchema::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &RtpVp9FmtpSchema::F;
         let mut out = Self::default();
-        for part in s.split(';') {
+        for part in cursor.remaining_str().split(';') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
@@ -61,19 +71,29 @@ impl FromStr for RtpVp9Fmtp {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("profile-id") {
-                let raw_p = val.parse::<u8>().map_err(|e| {
+                let raw_p = cursor.parse_uint_str::<u8, _, _>(f.profile_id, val, |e| {
                     RtpError::Vp9FmtpError(format!("invalid VP9 profile-id ('{val}'): {e}"))
                 })?;
                 let prof = Vp9Profile::try_from_u8(raw_p)
                     .map_err(|e| RtpError::Vp9FmtpError(e.to_string()))?;
                 out.profile_id = Some(prof);
             } else if key.eq_ignore_ascii_case("max-fr") {
-                out.max_fr = Some(parse_nonzero_u32(key, val)?);
+                out.max_fr =
+                    Some(cursor.try_map_str(f.max_fr, val, |s| parse_nonzero_u32(key, s))?);
             } else if key.eq_ignore_ascii_case("max-fs") {
-                out.max_fs = Some(parse_nonzero_u32(key, val)?);
+                out.max_fs =
+                    Some(cursor.try_map_str(f.max_fs, val, |s| parse_nonzero_u32(key, s))?);
             }
         }
         Ok(out)
+    }
+}
+
+impl FromStr for RtpVp9Fmtp {
+    type Err = RtpError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
     }
 }
 

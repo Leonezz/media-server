@@ -3,8 +3,8 @@
 use std::{borrow::Cow, num::NonZeroU32};
 
 use wire_codec::{
-    BitCursor, BitRead, BitWrite, ByteCursor, InspectLabel, MsbBitReader, MsbBitWriter,
-    RbspBitReader, StructSchema, SyntaxValue, WireInspect, WireSchema,
+    BitCursor, BitWrite, ByteCursor, InspectLabel, MsbBitWriter, RbspBitReader, StructSchema,
+    SyntaxValue, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -184,6 +184,8 @@ impl From<HevcPpsId> for u8 {
     }
 }
 
+impl InspectLabel for HevcPpsId {}
+
 /// Validated 6-bit ITU-T H.265 `vps_max_layers_minus1` (`0..=63`, §7.4.3.1).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcMaxLayersMinus1(u8);
@@ -227,6 +229,8 @@ impl From<HevcMaxLayersMinus1> for u8 {
         val.0
     }
 }
+
+impl InspectLabel for HevcMaxLayersMinus1 {}
 
 /// Validated ITU-T H.265 §7.4.3.2.1 sample bit depth (`8..=16`, `bit_depth_minus8` in `0..=8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -324,6 +328,8 @@ impl From<HevcExtraSliceHeaderBits> for u8 {
     }
 }
 
+impl InspectLabel for HevcExtraSliceHeaderBits {}
+
 /// ITU-T H.265 Table 6-1 `chroma_format_idc` (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -416,14 +422,22 @@ pub struct HevcConformanceWindow {
 }
 
 /// Parsed ITU-T H.265 §7.3.2.1 Video Parameter Set (`VPS_NUT`, type `32`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "hevc_vps_nalu")]
+#[wire_scope(vps_rbsp)]
+#[wire_transient(vps_reserved_0xffff_16bits, hex)]
 pub struct HevcVps {
+    #[wire(rename = "vps_video_parameter_set_id")]
     pub vps_id: HevcVpsId,
+    #[wire(rename = "vps_base_layer_internal_flag")]
     pub base_layer_internal_flag: bool,
+    #[wire(rename = "vps_base_layer_available_flag")]
     pub base_layer_available_flag: bool,
-    /// Validated 6-bit `vps_max_layers_minus1` (`0..=63`).
+    #[wire(rename = "vps_max_layers_minus1")]
     pub max_layers_minus1: HevcMaxLayersMinus1,
+    #[wire(rename = "vps_max_sub_layers_minus1")]
     pub max_sub_layers_minus1: HevcSubLayerCountMinus1,
+    #[wire(rename = "vps_temporal_id_nesting_flag")]
     pub temporal_id_nesting_flag: bool,
     pub profile_tier_level: HevcProfileTierLevel,
 }
@@ -450,16 +464,28 @@ impl HevcVps {
                 actual: nalu.header.nal_unit_type,
             });
         }
-        let rbsp = nalu.rbsp_payload();
-        let mut br = MsbBitReader::new(&rbsp);
-        let vps_id = HevcVpsId::from_4bits(br.read_u8(4)?);
-        let base_layer_internal_flag = br.read_bit()?;
-        let base_layer_available_flag = br.read_bit()?;
-        let max_layers_minus1 = HevcMaxLayersMinus1::from_6bits(br.read_u8(6)?);
-        let max_sub_layers_minus1 = HevcSubLayerCountMinus1::try_new(br.read_u8(3)?)?;
-        let temporal_id_nesting_flag = br.read_bit()?;
-        let _reserved_ffff = br.read_u16(16)?;
-        let profile_tier_level = HevcProfileTierLevel::parse_rbsp(&mut br, max_sub_layers_minus1)?;
+        let mut br = RbspBitReader::new(&nalu.payload);
+        Self::decode_rbsp(&mut br)
+    }
+
+    pub fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {
+        let f = &Self::F;
+        let vps_id = b.try_map_bits(f.vps_id, 4, |v| {
+            Ok::<_, HevcCodecError>(HevcVpsId::from_4bits(v as u8))
+        })?;
+        let base_layer_internal_flag = b.bit(f.base_layer_internal_flag)?;
+        let base_layer_available_flag = b.bit(f.base_layer_available_flag)?;
+        let max_layers_minus1 = b.try_map_bits(f.max_layers_minus1, 6, |v| {
+            Ok::<_, HevcCodecError>(HevcMaxLayersMinus1::from_6bits(v as u8))
+        })?;
+        let max_sub_layers_minus1 = b.try_map_bits(f.max_sub_layers_minus1, 3, |v| {
+            HevcSubLayerCountMinus1::try_new(v as u8)
+        })?;
+        let temporal_id_nesting_flag = b.bit(f.temporal_id_nesting_flag)?;
+        let _reserved_ffff = b.u16_bits(f.vps_reserved_0xffff_16bits, 16)?;
+        let profile_tier_level = b.scope(f.profile_tier_level, |pb| {
+            HevcProfileTierLevel::decode_rbsp(pb, max_sub_layers_minus1)
+        })?;
         Ok(Self {
             vps_id,
             base_layer_internal_flag,
@@ -499,6 +525,23 @@ impl HevcVps {
             HevcNaluHeader::new(HevcNaluType::VpsNut),
             bw.into_ebsp_bytes(),
         )
+    }
+}
+
+impl WireInspect for HevcVps {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let header = c.scope(HevcNalUnit::F.header, HevcNaluHeader::decode_wire)?;
+        if header.nal_unit_type != HevcNaluType::VpsNut {
+            return Err(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::VpsNut,
+                actual: header.nal_unit_type,
+            });
+        }
+        let rem = c.remaining();
+        c.rbsp_bits(Self::F.vps_rbsp, rem, Self::decode_rbsp)
     }
 }
 
@@ -820,9 +863,13 @@ impl From<HevcSps> for HevcNalUnit {
 }
 
 /// Parsed ITU-T H.265 §7.3.2.3.1 Picture Parameter Set (`PPS_NUT`, type `34`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "hevc_pps_nalu")]
+#[wire_scope(pps_rbsp)]
 pub struct HevcPps {
+    #[wire(rename = "pps_pic_parameter_set_id")]
     pub pps_id: HevcPpsId,
+    #[wire(rename = "pps_seq_parameter_set_id")]
     pub sps_id: HevcSpsId,
     pub dependent_slice_segments_enabled_flag: bool,
     pub output_flag_present_flag: bool,
@@ -837,13 +884,21 @@ impl HevcPps {
                 actual: nalu.header.nal_unit_type,
             });
         }
-        let rbsp = nalu.rbsp_payload();
-        let mut br = MsbBitReader::new(&rbsp);
-        let pps_id = HevcPpsId::try_from_u64(br.read_ue()?)?;
-        let sps_id = HevcSpsId::try_from_u64(br.read_ue()?)?;
-        let dependent_slice_segments_enabled_flag = br.read_bit()?;
-        let output_flag_present_flag = br.read_bit()?;
-        let num_extra_slice_header_bits = HevcExtraSliceHeaderBits::from_3bits(br.read_u8(3)?);
+        let mut br = RbspBitReader::new(&nalu.payload);
+        Self::decode_rbsp(&mut br)
+    }
+
+    pub fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {
+        let f = &Self::F;
+        let pps_id = b.try_map_ue(f.pps_id, HevcPpsId::try_from_u64)?;
+        let sps_id = b.try_map_ue(f.sps_id, HevcSpsId::try_from_u64)?;
+        let dependent_slice_segments_enabled_flag =
+            b.bit(f.dependent_slice_segments_enabled_flag)?;
+        let output_flag_present_flag = b.bit(f.output_flag_present_flag)?;
+        let num_extra_slice_header_bits =
+            b.try_map_bits(f.num_extra_slice_header_bits, 3, |v| {
+                Ok::<_, HevcCodecError>(HevcExtraSliceHeaderBits::from_3bits(v as u8))
+            })?;
         Ok(Self {
             pps_id,
             sps_id,
@@ -890,6 +945,23 @@ impl HevcPps {
             HevcNaluHeader::new(HevcNaluType::PpsNut),
             bw.into_ebsp_bytes(),
         )
+    }
+}
+
+impl WireInspect for HevcPps {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let header = c.scope(HevcNalUnit::F.header, HevcNaluHeader::decode_wire)?;
+        if header.nal_unit_type != HevcNaluType::PpsNut {
+            return Err(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::PpsNut,
+                actual: header.nal_unit_type,
+            });
+        }
+        let rem = c.remaining();
+        c.rbsp_bits(Self::F.pps_rbsp, rem, Self::decode_rbsp)
     }
 }
 

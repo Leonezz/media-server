@@ -1,11 +1,33 @@
 use core::time;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
+use wire_codec::{
+    ByteCursor, ByteReader, FieldSpec, StructSchema, WireDecode, WireDecodeWith, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use crate::errors::{AmfError, AmfResult};
 
 use super::{Value, amf0_marker, amf3};
+
+#[derive(WireSchema)]
+#[wire(name = "amf0_value")]
+#[wire_transient(marker, hex)]
+#[wire_transient(number)]
+#[wire_transient(boolean)]
+#[wire_transient(length)]
+#[wire_transient(string)]
+#[wire_transient(key_length)]
+#[wire_transient(key)]
+#[wire_transient(reference_index)]
+#[wire_transient(ecma_count)]
+#[wire_transient(array_count)]
+#[wire_transient(date_timestamp)]
+#[wire_transient(time_zone)]
+#[wire_transient(class_name)]
+#[wire_scope(entry)]
+#[wire_scope(avmplus)]
+struct Amf0ValueSchema;
 
 /// Object reference table maintained across nested/sequential AMF0 values.
 #[derive(Debug, Default)]
@@ -13,59 +35,67 @@ pub struct Amf0DecodeContext {
     objects: Vec<Value>,
 }
 
-fn read_utf8<B: Buf + Clone>(reader: &mut ByteReader<B>, len: usize) -> AmfResult<String> {
-    let buffer = reader.read_vec(len)?;
-    Ok(String::from_utf8(buffer)?)
+fn read_utf8<C: ByteCursor>(cursor: &mut C, field: FieldSpec, len: usize) -> AmfResult<String> {
+    let buffer = cursor.bytes(field, len)?;
+    Ok(String::from_utf8(buffer.to_vec())?)
 }
 
-fn read_key_value_pairs<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn read_key_value_pairs<C: ByteCursor>(
+    cursor: &mut C,
     ctx: &mut Amf0DecodeContext,
 ) -> AmfResult<Vec<(String, Value)>> {
+    let f = &Amf0ValueSchema::F;
     let mut result: Vec<(String, Value)> = Vec::new();
+    let mut idx = 0u32;
     loop {
-        let len: u16 = reader.read_u16_be()?;
-        let key = read_utf8(reader, len as usize)?;
-        let value = Value::decode_with(reader, &mut *ctx)?;
+        let len: u16 = cursor.u16_be(f.key_length)?;
+        let key = read_utf8(cursor, f.key, len as usize)?;
+        let value =
+            cursor.scope_indexed(f.entry, idx, |c| Value::decode_wire_with(c, &mut *ctx))?;
         if matches!(value, Value::ObjectEnd) {
             break;
         }
         result.push((key, value));
+        idx += 1;
     }
     Ok(result)
 }
 
-fn read_and_record_referenceable<B: Buf + Clone, F>(
-    reader: &mut ByteReader<B>,
+fn read_and_record_referenceable<C: ByteCursor, F>(
+    cursor: &mut C,
     ctx: &mut Amf0DecodeContext,
     f: F,
 ) -> AmfResult<Value>
 where
-    F: FnOnce(&mut ByteReader<B>, &mut Amf0DecodeContext) -> AmfResult<Value>,
+    F: FnOnce(&mut C, &mut Amf0DecodeContext) -> AmfResult<Value>,
 {
     let len = ctx.objects.len();
     ctx.objects.push(Value::Null);
-    let result = f(reader, ctx)?;
+    let result = f(cursor, ctx)?;
     ctx.objects[len] = result.clone();
     Ok(result)
 }
 
-impl WireDecodeWith<&mut Amf0DecodeContext> for Value {
+impl WireInspectWith<&mut Amf0DecodeContext> for Value {
     type Error = AmfError;
+    const SCHEMA: &'static StructSchema = &Amf0ValueSchema::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         ctx: &mut Amf0DecodeContext,
     ) -> Result<Self, Self::Error> {
-        let marker = reader.read_u8()?;
+        let f = &Amf0ValueSchema::F;
+        let marker = cursor.u8(f.marker)?;
         match marker {
-            amf0_marker::NUMBER => Ok(Value::Number(reader.read_f64_be()?)),
-            amf0_marker::BOOLEAN => Ok(Value::Boolean(reader.read_u8()? != 0)),
+            amf0_marker::NUMBER => Ok(Value::Number(f64::from_be_bytes(
+                cursor.array::<8>(f.number)?,
+            ))),
+            amf0_marker::BOOLEAN => Ok(Value::Boolean(cursor.u8(f.boolean)? != 0)),
             amf0_marker::STRING => {
-                let len = reader.read_u16_be()? as usize;
-                read_utf8(reader, len).map(Value::String)
+                let len = cursor.u16_be(f.length)? as usize;
+                read_utf8(cursor, f.string, len).map(Value::String)
             }
-            amf0_marker::OBJECT => read_and_record_referenceable(reader, ctx, |r, c| {
+            amf0_marker::OBJECT => read_and_record_referenceable(cursor, ctx, |r, c| {
                 let entries = read_key_value_pairs(r, c)?;
                 Ok(Value::Object {
                     name: None,
@@ -76,7 +106,7 @@ impl WireDecodeWith<&mut Amf0DecodeContext> for Value {
             amf0_marker::NULL => Ok(Value::Null),
             amf0_marker::UNDEFINED => Ok(Value::Undefined),
             amf0_marker::REFERENCE => {
-                let index = reader.read_u16_be()? as usize;
+                let index = cursor.u16_be(f.reference_index)? as usize;
                 ctx.objects
                     .get(index)
                     .ok_or(AmfError::OutOfRangeReference { index })
@@ -85,27 +115,31 @@ impl WireDecodeWith<&mut Amf0DecodeContext> for Value {
                         _ => Ok(v.clone()),
                     })
             }
-            amf0_marker::ECMA_ARRAY => read_and_record_referenceable(reader, ctx, |r, c| {
-                let _len = r.read_u32_be()? as usize;
+            amf0_marker::ECMA_ARRAY => read_and_record_referenceable(cursor, ctx, |r, c| {
+                let _len = r.u32_be(f.ecma_count)? as usize;
                 let pairs = read_key_value_pairs(r, c)?;
                 Ok(Value::ECMAArray(pairs))
             }),
             amf0_marker::OBJECT_END => Ok(Value::ObjectEnd),
-            amf0_marker::STRICT_ARRAY => read_and_record_referenceable(reader, ctx, |r, c| {
-                let len = r.read_u32_be()? as usize;
+            amf0_marker::STRICT_ARRAY => read_and_record_referenceable(cursor, ctx, |r, c| {
+                let len = r.u32_be(f.array_count)? as usize;
                 let values = (0..len)
-                    .map(|_| Value::decode_with(r, &mut *c))
+                    .map(|idx| {
+                        r.scope_indexed(f.entry, idx as u32, |c2| {
+                            Value::decode_wire_with(c2, &mut *c)
+                        })
+                    })
                     .collect::<AmfResult<_>>()?;
                 Ok(Value::StrictArray(values))
             }),
             amf0_marker::DATE => {
-                let timestamp = reader.read_f64_be()?;
+                let timestamp = f64::from_be_bytes(cursor.array::<8>(f.date_timestamp)?);
                 if !(timestamp.is_finite() && timestamp.is_sign_positive()) {
                     return Err(AmfError::InvalidDate {
                         milliseconds: timestamp,
                     });
                 }
-                let time_zone = reader.read_i16_be()?;
+                let time_zone = cursor.i16_be(f.time_zone)?;
                 if time_zone != 0x0000 {
                     return Err(AmfError::UnexpectedTimeZone { offset: time_zone });
                 }
@@ -115,28 +149,51 @@ impl WireDecodeWith<&mut Amf0DecodeContext> for Value {
                 })
             }
             amf0_marker::LONG_STRING => {
-                let len = reader.read_u32_be()? as usize;
-                read_utf8(reader, len).map(Value::String)
+                let len = cursor.u32_be(f.length)? as usize;
+                read_utf8(cursor, f.string, len).map(Value::String)
             }
             amf0_marker::UNSUPPORTED | amf0_marker::RECORDSET => {
                 Err(AmfError::Unsupported { marker })
             }
             amf0_marker::XML_DOCUMENT => {
-                let len = reader.read_u32_be()? as usize;
-                read_utf8(reader, len).map(Value::XMLDocument)
+                let len = cursor.u32_be(f.length)? as usize;
+                read_utf8(cursor, f.string, len).map(Value::XMLDocument)
             }
-            amf0_marker::TYPED_OBJECT => read_and_record_referenceable(reader, ctx, |r, c| {
-                let name_len = r.read_u16_be()? as usize;
-                let name = read_utf8(r, name_len)?;
+            amf0_marker::TYPED_OBJECT => read_and_record_referenceable(cursor, ctx, |r, c| {
+                let name_len = r.u16_be(f.length)? as usize;
+                let name = read_utf8(r, f.class_name, name_len)?;
                 let entries = read_key_value_pairs(r, c)?;
                 Ok(Value::Object {
                     name: Some(name),
                     entries,
                 })
             }),
-            amf0_marker::AVMPLUS_OBJECT => Ok(Value::AVMPlus(amf3::Value::decode(reader)?)),
+            amf0_marker::AVMPLUS_OBJECT => Ok(Value::AVMPlus(
+                cursor.scope(f.avmplus, amf3::Value::decode_wire)?,
+            )),
             _ => Err(AmfError::Unknown { marker }),
         }
+    }
+}
+
+impl WireDecodeWith<&mut Amf0DecodeContext> for Value {
+    type Error = AmfError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        ctx: &mut Amf0DecodeContext,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspect for Value {
+    type Error = AmfError;
+    const SCHEMA: &'static StructSchema = &Amf0ValueSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let mut ctx = Amf0DecodeContext::default();
+        Self::decode_wire_with(cursor, &mut ctx)
     }
 }
 
@@ -144,8 +201,7 @@ impl WireDecode for Value {
     type Error = AmfError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let mut ctx = Amf0DecodeContext::default();
-        Self::decode_with(reader, &mut ctx)
+        Self::decode_wire(reader)
     }
 }
 

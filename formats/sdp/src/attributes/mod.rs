@@ -7,17 +7,23 @@ pub mod rtpmap;
 use std::{fmt, str::FromStr};
 
 use conf_type::ConferenceType;
+use extension::SdpExtensionInspector;
 use fmtp::FormatParameters;
 use media_direction::MediaDirection;
 use orient::Orient;
 use rtpmap::RtpMap;
+use wire_codec::{TextCursor, TextInspect, WireSchema};
 
 use crate::{CRLF, errors::SDPError};
 
 /// 5.13. Attributes ("a=")
 /// a=<attribute-name>
 /// a=<attribute-name>:<attribute-value>
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdp_attribute")]
+#[wire_scope(rtpmap)]
+#[wire_scope(fmtp)]
+#[wire_transient(attr_value)]
 pub struct SDPTrivialAttribute {
     pub name: String,
     pub value: Option<String>,
@@ -82,47 +88,114 @@ impl SDPAttribute {
     }
 }
 
-impl FromStr for SDPAttribute {
-    type Err = SDPError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (k, v) = s.split_once(':').unwrap_or((s, ""));
+impl SDPAttribute {
+    pub(crate) fn decode_text_with<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        ext: &dyn SdpExtensionInspector,
+        lookup_codec: &dyn Fn(u8) -> Option<String>,
+    ) -> Result<Self, SDPError> {
+        let f = &SDPTrivialAttribute::F;
+        let s = c.remaining_str();
+        let (k, has_colon, v) = match s.split_once(':') {
+            Some((k, v)) => (k, true, v),
+            None => (s, false, ""),
+        };
+        let _ = c.record_str(f.name, k);
         match k {
             #[allow(deprecated)]
-            "cat" => Ok(Self::Cat(v.to_owned())),
+            "cat" => Ok(Self::Cat(c.record_str(f.attr_value, v).to_owned())),
             #[allow(deprecated)]
-            "keywds" => Ok(Self::Keywds(v.to_owned())),
-            "tool" => Ok(Self::Tool(v.to_owned())),
-            "ptime" => Ok(Self::PTime(v.parse().map_err(|err| {
-                SDPError::InvalidAttributeLine(format!("parse ptime failed: {}, {}", v, err))
-            })?)),
-            "maxptime" => Ok(Self::MaxPTime(v.parse().map_err(|err| {
-                SDPError::InvalidAttributeLine(format!("parse maxptime failed: {}, {}", v, err))
-            })?)),
-            "rtpmap" => Ok(Self::RtpMap(v.parse()?)),
+            "keywds" => Ok(Self::Keywds(c.record_str(f.attr_value, v).to_owned())),
+            "tool" => Ok(Self::Tool(c.record_str(f.attr_value, v).to_owned())),
+            "ptime" => Ok(Self::PTime(c.parse_float_str::<f64, _, _>(
+                f.attr_value,
+                v,
+                |err| SDPError::InvalidAttributeLine(format!("parse ptime failed: {}, {}", v, err)),
+            )?)),
+            "maxptime" => Ok(Self::MaxPTime(c.parse_float_str::<f64, _, _>(
+                f.attr_value,
+                v,
+                |err| {
+                    SDPError::InvalidAttributeLine(format!("parse maxptime failed: {}, {}", v, err))
+                },
+            )?)),
+            "rtpmap" => Ok(Self::RtpMap(c.scope_str(
+                f.rtpmap,
+                v,
+                RtpMap::decode_text,
+            )?)),
             "recvonly" | "sendrecv" | "sendonly" | "inactive" => {
                 Ok(Self::MediaDirection(k.parse().unwrap()))
             }
-            "orient" => Ok(Self::Orient(v.parse()?)),
-            "type" => Ok(Self::Type(v.parse()?)),
-            "charset" => Ok(Self::Charset(v.to_owned())),
-            "sdplang" => Ok(Self::SDPLang(v.to_owned())),
-            "lang" => Ok(Self::Lang(v.to_owned())),
-            "framerate" => Ok(Self::Framerate(v.parse().map_err(|err| {
-                SDPError::InvalidAttributeLine(format!("parse framerate failed: {}, {}", v, err))
-            })?)),
-            "quality" => Ok(Self::Quality(v.parse().map_err(|err| {
-                SDPError::InvalidAttributeLine(format!("parse quality failed: {}, {}", v, err))
-            })?)),
-            "fmtp" => Ok(Self::Fmtp(v.parse()?)),
-            _ => Ok(Self::Trivial(SDPTrivialAttribute {
-                name: k.to_owned(),
-                value: if v.is_empty() {
-                    None
-                } else {
-                    Some(v.to_owned())
+            "orient" => Ok(Self::Orient(c.parse_from_str(f.attr_value, v, |e| e)?)),
+            "type" => Ok(Self::Type(c.parse_from_str(f.attr_value, v, |e| e)?)),
+            "charset" => Ok(Self::Charset(c.record_str(f.attr_value, v).to_owned())),
+            "sdplang" => Ok(Self::SDPLang(c.record_str(f.attr_value, v).to_owned())),
+            "lang" => Ok(Self::Lang(c.record_str(f.attr_value, v).to_owned())),
+            "framerate" => Ok(Self::Framerate(c.parse_float_str::<f64, _, _>(
+                f.attr_value,
+                v,
+                |err| {
+                    SDPError::InvalidAttributeLine(format!(
+                        "parse framerate failed: {}, {}",
+                        v, err
+                    ))
                 },
-            })),
+            )?)),
+            "quality" => Ok(Self::Quality(c.parse_uint_str::<u64, _, _>(
+                f.attr_value,
+                v,
+                |err| {
+                    SDPError::InvalidAttributeLine(format!("parse quality failed: {}, {}", v, err))
+                },
+            )?)),
+            "fmtp" => {
+                let fp = c.scope_str(f.fmtp, v, |fc| {
+                    let fp_f = &FormatParameters::F;
+                    let (first, second) = fc.remaining_str().split_once(' ').ok_or_else(|| {
+                        SDPError::InvalidAttributeLine(format!("invalid fmtp: {}", v))
+                    })?;
+                    let fmt = fc.parse_uint_str::<u8, _, _>(fp_f.fmt, first, |err| {
+                        SDPError::InvalidAttributeLine(format!(
+                            "parse fmtp fmt failed: {}, {}",
+                            first, err
+                        ))
+                    })?;
+                    let params = fc.record_str(fp_f.params, second).to_owned();
+                    let codec_name = lookup_codec(fmt);
+                    fc.inspect_with_tracer(|tc| {
+                        ext.inspect_fmtp_params(fmt, codec_name.as_deref(), second, tc);
+                    });
+                    Ok::<_, SDPError>(FormatParameters { fmt, params })
+                })?;
+                Ok(Self::Fmtp(fp))
+            }
+            _ => {
+                let opt_val = if has_colon && !v.is_empty() {
+                    let _ = c.record_str(f.value, v);
+                    Some(v)
+                } else {
+                    None
+                };
+                c.inspect_with_tracer(|tc| {
+                    ext.inspect_extension_attr(k, opt_val, tc);
+                });
+                Ok(Self::Trivial(SDPTrivialAttribute {
+                    name: k.to_owned(),
+                    value: opt_val.map(str::to_owned),
+                }))
+            }
         }
+    }
+}
+
+impl FromStr for SDPAttribute {
+    type Err = SDPError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut reader = wire_codec::PlainTextReader::new(s);
+        Self::decode_text_with(&mut reader, &extension::NoopSdpExtensionInspector, &|_| {
+            None
+        })
     }
 }
 

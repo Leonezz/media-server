@@ -1,11 +1,15 @@
 //! AV1 Bitstream Specification v1.0.0 §5.5.1 `sequence_header_obu()`, §5.5.2 `color_config()`,
 //! and §5.9.2 Temporal Unit keyframe inspection.
 
-use std::num::{NonZeroU8, NonZeroU32};
+use std::{
+    borrow::Cow,
+    num::{NonZeroU8, NonZeroU32},
+};
 
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    BitRead, BitWrite, InspectLabel, MsbBitReader, MsbBitWriter,
+    BitCursor, BitWrite, ByteCursor, InspectLabel, MsbBitReader, MsbBitWriter, StructSchema,
+    SyntaxValue, WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -309,7 +313,10 @@ impl From<Av1ChromaSamplePosition> for u8 {
 }
 
 /// Parsed AV1 §5.5.2 `color_config()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "color_config")]
+#[wire_transient(high_bitdepth)]
+#[wire_transient(twelve_bit)]
 pub struct Av1ColorConfig {
     pub bit_depth: Av1BitDepth,
     pub mono_chrome: bool,
@@ -343,7 +350,52 @@ impl Default for Av1ColorConfig {
 }
 
 /// Parsed AV1 §5.5.1 `sequence_header_obu()`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "sequence_header_obu")]
+#[wire_scope(seq_bits)]
+#[wire_scope(operating_point)]
+#[wire_transient(timing_info_present_flag)]
+#[wire_transient(num_units_in_display_tick)]
+#[wire_transient(time_scale)]
+#[wire_transient(equal_picture_interval)]
+#[wire_transient(num_ticks_per_picture_minus_1)]
+#[wire_transient(decoder_model_info_present_flag)]
+#[wire_transient(buffer_delay_length_minus_1)]
+#[wire_transient(num_units_in_decoding_tick)]
+#[wire_transient(buffer_removal_time_length_minus_1)]
+#[wire_transient(frame_presentation_time_length_minus_1)]
+#[wire_transient(initial_display_delay_present_flag)]
+#[wire_transient(operating_points_cnt_minus_1)]
+#[wire_transient(operating_point_idc)]
+#[wire_transient(decoder_model_present_for_this_op)]
+#[wire_transient(decoder_buffer_delay)]
+#[wire_transient(encoder_buffer_delay)]
+#[wire_transient(low_delay_mode_flag)]
+#[wire_transient(initial_display_delay_present_for_this_op)]
+#[wire_transient(frame_width_bits_minus_1)]
+#[wire_transient(frame_height_bits_minus_1)]
+#[wire_transient(frame_id_numbers_present_flag)]
+#[wire_transient(delta_frame_id_length_minus_2)]
+#[wire_transient(additional_frame_id_length_minus_1)]
+#[wire_transient(use_128x128_superblock)]
+#[wire_transient(enable_filter_intra)]
+#[wire_transient(enable_intra_edge_filter)]
+#[wire_transient(enable_interintra_compound)]
+#[wire_transient(enable_masked_compound)]
+#[wire_transient(enable_warped_motion)]
+#[wire_transient(enable_dual_filter)]
+#[wire_transient(enable_order_hint)]
+#[wire_transient(enable_jnt_comp)]
+#[wire_transient(enable_ref_frame_mvs)]
+#[wire_transient(seq_choose_screen_content_tools)]
+#[wire_transient(seq_force_screen_content_tools)]
+#[wire_transient(seq_choose_integer_mv)]
+#[wire_transient(seq_force_integer_mv)]
+#[wire_transient(order_hint_bits_minus_1)]
+#[wire_transient(enable_superres)]
+#[wire_transient(enable_cdef)]
+#[wire_transient(enable_restoration)]
+#[wire_computed(resolution, doc = "Maximum coded frame resolution")]
 pub struct Av1SequenceHeader {
     pub seq_profile: Av1Profile,
     pub still_picture: bool,
@@ -351,7 +403,9 @@ pub struct Av1SequenceHeader {
     pub seq_level_idx_0: Av1Level,
     pub seq_tier_0: Av1Tier,
     pub initial_display_delay_minus_1_0: Option<Av1InitialDisplayDelay>,
+    #[wire(rename = "max_frame_width_minus_1", unit = "px")]
     pub max_frame_width: NonZeroU32,
+    #[wire(rename = "max_frame_height_minus_1", unit = "px")]
     pub max_frame_height: NonZeroU32,
     pub color_config: Av1ColorConfig,
     pub film_grain_params_present: bool,
@@ -370,60 +424,97 @@ impl Av1SequenceHeader {
 
     pub fn parse_payload(payload: &[u8]) -> Av1CodecResult<Self> {
         let mut br = MsbBitReader::new(payload);
-        let seq_profile = Av1Profile::try_from_u8(br.read_u8(3)?)?;
-        let still_picture = br.read_bit()?;
-        let reduced_still_picture_header = br.read_bit()?;
-        if !still_picture && reduced_still_picture_header {
-            return Err(Av1CodecError::InvalidSequenceHeader {
-                context: "reduced_still_picture_header",
-                reason: "reduced_still_picture_header=1 requires still_picture=1".to_owned(),
-            });
-        }
+        Self::decode_bits(&mut br)
+    }
+
+    pub fn decode_bits<C: BitCursor>(b: &mut C) -> Av1CodecResult<Self> {
+        let f = &Self::F;
+        let seq_profile = b.try_map_bits(f.seq_profile, 3, |v| Av1Profile::try_from_u8(v as u8))?;
+        let still_picture = b.bit(f.still_picture)?;
+        let reduced_still_picture_header =
+            b.try_map_bit(f.reduced_still_picture_header, |reduced| {
+                if !still_picture && reduced {
+                    return Err(Av1CodecError::InvalidSequenceHeader {
+                        context: "reduced_still_picture_header",
+                        reason: "reduced_still_picture_header=1 requires still_picture=1"
+                            .to_owned(),
+                    });
+                }
+                Ok(reduced)
+            })?;
 
         let mut seq_level_idx_0 = Av1Level::LEVEL_4_0;
         let mut seq_tier_0 = Av1Tier::Main;
         let mut initial_display_delay_minus_1_0 = None;
 
         if reduced_still_picture_header {
-            seq_level_idx_0 = Av1Level::from_5bits(br.read_u8(5)?);
+            seq_level_idx_0 = b.try_map_bits(f.seq_level_idx_0, 5, |v| {
+                Ok::<_, Av1CodecError>(Av1Level::from_5bits(v as u8))
+            })?;
         } else {
-            let timing_info_present_flag = br.read_bit()?;
+            let timing_info_present_flag = b.bit(f.timing_info_present_flag)?;
             let mut decoder_model_info_present_flag = false;
             let mut buffer_delay_length = 0u32;
             if timing_info_present_flag {
-                let _num_units_in_display_tick = br.read_u32(32)?;
-                let _time_scale = br.read_u32(32)?;
-                if br.read_bit()? {
-                    let _num_ticks_per_picture_minus_1 = br.read_uvlc()?;
+                let _num_units_in_display_tick = b.u32_bits(f.num_units_in_display_tick, 32)?;
+                let _time_scale = b.u32_bits(f.time_scale, 32)?;
+                if b.bit(f.equal_picture_interval)? {
+                    let _num_ticks_per_picture_minus_1 = b.uvlc(f.num_ticks_per_picture_minus_1)?;
                 }
-                decoder_model_info_present_flag = br.read_bit()?;
+                decoder_model_info_present_flag = b.bit(f.decoder_model_info_present_flag)?;
                 if decoder_model_info_present_flag {
-                    buffer_delay_length = u32::from(br.read_u8(5)?) + 1;
-                    let _num_units_in_decoding_tick = br.read_u32(32)?;
-                    let _buffer_removal_time_length_minus_1 = br.read_u8(5)?;
-                    let _frame_presentation_time_length_minus_1 = br.read_u8(5)?;
+                    buffer_delay_length =
+                        u32::from(b.u8_bits(f.buffer_delay_length_minus_1, 5)?) + 1;
+                    let _num_units_in_decoding_tick =
+                        b.u32_bits(f.num_units_in_decoding_tick, 32)?;
+                    let _buffer_removal_time_length_minus_1 =
+                        b.u8_bits(f.buffer_removal_time_length_minus_1, 5)?;
+                    let _frame_presentation_time_length_minus_1 =
+                        b.u8_bits(f.frame_presentation_time_length_minus_1, 5)?;
                 }
             }
 
-            let initial_display_delay_present_flag = br.read_bit()?;
-            let operating_points_cnt_minus_1 = br.read_u8(5)?;
+            let initial_display_delay_present_flag = b.bit(f.initial_display_delay_present_flag)?;
+            let operating_points_cnt_minus_1 = b.u8_bits(f.operating_points_cnt_minus_1, 5)?;
             for i in 0..=operating_points_cnt_minus_1 {
-                let _operating_point_idc = br.read_u16(12)?;
-                let level_idx = Av1Level::from_5bits(br.read_u8(5)?);
-                let tier = if level_idx.get() > 7 {
-                    Av1Tier::from_bool(br.read_bit()?)
-                } else {
-                    Av1Tier::Main
-                };
-                if decoder_model_info_present_flag && br.read_bit()? {
-                    let _decoder_buffer_delay = br.read_bits(buffer_delay_length)?;
-                    let _encoder_buffer_delay = br.read_bits(buffer_delay_length)?;
-                    let _low_delay_mode_flag = br.read_bit()?;
-                }
-                let mut op_delay = None;
-                if initial_display_delay_present_flag && br.read_bit()? {
-                    op_delay = Some(Av1InitialDisplayDelay::from_4bits_minus_1(br.read_u8(4)?));
-                }
+                let (level_idx, tier, op_delay) =
+                    b.scope_indexed(f.operating_point, u32::from(i), |ob| -> Av1CodecResult<_> {
+                        let _operating_point_idc = ob.u16_bits(f.operating_point_idc, 12)?;
+                        let level_idx = ob.try_map_bits(f.seq_level_idx_0, 5, |v| {
+                            Ok::<_, Av1CodecError>(Av1Level::from_5bits(v as u8))
+                        })?;
+                        let tier = if level_idx.get() > 7 {
+                            ob.try_map_bit(f.seq_tier_0, |high| {
+                                Ok::<_, Av1CodecError>(Av1Tier::from_bool(high))
+                            })?
+                        } else {
+                            Av1Tier::Main
+                        };
+                        if decoder_model_info_present_flag
+                            && ob.bit(f.decoder_model_present_for_this_op)?
+                        {
+                            let _decoder_buffer_delay =
+                                ob.bits(f.decoder_buffer_delay, buffer_delay_length)?;
+                            let _encoder_buffer_delay =
+                                ob.bits(f.encoder_buffer_delay, buffer_delay_length)?;
+                            let _low_delay_mode_flag = ob.bit(f.low_delay_mode_flag)?;
+                        }
+                        let mut op_delay = None;
+                        if initial_display_delay_present_flag
+                            && ob.bit(f.initial_display_delay_present_for_this_op)?
+                        {
+                            op_delay = Some(ob.try_map_bits(
+                                f.initial_display_delay_minus_1_0,
+                                4,
+                                |v| {
+                                    Ok::<_, Av1CodecError>(
+                                        Av1InitialDisplayDelay::from_4bits_minus_1(v as u8),
+                                    )
+                                },
+                            )?);
+                        }
+                        Ok((level_idx, tier, op_delay))
+                    })?;
                 if i == 0 {
                     seq_level_idx_0 = level_idx;
                     seq_tier_0 = tier;
@@ -432,55 +523,67 @@ impl Av1SequenceHeader {
             }
         }
 
-        let frame_width_bits = u32::from(br.read_u8(4)?) + 1;
-        let frame_height_bits = u32::from(br.read_u8(4)?) + 1;
-        let max_frame_width =
-            NonZeroU32::new(br.read_u32(frame_width_bits)?.saturating_add(1)).unwrap();
-        let max_frame_height =
-            NonZeroU32::new(br.read_u32(frame_height_bits)?.saturating_add(1)).unwrap();
+        let frame_width_bits = u32::from(b.u8_bits(f.frame_width_bits_minus_1, 4)?) + 1;
+        let frame_height_bits = u32::from(b.u8_bits(f.frame_height_bits_minus_1, 4)?) + 1;
+        let max_frame_width = b.try_map_bits(f.max_frame_width, frame_width_bits, |v| {
+            Ok::<_, Av1CodecError>(NonZeroU32::new((v as u32).saturating_add(1)).unwrap())
+        })?;
+        let max_frame_height = b.try_map_bits(f.max_frame_height, frame_height_bits, |v| {
+            Ok::<_, Av1CodecError>(NonZeroU32::new((v as u32).saturating_add(1)).unwrap())
+        })?;
 
-        if !reduced_still_picture_header && br.read_bit()? {
-            let _delta_frame_id_length_minus_2 = br.read_u8(4)?;
-            let _additional_frame_id_length_minus_1 = br.read_u8(3)?;
+        if !reduced_still_picture_header && b.bit(f.frame_id_numbers_present_flag)? {
+            let _delta_frame_id_length_minus_2 = b.u8_bits(f.delta_frame_id_length_minus_2, 4)?;
+            let _additional_frame_id_length_minus_1 =
+                b.u8_bits(f.additional_frame_id_length_minus_1, 3)?;
         }
 
-        let _use_128x128_superblock = br.read_bit()?;
-        let _enable_filter_intra = br.read_bit()?;
-        let _enable_intra_edge_filter = br.read_bit()?;
+        let _use_128x128_superblock = b.bit(f.use_128x128_superblock)?;
+        let _enable_filter_intra = b.bit(f.enable_filter_intra)?;
+        let _enable_intra_edge_filter = b.bit(f.enable_intra_edge_filter)?;
 
         if !reduced_still_picture_header {
-            let _enable_interintra_compound = br.read_bit()?;
-            let _enable_masked_compound = br.read_bit()?;
-            let _enable_warped_motion = br.read_bit()?;
-            let _enable_dual_filter = br.read_bit()?;
-            let enable_order_hint = br.read_bit()?;
+            let _enable_interintra_compound = b.bit(f.enable_interintra_compound)?;
+            let _enable_masked_compound = b.bit(f.enable_masked_compound)?;
+            let _enable_warped_motion = b.bit(f.enable_warped_motion)?;
+            let _enable_dual_filter = b.bit(f.enable_dual_filter)?;
+            let enable_order_hint = b.bit(f.enable_order_hint)?;
             if enable_order_hint {
-                let _enable_jnt_comp = br.read_bit()?;
-                let _enable_ref_frame_mvs = br.read_bit()?;
+                let _enable_jnt_comp = b.bit(f.enable_jnt_comp)?;
+                let _enable_ref_frame_mvs = b.bit(f.enable_ref_frame_mvs)?;
             }
-            let seq_choose_screen_content_tools = br.read_bit()?;
+            let seq_choose_screen_content_tools = b.bit(f.seq_choose_screen_content_tools)?;
             let seq_force_screen_content_tools = if seq_choose_screen_content_tools {
                 2u8
             } else {
-                u8::from(br.read_bit()?)
+                u8::from(b.bit(f.seq_force_screen_content_tools)?)
             };
             if seq_force_screen_content_tools > 0 {
-                let seq_choose_integer_mv = br.read_bit()?;
+                let seq_choose_integer_mv = b.bit(f.seq_choose_integer_mv)?;
                 if !seq_choose_integer_mv {
-                    let _seq_force_integer_mv = br.read_bit()?;
+                    let _seq_force_integer_mv = b.bit(f.seq_force_integer_mv)?;
                 }
             }
             if enable_order_hint {
-                let _order_hint_bits_minus_1 = br.read_u8(3)?;
+                let _order_hint_bits_minus_1 = b.u8_bits(f.order_hint_bits_minus_1, 3)?;
             }
         }
 
-        let _enable_superres = br.read_bit()?;
-        let _enable_cdef = br.read_bit()?;
-        let _enable_restoration = br.read_bit()?;
+        let _enable_superres = b.bit(f.enable_superres)?;
+        let _enable_cdef = b.bit(f.enable_cdef)?;
+        let _enable_restoration = b.bit(f.enable_restoration)?;
 
-        let color_config = Self::parse_color_config(&mut br, seq_profile)?;
-        let film_grain_params_present = br.read_bit()?;
+        let color_config = b.scope(f.color_config, |cb| {
+            Self::parse_color_config_cursor(cb, seq_profile)
+        })?;
+        let film_grain_params_present = b.bit(f.film_grain_params_present)?;
+
+        b.computed(f.resolution, || {
+            (
+                SyntaxValue::Text(Cow::Owned(format!("{max_frame_width}x{max_frame_height}"))),
+                None,
+            )
+        });
 
         Ok(Self {
             seq_profile,
@@ -496,13 +599,14 @@ impl Av1SequenceHeader {
         })
     }
 
-    fn parse_color_config(
-        br: &mut MsbBitReader<'_>,
+    fn parse_color_config_cursor<C: BitCursor>(
+        b: &mut C,
         seq_profile: Av1Profile,
     ) -> Av1CodecResult<Av1ColorConfig> {
-        let high_bitdepth = br.read_bit()?;
+        let cf = &Av1ColorConfig::F;
+        let high_bitdepth = b.bit(cf.high_bitdepth)?;
         let bit_depth = if seq_profile == Av1Profile::Professional && high_bitdepth {
-            if br.read_bit()? {
+            if b.bit(cf.twelve_bit)? {
                 Av1BitDepth::Bit12
             } else {
                 Av1BitDepth::Bit10
@@ -516,16 +620,22 @@ impl Av1SequenceHeader {
         let mono_chrome = if seq_profile == Av1Profile::High {
             false
         } else {
-            br.read_bit()?
+            b.bit(cf.mono_chrome)?
         };
 
-        let color_description_present = br.read_bit()?;
+        let color_description_present = b.bit(cf.color_description_present)?;
         let (color_primaries, transfer_characteristics, matrix_coefficients) =
             if color_description_present {
                 (
-                    CicpColorPrimaries::try_from_u8(br.read_u8(8)?)?,
-                    CicpTransferCharacteristics::try_from_u8(br.read_u8(8)?)?,
-                    CicpMatrixCoefficients::try_from_u8(br.read_u8(8)?)?,
+                    b.try_map_bits(cf.color_primaries, 8, |v| {
+                        Ok::<_, Av1CodecError>(CicpColorPrimaries::try_from_u8(v as u8)?)
+                    })?,
+                    b.try_map_bits(cf.transfer_characteristics, 8, |v| {
+                        Ok::<_, Av1CodecError>(CicpTransferCharacteristics::try_from_u8(v as u8)?)
+                    })?,
+                    b.try_map_bits(cf.matrix_coefficients, 8, |v| {
+                        Ok::<_, Av1CodecError>(CicpMatrixCoefficients::try_from_u8(v as u8)?)
+                    })?,
                 )
             } else {
                 (
@@ -536,7 +646,7 @@ impl Av1SequenceHeader {
             };
 
         if mono_chrome {
-            let color_range = br.read_bit()?;
+            let color_range = b.bit(cf.color_range)?;
             return Ok(Av1ColorConfig {
                 bit_depth,
                 mono_chrome: true,
@@ -559,14 +669,14 @@ impl Av1SequenceHeader {
         {
             (true, false, false, Av1ChromaSamplePosition::Unknown)
         } else {
-            let cr = br.read_bit()?;
+            let cr = b.bit(cf.color_range)?;
             let (sx, sy) = match seq_profile {
                 Av1Profile::Main => (true, true),
                 Av1Profile::High => (false, false),
                 Av1Profile::Professional => {
                     if bit_depth == Av1BitDepth::Bit12 {
-                        let sx = br.read_bit()?;
-                        let sy = if sx { br.read_bit()? } else { false };
+                        let sx = b.bit(cf.subsampling_x)?;
+                        let sy = if sx { b.bit(cf.subsampling_y)? } else { false };
                         (sx, sy)
                     } else {
                         (true, false)
@@ -574,14 +684,16 @@ impl Av1SequenceHeader {
                 }
             };
             let csp = if sx && sy {
-                Av1ChromaSamplePosition::from_2bits(br.read_u8(2)?)
+                b.try_map_bits(cf.chroma_sample_position, 2, |v| {
+                    Ok::<_, Av1CodecError>(Av1ChromaSamplePosition::from_2bits(v as u8))
+                })?
             } else {
                 Av1ChromaSamplePosition::Unknown
             };
             (cr, sx, sy, csp)
         };
 
-        let separate_uv_delta_q = br.read_bit()?;
+        let separate_uv_delta_q = b.bit(cf.separate_uv_delta_q)?;
 
         Ok(Av1ColorConfig {
             bit_depth,
@@ -598,6 +710,24 @@ impl Av1SequenceHeader {
         })
     }
 
+    /// Inspect a raw `OBU_SEQUENCE_HEADER` payload (without `obu_header()`/`obu_size`).
+    #[inline]
+    pub fn inspect_payload(payload: &[u8]) -> wire_codec::InspectReport<Self, Av1CodecError> {
+        Self::inspect_slice(payload)
+    }
+}
+
+impl WireInspect for Av1SequenceHeader {
+    type Error = Av1CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let rem = c.remaining();
+        c.msb_bits(Self::F.seq_bits, rem, Self::decode_bits)
+    }
+}
+
+impl Av1SequenceHeader {
     /// Encode a minimal conformant `OBU_SEQUENCE_HEADER` matching this configuration.
     pub fn to_obu(&self) -> Av1CodecResult<Av1Obu> {
         if !self.still_picture && self.reduced_still_picture_header {

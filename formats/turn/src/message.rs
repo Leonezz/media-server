@@ -8,7 +8,10 @@ use tokio_util::{
     bytes::{Buf, Bytes, BytesMut},
     codec::{Decoder, Encoder},
 };
-use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
+    WireFrame, WireInspect, WireSchema,
+};
 
 use crate::{
     channel_data::{
@@ -17,6 +20,12 @@ use crate::{
     },
     errors::{TurnMessageError, TurnMessageResult},
 };
+
+#[derive(WireSchema)]
+#[wire(name = "turn_message")]
+#[wire_transient(stun)]
+#[wire_transient(channel_data)]
+struct TurnMessageSchema;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -57,20 +66,36 @@ impl Message {
     }
 }
 
+impl WireInspect for Message {
+    type Error = TurnMessageError;
+    const SCHEMA: &'static StructSchema = &TurnMessageSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let mut first = [0u8; 1];
+        if c.peek_up_to(&mut first) == 0 {
+            return Err(TurnMessageError::Wire(
+                wire_codec::WireCodecError::eof_bytes(1, 0),
+            ));
+        }
+        let f = &TurnMessageSchema::F;
+        match first[0] {
+            0..=3 => Ok(Self::Stun(c.scope(f.stun, |sc| {
+                stun_formats::message::Message::decode_wire(sc).map_err(TurnMessageError::from)
+            })?)),
+            TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX => Ok(
+                Self::ChannelData(c.scope(f.channel_data, ChannelData::decode_wire)?),
+            ),
+            other => Err(TurnMessageError::UnknownFirstByte(other)),
+        }
+    }
+}
+
 impl WireDecode for Message {
     type Error = TurnMessageError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let first_byte = reader.peek_u8()?;
-        match first_byte {
-            0..=3 => Ok(Self::Stun(
-                <stun_formats::message::Message as WireDecode>::decode(reader)?,
-            )),
-            TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX => Ok(
-                Self::ChannelData(<ChannelData as WireDecode>::decode(reader)?),
-            ),
-            _ => Err(TurnMessageError::UnknownFirstByte(first_byte)),
-        }
+        Self::decode_wire(reader)
     }
 }
 

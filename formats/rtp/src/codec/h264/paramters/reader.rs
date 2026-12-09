@@ -11,7 +11,7 @@ use codec_h264::{
 };
 use itertools::Itertools;
 use std::str::FromStr;
-use wire_codec::WireDecode;
+use wire_codec::{StructSchema, TextCursor, TextInspect, WireDecode, WireSchema};
 
 fn parse_profile_level_id(value: &str) -> Result<[u8; 3], H264SDPError> {
     if value.len() != 6 {
@@ -45,11 +45,26 @@ fn parse_max_recv_level(value: &str) -> Result<[u8; 2], H264SDPError> {
     Ok(result)
 }
 
-impl FromStr for RtpH264Fmtp {
-    type Err = H264SDPError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_fmtp")]
+#[wire_transient(profile_level_id)]
+#[wire_transient(max_recv_level)]
+#[wire_transient(packetization_mode)]
+#[wire_transient(sprop_deint_buf_req)]
+#[wire_transient(sprop_interleaving_depth)]
+#[wire_transient(sprop_max_don_diff)]
+#[wire_transient(sprop_parameter_sets)]
+#[wire_transient(sprop_level_parameter_sets)]
+struct RtpH264FmtpSchema;
+
+impl TextInspect for RtpH264Fmtp {
+    type Error = H264SDPError;
+    const SCHEMA: &'static StructSchema = &RtpH264FmtpSchema::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &RtpH264FmtpSchema::F;
         let mut result = Self::default();
-        for item in s.split(";") {
+        for item in cursor.remaining_str().split(";") {
             let (key, value) = item
                 .trim()
                 .split_once("=")
@@ -59,32 +74,45 @@ impl FromStr for RtpH264Fmtp {
                 )))?;
             match key {
                 "profile-level-id" => {
-                    result.profile_level_id = Some(parse_profile_level_id(value)?.into())
+                    result.profile_level_id = Some(
+                        cursor
+                            .try_map_str(f.profile_level_id, value, parse_profile_level_id)?
+                            .into(),
+                    );
                 }
-                "max-recv-level" => result.max_recv_level = Some(parse_max_recv_level(value)?),
+                "max-recv-level" => {
+                    result.max_recv_level =
+                        Some(cursor.try_map_str(f.max_recv_level, value, parse_max_recv_level)?);
+                }
                 "packetization-mode" => {
-                    if value != "0" && value != "1" && value != "2" {
-                        return Err(H264SDPError::InvalidPacketizationMode(format!(
-                            "invalid packetization mode: {}",
-                            value
-                        )));
-                    }
-                    result.packetization_mode = Some(value.parse().unwrap());
+                    result.packetization_mode =
+                        Some(cursor.try_map_str(f.packetization_mode, value, |v| {
+                            if v != "0" && v != "1" && v != "2" {
+                                return Err(H264SDPError::InvalidPacketizationMode(format!(
+                                    "invalid packetization mode: {}",
+                                    v
+                                )));
+                            }
+                            Ok(v.parse().unwrap())
+                        })?);
                 }
                 "sprop-deint-buf-req" => {
-                    let value = value.parse::<u64>().map_err(|_| {
-                        H264SDPError::InvalidSpropDeintBufReq(format!(
-                            "invalid sprop-deint-buf-req: {}",
-                            value
-                        ))
+                    let v = cursor.try_map_str(f.sprop_deint_buf_req, value, |s| {
+                        let value = s.parse::<u64>().map_err(|_| {
+                            H264SDPError::InvalidSpropDeintBufReq(format!(
+                                "invalid sprop-deint-buf-req: {}",
+                                s
+                            ))
+                        })?;
+                        if value > 4294967295 {
+                            return Err(H264SDPError::InvalidSpropDeintBufReq(format!(
+                                "sprop-deint-buf-req out of range: {}",
+                                value
+                            )));
+                        }
+                        Ok(value)
                     })?;
-                    if value > 4294967295 {
-                        return Err(H264SDPError::InvalidSpropDeintBufReq(format!(
-                            "sprop-deint-buf-req out of range: {}",
-                            value
-                        )));
-                    }
-                    result.sprop_deint_buf_req = Some(value);
+                    result.sprop_deint_buf_req = Some(v);
                 }
                 "sprop-interleaving-depth" => {
                     let value = value.parse::<u16>().map_err(|_| {
@@ -321,5 +349,13 @@ impl FromStr for RtpH264Fmtp {
         }
 
         Ok(result)
+    }
+}
+
+impl FromStr for RtpH264Fmtp {
+    type Err = H264SDPError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
     }
 }

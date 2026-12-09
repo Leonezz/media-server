@@ -1,39 +1,60 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireInspectWith,
+    WireSchema,
+};
 
 use crate::{errors::FLVError, tag::enhanced::ex_video::ex_video_header::ExVideoTagHeader};
 
-use super::{CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader};
+use super::{
+    AVCPacketType, CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoCommand, VideoTagHeader,
+};
 
-impl WireDecode for VideoTagHeader {
+#[derive(WireSchema)]
+#[wire(name = "video_tag_header")]
+#[wire_transient(enhanced)]
+struct VideoTagHeaderSchema;
+
+impl WireInspect for VideoTagHeader {
     type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &VideoTagHeaderSchema::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let byte = reader.read_u8()?;
-
-        let is_ex_header = ((byte >> 7) & 0b1) == 0b1;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let mut first = [0u8; 1];
+        if c.peek_up_to(&mut first) == 0 {
+            return Err(FLVError::Wire(wire_codec::WireCodecError::eof_bytes(1, 0)));
+        }
+        let is_ex_header = ((first[0] >> 7) & 0b1) == 0b1;
         if is_ex_header {
-            let ex_header = ExVideoTagHeader::decode_with(reader, byte)?;
+            let ex_header = c.scope(VideoTagHeaderSchema::F.enhanced, |ec| {
+                let header = ec.u8(VideoTagHeaderSchema::F.enhanced)?;
+                ExVideoTagHeader::decode_wire_with(ec, header)
+            })?;
             return Ok(VideoTagHeader::Enhanced(ex_header));
         }
 
-        let frame_type: FrameTypeFLV = ((byte >> 4) & 0b1111).try_into()?;
-        let codec_id: CodecID = (byte & 0b1111).try_into()?;
+        let lf = &LegacyVideoTagHeader::F;
+        let (frame_type, codec_id) = c.msb_fields::<1, _, _, FLVError, _>(lf.flags, |b| {
+            let ft = b.try_map_bits(lf.frame_type, 4, |v| FrameTypeFLV::try_from(v as u8))?;
+            let cid = b.try_map_bits(lf.codec_id, 4, |v| CodecID::try_from(v as u8))?;
+            Ok((ft, cid))
+        })?;
 
-        let mut video_command = None;
-        if frame_type == FrameTypeFLV::CommandFrame {
-            video_command = Some(reader.read_u8()?.try_into()?);
-        }
+        let video_command = if frame_type == FrameTypeFLV::CommandFrame {
+            Some(c.try_map_u8(lf.video_command, VideoCommand::try_from)?)
+        } else {
+            None
+        };
 
-        let mut avc_packet_type = None;
-        let mut composition_time = None;
-        if codec_id == CodecID::AVC || codec_id == CodecID::HEVC || codec_id == CodecID::AV1 {
-            let packet_type = reader.read_u8()?;
-            avc_packet_type = Some(packet_type.try_into()?);
+        let (avc_packet_type, composition_time) =
+            if codec_id == CodecID::AVC || codec_id == CodecID::HEVC || codec_id == CodecID::AV1 {
+                let pt = c.try_map_u8(lf.avc_packet_type, AVCPacketType::try_from)?;
+                let time = c.u24_be(lf.composition_time)?;
+                (Some(pt), Some(time))
+            } else {
+                (None, None)
+            };
 
-            let time = reader.read_u24_be()?;
-            composition_time = Some(time);
-        }
         Ok(VideoTagHeader::Legacy(LegacyVideoTagHeader {
             frame_type,
             codec_id,
@@ -41,5 +62,14 @@ impl WireDecode for VideoTagHeader {
             avc_packet_type,
             composition_time,
         }))
+    }
+}
+
+impl WireDecode for VideoTagHeader {
+    type Error = FLVError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }

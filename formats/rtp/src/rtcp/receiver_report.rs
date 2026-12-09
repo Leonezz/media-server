@@ -1,5 +1,8 @@
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use crate::{
     errors::{RtpError, RtpResult},
@@ -42,11 +45,19 @@ impl RtcpPacketSizeTrait for RtcpReceiverReport {
     }
 }
 
-impl WireDecodeWith<RtcpCommonHeader> for RtcpReceiverReport {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtcp_receiver_report")]
+#[wire_transient(sender_ssrc, hex)]
+#[wire_scope(report_block)]
+#[wire_transient(profile_specific_extension)]
+struct RtcpReceiverReportSchema;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+impl WireInspectWith<RtcpCommonHeader> for RtcpReceiverReport {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtcpReceiverReportSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::ReceiverReport {
@@ -56,14 +67,19 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpReceiverReport {
             )));
         }
 
-        let sender_ssrc = reader.read_u32_be()?;
+        let f = &RtcpReceiverReportSchema::F;
+        let sender_ssrc = cursor.u32_be(f.sender_ssrc)?;
         let mut report_blocks = Vec::with_capacity(header.count as usize);
-        for _ in 0..header.count {
-            report_blocks.push(ReportBlock::decode(reader)?);
+        for i in 0..header.count as usize {
+            report_blocks.push(cursor.scope_indexed(
+                f.report_block,
+                i as u32,
+                ReportBlock::decode_wire,
+            )?);
         }
 
-        let profile_specific_extension = if reader.has_remaining() {
-            Some(reader.read_remaining_bytes())
+        let profile_specific_extension = if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+            Some(cursor.remaining_bytes(f.profile_specific_extension))
         } else {
             None
         };
@@ -74,6 +90,17 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpReceiverReport {
             report_blocks,
             profile_specific_extension,
         })
+    }
+}
+
+impl WireDecodeWith<RtcpCommonHeader> for RtcpReceiverReport {
+    type Error = RtpError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
     }
 }
 

@@ -1,6 +1,6 @@
 pub mod writer;
 
-use wire_codec::BitRead;
+use wire_codec::{BitCursor, BitRead, FieldSpec};
 
 use crate::errors::{H264CodecError, H264CodecResult};
 
@@ -28,6 +28,38 @@ impl<const C: usize> Default for ScalingListRaw<C> {
 }
 
 impl<const C: usize> ScalingListRaw<C> {
+    pub fn new_cursor<B: BitCursor>(
+        cursor: &mut B,
+        delta_field: FieldSpec,
+        use_default_scaling_matrix_flag: &mut bool,
+    ) -> H264CodecResult<Self> {
+        let mut last_scale: i64 = 8;
+        let mut next_scale: i64 = 8;
+        let mut scale = [0; C];
+        let mut delta_scale = [None; C];
+        for (i, item) in scale.iter_mut().enumerate() {
+            if next_scale != 0 {
+                let delta = cursor.se(delta_field)?;
+                delta_scale[i] = Some(delta);
+                next_scale = last_scale
+                    .checked_add(delta)
+                    .and_then(|v| v.checked_add(256))
+                    .map(|v| v.rem_euclid(256))
+                    .ok_or_else(|| {
+                        H264CodecError::SyntaxError("scaling list delta_scale overflow".into())
+                    })?;
+                *use_default_scaling_matrix_flag = i == 0 && next_scale == 0;
+            }
+            *item = if next_scale == 0 {
+                last_scale
+            } else {
+                next_scale
+            };
+            last_scale = *item;
+        }
+        Ok(Self { scale, delta_scale })
+    }
+
     pub fn new<R: BitRead + ?Sized>(
         reader: &mut R,
         use_default_scaling_matrix_flag: &mut bool,

@@ -5,6 +5,7 @@ use codec_common::{
     video::{VideoCodecCommon, VideoFrameInfo},
 };
 use num::ToPrimitive;
+use wire_codec::{InspectLabel, WireSchema};
 
 pub mod reader;
 pub mod writer;
@@ -17,7 +18,7 @@ pub mod writer;
 /// 4 = generated key frame (reserved for server use only)
 /// 5 = video info/command frame
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
 pub enum FrameTypeFLV {
     #[default]
     KeyFrame = 1,
@@ -68,7 +69,7 @@ impl TryFrom<u8> for FrameTypeFLV {
 /// 6 = Screen video version 2
 /// 7 = AVC
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
 pub enum CodecID {
     SorensonH263 = 2,
     ScreenVideo = 3,
@@ -113,7 +114,7 @@ impl TryFrom<u8> for CodecID {
 /// 1 = AVC NALU
 /// 2 = AVC end of sequence (lower level NALU sequence ender is not required or supported)
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, InspectLabel)]
 pub enum AVCPacketType {
     SequenceHeader = 0,
     NALU = 1,
@@ -139,7 +140,7 @@ impl TryFrom<u8> for AVCPacketType {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum VideoCommand {
     StartSeek = 0,
     EndSeek = 1,
@@ -164,19 +165,15 @@ impl TryFrom<u8> for VideoCommand {
         }
     }
 }
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, WireSchema)]
+#[wire(name = "legacy_video_tag_header")]
+#[wire_scope(flags)]
 pub struct LegacyVideoTagHeader {
     pub frame_type: FrameTypeFLV,
     pub codec_id: CodecID,
     pub avc_packet_type: Option<AVCPacketType>,
     pub video_command: Option<VideoCommand>,
-    ///
-    /// IF CodecID == 7
-    /// IF AVCPacketType == 1
-    ///   Composition time offset
-    /// ELSE 0
-    /// See ISO 14496-12, 8.15.3 for an explanation of composition times.
-    /// The offset in an FLV file is always in milliseconds.
+    #[wire(unit = "ms")]
     pub composition_time: Option<u32>,
 }
 

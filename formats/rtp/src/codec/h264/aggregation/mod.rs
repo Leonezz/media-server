@@ -1,7 +1,10 @@
 use mtap::{Mtap16Format, Mtap24Format};
 use stap::{StapAFormat, StapBFormat};
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use super::errors::RtpH264Error;
 
@@ -99,6 +102,41 @@ impl AggregationNalUnits {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_aggregation_nal_units")]
+#[wire_scope(stap_a)]
+#[wire_scope(stap_b)]
+#[wire_scope(mtap16)]
+#[wire_scope(mtap24)]
+struct AggregationNalUnitsSchema;
+
+impl WireInspectWith<AggregatedHeader> for AggregationNalUnits {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &AggregationNalUnitsSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        header: AggregatedHeader,
+    ) -> Result<Self, Self::Error> {
+        let f = &AggregationNalUnitsSchema::F;
+        let payload = match header.aggregate_type {
+            AggregationPacketType::STAPA => {
+                AggregatedPayload::StapA(cursor.scope(f.stap_a, StapAFormat::decode_wire)?)
+            }
+            AggregationPacketType::STAPB => {
+                AggregatedPayload::StapB(cursor.scope(f.stap_b, StapBFormat::decode_wire)?)
+            }
+            AggregationPacketType::MTAP16 => {
+                AggregatedPayload::Mtap16(cursor.scope(f.mtap16, Mtap16Format::decode_wire)?)
+            }
+            AggregationPacketType::MTAP24 => {
+                AggregatedPayload::Mtap24(cursor.scope(f.mtap24, Mtap24Format::decode_wire)?)
+            }
+        };
+        Ok(Self { header, payload })
+    }
+}
+
 impl WireDecodeWith<AggregatedHeader> for AggregationNalUnits {
     type Error = RtpH264Error;
 
@@ -106,17 +144,7 @@ impl WireDecodeWith<AggregatedHeader> for AggregationNalUnits {
         reader: &mut ByteReader<B>,
         header: AggregatedHeader,
     ) -> Result<Self, Self::Error> {
-        let payload = match header.aggregate_type {
-            AggregationPacketType::STAPA => AggregatedPayload::StapA(StapAFormat::decode(reader)?),
-            AggregationPacketType::STAPB => AggregatedPayload::StapB(StapBFormat::decode(reader)?),
-            AggregationPacketType::MTAP16 => {
-                AggregatedPayload::Mtap16(Mtap16Format::decode(reader)?)
-            }
-            AggregationPacketType::MTAP24 => {
-                AggregatedPayload::Mtap24(Mtap24Format::decode(reader)?)
-            }
-        };
-        Ok(Self { header, payload })
+        Self::decode_wire_with(reader, header)
     }
 }
 

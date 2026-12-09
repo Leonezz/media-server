@@ -1,8 +1,10 @@
 use std::{fmt, str::FromStr};
 
+use wire_codec::InspectLabel;
+
 use crate::errors::SDPError;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, InspectLabel)]
 pub enum MediaDirection {
     #[default]
     SendRecv,

@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64},
     ops::Range,
 };
@@ -300,6 +301,7 @@ pub enum BitCoding {
     Leb128,
     QuicVarInt,
     Blob,
+    Text,
     Group,
     Computed,
 }
@@ -321,6 +323,7 @@ impl fmt::Display for BitCoding {
             Self::Leb128 => f.write_str("leb128()"),
             Self::QuicVarInt => f.write_str("varint"),
             Self::Blob => f.write_str("bytes"),
+            Self::Text => f.write_str("text"),
             Self::Group => f.write_str("group"),
             Self::Computed => f.write_str("computed"),
         }
@@ -344,12 +347,20 @@ impl SyntaxValue {
     pub fn format_with_hint(&self, hint: DisplayHint, effective_bits: u32) -> String {
         match (self, hint) {
             (Self::UInt(v), DisplayHint::Hex) => {
-                let nibbles = (effective_bits as usize).div_ceil(4).max(2);
-                format!("{v:#0width$x}", width = nibbles + 2)
+                if effective_bits == 0 {
+                    format!("{v:#x}")
+                } else {
+                    let nibbles = (effective_bits as usize).div_ceil(4).max(2);
+                    format!("{v:#0width$x}", width = nibbles + 2)
+                }
             }
             (Self::UInt(v), DisplayHint::Binary) => {
-                let width = (effective_bits as usize).max(1);
-                format!("{v:#0width$b}", width = width + 2)
+                if effective_bits == 0 {
+                    format!("{v:#b}")
+                } else {
+                    let width = (effective_bits as usize).max(1);
+                    format!("{v:#0width$b}", width = width + 2)
+                }
             }
             (Self::UInt(v), DisplayHint::FourCc) => {
                 let bytes = (*v as u32).to_be_bytes();
@@ -452,8 +463,16 @@ impl SyntaxNode {
     }
 
     pub fn formatted_value(&self) -> String {
+        let bit_width_hint = match self.coding {
+            BitCoding::Flag
+            | BitCoding::Bits(_)
+            | BitCoding::SignedBits(_)
+            | BitCoding::BytesBe(_)
+            | BitCoding::BytesLe(_) => self.span.effective_bits,
+            _ => 0,
+        };
         self.value
-            .format_with_hint(self.desc.display, self.span.effective_bits)
+            .format_with_hint(self.desc.display, bit_width_hint)
     }
 }
 
@@ -479,13 +498,26 @@ pub enum BitHit {
     None,
 }
 
-/// Arena-allocated syntax tree produced by on-demand wire/bitstream inspection.
+/// Decoded payload attached to a [`SyntaxNode`] when the child lives in a transformed
+/// coordinate space (e.g., Base64 `sprop-sps` in SDP, hex string, decompression, or decryption)
+/// rather than a 1:1 physical byte subslice of the parent wire buffer.
+#[derive(Debug, Clone)]
+pub struct SyntaxAttachment {
+    pub parent_node: NodeId,
+    pub label: &'static str,
+    pub bytes: Bytes,
+    pub tree: SyntaxTree,
+}
+
+/// Arena-allocated syntax tree produced by on-demand wire/bitstream/text inspection.
 #[derive(Debug, Default, Clone)]
 pub struct SyntaxTree {
     pub nodes: Vec<SyntaxNode>,
     /// Sorted physical byte offsets of skipped `0x00 0x00 0x03` emulation-prevention bytes.
     pub ebsp_escapes: Vec<u32>,
     pub diagnostics: Vec<SyntaxDiagnostic>,
+    /// Transformed-buffer child syntax trees (e.g. Base64-decoded SPS NALUs inside SDP `a=fmtp`).
+    pub attachments: Vec<SyntaxAttachment>,
 }
 
 impl SyntaxTree {
@@ -606,7 +638,34 @@ impl SyntaxTree {
             diag.span = diag.span.shifted_bytes(base_byte_offset);
             self.diagnostics.push(diag);
         }
+        for mut att in subtree.attachments {
+            att.parent_node = NodeId(att.parent_node.0 + id_shift);
+            self.attachments.push(att);
+        }
         Some(NodeId(id_shift))
+    }
+
+    /// Attach a decoded child [`SyntaxTree`] living in its own transformed [`Bytes`] coordinate space to `parent_node`.
+    pub fn attach_decoded(
+        &mut self,
+        parent_node: NodeId,
+        label: &'static str,
+        bytes: Bytes,
+        tree: SyntaxTree,
+    ) {
+        self.attachments.push(SyntaxAttachment {
+            parent_node,
+            label,
+            bytes,
+            tree,
+        });
+    }
+
+    /// Iterate over all decoded attachments bound to `parent_node`.
+    pub fn attachments_for(&self, parent_node: NodeId) -> impl Iterator<Item = &SyntaxAttachment> {
+        self.attachments
+            .iter()
+            .filter(move |a| a.parent_node == parent_node)
     }
 }
 
@@ -700,7 +759,13 @@ impl_noop_inspect_label!(
     NonZeroU64,
     String,
     Bytes,
+    IpAddr,
+    Ipv4Addr,
+    Ipv6Addr,
+    SocketAddr,
 );
+
+impl InspectLabel for &str {}
 
 impl<const N: usize> InspectLabel for [u8; N] {}
 
@@ -726,13 +791,14 @@ pub(crate) fn record_escape_sorted(escapes: &mut Vec<u32>, wire_byte: u32) {
     }
 }
 
-/// Internal arena builder shared by `InspectByteReader` and `Inspect*BitReader`.
+/// Internal arena builder shared by `InspectByteReader`, `Inspect*BitReader`, and `InspectTextReader`.
 #[derive(Debug, Default)]
 pub(crate) struct SyntaxTreeBuilder {
     nodes: Vec<SyntaxNode>,
     scope_stack: Vec<NodeId>,
     pub(crate) ebsp_escapes: Vec<u32>,
     diagnostics: Vec<SyntaxDiagnostic>,
+    attachments: Vec<SyntaxAttachment>,
 }
 
 impl SyntaxTreeBuilder {
@@ -742,6 +808,7 @@ impl SyntaxTreeBuilder {
             scope_stack: Vec::with_capacity(8),
             ebsp_escapes: Vec::new(),
             diagnostics: Vec::new(),
+            attachments: Vec::new(),
         };
         let root_id = this.push_node(
             root_scope.descriptor(),
@@ -860,6 +927,65 @@ impl SyntaxTreeBuilder {
         NodeStatus::Invalid
     }
 
+    pub(crate) fn mount_at_current_scope(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
+        let Some(parent) = self.current_parent() else {
+            return;
+        };
+        let Some(parent_depth) = self.nodes.get(parent.index()).map(|n| n.depth) else {
+            return;
+        };
+        if subtree.nodes.is_empty() {
+            return;
+        }
+        let id_shift = self.nodes.len() as u32;
+        for mut node in subtree.nodes {
+            node.id = NodeId(node.id.0 + id_shift);
+            node.parent = match node.parent {
+                Some(p) => Some(NodeId(p.0 + id_shift)),
+                None => Some(parent),
+            };
+            node.depth += parent_depth + 1;
+            node.span = node.span.shifted_bytes(base_byte_offset);
+            if let SyntaxValue::BytesRange { start, len } = node.value {
+                node.value = SyntaxValue::BytesRange {
+                    start: start + base_byte_offset,
+                    len,
+                };
+            }
+            self.nodes.push(node);
+        }
+        for esc in subtree.ebsp_escapes {
+            let shifted = esc + base_byte_offset;
+            if let Err(idx) = self.ebsp_escapes.binary_search(&shifted) {
+                self.ebsp_escapes.insert(idx, shifted);
+            }
+        }
+        for mut diag in subtree.diagnostics {
+            diag.node_id = NodeId(diag.node_id.0 + id_shift);
+            diag.span = diag.span.shifted_bytes(base_byte_offset);
+            self.diagnostics.push(diag);
+        }
+        for mut att in subtree.attachments {
+            att.parent_node = NodeId(att.parent_node.0 + id_shift);
+            self.attachments.push(att);
+        }
+    }
+
+    pub(crate) fn attach_to_last_node(
+        &mut self,
+        label: &'static str,
+        bytes: Bytes,
+        tree: SyntaxTree,
+    ) {
+        let parent_node = self.nodes.last().map(|n| n.id).unwrap_or(NodeId(0));
+        self.attachments.push(SyntaxAttachment {
+            parent_node,
+            label,
+            bytes,
+            tree,
+        });
+    }
+
     pub(crate) fn finish<T, E: fmt::Display>(
         mut self,
         end: BitPos,
@@ -890,6 +1016,7 @@ impl SyntaxTreeBuilder {
                 nodes: self.nodes,
                 ebsp_escapes: self.ebsp_escapes,
                 diagnostics: self.diagnostics,
+                attachments: self.attachments,
             },
         }
     }

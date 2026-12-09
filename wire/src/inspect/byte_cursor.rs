@@ -12,8 +12,8 @@ use crate::{
         },
         tree::{
             BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldDescriptor, FieldSpec,
-            InspectLabel, InspectReport, NodeStatus, ScopeSpec, ScopeTarget, SyntaxTreeBuilder,
-            SyntaxValue,
+            InspectLabel, InspectReport, NodeStatus, ScopeSpec, ScopeTarget, SyntaxTree,
+            SyntaxTreeBuilder, SyntaxValue,
         },
     },
 };
@@ -40,6 +40,7 @@ pub trait ByteCursor {
     fn peek_up_to(&self, dst: &mut [u8]) -> usize;
 
     fn u8(&mut self, field: FieldSpec) -> WireCodecResult<u8>;
+    fn u8_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u8>;
     fn i8(&mut self, field: FieldSpec) -> WireCodecResult<i8>;
     fn u16_be(&mut self, field: FieldSpec) -> WireCodecResult<u16>;
     fn u16_le(&mut self, field: FieldSpec) -> WireCodecResult<u16>;
@@ -58,6 +59,8 @@ pub trait ByteCursor {
 
     fn array<const N: usize>(&mut self, field: FieldSpec) -> WireCodecResult<[u8; N]>;
     fn bytes(&mut self, field: FieldSpec, len: usize) -> WireCodecResult<Bytes>;
+    fn bytes_indexed(&mut self, field: FieldSpec, index: u32, len: usize)
+    -> WireCodecResult<Bytes>;
     fn remaining_bytes(&mut self, field: FieldSpec) -> Bytes;
     fn advance(&mut self, field: FieldSpec, len: usize) -> WireCodecResult<()>;
 
@@ -74,6 +77,12 @@ pub trait ByteCursor {
         F: FnOnce(u16) -> Result<T, E>;
 
     fn try_map_u32_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>;
+
+    fn try_map_u32_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,
         E: From<WireCodecError> + fmt::Display,
@@ -133,6 +142,17 @@ pub trait ByteCursor {
         F: FnOnce(&mut Self::RbspSlice) -> Result<T, E>;
 
     #[inline(always)]
+    fn current_byte_offset(&self) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    fn mount_subtree_here(&mut self, _base_byte_offset: u32, _subtree: SyntaxTree) {}
+
+    #[inline(always)]
+    fn attach_decoded_to_last(&mut self, _label: &'static str, _bytes: Bytes, _tree: SyntaxTree) {}
+
+    #[inline(always)]
     fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
@@ -172,6 +192,11 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
 
     #[inline(always)]
     fn u8(&mut self, _field: FieldSpec) -> WireCodecResult<u8> {
+        self.read_u8()
+    }
+
+    #[inline(always)]
+    fn u8_indexed(&mut self, _field: FieldSpec, _index: u32) -> WireCodecResult<u8> {
         self.read_u8()
     }
 
@@ -261,6 +286,16 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
+    fn bytes_indexed(
+        &mut self,
+        _field: FieldSpec,
+        _index: u32,
+        len: usize,
+    ) -> WireCodecResult<Bytes> {
+        self.read_bytes(len)
+    }
+
+    #[inline(always)]
     fn remaining_bytes(&mut self, _field: FieldSpec) -> Bytes {
         self.read_remaining_bytes()
     }
@@ -298,6 +333,16 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
         F: FnOnce(u32) -> Result<T, E>,
     {
         f(self.read_u32_be()?)
+    }
+
+    #[inline(always)]
+    fn try_map_u32_le<T, E, F>(&mut self, _field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>,
+    {
+        f(self.read_u32_le()?)
     }
 
     #[inline(always)]
@@ -562,6 +607,17 @@ impl ByteCursor for InspectByteReader {
         self.read_fixed(
             field,
             None,
+            1,
+            BitCoding::BytesBe(1),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| s[0],
+        )
+    }
+
+    fn u8_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u8> {
+        self.read_fixed(
+            field,
+            Some(index),
             1,
             BitCoding::BytesBe(1),
             |v| SyntaxValue::UInt(u64::from(v)),
@@ -850,6 +906,32 @@ impl ByteCursor for InspectByteReader {
         Ok(sliced)
     }
 
+    fn bytes_indexed(
+        &mut self,
+        field: FieldSpec,
+        index: u32,
+        len: usize,
+    ) -> WireCodecResult<Bytes> {
+        let desc = field.descriptor();
+        let start = self.slice_raw(desc, Some(index), BitCoding::Blob, len)?;
+        let sliced = self.root.slice(start..start + len);
+        self.logical_bits += (len * 8) as u32;
+        let span = BitSpan::from_byte_range(start, start + len);
+        self.builder.push_node(
+            desc,
+            Some(index),
+            span,
+            BitCoding::Blob,
+            SyntaxValue::BytesRange {
+                start: start as u32,
+                len: len as u32,
+            },
+            None,
+            NodeStatus::Ok,
+        );
+        Ok(sliced)
+    }
+
     fn remaining_bytes(&mut self, field: FieldSpec) -> Bytes {
         let desc = field.descriptor();
         let len = self.remaining();
@@ -1019,6 +1101,55 @@ impl ByteCursor for InspectByteReader {
                     None,
                     span,
                     BitCoding::BytesBe(4),
+                    SyntaxValue::UInt(u64::from(raw)),
+                    None,
+                    NodeStatus::Invalid,
+                );
+                self.builder.push_diagnostic(id, span, err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn try_map_u32_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>,
+    {
+        let desc = field.descriptor();
+        let start = match self.slice_raw(desc, None, BitCoding::BytesLe(4), 4) {
+            Ok(s) => s,
+            Err(e) => return Err(E::from(e)),
+        };
+        self.logical_bits += 32;
+        let raw = u32::from_le_bytes([
+            self.root[start],
+            self.root[start + 1],
+            self.root[start + 2],
+            self.root[start + 3],
+        ]);
+        let span = BitSpan::from_byte_range(start, start + 4);
+        match f(raw) {
+            Ok(val) => {
+                let meaning = val.inspect_label();
+                self.builder.push_node(
+                    desc,
+                    None,
+                    span,
+                    BitCoding::BytesLe(4),
+                    SyntaxValue::UInt(u64::from(raw)),
+                    meaning,
+                    NodeStatus::Ok,
+                );
+                Ok(val)
+            }
+            Err(err) => {
+                let id = self.builder.push_node(
+                    desc,
+                    None,
+                    span,
+                    BitCoding::BytesLe(4),
                     SyntaxValue::UInt(u64::from(raw)),
                     None,
                     NodeStatus::Invalid,
@@ -1231,6 +1362,20 @@ impl ByteCursor for InspectByteReader {
             |this, start| OwnedRbspBitReader::new_traced(this.root.slice(start..start + byte_len)),
             f,
         )
+    }
+
+    #[inline]
+    fn current_byte_offset(&self) -> usize {
+        self.pos
+    }
+
+    fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
+        self.builder
+            .mount_at_current_scope(base_byte_offset, subtree);
+    }
+
+    fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {
+        self.builder.attach_to_last_node(label, bytes, tree);
     }
 
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)

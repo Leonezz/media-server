@@ -7,12 +7,18 @@ use std::{
 use iana_formats::media_types::MediaTopLevelType;
 use tokio_util::bytes::Buf;
 use url::Url;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteReader, ByteWriter, InspectLabel, StructSchema, TextCursor, TextInspect, TextInspectWith,
+    WireDecode, WireEncode, WireSchema,
+};
 
 use crate::{
     CRLF,
     attributes::{
-        SDPAttribute, extension::SdpAttributeExtension, fmtp::FormatParameters, rtpmap::RtpMap,
+        SDPAttribute,
+        extension::{NoopSdpExtensionInspector, SdpAttributeExtension, SdpExtensionInspector},
+        fmtp::FormatParameters,
+        rtpmap::RtpMap,
     },
     errors::SDPError,
     reader::SessionDescriptionReader,
@@ -24,7 +30,7 @@ pub type SDPVersion = u32;
 
 /// 5.2. Origin ("o=")
 /// o=<username> <sess-id> <sess-version> <nettype> <addrtype> <unicast-address>
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, InspectLabel)]
 pub enum SDPNetType {
     #[default]
     IN,
@@ -59,7 +65,7 @@ impl fmt::Display for SDPNetType {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, InspectLabel)]
 pub enum SDPAddrType {
     #[default]
     IP4,
@@ -97,7 +103,8 @@ impl fmt::Display for SDPAddrType {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "sdp_origin")]
 pub struct SDPOrigin {
     pub user_name: String,
     pub session_id: u64,
@@ -163,7 +170,11 @@ impl fmt::Display for SDPAddress {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "sdp_connection")]
+#[wire_transient(address)]
+#[wire_transient(ttl)]
+#[wire_transient(range)]
 pub struct SDPConnectionInformation {
     pub net_type: SDPNetType,
     pub addr_type: SDPAddrType,
@@ -180,7 +191,7 @@ impl fmt::Display for SDPConnectionInformation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, InspectLabel)]
 pub enum SDPBandwidthType {
     AS, // AS
     CT, // CT
@@ -214,7 +225,8 @@ impl fmt::Display for SDPBandwidthType {
 
 /// 5.8. Bandwidth Information ("b=")
 /// b=<bwtype>:<bandwidth>
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdp_bandwidth")]
 pub struct SDPBandWidthInformation {
     pub bw_type: SDPBandwidthType,
     pub bandwidth: u64,
@@ -318,7 +330,7 @@ impl fmt::Display for SDPEncryptionKeys {
 
 /// 5.14. Media Descriptions ("m=")
 /// m=<media> <port> <proto> <fmt> ...
-#[derive(Debug, Default, PartialEq, Eq, Clone)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, InspectLabel)]
 pub enum SDPMediaType {
     #[default]
     Audio, // audio
@@ -448,7 +460,9 @@ impl TryFrom<&str> for SDPRangedPort {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+impl InspectLabel for SDPRangedPort {}
+
+#[derive(Debug, Default, Clone, InspectLabel)]
 pub enum SDPMediaProtocol {
     #[default]
     UDP, // udp
@@ -486,7 +500,8 @@ impl From<&str> for SDPMediaProtocol {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "sdp_media_line")]
 pub struct SDPMediaLine {
     pub media_type: SDPMediaType,
     pub port: SDPRangedPort,
@@ -546,7 +561,8 @@ pub trait SDPAttrManager {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "sdp_media")]
 pub struct SDPMediaDescription {
     pub media_line: SDPMediaLine,
     pub media_title: Option<SDPSessionInformation>,
@@ -609,7 +625,10 @@ impl fmt::Display for SDPMediaDescription {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "sdp")]
+#[wire_transient(start_time)]
+#[wire_transient(stop_time)]
 pub struct Sdp {
     pub version: SDPVersion,
     pub origin: SDPOrigin,
@@ -644,6 +663,27 @@ impl Sdp {
 
     pub fn parse(text: &str) -> Result<Self, SDPError> {
         Self::reader().read_from(text)
+    }
+}
+
+impl TextInspectWith<&dyn SdpExtensionInspector> for Sdp {
+    type Error = SDPError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text_with<'a, C: TextCursor<'a>>(
+        cursor: &mut C,
+        ctx: &dyn SdpExtensionInspector,
+    ) -> Result<Self, Self::Error> {
+        Self::reader().read_from_cursor(cursor, ctx)
+    }
+}
+
+impl TextInspect for Sdp {
+    type Error = SDPError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_text_with(cursor, &NoopSdpExtensionInspector)
     }
 }
 

@@ -2,7 +2,10 @@ pub mod packetizer;
 pub mod sequencer;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
+    WireInspect, WireInspectWith, WireSchema,
+};
 
 use crate::{
     header::RtpHeader,
@@ -43,12 +46,49 @@ impl RtpPacketTrait for RtpH264Packet {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_packet")]
+#[wire_scope(header)]
+#[wire_scope(payload)]
+struct RtpH264PacketSchema;
+
+impl WireInspect for RtpH264Packet {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &RtpH264PacketSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &RtpH264PacketSchema::F;
+        let header = cursor.scope(f.header, RtpHeader::decode_wire)?;
+        Self::decode_wire_with(cursor, header)
+    }
+}
+
 impl WireDecode for RtpH264Packet {
     type Error = RtpH264Error;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let header = RtpHeader::decode(reader)?;
-        Self::decode_with(reader, header)
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireInspectWith<RtpHeader> for RtpH264Packet {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &RtpH264PacketSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        header: RtpHeader,
+    ) -> Result<Self, Self::Error> {
+        let payload = cursor
+            .scope(RtpH264PacketSchema::F.payload, RtpH264NalUnit::decode_wire)
+            .inspect_err(|err| {
+                tracing::error!(
+                    "read rtp h264 failed, rtp_header: {:?}, err: {}",
+                    header,
+                    err
+                );
+            })?;
+        Ok(Self { header, payload })
     }
 }
 
@@ -59,14 +99,7 @@ impl WireDecodeWith<RtpHeader> for RtpH264Packet {
         reader: &mut ByteReader<B>,
         header: RtpHeader,
     ) -> Result<Self, Self::Error> {
-        let payload = RtpH264NalUnit::decode(reader).inspect_err(|err| {
-            tracing::error!(
-                "read rtp h264 failed, rtp_header: {:?}, err: {}",
-                header,
-                err
-            );
-        })?;
-        Ok(Self { header, payload })
+        Self::decode_wire_with(reader, header)
     }
 }
 

@@ -6,6 +6,7 @@ mod test;
 use std::fmt;
 
 use url::Url;
+use wire_codec::WireSchema;
 
 use crate::{
     consts::{common::CRLF_STR, methods::RtspMethod, version::RtspVersion},
@@ -14,7 +15,12 @@ use crate::{
 
 use builder::RtspRequestBuilder;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtsp_request")]
+#[wire_scope(request_line)]
+#[wire_scope(header)]
+#[wire_transient(header_name)]
+#[wire_transient(header_value)]
 pub struct RtspRequest {
     pub(crate) method: RtspMethod,
     pub(crate) uri: Url,

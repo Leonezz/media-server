@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use codec_common::FrameType;
+use wire_codec::InspectLabel;
 
 use crate::{
     errors::FLVError,
@@ -11,7 +12,7 @@ use crate::{
 };
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, InspectLabel)]
 pub enum AudioPacketType {
     #[default]
     SequenceStart = 0,
@@ -99,7 +100,7 @@ impl TryInto<audio_tag_header::AACPacketType> for AudioPacketType {
 }
 
 #[repr(u8)]
-#[derive(Debug)]
+#[derive(Debug, InspectLabel)]
 pub enum AudioPacketModExType {
     TimestampOffsetNano = 0,
 }
@@ -124,7 +125,7 @@ impl TryFrom<u8> for AudioPacketModExType {
 /// in the enhanced FourCC pipeline. In this context, support
 /// for a FourCC codec MUST be signaled via the enhanced
 /// "connect" command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum AudioFourCC {
     // AC-3/E-AC-3 - <https://en.wikipedia.org/wiki/Dolby_Digital>
     AC3,

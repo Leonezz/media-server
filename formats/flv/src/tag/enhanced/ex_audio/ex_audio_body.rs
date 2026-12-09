@@ -1,6 +1,8 @@
+use wire_codec::InspectLabel;
+
 use crate::errors::FLVError;
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum AudioChannelOrder {
     // Only the channel count is specified, without any further information about the channel order
     Unspecified = 0,

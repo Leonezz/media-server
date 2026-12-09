@@ -7,6 +7,7 @@ use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
     seq::{Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
 };
+use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::RtpError;
 
@@ -59,12 +60,21 @@ impl From<&Av1SequenceHeader> for RtpAv1Fmtp {
     }
 }
 
-impl FromStr for RtpAv1Fmtp {
-    type Err = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtp_av1_fmtp")]
+#[wire_transient(profile)]
+#[wire_transient(level_idx)]
+#[wire_transient(tier)]
+struct RtpAv1FmtpSchema;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl TextInspect for RtpAv1Fmtp {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtpAv1FmtpSchema::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &RtpAv1FmtpSchema::F;
         let mut out = Self::new();
-        for raw_pair in s.split(';') {
+        for raw_pair in cursor.remaining_str().split(';') {
             let pair = raw_pair.trim();
             if pair.is_empty() {
                 continue;
@@ -76,30 +86,30 @@ impl FromStr for RtpAv1Fmtp {
             let val = v.trim();
             match key.as_str() {
                 "profile" => {
-                    let p: u8 = val
-                        .parse()
-                        .map_err(|_| RtpError::Av1FmtpError(format!("invalid profile: {val}")))?;
+                    let p: u8 = cursor.parse_uint_str(f.profile, val, |_| {
+                        RtpError::Av1FmtpError(format!("invalid profile: {val}"))
+                    })?;
                     let prof = Av1Profile::try_from_u8(p)
                         .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
                     out.profile = Some(prof);
                 }
                 "level-idx" => {
-                    let l: u8 = val
-                        .parse()
-                        .map_err(|_| RtpError::Av1FmtpError(format!("invalid level-idx: {val}")))?;
+                    let l: u8 = cursor.parse_uint_str(f.level_idx, val, |_| {
+                        RtpError::Av1FmtpError(format!("invalid level-idx: {val}"))
+                    })?;
                     let lvl =
                         Av1Level::try_new(l).map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
                     out.level_idx = Some(lvl);
                 }
-                "tier" => match val {
-                    "0" => out.tier = Some(Av1Tier::Main),
-                    "1" => out.tier = Some(Av1Tier::High),
-                    _ => {
-                        return Err(RtpError::Av1FmtpError(format!(
-                            "invalid tier: {val} (expected 0 or 1)"
-                        )));
-                    }
-                },
+                "tier" => {
+                    out.tier = Some(cursor.try_map_str(f.tier, val, |s| match s {
+                        "0" => Ok(Av1Tier::Main),
+                        "1" => Ok(Av1Tier::High),
+                        _ => Err(RtpError::Av1FmtpError(format!(
+                            "invalid tier: {s} (expected 0 or 1)"
+                        ))),
+                    })?);
+                }
                 _ => {}
             }
         }
@@ -108,6 +118,14 @@ impl FromStr for RtpAv1Fmtp {
                 .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
         }
         Ok(out)
+    }
+}
+
+impl FromStr for RtpAv1Fmtp {
+    type Err = RtpError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
     }
 }
 

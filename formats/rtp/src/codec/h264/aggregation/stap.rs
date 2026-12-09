@@ -1,6 +1,9 @@
 use codec_h264::nalu::NalUnit;
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::codec::h264::{errors::RtpH264Error, util};
 
@@ -35,12 +38,30 @@ impl StapAFormat {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_stap_a")]
+#[wire_transient(nal_size)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
+struct StapAFormatSchema;
+
+impl WireInspect for StapAFormat {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &StapAFormatSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &StapAFormatSchema::F;
+        let nal_units =
+            util::read_aggregated_trivial_nal_units(cursor, f.nal_size, f.nal_header, f.nal_unit)?;
+        Ok(Self { nal_units })
+    }
+}
+
 impl WireDecode for StapAFormat {
     type Error = RtpH264Error;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let nal_units = util::read_aggregated_trivial_nal_units(reader)?;
-        Ok(Self { nal_units })
+        Self::decode_wire(reader)
     }
 }
 
@@ -97,16 +118,35 @@ impl StapBFormat {
     }
 }
 
-impl WireDecode for StapBFormat {
-    type Error = RtpH264Error;
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_stap_b")]
+#[wire_transient(decode_order_number)]
+#[wire_transient(nal_size)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
+struct StapBFormatSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let decode_order_number = reader.read_u16_be()?;
-        let nal_units = util::read_aggregated_trivial_nal_units(reader)?;
+impl WireInspect for StapBFormat {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &StapBFormatSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &StapBFormatSchema::F;
+        let decode_order_number = cursor.u16_be(f.decode_order_number)?;
+        let nal_units =
+            util::read_aggregated_trivial_nal_units(cursor, f.nal_size, f.nal_header, f.nal_unit)?;
         Ok(Self {
             decode_order_number,
             nal_units,
         })
+    }
+}
+
+impl WireDecode for StapBFormat {
+    type Error = RtpH264Error;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

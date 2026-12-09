@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use errors::{AmfError, AmfResult};
 
@@ -35,6 +38,32 @@ pub enum Version {
     Amf3 = 3,
 }
 
+#[derive(WireSchema)]
+#[wire(name = "amf_value")]
+#[wire_scope(amf0)]
+#[wire_scope(amf3)]
+struct AmfValueSchema;
+
+impl WireInspectWith<Version> for Value {
+    type Error = AmfError;
+    const SCHEMA: &'static StructSchema = &AmfValueSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        version: Version,
+    ) -> Result<Self, Self::Error> {
+        let f = &AmfValueSchema::F;
+        match version {
+            Version::Amf0 => cursor
+                .scope(f.amf0, amf0::Value::decode_wire)
+                .map(Value::AMF0Value),
+            Version::Amf3 => cursor
+                .scope(f.amf3, amf3::Value::decode_wire)
+                .map(Value::AMF3Value),
+        }
+    }
+}
+
 impl WireDecodeWith<Version> for Value {
     type Error = AmfError;
 
@@ -42,10 +71,7 @@ impl WireDecodeWith<Version> for Value {
         reader: &mut ByteReader<B>,
         version: Version,
     ) -> Result<Self, Self::Error> {
-        match version {
-            Version::Amf0 => amf0::Value::decode(reader).map(Value::AMF0Value),
-            Version::Amf3 => amf3::Value::decode(reader).map(Value::AMF3Value),
-        }
+        Self::decode_wire_with(reader, version)
     }
 }
 
@@ -69,19 +95,16 @@ impl WireEncode for Value {
 }
 
 impl Value {
-    pub fn read_string<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    pub fn read_string<C: ByteCursor>(
+        cursor: &mut C,
         version: Version,
     ) -> AmfResult<Option<String>> {
-        let value = Value::decode_with(reader, version)?;
+        let value = Value::decode_wire_with(cursor, version)?;
         Ok(value.try_as_str().map(|v| v.to_owned()))
     }
 
-    pub fn read_null<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-        version: Version,
-    ) -> AmfResult<Option<()>> {
-        let value = Value::decode_with(reader, version)?;
+    pub fn read_null<C: ByteCursor>(cursor: &mut C, version: Version) -> AmfResult<Option<()>> {
+        let value = Value::decode_wire_with(cursor, version)?;
         match value {
             Value::AMF0Value(value) => {
                 if matches!(value, amf0::Value::Null) {
@@ -100,30 +123,24 @@ impl Value {
         }
     }
 
-    pub fn read_number<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-        version: Version,
-    ) -> AmfResult<Option<f64>> {
-        let value = Value::decode_with(reader, version)?;
+    pub fn read_number<C: ByteCursor>(cursor: &mut C, version: Version) -> AmfResult<Option<f64>> {
+        let value = Value::decode_wire_with(cursor, version)?;
         Ok(value.try_as_f64())
     }
 
-    pub fn read_object<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    pub fn read_object<C: ByteCursor>(
+        cursor: &mut C,
         version: Version,
     ) -> AmfResult<Option<HashMap<String, Value>>> {
-        let value = Value::decode_with(reader, version)?;
+        let value = Value::decode_wire_with(cursor, version)?;
         match value.try_into_pairs() {
             Ok(iter) => Ok(Some(iter.collect::<HashMap<String, Value>>())),
             _ => Ok(None),
         }
     }
 
-    pub fn read_bool<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-        version: Version,
-    ) -> AmfResult<Option<bool>> {
-        let value = Value::decode_with(reader, version)?;
+    pub fn read_bool<C: ByteCursor>(cursor: &mut C, version: Version) -> AmfResult<Option<bool>> {
+        let value = Value::decode_wire_with(cursor, version)?;
         Ok(value.try_as_bool())
     }
 

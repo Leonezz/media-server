@@ -5,6 +5,7 @@ use std::{fmt, str::FromStr};
 use codec_common::audio::{ChannelLayout, OpusConfig, SampleRate};
 use codec_opus::toc::OpusBandwidth;
 use sdp_formats::attributes::fmtp::FormatParameters;
+use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::RtpError;
 
@@ -319,12 +320,33 @@ fn parse_zero_or_one(key: &str, raw: &str) -> Result<bool, RtpError> {
     }
 }
 
-impl FromStr for RtpOpusFmtp {
-    type Err = RtpError;
+impl wire_codec::InspectLabel for OpusSampleRateHint {}
+impl wire_codec::InspectLabel for OpusBitrateBps {}
+impl wire_codec::InspectLabel for OpusPtimeMs {}
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+#[derive(WireSchema)]
+#[wire(name = "rtp_opus_fmtp")]
+#[wire_transient(maxplaybackrate)]
+#[wire_transient(sprop_maxcapturerate)]
+#[wire_transient(maxaveragebitrate)]
+#[wire_transient(stereo)]
+#[wire_transient(sprop_stereo)]
+#[wire_transient(cbr)]
+#[wire_transient(useinbandfec)]
+#[wire_transient(usedtx)]
+#[wire_transient(ptime)]
+#[wire_transient(minptime)]
+#[wire_transient(maxptime)]
+struct RtpOpusFmtpSchema;
+
+impl TextInspect for RtpOpusFmtp {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtpOpusFmtpSchema::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &RtpOpusFmtpSchema::F;
         let mut out = Self::default();
-        for part in s.split(';') {
+        for part in cursor.remaining_str().split(';') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
@@ -336,31 +358,54 @@ impl FromStr for RtpOpusFmtp {
             let val = v.trim();
 
             if key.eq_ignore_ascii_case("maxplaybackrate") {
-                out.maxplaybackrate = Some(val.parse()?);
+                out.maxplaybackrate =
+                    Some(cursor.parse_from_str(f.maxplaybackrate, val, std::convert::identity)?);
             } else if key.eq_ignore_ascii_case("sprop-maxcapturerate") {
-                out.sprop_maxcapturerate = Some(val.parse()?);
+                out.sprop_maxcapturerate = Some(cursor.parse_from_str(
+                    f.sprop_maxcapturerate,
+                    val,
+                    std::convert::identity,
+                )?);
             } else if key.eq_ignore_ascii_case("maxaveragebitrate") {
-                out.maxaveragebitrate = Some(val.parse()?);
+                out.maxaveragebitrate = Some(cursor.parse_from_str(
+                    f.maxaveragebitrate,
+                    val,
+                    std::convert::identity,
+                )?);
             } else if key.eq_ignore_ascii_case("stereo") {
-                out.stereo = Some(parse_zero_or_one(key, val)?);
+                out.stereo =
+                    Some(cursor.try_map_str(f.stereo, val, |s| parse_zero_or_one(key, s))?);
             } else if key.eq_ignore_ascii_case("sprop-stereo") {
-                out.sprop_stereo = Some(parse_zero_or_one(key, val)?);
+                out.sprop_stereo =
+                    Some(cursor.try_map_str(f.sprop_stereo, val, |s| parse_zero_or_one(key, s))?);
             } else if key.eq_ignore_ascii_case("cbr") {
-                out.cbr = Some(parse_zero_or_one(key, val)?);
+                out.cbr = Some(cursor.try_map_str(f.cbr, val, |s| parse_zero_or_one(key, s))?);
             } else if key.eq_ignore_ascii_case("useinbandfec") {
-                out.useinbandfec = Some(parse_zero_or_one(key, val)?);
+                out.useinbandfec =
+                    Some(cursor.try_map_str(f.useinbandfec, val, |s| parse_zero_or_one(key, s))?);
             } else if key.eq_ignore_ascii_case("usedtx") {
-                out.usedtx = Some(parse_zero_or_one(key, val)?);
+                out.usedtx =
+                    Some(cursor.try_map_str(f.usedtx, val, |s| parse_zero_or_one(key, s))?);
             } else if key.eq_ignore_ascii_case("ptime") {
-                out.ptime = Some(val.parse()?);
+                out.ptime = Some(cursor.parse_from_str(f.ptime, val, std::convert::identity)?);
             } else if key.eq_ignore_ascii_case("minptime") {
-                out.minptime = Some(val.parse()?);
+                out.minptime =
+                    Some(cursor.parse_from_str(f.minptime, val, std::convert::identity)?);
             } else if key.eq_ignore_ascii_case("maxptime") {
-                out.maxptime = Some(val.parse()?);
+                out.maxptime =
+                    Some(cursor.parse_from_str(f.maxptime, val, std::convert::identity)?);
             }
             // RFC 7587 §6.1: unknown optional parameters MUST be ignored for forward compatibility.
         }
         Ok(out)
+    }
+}
+
+impl FromStr for RtpOpusFmtp {
+    type Err = RtpError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
     }
 }
 

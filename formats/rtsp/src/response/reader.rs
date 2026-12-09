@@ -1,7 +1,14 @@
 use std::{fmt::Write as _, str::FromStr};
 
+use sdp_formats::{
+    attributes::extension::{NoopSdpExtensionInspector, SdpExtensionInspector},
+    session::Sdp,
+};
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireFrame};
+use wire_codec::{
+    ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, TextInspectWith, WireDecode,
+    WireEncode, WireFrame,
+};
 
 use crate::{
     consts::{
@@ -111,6 +118,127 @@ impl RtspResponse {
 
     pub fn parse(s: &str) -> Result<Self, RtspMessageError> {
         Self::decode_from_slice(s.as_bytes())
+    }
+}
+
+impl TextInspectWith<&dyn SdpExtensionInspector> for RtspResponse {
+    type Error = RtspMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text_with<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        ext: &dyn SdpExtensionInspector,
+    ) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let first_line = c.next_line().ok_or_else(|| {
+            RtspMessageError::InvalidRtspMessageFormat("rtsp response is not complete".into())
+        })?;
+
+        let (version, status) = c.scope_str(f.status_line, first_line, |sc| {
+            let Some((ver_tok, rest)) = sc.remaining_str().split_once(SPACE_STR) else {
+                return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
+                    "message is not a rtsp response, first line: {}",
+                    first_line
+                )));
+            };
+            let version = sc.parse_from_str::<RtspVersion, _, _>(f.version, ver_tok, |_| {
+                RtspMessageError::InvalidRtspMessageFormat(format!(
+                    "message is not a rtsp response, first line: {}",
+                    first_line
+                ))
+            })?;
+            let trimmed_rest = rest.trim();
+            let Some((status_tok, reason_tok)) = trimmed_rest.split_once(SPACE_STR) else {
+                return Err(RtspMessageError::InvalidRtspMessageFormat(rest.to_owned()));
+            };
+            let status = sc.try_map_uint_str(f.status, status_tok, |tok| {
+                let code = tok.parse::<u16>().map_err(|_| {
+                    RtspMessageError::InvalidRtspMessageFormat(format!(
+                        "invalid status code: {}",
+                        tok
+                    ))
+                })?;
+                let st = RtspStatus::try_from(code)?;
+                Ok::<_, RtspMessageError>((u64::from(code), st))
+            })?;
+            let _ = sc.record_str(f.reason_phrase, reason_tok.trim());
+            Ok((version, status))
+        })?;
+
+        let mut entries = Vec::new();
+        let mut hdr_idx = 0u32;
+        loop {
+            let Some(line) = c.next_line() else {
+                return Err(RtspMessageError::InvalidRtspMessageFormat(
+                    "the message headers are incomplete".into(),
+                ));
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            let pair = c.scope_str_indexed(f.header, hdr_idx, trimmed, |ec| {
+                let Some((raw_key, raw_value)) = ec.remaining_str().split_once(':') else {
+                    return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
+                        "invalid header line: {}",
+                        line
+                    )));
+                };
+                let key =
+                    ec.parse_from_str::<RtspHeader, _, _>(f.header_name, raw_key.trim(), |e| e)?;
+                let val_trimmed = raw_value.trim();
+                let _ = ec.record_str(f.header_value, val_trimmed);
+                Ok::<_, RtspMessageError>((key, val_trimmed.to_owned()))
+            })?;
+            entries.push(pair);
+            hdr_idx += 1;
+        }
+        let headers = RtspHeaders::new(entries);
+
+        let content_length = headers
+            .get(RtspHeader::ContentLength)
+            .first()
+            .map(|s| s.parse::<usize>().ok());
+
+        c.skip_crlf();
+        let body = if let Some(Some(length)) = content_length
+            && length > 0
+        {
+            let raw_body = c.take_bytes(length).map_err(|_| {
+                RtspMessageError::InvalidRtspMessageFormat("rtsp response is not complete".into())
+            })?;
+            let trimmed_body = raw_body
+                .trim_start_matches(CR_STR)
+                .trim_start_matches(LF_STR);
+            let is_sdp = headers
+                .get_unique(RtspHeader::ContentType)
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/sdp"));
+            c.scope_str(f.body, trimmed_body, |bc| {
+                if C::TRACING && is_sdp {
+                    let _ = Sdp::decode_text_with(bc, ext);
+                }
+                Ok::<_, RtspMessageError>(())
+            })?;
+            Some(trimmed_body.to_owned())
+        } else {
+            None
+        };
+
+        Ok(Self {
+            status,
+            version,
+            headers,
+            body,
+        })
+    }
+}
+
+impl TextInspect for RtspResponse {
+    type Error = RtspMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_text_with(cursor, &NoopSdpExtensionInspector)
     }
 }
 

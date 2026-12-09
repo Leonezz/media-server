@@ -1,5 +1,8 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::errors::RtpError;
 
@@ -30,18 +33,32 @@ impl ReportBlock {
     }
 }
 
-impl WireDecode for ReportBlock {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtcp_report_block")]
+#[wire_transient(ssrc, hex)]
+#[wire_transient(fraction_lost)]
+#[wire_transient(cumulative_packet_lost)]
+#[wire_transient(sequence_number_cycles)]
+#[wire_transient(highest_sequence_number_received)]
+#[wire_transient(interarrival_jitter)]
+#[wire_transient(last_sender_report_timestamp, hex)]
+#[wire_transient(delay_since_last_sender_report)]
+struct ReportBlockSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let ssrc = reader.read_u32_be()?;
-        let fraction_lost = reader.read_u8()?;
-        let cumulative_packet_lost = reader.read_i24_be()?;
-        let sequence_number_cycles = reader.read_u16_be()?;
-        let highest_sequence_number_received = reader.read_u16_be()?;
-        let interarrival_jitter = reader.read_u32_be()?;
-        let last_sender_report_timestamp = reader.read_u32_be()?;
-        let delay_since_last_sender_report = reader.read_u32_be()?;
+impl WireInspect for ReportBlock {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &ReportBlockSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &ReportBlockSchema::F;
+        let ssrc = cursor.u32_be(f.ssrc)?;
+        let fraction_lost = cursor.u8(f.fraction_lost)?;
+        let cumulative_packet_lost = cursor.i24_be(f.cumulative_packet_lost)?;
+        let sequence_number_cycles = cursor.u16_be(f.sequence_number_cycles)?;
+        let highest_sequence_number_received = cursor.u16_be(f.highest_sequence_number_received)?;
+        let interarrival_jitter = cursor.u32_be(f.interarrival_jitter)?;
+        let last_sender_report_timestamp = cursor.u32_be(f.last_sender_report_timestamp)?;
+        let delay_since_last_sender_report = cursor.u32_be(f.delay_since_last_sender_report)?;
         Ok(Self {
             ssrc,
             fraction_lost: fraction_lost as f64 / 256.0,
@@ -52,6 +69,14 @@ impl WireDecode for ReportBlock {
             last_sender_report_timestamp: last_sender_report_timestamp.into(),
             delay_since_last_sender_report,
         })
+    }
+}
+
+impl WireDecode for ReportBlock {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

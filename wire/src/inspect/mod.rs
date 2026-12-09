@@ -10,6 +10,7 @@
 
 pub mod bit_cursor;
 pub mod byte_cursor;
+pub mod text_cursor;
 pub mod tree;
 
 use std::fmt;
@@ -21,10 +22,12 @@ pub use bit_cursor::{
     RbspBitCursor, TracedBitSource, inspect_rbsp,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader};
+pub use text_cursor::{InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
     BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, DisplayHint, FieldDescriptor,
     FieldRole, FieldSpec, InspectLabel, InspectReport, NodeId, NodeStatus, ScopeSpec, ScopeTarget,
-    StructSchema, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, subslice_byte_range,
+    StructSchema, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
+    subslice_byte_range,
 };
 
 /// Unified byte-framed decode & on-demand syntax-tree inspection contract.
@@ -80,6 +83,53 @@ pub trait BitInspectWith<Ctx>: Sized {
 
     fn decode_traced_bits_with<C: BitCursor>(cursor: &mut C, ctx: Ctx)
     -> Result<Self, Self::Error>;
+}
+
+/// Unified UTF-8 text signaling decode (`FromStr` / zero-alloc hot path) & byte-accurate inspection contract.
+pub trait TextInspect: Sized {
+    type Error: fmt::Display;
+
+    const SCHEMA: &'static StructSchema;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error>;
+
+    /// Hot-path zero-trace parse using [`PlainTextReader`].
+    #[inline]
+    fn parse_text(text: &str) -> Result<Self, Self::Error> {
+        let mut reader = PlainTextReader::new(text);
+        Self::decode_text(&mut reader)
+    }
+
+    /// Traced inspection producing a byte-accurate [`SyntaxTree`] via [`InspectTextReader`].
+    fn inspect_text(text: &str) -> InspectReport<Self, Self::Error> {
+        let mut cursor = InspectTextReader::new_root(Self::SCHEMA.root, text);
+        let parsed = Self::decode_text(&mut cursor);
+        cursor.finish(parsed)
+    }
+}
+
+/// Contextual variant of [`TextInspect`] (e.g. for pluggable SDP extension / `a=fmtp` attribute hooks).
+pub trait TextInspectWith<Ctx>: Sized {
+    type Error: fmt::Display;
+
+    const SCHEMA: &'static StructSchema;
+
+    fn decode_text_with<'a, C: TextCursor<'a>>(
+        cursor: &mut C,
+        ctx: Ctx,
+    ) -> Result<Self, Self::Error>;
+
+    #[inline]
+    fn parse_text_with(text: &str, ctx: Ctx) -> Result<Self, Self::Error> {
+        let mut reader = PlainTextReader::new(text);
+        Self::decode_text_with(&mut reader, ctx)
+    }
+
+    fn inspect_text_with(text: &str, ctx: Ctx) -> InspectReport<Self, Self::Error> {
+        let mut cursor = InspectTextReader::new_root(Self::SCHEMA.root, text);
+        let parsed = Self::decode_text_with(&mut cursor, ctx);
+        cursor.finish(parsed)
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +298,98 @@ mod tests {
         assert_eq!(mounted_fb.span.start, BitPos::new(7, 0));
         assert_eq!(mounted_fb.span.end, BitPos::new(11, 0));
         assert_eq!(parent_rep.tree.ebsp_escapes, vec![6, 9]);
+    }
+
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(name = "demo_attr")]
+    #[wire_scope(kv_pair)]
+    #[wire_computed(summary)]
+    struct DemoTextAttr {
+        #[wire(hex)]
+        ssrc: u32,
+        cname: String,
+    }
+
+    impl TextInspect for DemoTextAttr {
+        type Error = String;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+        fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+            let f = &Self::F;
+            let rem = c.remaining_str().trim();
+            let (ssrc_tok, kv_tok) = rem
+                .split_once(' ')
+                .ok_or_else(|| "missing space in ssrc line".to_owned())?;
+            let ssrc = c.parse_uint_str::<u32, _, _>(f.ssrc, ssrc_tok, |e| {
+                format!("invalid ssrc '{ssrc_tok}': {e}")
+            })?;
+            let cname = c.scope_str(f.kv_pair, kv_tok.trim(), |kc| {
+                let (_k, v) = kc
+                    .remaining_str()
+                    .split_once(':')
+                    .ok_or_else(|| "missing ':' in ssrc attr".to_owned())?;
+                Ok::<_, String>(kc.record_str(f.cname, v).to_owned())
+            })?;
+            c.computed(f.summary, || {
+                COMPUTED_EVAL_COUNT.with(|cnt| cnt.set(cnt.get() + 1));
+                (
+                    SyntaxValue::Text(Cow::Owned(format!("{ssrc:#x}={cname}"))),
+                    None,
+                )
+            });
+            Ok(Self { ssrc, cname })
+        }
+    }
+
+    #[test]
+    fn test_text_cursor_pointer_spans_hex_hint_error_pinning_and_attachment() {
+        COMPUTED_EVAL_COUNT.with(|cnt| cnt.set(0));
+        let line = "3405691582 cname:stream-alpha";
+        let parsed = DemoTextAttr::parse_text(line).unwrap();
+        assert_eq!(parsed.ssrc, 0xCAFE_BABE);
+        assert_eq!(parsed.cname, "stream-alpha");
+        assert_eq!(COMPUTED_EVAL_COUNT.with(Cell::get), 0);
+
+        let mut report = DemoTextAttr::inspect_text(line);
+        assert!(report.is_ok(), "tree:\n{}", report.tree);
+        assert_eq!(COMPUTED_EVAL_COUNT.with(Cell::get), 1);
+
+        let ssrc_node = report.tree.find_by_path("ssrc").unwrap();
+        assert_eq!(ssrc_node.span.byte_range(), 0..10);
+        assert_eq!(ssrc_node.coding, BitCoding::Text);
+        assert_eq!(ssrc_node.formatted_value(), "0xcafebabe");
+
+        let cname_node = report.tree.find_by_path("kv_pair.cname").unwrap();
+        assert_eq!(cname_node.span.byte_range(), 17..29);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(20, 0)),
+            BitHit::Node(cname_node.id)
+        );
+        let cname_id = cname_node.id;
+
+        // Attach a decoded binary SyntaxTree onto `cname_node`, then mount into an outer packet
+        // and verify attachment `parent_node` shifts cleanly!
+        let bin_rep = DummyPacket::inspect_slice(&[0xAA, 0x02, 0x00, 0x10]);
+        report.tree.attach_decoded(
+            cname_id,
+            "decoded_payload",
+            Bytes::from_static(&[0xAA, 0x02, 0x00, 0x10]),
+            bin_rep.tree,
+        );
+        assert_eq!(report.tree.attachments_for(cname_id).count(), 1);
+
+        let mut outer = DummyPacket::inspect_slice(&[0xAA, 0x01, 0x00, 0x1D]);
+        outer.tree.mount_subtree(NodeId(0), 4, report.tree);
+        let shifted_cname = outer.tree.find_by_path("demo_attr.kv_pair.cname").unwrap();
+        assert_eq!(shifted_cname.span.byte_range(), 21..33);
+        assert_eq!(outer.tree.attachments_for(shifted_cname.id).count(), 1);
+
+        // Invalid SSRC token pins diagnostic directly to bytes 0..7 ("999999x")
+        let bad = DemoTextAttr::inspect_text("999999x cname:stream-alpha");
+        assert!(bad.parsed.is_err());
+        let bad_ssrc = bad.tree.find_by_path("ssrc").unwrap();
+        assert_eq!(bad_ssrc.status, NodeStatus::Invalid);
+        assert_eq!(bad_ssrc.span.byte_range(), 0..7);
+        assert_eq!(bad.tree.diagnostics[0].node_id, bad_ssrc.id);
     }
 }

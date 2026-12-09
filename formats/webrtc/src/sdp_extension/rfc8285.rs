@@ -76,25 +76,46 @@ impl SdpAttributeExtension for ExtMap {
     }
 }
 
-impl FromStr for ExtMap {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+#[derive(wire_codec::WireSchema)]
+#[wire(name = "sdp_extmap")]
+#[wire_transient(id)]
+#[wire_transient(direction)]
+#[wire_transient(uri)]
+struct ExtMapSchema;
+
+impl wire_codec::TextInspect for ExtMap {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &ExtMapSchema::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &ExtMapSchema::F;
+        let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
         let id_part = parts
             .next()
             .ok_or_else(|| format!("missing id in extmap: {}", s))?;
-        let uri = parts
+        let uri_tok = parts
             .next()
-            .ok_or_else(|| format!("missing uri in extmap: {}", s))?
-            .to_owned();
-        let (id_str, direction) = match id_part.split_once('/') {
-            Some((id, dir)) => (id, Some(dir.to_owned())),
+            .ok_or_else(|| format!("missing uri in extmap: {}", s))?;
+        let (id_str, dir_str) = match id_part.split_once('/') {
+            Some((id, dir)) => (id, Some(dir)),
             None => (id_part, None),
         };
-        let id: u16 = id_str
-            .parse()
-            .map_err(|e| format!("invalid extmap id: {}", e))?;
+        let id: u16 =
+            cursor.parse_uint_str(f.id, id_str, |e| format!("invalid extmap id: {}", e))?;
+        let direction = match dir_str {
+            Some(d) => Some(cursor.try_map_str(f.direction, d, |v| Ok::<_, String>(v.to_owned()))?),
+            None => None,
+        };
+        let uri = cursor.try_map_str(f.uri, uri_tok, |v| Ok::<_, String>(v.to_owned()))?;
         Ok(Self { id, direction, uri })
+    }
+}
+
+impl FromStr for ExtMap {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use wire_codec::InspectLabel;
+
 use crate::{
     errors::FLVError,
     tag::{
@@ -9,7 +11,7 @@ use crate::{
 };
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum VideoPacketType {
     SequenceStart = 0,
     CodedFrames = 1,
@@ -100,7 +102,7 @@ impl TryInto<AVCPacketType> for VideoPacketType {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum VideoPacketModExType {
     TimestampOffsetNano = 0,
     // ...
@@ -124,7 +126,7 @@ impl TryFrom<u8> for VideoPacketModExType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum VideoFourCC {
     VP8,
     VP9,

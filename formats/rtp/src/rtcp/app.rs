@@ -1,5 +1,8 @@
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspectWith,
+    WireSchema,
+};
 
 use crate::{
     errors::RtpError,
@@ -47,11 +50,19 @@ impl RtcpPacketSizeTrait for RtcpAppPacket {
     }
 }
 
-impl WireDecodeWith<RtcpCommonHeader> for RtcpAppPacket {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtcp_app_packet")]
+#[wire_transient(ssrc, hex)]
+#[wire_transient(name, fourcc)]
+#[wire_transient(payload)]
+struct RtcpAppPacketSchema;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+impl WireInspectWith<RtcpCommonHeader> for RtcpAppPacket {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtcpAppPacketSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::App {
@@ -60,15 +71,27 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpAppPacket {
                 header.payload_type
             )));
         }
-        let ssrc = reader.read_u32_be()?;
-        let name = reader.read_array::<4>()?;
-        let payload = reader.read_remaining_bytes();
+        let f = &RtcpAppPacketSchema::F;
+        let ssrc = cursor.u32_be(f.ssrc)?;
+        let name = cursor.array::<4>(f.name)?;
+        let payload = cursor.remaining_bytes(f.payload);
         Ok(Self {
             header,
             ssrc,
             name,
             payload,
         })
+    }
+}
+
+impl WireDecodeWith<RtcpCommonHeader> for RtcpAppPacket {
+    type Error = RtpError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
     }
 }
 

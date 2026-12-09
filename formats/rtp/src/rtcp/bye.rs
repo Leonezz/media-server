@@ -1,6 +1,9 @@
 use num::ToPrimitive;
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspectWith,
+    WireSchema,
+};
 
 use crate::{
     errors::{RtpError, RtpResult},
@@ -55,11 +58,20 @@ impl RtcpPacketSizeTrait for RtcpByePacket {
     }
 }
 
-impl WireDecodeWith<RtcpCommonHeader> for RtcpByePacket {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtcp_bye_packet")]
+#[wire_transient(ssrc, hex)]
+#[wire_transient(reason_length)]
+#[wire_transient(leave_reason)]
+#[wire_transient(padding)]
+struct RtcpByePacketSchema;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+impl WireInspectWith<RtcpCommonHeader> for RtcpByePacket {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtcpByePacketSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::Bye {
@@ -68,20 +80,22 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpByePacket {
                 header.payload_type
             )));
         }
+        let f = &RtcpByePacketSchema::F;
         let mut ssrc_list = Vec::with_capacity(header.count as usize);
-        for _ in 0..header.count {
-            ssrc_list.push(reader.read_u32_be()?);
+        for i in 0..header.count as usize {
+            ssrc_list.push(cursor.u32_be_indexed(f.ssrc, i as u32)?);
         }
 
-        let leave_reason = if reader.has_remaining() {
-            let length = reader.read_u8()? as usize;
+        let leave_reason = if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+            let length = cursor.u8(f.reason_length)? as usize;
             let reason = if length > 0 {
-                Some(reader.read_utf8(length)?)
+                let bytes = cursor.bytes(f.leave_reason, length)?;
+                Some(String::from_utf8(bytes.to_vec())?)
             } else {
                 None
             };
-            if reader.has_remaining() {
-                reader.advance(reader.remaining())?;
+            if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+                let _ = cursor.remaining_bytes(f.padding);
             }
             reason
         } else {
@@ -93,6 +107,17 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpByePacket {
             ssrc_list,
             leave_reason,
         })
+    }
+}
+
+impl WireDecodeWith<RtcpCommonHeader> for RtcpByePacket {
+    type Error = RtpError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
     }
 }
 

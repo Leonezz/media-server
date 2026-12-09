@@ -1,5 +1,8 @@
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspectWith,
+    WireSchema,
+};
 
 use super::errors::RtpH264Error;
 
@@ -138,6 +141,31 @@ impl FUAPacket {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_fu_a")]
+#[wire_transient(fu_header)]
+#[wire_transient(payload)]
+struct FUAPacketSchema;
+
+impl WireInspectWith<FuIndicator> for FUAPacket {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &FUAPacketSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        indicator: FuIndicator,
+    ) -> Result<Self, Self::Error> {
+        let f = &FUAPacketSchema::F;
+        let fu_header: FUHeader = cursor.u8(f.fu_header)?.into();
+        let payload = cursor.remaining_bytes(f.payload);
+        Ok(Self {
+            indicator,
+            fu_header,
+            payload,
+        })
+    }
+}
+
 impl WireDecodeWith<FuIndicator> for FUAPacket {
     type Error = RtpH264Error;
 
@@ -145,13 +173,7 @@ impl WireDecodeWith<FuIndicator> for FUAPacket {
         reader: &mut ByteReader<B>,
         indicator: FuIndicator,
     ) -> Result<Self, Self::Error> {
-        let fu_header: FUHeader = reader.read_u8()?.into();
-        let payload = reader.read_remaining_bytes();
-        Ok(Self {
-            indicator,
-            fu_header,
-            payload,
-        })
+        Self::decode_wire_with(reader, indicator)
     }
 }
 
@@ -200,6 +222,34 @@ impl FUBPacket {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_fu_b")]
+#[wire_transient(fu_header)]
+#[wire_transient(decode_order_number)]
+#[wire_transient(payload)]
+struct FUBPacketSchema;
+
+impl WireInspectWith<FuIndicator> for FUBPacket {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &FUBPacketSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        indicator: FuIndicator,
+    ) -> Result<Self, Self::Error> {
+        let f = &FUBPacketSchema::F;
+        let fu_header: FUHeader = cursor.u8(f.fu_header)?.into();
+        let decode_order_number = cursor.u16_be(f.decode_order_number)?;
+        let payload = cursor.remaining_bytes(f.payload);
+        Ok(Self {
+            indicator,
+            fu_header,
+            decode_order_number,
+            payload,
+        })
+    }
+}
+
 impl WireDecodeWith<FuIndicator> for FUBPacket {
     type Error = RtpH264Error;
 
@@ -207,15 +257,7 @@ impl WireDecodeWith<FuIndicator> for FUBPacket {
         reader: &mut ByteReader<B>,
         indicator: FuIndicator,
     ) -> Result<Self, Self::Error> {
-        let fu_header: FUHeader = reader.read_u8()?.into();
-        let decode_order_number = reader.read_u16_be()?;
-        let payload = reader.read_remaining_bytes();
-        Ok(Self {
-            indicator,
-            fu_header,
-            decode_order_number,
-            payload,
-        })
+        Self::decode_wire_with(reader, indicator)
     }
 }
 
@@ -252,6 +294,29 @@ impl FragmentedUnit {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_fragmented_unit")]
+struct FragmentedUnitSchema;
+
+impl WireInspectWith<FuIndicator> for FragmentedUnit {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &FragmentedUnitSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        header: FuIndicator,
+    ) -> Result<Self, Self::Error> {
+        match header.fu_type {
+            FragmentationUnitPacketType::FUA => {
+                Ok(Self::FuA(FUAPacket::decode_wire_with(cursor, header)?))
+            }
+            FragmentationUnitPacketType::FUB => {
+                Ok(Self::FuB(FUBPacket::decode_wire_with(cursor, header)?))
+            }
+        }
+    }
+}
+
 impl WireDecodeWith<FuIndicator> for FragmentedUnit {
     type Error = RtpH264Error;
 
@@ -259,14 +324,7 @@ impl WireDecodeWith<FuIndicator> for FragmentedUnit {
         reader: &mut ByteReader<B>,
         header: FuIndicator,
     ) -> Result<Self, Self::Error> {
-        match header.fu_type {
-            FragmentationUnitPacketType::FUA => {
-                Ok(Self::FuA(FUAPacket::decode_with(reader, header)?))
-            }
-            FragmentationUnitPacketType::FUB => {
-                Ok(Self::FuB(FUBPacket::decode_with(reader, header)?))
-            }
-        }
+        Self::decode_wire_with(reader, header)
     }
 }
 

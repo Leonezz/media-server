@@ -4,15 +4,16 @@ use tokio_util::{
     codec::Decoder,
 };
 use wire_codec::{
-    ByteReader, ByteWriter, DEFAULT_MAX_WIRE_FRAME_LEN, FramedWireCodec, WireCodecError,
-    WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame,
+    ByteCursor, ByteReader, ByteWriter, DEFAULT_MAX_WIRE_FRAME_LEN, FramedWireCodec, StructSchema,
+    WireCodecError, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame, WireInspect,
+    WireInspectWith, WireSchema,
 };
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     loc::LocProperty,
     primitives::{GroupId, ObjectId, PublisherPriority, RequestId, SubgroupId, TrackAlias},
-    varint::{QuicVarInt, read_varint_u64, write_varint_u64},
+    varint::{QuicVarInt, read_varint_u64_cursor, write_varint_u64},
 };
 
 /// Unidirectional Fetch stream header type identifier (`0x05`).
@@ -160,13 +161,25 @@ impl WireEncode for UniStreamHeader {
     }
 }
 
-impl WireDecode for UniStreamHeader {
-    type Error = MoqFormatError;
+#[derive(WireSchema)]
+#[wire(name = "uni_stream_header")]
+#[wire_transient(stream_type, hex)]
+#[wire_transient(request_id)]
+#[wire_transient(track_alias)]
+#[wire_transient(group_id)]
+#[wire_transient(subgroup_id)]
+#[wire_transient(publisher_priority)]
+struct UniStreamHeaderSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let raw_type = read_varint_u64(reader, "uni_stream.type")?;
+impl WireInspect for UniStreamHeader {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &UniStreamHeaderSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &UniStreamHeaderSchema::F;
+        let raw_type = read_varint_u64_cursor(cursor, f.stream_type, "uni_stream.type")?;
         if raw_type == STREAM_TYPE_FETCH_HEADER {
-            let req_id = read_varint_u64(reader, "fetch_header.request_id")?;
+            let req_id = read_varint_u64_cursor(cursor, f.request_id, "fetch_header.request_id")?;
             return Ok(Self::Fetch(FetchHeader {
                 request_id: RequestId(req_id),
             }));
@@ -184,13 +197,18 @@ impl WireDecode for UniStreamHeader {
                     "reserved SUBGROUP_ID_MODE 0b11 in SUBGROUP_HEADER {raw_type:#x}"
                 )));
             }
-            let track_alias = read_varint_u64(reader, "subgroup_header.track_alias")?;
-            let group_id = read_varint_u64(reader, "subgroup_header.group_id")?;
+            let track_alias =
+                read_varint_u64_cursor(cursor, f.track_alias, "subgroup_header.track_alias")?;
+            let group_id = read_varint_u64_cursor(cursor, f.group_id, "subgroup_header.group_id")?;
             let subgroup_id_mode = match mode_bits {
                 0b00 => SubgroupIdMode::Zero,
                 0b01 => SubgroupIdMode::FirstObjectId,
                 0b10 => {
-                    let sub_id = read_varint_u64(reader, "subgroup_header.subgroup_id")?;
+                    let sub_id = read_varint_u64_cursor(
+                        cursor,
+                        f.subgroup_id,
+                        "subgroup_header.subgroup_id",
+                    )?;
                     SubgroupIdMode::Explicit(SubgroupId(sub_id))
                 }
                 _ => unreachable!(),
@@ -198,8 +216,8 @@ impl WireDecode for UniStreamHeader {
             let publisher_priority = if (raw_type & SubgroupHeader::BIT_DEFAULT_PRIORITY) != 0 {
                 None
             } else {
-                let p = reader
-                    .read_u8()
+                let p = cursor
+                    .u8(f.publisher_priority)
                     .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_header.priority"))?;
                 Some(PublisherPriority(p))
             };
@@ -216,6 +234,14 @@ impl WireDecode for UniStreamHeader {
         Err(MoqFormatError::ProtocolViolation(format!(
             "unknown MOQT unidirectional stream type {raw_type:#x}"
         )))
+    }
+}
+
+impl WireDecode for UniStreamHeader {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -385,30 +411,57 @@ impl WireEncodeWith<bool> for SubgroupObjectRecord {
     }
 }
 
-impl WireDecodeWith<bool> for SubgroupObjectRecord {
-    type Error = MoqFormatError;
+#[derive(WireSchema)]
+#[wire(name = "subgroup_object_record")]
+#[wire_transient(object_id_delta)]
+#[wire_transient(prop_len)]
+#[wire_transient(properties)]
+#[wire_transient(payload_len)]
+#[wire_transient(status)]
+#[wire_transient(payload)]
+struct SubgroupObjectRecordSchema;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+impl WireInspectWith<bool> for SubgroupObjectRecord {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &SubgroupObjectRecordSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         has_properties: bool,
     ) -> Result<Self, Self::Error> {
-        let object_id_delta = read_varint_u64(reader, "subgroup_object.id_delta")?;
+        let f = &SubgroupObjectRecordSchema::F;
+        let object_id_delta =
+            read_varint_u64_cursor(cursor, f.object_id_delta, "subgroup_object.id_delta")?;
         let properties = if has_properties {
-            let prop_len = read_varint_u64(reader, "subgroup_object.prop_len")? as usize;
-            let mut prop_reader = reader
-                .split_sub_reader(prop_len)
-                .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_object.properties"))?;
-            LocProperty::decode_object_properties_body(&mut prop_reader)?
+            let prop_len =
+                read_varint_u64_cursor(cursor, f.prop_len, "subgroup_object.prop_len")? as usize;
+            cursor
+                .sub_bytes(f.properties, prop_len, |sub| {
+                    let bytes = sub.remaining_bytes(f.properties);
+                    let mut prop_reader = ByteReader::new(bytes);
+                    LocProperty::decode_object_properties_body(&mut prop_reader)
+                })
+                .map_err(|e| match e {
+                    MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
+                        MoqFormatError::UnexpectedEof("subgroup_object.properties")
+                    }
+                    other => other,
+                })?
         } else {
             Vec::new()
         };
-        let payload_len = read_varint_u64(reader, "subgroup_object.payload_len")? as usize;
+        let payload_len =
+            read_varint_u64_cursor(cursor, f.payload_len, "subgroup_object.payload_len")? as usize;
         let (status, payload) = if payload_len == 0 {
-            let st = ObjectStatus::from_wire(read_varint_u64(reader, "subgroup_object.status")?)?;
+            let st = ObjectStatus::from_wire(read_varint_u64_cursor(
+                cursor,
+                f.status,
+                "subgroup_object.status",
+            )?)?;
             (st, Bytes::new())
         } else {
-            let data = reader
-                .read_bytes(payload_len)
+            let data = cursor
+                .bytes(f.payload, payload_len)
                 .map_err(|_| MoqFormatError::UnexpectedEof("subgroup_object.payload"))?;
             (ObjectStatus::Normal, data)
         };
@@ -418,6 +471,17 @@ impl WireDecodeWith<bool> for SubgroupObjectRecord {
             status,
             payload,
         })
+    }
+}
+
+impl WireDecodeWith<bool> for SubgroupObjectRecord {
+    type Error = MoqFormatError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        has_properties: bool,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, has_properties)
     }
 }
 
@@ -459,31 +523,72 @@ impl WireEncode for FetchObjectRecord {
     }
 }
 
-impl WireDecode for FetchObjectRecord {
-    type Error = MoqFormatError;
+#[derive(WireSchema)]
+#[wire(name = "fetch_object_record")]
+#[wire_transient(group_id)]
+#[wire_transient(subgroup_id)]
+#[wire_transient(object_id)]
+#[wire_transient(publisher_priority)]
+#[wire_transient(prop_len)]
+#[wire_transient(properties)]
+#[wire_transient(payload_len)]
+#[wire_transient(status)]
+#[wire_transient(payload)]
+struct FetchObjectRecordSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let group_id = GroupId(read_varint_u64(reader, "fetch_object.group_id")?);
-        let subgroup_id = SubgroupId(read_varint_u64(reader, "fetch_object.subgroup_id")?);
-        let object_id = ObjectId(read_varint_u64(reader, "fetch_object.object_id")?);
+impl WireInspect for FetchObjectRecord {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &FetchObjectRecordSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &FetchObjectRecordSchema::F;
+        let group_id = GroupId(read_varint_u64_cursor(
+            cursor,
+            f.group_id,
+            "fetch_object.group_id",
+        )?);
+        let subgroup_id = SubgroupId(read_varint_u64_cursor(
+            cursor,
+            f.subgroup_id,
+            "fetch_object.subgroup_id",
+        )?);
+        let object_id = ObjectId(read_varint_u64_cursor(
+            cursor,
+            f.object_id,
+            "fetch_object.object_id",
+        )?);
         let publisher_priority = PublisherPriority(
-            reader
-                .read_u8()
+            cursor
+                .u8(f.publisher_priority)
                 .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.priority"))?,
         );
-        let prop_len = read_varint_u64(reader, "fetch_object.prop_len")? as usize;
-        let mut prop_reader = reader
-            .split_sub_reader(prop_len)
-            .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.properties"))?;
-        let properties = LocProperty::decode_object_properties_body(&mut prop_reader)?;
+        let prop_len =
+            read_varint_u64_cursor(cursor, f.prop_len, "fetch_object.prop_len")? as usize;
+        let properties = cursor
+            .sub_bytes(f.properties, prop_len, |sub| {
+                let bytes = sub.remaining_bytes(f.properties);
+                let mut prop_reader = ByteReader::new(bytes);
+                LocProperty::decode_object_properties_body(&mut prop_reader)
+            })
+            .map_err(|e| match e {
+                MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
+                    MoqFormatError::UnexpectedEof("fetch_object.properties")
+                }
+                other => other,
+            })?;
 
-        let payload_len = read_varint_u64(reader, "fetch_object.payload_len")? as usize;
+        let payload_len =
+            read_varint_u64_cursor(cursor, f.payload_len, "fetch_object.payload_len")? as usize;
         let (status, payload) = if payload_len == 0 {
-            let st = ObjectStatus::from_wire(read_varint_u64(reader, "fetch_object.status")?)?;
+            let st = ObjectStatus::from_wire(read_varint_u64_cursor(
+                cursor,
+                f.status,
+                "fetch_object.status",
+            )?)?;
             (st, Bytes::new())
         } else {
-            let data = reader
-                .read_bytes(payload_len)
+            let data = cursor
+                .bytes(f.payload, payload_len)
                 .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.payload"))?;
             (ObjectStatus::Normal, data)
         };
@@ -497,6 +602,14 @@ impl WireDecode for FetchObjectRecord {
             status,
             payload,
         })
+    }
+}
+
+impl WireDecode for FetchObjectRecord {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -600,46 +713,89 @@ impl WireEncode for ObjectDatagram {
     }
 }
 
-impl WireDecode for ObjectDatagram {
-    type Error = MoqFormatError;
+#[derive(WireSchema)]
+#[wire(name = "object_datagram")]
+#[wire_transient(flags, hex)]
+#[wire_transient(track_alias)]
+#[wire_transient(group_id)]
+#[wire_transient(object_id)]
+#[wire_transient(publisher_priority)]
+#[wire_transient(properties)]
+#[wire_transient(status)]
+#[wire_transient(payload)]
+struct ObjectDatagramSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let flags = read_varint_u64(reader, "datagram.flags")?;
+impl WireInspect for ObjectDatagram {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &ObjectDatagramSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &ObjectDatagramSchema::F;
+        let flags = read_varint_u64_cursor(cursor, f.flags, "datagram.flags")?;
         if (flags & 0x10) != 0 || (flags & !0x2F) != 0 {
             return Err(MoqFormatError::ProtocolViolation(format!(
                 "invalid OBJECT_DATAGRAM flags {flags:#x}"
             )));
         }
-        let track_alias = TrackAlias(read_varint_u64(reader, "datagram.track_alias")?);
-        let group_id = GroupId(read_varint_u64(reader, "datagram.group_id")?);
+        let track_alias = TrackAlias(read_varint_u64_cursor(
+            cursor,
+            f.track_alias,
+            "datagram.track_alias",
+        )?);
+        let group_id = GroupId(read_varint_u64_cursor(
+            cursor,
+            f.group_id,
+            "datagram.group_id",
+        )?);
         let object_id = if (flags & Self::BIT_ZERO_OBJECT_ID) != 0 {
             Some(ObjectId(0))
         } else {
-            Some(ObjectId(read_varint_u64(reader, "datagram.object_id")?))
+            Some(ObjectId(read_varint_u64_cursor(
+                cursor,
+                f.object_id,
+                "datagram.object_id",
+            )?))
         };
         let publisher_priority = if (flags & Self::BIT_DEFAULT_PRIORITY) != 0 {
             None
         } else {
-            let p = reader
-                .read_u8()
+            let p = cursor
+                .u8(f.publisher_priority)
                 .map_err(|_| MoqFormatError::UnexpectedEof("datagram.priority"))?;
             Some(PublisherPriority(p))
         };
         let properties = if (flags & Self::BIT_PROPERTIES) != 0 {
-            LocProperty::decode_object_properties(reader)?
+            let prop_len =
+                read_varint_u64_cursor(cursor, f.properties, "datagram.prop_len")? as usize;
+            cursor
+                .sub_bytes(f.properties, prop_len, |sub| {
+                    let bytes = sub.remaining_bytes(f.properties);
+                    let mut prop_reader = ByteReader::new(bytes);
+                    LocProperty::decode_object_properties_body(&mut prop_reader)
+                })
+                .map_err(|e| match e {
+                    MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
+                        MoqFormatError::UnexpectedEof("datagram.properties")
+                    }
+                    other => other,
+                })?
         } else {
             Vec::new()
         };
         let (status, payload) = if (flags & Self::BIT_STATUS_MODE) != 0 {
-            let st = ObjectStatus::from_wire(read_varint_u64(reader, "datagram.status")?)?;
-            if reader.has_remaining() {
+            let st = ObjectStatus::from_wire(read_varint_u64_cursor(
+                cursor,
+                f.status,
+                "datagram.status",
+            )?)?;
+            if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
                 return Err(MoqFormatError::ProtocolViolation(
                     "trailing bytes in status OBJECT_DATAGRAM".to_owned(),
                 ));
             }
             (st, Bytes::new())
         } else {
-            (ObjectStatus::Normal, reader.read_remaining_bytes())
+            (ObjectStatus::Normal, cursor.remaining_bytes(f.payload))
         };
 
         Ok(Self {
@@ -652,5 +808,13 @@ impl WireDecode for ObjectDatagram {
             status,
             payload,
         })
+    }
+}
+
+impl WireDecode for ObjectDatagram {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }

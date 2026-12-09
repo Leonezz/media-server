@@ -1,8 +1,10 @@
 use std::{fmt, str::FromStr};
 
+use wire_codec::InspectLabel;
+
 use crate::codec::h264::errors::RtpH264Error;
 
-#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy, InspectLabel)]
 pub enum PacketizationMode {
     #[default]
     SingleNalu,

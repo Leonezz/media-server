@@ -63,16 +63,37 @@ impl SdpAttributeExtension for Group {
     }
 }
 
+#[derive(wire_codec::WireSchema)]
+#[wire(name = "sdp_group")]
+#[wire_transient(semantics)]
+#[wire_transient(mid)]
+struct GroupSchema;
+
+impl wire_codec::TextInspect for Group {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &GroupSchema::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &GroupSchema::F;
+        let mut parts = cursor.remaining_str().split_whitespace();
+        let semantics_tok = parts
+            .next()
+            .ok_or_else(|| "empty group attribute".to_owned())?;
+        let semantics = cursor.try_map_str(f.semantics, semantics_tok, |p| {
+            Ok::<_, String>(p.to_owned())
+        })?;
+        let mut mids = Vec::new();
+        for p in parts {
+            mids.push(cursor.try_map_str(f.mid, p, |m| Ok::<_, String>(m.to_owned()))?);
+        }
+        Ok(Self { semantics, mids })
+    }
+}
+
 impl FromStr for Group {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut parts = s.split_whitespace();
-        let semantics = parts
-            .next()
-            .ok_or_else(|| "empty group attribute".to_owned())?
-            .to_owned();
-        let mids = parts.map(|p| p.to_owned()).collect();
-        Ok(Self { semantics, mids })
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

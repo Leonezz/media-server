@@ -1,16 +1,34 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode};
+use wire_codec::{
+    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireInspect, WireSchema,
+};
 
 use crate::errors::FLVError;
 
 use super::{EncryptionFilterParams, EncryptionTagHeader, SelectiveEncryptionFilterParams};
 
-impl WireDecode for EncryptionTagHeader {
-    type Error = FLVError;
+#[derive(WireSchema)]
+#[wire(name = "encryption_tag_header")]
+#[wire_transient(num_filters)]
+#[wire_transient(amf_filter_name)]
+#[wire_computed(filter_name)]
+#[wire_transient(length)]
+struct EncryptionTagHeaderSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let num_filters = reader.read_u8()?;
-        let name = amf_formats::amf0::Value::decode(reader)?;
+impl WireInspect for EncryptionTagHeader {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &EncryptionTagHeaderSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &EncryptionTagHeaderSchema::F;
+        let num_filters = cursor.u8(f.num_filters)?;
+        let mut buf = [0u8; 512];
+        let peeked = cursor.peek_up_to(&mut buf);
+        let mut reader = ByteReader::from_slice(&buf[..peeked]);
+        let before = reader.remaining();
+        let name = amf_formats::amf0::Value::decode(&mut reader)?;
+        let consumed = before - reader.remaining();
+        cursor.advance(f.amf_filter_name, consumed)?;
         let filter_name = match name {
             amf_formats::amf0::Value::String(str) => str,
             _ => {
@@ -20,8 +38,14 @@ impl WireDecode for EncryptionTagHeader {
                 )));
             }
         };
+        cursor.computed(f.filter_name, || {
+            (
+                SyntaxValue::Text(std::borrow::Cow::Owned(filter_name.clone())),
+                None,
+            )
+        });
 
-        let length = reader.read_u24_be()?;
+        let length = cursor.u24_be(f.length)?;
         Ok(EncryptionTagHeader {
             num_filters,
             filter_name,
@@ -30,12 +54,56 @@ impl WireDecode for EncryptionTagHeader {
     }
 }
 
+impl WireDecode for EncryptionTagHeader {
+    type Error = FLVError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "encryption_filter_params")]
+#[wire_transient(iv)]
+struct EncryptionFilterParamsSchema;
+
+impl WireInspect for EncryptionFilterParams {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &EncryptionFilterParamsSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let iv = cursor.array::<16>(EncryptionFilterParamsSchema::F.iv)?;
+        Ok(Self { iv })
+    }
+}
+
 impl WireDecode for EncryptionFilterParams {
     type Error = FLVError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let iv = reader.read_array::<16>()?;
-        Ok(Self { iv })
+        Self::decode_wire(reader)
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "selective_encryption_filter_params")]
+#[wire_transient(encrypted_au)]
+#[wire_transient(iv, hex)]
+struct SelectiveEncryptionFilterParamsSchema;
+
+impl WireInspect for SelectiveEncryptionFilterParams {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &SelectiveEncryptionFilterParamsSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &SelectiveEncryptionFilterParamsSchema::F;
+        let byte = cursor.u8(f.encrypted_au)?;
+        let au = ((byte >> 7) & 0b1) != 0;
+        if au {
+            let iv = cursor.array::<16>(f.iv)?;
+            return Ok(Self { iv: Some(iv) });
+        }
+        Ok(SelectiveEncryptionFilterParams { iv: None })
     }
 }
 
@@ -43,12 +111,6 @@ impl WireDecode for SelectiveEncryptionFilterParams {
     type Error = FLVError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let byte = reader.read_u8()?;
-        let au = ((byte >> 7) & 0b1) != 0;
-        if au {
-            let iv = reader.read_array::<16>()?;
-            return Ok(Self { iv: Some(iv) });
-        }
-        Ok(SelectiveEncryptionFilterParams { iv: None })
+        Self::decode_wire(reader)
     }
 }

@@ -1,6 +1,8 @@
 //! @ses: RFC 7826 Table 4
 use std::fmt::Display;
 
+use wire_codec::InspectLabel;
+
 use crate::errors::RtspMessageError;
 
 pub mod status_description {
@@ -56,7 +58,7 @@ pub mod status_description {
 }
 
 #[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum RtspStatus {
     Continue = 100,
     OK = 200,

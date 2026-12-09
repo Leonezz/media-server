@@ -1,5 +1,8 @@
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
+    WireInspect, WireInspectWith, WireSchema,
+};
 
 use crate::{
     errors::{RtpError, RtpResult},
@@ -23,20 +26,38 @@ impl SenderInfo {
     pub const LEN: usize = 20;
 }
 
-impl WireDecode for SenderInfo {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtcp_sender_info")]
+#[wire_transient(ntp_timestamp, hex)]
+#[wire_transient(rtp_timestamp)]
+#[wire_transient(sender_packet_count)]
+#[wire_transient(sender_octet_count)]
+struct SenderInfoSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let ntp_timestamp = reader.read_u64_be()?;
-        let rtp_timestamp = reader.read_u32_be()?;
-        let sender_packet_count = reader.read_u32_be()?;
-        let sender_octet_count = reader.read_u32_be()?;
+impl WireInspect for SenderInfo {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &SenderInfoSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &SenderInfoSchema::F;
+        let ntp_timestamp = cursor.u64_be(f.ntp_timestamp)?;
+        let rtp_timestamp = cursor.u32_be(f.rtp_timestamp)?;
+        let sender_packet_count = cursor.u32_be(f.sender_packet_count)?;
+        let sender_octet_count = cursor.u32_be(f.sender_octet_count)?;
         Ok(Self {
             ntp_timestamp: ntp_timestamp.into(),
             rtp_timestamp,
             sender_packet_count,
             sender_octet_count,
         })
+    }
+}
+
+impl WireDecode for SenderInfo {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -134,11 +155,20 @@ impl RtcpPacketSizeTrait for RtcpSenderReport {
     }
 }
 
-impl WireDecodeWith<RtcpCommonHeader> for RtcpSenderReport {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "rtcp_sender_report")]
+#[wire_transient(sender_ssrc, hex)]
+#[wire_scope(sender_info)]
+#[wire_scope(report_block)]
+#[wire_transient(profile_specific_extension)]
+struct RtcpSenderReportSchema;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+impl WireInspectWith<RtcpCommonHeader> for RtcpSenderReport {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &RtcpSenderReportSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::SenderReport {
@@ -148,16 +178,21 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpSenderReport {
             )));
         }
 
-        let sender_ssrc = reader.read_u32_be()?;
-        let sender_info = SenderInfo::decode(reader)?;
+        let f = &RtcpSenderReportSchema::F;
+        let sender_ssrc = cursor.u32_be(f.sender_ssrc)?;
+        let sender_info = cursor.scope(f.sender_info, SenderInfo::decode_wire)?;
 
         let mut report_blocks = Vec::with_capacity(header.count as usize);
-        for _ in 0..header.count {
-            report_blocks.push(ReportBlock::decode(reader)?);
+        for i in 0..header.count as usize {
+            report_blocks.push(cursor.scope_indexed(
+                f.report_block,
+                i as u32,
+                ReportBlock::decode_wire,
+            )?);
         }
 
-        let profile_specific_extension = if reader.has_remaining() {
-            Some(reader.read_remaining_bytes())
+        let profile_specific_extension = if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+            Some(cursor.remaining_bytes(f.profile_specific_extension))
         } else {
             None
         };
@@ -169,6 +204,17 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpSenderReport {
             report_blocks,
             profile_specific_extension,
         })
+    }
+}
+
+impl WireDecodeWith<RtcpCommonHeader> for RtcpSenderReport {
+    type Error = RtpError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
     }
 }
 

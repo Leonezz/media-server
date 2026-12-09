@@ -93,29 +93,55 @@ impl SdpAttributeExtension for RtcpFb {
     }
 }
 
-impl FromStr for RtcpFb {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+#[derive(wire_codec::WireSchema)]
+#[wire(name = "sdp_rtcp_fb")]
+#[wire_transient(payload_type)]
+#[wire_transient(fb_type)]
+#[wire_computed(param)]
+struct RtcpFbSchema;
+
+impl wire_codec::TextInspect for RtcpFb {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &RtcpFbSchema::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &RtcpFbSchema::F;
+        let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
-        let payload_type = parts
+        let pt_tok = parts
             .next()
-            .ok_or_else(|| format!("missing pt in rtcp-fb: {}", s))?
-            .to_owned();
-        let fb_type = parts
+            .ok_or_else(|| format!("missing pt in rtcp-fb: {}", s))?;
+        let payload_type =
+            cursor.try_map_str(f.payload_type, pt_tok, |v| Ok::<_, String>(v.to_owned()))?;
+        let fb_tok = parts
             .next()
-            .ok_or_else(|| format!("missing fb_type in rtcp-fb: {}", s))?
-            .to_owned();
+            .ok_or_else(|| format!("missing fb_type in rtcp-fb: {}", s))?;
+        let fb_type = cursor.try_map_str(f.fb_type, fb_tok, |v| Ok::<_, String>(v.to_owned()))?;
         let rest: Vec<&str> = parts.collect();
         let param = if rest.is_empty() {
             None
         } else {
-            Some(rest.join(" "))
+            let joined = rest.join(" ");
+            cursor.computed(f.param, || {
+                (
+                    wire_codec::SyntaxValue::Text(std::borrow::Cow::Owned(joined.clone())),
+                    None,
+                )
+            });
+            Some(joined)
         };
         Ok(Self {
             payload_type,
             fb_type,
             param,
         })
+    }
+}
+
+impl FromStr for RtcpFb {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

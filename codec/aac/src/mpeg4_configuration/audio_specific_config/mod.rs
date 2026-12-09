@@ -4,8 +4,8 @@ use audio_object_type::AudioObjectType;
 use sampling_frequency_index::SamplingFrequencyIndex;
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    BitDecode, BitEncode, ByteReader, ByteWriter, MsbBitReader, MsbBitWriter, WireDecode,
-    WireEncode,
+    BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, MsbBitReader, MsbBitWriter,
+    StructSchema, WireDecode, WireEncode, WireInspect,
 };
 
 use crate::errors::{AACCodecError, AACCodecResult};
@@ -60,12 +60,25 @@ impl AudioSpecificConfig {
     }
 }
 
+impl WireInspect for AudioSpecificConfig {
+    type Error = AACCodecError;
+    const SCHEMA: &'static StructSchema = reader::AudioSpecificConfigSchema::schema();
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let rem = cursor.remaining();
+        cursor.msb_bits(
+            reader::AudioSpecificConfigSchema::bits_field(),
+            rem,
+            Self::decode_bits_cursor,
+        )
+    }
+}
+
 impl WireDecode for AudioSpecificConfig {
     type Error = AACCodecError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let bytes = reader.read_remaining_bytes();
-        Self::parse(&bytes)
+        Self::decode_wire(reader)
     }
 }
 

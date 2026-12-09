@@ -18,7 +18,10 @@
 //! ```
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::errors::RtpError;
 
@@ -378,18 +381,45 @@ impl Vp8PayloadDescriptor {
     }
 }
 
-impl WireDecode for Vp8PayloadDescriptor {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "vp8_payload_descriptor")]
+#[wire_transient(header_byte)]
+#[wire_transient(x)]
+#[wire_transient(r1)]
+#[wire_transient(n)]
+#[wire_transient(s)]
+#[wire_transient(r2)]
+#[wire_transient(pid)]
+#[wire_transient(ext_byte)]
+#[wire_transient(i)]
+#[wire_transient(l)]
+#[wire_transient(t)]
+#[wire_transient(k)]
+#[wire_transient(rsv)]
+#[wire_transient(picture_id)]
+#[wire_transient(tl0_pic_idx)]
+#[wire_transient(temporal_key)]
+struct Vp8PayloadDescriptorSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        if !reader.has_remaining() {
+impl WireInspect for Vp8PayloadDescriptor {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Vp8PayloadDescriptorSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Vp8PayloadDescriptorSchema::F;
+        if cursor.peek_up_to(&mut [0u8; 1]) == 0 {
             return Err(RtpError::EmptyPayload);
         }
-        let b0 = reader.read_u8()?;
-        let has_x = (b0 & 0x80) != 0;
-        let non_reference = (b0 & 0x20) != 0;
-        let start_of_partition = (b0 & 0x10) != 0;
-        let partition_index = Vp8PartitionIndex(b0 & 0x07);
+        let (has_x, non_reference, start_of_partition, partition_index) = cursor
+            .msb_fields::<1, _, _, RtpError, _>(f.header_byte, |b| {
+                let x = b.bit(f.x)?;
+                let _r1 = b.bit(f.r1)?;
+                let n = b.bit(f.n)?;
+                let s = b.bit(f.s)?;
+                let _r2 = b.bit(f.r2)?;
+                let pid = Vp8PartitionIndex(b.bits(f.pid, 3)? as u8);
+                Ok((x, n, s, pid))
+            })?;
 
         if !has_x {
             return Ok(Self {
@@ -402,16 +432,20 @@ impl WireDecode for Vp8PayloadDescriptor {
             });
         }
 
-        let x = reader.read_u8()?;
-        let has_i = (x & 0x80) != 0;
-        let has_l = (x & 0x40) != 0;
-        let has_t = (x & 0x20) != 0;
-        let has_k = (x & 0x10) != 0;
+        let (has_i, has_l, has_t, has_k) =
+            cursor.msb_fields::<1, _, _, RtpError, _>(f.ext_byte, |b| {
+                let i = b.bit(f.i)?;
+                let l = b.bit(f.l)?;
+                let t = b.bit(f.t)?;
+                let k = b.bit(f.k)?;
+                let _rsv = b.bits(f.rsv, 4)?;
+                Ok((i, l, t, k))
+            })?;
 
         let picture_id = if has_i {
-            let p0 = reader.read_u8()?;
+            let p0 = cursor.u8(f.picture_id)?;
             if (p0 & 0x80) != 0 {
-                let p1 = reader.read_u8()?;
+                let p1 = cursor.u8(f.picture_id)?;
                 let id15 = (u16::from(p0 & 0x7F) << 8) | u16::from(p1);
                 Some(Vp8PictureId::FifteenBit(PictureId15::from_masked(id15)))
             } else {
@@ -421,10 +455,14 @@ impl WireDecode for Vp8PayloadDescriptor {
             None
         };
 
-        let tl0_pic_idx = if has_l { Some(reader.read_u8()?) } else { None };
+        let tl0_pic_idx = if has_l {
+            Some(cursor.u8(f.tl0_pic_idx)?)
+        } else {
+            None
+        };
 
         let temporal_key = if has_t || has_k {
-            let tk = reader.read_u8()?;
+            let tk = cursor.u8(f.temporal_key)?;
             let t_info = Vp8TemporalLayerIndex {
                 tid: (tk >> 6) & 0x03,
                 layer_sync: (tk & 0x20) != 0,
@@ -448,6 +486,14 @@ impl WireDecode for Vp8PayloadDescriptor {
             tl0_pic_idx,
             temporal_key,
         })
+    }
+}
+
+impl WireDecode for Vp8PayloadDescriptor {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

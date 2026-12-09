@@ -55,17 +55,36 @@ impl SdpAttributeExtension for Fingerprint {
     }
 }
 
-impl FromStr for Fingerprint {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+#[derive(wire_codec::WireSchema)]
+#[wire(name = "sdp_fingerprint")]
+#[wire_transient(hash_func)]
+#[wire_transient(value)]
+struct FingerprintSchema;
+
+impl wire_codec::TextInspect for Fingerprint {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &FingerprintSchema::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &FingerprintSchema::F;
+        let s = cursor.remaining_str();
         let (hash_func, value) = s
             .trim()
             .split_once(' ')
             .ok_or_else(|| format!("invalid fingerprint attribute: {}", s))?;
-        Ok(Self {
-            hash_func: hash_func.to_lowercase(),
-            value: value.trim().to_uppercase(),
-        })
+        let hash_func = cursor.try_map_str(f.hash_func, hash_func, |h| {
+            Ok::<_, String>(h.to_lowercase())
+        })?;
+        let value =
+            cursor.try_map_str(f.value, value.trim(), |v| Ok::<_, String>(v.to_uppercase()))?;
+        Ok(Self { hash_func, value })
+    }
+}
+
+impl FromStr for Fingerprint {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

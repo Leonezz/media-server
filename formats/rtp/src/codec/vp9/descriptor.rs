@@ -3,7 +3,10 @@
 use std::num::{NonZeroU8, NonZeroU16};
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{
     codec::vp8::descriptor::{PictureId7, PictureId15, Vp8PictureId},
@@ -484,8 +487,9 @@ impl Vp9ScalabilityStructure {
         len
     }
 
-    fn decode_ss<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, RtpError> {
-        let hdr = reader.read_u8()?;
+    fn decode_ss_cursor<C: ByteCursor>(cursor: &mut C) -> Result<Self, RtpError> {
+        let f = &Vp9PayloadDescriptorSchema::F;
+        let hdr = cursor.u8(f.ss_header)?;
         let n_s = (hdr >> 5) & 0x07;
         let has_y = (hdr & 0x10) != 0;
         let has_g = (hdr & 0x08) != 0;
@@ -493,9 +497,9 @@ impl Vp9ScalabilityStructure {
         let resolutions = if has_y {
             let count = (n_s as usize) + 1;
             let mut v = Vec::with_capacity(count);
-            for _ in 0..count {
-                let w = reader.read_u16_be()?;
-                let h = reader.read_u16_be()?;
+            for _i in 0..count {
+                let w = cursor.u16_be(f.ss_width)?;
+                let h = cursor.u16_be(f.ss_height)?;
                 v.push(Vp9SpatialResolution::try_new(w, h)?);
             }
             Some(v)
@@ -504,16 +508,16 @@ impl Vp9ScalabilityStructure {
         };
 
         let picture_group = if has_g {
-            let n_g = reader.read_u8()? as usize;
+            let n_g = cursor.u8(f.ss_n_g)? as usize;
             let mut pg = Vec::with_capacity(n_g);
-            for _ in 0..n_g {
-                let b = reader.read_u8()?;
+            for i in 0..n_g {
+                let b = cursor.u8_indexed(f.ss_pg_header, i as u32)?;
                 let tid = (b >> 5) & 0x07;
                 let u = (b & 0x10) != 0;
                 let r = ((b >> 2) & 0x03) as usize;
                 let mut p_diffs = Vp9PDiffList::EMPTY;
                 for _ in 0..r {
-                    p_diffs.push(Vp9PDiff::try_new(reader.read_u8()?)?)?;
+                    p_diffs.push(Vp9PDiff::try_new(cursor.u8(f.ss_p_diff)?)?)?;
                 }
                 pg.push(Vp9PictureGroupEntry {
                     tid,
@@ -611,27 +615,65 @@ impl Vp9PayloadDescriptor {
     }
 }
 
-impl WireDecode for Vp9PayloadDescriptor {
-    type Error = RtpError;
+#[derive(WireSchema)]
+#[wire(name = "vp9_payload_descriptor")]
+#[wire_transient(header_byte)]
+#[wire_transient(i)]
+#[wire_transient(p)]
+#[wire_transient(l)]
+#[wire_transient(f_bit)]
+#[wire_transient(b_bit)]
+#[wire_transient(e_bit)]
+#[wire_transient(v_bit)]
+#[wire_transient(z_bit)]
+#[wire_transient(picture_id)]
+#[wire_transient(layer_header)]
+#[wire_transient(p_diff)]
+#[wire_transient(tl0_pic_idx)]
+#[wire_scope(scalability_structure)]
+#[wire_transient(ss_header)]
+#[wire_transient(ss_width)]
+#[wire_transient(ss_height)]
+#[wire_transient(ss_n_g)]
+#[wire_transient(ss_pg_header)]
+#[wire_transient(ss_p_diff)]
+struct Vp9PayloadDescriptorSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        if !reader.has_remaining() {
+impl WireInspect for Vp9PayloadDescriptor {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Vp9PayloadDescriptorSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Vp9PayloadDescriptorSchema::F;
+        if cursor.peek_up_to(&mut [0u8; 1]) == 0 {
             return Err(RtpError::EmptyPayload);
         }
-        let b0 = reader.read_u8()?;
-        let has_i = (b0 & 0x80) != 0;
-        let has_p = (b0 & 0x40) != 0;
-        let has_l = (b0 & 0x20) != 0;
-        let is_flexible = (b0 & 0x10) != 0;
-        let start_of_frame = (b0 & 0x08) != 0;
-        let end_of_frame = (b0 & 0x04) != 0;
-        let has_v = (b0 & 0x02) != 0;
-        let non_reference_for_upper_spatial = (b0 & 0x01) != 0;
+        let (
+            has_i,
+            has_p,
+            has_l,
+            is_flexible,
+            start_of_frame,
+            end_of_frame,
+            has_v,
+            non_reference_for_upper_spatial,
+        ) = cursor.msb_fields::<1, _, _, RtpError, _>(f.header_byte, |b| {
+            Ok((
+                b.bit(f.i)?,
+                b.bit(f.p)?,
+                b.bit(f.l)?,
+                b.bit(f.f_bit)?,
+                b.bit(f.b_bit)?,
+                b.bit(f.e_bit)?,
+                b.bit(f.v_bit)?,
+                b.bit(f.z_bit)?,
+            ))
+        })?;
 
         let picture_id = if has_i {
-            let p0 = reader.read_u8()?;
+            let p0 = cursor.u8(f.picture_id)?;
             if (p0 & 0x80) != 0 {
-                let p1 = reader.read_u8()?;
+                let p1 = cursor.u8(f.picture_id)?;
                 Some(Vp9PictureId::from_15bit_masked(
                     (u16::from(p0 & 0x7F) << 8) | u16::from(p1),
                 ))
@@ -644,7 +686,7 @@ impl WireDecode for Vp9PayloadDescriptor {
 
         let reference_mode = if is_flexible {
             let layer = if has_l {
-                Some(Vp9LayerHeader::from_byte(reader.read_u8()?))
+                Some(Vp9LayerHeader::from_byte(cursor.u8(f.layer_header)?))
             } else {
                 None
             };
@@ -657,7 +699,7 @@ impl WireDecode for Vp9PayloadDescriptor {
                                 .to_owned(),
                         ));
                     }
-                    let pd_byte = reader.read_u8()?;
+                    let pd_byte = cursor.u8(f.p_diff)?;
                     let pd = Vp9PDiff::try_new(pd_byte >> 1)?;
                     p_diffs.push(pd)?;
                     if (pd_byte & 0x01) == 0 {
@@ -668,8 +710,8 @@ impl WireDecode for Vp9PayloadDescriptor {
             Vp9ReferenceMode::Flexible { layer, p_diffs }
         } else {
             let layer = if has_l {
-                let lh = Vp9LayerHeader::from_byte(reader.read_u8()?);
-                let tl0 = reader.read_u8()?;
+                let lh = Vp9LayerHeader::from_byte(cursor.u8(f.layer_header)?);
+                let tl0 = cursor.u8(f.tl0_pic_idx)?;
                 Some((lh, tl0))
             } else {
                 None
@@ -681,7 +723,10 @@ impl WireDecode for Vp9PayloadDescriptor {
         };
 
         let scalability_structure = if has_v {
-            Some(Vp9ScalabilityStructure::decode_ss(reader)?)
+            Some(cursor.scope(
+                f.scalability_structure,
+                Vp9ScalabilityStructure::decode_ss_cursor,
+            )?)
         } else {
             None
         };
@@ -694,6 +739,14 @@ impl WireDecode for Vp9PayloadDescriptor {
             scalability_structure,
             non_reference_for_upper_spatial,
         })
+    }
+}
+
+impl WireDecode for Vp9PayloadDescriptor {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

@@ -2,7 +2,10 @@
 
 use codec_h264::nalu::NalUnit;
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::codec::h264::{errors::RtpH264Error, util};
 
@@ -63,19 +66,46 @@ impl Mtap16Format {
     }
 }
 
-impl WireDecode for Mtap16Format {
-    type Error = RtpH264Error;
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_mtap16")]
+#[wire_transient(decode_order_number_base)]
+#[wire_transient(nal_size)]
+#[wire_transient(don_diff)]
+#[wire_transient(ts_offset)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
+struct Mtap16FormatSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let decode_order_number_base = reader.read_u16_be()?;
-        let nal_units = util::read_aggregated_mtap16_nal_units(reader)?
-            .into_iter()
-            .map(MtapNalUnit::from)
-            .collect();
+impl WireInspect for Mtap16Format {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &Mtap16FormatSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Mtap16FormatSchema::F;
+        let decode_order_number_base = cursor.u16_be(f.decode_order_number_base)?;
+        let nal_units = util::read_aggregated_mtap16_nal_units(
+            cursor,
+            f.nal_size,
+            f.don_diff,
+            f.ts_offset,
+            f.nal_header,
+            f.nal_unit,
+        )?
+        .into_iter()
+        .map(MtapNalUnit::from)
+        .collect();
         Ok(Self {
             decode_order_number_base,
             nal_units,
         })
+    }
+}
+
+impl WireDecode for Mtap16Format {
+    type Error = RtpH264Error;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -142,19 +172,46 @@ impl Mtap24Format {
     }
 }
 
-impl WireDecode for Mtap24Format {
-    type Error = RtpH264Error;
+#[derive(WireSchema)]
+#[wire(name = "rtp_h264_mtap24")]
+#[wire_transient(decode_order_number_base)]
+#[wire_transient(nal_size)]
+#[wire_transient(don_diff)]
+#[wire_transient(ts_offset)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
+struct Mtap24FormatSchema;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let decode_order_number_base = reader.read_u16_be()?;
-        let nal_units = util::read_aggregated_mtap24_nal_units(reader)?
-            .into_iter()
-            .map(MtapNalUnit::from)
-            .collect();
+impl WireInspect for Mtap24Format {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &Mtap24FormatSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Mtap24FormatSchema::F;
+        let decode_order_number_base = cursor.u16_be(f.decode_order_number_base)?;
+        let nal_units = util::read_aggregated_mtap24_nal_units(
+            cursor,
+            f.nal_size,
+            f.don_diff,
+            f.ts_offset,
+            f.nal_header,
+            f.nal_unit,
+        )?
+        .into_iter()
+        .map(MtapNalUnit::from)
+        .collect();
         Ok(Self {
             decode_order_number_base,
             nal_units,
         })
+    }
+}
+
+impl WireDecode for Mtap24Format {
+    type Error = RtpH264Error;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

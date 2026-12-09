@@ -6,13 +6,20 @@ mod test;
 use std::fmt;
 
 use builder::RtspResponseBuilder;
+use wire_codec::WireSchema;
 
 use crate::{
     consts::{common::CRLF_STR, status::RtspStatus, version::RtspVersion},
     header::RtspHeaders,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtsp_response")]
+#[wire_scope(status_line)]
+#[wire_scope(header)]
+#[wire_transient(reason_phrase)]
+#[wire_transient(header_name)]
+#[wire_transient(header_value)]
 pub struct RtspResponse {
     status: RtspStatus,
     version: RtspVersion,

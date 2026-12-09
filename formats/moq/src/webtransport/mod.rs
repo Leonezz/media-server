@@ -6,11 +6,16 @@ use tokio_util::{
     bytes::{Buf, Bytes, BytesMut},
     codec::Decoder,
 };
-use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
+    WireFrame, WireInspect, WireSchema,
+};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
-    varint::{QUIC_VARINT_MAX, QuicVarInt, read_varint_u64, write_varint_u64},
+    varint::{
+        QUIC_VARINT_MAX, QuicVarInt, read_varint_u64, read_varint_u64_cursor, write_varint_u64,
+    },
     webtransport::qpack::{HeaderField, decode_qpack_headers, encode_qpack_headers},
 };
 
@@ -168,45 +173,70 @@ impl WireEncode for H3Frame {
     }
 }
 
+#[derive(WireSchema)]
+#[wire(name = "h3_frame")]
+#[wire_transient(frame_type)]
+#[wire_transient(frame_length)]
+#[wire_transient(frame_payload)]
+#[wire_transient(setting_id)]
+#[wire_transient(setting_val)]
+#[wire_transient(goaway_id)]
+struct H3FrameSchema;
+
+impl WireInspect for H3Frame {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &H3FrameSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &H3FrameSchema::F;
+        let frame_type = read_varint_u64_cursor(cursor, f.frame_type, "h3.frame_type")?;
+        let frame_len = read_varint_u64_cursor(cursor, f.frame_length, "h3.frame_length")? as usize;
+        cursor
+            .sub_bytes(f.frame_payload, frame_len, |payload| match frame_type {
+                Self::TYPE_DATA => Ok(Self::Data(payload.remaining_bytes(f.frame_payload))),
+                Self::TYPE_HEADERS => {
+                    let bytes = payload.remaining_bytes(f.frame_payload);
+                    let mut r = ByteReader::new(bytes);
+                    let headers = decode_qpack_headers(&mut r)?;
+                    Ok(Self::Headers(headers))
+                }
+                Self::TYPE_SETTINGS => {
+                    let mut settings = Vec::new();
+                    while payload.peek_up_to(&mut [0u8; 1]) > 0 {
+                        let k = read_varint_u64_cursor(payload, f.setting_id, "h3.settings.id")?;
+                        if matches!(k, 0x02..=0x05) {
+                            return Err(MoqFormatError::WebTransportFraming(format!(
+                                "reserved HTTP/2 setting {k:#x} in HTTP/3 SETTINGS"
+                            )));
+                        }
+                        let v = read_varint_u64_cursor(payload, f.setting_val, "h3.settings.val")?;
+                        settings.push((k, v));
+                    }
+                    Ok(Self::Settings(settings))
+                }
+                Self::TYPE_GOAWAY => {
+                    let id = read_varint_u64_cursor(payload, f.goaway_id, "h3.goaway.id")?;
+                    Ok(Self::Goaway(id))
+                }
+                other => Ok(Self::Unknown {
+                    frame_type: other,
+                    payload: payload.remaining_bytes(f.frame_payload),
+                }),
+            })
+            .map_err(|e| match e {
+                MoqFormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. }) => {
+                    MoqFormatError::UnexpectedEof("h3.frame_payload")
+                }
+                other => other,
+            })
+    }
+}
+
 impl WireDecode for H3Frame {
     type Error = MoqFormatError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let frame_type = read_varint_u64(reader, "h3.frame_type")?;
-        let frame_len = read_varint_u64(reader, "h3.frame_length")? as usize;
-        let mut payload = reader
-            .split_sub_reader(frame_len)
-            .map_err(|_| MoqFormatError::UnexpectedEof("h3.frame_payload"))?;
-
-        match frame_type {
-            Self::TYPE_DATA => Ok(Self::Data(payload.read_remaining_bytes())),
-            Self::TYPE_HEADERS => {
-                let headers = decode_qpack_headers(&mut payload)?;
-                Ok(Self::Headers(headers))
-            }
-            Self::TYPE_SETTINGS => {
-                let mut settings = Vec::new();
-                while payload.has_remaining() {
-                    let k = read_varint_u64(&mut payload, "h3.settings.id")?;
-                    if matches!(k, 0x02..=0x05) {
-                        return Err(MoqFormatError::WebTransportFraming(format!(
-                            "reserved HTTP/2 setting {k:#x} in HTTP/3 SETTINGS"
-                        )));
-                    }
-                    let v = read_varint_u64(&mut payload, "h3.settings.val")?;
-                    settings.push((k, v));
-                }
-                Ok(Self::Settings(settings))
-            }
-            Self::TYPE_GOAWAY => {
-                let id = read_varint_u64(&mut payload, "h3.goaway.id")?;
-                Ok(Self::Goaway(id))
-            }
-            other => Ok(Self::Unknown {
-                frame_type: other,
-                payload: payload.read_remaining_bytes(),
-            }),
-        }
+        Self::decode_wire(reader)
     }
 }
 

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
+use wire_codec::{
+    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireDecodeWith, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use crate::{
     errors::FLVError,
@@ -20,52 +23,73 @@ use super::{
     ex_audio_header::{AudioModEx, ExAudioTagHeader},
 };
 
-impl WireDecodeWith<u8> for ExAudioTagHeader {
-    type Error = FLVError;
+#[derive(WireSchema)]
+#[wire(name = "ex_audio_tag_header")]
+#[wire_transient(packet_type)]
+#[wire_transient(mod_ex_data_size)]
+#[wire_transient(mod_ex_data)]
+#[wire_computed(timestamp_nano)]
+#[wire_transient(multi_track_type)]
+#[wire_transient(four_cc, fourcc)]
+#[wire_transient(track_id)]
+#[wire_transient(track_data_size)]
+#[wire_transient(track_payload)]
+struct ExAudioTagHeaderSchema;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-        header: u8,
-    ) -> Result<Self, Self::Error> {
+impl WireInspectWith<u8> for ExAudioTagHeader {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &ExAudioTagHeaderSchema::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(cursor: &mut C, header: u8) -> Result<Self, Self::Error> {
+        let f = &ExAudioTagHeaderSchema::F;
         let mut audio_packet_type: AudioPacketType = (header & 0b1111).try_into()?;
         let mut timestamp_nano: Option<u32> = None;
         let mut audio_four_cc: AudioFourCC = AudioFourCC::AAC;
         let mut audio_multi_track_type: Option<AvMultiTrackType> = None;
 
         while audio_packet_type == AudioPacketType::ModEx {
-            let mut mod_ex_data_size = reader.read_u8()? as usize + 1;
+            let first_size = cursor.u8(f.mod_ex_data_size)? as usize;
+            let mut mod_ex_data_size = first_size + 1;
             if mod_ex_data_size == 256 {
-                mod_ex_data_size = reader.read_u16_be()? as usize + 1;
+                mod_ex_data_size = cursor.u16_be(f.mod_ex_data_size)? as usize + 1;
             }
 
-            let mut mod_ex_reader = reader.split_sub_reader(mod_ex_data_size)?;
+            let mod_ex_data = cursor.sub_bytes(f.mod_ex_data_size, mod_ex_data_size, |sub| {
+                Ok::<_, FLVError>(sub.remaining_bytes(f.mod_ex_data))
+            })?;
 
-            let byte = reader.read_u8()?;
+            let byte = cursor.u8(f.packet_type)?;
             let audio_packet_mod_ex_type: AudioPacketModExType =
                 ((byte >> 4) & 0b1111).try_into()?;
             audio_packet_type = (byte & 0b1111).try_into()?;
 
             match audio_packet_mod_ex_type {
                 AudioPacketModExType::TimestampOffsetNano => {
-                    timestamp_nano = Some(mod_ex_reader.read_u24_be()?);
+                    let mut mod_ex_reader = ByteReader::new(mod_ex_data);
+                    let nano = mod_ex_reader.read_u24_be()?;
+                    cursor.computed(f.timestamp_nano, || (SyntaxValue::UInt(nano as u64), None));
+                    timestamp_nano = Some(nano);
                 }
             }
         }
 
         if audio_packet_type == AudioPacketType::MultiTrack {
-            let byte = reader.read_u8()?;
-            audio_multi_track_type = Some(((byte >> 4) & 0b1111).try_into()?);
+            let mtt = cursor.try_map_u8(f.multi_track_type, |byte| {
+                let mtt: AvMultiTrackType = ((byte >> 4) & 0b1111).try_into()?;
+                let pkt: AudioPacketType = (byte & 0b1111).try_into()?;
+                if pkt == AudioPacketType::MultiTrack {
+                    return Err(FLVError::UnknownAudioPacketType(pkt.into()));
+                }
+                audio_packet_type = pkt;
+                Ok(mtt)
+            })?;
+            audio_multi_track_type = Some(mtt);
 
-            audio_packet_type = (byte & 0b1111).try_into()?;
-            if audio_packet_type == AudioPacketType::MultiTrack {
-                return Err(FLVError::UnknownAudioPacketType(audio_packet_type.into()));
-            }
-
-            if audio_multi_track_type.unwrap() != AvMultiTrackType::ManyTracksManyCodecs {
-                audio_four_cc = reader.read_u32_be()?.try_into()?;
+            if mtt != AvMultiTrackType::ManyTracksManyCodecs {
+                audio_four_cc = cursor.try_map_u32_be(f.four_cc, AudioFourCC::try_from)?;
             }
         } else {
-            audio_four_cc = reader.read_u32_be()?.try_into()?;
+            audio_four_cc = cursor.try_map_u32_be(f.four_cc, AudioFourCC::try_from)?;
         }
 
         let mut tracks: HashMap<u8, AudioTrackInfo> = HashMap::new();
@@ -83,10 +107,10 @@ impl WireDecodeWith<u8> for ExAudioTagHeader {
                 }
                 Some(multi_track_type) => {
                     if multi_track_type == AvMultiTrackType::ManyTracksManyCodecs {
-                        audio_four_cc = reader.read_u32_be()?.try_into()?;
+                        audio_four_cc = cursor.try_map_u32_be(f.four_cc, AudioFourCC::try_from)?;
                     }
 
-                    let track_id = reader.read_u8()?;
+                    let track_id = cursor.u8(f.track_id)?;
                     tracks.insert(
                         track_id,
                         AudioTrackInfo {
@@ -94,8 +118,8 @@ impl WireDecodeWith<u8> for ExAudioTagHeader {
                         },
                     );
                     if multi_track_type != AvMultiTrackType::OneTrack {
-                        let track_data_size = reader.read_u24_be()? as usize;
-                        reader.advance(track_data_size)?;
+                        let track_data_size = cursor.u24_be(f.track_data_size)? as usize;
+                        cursor.advance(f.track_payload, track_data_size)?;
                     } else {
                         break;
                     }
@@ -111,20 +135,42 @@ impl WireDecodeWith<u8> for ExAudioTagHeader {
     }
 }
 
-impl WireDecode for AudioMultichannelConfig {
+impl WireDecodeWith<u8> for ExAudioTagHeader {
     type Error = FLVError;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let audio_channel_order: AudioChannelOrder = reader.read_u8()?.try_into()?;
-        let channel_cnt = reader.read_u8()? as usize;
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: u8,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "audio_multichannel_config")]
+#[wire_transient(channel_order)]
+#[wire_transient(channel_count)]
+#[wire_transient(channel_mask, hex)]
+#[wire_transient(channel_mapping)]
+struct AudioMultichannelConfigSchema;
+
+impl WireInspect for AudioMultichannelConfig {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &AudioMultichannelConfigSchema::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &AudioMultichannelConfigSchema::F;
+        let audio_channel_order =
+            cursor.try_map_u8(f.channel_order, AudioChannelOrder::try_from)?;
+        let channel_cnt = cursor.u8(f.channel_count)? as usize;
         let mapping = match audio_channel_order {
             AudioChannelOrder::Unspecified => vec![AudioChannel::Unknown; channel_cnt],
             AudioChannelOrder::Native => {
-                let channel_mask = reader.read_u32_be()?;
+                let channel_mask = cursor.u32_be(f.channel_mask)?;
                 read_channels_from_mask(channel_mask)
             }
             AudioChannelOrder::Custom => {
-                let channels = reader.read_vec(channel_cnt)?;
+                let channels = cursor.bytes(f.channel_mapping, channel_cnt)?;
                 let mut channel_mapping = Vec::with_capacity(channel_cnt);
                 for v in channels {
                     channel_mapping.push(v.try_into()?);
@@ -132,9 +178,18 @@ impl WireDecode for AudioMultichannelConfig {
                 channel_mapping
             }
         };
+
         Ok(Self {
             channel_order: audio_channel_order,
             channel_mapping: mapping,
         })
+    }
+}
+
+impl WireDecode for AudioMultichannelConfig {
+    type Error = FLVError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }

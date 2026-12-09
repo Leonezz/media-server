@@ -6,6 +6,8 @@ use codec_common::{
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
 };
 
+use wire_codec::{InspectLabel, WireSchema};
+
 use crate::errors::FLVError;
 
 use super::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader;
@@ -28,7 +30,7 @@ use super::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader;
 /// 15 = Device-specific sound
 /// Formats 7, 8, 14, and 15 are reserved
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
 pub enum SoundFormat {
     LinearPCM = 0,
     ADPCM = 1,
@@ -81,7 +83,7 @@ impl TryFrom<u8> for SoundFormat {
 /// 2 = 22 kHz
 /// 3 = 44 kHz
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
 pub enum SoundRate {
     KHZ5D5 = 0,
     KHZ11 = 1,
@@ -138,7 +140,7 @@ impl TryFrom<u8> for SoundRate {
 /// 0 = 8-bit samples
 /// 1 = 16-bit samples
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
 pub enum SoundSize {
     Bit8 = 0,
     #[default]
@@ -185,7 +187,7 @@ impl From<u8> for SoundSize {
 /// 0 = Mono sound
 /// 1 = Stereo sound
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
 pub enum SoundType {
     Mono = 0,
     #[default]
@@ -231,7 +233,7 @@ impl From<u8> for SoundType {
 /// 0 = AAC sequence header
 /// 1 = AAC raw
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, InspectLabel)]
 pub enum AACPacketType {
     AACSequenceHeader = 0,
     AACRaw = 1,
@@ -252,7 +254,9 @@ impl From<u8> for AACPacketType {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, WireSchema)]
+#[wire(name = "legacy_audio_tag_header")]
+#[wire_scope(flags)]
 pub struct LegacyAudioTagHeader {
     pub sound_format: SoundFormat,
     pub sound_rate: SoundRate,
