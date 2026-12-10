@@ -2,7 +2,7 @@ use std::backtrace::Backtrace;
 
 use num::ToPrimitive;
 use tokio_util::{bytes::Buf, either::Either};
-use wire_codec::{ByteReader, WireDecodeWith};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 
 use crate::{chunk::errors::ChunkMessageError, commands::consts::s2c_command_names};
 
@@ -14,11 +14,12 @@ use super::{
     RtmpS2CCommandsType, SeekCommand, consts::c2s_command_names,
 };
 
-impl WireDecodeWith<amf_formats::Version> for RtmpC2SCommands {
+impl WireInspectWith<amf_formats::Version> for RtmpC2SCommands {
     type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
@@ -30,38 +31,38 @@ impl WireDecodeWith<amf_formats::Version> for RtmpC2SCommands {
 
         match command_name.as_str() {
             c2s_command_names::CONNECT => Ok(RtmpC2SCommands::Connect(
-                ConnectCommandRequest::decode_with(reader, header)?,
+                ConnectCommandRequest::decode_wire_with(reader, header)?,
             )),
             c2s_command_names::CLOSE => todo!(),
             c2s_command_names::CREATE_STREAM => Ok(RtmpC2SCommands::CreateStream(
-                CreateStreamCommandRequest::decode_with(reader, header)?,
+                CreateStreamCommandRequest::decode_wire_with(reader, header)?,
             )),
-            c2s_command_names::PLAY => Ok(RtmpC2SCommands::Play(PlayCommand::decode_with(
+            c2s_command_names::PLAY => Ok(RtmpC2SCommands::Play(PlayCommand::decode_wire_with(
                 reader, header,
             )?)),
-            c2s_command_names::PLAY2 => Ok(RtmpC2SCommands::Play2(Play2Command::decode_with(
+            c2s_command_names::PLAY2 => Ok(RtmpC2SCommands::Play2(Play2Command::decode_wire_with(
                 reader, header,
             )?)),
             c2s_command_names::DELETE_STREAM => Ok(RtmpC2SCommands::DeleteStream(
-                DeleteStreamCommand::decode_with(reader, header)?,
+                DeleteStreamCommand::decode_wire_with(reader, header)?,
             )),
             c2s_command_names::CLOSE_STREAM => todo!(),
             c2s_command_names::RECEIVE_AUDIO => Ok(RtmpC2SCommands::ReceiveAudio(
-                ReceiveAudioCommand::decode_with(reader, header)?,
+                ReceiveAudioCommand::decode_wire_with(reader, header)?,
             )),
             c2s_command_names::RECEIVE_VIDEO => Ok(RtmpC2SCommands::ReceiveVideo(
-                ReceiveVideoCommand::decode_with(reader, header)?,
+                ReceiveVideoCommand::decode_wire_with(reader, header)?,
             )),
             c2s_command_names::PUBLISH => Ok(RtmpC2SCommands::Publish(
-                PublishCommand::decode_with(reader, header)?,
+                PublishCommand::decode_wire_with(reader, header)?,
             )),
-            c2s_command_names::SEEK => Ok(RtmpC2SCommands::Seek(SeekCommand::decode_with(
+            c2s_command_names::SEEK => Ok(RtmpC2SCommands::Seek(SeekCommand::decode_wire_with(
                 reader, header,
             )?)),
-            c2s_command_names::PAUSE => Ok(RtmpC2SCommands::Pause(PauseCommand::decode_with(
+            c2s_command_names::PAUSE => Ok(RtmpC2SCommands::Pause(PauseCommand::decode_wire_with(
                 reader, header,
             )?)),
-            procedure_name => Ok(RtmpC2SCommands::Call(CallCommandRequest::decode_with(
+            procedure_name => Ok(RtmpC2SCommands::Call(CallCommandRequest::decode_wire_with(
                 reader,
                 (header, procedure_name.to_owned()),
             )?)),
@@ -69,11 +70,23 @@ impl WireDecodeWith<amf_formats::Version> for RtmpC2SCommands {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for ConnectCommandRequest {
+impl WireDecodeWith<amf_formats::Version> for RtmpC2SCommands {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for ConnectCommandRequest {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -99,8 +112,11 @@ impl WireDecodeWith<amf_formats::Version> for ConnectCommandRequest {
         let command_object_map = command_object_map.expect("there must be some value");
         let command_object: ConnectCommandRequestObject = command_object_map.try_into()?;
 
-        let optional_user_arguments =
-            amf_formats::Value::read_object(reader, header).unwrap_or(None);
+        let optional_user_arguments = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, header).unwrap_or(None)
+        } else {
+            None
+        };
         Ok(ConnectCommandRequest {
             command_name: c2s_command_names::CONNECT.to_string(),
             transaction_id,
@@ -110,11 +126,23 @@ impl WireDecodeWith<amf_formats::Version> for ConnectCommandRequest {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandRequest {
+impl WireDecodeWith<amf_formats::Version> for ConnectCommandRequest {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for CreateStreamCommandRequest {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?.ok_or_else(|| {
@@ -124,7 +152,11 @@ impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandRequest {
             }
         })?;
 
-        let command_object = amf_formats::Value::read_object(reader, header).unwrap_or(None);
+        let command_object = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, header).unwrap_or(None)
+        } else {
+            None
+        };
         Ok(CreateStreamCommandRequest {
             command_name: c2s_command_names::CREATE_STREAM.to_string(),
             transaction_id,
@@ -133,11 +165,23 @@ impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandRequest {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for PlayCommand {
+impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandRequest {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for PlayCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -172,8 +216,16 @@ impl WireDecodeWith<amf_formats::Version> for PlayCommand {
             })?
             .to_i64()
             .expect("overflow i64");
-        let duration = amf_formats::Value::read_number(reader, header).unwrap_or(None);
-        let reset = amf_formats::Value::read_bool(reader, header).unwrap_or(None);
+        let duration = if reader.has_remaining() {
+            amf_formats::Value::read_number(reader, header).unwrap_or(None)
+        } else {
+            None
+        };
+        let reset = if reader.has_remaining() {
+            amf_formats::Value::read_bool(reader, header).unwrap_or(None)
+        } else {
+            None
+        };
         Ok(PlayCommand {
             _command_name: c2s_command_names::PLAY.to_string(),
             _transaction_id: transaction_id,
@@ -185,11 +237,23 @@ impl WireDecodeWith<amf_formats::Version> for PlayCommand {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for Play2Command {
+impl WireDecodeWith<amf_formats::Version> for PlayCommand {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for Play2Command {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -212,21 +276,38 @@ impl WireDecodeWith<amf_formats::Version> for Play2Command {
             }
         })?;
 
+        let parameters = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, header)
+                .unwrap_or(None)
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         Ok(Play2Command {
             _command_name: c2s_command_names::PLAY2.to_string(),
             _transaction_id: transaction_id,
-            parameters: amf_formats::Value::read_object(reader, header)
-                .unwrap_or(None)
-                .unwrap_or_default(),
+            parameters,
         })
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for DeleteStreamCommand {
+impl WireDecodeWith<amf_formats::Version> for Play2Command {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for DeleteStreamCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -262,11 +343,23 @@ impl WireDecodeWith<amf_formats::Version> for DeleteStreamCommand {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for ReceiveAudioCommand {
+impl WireDecodeWith<amf_formats::Version> for DeleteStreamCommand {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for ReceiveAudioCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -304,11 +397,23 @@ impl WireDecodeWith<amf_formats::Version> for ReceiveAudioCommand {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for ReceiveVideoCommand {
+impl WireDecodeWith<amf_formats::Version> for ReceiveAudioCommand {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for ReceiveVideoCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -346,11 +451,23 @@ impl WireDecodeWith<amf_formats::Version> for ReceiveVideoCommand {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for PublishCommand {
+impl WireDecodeWith<amf_formats::Version> for ReceiveVideoCommand {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for PublishCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -407,11 +524,23 @@ impl WireDecodeWith<amf_formats::Version> for PublishCommand {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for SeekCommand {
+impl WireDecodeWith<amf_formats::Version> for PublishCommand {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for SeekCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -449,11 +578,23 @@ impl WireDecodeWith<amf_formats::Version> for SeekCommand {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for PauseCommand {
+impl WireDecodeWith<amf_formats::Version> for SeekCommand {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for PauseCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let transaction_id = amf_formats::Value::read_number(reader, header)?
@@ -497,11 +638,23 @@ impl WireDecodeWith<amf_formats::Version> for PauseCommand {
     }
 }
 
-impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
+impl WireDecodeWith<amf_formats::Version> for PauseCommand {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<(amf_formats::Version, String)> for CallCommandRequest {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: (amf_formats::Version, String),
     ) -> Result<Self, Self::Error> {
         let transaction_id =
@@ -513,7 +666,11 @@ impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
             })?;
         let command_object = amf_formats::Value::read_object(reader, header.0)?;
 
-        let optional_arguments = amf_formats::Value::decode_with(reader, header.0).ok();
+        let optional_arguments = if reader.has_remaining() {
+            amf_formats::Value::decode_wire_with(reader, header.0).ok()
+        } else {
+            None
+        };
         Ok(CallCommandRequest {
             procedure_name: header.1,
             transaction_id,
@@ -523,15 +680,26 @@ impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for RtmpS2CCommands {
+impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        header: (amf_formats::Version, String),
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for RtmpS2CCommands {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         version: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
-        let mut peek = reader.clone();
-        let cmd_name = amf_formats::Value::read_string(&mut peek, version)?.ok_or_else(|| {
+        let cmd_name = amf_formats::Value::read_string(reader, version)?.ok_or_else(|| {
             ChunkMessageError::UnexpectedAmfType {
                 amf_type: "expect s2c command name string".to_owned(),
                 backtrace: Backtrace::capture(),
@@ -539,29 +707,110 @@ impl WireDecodeWith<amf_formats::Version> for RtmpS2CCommands {
         })?;
 
         if cmd_name == s2c_command_names::ON_STATUS {
-            return OnStatusCommand::decode_with(reader, version).map(RtmpS2CCommands::OnStatus);
+            return decode_on_status_tail(reader, version, cmd_name).map(RtmpS2CCommands::OnStatus);
         }
 
-        let tx_id = amf_formats::Value::read_number(&mut peek, version)?.unwrap_or(0.0);
-        if (tx_id - 1.0).abs() < f64::EPSILON {
-            let mut candidate = reader.clone();
-            if let Ok(resp) = ConnectCommandResponse::decode_with(&mut candidate, version)
-                && resp.properties.is_some()
-            {
-                *reader = candidate;
-                return Ok(RtmpS2CCommands::Connect(resp));
+        let tx_id = amf_formats::Value::read_number(reader, version)?.ok_or_else(|| {
+            ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect number type".to_owned(),
+                backtrace: Backtrace::capture(),
+            }
+        })?;
+
+        let is_result_or_error =
+            cmd_name == s2c_command_names::RESULT || cmd_name == s2c_command_names::ERROR;
+
+        let third_obj = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, version).unwrap_or(None)
+        } else {
+            None
+        };
+
+        if is_result_or_error && (tx_id - 1.0).abs() < f64::EPSILON && third_obj.is_some() {
+            let information = if reader.has_remaining() {
+                amf_formats::Value::decode_wire_with(reader, version).ok()
+            } else {
+                None
+            };
+            return Ok(RtmpS2CCommands::Connect(ConnectCommandResponse {
+                success: cmd_name == s2c_command_names::RESULT,
+                transaction_id: tx_id.to_u8().expect("transaction id overflow u8"),
+                properties: third_obj,
+                information: information.map(Either::Left),
+            }));
+        }
+
+        if is_result_or_error && reader.has_remaining() {
+            let mut num_peek = [0u8; 16];
+            let peek_len = reader.peek_up_to(&mut num_peek);
+            let mut num_reader = ByteReader::from_slice(&num_peek[..peek_len]);
+            if matches!(
+                amf_formats::Value::read_number(&mut num_reader, version),
+                Ok(Some(_))
+            ) {
+                let stream_id =
+                    amf_formats::Value::read_number(reader, version)?.ok_or_else(|| {
+                        ChunkMessageError::UnexpectedAmfType {
+                            amf_type: "expect number type".to_owned(),
+                            backtrace: Backtrace::capture(),
+                        }
+                    })?;
+                return Ok(RtmpS2CCommands::CreateStream(CreateStreamCommandResponse {
+                    success: cmd_name == s2c_command_names::RESULT,
+                    transaction_id: tx_id,
+                    command_object: third_obj,
+                    stream_id,
+                }));
             }
         }
 
-        {
-            let mut candidate = reader.clone();
-            if let Ok(resp) = CreateStreamCommandResponse::decode_with(&mut candidate, version) {
-                *reader = candidate;
-                return Ok(RtmpS2CCommands::CreateStream(resp));
-            }
-        }
+        let response = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, version).unwrap_or(None)
+        } else {
+            None
+        };
+        Ok(RtmpS2CCommands::Call(CallCommandResponse {
+            command_name: cmd_name,
+            transaction_id: tx_id,
+            command_object: third_obj,
+            response,
+        }))
+    }
+}
 
-        CallCommandResponse::decode_with(reader, version).map(RtmpS2CCommands::Call)
+impl WireDecodeWith<amf_formats::Version> for RtmpS2CCommands {
+    type Error = ChunkMessageError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<(amf_formats::Version, RtmpS2CCommandsType)> for RtmpS2CCommands {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
+        header: (amf_formats::Version, RtmpS2CCommandsType),
+    ) -> Result<Self, Self::Error> {
+        match header.1 {
+            RtmpS2CCommandsType::Connect => Ok(RtmpS2CCommands::Connect(
+                ConnectCommandResponse::decode_wire_with(reader, header.0)?,
+            )),
+            RtmpS2CCommandsType::Call => Ok(RtmpS2CCommands::Call(
+                CallCommandResponse::decode_wire_with(reader, header.0)?,
+            )),
+            RtmpS2CCommandsType::CreateStream => Ok(RtmpS2CCommands::CreateStream(
+                CreateStreamCommandResponse::decode_wire_with(reader, header.0)?,
+            )),
+            RtmpS2CCommandsType::OnStatus => Ok(RtmpS2CCommands::OnStatus(
+                OnStatusCommand::decode_wire_with(reader, header.0)?,
+            )),
+        }
     }
 }
 
@@ -572,28 +821,16 @@ impl WireDecodeWith<(amf_formats::Version, RtmpS2CCommandsType)> for RtmpS2CComm
         reader: &mut ByteReader<B>,
         header: (amf_formats::Version, RtmpS2CCommandsType),
     ) -> Result<Self, Self::Error> {
-        match header.1 {
-            RtmpS2CCommandsType::Connect => Ok(RtmpS2CCommands::Connect(
-                ConnectCommandResponse::decode_with(reader, header.0)?,
-            )),
-            RtmpS2CCommandsType::Call => Ok(RtmpS2CCommands::Call(
-                CallCommandResponse::decode_with(reader, header.0)?,
-            )),
-            RtmpS2CCommandsType::CreateStream => Ok(RtmpS2CCommands::CreateStream(
-                CreateStreamCommandResponse::decode_with(reader, header.0)?,
-            )),
-            RtmpS2CCommandsType::OnStatus => Ok(RtmpS2CCommands::OnStatus(
-                OnStatusCommand::decode_with(reader, header.0)?,
-            )),
-        }
+        Self::decode_wire_with(reader, header)
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for ConnectCommandResponse {
+impl WireInspectWith<amf_formats::Version> for ConnectCommandResponse {
     type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
@@ -623,8 +860,16 @@ impl WireDecodeWith<amf_formats::Version> for ConnectCommandResponse {
             );
         }
 
-        let properties = amf_formats::Value::read_object(reader, header).unwrap_or(None);
-        let information = amf_formats::Value::decode_with(reader, header).ok();
+        let properties = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, header).unwrap_or(None)
+        } else {
+            None
+        };
+        let information = if reader.has_remaining() {
+            amf_formats::Value::decode_wire_with(reader, header).ok()
+        } else {
+            None
+        };
 
         Ok(ConnectCommandResponse {
             success: command_name == s2c_command_names::RESULT,
@@ -635,11 +880,23 @@ impl WireDecodeWith<amf_formats::Version> for ConnectCommandResponse {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for CallCommandResponse {
+impl WireDecodeWith<amf_formats::Version> for ConnectCommandResponse {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for CallCommandResponse {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
@@ -654,8 +911,16 @@ impl WireDecodeWith<amf_formats::Version> for CallCommandResponse {
                 backtrace: Backtrace::capture(),
             }
         })?;
-        let command_object = amf_formats::Value::read_object(reader, header).unwrap_or(None);
-        let response = amf_formats::Value::read_object(reader, header).unwrap_or(None);
+        let command_object = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, header).unwrap_or(None)
+        } else {
+            None
+        };
+        let response = if reader.has_remaining() {
+            amf_formats::Value::read_object(reader, header).unwrap_or(None)
+        } else {
+            None
+        };
         Ok(CallCommandResponse {
             command_name,
             transaction_id,
@@ -665,11 +930,23 @@ impl WireDecodeWith<amf_formats::Version> for CallCommandResponse {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandResponse {
+impl WireDecodeWith<amf_formats::Version> for CallCommandResponse {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for CreateStreamCommandResponse {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
@@ -707,11 +984,23 @@ impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandResponse {
     }
 }
 
-impl WireDecodeWith<amf_formats::Version> for OnStatusCommand {
+impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandResponse {
     type Error = ChunkMessageError;
 
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<amf_formats::Version> for OnStatusCommand {
+    type Error = ChunkMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        reader: &mut C,
         header: amf_formats::Version,
     ) -> Result<Self, Self::Error> {
         let command_name = amf_formats::Value::read_string(reader, header)?.ok_or_else(|| {
@@ -726,86 +1015,152 @@ impl WireDecodeWith<amf_formats::Version> for OnStatusCommand {
                 command_name
             )));
         }
+        decode_on_status_tail(reader, header, command_name)
+    }
+}
 
-        let transaction_id = amf_formats::Value::read_number(reader, header)?
-            .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
-                amf_type: "expect number type".to_owned(),
-                backtrace: Backtrace::capture(),
-            })?
-            .to_u8()
-            .expect("transaction id overflow u8");
-        if transaction_id != 0 {
-            tracing::warn!(
-                "onStatus transaction_id should be 0, got {} instead",
-                transaction_id
-            );
+fn decode_on_status_tail<C: ByteCursor>(
+    reader: &mut C,
+    header: amf_formats::Version,
+    command_name: String,
+) -> Result<OnStatusCommand, ChunkMessageError> {
+    let transaction_id = amf_formats::Value::read_number(reader, header)?
+        .ok_or_else(|| ChunkMessageError::UnexpectedAmfType {
+            amf_type: "expect number type".to_owned(),
+            backtrace: Backtrace::capture(),
+        })?
+        .to_u8()
+        .expect("transaction id overflow u8");
+    if transaction_id != 0 {
+        tracing::warn!(
+            "onStatus transaction_id should be 0, got {} instead",
+            transaction_id
+        );
+    }
+
+    amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
+        ChunkMessageError::UnexpectedAmfType {
+            amf_type: "expect null type".to_owned(),
+            backtrace: Backtrace::capture(),
         }
+    })?;
 
-        amf_formats::Value::read_null(reader, header)?.ok_or_else(|| {
-            ChunkMessageError::UnexpectedAmfType {
-                amf_type: "expect null type".to_owned(),
+    let info_object = amf_formats::Value::read_object(reader, header)?;
+    match &info_object {
+        None => {
+            return Err(ChunkMessageError::UnexpectedAmfType {
+                amf_type: "expect key-value pair type, got a null".to_string(),
                 backtrace: Backtrace::capture(),
-            }
-        })?;
-
-        let info_object = amf_formats::Value::read_object(reader, header)?;
-        match &info_object {
-            None => {
-                return Err(ChunkMessageError::UnexpectedAmfType {
-                    amf_type: "expect key-value pair type, got a null".to_string(),
-                    backtrace: Backtrace::capture(),
-                });
-            }
-            Some(map) => {
-                let level = map.get("level");
-                match level {
+            });
+        }
+        Some(map) => {
+            let level = map.get("level");
+            match level {
+                None => {
+                    return Err(ChunkMessageError::UnexpectedAmfType {
+                        amf_type: "expect a level field".to_string(),
+                        backtrace: Backtrace::capture(),
+                    });
+                }
+                Some(value) => match value.try_as_str() {
                     None => {
                         return Err(ChunkMessageError::UnexpectedAmfType {
-                            amf_type: "expect a level field".to_string(),
+                            amf_type: format!("expect level field to be string, got a {:?}", value),
                             backtrace: Backtrace::capture(),
                         });
                     }
-                    Some(value) => match value.try_as_str() {
-                        None => {
+                    Some(str) => {
+                        if str != "warning" && str != "status" && str != "error" {
                             return Err(ChunkMessageError::UnexpectedAmfType {
                                 amf_type: format!(
-                                    "expect level field to be string, got a {:?}",
-                                    value
+                                    "expect level field value to be warning, status or error. got: {}",
+                                    str
                                 ),
                                 backtrace: Backtrace::capture(),
                             });
                         }
-                        Some(str) => {
-                            if str != "warning" && str != "status" && str != "error" {
-                                return Err(ChunkMessageError::UnexpectedAmfType {
-                                    amf_type: format!(
-                                        "expect level field value to be warning, status or error. got: {}",
-                                        str
-                                    ),
-                                    backtrace: Backtrace::capture(),
-                                });
-                            }
-                        }
-                    },
-                };
-                if map.get("code").is_none() {
-                    return Err(ChunkMessageError::UnexpectedAmfType {
-                        amf_type: "expect a code field".to_string(),
-                        backtrace: Backtrace::capture(),
-                    });
-                };
-                if map.get("description").is_none() {
-                    return Err(ChunkMessageError::UnexpectedAmfType {
-                        amf_type: "expect a description field".to_string(),
-                        backtrace: Backtrace::capture(),
-                    });
-                }
+                    }
+                },
+            };
+            if map.get("code").is_none() {
+                return Err(ChunkMessageError::UnexpectedAmfType {
+                    amf_type: "expect a code field".to_string(),
+                    backtrace: Backtrace::capture(),
+                });
+            };
+            if map.get("description").is_none() {
+                return Err(ChunkMessageError::UnexpectedAmfType {
+                    amf_type: "expect a description field".to_string(),
+                    backtrace: Backtrace::capture(),
+                });
             }
         }
-        Ok(OnStatusCommand {
-            command_name,
-            transaction_id,
-            info_object: info_object.expect("there must be some value"),
-        })
+    }
+    Ok(OnStatusCommand {
+        command_name,
+        transaction_id,
+        info_object: info_object.expect("there must be some value"),
+    })
+}
+
+impl WireDecodeWith<amf_formats::Version> for OnStatusCommand {
+    type Error = ChunkMessageError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        ctx: amf_formats::Version,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use tokio_util::bytes::BytesMut;
+    use wire_codec::ByteWriter;
+
+    #[test]
+    fn large_connect_response_over_2048_bytes_and_optional_fields_inspect_cleanly() {
+        let mut buf = BytesMut::new();
+        let mut bw = ByteWriter::new(&mut buf);
+        amf_formats::Value::write_str("_result", &mut bw, amf_formats::Version::Amf0).unwrap();
+        amf_formats::Value::write_number(1.0, &mut bw, amf_formats::Version::Amf0).unwrap();
+        let mut props = HashMap::new();
+        props.insert(
+            "bigBlob".to_owned(),
+            amf_formats::Value::AMF0Value(amf_formats::amf0::Value::String("x".repeat(2500))),
+        );
+        amf_formats::Value::write_key_value_pairs(props, &mut bw, amf_formats::Version::Amf0)
+            .unwrap();
+        let bytes = buf.freeze();
+        assert!(bytes.len() > 2048);
+
+        let report = RtmpS2CCommands::inspect_bytes_with(bytes, amf_formats::Version::Amf0);
+        assert!(report.is_ok());
+        assert!(matches!(
+            report.parsed.unwrap(),
+            RtmpS2CCommands::Connect(_)
+        ));
+        assert!(
+            report.tree.diagnostics.is_empty(),
+            "optional trailing field omission must not emit diagnostics: {:?}",
+            report.tree.diagnostics
+        );
+
+        let mut req_buf = BytesMut::new();
+        let mut req_bw = ByteWriter::new(&mut req_buf);
+        amf_formats::Value::write_number(1.0, &mut req_bw, amf_formats::Version::Amf0).unwrap();
+        amf_formats::Value::write_key_value_pairs(
+            HashMap::new(),
+            &mut req_bw,
+            amf_formats::Version::Amf0,
+        )
+        .unwrap();
+        let req_rep =
+            ConnectCommandRequest::inspect_bytes_with(req_buf.freeze(), amf_formats::Version::Amf0);
+        assert!(req_rep.is_ok());
+        assert!(req_rep.tree.diagnostics.is_empty());
     }
 }

@@ -1,3 +1,5 @@
+use wire_codec::InspectLabel;
+
 use crate::errors::FLVError;
 
 pub mod ex_audio;
@@ -12,7 +14,7 @@ pub const fn make_four_cc(cc: &str) -> u32 {
 
 /// Used by audio and video pipeline
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum AvMultiTrackType {
     OneTrack = 0,
     ManyTracks = 1,

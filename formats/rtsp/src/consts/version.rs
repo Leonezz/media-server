@@ -1,8 +1,10 @@
 use std::{fmt, str::FromStr};
 
+use wire_codec::InspectLabel;
+
 use crate::errors::RtspMessageError;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, InspectLabel)]
 pub enum RtspVersion {
     V1,
     #[default]

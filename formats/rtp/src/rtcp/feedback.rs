@@ -3,7 +3,10 @@
 //! - Payload-Specific Feedback (PT=206): PLI (FMT=1), FIR (FMT=4)
 
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspectWith,
+    WireSchema,
+};
 
 use crate::{
     errors::RtpError,
@@ -628,7 +631,11 @@ impl WireEncode for RtcpTwccPacket {
 }
 
 /// Unified RTCP AVPF feedback packet enum (covers PT=205 RTPFB and PT=206 PSFB).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtcp_feedback_packet")]
+#[wire_transient(sender_ssrc, hex)]
+#[wire_transient(media_ssrc, hex)]
+#[wire_transient(fci)]
 pub enum RtcpFeedbackPacket {
     Nack(RtcpNackPacket),
     Twcc(RtcpTwccPacket),
@@ -691,16 +698,18 @@ impl RtcpPacketSizeTrait for RtcpFeedbackPacket {
     }
 }
 
-impl WireDecodeWith<RtcpCommonHeader> for RtcpFeedbackPacket {
+impl WireInspectWith<RtcpCommonHeader> for RtcpFeedbackPacket {
     type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
-        let sender_ssrc = reader.read_u32_be()?;
-        let media_ssrc = reader.read_u32_be()?;
-        let fci_bytes = reader.read_remaining_bytes();
+        let f = &Self::F;
+        let sender_ssrc = cursor.u32_be(f.sender_ssrc)?;
+        let media_ssrc = cursor.u32_be(f.media_ssrc)?;
+        let fci_bytes = cursor.remaining_bytes(f.fci);
 
         match (header.payload_type, header.count) {
             (RtcpPayloadType::TransportLayerFeedback, RTPFB_FMT_NACK) => {
@@ -788,6 +797,17 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpFeedbackPacket {
                 fci: fci_bytes,
             }),
         }
+    }
+}
+
+impl WireDecodeWith<RtcpCommonHeader> for RtcpFeedbackPacket {
+    type Error = RtpError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
     }
 }
 

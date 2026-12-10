@@ -1,7 +1,8 @@
 use crate::codec::mpeg4_generic::errors::RtpMpeg4Error;
 use std::{fmt, str::FromStr};
+use wire_codec::InspectLabel;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum Mode {
     #[default]
     Generic,

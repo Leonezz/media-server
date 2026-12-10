@@ -1,4 +1,5 @@
 use num::ToPrimitive;
+use wire_codec::WireSchema;
 
 use crate::{
     nalu::NalUnit,
@@ -17,7 +18,13 @@ pub struct ParameterSetInAvcDecoderConfigurationRecord<T> {
     pub parameter_set: T,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sps_ext_related")]
+#[wire_scope(chroma_format_byte)]
+#[wire_scope(bit_depth_luma_byte)]
+#[wire_scope(bit_depth_chroma_byte)]
+#[wire_transient(nalu_length, unit = "bytes")]
+#[wire_transient(nalu_bytes)]
 pub struct SpsExtRelated {
     #[allow(unused)]
     reserved_6_bits_1: u8, // u(6), equal to 1
@@ -25,7 +32,8 @@ pub struct SpsExtRelated {
     #[allow(unused)]
     reserved_5_bits_1: u8, // u(5), equal to 1
     pub bit_depth_luma_minus8: u8,          // u(3)
-    _reserved_5_bits_1: u8,                 // u(5), equal to 1
+    #[wire(rename = "reserved_5_bits_1_chroma")]
+    _reserved_5_bits_1: u8, // u(5), equal to 1
     pub bit_depth_chroma_minus8: u8,        // u(3)
     #[allow(unused)]
     num_of_sequence_parameter_ext: u8, // u(8)
@@ -89,21 +97,32 @@ impl SpsExtRelatedBuilder {
 
 /// @see Information technology - Coding of audio-visual objects Part 15:  Advanced Video Coding (AVC) file format
 /// Section 5.2.4.1.1 Syntax
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "avc_decoder_configuration_record")]
+#[wire_scope(nalu_length_size_byte)]
+#[wire_scope(sps_count_byte)]
+#[wire_transient(nalu_length, unit = "bytes")]
+#[wire_transient(nalu_bytes)]
 pub struct AvcDecoderConfigurationRecord {
-    pub configuration_version: u8,  // u(8), equal to 1
+    pub configuration_version: u8, // u(8), equal to 1
+    #[wire(rename = "AVCProfileIndication")]
     pub avc_profile_indication: u8, // u(8)
-    pub profile_compatibility: u8,  // u(8)
-    pub avc_level_indication: u8,   // u(8)
+    #[wire(hex)]
+    pub profile_compatibility: u8, // u(8)
+    #[wire(rename = "AVCLevelIndication")]
+    pub avc_level_indication: u8, // u(8)
     #[allow(unused)]
     pub reserved_6_bits_1: u8, // u(6), equal to 1
-    pub length_size_minus_one: u8,  // u(2), in {0, 1, 3}
+    #[wire(rename = "lengthSizeMinusOne")]
+    pub length_size_minus_one: u8, // u(2), in {0, 1, 3}
     #[allow(unused)]
     pub reserved_3_bits_1: u8, // u(3), equal to 1
     #[allow(unused)]
+    #[wire(rename = "numOfSequenceParameterSets")]
     pub num_of_sequence_parameter_sets: u8, // u(5)
     pub sequence_parameter_sets: Vec<ParameterSetInAvcDecoderConfigurationRecord<Sps>>,
     #[allow(unused)]
+    #[wire(rename = "numOfPictureParameterSets")]
     pub num_of_picture_parameter_sets: u8, // u(8)
     pub picture_parameter_sets: Vec<ParameterSetInAvcDecoderConfigurationRecord<Pps>>,
     pub sps_ext_related: Option<SpsExtRelated>,

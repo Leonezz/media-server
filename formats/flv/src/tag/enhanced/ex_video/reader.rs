@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecodeWith};
+use wire_codec::{
+    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecodeWith, WireInspectWith,
+};
 
 use crate::{
     errors::FLVError,
@@ -18,31 +20,35 @@ use crate::{
 
 use super::ex_video_header::ExVideoTagHeader;
 
-impl WireDecodeWith<u8> for ExVideoTagHeader {
+impl WireInspectWith<u8> for ExVideoTagHeader {
     type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-        header: u8,
-    ) -> Result<Self, Self::Error> {
+    fn decode_wire_with<C: ByteCursor>(cursor: &mut C, header: u8) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         assert!(((header >> 7) & 0b1) == 0b1);
         let video_frame_type: FrameTypeFLV = ((header >> 4) & 0b111).try_into()?;
         let mut video_packet_type: VideoPacketType = (header & 0b1111).try_into()?;
         let mut timestamp_nano = None;
         while video_packet_type == VideoPacketType::ModEx {
-            let mut mod_ex_data_size: usize = reader.read_u8()? as usize + 1;
+            let mut mod_ex_data_size: usize = cursor.u8(f.mod_ex_data_size)? as usize + 1;
             if mod_ex_data_size == 256 {
-                mod_ex_data_size = reader.read_u16_be()? as usize + 1;
+                mod_ex_data_size = cursor.u16_be(f.mod_ex_data_size)? as usize + 1;
             }
-            let mut mod_ex_reader = reader.split_sub_reader(mod_ex_data_size)?;
+            let mod_ex_data = cursor.sub_bytes(f.mod_ex_data_size, mod_ex_data_size, |sub| {
+                Ok::<_, FLVError>(sub.remaining_bytes(f.mod_ex_data))
+            })?;
 
-            let byte = reader.read_u8()?;
+            let byte = cursor.u8(f.packet_type)?;
             let video_packet_mod_ex_type: VideoPacketModExType =
                 ((byte >> 4) & 0b1111).try_into()?;
             video_packet_type = (byte & 0b1111).try_into()?;
 
             if video_packet_mod_ex_type == VideoPacketModExType::TimestampOffsetNano {
-                timestamp_nano = Some(mod_ex_reader.read_u24_be()?);
+                let mut mod_ex_reader = ByteReader::new(mod_ex_data);
+                let nano = mod_ex_reader.read_u24_be()?;
+                cursor.computed(f.timestamp_nano, || (SyntaxValue::UInt(nano as u64), None));
+                timestamp_nano = Some(nano);
             }
         }
 
@@ -53,20 +59,22 @@ impl WireDecodeWith<u8> for ExVideoTagHeader {
         if video_packet_type != VideoPacketType::Metadata
             && video_frame_type == FrameTypeFLV::CommandFrame
         {
-            video_command = Some(reader.read_u8()?.try_into()?);
+            video_command = Some(cursor.try_map_u8(f.video_command, VideoCommand::try_from)?);
         } else if video_packet_type == VideoPacketType::Multitrack {
-            let byte = reader.read_u8()?;
+            let mtt = cursor.try_map_u8(f.track_type, |byte| {
+                let mtt: AvMultiTrackType = ((byte >> 4) & 0b1111).try_into()?;
+                let pkt: VideoPacketType = (byte & 0b1111).try_into()?;
+                assert!(pkt != VideoPacketType::Multitrack);
+                video_packet_type = pkt;
+                Ok::<_, FLVError>(mtt)
+            })?;
+            video_multi_track_type = Some(mtt);
 
-            video_multi_track_type = Some(((byte >> 4) & 0b1111).try_into()?);
-            video_packet_type = (byte & 0b1111).try_into()?;
-
-            assert!(video_packet_type != VideoPacketType::Multitrack);
-
-            if video_multi_track_type.unwrap() != AvMultiTrackType::ManyTracksManyCodecs {
-                video_four_cc = reader.read_u32_be()?.try_into()?;
+            if mtt != AvMultiTrackType::ManyTracksManyCodecs {
+                video_four_cc = cursor.try_map_u32_be(f.four_cc, VideoFourCC::try_from)?;
             }
         } else {
-            video_four_cc = reader.read_u32_be()?.try_into()?;
+            video_four_cc = cursor.try_map_u32_be(f.four_cc, VideoFourCC::try_from)?;
         }
 
         let mut tracks: HashMap<u8, VideoTrackInfo> = HashMap::new();
@@ -76,12 +84,12 @@ impl WireDecodeWith<u8> for ExVideoTagHeader {
                 None => (0_u8, None),
                 Some(multi_track_type) => {
                     if multi_track_type == AvMultiTrackType::ManyTracksManyCodecs {
-                        video_four_cc = reader.read_u32_be()?.try_into()?;
+                        video_four_cc = cursor.try_map_u32_be(f.four_cc, VideoFourCC::try_from)?;
                     }
-                    let id = reader.read_u8()?;
+                    let id = cursor.u8(f.track_id)?;
                     let mut size = None;
                     if multi_track_type != AvMultiTrackType::OneTrack {
-                        size = Some(reader.read_u24_be()? as usize);
+                        size = Some(cursor.u24_be(f.track_data_size)? as usize);
                     }
                     (id, size)
                 }
@@ -91,7 +99,7 @@ impl WireDecodeWith<u8> for ExVideoTagHeader {
             if video_packet_type == VideoPacketType::CodedFrames
                 && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
             {
-                composition_time = Some(reader.read_u24_be()?);
+                composition_time = Some(cursor.u24_be(f.composition_time)?);
             }
 
             tracks.insert(
@@ -107,7 +115,7 @@ impl WireDecodeWith<u8> for ExVideoTagHeader {
                     break;
                 }
                 Some(size) => {
-                    reader.advance(size)?;
+                    cursor.advance(f.track_payload, size)?;
                 }
             }
         }
@@ -119,5 +127,16 @@ impl WireDecodeWith<u8> for ExVideoTagHeader {
             video_command,
             tracks,
         })
+    }
+}
+
+impl WireDecodeWith<u8> for ExVideoTagHeader {
+    type Error = FLVError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: u8,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
     }
 }

@@ -1,11 +1,11 @@
-use wire_codec::{BitDecode, BitEncode, BitWrite, MsbBitWriter, RbspBitReader};
+use wire_codec::{BitDecode, BitEncode, BitWrite, MsbBitWriter, RbspBitReader, WireSchema};
 
 use crate::{errors::H264CodecError, nalu::NalUnit, nalu_header::NaluHeader, nalu_type::NALUType};
 
 pub mod reader;
 pub mod writer;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct AuxFormatIdcRelated {
     pub bit_depth_aux_minus8: u8,     // ue(v), in [0, 4]
     pub alpha_incr_flag: bool,        // u(1)
@@ -15,13 +15,15 @@ pub struct AuxFormatIdcRelated {
 
 /// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
 /// Section 7.3.2.1.2 Sequence parameter set extension RBSP syntax
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "h264_sps_ext")]
+#[wire_scope(rbsp)]
 pub struct SpsExt {
     pub seq_parameter_set_id: u64, // ue(v)
     pub aux_format_idc: u8,        // ue(v), in [0, 3]
-    /// if( aux_format_idc != 0 ) {
+    // if( aux_format_idc != 0 ) {
     pub aux_format_idc_related: Option<AuxFormatIdcRelated>,
-    /// }
+    // }
     pub additional_extension_flag: bool, // u(1)
 }
 

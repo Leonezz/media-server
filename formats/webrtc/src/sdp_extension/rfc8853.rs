@@ -77,7 +77,8 @@ impl fmt::Display for SimulcastStream {
 }
 
 /// RFC 8853 media-level `a=simulcast:` attribute.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_simulcast")]
 pub struct Simulcast {
     pub send: Vec<SimulcastStream>,
     pub recv: Vec<SimulcastStream>,
@@ -188,11 +189,13 @@ impl SdpAttributeExtension for Simulcast {
     }
 }
 
-impl FromStr for Simulcast {
-    type Err = String;
+impl wire_codec::TextInspect for Simulcast {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut tokens = s.split_whitespace();
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let mut tokens = cursor.remaining_str().split_whitespace();
         let mut send = Vec::new();
         let mut recv = Vec::new();
 
@@ -204,12 +207,18 @@ impl FromStr for Simulcast {
                 if !send.is_empty() {
                     return Err("duplicate 'send' section in a=simulcast".to_owned());
                 }
-                send = parse_stream_list(list_raw)?;
+                cursor.try_map_str(f.send, list_raw, |s| {
+                    send = parse_stream_list(s)?;
+                    Ok::<_, String>(())
+                })?;
             } else if dir.eq_ignore_ascii_case("recv") {
                 if !recv.is_empty() {
                     return Err("duplicate 'recv' section in a=simulcast".to_owned());
                 }
-                recv = parse_stream_list(list_raw)?;
+                cursor.try_map_str(f.recv, list_raw, |s| {
+                    recv = parse_stream_list(s)?;
+                    Ok::<_, String>(())
+                })?;
             } else {
                 return Err(format!("unexpected direction '{}' in a=simulcast", dir));
             }
@@ -219,6 +228,14 @@ impl FromStr for Simulcast {
             return Err("empty a=simulcast attribute".to_owned());
         }
         Ok(Self { send, recv })
+    }
+}
+
+impl FromStr for Simulcast {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

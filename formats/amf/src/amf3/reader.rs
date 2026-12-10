@@ -1,7 +1,10 @@
 use core::time;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
+use wire_codec::{
+    ByteCursor, ByteReader, FieldSpec, StructSchema, WireDecode, WireDecodeWith, WireInspect,
+    WireInspectWith,
+};
 
 use crate::errors::{AmfError, AmfResult};
 
@@ -20,21 +23,21 @@ pub struct Amf3DecodeContext {
     objects: Vec<Value>,
 }
 
-fn read_u29<B: Buf + Clone>(reader: &mut ByteReader<B>) -> AmfResult<u32> {
+fn read_u29<C: ByteCursor>(cursor: &mut C, field: FieldSpec) -> AmfResult<u32> {
     let mut result: u32 = 0;
     for _ in 0..3 {
-        let byte = reader.read_u8()?;
+        let byte = cursor.u8(field)?;
         result = (result << 7) | ((byte as u32) & 0b0111_1111);
         if (byte & 0b1000_0000) == 0 {
             return Ok(result);
         }
     }
-    let byte = reader.read_u8()?;
+    let byte = cursor.u8(field)?;
     Ok((result << 8) | (byte as u32))
 }
 
-fn read_size_or_index<B: Buf + Clone>(reader: &mut ByteReader<B>) -> AmfResult<SizeOrIndex> {
-    let u29 = read_u29(reader)? as usize;
+fn read_size_or_index<C: ByteCursor>(cursor: &mut C) -> AmfResult<SizeOrIndex> {
+    let u29 = read_u29(cursor, Value::F.u29)? as usize;
     if (u29 & 0b01) == 0 {
         Ok(SizeOrIndex::Index(u29 >> 1))
     } else {
@@ -42,16 +45,16 @@ fn read_size_or_index<B: Buf + Clone>(reader: &mut ByteReader<B>) -> AmfResult<S
     }
 }
 
-fn read_utf8<B: Buf + Clone>(reader: &mut ByteReader<B>, len: usize) -> AmfResult<String> {
-    let buf = reader.read_vec(len)?;
-    Ok(String::from_utf8(buf)?)
+fn read_utf8<C: ByteCursor>(cursor: &mut C, len: usize) -> AmfResult<String> {
+    let buf = cursor.bytes(Value::F.string, len)?;
+    Ok(String::from_utf8(buf.to_vec())?)
 }
 
-fn read_and_record_utf8<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn read_and_record_utf8<C: ByteCursor>(
+    cursor: &mut C,
     ctx: &mut Amf3DecodeContext,
 ) -> AmfResult<String> {
-    match read_size_or_index(reader)? {
+    match read_size_or_index(cursor)? {
         SizeOrIndex::Index(index) => {
             let result = ctx
                 .strings
@@ -60,7 +63,7 @@ fn read_and_record_utf8<B: Buf + Clone>(
             Ok(result.clone())
         }
         SizeOrIndex::Size(size) => {
-            let str = read_utf8(reader, size)?;
+            let str = read_utf8(cursor, size)?;
             if !str.is_empty() {
                 ctx.strings.push(str.clone());
             }
@@ -69,15 +72,15 @@ fn read_and_record_utf8<B: Buf + Clone>(
     }
 }
 
-fn read_and_record_object<B: Buf + Clone, F>(
-    reader: &mut ByteReader<B>,
+fn read_and_record_object<C: ByteCursor, F>(
+    cursor: &mut C,
     ctx: &mut Amf3DecodeContext,
     f: F,
 ) -> AmfResult<Value>
 where
-    F: FnOnce(&mut ByteReader<B>, &mut Amf3DecodeContext, usize) -> AmfResult<Value>,
+    F: FnOnce(&mut C, &mut Amf3DecodeContext, usize) -> AmfResult<Value>,
 {
-    match read_size_or_index(reader)? {
+    match read_size_or_index(cursor)? {
         SizeOrIndex::Index(index) => ctx
             .objects
             .get(index)
@@ -92,15 +95,15 @@ where
         SizeOrIndex::Size(size) => {
             let index = ctx.objects.len();
             ctx.objects.push(Value::Null);
-            let result = f(reader, ctx, size)?;
+            let result = f(cursor, ctx, size)?;
             ctx.objects[index] = result.clone();
             Ok(result)
         }
     }
 }
 
-fn read_trait<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn read_trait<C: ByteCursor>(
+    cursor: &mut C,
     ctx: &mut Amf3DecodeContext,
     size: usize,
 ) -> AmfResult<Amf3Trait> {
@@ -114,15 +117,15 @@ fn read_trait<B: Buf + Clone>(
     }
 
     if (size & 0b10) != 0 {
-        let class_name = read_and_record_utf8(reader, ctx)?;
+        let class_name = read_and_record_utf8(cursor, ctx)?;
         return Err(AmfError::UnsupportedExternalizable { name: class_name });
     }
 
     let is_dynamic = (size & 0b100) != 0;
     let field_num = size >> 3;
-    let class_name = read_and_record_utf8(reader, ctx)?;
+    let class_name = read_and_record_utf8(cursor, ctx)?;
     let fields = (0..field_num)
-        .map(|_| read_and_record_utf8(reader, ctx))
+        .map(|_| read_and_record_utf8(cursor, ctx))
         .collect::<AmfResult<_>>()?;
     Ok(Amf3Trait {
         class_name: if class_name.is_empty() {
@@ -135,46 +138,52 @@ fn read_trait<B: Buf + Clone>(
     })
 }
 
-fn read_and_record_trait<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn read_and_record_trait<C: ByteCursor>(
+    cursor: &mut C,
     ctx: &mut Amf3DecodeContext,
     size: usize,
 ) -> AmfResult<Amf3Trait> {
-    let result = read_trait(reader, ctx, size)?;
+    let result = read_trait(cursor, ctx, size)?;
     ctx.traits.push(result.clone());
     Ok(result)
 }
 
-fn read_pairs<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn read_pairs<C: ByteCursor>(
+    cursor: &mut C,
     ctx: &mut Amf3DecodeContext,
 ) -> AmfResult<Vec<(String, Value)>> {
+    let f = &Value::F;
     let mut result = Vec::new();
+    let mut idx = 0u32;
     loop {
-        let key = read_and_record_utf8(reader, ctx)?;
+        let key = read_and_record_utf8(cursor, ctx)?;
         if key.is_empty() {
             return Ok(result);
         }
-        let value = Value::decode_with(reader, &mut *ctx)?;
+        let value =
+            cursor.scope_indexed(f.entry, idx, |c| Value::decode_wire_with(c, &mut *ctx))?;
         result.push((key, value));
+        idx += 1;
     }
 }
 
-impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
+impl WireInspectWith<&mut Amf3DecodeContext> for Value {
     type Error = AmfError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         ctx: &mut Amf3DecodeContext,
     ) -> Result<Self, Self::Error> {
-        let marker = reader.read_u8()?;
+        let f = &Self::F;
+        let marker = cursor.u8(f.marker)?;
         match marker {
             amf3_marker::UNDEFINED => Ok(Value::Undefined),
             amf3_marker::NULL => Ok(Value::Null),
             amf3_marker::FALSE => Ok(Value::Boolean(false)),
             amf3_marker::TRUE => Ok(Value::Boolean(true)),
             amf3_marker::INTEGER => {
-                let raw = read_u29(reader)? as i32;
+                let raw = read_u29(cursor, f.u29)? as i32;
                 let signed = if raw >= (1 << 28) {
                     raw - (1 << 29)
                 } else {
@@ -182,13 +191,15 @@ impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
                 };
                 Ok(Value::Integer(signed))
             }
-            amf3_marker::DOUBLE => Ok(Value::Double(reader.read_f64_be()?)),
-            amf3_marker::STRING => read_and_record_utf8(reader, ctx).map(Value::String),
-            amf3_marker::XML_DOCUMENT => read_and_record_object(reader, ctx, |r, _, size| {
+            amf3_marker::DOUBLE => Ok(Value::Double(f64::from_be_bytes(
+                cursor.array::<8>(f.double)?,
+            ))),
+            amf3_marker::STRING => read_and_record_utf8(cursor, ctx).map(Value::String),
+            amf3_marker::XML_DOCUMENT => read_and_record_object(cursor, ctx, |r, _, size| {
                 read_utf8(r, size).map(Value::XMLDocument)
             }),
-            amf3_marker::DATE => read_and_record_object(reader, ctx, |r, _, _| {
-                let millis_timestamp = r.read_f64_be()?;
+            amf3_marker::DATE => read_and_record_object(cursor, ctx, |r, _, _| {
+                let millis_timestamp = f64::from_be_bytes(r.array::<8>(f.date_timestamp)?);
                 if !(millis_timestamp.is_finite() && millis_timestamp.is_sign_positive()) {
                     Err(AmfError::InvalidDate {
                         milliseconds: millis_timestamp,
@@ -199,23 +210,30 @@ impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
                     })
                 }
             }),
-            amf3_marker::ARRAY => read_and_record_object(reader, ctx, |r, c, size| {
+            amf3_marker::ARRAY => read_and_record_object(cursor, ctx, |r, c, size| {
                 let assoc_entries = read_pairs(r, c)?;
                 let dense_entries = (0..size)
-                    .map(|_| Value::decode_with(r, &mut *c))
+                    .map(|idx| {
+                        r.scope_indexed(f.entry, idx as u32, |c2| {
+                            Value::decode_wire_with(c2, &mut *c)
+                        })
+                    })
                     .collect::<AmfResult<_>>()?;
                 Ok(Value::Array {
                     assoc_entries,
                     dense_entries,
                 })
             }),
-            amf3_marker::OBJECT => read_and_record_object(reader, ctx, |r, c, size| {
+            amf3_marker::OBJECT => read_and_record_object(cursor, ctx, |r, c, size| {
                 let amf3_trait = read_and_record_trait(r, c, size)?;
                 let mut entries = amf3_trait
                     .fields
                     .iter()
-                    .map(|key| {
-                        let value = Value::decode_with(r, &mut *c)?;
+                    .enumerate()
+                    .map(|(idx, key)| {
+                        let value = r.scope_indexed(f.entry, idx as u32, |c2| {
+                            Value::decode_wire_with(c2, &mut *c)
+                        })?;
                         Ok((key.clone(), value))
                     })
                     .collect::<AmfResult<Vec<_>>>()?;
@@ -229,37 +247,41 @@ impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
                 })
             }),
             amf3_marker::XML => {
-                read_and_record_object(reader, ctx, |r, _, len| read_utf8(r, len).map(Value::XML))
+                read_and_record_object(cursor, ctx, |r, _, len| read_utf8(r, len).map(Value::XML))
             }
-            amf3_marker::BYTE_ARRAY => read_and_record_object(reader, ctx, |r, _, len| {
-                Ok(Value::ByteArray(r.read_vec(len)?))
+            amf3_marker::BYTE_ARRAY => read_and_record_object(cursor, ctx, |r, _, len| {
+                Ok(Value::ByteArray(r.bytes(f.byte_array, len)?.to_vec()))
             }),
-            amf3_marker::VECTOR_INT => read_and_record_object(reader, ctx, |r, _, count| {
-                let is_fixed = r.read_u8()? != 0;
+            amf3_marker::VECTOR_INT => read_and_record_object(cursor, ctx, |r, _, count| {
+                let is_fixed = r.u8(f.is_fixed)? != 0;
                 let entries = (0..count)
-                    .map(|_| r.read_i32_be())
-                    .collect::<Result<_, _>>()?;
+                    .map(|_| Ok(i32::from_be_bytes(r.array::<4>(f.entry_val)?)))
+                    .collect::<AmfResult<_>>()?;
                 Ok(Value::I32Vector { is_fixed, entries })
             }),
-            amf3_marker::VECTOR_UINT => read_and_record_object(reader, ctx, |r, _, count| {
-                let is_fixed = r.read_u8()? != 0;
+            amf3_marker::VECTOR_UINT => read_and_record_object(cursor, ctx, |r, _, count| {
+                let is_fixed = r.u8(f.is_fixed)? != 0;
                 let entries = (0..count)
-                    .map(|_| r.read_u32_be())
+                    .map(|_| r.u32_be(f.entry_val))
                     .collect::<Result<_, _>>()?;
                 Ok(Value::U32Vector { is_fixed, entries })
             }),
-            amf3_marker::VECTOR_DOUBLE => read_and_record_object(reader, ctx, |r, _, count| {
-                let is_fixed = r.read_u8()? != 0;
+            amf3_marker::VECTOR_DOUBLE => read_and_record_object(cursor, ctx, |r, _, count| {
+                let is_fixed = r.u8(f.is_fixed)? != 0;
                 let entries = (0..count)
-                    .map(|_| r.read_f64_be())
-                    .collect::<Result<_, _>>()?;
+                    .map(|_| Ok(f64::from_be_bytes(r.array::<8>(f.entry_val)?)))
+                    .collect::<AmfResult<_>>()?;
                 Ok(Value::DoubleVector { is_fixed, entries })
             }),
-            amf3_marker::VECTOR_OBJECT => read_and_record_object(reader, ctx, |r, c, count| {
-                let is_fixed = r.read_u8()? != 0;
+            amf3_marker::VECTOR_OBJECT => read_and_record_object(cursor, ctx, |r, c, count| {
+                let is_fixed = r.u8(f.is_fixed)? != 0;
                 let class_name = read_and_record_utf8(r, c)?;
                 let entries = (0..count)
-                    .map(|_| Value::decode_with(r, &mut *c))
+                    .map(|idx| {
+                        r.scope_indexed(f.entry, idx as u32, |c2| {
+                            Value::decode_wire_with(c2, &mut *c)
+                        })
+                    })
                     .collect::<AmfResult<_>>()?;
                 Ok(Value::ObjectVector {
                     is_fixed,
@@ -271,12 +293,16 @@ impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
                     },
                 })
             }),
-            amf3_marker::DICTIONARY => read_and_record_object(reader, ctx, |r, c, count| {
-                let is_weak = r.read_u8()? == 1;
+            amf3_marker::DICTIONARY => read_and_record_object(cursor, ctx, |r, c, count| {
+                let is_weak = r.u8(f.is_weak)? == 1;
                 let entries = (0..count)
-                    .map(|_| {
-                        let key = Value::decode_with(r, &mut *c)?;
-                        let value = Value::decode_with(r, &mut *c)?;
+                    .map(|idx| {
+                        let key = r.scope_indexed(f.entry, (idx * 2) as u32, |c2| {
+                            Value::decode_wire_with(c2, &mut *c)
+                        })?;
+                        let value = r.scope_indexed(f.entry, (idx * 2 + 1) as u32, |c2| {
+                            Value::decode_wire_with(c2, &mut *c)
+                        })?;
                         Ok((key, value))
                     })
                     .collect::<AmfResult<_>>()?;
@@ -287,11 +313,31 @@ impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
     }
 }
 
+impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
+    type Error = AmfError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        ctx: &mut Amf3DecodeContext,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspect for Value {
+    type Error = AmfError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let mut ctx = Amf3DecodeContext::default();
+        Self::decode_wire_with(cursor, &mut ctx)
+    }
+}
+
 impl WireDecode for Value {
     type Error = AmfError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let mut ctx = Amf3DecodeContext::default();
-        Self::decode_with(reader, &mut ctx)
+        Self::decode_wire(reader)
     }
 }

@@ -846,5 +846,11 @@ mod tests {
         assert_eq!(s, "level-idx=8;profile=0;tier=0");
         let parsed: RtpAv1Fmtp = s.parse().unwrap();
         assert_eq!(parsed, fmtp);
+
+        let bad = <RtpAv1Fmtp as wire_codec::TextInspect>::inspect_text("profile=99");
+        assert!(bad.parsed.is_err());
+        let bad_node = bad.tree.find_by_path("profile").unwrap();
+        assert_eq!(bad_node.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(bad.tree.diagnostics[0].node_id, bad_node.id);
     }
 }

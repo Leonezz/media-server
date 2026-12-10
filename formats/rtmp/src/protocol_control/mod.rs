@@ -1,5 +1,7 @@
 use std::backtrace::Backtrace;
 
+use wire_codec::WireSchema;
+
 use crate::chunk::errors::ChunkMessageError;
 
 pub mod consts;
@@ -13,7 +15,8 @@ pub mod writer;
 /// |0|                     chunk size (31 bits)                    |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///         Payload for the "Set Chunk Size" protocol message
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtmp_set_chunk_size")]
 pub struct SetChunkSize {
     pub chunk_size: u32, // 31 bits, in [1, 0xFFFFFF]
 }
@@ -24,7 +27,8 @@ pub struct SetChunkSize {
 /// |                   chunk stream id (32 bits)                   |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///         Payload for the "Abort Message" protocol message
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtmp_abort_message")]
 pub struct AbortMessage {
     pub chunk_stream_id: u32,
 }
@@ -35,7 +39,8 @@ pub struct AbortMessage {
 /// |                   sequence number (4 bytes)                   |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///        Payload for the "Acknowledgement" protocol message
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtmp_acknowledgement")]
 pub struct Acknowledgement {
     pub sequence_number: u32,
 }
@@ -46,7 +51,8 @@ pub struct Acknowledgement {
 /// |             Acknowledgement Window size (4 bytes)             |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///  Payload for the "Window Acknowledgement Size" protocol message
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtmp_window_ack_size")]
 pub struct WindowAckSize {
     pub size: u32,
 }
@@ -120,13 +126,16 @@ impl TryFrom<u8> for SetPeerBandWidthLimitType {
 /// |  Limit Type   |
 /// +-+-+-+-+-+-+-+-+
 ///       Payload for the "Set Peer Bandwidth" protocol message
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtmp_set_peer_bandwidth")]
 pub struct SetPeerBandwidth {
     pub size: u32,
     pub limit_type: SetPeerBandWidthLimitType,
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtmp_protocol_control_message")]
+#[wire_scope(body)]
 pub enum ProtocolControlMessage {
     SetChunkSize(SetChunkSize),
     Abort(AbortMessage),

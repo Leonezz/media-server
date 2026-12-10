@@ -1,25 +1,38 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode, WireFrame};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireFrame, WireInspect};
 
 use crate::errors::RtspMessageError;
 
 use super::{DOLLAR_SIGN, RtspInterleavedPacket};
 
-impl WireDecode for RtspInterleavedPacket {
+impl WireInspect for RtspInterleavedPacket {
     type Error = RtspMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let sign = reader.read_u8()?;
-        if sign != DOLLAR_SIGN {
-            return Err(RtspMessageError::InvalidInterleavedSign(sign));
-        }
-        let channel_id = reader.read_u8()?;
-        let data_length = reader.read_u16_be()? as usize;
-        let payload = reader.read_bytes(data_length)?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let _sign = c.try_map_u8(f.dollar_sign, |sign| {
+            if sign != DOLLAR_SIGN {
+                return Err(RtspMessageError::InvalidInterleavedSign(sign));
+            }
+            Ok(sign)
+        })?;
+        let channel_id = c.u8(f.channel_id)?;
+        let data_length = c.u16_be(f.length)? as usize;
+        let payload = c.bytes(f.payload, data_length)?;
         Ok(Self {
             channel_id,
             payload,
         })
+    }
+}
+
+impl WireDecode for RtspInterleavedPacket {
+    type Error = RtspMessageError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

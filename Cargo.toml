@@ -32,6 +32,7 @@ members = [
     "servers/*",
     "utils",
     "wire",
+    "wire/macros",
     "observability",
     "streamcenter",
     "debug_tools",
@@ -89,6 +90,9 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 hdrhistogram = { version = "7.5", default-features = false }
 schemars = "0.8"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = ["derive", "parsing", "printing", "proc-macro"] }
 libc = "0.2"
 pprof = { version = "0.14", default-features = false, features = ["flamegraph"] }
 fxprof-processed-profile = "0.8"
@@ -133,6 +137,7 @@ server-utils = { path = "servers/utils" }
 
 utils = { path = "utils" }
 wire-codec = { path = "wire" }
+wire-macros = { path = "wire/macros" }
 
 stream-center = { path = "streamcenter" }
 flv-adapter = { path = "adapters/flv" }

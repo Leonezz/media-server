@@ -1,4 +1,5 @@
 use hrd_parameters::HrdParameters;
+use wire_codec::WireSchema;
 
 use crate::errors::H264CodecError;
 
@@ -8,7 +9,7 @@ pub mod reader;
 mod test_vui;
 pub mod writer;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, WireSchema)]
 pub struct AspectRatioInfoExtendedSAR {
     pub sar_width: u16,  // u(16)
     pub sar_height: u16, // u(16)
@@ -91,14 +92,15 @@ impl From<AspectRatioIdc> for u8 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, WireSchema)]
 pub struct AspectRatioInfo {
     pub aspect_ratio_idc: AspectRatioIdc, // u(8), see: Table E-1 – Meaning of sample aspect ratio indicator
-    /// if aspect_ratio_idc == Extended_SAR {
+    // if aspect_ratio_idc == Extended_SAR {
+    #[wire(rename = "extended_sar")]
     pub aspect_ratio_info_extended_sar: Option<AspectRatioInfoExtendedSAR>, // }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, WireSchema)]
 pub struct ColourDescription {
     pub colour_primaries: u8, // u(8), see: Table E-3 – Colour primaries interpretation using colour_primaries syntax element
     pub transfer_characteristics: u8, // u(8), see: Table E-4 – Transfer characteristics interpretation using transfer_characteristics syntax element
@@ -152,31 +154,31 @@ impl From<VideoFormat> for u8 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct VideoSignalType {
     pub video_format: VideoFormat, // u(3), see: Table E-2 – Meaning of video_format
     pub video_full_range_flag: bool, // u(1)
     #[allow(unused)]
     pub(crate) colour_description_present_flag: bool, // u(1)
-    /// colour_description_present_flag {
+    // colour_description_present_flag {
     pub colour_description: Option<ColourDescription>,
     // }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, WireSchema)]
 pub struct ChromaLocInfo {
     pub chroma_sample_loc_type_top_field: u8, // ue(v), in [0, 5]
     pub chroma_sample_loc_type_bottom_field: u8, // ue(v), in [0, 5]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct TimingInfo {
     pub num_units_in_tick: u32,      // u(32), in (0, )
     pub time_scale: u32,             // u(32), in (0, )
     pub fixed_frame_rate_flag: bool, // u(1)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct BitstreamRestriction {
     pub motion_vectors_over_pic_boundaries_flag: bool, // u(1),
     pub max_bytes_per_pic_denom: u8,                   // ue(v), in [0, 16]
@@ -189,18 +191,20 @@ pub struct BitstreamRestriction {
 
 /// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
 /// Section E.1.1 VUI parameters syntax
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "h264_vui_parameters")]
+#[wire_scope(rbsp)]
 pub struct VuiParameters {
     #[allow(unused)]
     pub(crate) aspect_ratio_info_present_flag: bool, // u(1)
-    /// if aspect_ratio_info_present_flag {
+    // if aspect_ratio_info_present_flag {
     pub aspect_ratio_info: Option<AspectRatioInfo>,
-    /// }
+    // }
     #[allow(unused)]
     pub(crate) overscan_info_present_flag: bool, // u(1)
-    /// if overscan_info_present_flag {
+    // if overscan_info_present_flag {
     pub overscan_appropriate_flag: Option<bool>, // u(1)
-    /// }
+    // }
     #[allow(unused)]
     pub(crate) video_signal_type_present_flag: bool, // u(1)
     // if video_signal_type_present_flag {
@@ -208,31 +212,31 @@ pub struct VuiParameters {
     // }
     #[allow(unused)]
     pub(crate) chroma_loc_info_present_flag: bool, // u(1)
-    /// if chroma_loc_info_present_flag {
+    // if chroma_loc_info_present_flag {
     pub chroma_loc_info: Option<ChromaLocInfo>,
-    /// }
+    // }
     #[allow(unused)]
     pub(crate) timing_info_present_flag: bool, // u(1)
-    /// if timing_info_present_flag {
+    // if timing_info_present_flag {
     pub timing_info: Option<TimingInfo>,
-    /// }
+    // }
     #[allow(unused)]
     pub(crate) nal_hrd_parameters_present_flag: bool, // u(1)
-    /// if nal_hrd_parameters_present_flag {
+    // if nal_hrd_parameters_present_flag {
     pub nal_hrd_parameters: Option<HrdParameters>,
-    /// }
+    // }
     #[allow(unused)]
     pub(crate) vcl_hrd_parameters_present_flag: bool, // u(1)
-    /// if vcl_hrd_parameters_present_flag {
+    // if vcl_hrd_parameters_present_flag {
     pub vcl_hrd_parameters: Option<HrdParameters>,
-    /// }
-    /// if nal_hrd_parameters_present_flag || vcl_hrd_parameters_present_flag {
+    // }
+    // if nal_hrd_parameters_present_flag || vcl_hrd_parameters_present_flag {
     pub low_delay_hrd_flag: Option<bool>, // u(1)
-    /// }
+    // }
     pub pic_struct_present_flag: bool, // u(1)
     #[allow(unused)]
     pub(crate) bitstream_restriction_flag: bool, // u(1)
-    /// if bitstream_restriction_flag {
+    // if bitstream_restriction_flag {
     pub bitstream_restriction: Option<BitstreamRestriction>,
     // }
 }

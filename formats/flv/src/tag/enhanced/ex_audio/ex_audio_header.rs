@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use codec_common::FrameType;
+use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{
     errors::FLVError,
@@ -11,7 +12,7 @@ use crate::{
 };
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, InspectLabel)]
 pub enum AudioPacketType {
     #[default]
     SequenceStart = 0,
@@ -99,7 +100,7 @@ impl TryInto<audio_tag_header::AACPacketType> for AudioPacketType {
 }
 
 #[repr(u8)]
-#[derive(Debug)]
+#[derive(Debug, InspectLabel)]
 pub enum AudioPacketModExType {
     TimestampOffsetNano = 0,
 }
@@ -124,7 +125,7 @@ impl TryFrom<u8> for AudioPacketModExType {
 /// in the enhanced FourCC pipeline. In this context, support
 /// for a FourCC codec MUST be signaled via the enhanced
 /// "connect" command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum AudioFourCC {
     // AC-3/E-AC-3 - <https://en.wikipedia.org/wiki/Dolby_Digital>
     AC3,
@@ -196,12 +197,23 @@ pub struct AudioTrackInfo {
     // payload: BytesMut,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, WireSchema)]
+#[wire(name = "ex_audio_tag_header")]
+#[wire_transient(mod_ex_data_size)]
+#[wire_transient(mod_ex_data)]
+#[wire_computed(timestamp_nano)]
+#[wire_transient(four_cc, fourcc)]
+#[wire_transient(track_id)]
+#[wire_transient(track_data_size)]
+#[wire_transient(track_payload)]
 pub struct ExAudioTagHeader {
     pub packet_type: AudioPacketType,
+    #[wire(skip)]
     pub packet_mod_ex: AudioModEx,
+    #[wire(rename = "multi_track_type")]
     pub track_type: Option<AvMultiTrackType>,
 
+    #[wire(skip)]
     pub tracks: HashMap<u8, AudioTrackInfo>,
 }
 

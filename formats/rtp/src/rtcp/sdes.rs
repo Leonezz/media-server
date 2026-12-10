@@ -1,6 +1,9 @@
 use num::ToPrimitive;
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireDecodeWith,
+    WireEncode, WireInspect, WireInspectWith, WireSchema,
+};
 
 use crate::{
     errors::{RtpError, RtpResult},
@@ -13,7 +16,7 @@ use crate::{
 use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum SDESItemType {
     CNAME = 1,
     NAME = 2,
@@ -49,7 +52,8 @@ impl TryFrom<u8> for SDESItemType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdes_body")]
 pub struct SDESBody {
     length: u8,
     value: String,
@@ -76,13 +80,24 @@ impl SDESBody {
     }
 }
 
+impl WireInspect for SDESBody {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let length = cursor.u8(f.length)?;
+        let bytes = cursor.bytes(f.value, length as usize)?;
+        let value = String::from_utf8(bytes.to_vec())?;
+        Ok(Self { length, value })
+    }
+}
+
 impl WireDecode for SDESBody {
     type Error = RtpError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let length = reader.read_u8()?;
-        let value = reader.read_utf8(length as usize)?;
-        Ok(Self { length, value })
+        Self::decode_wire(reader)
     }
 }
 
@@ -101,7 +116,8 @@ impl WireEncode for SDESBody {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdes_item")]
 pub struct SDESItem {
     item_type: SDESItemType,
     item_body: SDESBody,
@@ -114,19 +130,29 @@ impl SDESItem {
     }
 }
 
-impl WireDecode for SDESItem {
+impl WireInspect for SDESItem {
     type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let item_type: SDESItemType = reader.read_u8()?.try_into()?;
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let item_type: SDESItemType = cursor.try_map_u8(f.item_type, SDESItemType::try_from)?;
         if item_type == SDESItemType::PRIV {
             todo!()
         }
-        let item_body = SDESBody::decode(reader)?;
+        let item_body = cursor.scope(f.item_body, SDESBody::decode_wire)?;
         Ok(Self {
             item_type,
             item_body,
         })
+    }
+}
+
+impl WireDecode for SDESItem {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -145,9 +171,15 @@ impl WireEncode for SDESItem {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdes_chunk")]
+#[wire_transient(item_type)]
+#[wire_transient(padding)]
+#[wire_scope(item_body)]
 pub struct SDESChunk {
+    #[wire(hex)]
     pub ssrc: u32,
+    #[wire(skip)]
     pub items: Vec<SDESItem>,
 }
 
@@ -168,20 +200,23 @@ impl RtpPaddedPacketTrait for SDESChunk {
     }
 }
 
-impl WireDecode for SDESChunk {
+impl WireInspect for SDESChunk {
     type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let ssrc = reader.read_u32_be()?;
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let ssrc = cursor.u32_be(f.ssrc)?;
         let mut bytes_read = 4usize;
         let mut items = Vec::new();
+        let mut idx = 0usize;
         loop {
-            let raw_type = reader.read_u8()?;
+            let raw_type = cursor.u8_indexed(f.item_type, idx as u32)?;
             bytes_read += 1;
             if raw_type == 0 {
                 let rem = bytes_read % 4;
                 if rem != 0 {
-                    reader.advance(4 - rem)?;
+                    cursor.advance(f.padding, 4 - rem)?;
                 }
                 break;
             }
@@ -189,15 +224,24 @@ impl WireDecode for SDESChunk {
             if item_type == SDESItemType::PRIV {
                 todo!()
             }
-            let item_body = SDESBody::decode(reader)?;
+            let item_body = cursor.scope_indexed(f.item_body, idx as u32, SDESBody::decode_wire)?;
             bytes_read += item_body.encoded_len();
             items.push(SDESItem {
                 item_type,
                 item_body,
             });
+            idx += 1;
         }
 
         Ok(Self { ssrc, items })
+    }
+}
+
+impl WireDecode for SDESChunk {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -243,9 +287,12 @@ impl WireEncode for SDESChunk {
 ///        |                                ...                            |
 ///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_sdes_packet")]
 pub struct RtcpSourceDescriptionPacket {
+    #[wire(skip)]
     pub header: RtcpCommonHeader,
+    #[wire(rename = "chunk")]
     pub chunks: Vec<SDESChunk>,
 }
 
@@ -266,11 +313,12 @@ impl RtcpPacketSizeTrait for RtcpSourceDescriptionPacket {
     }
 }
 
-impl WireDecodeWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
+impl WireInspectWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
     type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
         if header.payload_type != RtcpPayloadType::SourceDescription {
@@ -280,12 +328,24 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
             )));
         }
 
+        let f = &Self::F;
         let mut chunks = Vec::with_capacity(header.count as usize);
-        for _ in 0..header.count {
-            chunks.push(SDESChunk::decode(reader)?);
+        for i in 0..header.count as usize {
+            chunks.push(cursor.scope_indexed(f.chunks, i as u32, SDESChunk::decode_wire)?);
         }
 
         Ok(Self { header, chunks })
+    }
+}
+
+impl WireDecodeWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
+    type Error = RtpError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, header)
     }
 }
 

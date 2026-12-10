@@ -4,8 +4,8 @@ use audio_object_type::AudioObjectType;
 use sampling_frequency_index::SamplingFrequencyIndex;
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    BitDecode, BitEncode, ByteReader, ByteWriter, MsbBitReader, MsbBitWriter, WireDecode,
-    WireEncode,
+    BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, MsbBitReader, MsbBitWriter,
+    StructSchema, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{AACCodecError, AACCodecResult};
@@ -27,23 +27,35 @@ pub mod reader;
 pub mod sampling_frequency_index;
 pub mod writer;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "aac_audio_specific_config")]
+#[wire_scope(bits)]
+#[wire_transient(audio_object_type_ext)]
+#[wire_transient(mpeg_extension)]
+#[wire_transient(als_fill_bits)]
 pub struct AudioSpecificConfig {
     pub audio_object_type: AudioObjectType,
     pub sampling_frequency_index: SamplingFrequencyIndex, // 4 bits
     pub sampling_frequency: Option<u32>,                  // 24 bits
     pub channel_configuration: u8,                        // 4 bits
+    #[wire(skip)]
     pub sbr_present_flag: i32,
+    #[wire(skip)]
     pub ps_present_flag: i32,
+    #[wire(skip)]
     pub extension_audio_object_type: AudioObjectType,
     pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
     pub extension_sampling_frequency: Option<u32>,                          // 24 bits
     pub extension_channel_configuration: Option<u8>,                        // 4 bits
     pub specific_config: SpecificConfig,
     pub ep_config: Option<EpConfig>,
+    #[wire(hex)]
     pub sync_extension_type: Option<u16>, // 11 bits
+    #[wire(skip)]
     pub sync_extension_audio_object_type: Option<AudioObjectType>,
+    #[wire(rename = "sync_extension_5")]
     pub sync_extension_audio_object_type5: Option<SyncExtensionAudioObjectType5>,
+    #[wire(rename = "sync_extension_22")]
     pub sync_extension_audio_object_type22: Option<SyncExtensionAudioObjectType22>,
 }
 
@@ -60,12 +72,21 @@ impl AudioSpecificConfig {
     }
 }
 
+impl WireInspect for AudioSpecificConfig {
+    type Error = AACCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let rem = cursor.remaining();
+        cursor.msb_bits(Self::F.bits, rem, Self::decode_bits_cursor)
+    }
+}
+
 impl WireDecode for AudioSpecificConfig {
     type Error = AACCodecError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let bytes = reader.read_remaining_bytes();
-        Self::parse(&bytes)
+        Self::decode_wire(reader)
     }
 }
 
@@ -109,10 +130,12 @@ pub enum SpecificConfig {
     Reserved,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct EpConfig {
+    #[wire(rename = "ep_config_val")]
     pub ep_config: u8, // 2 bits
     // if ep_config == 2 || ep_config == 3 {
+    #[wire(skip)]
     pub error_protection_specific_config: Option<ErrorProtectionSpecificConfig>,
     // }
     // if ep_config == 3 {
@@ -123,16 +146,17 @@ pub struct EpConfig {
                                       // }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct SyncExtensionAudioObjectType5 {
     pub sbr_present_flag: bool, // 1 bit
     pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits
     pub extension_sampling_frequency: Option<u32>, // 24 bits
+    #[wire(hex)]
     pub sync_extension_type: Option<u16>, // 11 bits
     pub ps_present_flag: Option<bool>, // 1 bit
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct SyncExtensionAudioObjectType22 {
     pub sbr_present_flag: bool, // 1 bit
     pub extension_sampling_frequency_index: Option<SamplingFrequencyIndex>, // 4 bits

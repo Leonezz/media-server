@@ -5,11 +5,15 @@ use crate::codec::mpeg4_generic::{
 use sdp_formats::attributes::extension::SdpAttributeExtension;
 use tokio_util::bytes::Bytes;
 use utils::bytes::bytes_to_hex;
+use wire_codec::WireSchema;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtp_mpeg4_fmtp")]
 pub struct RtpMpeg4Fmtp {
+    #[wire(skip)]
     pub fmt: u8,
     pub profile_level_id: u16,
+    #[wire(hex)]
     pub config: Bytes,
     pub mode: Mode,
     pub object_type: Option<u8>,

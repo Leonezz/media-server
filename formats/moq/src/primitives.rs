@@ -2,13 +2,16 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     varint::{
-        QUIC_VARINT_MAX, QuicVarInt, read_varint_string, read_varint_u64, varint_bytes_encoded_len,
-        write_varint_str, write_varint_u64,
+        QUIC_VARINT_MAX, QuicVarInt, read_varint_string_cursor, read_varint_u64_cursor,
+        varint_bytes_encoded_len, write_varint_str, write_varint_u64,
     },
 };
 
@@ -161,8 +164,20 @@ impl Default for PublisherPriority {
 
 /// Two-dimensional object coordinate `(Group, Object)` within a track.
 #[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    WireSchema,
 )]
+#[wire(name = "location")]
 pub struct Location {
     pub group: GroupId,
     pub object: ObjectId,
@@ -179,13 +194,23 @@ impl Location {
     }
 }
 
+impl WireInspect for Location {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let group = GroupId(read_varint_u64_cursor(cursor, f.group, "location.group")?);
+        let object = ObjectId(read_varint_u64_cursor(cursor, f.object, "location.object")?);
+        Ok(Self { group, object })
+    }
+}
+
 impl WireDecode for Location {
     type Error = MoqFormatError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let group = GroupId(read_varint_u64(reader, "location.group")?);
-        let object = ObjectId(read_varint_u64(reader, "location.object")?);
-        Ok(Self { group, object })
+        Self::decode_wire(reader)
     }
 }
 
@@ -204,8 +229,13 @@ impl WireEncode for Location {
 }
 
 /// Ordered tuple of `1..=32` namespace segments identifying a broadcast scope.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct TrackNamespace(pub Vec<String>);
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
+)]
+#[wire(name = "track_namespace")]
+#[wire_transient(count)]
+#[wire_transient(segment_len)]
+pub struct TrackNamespace(#[wire(name = "segment")] pub Vec<String>);
 
 impl TrackNamespace {
     pub const MIN_TUPLES: usize = 1;
@@ -254,19 +284,34 @@ impl TrackNamespace {
     }
 }
 
-impl WireDecode for TrackNamespace {
+impl WireInspect for TrackNamespace {
     type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let count = read_varint_u64(reader, "track_namespace.count")? as usize;
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let count = read_varint_u64_cursor(cursor, f.count, "track_namespace.count")? as usize;
         if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&count) {
             return Err(MoqFormatError::InvalidNamespaceLength(count));
         }
         let mut segments = Vec::with_capacity(count);
         for _ in 0..count {
-            segments.push(read_varint_string(reader, "track_namespace.segment")?);
+            segments.push(read_varint_string_cursor(
+                cursor,
+                f.segment_len,
+                f.segment,
+                "track_namespace.segment",
+            )?);
         }
         Ok(Self(segments))
+    }
+}
+
+impl WireDecode for TrackNamespace {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -296,7 +341,11 @@ impl fmt::Display for TrackNamespace {
 }
 
 /// Fully qualified MOQT track identity (`TrackNamespace` + `TrackName`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
+)]
+#[wire(name = "full_track_name")]
+#[wire_transient(name_len)]
 pub struct FullTrackName {
     pub namespace: TrackNamespace,
     pub name: String,
@@ -319,13 +368,23 @@ impl FullTrackName {
     }
 }
 
+impl WireInspect for FullTrackName {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let namespace = cursor.scope(f.namespace, TrackNamespace::decode_wire)?;
+        let name = read_varint_string_cursor(cursor, f.name_len, f.name, "full_track_name.name")?;
+        Ok(Self { namespace, name })
+    }
+}
+
 impl WireDecode for FullTrackName {
     type Error = MoqFormatError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let namespace = TrackNamespace::decode(reader)?;
-        let name = read_varint_string(reader, "full_track_name.name")?;
-        Ok(Self { namespace, name })
+        Self::decode_wire(reader)
     }
 }
 

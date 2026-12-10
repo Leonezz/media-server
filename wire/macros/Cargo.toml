@@ -1,0 +1,15 @@
+[package]
+name = "wire-macros"
+description = "Compile-time WireSchema and InspectLabel proc-macros for wire-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }

@@ -1,20 +1,23 @@
 //! ITU-T H.265 §7.3.3 `profile_tier_level()` and ISO/IEC 14496-15 Annex E.3 RFC 6381 codec suffix
 //! formatting & parsing.
 
-use std::{fmt, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr};
 
-use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+use wire_codec::{BitCursor, BitWrite, InspectLabel, MsbBitReader, MsbBitWriter, WireSchema};
 
 use crate::errors::{HevcCodecError, HevcCodecResult};
 
 /// Closed 2-bit ITU-T H.265 `general_profile_space` (`0..=3`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HevcProfileSpace {
     #[default]
     General = 0,
+    #[inspect(label = "ProfileSpace A")]
     A = 1,
+    #[inspect(label = "ProfileSpace B")]
     B = 2,
+    #[inspect(label = "ProfileSpace C")]
     C = 3,
 }
 
@@ -73,10 +76,12 @@ impl From<HevcProfileSpace> for u8 {
 
 /// ITU-T H.265 `general_tier_flag` (`0` = Main tier, `1` = High tier).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HevcTier {
     #[default]
+    #[inspect(label = "Main Tier")]
     Main = 0,
+    #[inspect(label = "High Tier")]
     High = 1,
 }
 
@@ -111,20 +116,31 @@ impl From<HevcOtherProfileIdc> for u8 {
 }
 
 /// Closed 5-bit ITU-T H.265 Annex A `general_profile_idc` (`0..=31`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HevcProfileIdc {
     #[default]
     Main,
+    #[inspect(label = "Main 10")]
     Main10,
+    #[inspect(label = "Main Still Picture")]
     MainStillPicture,
+    #[inspect(label = "Format Range Extensions")]
     FormatRangeExtensions,
+    #[inspect(label = "High Throughput")]
     HighThroughput,
+    #[inspect(label = "Multiview Main")]
     MultiviewMain,
+    #[inspect(label = "Scalable Main")]
     ScalableMain,
+    #[inspect(label = "3D Main")]
     Main3d,
+    #[inspect(label = "Screen Content Coding")]
     ScreenContentCoding,
+    #[inspect(label = "Scalable Format Range Extensions")]
     ScalableFormatRangeExtensions,
+    #[inspect(label = "High Throughput Screen Content Coding")]
     HighThroughputScreenContentCoding,
+    #[inspect(label = "Other")]
     Other(HevcOtherProfileIdc),
 }
 
@@ -291,6 +307,12 @@ impl From<HevcConstraintFlags> for u64 {
     }
 }
 
+impl InspectLabel for HevcConstraintFlags {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Owned(format!("{:#014x}", self.as_u48())))
+    }
+}
+
 /// ITU-T H.265 Annex A `general_level_idc` (`30 * level`, e.g. `93` = Level 3.1, `120` = Level 4.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcLevel(u8);
@@ -353,6 +375,12 @@ impl From<HevcLevel> for u8 {
     }
 }
 
+impl InspectLabel for HevcLevel {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.label().map(|l| Cow::Owned(format!("Level {l}")))
+    }
+}
+
 /// Validated ITU-T H.265 §7.4.3.1 `max_sub_layers_minus1` (`0..=6`; `7` is reserved and forbidden).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcSubLayerCountMinus1(u8);
@@ -392,14 +420,27 @@ impl From<HevcSubLayerCountMinus1> for u8 {
     }
 }
 
+impl InspectLabel for HevcSubLayerCountMinus1 {}
+
 /// Parsed ITU-T H.265 §7.3.3 `profile_tier_level(1, maxNumSubLayersMinus1)` and
 /// ISO/IEC 14496-15 Annex E.3 RFC 6381 `hvc1.<params>` / `hev1.<params>` representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "profile_tier_level")]
+#[wire_scope(sub_layer_flags)]
+#[wire_scope(sub_layer_ptl)]
+#[wire_transient(sub_layer_profile_present_flag)]
+#[wire_transient(sub_layer_level_present_flag)]
+#[wire_transient(reserved_zero_2bits)]
+#[wire_transient(sub_layer_profile_info, hex)]
+#[wire_transient(sub_layer_constraint_flags, hex)]
+#[wire_transient(sub_layer_level_idc)]
 pub struct HevcProfileTierLevel {
     pub general_profile_space: HevcProfileSpace,
     pub general_tier_flag: HevcTier,
     pub general_profile_idc: HevcProfileIdc,
+    #[wire(hex)]
     pub general_profile_compatibility_flags: u32,
+    #[wire(hex)]
     pub general_constraint_indicator_flags: HevcConstraintFlags,
     pub general_level_idc: HevcLevel,
 }
@@ -429,36 +470,57 @@ impl HevcProfileTierLevel {
         self.to_string()
     }
 
-    pub fn parse_rbsp(
-        br: &mut MsbBitReader<'_>,
+    pub fn decode_rbsp<C: BitCursor>(
+        br: &mut C,
         max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
     ) -> HevcCodecResult<Self> {
-        let general_profile_space = HevcProfileSpace::from_2bits(br.read_u8(2)?);
-        let general_tier_flag = HevcTier::from_bool(br.read_bit()?);
-        let general_profile_idc = HevcProfileIdc::from_5bits(br.read_u8(5)?);
-        let general_profile_compatibility_flags = br.read_u32(32)?;
-        let general_constraint_indicator_flags = HevcConstraintFlags::from_u48(br.read_bits(48)?);
-        let general_level_idc = HevcLevel::new(br.read_u8(8)?);
+        let f = &Self::F;
+        let general_profile_space = br.try_map_bits(f.general_profile_space, 2, |v| {
+            HevcProfileSpace::try_from_u8(v as u8)
+        })?;
+        let general_tier_flag = br.try_map_bit(f.general_tier_flag, |b| {
+            Ok::<_, HevcCodecError>(HevcTier::from_bool(b))
+        })?;
+        let general_profile_idc = br.try_map_bits(f.general_profile_idc, 5, |v| {
+            HevcProfileIdc::try_from_u8(v as u8)
+        })?;
+        let general_profile_compatibility_flags =
+            br.u32_bits(f.general_profile_compatibility_flags, 32)?;
+        let general_constraint_indicator_flags =
+            br.try_map_bits(f.general_constraint_indicator_flags, 48, |v| {
+                HevcConstraintFlags::try_from_u64(v)
+            })?;
+        let general_level_idc = br.try_map_bits(f.general_level_idc, 8, |v| {
+            Ok::<_, HevcCodecError>(HevcLevel::new(v as u8))
+        })?;
 
         let mut sub_profile_present = [false; 7];
         let mut sub_level_present = [false; 7];
         let sub_cnt = max_num_sub_layers_minus1.get() as usize;
         for i in 0..sub_cnt {
-            sub_profile_present[i] = br.read_bit()?;
-            sub_level_present[i] = br.read_bit()?;
+            br.scope_indexed(f.sub_layer_flags, i as u32, |r| {
+                sub_profile_present[i] = r.bit(f.sub_layer_profile_present_flag)?;
+                sub_level_present[i] = r.bit(f.sub_layer_level_present_flag)?;
+                Ok::<_, HevcCodecError>(())
+            })?;
         }
         if sub_cnt > 0 {
             for _ in sub_cnt..8 {
-                let _reserved_zero_2bits = br.read_u8(2)?;
+                let _reserved_zero_2bits = br.u8_bits(f.reserved_zero_2bits, 2)?;
             }
         }
         for i in 0..sub_cnt {
-            if sub_profile_present[i] {
-                let _ = br.read_bits(40)?;
-                let _ = br.read_bits(48)?;
-            }
-            if sub_level_present[i] {
-                let _ = br.read_u8(8)?;
+            if sub_profile_present[i] || sub_level_present[i] {
+                br.scope_indexed(f.sub_layer_ptl, i as u32, |r| {
+                    if sub_profile_present[i] {
+                        let _ = r.bits(f.sub_layer_profile_info, 40)?;
+                        let _ = r.bits(f.sub_layer_constraint_flags, 48)?;
+                    }
+                    if sub_level_present[i] {
+                        let _ = r.u8_bits(f.sub_layer_level_idc, 8)?;
+                    }
+                    Ok::<_, HevcCodecError>(())
+                })?;
             }
         }
 
@@ -470,6 +532,14 @@ impl HevcProfileTierLevel {
             general_constraint_indicator_flags,
             general_level_idc,
         })
+    }
+
+    #[inline]
+    pub fn parse_rbsp(
+        br: &mut MsbBitReader<'_>,
+        max_num_sub_layers_minus1: HevcSubLayerCountMinus1,
+    ) -> HevcCodecResult<Self> {
+        Self::decode_rbsp(br, max_num_sub_layers_minus1)
     }
 
     pub(crate) fn encode_rbsp(

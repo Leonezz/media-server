@@ -7,7 +7,10 @@
 use std::num::{NonZeroU8, NonZeroU32};
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{
     errors::{OpusCodecError, OpusCodecResult},
@@ -52,13 +55,19 @@ impl From<DopsVersion> for u8 {
     }
 }
 
+impl InspectLabel for DopsVersion {}
+
 /// ISO BMFF `OpusSpecificBox` (`dOps`) payload body (excluding the 8-byte MP4 `size + "dOps"` box header).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "opus_specific_box")]
+#[wire_transient(mapping_family)]
 pub struct OpusSpecificBox {
     pub version: DopsVersion,
     pub output_channel_count: NonZeroU8,
+    #[wire(unit = "samples")]
     pub pre_skip: u16,
     /// Informational original input sample rate in Hz (`None` = `0` / unspecified).
+    #[wire(unit = "Hz")]
     pub input_sample_rate: Option<NonZeroU32>,
     pub output_gain: Q7_8Db,
     pub channel_mapping: OpusChannelMapping,
@@ -129,19 +138,25 @@ impl From<OpusSpecificBox> for OpusHead {
     }
 }
 
-impl WireDecode for OpusSpecificBox {
+impl WireInspect for OpusSpecificBox {
     type Error = OpusCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let version = DopsVersion::try_from_byte(reader.read_u8()?)?;
-        let output_channel_count =
-            NonZeroU8::new(reader.read_u8()?).ok_or(OpusCodecError::InvalidChannelCount(0))?;
-        let pre_skip = reader.read_u16_be()?;
-        let input_sample_rate = NonZeroU32::new(reader.read_u32_be()?);
-        let output_gain = Q7_8Db::from_raw(reader.read_i16_be()?);
-        let mapping_family = reader.read_u8()?;
-        let channel_mapping =
-            OpusChannelMapping::decode_table(reader, mapping_family, output_channel_count)?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let version = c.try_map_u8(f.version, DopsVersion::try_from_byte)?;
+        let output_channel_count = c.try_map_u8(f.output_channel_count, |ch| {
+            NonZeroU8::new(ch).ok_or(OpusCodecError::InvalidChannelCount(0))
+        })?;
+        let pre_skip = c.u16_be(f.pre_skip)?;
+        let input_sample_rate = NonZeroU32::new(c.u32_be(f.input_sample_rate)?);
+        let output_gain = c.try_map_i16_be(f.output_gain, |raw| {
+            Ok::<_, OpusCodecError>(Q7_8Db::from_raw(raw))
+        })?;
+        let mapping_family = c.u8(f.mapping_family)?;
+        let channel_mapping = c.scope(f.channel_mapping, |mc| {
+            OpusChannelMapping::decode_table_wire(mc, mapping_family, output_channel_count)
+        })?;
 
         let dops = Self {
             version,
@@ -153,6 +168,15 @@ impl WireDecode for OpusSpecificBox {
         };
         dops.validate()?;
         Ok(dops)
+    }
+}
+
+impl WireDecode for OpusSpecificBox {
+    type Error = OpusCodecError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

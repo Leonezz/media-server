@@ -40,4 +40,32 @@ mod tests {
         assert_eq!(parsed.sprop_init_buf_time, Some(102478));
         assert_eq!(parsed.max_mbps, None);
     }
+
+    #[test]
+    fn test_h264_fmtp_non_ascii_and_full_tree_inspection() {
+        use wire_codec::{NodeStatus, TextInspect};
+
+        // 6-byte non-ASCII input must return Err cleanly without UTF-8 boundary panic
+        assert!("profile-level-id=€€".parse::<RtpH264Fmtp>().is_err());
+        assert!("max-recv-level=€a".parse::<RtpH264Fmtp>().is_err());
+
+        let parameters = "profile-level-id=42A01E; packetization-mode=2; sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw==; sprop-interleaving-depth=45; max-mbps=108000";
+        let report = RtpH264Fmtp::inspect_text(parameters);
+        assert!(report.is_ok(), "tree:\n{}", report.tree);
+        assert!(report.tree.find_by_path("sprop_parameter_sets").is_some());
+        assert!(
+            report
+                .tree
+                .find_by_path("sprop_interleaving_depth")
+                .is_some()
+        );
+        assert!(report.tree.find_by_path("max_mbps").is_some());
+
+        let bad =
+            RtpH264Fmtp::inspect_text("profile-level-id=42A01E; sprop-interleaving-depth=99999");
+        assert!(bad.parsed.is_err());
+        let bad_node = bad.tree.find_by_path("sprop_interleaving_depth").unwrap();
+        assert_eq!(bad_node.status, NodeStatus::Invalid);
+        assert_eq!(bad.tree.diagnostics[0].node_id, bad_node.id);
+    }
 }

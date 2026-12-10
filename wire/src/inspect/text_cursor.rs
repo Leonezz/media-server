@@ -1,0 +1,762 @@
+//! Zero-overhead UTF-8 text protocol cursor & syntax tree builder (`PlainTextReader` vs `InspectTextReader`).
+//!
+//! Designed for line- and delimiter-oriented signaling protocols (RTSP, SDP, ICE `a=candidate`,
+//! codec `a=fmtp` parameters). Uses pointer-range arithmetic ([`subslice_byte_range`]) so any `&'a str`
+//! slice cut from the original root buffer resolves to its exact physical `[byte_start..byte_end)`
+//! [`BitSpan`] in `O(1)` without manual offset bookkeeping.
+
+use std::{borrow::Cow, fmt};
+
+use tokio_util::bytes::Bytes;
+
+use crate::{
+    errors::{WireCodecError, WireCodecResult},
+    inspect::tree::{
+        BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldSpec, InspectLabel, InspectReport,
+        NodeStatus, ScopeSpec, ScopeTarget, SyntaxTree, SyntaxTreeBuilder, SyntaxValue,
+        subslice_byte_range,
+    },
+};
+
+/// Monomorphized UTF-8 text cursor unifying zero-allocation `FromStr` / hot-path parsing
+/// ([`PlainTextReader`], `TRACING = false`) with byte-accurate [`SyntaxTree`] introspection
+/// ([`InspectTextReader`], `TRACING = true`).
+pub trait TextCursor<'a>: Sized {
+    const TRACING: bool;
+
+    /// Full root UTF-8 input slice that all sub-slices borrow from.
+    fn root_str(&self) -> &'a str;
+
+    /// Unconsumed suffix of the current cursor scope.
+    fn remaining_str(&self) -> &'a str;
+
+    /// Current byte offset relative to `root_str()`.
+    fn current_offset(&self) -> usize;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.remaining_str().is_empty()
+    }
+
+    /// Compute the 0-based byte offset of `sub` inside `root_str()` in `O(1)` via pointer bounds.
+    #[inline]
+    fn byte_offset_of(&self, sub: &str) -> Option<usize> {
+        subslice_byte_range(self.root_str().as_bytes(), sub.as_bytes()).map(|r| r.start)
+    }
+
+    /// Non-destructively peek the next `\n`-terminated line, returning `(line_without_crlf, consumed_bytes)`.
+    /// Returns `None` if `\n` has not arrived yet (useful for streaming TCP framing).
+    fn peek_line_crlf(&self) -> Option<(&'a str, usize)> {
+        let rem = self.remaining_str();
+        let nl_idx = rem.find('\n')?;
+        let raw_line = &rem[..nl_idx];
+        let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        Some((stripped, nl_idx + 1))
+    }
+
+    /// Consume the next line (terminated by `\r\n`, `\n`, or EOF when non-empty), returning the line
+    /// stripped of trailing `\r`/`\n`.
+    fn next_line(&mut self) -> Option<&'a str>;
+
+    /// Consume and return the next non-empty line trimmed of leading/trailing ASCII whitespace.
+    fn next_non_empty_trimmed_line(&mut self) -> Option<&'a str> {
+        while let Some(line) = self.next_line() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        None
+    }
+
+    /// Non-destructively peek the next non-empty trimmed line without advancing the cursor.
+    fn peek_non_empty_trimmed_line(&self) -> Option<&'a str> {
+        let mut scan = self.remaining_str();
+        while !scan.is_empty() {
+            let (line, rest) = match scan.find('\n') {
+                Some(idx) => (&scan[..idx], &scan[idx + 1..]),
+                None => (scan, ""),
+            };
+            scan = rest;
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        None
+    }
+
+    /// Skip leading `\r` and `\n` bytes.
+    fn skip_crlf(&mut self);
+
+    /// Consume exactly `byte_len` UTF-8 bytes from `remaining_str()`.
+    fn take_bytes(&mut self, byte_len: usize) -> WireCodecResult<&'a str>;
+
+    /// Open a child scope whose span covers `sub` and whose `remaining_str()` is initialized to `sub`.
+    fn scope_str<Sc, T, E, F>(&mut self, scope: Sc, sub: &'a str, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>;
+
+    /// Indexed variant of [`Self::scope_str`] (e.g. `media[0]`, `header[2]`, `attribute[4]`).
+    fn scope_str_indexed<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>;
+
+    /// Record an already-sliced text token `sub` as a `SyntaxValue::Text` leaf node.
+    fn record_str(&mut self, field: FieldSpec, sub: &'a str) -> &'a str;
+
+    /// Indexed variant of [`Self::record_str`].
+    fn record_str_indexed(&mut self, field: FieldSpec, index: u32, sub: &'a str) -> &'a str;
+
+    /// Validate/convert text token `sub`, recording `T::inspect_label()` on `Ok` or pinning
+    /// `NodeStatus::Invalid` + diagnostic to `sub`'s exact byte range on `Err`.
+    fn try_map_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<T, E>;
+
+    /// Indexed variant of [`Self::try_map_str`].
+    fn try_map_str_indexed<T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<T, E>;
+
+    /// Parse/validate an unsigned integer text token `sub`, storing `SyntaxValue::UInt(raw)` on `Ok`
+    /// (honoring `#[wire(hex)]` / `unit` metadata) or `NodeStatus::Invalid` on `Err`.
+    fn try_map_uint_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(u64, T), E>;
+
+    /// Parse/validate a signed integer text token `sub`, storing `SyntaxValue::Int(raw)` on `Ok`.
+    fn try_map_int_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(i64, T), E>;
+
+    /// Parse/validate a floating-point text token `sub`, storing `SyntaxValue::Float(raw)` on `Ok`.
+    fn try_map_float_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(f64, T), E>;
+
+    /// Parse an unsigned integer `N` (`u8`, `u16`, `u32`, `u64`, `NonZero*`) directly via [`std::str::FromStr`],
+    /// recording `SyntaxValue::UInt` on `Ok` or `NodeStatus::Invalid` on `Err`.
+    #[inline]
+    fn parse_uint_str<N, E, F>(
+        &mut self,
+        field: FieldSpec,
+        sub: &'a str,
+        map_err: F,
+    ) -> Result<N, E>
+    where
+        N: std::str::FromStr + Copy + Into<u64> + InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(N::Err) -> E,
+    {
+        self.try_map_uint_str(field, sub, |s| {
+            let v = s.parse::<N>().map_err(map_err)?;
+            Ok((v.into(), v))
+        })
+    }
+
+    /// Parse a signed integer `N` (`i8`, `i16`, `i32`, `i64`) directly via [`std::str::FromStr`],
+    /// recording `SyntaxValue::Int` on `Ok` or `NodeStatus::Invalid` on `Err`.
+    #[inline]
+    fn parse_int_str<N, E, F>(&mut self, field: FieldSpec, sub: &'a str, map_err: F) -> Result<N, E>
+    where
+        N: std::str::FromStr + Copy + Into<i64> + InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(N::Err) -> E,
+    {
+        self.try_map_int_str(field, sub, |s| {
+            let v = s.parse::<N>().map_err(map_err)?;
+            Ok((v.into(), v))
+        })
+    }
+
+    /// Parse a floating-point `N` (`f32`, `f64`) directly via [`std::str::FromStr`],
+    /// recording `SyntaxValue::Float` on `Ok` or `NodeStatus::Invalid` on `Err`.
+    #[inline]
+    fn parse_float_str<N, E, F>(
+        &mut self,
+        field: FieldSpec,
+        sub: &'a str,
+        map_err: F,
+    ) -> Result<N, E>
+    where
+        N: std::str::FromStr + Copy + Into<f64> + InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(N::Err) -> E,
+    {
+        self.try_map_float_str(field, sub, |s| {
+            let v = s.parse::<N>().map_err(map_err)?;
+            Ok((v.into(), v))
+        })
+    }
+
+    /// Parse `T` via [`std::str::FromStr`], recording `T::inspect_label()` on `Ok` or `NodeStatus::Invalid` on `Err`.
+    #[inline]
+    fn parse_from_str<T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        sub: &'a str,
+        map_err: F,
+    ) -> Result<T, E>
+    where
+        T: std::str::FromStr + InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(T::Err) -> E,
+    {
+        self.try_map_str(field, sub, |s| s.parse::<T>().map_err(map_err))
+    }
+
+    #[inline(always)]
+    fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
+    where
+        F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
+    {
+    }
+
+    /// Mount a child [`SyntaxTree`] parsed from a 1:1 subslice of `root_str()` under the current scope.
+    #[inline(always)]
+    fn mount_subtree_here(&mut self, _base_byte_offset: u32, _subtree: SyntaxTree) {}
+
+    /// Attach a decoded binary/text [`SyntaxTree`] in a transformed coordinate space (e.g. Base64 NALU)
+    /// to the most recently pushed syntax node.
+    #[inline(always)]
+    fn attach_decoded_to_last(&mut self, _label: &'static str, _bytes: Bytes, _tree: SyntaxTree) {}
+
+    /// Invoke `f` with the underlying [`InspectTextReader`] when `TRACING == true` (completely elided on hot path).
+    /// Enables dyn-compatible extension inspector hooks without coupling lower-layer crates.
+    #[inline(always)]
+    fn inspect_with_tracer<F>(&mut self, _f: F)
+    where
+        F: FnOnce(&mut InspectTextReader<'a>),
+    {
+    }
+}
+
+/// Zero-allocation production text reader (`TRACING = false`).
+#[derive(Debug, Clone, Copy)]
+pub struct PlainTextReader<'a> {
+    root: &'a str,
+    rem: &'a str,
+}
+
+impl<'a> PlainTextReader<'a> {
+    #[inline]
+    pub const fn new(text: &'a str) -> Self {
+        Self {
+            root: text,
+            rem: text,
+        }
+    }
+
+    #[inline]
+    const fn with_sub(root: &'a str, sub: &'a str) -> Self {
+        Self { root, rem: sub }
+    }
+}
+
+impl<'a> TextCursor<'a> for PlainTextReader<'a> {
+    const TRACING: bool = false;
+
+    #[inline(always)]
+    fn root_str(&self) -> &'a str {
+        self.root
+    }
+
+    #[inline(always)]
+    fn remaining_str(&self) -> &'a str {
+        self.rem
+    }
+
+    #[inline(always)]
+    fn current_offset(&self) -> usize {
+        self.byte_offset_of(self.rem).unwrap_or(self.root.len())
+    }
+
+    #[inline]
+    fn next_line(&mut self) -> Option<&'a str> {
+        if self.rem.is_empty() {
+            return None;
+        }
+        match self.rem.find('\n') {
+            Some(idx) => {
+                let raw = &self.rem[..idx];
+                self.rem = &self.rem[idx + 1..];
+                Some(raw.strip_suffix('\r').unwrap_or(raw))
+            }
+            None => {
+                let raw = self.rem;
+                self.rem = &self.rem[self.rem.len()..];
+                Some(raw.strip_suffix('\r').unwrap_or(raw))
+            }
+        }
+    }
+
+    #[inline]
+    fn skip_crlf(&mut self) {
+        let trimmed = self.rem.trim_start_matches(['\r', '\n']);
+        self.rem = trimmed;
+    }
+
+    #[inline]
+    fn take_bytes(&mut self, byte_len: usize) -> WireCodecResult<&'a str> {
+        if self.rem.len() < byte_len {
+            return Err(WireCodecError::eof_bytes(byte_len, self.rem.len()));
+        }
+        if !self.rem.is_char_boundary(byte_len) {
+            return Err(WireCodecError::InvalidData(
+                "UTF-8 slice boundary falls mid-codepoint",
+            ));
+        }
+        let (head, tail) = self.rem.split_at(byte_len);
+        self.rem = tail;
+        Ok(head)
+    }
+
+    #[inline(always)]
+    fn scope_str<Sc, T, E, F>(&mut self, _scope: Sc, sub: &'a str, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        let mut child = Self::with_sub(self.root, sub);
+        f(&mut child)
+    }
+
+    #[inline(always)]
+    fn scope_str_indexed<Sc, T, E, F>(
+        &mut self,
+        _scope: Sc,
+        _index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        let mut child = Self::with_sub(self.root, sub);
+        f(&mut child)
+    }
+
+    #[inline(always)]
+    fn record_str(&mut self, _field: FieldSpec, sub: &'a str) -> &'a str {
+        sub
+    }
+
+    #[inline(always)]
+    fn record_str_indexed(&mut self, _field: FieldSpec, _index: u32, sub: &'a str) -> &'a str {
+        sub
+    }
+
+    #[inline(always)]
+    fn try_map_str<T, E, F>(&mut self, _field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<T, E>,
+    {
+        f(sub)
+    }
+
+    #[inline(always)]
+    fn try_map_str_indexed<T, E, F>(
+        &mut self,
+        _field: FieldSpec,
+        _index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<T, E>,
+    {
+        f(sub)
+    }
+
+    #[inline(always)]
+    fn try_map_uint_str<T, E, F>(&mut self, _field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(u64, T), E>,
+    {
+        f(sub).map(|(_, v)| v)
+    }
+
+    #[inline(always)]
+    fn try_map_int_str<T, E, F>(&mut self, _field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(i64, T), E>,
+    {
+        f(sub).map(|(_, v)| v)
+    }
+
+    #[inline(always)]
+    fn try_map_float_str<T, E, F>(&mut self, _field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(f64, T), E>,
+    {
+        f(sub).map(|(_, v)| v)
+    }
+}
+
+/// Traced UTF-8 text cursor (`TRACING = true`) building a byte-accurate [`SyntaxTree`].
+#[derive(Debug)]
+pub struct InspectTextReader<'a> {
+    root: &'a str,
+    rem: &'a str,
+    builder: SyntaxTreeBuilder,
+}
+
+impl<'a> InspectTextReader<'a> {
+    pub fn new_root(root_scope: ScopeSpec, text: &'a str) -> Self {
+        Self {
+            root: text,
+            rem: text,
+            builder: SyntaxTreeBuilder::with_root(root_scope, BitOrder::Msb0),
+        }
+    }
+
+    #[inline]
+    pub fn span_of(&self, sub: &str) -> BitSpan {
+        match subslice_byte_range(self.root.as_bytes(), sub.as_bytes()) {
+            Some(r) => BitSpan::from_byte_range(r.start, r.end),
+            None => BitSpan::empty(BitPos::from_byte(self.current_offset()), BitOrder::Msb0),
+        }
+    }
+
+    pub fn finish<T, E: fmt::Display>(self, parsed: Result<T, E>) -> InspectReport<T, E> {
+        let cur = self.current_offset();
+        let max_child = self.builder.max_child_end_byte();
+        let end_byte = if parsed.is_ok() {
+            if cur == 0 {
+                self.root.len()
+            } else {
+                cur.max(max_child)
+            }
+        } else {
+            cur.max(max_child)
+        };
+        let eff_bits = end_byte.saturating_mul(8).min(u32::MAX as usize) as u32;
+        self.builder
+            .finish(BitPos::from_byte(end_byte), eff_bits, parsed)
+    }
+
+    fn run_scope<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        index: Option<u32>,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        let span = self.span_of(sub);
+        let scope_id =
+            self.builder
+                .enter_scope(scope.scope_descriptor(), index, span.start, BitOrder::Msb0);
+        let diags_before = self.builder.diagnostics_len();
+        let saved_rem = self.rem;
+        self.rem = sub;
+        let res = f(self);
+        self.rem = saved_rem;
+        let failed = if let Err(ref err) = res {
+            if self.builder.diagnostics_len() == diags_before {
+                self.builder
+                    .push_diagnostic(scope_id, span, err.to_string());
+            }
+            Some(self.builder.latest_child_failure_since(scope_id))
+        } else {
+            None
+        };
+        self.builder
+            .exit_scope(scope_id, span.end, span.effective_bits, failed);
+        res
+    }
+
+    fn map_typed_str<R, T, E, F, V>(
+        &mut self,
+        field: FieldSpec,
+        index: Option<u32>,
+        sub: &'a str,
+        f: F,
+        to_val: V,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(R, T), E>,
+        V: FnOnce(R) -> SyntaxValue,
+    {
+        let span = self.span_of(sub);
+        let desc = field.descriptor();
+        match f(sub) {
+            Ok((raw, val)) => {
+                let meaning = val.inspect_label();
+                self.builder.push_node(
+                    desc,
+                    index,
+                    span,
+                    BitCoding::Text,
+                    to_val(raw),
+                    meaning,
+                    NodeStatus::Ok,
+                );
+                Ok(val)
+            }
+            Err(err) => {
+                let id = self.builder.push_node(
+                    desc,
+                    index,
+                    span,
+                    BitCoding::Text,
+                    SyntaxValue::Text(Cow::Owned(sub.to_owned())),
+                    None,
+                    NodeStatus::Invalid,
+                );
+                self.builder.push_diagnostic(id, span, err.to_string());
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<'a> TextCursor<'a> for InspectTextReader<'a> {
+    const TRACING: bool = true;
+
+    #[inline]
+    fn root_str(&self) -> &'a str {
+        self.root
+    }
+
+    #[inline]
+    fn remaining_str(&self) -> &'a str {
+        self.rem
+    }
+
+    #[inline]
+    fn current_offset(&self) -> usize {
+        self.byte_offset_of(self.rem).unwrap_or(self.root.len())
+    }
+
+    fn next_line(&mut self) -> Option<&'a str> {
+        if self.rem.is_empty() {
+            return None;
+        }
+        match self.rem.find('\n') {
+            Some(idx) => {
+                let raw = &self.rem[..idx];
+                self.rem = &self.rem[idx + 1..];
+                Some(raw.strip_suffix('\r').unwrap_or(raw))
+            }
+            None => {
+                let raw = self.rem;
+                self.rem = &self.rem[self.rem.len()..];
+                Some(raw.strip_suffix('\r').unwrap_or(raw))
+            }
+        }
+    }
+
+    fn skip_crlf(&mut self) {
+        self.rem = self.rem.trim_start_matches(['\r', '\n']);
+    }
+
+    fn take_bytes(&mut self, byte_len: usize) -> WireCodecResult<&'a str> {
+        if self.rem.len() < byte_len {
+            return Err(WireCodecError::eof_bytes(byte_len, self.rem.len()));
+        }
+        if !self.rem.is_char_boundary(byte_len) {
+            return Err(WireCodecError::InvalidData(
+                "UTF-8 slice boundary falls mid-codepoint",
+            ));
+        }
+        let (head, tail) = self.rem.split_at(byte_len);
+        self.rem = tail;
+        Ok(head)
+    }
+
+    fn scope_str<Sc, T, E, F>(&mut self, scope: Sc, sub: &'a str, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        self.run_scope(scope, None, sub, f)
+    }
+
+    fn scope_str_indexed<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        self.run_scope(scope, Some(index), sub, f)
+    }
+
+    fn record_str(&mut self, field: FieldSpec, sub: &'a str) -> &'a str {
+        let span = self.span_of(sub);
+        self.builder.push_node(
+            field.descriptor(),
+            None,
+            span,
+            BitCoding::Text,
+            SyntaxValue::Text(Cow::Owned(sub.to_owned())),
+            None,
+            NodeStatus::Ok,
+        );
+        sub
+    }
+
+    fn record_str_indexed(&mut self, field: FieldSpec, index: u32, sub: &'a str) -> &'a str {
+        let span = self.span_of(sub);
+        self.builder.push_node(
+            field.descriptor(),
+            Some(index),
+            span,
+            BitCoding::Text,
+            SyntaxValue::Text(Cow::Owned(sub.to_owned())),
+            None,
+            NodeStatus::Ok,
+        );
+        sub
+    }
+
+    fn try_map_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<T, E>,
+    {
+        self.map_typed_str(
+            field,
+            None,
+            sub,
+            |s| f(s).map(|v| (s, v)),
+            |s| SyntaxValue::Text(Cow::Owned(s.to_owned())),
+        )
+    }
+
+    fn try_map_str_indexed<T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        index: u32,
+        sub: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<T, E>,
+    {
+        self.map_typed_str(
+            field,
+            Some(index),
+            sub,
+            |s| f(s).map(|v| (s, v)),
+            |s| SyntaxValue::Text(Cow::Owned(s.to_owned())),
+        )
+    }
+
+    fn try_map_uint_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(u64, T), E>,
+    {
+        self.map_typed_str(field, None, sub, f, SyntaxValue::UInt)
+    }
+
+    fn try_map_int_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(i64, T), E>,
+    {
+        self.map_typed_str(field, None, sub, f, SyntaxValue::Int)
+    }
+
+    fn try_map_float_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'a str) -> Result<(f64, T), E>,
+    {
+        self.map_typed_str(field, None, sub, f, SyntaxValue::Float)
+    }
+
+    fn computed<F>(&mut self, spec: ComputedSpec, f: F)
+    where
+        F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
+    {
+        let pos = BitPos::from_byte(self.current_offset());
+        let (value, meaning) = f();
+        self.builder.push_node(
+            spec.descriptor(),
+            None,
+            BitSpan::empty(pos, BitOrder::Msb0),
+            BitCoding::Computed,
+            value,
+            meaning,
+            NodeStatus::Ok,
+        );
+    }
+
+    fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
+        self.builder
+            .mount_at_current_scope(base_byte_offset, subtree);
+    }
+
+    fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {
+        self.builder.attach_to_last_node(label, bytes, tree);
+    }
+
+    #[inline]
+    fn inspect_with_tracer<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut InspectTextReader<'a>),
+    {
+        f(self);
+    }
+}

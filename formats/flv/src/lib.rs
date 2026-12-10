@@ -8,7 +8,7 @@ mod tests {
         bytes::{Bytes, BytesMut},
         codec::{Decoder, Encoder},
     };
-    use wire_codec::{ByteWriter, WireDecode, WireEncode};
+    use wire_codec::{ByteWriter, WireDecode, WireEncode, WireInspect};
 
     use crate::{
         header::FLVHeader,
@@ -47,6 +47,16 @@ mod tests {
             },
         };
         let encoded_script = script_tag.encode_to_bytes().unwrap();
+        let hdr_report = FLVTagHeader::inspect_slice(&encoded_script[..FLVTagHeader::LEN]);
+        assert!(hdr_report.is_ok(), "tree:\n{}", hdr_report.tree);
+        assert_eq!(
+            hdr_report
+                .tree
+                .find_by_path("effective_timestamp_ms")
+                .unwrap()
+                .value,
+            wire_codec::SyntaxValue::UInt(1234)
+        );
         let decoded_script = FLVTag::decode_from_bytes(encoded_script.clone()).unwrap();
         assert_eq!(decoded_script.tag_header.tag_type, FLVTagType::Script);
         assert_eq!(decoded_script.tag_header.timestamp, 1234);

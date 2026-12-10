@@ -8,7 +8,10 @@ use report_block::ReportBlock;
 use sdes::RtcpSourceDescriptionPacket;
 use sender_report::{RtcpSenderReport, SenderInfo};
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireDecodeWith, WireEncode,
+    WireInspect, WireInspectWith, WireSchema,
+};
 
 use crate::{errors::RtpError, util::padding::rtp_get_padding_size};
 
@@ -46,7 +49,11 @@ pub trait RtcpPacketTrait {
     fn sde_chunks(&self) -> Option<Vec<sdes::SDESChunk>>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtcp_packet")]
+#[wire_scope(common_header)]
+#[wire_scope(body)]
+#[wire_transient(raw_payload)]
 pub enum RtcpPacket {
     SenderReport(RtcpSenderReport),
     ReceiverReport(RtcpReceiverReport),
@@ -63,27 +70,27 @@ impl RtcpPacket {
         <Self as RtcpPacketSizeTrait>::encoded_len(self)
     }
 
-    fn decode_unpadded<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_unpadded_cursor<C: ByteCursor>(
+        cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, RtpError> {
         match header.payload_type {
-            RtcpPayloadType::SenderReport => Ok(Self::SenderReport(RtcpSenderReport::decode_with(
-                reader, header,
-            )?)),
+            RtcpPayloadType::SenderReport => Ok(Self::SenderReport(
+                RtcpSenderReport::decode_wire_with(cursor, header)?,
+            )),
             RtcpPayloadType::ReceiverReport => Ok(Self::ReceiverReport(
-                RtcpReceiverReport::decode_with(reader, header)?,
+                RtcpReceiverReport::decode_wire_with(cursor, header)?,
             )),
             RtcpPayloadType::SourceDescription => Ok(Self::SourceDescription(
-                RtcpSourceDescriptionPacket::decode_with(reader, header)?,
+                RtcpSourceDescriptionPacket::decode_wire_with(cursor, header)?,
             )),
-            RtcpPayloadType::Bye => Ok(Self::Bye(RtcpByePacket::decode_with(reader, header)?)),
-            RtcpPayloadType::App => Ok(Self::App(RtcpAppPacket::decode_with(reader, header)?)),
+            RtcpPayloadType::Bye => Ok(Self::Bye(RtcpByePacket::decode_wire_with(cursor, header)?)),
+            RtcpPayloadType::App => Ok(Self::App(RtcpAppPacket::decode_wire_with(cursor, header)?)),
             RtcpPayloadType::TransportLayerFeedback => Ok(Self::TransportFeedback(
-                RtcpFeedbackPacket::decode_with(reader, header)?,
+                RtcpFeedbackPacket::decode_wire_with(cursor, header)?,
             )),
             RtcpPayloadType::PayloadSpecificFeedback => Ok(Self::PayloadFeedback(
-                RtcpFeedbackPacket::decode_with(reader, header)?,
+                RtcpFeedbackPacket::decode_wire_with(cursor, header)?,
             )),
         }
     }
@@ -185,6 +192,32 @@ impl RtcpPacketSizeTrait for RtcpPacket {
     }
 }
 
+impl WireInspectWith<RtcpCommonHeader> for RtcpPacket {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        header: RtcpCommonHeader,
+    ) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let bytes_remaining = (header.length as usize) * 4;
+        cursor.sub_bytes(f.body, bytes_remaining, |sub| {
+            if header.padding && sub.has_remaining() {
+                let raw = sub.remaining_bytes(f.raw_payload);
+                let padding_bytes = *raw.last().unwrap() as usize;
+                if padding_bytes == 0 || padding_bytes > raw.len() {
+                    return Err(RtpError::BadPaddingSize(padding_bytes));
+                }
+                let unpadded = raw.slice(..raw.len() - padding_bytes);
+                return Self::decode_unpadded_cursor(&mut ByteReader::from_bytes(unpadded), header);
+            }
+
+            Self::decode_unpadded_cursor(sub, header)
+        })
+    }
+}
+
 impl WireDecodeWith<RtcpCommonHeader> for RtcpPacket {
     type Error = RtpError;
 
@@ -192,20 +225,18 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpPacket {
         reader: &mut ByteReader<B>,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
-        let bytes_remaining = (header.length as usize) * 4;
-        let mut sub = reader.split_sub_reader(bytes_remaining)?;
+        Self::decode_wire_with(reader, header)
+    }
+}
 
-        if header.padding && sub.has_remaining() {
-            let raw = sub.read_remaining_bytes();
-            let padding_bytes = *raw.last().unwrap() as usize;
-            if padding_bytes == 0 || padding_bytes > raw.len() {
-                return Err(RtpError::BadPaddingSize(padding_bytes));
-            }
-            let unpadded = raw.slice(..raw.len() - padding_bytes);
-            return Self::decode_unpadded(&mut ByteReader::from_bytes(unpadded), header);
-        }
+impl WireInspect for RtcpPacket {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-        Self::decode_unpadded(&mut sub, header)
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let header = cursor.scope(f.common_header, RtcpCommonHeader::decode_wire)?;
+        Self::decode_wire_with(cursor, header)
     }
 }
 
@@ -213,8 +244,7 @@ impl WireDecode for RtcpPacket {
     type Error = RtpError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let header = RtcpCommonHeader::decode(reader)?;
-        Self::decode_with(reader, header)
+        Self::decode_wire(reader)
     }
 }
 

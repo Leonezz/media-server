@@ -55,7 +55,8 @@ pub fn sanitize_msid_token(raw: &str, fallback: &str) -> String {
 }
 
 /// RFC 8830 §2 media-level `a=msid:<msid-id> [<msid-appdata>]` attribute.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::WireSchema)]
+#[wire(name = "sdp_msid")]
 pub struct Msid {
     pub id: String,
     pub appdata: Option<String>,
@@ -144,35 +145,49 @@ impl SdpAttributeExtension for Msid {
     }
 }
 
-impl FromStr for Msid {
-    type Err = String;
+impl wire_codec::TextInspect for Msid {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let s = cursor.remaining_str();
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return Err("empty msid attribute".to_owned());
         }
         let mut parts = trimmed.split(' ');
-        let id = parts.next().unwrap();
-        if !is_valid_msid_token(id) {
-            return Err(format!("invalid msid-id token: '{}'", id));
-        }
+        let id_tok = parts.next().unwrap();
+        let id = cursor.try_map_str(f.id, id_tok, |tok| {
+            if !is_valid_msid_token(tok) {
+                return Err(format!("invalid msid-id token: '{}'", tok));
+            }
+            Ok(tok.to_owned())
+        })?;
         let appdata = match parts.next() {
             Some(app) => {
-                if !is_valid_msid_token(app) {
-                    return Err(format!("invalid msid-appdata token: '{}'", app));
-                }
+                let app_str = cursor.try_map_str(f.appdata, app, |tok| {
+                    if !is_valid_msid_token(tok) {
+                        return Err(format!("invalid msid-appdata token: '{}'", tok));
+                    }
+                    Ok(tok.to_owned())
+                })?;
                 if parts.next().is_some() {
                     return Err(format!("unexpected trailing tokens in msid: '{}'", s));
                 }
-                Some(app.to_owned())
+                Some(app_str)
             }
             None => None,
         };
-        Ok(Self {
-            id: id.to_owned(),
-            appdata,
-        })
+        Ok(Self { id, appdata })
+    }
+}
+
+impl FromStr for Msid {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

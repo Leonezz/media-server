@@ -2,17 +2,25 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     primitives::{GroupId, Location, PublisherPriority, RequestId, SubscriberPriority},
     transport::kvp::{RawKeyValuePair, RawParamValue, decode_counted_kvps, encode_counted_kvps},
-    varint::{QuicVarInt, read_varint_u64, write_varint_u64},
+    varint::{QuicVarInt, read_varint_u64_cursor, write_varint_u64},
 };
 
 /// Normative `AUTHORIZATION_TOKEN` alias mode (`draft-ietf-moq-transport` §9.2.1.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "auth_token")]
+#[wire_transient(alias_type)]
+#[wire_transient(alias)]
+#[wire_transient(token_type)]
+#[wire_transient(token_value)]
 pub enum AuthToken {
     /// `DELETE` (`0x0`): Evict `alias` from peer token cache.
     Delete { alias: u64 },
@@ -40,17 +48,19 @@ impl AuthToken {
     }
 }
 
-impl WireDecode for AuthToken {
+impl WireInspect for AuthToken {
     type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let alias_type = read_varint_u64(reader, "auth_token.alias_type")
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let alias_type = read_varint_u64_cursor(cursor, f.alias_type, "auth_token.alias_type")
             .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias_type".to_owned()))?;
         match alias_type {
             0x0 => {
-                let alias = read_varint_u64(reader, "auth_token.alias")
+                let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
-                if reader.has_remaining() {
+                if cursor.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
                         "trailing bytes in DELETE token".to_owned(),
                     ));
@@ -58,22 +68,22 @@ impl WireDecode for AuthToken {
                 Ok(Self::Delete { alias })
             }
             0x1 => {
-                let alias = read_varint_u64(reader, "auth_token.alias")
+                let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
                 let token_type =
-                    read_varint_u64(reader, "auth_token.token_type").map_err(|_| {
-                        MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
-                    })?;
+                    read_varint_u64_cursor(cursor, f.token_type, "auth_token.token_type").map_err(
+                        |_| MoqFormatError::MalformedAuthToken("missing token_type".to_owned()),
+                    )?;
                 Ok(Self::Register {
                     alias,
                     token_type,
-                    token_value: reader.read_remaining_bytes(),
+                    token_value: cursor.remaining_bytes(f.token_value),
                 })
             }
             0x2 => {
-                let alias = read_varint_u64(reader, "auth_token.alias")
+                let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
-                if reader.has_remaining() {
+                if cursor.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
                         "trailing bytes in USE_ALIAS token".to_owned(),
                     ));
@@ -82,18 +92,26 @@ impl WireDecode for AuthToken {
             }
             0x3 => {
                 let token_type =
-                    read_varint_u64(reader, "auth_token.token_type").map_err(|_| {
-                        MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
-                    })?;
+                    read_varint_u64_cursor(cursor, f.token_type, "auth_token.token_type").map_err(
+                        |_| MoqFormatError::MalformedAuthToken("missing token_type".to_owned()),
+                    )?;
                 Ok(Self::UseValue {
                     token_type,
-                    token_value: reader.read_remaining_bytes(),
+                    token_value: cursor.remaining_bytes(f.token_value),
                 })
             }
             other => Err(MoqFormatError::MalformedAuthToken(format!(
                 "unknown alias_type {other:#x}"
             ))),
         }
+    }
+}
+
+impl WireDecode for AuthToken {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -306,7 +324,11 @@ impl GroupOrder {
 }
 
 /// Strongly-typed subscription filter (`SUBSCRIPTION_FILTER` parameter `0x21` or inline filter).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
+#[wire(name = "subscription_filter")]
+#[wire_transient(filter_type)]
+#[wire_scope(start)]
+#[wire_transient(end_group)]
 pub enum SubscriptionFilter {
     /// `0x1`: Start at Object 0 of the next Group produced.
     NextGroupStart,
@@ -342,21 +364,27 @@ impl SubscriptionFilter {
     }
 }
 
-impl WireDecode for SubscriptionFilter {
+impl WireInspect for SubscriptionFilter {
     type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let kind = read_varint_u64(reader, "subscription_filter.type")?;
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let kind = read_varint_u64_cursor(cursor, f.filter_type, "subscription_filter.type")?;
         match kind {
             Self::FILTER_NEXT_GROUP_START => Ok(Self::NextGroupStart),
             Self::FILTER_LATEST_OBJECT => Ok(Self::LatestObject),
             Self::FILTER_ABSOLUTE_START => {
-                let start = Location::decode(reader)?;
+                let start = cursor.scope(f.start, Location::decode_wire)?;
                 Ok(Self::AbsoluteStart { start })
             }
             Self::FILTER_ABSOLUTE_RANGE => {
-                let start = Location::decode(reader)?;
-                let end_group = GroupId(read_varint_u64(reader, "subscription_filter.end_group")?);
+                let start = cursor.scope(f.start, Location::decode_wire)?;
+                let end_group = GroupId(read_varint_u64_cursor(
+                    cursor,
+                    f.end_group,
+                    "subscription_filter.end_group",
+                )?);
                 if end_group < start.group {
                     return Err(MoqFormatError::ProtocolViolation(format!(
                         "AbsoluteRange end_group {} < start.group {}",
@@ -369,6 +397,14 @@ impl WireDecode for SubscriptionFilter {
                 "unknown subscription filter type {other:#x}"
             ))),
         }
+    }
+}
+
+impl WireDecode for SubscriptionFilter {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

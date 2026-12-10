@@ -1,6 +1,8 @@
+use wire_codec::{InspectLabel, WireSchema};
+
 use crate::errors::FLVError;
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum AudioChannelOrder {
     // Only the channel count is specified, without any further information about the channel order
     Unspecified = 0,
@@ -183,7 +185,10 @@ pub fn make_channel_masks(channels: &[AudioChannel]) -> u32 {
     mask
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "audio_multichannel_config")]
+#[wire_transient(channel_count)]
+#[wire_transient(channel_mask, hex)]
 pub struct AudioMultichannelConfig {
     pub channel_order: AudioChannelOrder,
     pub channel_mapping: Vec<AudioChannel>,

@@ -11,7 +11,10 @@
 use std::{fmt, num::NonZeroU8, time::Duration};
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
+};
 
 use crate::errors::{OpusCodecError, OpusCodecResult};
 
@@ -155,7 +158,7 @@ impl From<OpusFrameDuration> for Duration {
 /// illegal `(mode, bandwidth, frame_duration)` combinations (such as CELT Medium-band or
 /// Hybrid 60 ms) unrepresentable at compile time.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
 pub enum OpusTocConfig {
     SilkNb10Ms = 0,
     SilkNb20Ms = 1,
@@ -428,7 +431,7 @@ impl From<OpusTocConfig> for (OpusMode, OpusBandwidth, OpusFrameDuration) {
 
 /// Single-stream TOC channel mode bit (`s` bit in RFC 6716 §3.1: `0` = mono, `1` = stereo).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum OpusChannelMode {
     Mono = 0,
     Stereo = 1,
@@ -456,7 +459,7 @@ impl OpusChannelMode {
 
 /// 2-bit packet frame packing code (`c` bits `0..=3`, RFC 6716 §3.1).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum OpusFrameCountCode {
     /// `0`: 1 frame in the packet.
     SingleFrame = 0,
@@ -513,10 +516,14 @@ impl From<OpusFrameCountCode> for u8 {
 }
 
 /// Parsed RFC 6716 §3.1 Table of Contents (TOC) byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "opus_toc")]
+#[wire_scope(bits)]
 pub struct OpusToc {
     pub config: OpusTocConfig,
+    #[wire(rename = "s")]
     pub channel_mode: OpusChannelMode,
+    #[wire(rename = "c")]
     pub frame_count_code: OpusFrameCountCode,
 }
 
@@ -605,15 +612,40 @@ impl From<OpusToc> for u8 {
     }
 }
 
+impl WireInspect for OpusToc {
+    type Error = OpusCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        if !c.has_remaining() {
+            return Err(OpusCodecError::EmptyPacket);
+        }
+        c.msb_fields::<1, _, _, OpusCodecError, _>(f.bits, |b| {
+            let config = b.try_map_bits(f.config, 5, |v| {
+                Ok::<_, OpusCodecError>(OpusTocConfig::from_low5_bits(v as u8))
+            })?;
+            let channel_mode = b.try_map_bit(f.channel_mode, |stereo| {
+                Ok::<_, OpusCodecError>(OpusChannelMode::from_stereo_flag(stereo))
+            })?;
+            let frame_count_code = b.try_map_bits(f.frame_count_code, 2, |v| {
+                Ok::<_, OpusCodecError>(OpusFrameCountCode::from_bits(v as u8))
+            })?;
+            Ok(Self {
+                config,
+                channel_mode,
+                frame_count_code,
+            })
+        })
+    }
+}
+
 impl WireDecode for OpusToc {
     type Error = OpusCodecError;
 
     #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        if !reader.has_remaining() {
-            return Err(OpusCodecError::EmptyPacket);
-        }
-        Ok(Self::from_byte(reader.read_u8()?))
+        Self::decode_wire(reader)
     }
 }
 

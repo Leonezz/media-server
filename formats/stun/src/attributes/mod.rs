@@ -12,7 +12,10 @@ use std::{
 };
 
 use tokio_util::bytes::{Buf, BytesMut};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::{
     errors::{StunMessageError, StunMessageResult},
@@ -64,8 +67,12 @@ pub trait StunAttributeExt: Sized {
 ///
 /// `value` stores the unpadded payload bytes; [`WireEncode`] writes `value.len()` as
 /// the 16-bit Length field and appends 0-3 zero bytes to align on a 4-byte boundary.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stun_raw_attribute")]
+#[wire_transient(length, unit = "bytes")]
+#[wire_transient(padding)]
 pub struct RawAttribute {
+    #[wire(hex)]
     pub attr_type: u16,
     pub value: Vec<u8>,
 }
@@ -102,18 +109,29 @@ impl fmt::Display for RawAttribute {
     }
 }
 
+impl WireInspect for RawAttribute {
+    type Error = StunMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let attr_type = c.u16_be(f.attr_type)?;
+        let len = c.u16_be(f.length)? as usize;
+        let value = c.bytes(f.value, len)?.to_vec();
+        let pad = padded_len(len) - len;
+        if pad > 0 {
+            c.advance(f.padding, pad)?;
+        }
+        Ok(Self { attr_type, value })
+    }
+}
+
 impl WireDecode for RawAttribute {
     type Error = StunMessageError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let attr_type = reader.read_u16_be()?;
-        let len = reader.read_u16_be()? as usize;
-        let value = reader.read_vec(len)?;
-        let pad = padded_len(len) - len;
-        if pad > 0 {
-            reader.advance(pad)?;
-        }
-        Ok(Self { attr_type, value })
+        Self::decode_wire(reader)
     }
 }
 

@@ -11,7 +11,10 @@ use errors::RtpH264Error;
 use fragmented::{FragmentedUnit, FuIndicator};
 use single_nalu::SingleNalUnit;
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use crate::codec::h264::{aggregation::AggregatedHeader, fragmented::FUHeader};
 
@@ -47,7 +50,12 @@ impl TryFrom<u8> for PayloadStructureType {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_nal_unit")]
+#[wire_transient(first_byte)]
+#[wire_scope(single_nalu)]
+#[wire_scope(aggregated)]
+#[wire_scope(fragmented)]
 pub enum RtpH264NalUnit {
     SingleNalu(SingleNalUnit),
     Aggregated(AggregationNalUnits),
@@ -90,23 +98,39 @@ impl RtpH264NalUnit {
     }
 }
 
+impl WireInspect for RtpH264NalUnit {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let first_byte = cursor.u8(f.first_byte)?;
+        let payload_structure: PayloadStructureType = first_byte.try_into()?;
+        match payload_structure {
+            PayloadStructureType::SingleNALUPacket(header) => {
+                Ok(Self::SingleNalu(cursor.scope(f.single_nalu, |c| {
+                    SingleNalUnit::decode_wire_with(c, header)
+                })?))
+            }
+            PayloadStructureType::AggregationPacket(header) => {
+                Ok(Self::Aggregated(cursor.scope(f.aggregated, |c| {
+                    AggregationNalUnits::decode_wire_with(c, header)
+                })?))
+            }
+            PayloadStructureType::FragmentationUnit(header) => {
+                Ok(Self::Fragmented(cursor.scope(f.fragmented, |c| {
+                    FragmentedUnit::decode_wire_with(c, header)
+                })?))
+            }
+        }
+    }
+}
+
 impl WireDecode for RtpH264NalUnit {
     type Error = RtpH264Error;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let first_byte = reader.read_u8()?;
-        let payload_structure: PayloadStructureType = first_byte.try_into()?;
-        match payload_structure {
-            PayloadStructureType::SingleNALUPacket(header) => Ok(Self::SingleNalu(
-                SingleNalUnit::decode_with(reader, header)?,
-            )),
-            PayloadStructureType::AggregationPacket(header) => Ok(Self::Aggregated(
-                AggregationNalUnits::decode_with(reader, header)?,
-            )),
-            PayloadStructureType::FragmentationUnit(header) => Ok(Self::Fragmented(
-                FragmentedUnit::decode_with(reader, header)?,
-            )),
-        }
+        Self::decode_wire(reader)
     }
 }
 

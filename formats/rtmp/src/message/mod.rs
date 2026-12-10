@@ -1,6 +1,7 @@
 use std::{backtrace::Backtrace, fmt::Debug};
 
 use tokio_util::bytes::Bytes;
+use wire_codec::WireSchema;
 
 use crate::{
     chunk::errors::ChunkMessageError,
@@ -43,6 +44,14 @@ pub mod writer;
 ///     pub message: RtmpUserMessageBody,
 /// }
 ///
+#[derive(WireSchema)]
+#[wire(name = "rtmp_user_message_body")]
+#[wire_scope(payload)]
+#[wire_scope(command)]
+#[wire_transient(metadata)]
+#[wire_transient(audio)]
+#[wire_transient(video)]
+#[wire_transient(aggregate)]
 pub enum RtmpUserMessageBody {
     C2SCommand(RtmpC2SCommands),
     S2Command(RtmpS2CCommands),

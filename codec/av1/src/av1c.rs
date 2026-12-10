@@ -1,11 +1,12 @@
 //! AV1-ISOBMFF v1.2.0 §2.3.3 `AV1CodecConfigurationRecord` (`av1C`) and
 //! §2.4 RFC 6381 / WebCodecs `av01.<profile>.<level><tier>.<bitDepth>[...]` Codec String.
 
-use std::{fmt, str::FromStr};
+use std::{borrow::Cow, fmt, str::FromStr};
 
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    ByteReader, ByteWriter, WireDecode, WireEncode,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode,
+    WireEncode, WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -21,7 +22,20 @@ use crate::{
 pub const AV1C_VERSION: u8 = 1;
 
 /// Normative AV1-ISOBMFF v1.2.0 §2.3.3 `AV1CodecConfigurationRecord` (`av1C`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "av1_codec_configuration_record")]
+#[wire_scope(header_version)]
+#[wire_scope(profile_and_level)]
+#[wire_scope(color_flags)]
+#[wire_scope(delay_flags)]
+#[wire_transient(marker, doc = "MUST be 1 per AV1-ISOBMFF §2.3.3")]
+#[wire_transient(version, doc = "MUST be 1")]
+#[wire_transient(high_bitdepth)]
+#[wire_transient(twelve_bit)]
+#[wire_transient(reserved_3bits)]
+#[wire_transient(initial_presentation_delay_present)]
+#[wire_transient(reserved_4bits)]
+#[wire_computed(rfc6381_codec, doc = "AV1-ISOBMFF §2.4 RFC 6381 codec string")]
 pub struct Av1CodecConfigurationRecord {
     pub seq_profile: Av1Profile,
     pub seq_level_idx_0: Av1Level,
@@ -118,53 +132,107 @@ impl TryFrom<Av1SequenceHeader> for Av1CodecConfigurationRecord {
     }
 }
 
-impl WireDecode for Av1CodecConfigurationRecord {
+impl WireInspect for Av1CodecConfigurationRecord {
     type Error = Av1CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let b0 = reader.read_u8()?;
-        let marker = (b0 >> 7) & 0x01;
-        if marker != 1 {
-            return Err(Av1CodecError::InvalidAv1cMarker(marker));
-        }
-        let version = b0 & 0x7F;
-        if version != AV1C_VERSION {
-            return Err(Av1CodecError::UnsupportedAv1cVersion(version));
-        }
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        c.msb_fields::<1, _, _, Av1CodecError, _>(f.header_version, |b| {
+            let _marker = b.try_map_bit(f.marker, |m| {
+                if !m {
+                    return Err(Av1CodecError::InvalidAv1cMarker(0));
+                }
+                Ok(m)
+            })?;
+            let _version = b.try_map_bits(f.version, 7, |v| {
+                let v = v as u8;
+                if v != AV1C_VERSION {
+                    return Err(Av1CodecError::UnsupportedAv1cVersion(v));
+                }
+                Ok(v)
+            })?;
+            Ok(())
+        })?;
 
-        let b1 = reader.read_u8()?;
-        let seq_profile = Av1Profile::try_from_u8((b1 >> 5) & 0x07)?;
-        let seq_level_idx_0 = Av1Level::from_5bits(b1 & 0x1F);
+        let (seq_profile, seq_level_idx_0) =
+            c.msb_fields::<1, _, _, Av1CodecError, _>(f.profile_and_level, |b| {
+                let seq_profile =
+                    b.try_map_bits(f.seq_profile, 3, |v| Av1Profile::try_from_u8(v as u8))?;
+                let seq_level_idx_0 = b.try_map_bits(f.seq_level_idx_0, 5, |v| {
+                    Ok::<_, Av1CodecError>(Av1Level::from_5bits(v as u8))
+                })?;
+                Ok((seq_profile, seq_level_idx_0))
+            })?;
 
-        let b2 = reader.read_u8()?;
-        let seq_tier_0 = Av1Tier::from_bool(((b2 >> 7) & 0x01) != 0);
-        seq_level_idx_0.validate_tier(seq_tier_0)?;
-        let high_bitdepth = ((b2 >> 6) & 0x01) != 0;
-        let twelve_bit = ((b2 >> 5) & 0x01) != 0;
-        let bit_depth = match (high_bitdepth, twelve_bit) {
-            (false, false) => Av1BitDepth::Bit8,
-            (true, false) => Av1BitDepth::Bit10,
-            (true, true) => Av1BitDepth::Bit12,
-            (false, true) => {
-                return Err(Av1CodecError::InvalidSequenceHeader {
-                    context: "av1C bit_depth",
-                    reason: "twelve_bit=1 with high_bitdepth=0 is invalid".to_owned(),
-                });
-            }
-        };
-        let mono_chrome = ((b2 >> 4) & 0x01) != 0;
-        let chroma_subsampling_x = ((b2 >> 3) & 0x01) != 0;
-        let chroma_subsampling_y = ((b2 >> 2) & 0x01) != 0;
-        let chroma_sample_position = Av1ChromaSamplePosition::from_2bits(b2 & 0x03);
+        let (
+            seq_tier_0,
+            bit_depth,
+            mono_chrome,
+            chroma_subsampling_x,
+            chroma_subsampling_y,
+            chroma_sample_position,
+        ) = c.msb_fields::<1, _, _, Av1CodecError, _>(f.color_flags, |b| {
+            let seq_tier_0 = b.try_map_bit(f.seq_tier_0, |high| {
+                let tier = Av1Tier::from_bool(high);
+                seq_level_idx_0.validate_tier(tier)?;
+                Ok::<_, Av1CodecError>(tier)
+            })?;
+            let high_bitdepth = b.bit(f.high_bitdepth)?;
+            let twelve_bit = b.try_map_bit(f.twelve_bit, |tb| {
+                if !high_bitdepth && tb {
+                    return Err(Av1CodecError::InvalidSequenceHeader {
+                        context: "av1C bit_depth",
+                        reason: "twelve_bit=1 with high_bitdepth=0 is invalid".to_owned(),
+                    });
+                }
+                Ok(tb)
+            })?;
+            let bit_depth = match (high_bitdepth, twelve_bit) {
+                (false, false) => Av1BitDepth::Bit8,
+                (true, false) => Av1BitDepth::Bit10,
+                (true, true) => Av1BitDepth::Bit12,
+                (false, true) => unreachable!("validated above"),
+            };
+            let mono_chrome = b.bit(f.mono_chrome)?;
+            let chroma_subsampling_x = b.bit(f.chroma_subsampling_x)?;
+            let chroma_subsampling_y = b.bit(f.chroma_subsampling_y)?;
+            let chroma_sample_position = b.try_map_bits(f.chroma_sample_position, 2, |v| {
+                Ok::<_, Av1CodecError>(Av1ChromaSamplePosition::from_2bits(v as u8))
+            })?;
+            Ok((
+                seq_tier_0,
+                bit_depth,
+                mono_chrome,
+                chroma_subsampling_x,
+                chroma_subsampling_y,
+                chroma_sample_position,
+            ))
+        })?;
 
-        let b3 = reader.read_u8()?;
-        let delay_present = ((b3 >> 4) & 0x01) != 0;
         let initial_presentation_delay_minus_one =
-            delay_present.then(|| Av1InitialDisplayDelay::from_4bits_minus_1(b3 & 0x0F));
+            c.msb_fields::<1, _, _, Av1CodecError, _>(f.delay_flags, |b| {
+                let _reserved = b.u8_bits(f.reserved_3bits, 3)?;
+                let delay_present = b.bit(f.initial_presentation_delay_present)?;
+                if delay_present {
+                    Ok(Some(b.try_map_bits(
+                        f.initial_presentation_delay_minus_one,
+                        4,
+                        |v| {
+                            Ok::<_, Av1CodecError>(Av1InitialDisplayDelay::from_4bits_minus_1(
+                                v as u8,
+                            ))
+                        },
+                    )?))
+                } else {
+                    let _reserved4 = b.u8_bits(f.reserved_4bits, 4)?;
+                    Ok(None)
+                }
+            })?;
 
-        let config_obus = reader.read_remaining_bytes();
+        let config_obus = c.remaining_bytes(f.config_obus);
 
-        Ok(Self {
+        let rec = Self {
             seq_profile,
             seq_level_idx_0,
             seq_tier_0,
@@ -175,7 +243,23 @@ impl WireDecode for Av1CodecConfigurationRecord {
             chroma_sample_position,
             initial_presentation_delay_minus_one,
             config_obus,
-        })
+        };
+        c.computed(f.rfc6381_codec, || {
+            (
+                SyntaxValue::Text(Cow::Owned(format!("av01.{}", rec.rfc6381_codec_suffix()))),
+                None,
+            )
+        });
+        Ok(rec)
+    }
+}
+
+impl WireDecode for Av1CodecConfigurationRecord {
+    type Error = Av1CodecError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

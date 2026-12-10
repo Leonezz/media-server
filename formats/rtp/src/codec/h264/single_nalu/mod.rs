@@ -1,6 +1,9 @@
 use codec_h264::{nalu::NalUnit, nalu_header::NaluHeader};
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecodeWith, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspectWith,
+    WireSchema,
+};
 
 use super::errors::RtpH264Error;
 
@@ -18,13 +21,26 @@ use super::errors::RtpH264Error;
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug)]
-pub struct SingleNalUnit(pub NalUnit);
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_single_nal_unit")]
+pub struct SingleNalUnit(#[wire(name = "nal_unit")] pub NalUnit);
 
 impl SingleNalUnit {
     #[inline]
     pub fn encoded_len(&self) -> usize {
         self.0.encoded_len()
+    }
+}
+
+impl WireInspectWith<u8> for SingleNalUnit {
+    type Error = RtpH264Error;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(cursor: &mut C, header: u8) -> Result<Self, Self::Error> {
+        let nal_header: NaluHeader = header.try_into()?;
+        let bytes = cursor.remaining_bytes(Self::F.nal_unit);
+        let mut r = ByteReader::new(bytes);
+        Ok(Self(NalUnit::decode_with(&mut r, nal_header)?))
     }
 }
 
@@ -35,8 +51,7 @@ impl WireDecodeWith<u8> for SingleNalUnit {
         reader: &mut ByteReader<B>,
         header: u8,
     ) -> Result<Self, Self::Error> {
-        let nal_header: NaluHeader = header.try_into()?;
-        Ok(Self(NalUnit::decode_with(reader, nal_header)?))
+        Self::decode_wire_with(reader, header)
     }
 }
 

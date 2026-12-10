@@ -574,7 +574,8 @@ impl CandidateExtension {
 }
 
 /// RFC 8839 §5.1 ICE Candidate (`a=candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_ice_candidate")]
 pub struct Candidate {
     pub foundation: String,
     pub component: CandidateComponent,
@@ -586,6 +587,7 @@ pub struct Candidate {
     pub rel_addr: Option<CandidateAddress>,
     pub rel_port: Option<u16>,
     pub tcp_type: Option<CandidateTcpType>,
+    #[wire(skip)]
     pub extensions: Vec<CandidateExtension>,
 }
 
@@ -785,25 +787,40 @@ impl SdpAttributeExtension for Candidate {
     }
 }
 
-impl FromStr for Candidate {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl wire_codec::InspectLabel for CandidateComponent {}
+impl wire_codec::InspectLabel for CandidateTransport {}
+impl wire_codec::InspectLabel for CandidateAddress {}
+impl wire_codec::InspectLabel for CandidateType {}
+impl wire_codec::InspectLabel for CandidateTcpType {}
+
+impl wire_codec::TextInspect for Candidate {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let s = cursor.remaining_str();
         let trimmed = s.trim().strip_prefix("candidate:").unwrap_or(s.trim());
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         if tokens.len() < 8 || !tokens[6].eq_ignore_ascii_case("typ") {
             return Err(format!("invalid ice candidate: {}", s));
         }
-        let foundation = tokens[0].to_owned();
-        let component: CandidateComponent = tokens[1].parse()?;
-        let transport: CandidateTransport = tokens[2].parse()?;
-        let priority: u32 = tokens[3]
-            .parse()
-            .map_err(|e| format!("invalid candidate priority: {}", e))?;
-        let connection_address: CandidateAddress = tokens[4].parse()?;
-        let port: u16 = tokens[5]
-            .parse()
-            .map_err(|e| format!("invalid candidate port: {}", e))?;
-        let candidate_type: CandidateType = tokens[7].parse()?;
+        let foundation =
+            cursor.try_map_str(f.foundation, tokens[0], |v| Ok::<_, String>(v.to_owned()))?;
+        let component: CandidateComponent =
+            cursor.try_map_str(f.component, tokens[1], |v| v.parse())?;
+        let transport: CandidateTransport =
+            cursor.try_map_str(f.transport, tokens[2], |v| v.parse())?;
+        let priority: u32 = cursor.parse_uint_str(f.priority, tokens[3], |e| {
+            format!("invalid candidate priority: {}", e)
+        })?;
+        let connection_address: CandidateAddress =
+            cursor.try_map_str(f.connection_address, tokens[4], |v| v.parse())?;
+        let port: u16 = cursor.parse_uint_str(f.port, tokens[5], |e| {
+            format!("invalid candidate port: {}", e)
+        })?;
+        let candidate_type: CandidateType =
+            cursor.try_map_str(f.candidate_type, tokens[7], |v| v.parse())?;
 
         let mut rel_addr = None;
         let mut rel_port = None;
@@ -814,14 +831,13 @@ impl FromStr for Candidate {
             let key = tokens[idx];
             let val = tokens[idx + 1];
             if key.eq_ignore_ascii_case("raddr") {
-                rel_addr = Some(val.parse()?);
+                rel_addr = Some(cursor.try_map_str(f.rel_addr, val, |v| v.parse())?);
             } else if key.eq_ignore_ascii_case("rport") {
-                rel_port = Some(
-                    val.parse::<u16>()
-                        .map_err(|e| format!("invalid candidate rport '{}': {}", val, e))?,
-                );
+                rel_port = Some(cursor.parse_uint_str(f.rel_port, val, |e| {
+                    format!("invalid candidate rport '{}': {}", val, e)
+                })?);
             } else if key.eq_ignore_ascii_case("tcptype") {
-                tcp_type = Some(val.parse()?);
+                tcp_type = Some(cursor.try_map_str(f.tcp_type, val, |v| v.parse())?);
             } else {
                 extensions.push(CandidateExtension::parse_pair(key, val));
             }
@@ -841,6 +857,13 @@ impl FromStr for Candidate {
             tcp_type,
             extensions,
         })
+    }
+}
+
+impl FromStr for Candidate {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

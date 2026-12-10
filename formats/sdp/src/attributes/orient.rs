@@ -1,8 +1,10 @@
 use std::{fmt, str::FromStr};
 
+use wire_codec::InspectLabel;
+
 use crate::errors::SDPError;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, InspectLabel)]
 pub enum Orient {
     Portrait,
     Landscape,

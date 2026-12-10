@@ -1,4 +1,4 @@
-use wire_codec::{BitDecode, BitDecodeWith, BitRead};
+use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor};
 
 use crate::{
     errors::AACCodecError,
@@ -12,15 +12,17 @@ use crate::{
 
 use super::{GAExtension, GASpecificConfig};
 
-impl BitDecodeWith<AudioObjectType> for GAExtension {
-    type Error = AACCodecError;
-
-    fn decode_bits_with<R: BitRead + ?Sized>(
-        reader: &mut R,
+impl GAExtension {
+    pub fn decode_bits_with_cursor<C: BitCursor>(
+        cursor: &mut C,
         audio_object_type: AudioObjectType,
-    ) -> Result<Self, Self::Error> {
+    ) -> Result<Self, AACCodecError> {
+        let f = &Self::F;
         let (num_of_sub_frame, layer_length) = if audio_object_type == AudioObjectType::ERBSAC {
-            (Some(reader.read_u8(5)?), Some(reader.read_u16(11)?))
+            (
+                Some(cursor.bits(f.num_of_sub_frame, 5)? as u8),
+                Some(cursor.bits(f.layer_length, 11)? as u16),
+            )
         } else {
             (None, None)
         };
@@ -33,13 +35,13 @@ impl BitDecodeWith<AudioObjectType> for GAExtension {
             | AudioObjectType::ERAACLTP
             | AudioObjectType::ERAACScalable
             | AudioObjectType::ERAACLD => (
-                Some(reader.read_bit()?),
-                Some(reader.read_bit()?),
-                Some(reader.read_bit()?),
+                Some(cursor.bit(f.aac_section_data_resilience_flag)?),
+                Some(cursor.bit(f.aac_scalefactor_data_resilience_flag)?),
+                Some(cursor.bit(f.aac_spectral_data_resilience_flag)?),
             ),
             _ => (None, None, None),
         };
-        let extension_flag3 = reader.read_bit()?;
+        let extension_flag3 = cursor.bit(f.extension_flag3)?;
         if extension_flag3 {
             return Err(AACCodecError::InvalidSyntax(
                 "GASpecificConfig extensionFlag3 == true is TBD in ISO/IEC 14496-3",
@@ -56,36 +58,37 @@ impl BitDecodeWith<AudioObjectType> for GAExtension {
     }
 }
 
-impl BitDecodeWith<(AudioObjectType, u8, SamplingFrequencyIndex)> for GASpecificConfig {
-    type Error = AACCodecError;
-
-    fn decode_bits_with<R: BitRead + ?Sized>(
-        reader: &mut R,
+impl GASpecificConfig {
+    pub fn decode_bits_with_cursor<C: BitCursor>(
+        cursor: &mut C,
         header: (AudioObjectType, u8, SamplingFrequencyIndex),
-    ) -> Result<Self, Self::Error> {
+    ) -> Result<Self, AACCodecError> {
+        let f = &Self::F;
         let (audio_object_type, channel_configuration, _sampling_frequency_index) = header;
-        let frame_length_flag = reader.read_bit()?;
-        let depends_on_core_coder = reader.read_bit()?;
+        let frame_length_flag = cursor.bit(f.frame_length_flag)?;
+        let depends_on_core_coder = cursor.bit(f.depends_on_core_coder)?;
         let core_coder_delay = if depends_on_core_coder {
-            Some(reader.read_u16(14)?)
+            Some(cursor.bits(f.core_coder_delay, 14)? as u16)
         } else {
             None
         };
-        let extension_flag = reader.read_bit()?;
+        let extension_flag = cursor.bit(f.extension_flag)?;
         let program_config_element = if channel_configuration == 0 {
-            Some(ProgramConfigElement::decode_bits(reader)?)
+            Some(cursor.scope(f.program_config_element, ProgramConfigElement::decode_bits)?)
         } else {
             None
         };
         let layer_nr = if audio_object_type == AudioObjectType::AACScalable
             || audio_object_type == AudioObjectType::ERAACScalable
         {
-            Some(reader.read_u8(3)?)
+            Some(cursor.bits(f.layer_nr, 3)? as u8)
         } else {
             None
         };
         let extension = if extension_flag {
-            Some(GAExtension::decode_bits_with(reader, audio_object_type)?)
+            Some(cursor.scope(f.extension, |c| {
+                GAExtension::decode_bits_with_cursor(c, audio_object_type)
+            })?)
         } else {
             None
         };
@@ -98,5 +101,27 @@ impl BitDecodeWith<(AudioObjectType, u8, SamplingFrequencyIndex)> for GASpecific
             layer_nr,
             extension,
         })
+    }
+}
+
+impl BitDecodeWith<AudioObjectType> for GAExtension {
+    type Error = AACCodecError;
+
+    fn decode_bits_with<R: BitRead + ?Sized>(
+        reader: &mut R,
+        audio_object_type: AudioObjectType,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), audio_object_type)
+    }
+}
+
+impl BitDecodeWith<(AudioObjectType, u8, SamplingFrequencyIndex)> for GASpecificConfig {
+    type Error = AACCodecError;
+
+    fn decode_bits_with<R: BitRead + ?Sized>(
+        reader: &mut R,
+        header: (AudioObjectType, u8, SamplingFrequencyIndex),
+    ) -> Result<Self, Self::Error> {
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), header)
     }
 }

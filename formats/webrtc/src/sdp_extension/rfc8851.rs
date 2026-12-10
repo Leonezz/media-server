@@ -61,7 +61,8 @@ impl fmt::Display for RidDirection {
 }
 
 /// RFC 8851 media-level `a=rid:<id> <send|recv> [pt=...;max-width=...;...]` attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_rid")]
 pub struct Rid {
     pub id: String,
     pub direction: RidDirection,
@@ -157,31 +158,50 @@ impl SdpAttributeExtension for Rid {
     }
 }
 
+impl wire_codec::InspectLabel for RidDirection {}
+
+impl wire_codec::TextInspect for Rid {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let s = cursor.remaining_str();
+        let trimmed = s.trim();
+        let (id_tok, rest) = trimmed
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| format!("missing direction in a=rid: '{}'", s))?;
+        let id = cursor.try_map_str(f.id, id_tok, |tok| {
+            if !is_valid_rid_id(tok) {
+                return Err(format!("invalid rid-id '{}'", tok));
+            }
+            Ok(tok.to_owned())
+        })?;
+        let rest = rest.trim_start();
+        let (dir_str, params_str) = match rest.split_once(char::is_whitespace) {
+            Some((d, p)) => {
+                let p = p.trim();
+                (d, (!p.is_empty()).then_some(p))
+            }
+            None => (rest, None),
+        };
+        let direction: RidDirection = cursor.try_map_str(f.direction, dir_str, |v| v.parse())?;
+        let params = params_str
+            .map(|p| cursor.try_map_str(f.params, p, |v| Ok::<_, String>(v.to_owned())))
+            .transpose()?;
+        Ok(Self {
+            id,
+            direction,
+            params,
+        })
+    }
+}
+
 impl FromStr for Rid {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-        let (id, rest) = trimmed
-            .split_once(char::is_whitespace)
-            .ok_or_else(|| format!("missing direction in a=rid: '{}'", s))?;
-        if !is_valid_rid_id(id) {
-            return Err(format!("invalid rid-id '{}'", id));
-        }
-        let rest = rest.trim_start();
-        let (dir_str, params) = match rest.split_once(char::is_whitespace) {
-            Some((d, p)) => {
-                let p = p.trim();
-                (d, (!p.is_empty()).then(|| p.to_owned()))
-            }
-            None => (rest, None),
-        };
-        let direction: RidDirection = dir_str.parse()?;
-        Ok(Self {
-            id: id.to_owned(),
-            direction,
-            params,
-        })
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

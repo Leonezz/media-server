@@ -4,7 +4,10 @@
 use std::{fmt, str::FromStr};
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireCodecError, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireCodecError, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{
     errors::{OpusCodecError, OpusCodecResult},
@@ -86,7 +89,13 @@ impl fmt::Display for OpusCommentTag {
 }
 
 /// RFC 7845 §5.2 Comment Header (`OpusTags`).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "opus_tags")]
+#[wire_transient(magic_signature, doc = "MUST be b\"OpusTags\"")]
+#[wire_transient(vendor_length, unit = "bytes")]
+#[wire_transient(user_comment_list_length)]
+#[wire_transient(comment_length, unit = "bytes")]
+#[wire_transient(comment_data)]
 pub struct OpusTags {
     pub vendor: String,
     pub comments: Vec<OpusCommentTag>,
@@ -182,33 +191,57 @@ fn parse_r128_gain_tag(
     Ok(Some(Q7_8Db::from_raw(val)))
 }
 
+impl WireInspect for OpusTags {
+    type Error = OpusCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let _magic =
+            c.try_map_array::<8, [u8; 8], OpusCodecError, _>(f.magic_signature, |arr| {
+                if &arr != OPUS_TAGS_MAGIC {
+                    return Err(OpusCodecError::InvalidMagicSignature {
+                        expected: "OpusTags",
+                    });
+                }
+                Ok(arr)
+            })?;
+        let vendor_len = c.u32_le(f.vendor_length)? as usize;
+        let vendor_bytes = c.bytes(f.vendor, vendor_len)?;
+        let vendor = String::from_utf8(vendor_bytes.to_vec())
+            .map_err(|e| OpusCodecError::Wire(WireCodecError::InvalidUtf8(e)))?;
+
+        let count = c.try_map_u32_le(f.user_comment_list_length, |cnt| {
+            let count = cnt as usize;
+            if count > MAX_COMMENT_COUNT {
+                return Err(OpusCodecError::Wire(WireCodecError::LengthOverflow {
+                    value: count,
+                    max: MAX_COMMENT_COUNT,
+                }));
+            }
+            Ok(count)
+        })?;
+        let mut comments = Vec::with_capacity(count);
+        for idx in 0..count {
+            let comment = c.scope_indexed(f.comments, idx as u32, |cc| {
+                let len = cc.u32_le(f.comment_length)? as usize;
+                let raw_bytes = cc.bytes(f.comment_data, len)?;
+                let raw = String::from_utf8(raw_bytes.to_vec())
+                    .map_err(|e| OpusCodecError::Wire(WireCodecError::InvalidUtf8(e)))?;
+                raw.parse::<OpusCommentTag>()
+            })?;
+            comments.push(comment);
+        }
+        Ok(Self { vendor, comments })
+    }
+}
+
 impl WireDecode for OpusTags {
     type Error = OpusCodecError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let magic = reader.read_array::<8>()?;
-        if &magic != OPUS_TAGS_MAGIC {
-            return Err(OpusCodecError::InvalidMagicSignature {
-                expected: "OpusTags",
-            });
-        }
-        let vendor_len = reader.read_u32_le()? as usize;
-        let vendor = reader.read_utf8(vendor_len)?;
-
-        let count = reader.read_u32_le()? as usize;
-        if count > MAX_COMMENT_COUNT {
-            return Err(OpusCodecError::Wire(WireCodecError::LengthOverflow {
-                value: count,
-                max: MAX_COMMENT_COUNT,
-            }));
-        }
-        let mut comments = Vec::with_capacity(count);
-        for _ in 0..count {
-            let len = reader.read_u32_le()? as usize;
-            let raw = reader.read_utf8(len)?;
-            comments.push(raw.parse::<OpusCommentTag>()?);
-        }
-        Ok(Self { vendor, comments })
+        Self::decode_wire(reader)
     }
 }
 

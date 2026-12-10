@@ -7,7 +7,8 @@ use sdp_formats::{
     errors::SDPError,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_rtcp_fb")]
 pub struct RtcpFb {
     /// Payload type string (numeric PT like `"96"` or wildcard `"*"`).
     pub payload_type: String,
@@ -93,22 +94,32 @@ impl SdpAttributeExtension for RtcpFb {
     }
 }
 
-impl FromStr for RtcpFb {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl wire_codec::TextInspect for RtcpFb {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
-        let payload_type = parts
+        let pt_tok = parts
             .next()
-            .ok_or_else(|| format!("missing pt in rtcp-fb: {}", s))?
-            .to_owned();
-        let fb_type = parts
+            .ok_or_else(|| format!("missing pt in rtcp-fb: {}", s))?;
+        let payload_type =
+            cursor.try_map_str(f.payload_type, pt_tok, |v| Ok::<_, String>(v.to_owned()))?;
+        let fb_tok = parts
             .next()
-            .ok_or_else(|| format!("missing fb_type in rtcp-fb: {}", s))?
-            .to_owned();
+            .ok_or_else(|| format!("missing fb_type in rtcp-fb: {}", s))?;
+        let fb_type = cursor.try_map_str(f.fb_type, fb_tok, |v| Ok::<_, String>(v.to_owned()))?;
         let rest: Vec<&str> = parts.collect();
         let param = if rest.is_empty() {
             None
         } else {
+            let first = rest[0];
+            let last = rest[rest.len() - 1];
+            let start = first.as_ptr() as usize - s.as_ptr() as usize;
+            let end = last.as_ptr() as usize + last.len() - s.as_ptr() as usize;
+            let _ = cursor.record_str(f.param, &s[start..end]);
             Some(rest.join(" "))
         };
         Ok(Self {
@@ -116,6 +127,13 @@ impl FromStr for RtcpFb {
             fb_type,
             param,
         })
+    }
+}
+
+impl FromStr for RtcpFb {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

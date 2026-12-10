@@ -1,7 +1,10 @@
 use std::cmp::Ordering;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireDecodeWith, WireEncode, WireFrame};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireFrame,
+    WireInspect, WireInspectWith, WireSchema,
+};
 
 use crate::errors::{RtpError, RtpResult};
 
@@ -10,8 +13,11 @@ use super::{
     payload_types::RtcpPayloadType,
 };
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_compound_packet")]
+#[wire_scope(common_header)]
 pub struct RtcpCompoundPacket {
+    #[wire(rename = "packet")]
     packets: Vec<RtcpPacket>,
 }
 
@@ -25,19 +31,34 @@ impl RtcpPacketSizeTrait for RtcpCompoundPacket {
     }
 }
 
-impl WireDecode for RtcpCompoundPacket {
+impl WireInspect for RtcpCompoundPacket {
     type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut packets = Vec::new();
-        while reader.has_remaining() {
-            let header = RtcpCommonHeader::decode(reader)?;
-            let packet = RtcpPacket::decode_with(reader, header)?;
+        let mut idx = 0usize;
+        while cursor.has_remaining() {
+            let header =
+                cursor.scope_indexed(f.common_header, idx as u32, RtcpCommonHeader::decode_wire)?;
+            let packet = cursor.scope_indexed(f.packets, idx as u32, |c| {
+                RtcpPacket::decode_wire_with(c, header)
+            })?;
             packets.push(packet);
+            idx += 1;
         }
         let result = Self { packets };
         result.validate()?;
         Ok(result)
+    }
+}
+
+impl WireDecode for RtcpCompoundPacket {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

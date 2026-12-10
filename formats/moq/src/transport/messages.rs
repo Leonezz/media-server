@@ -5,7 +5,8 @@ use tokio_util::{
     codec::Decoder,
 };
 use wire_codec::{
-    ByteReader, ByteWriter, FramedWireCodec, WireCodecError, WireDecode, WireEncode, WireFrame,
+    ByteCursor, ByteReader, ByteWriter, FieldSpec, FramedWireCodec, StructSchema, WireCodecError,
+    WireDecode, WireEncode, WireFrame, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -18,7 +19,9 @@ use crate::{
         kvp::{decode_single_stream_kvps, encode_single_stream_kvps},
         params::{GroupOrder, MessageParameter, SetupOption, SubscriptionFilter},
     },
-    varint::{read_varint_string, read_varint_u64, write_varint_str, write_varint_u64},
+    varint::{
+        read_varint_string_cursor, read_varint_u64_cursor, write_varint_str, write_varint_u64,
+    },
 };
 
 // ============================================================================
@@ -132,7 +135,15 @@ pub struct GoawayMessage {
 }
 
 /// Messages permitted on the primary session Control Stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "control_stream_message")]
+#[wire_transient(message_type, hex)]
+#[wire_transient(message_length)]
+#[wire_transient(message_payload)]
+#[wire_transient(new_session_uri_len)]
+#[wire_transient(new_session_uri)]
+#[wire_transient(timeout)]
+#[wire_transient(request_id)]
 pub enum ControlStreamMessage {
     Setup(SetupMessage),
     Goaway(GoawayMessage),
@@ -178,65 +189,96 @@ impl WireEncode for ControlStreamMessage {
     }
 }
 
+impl WireInspect for ControlStreamMessage {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let msg_type = read_varint_u64_cursor(cursor, f.message_type, "control.message_type")?;
+        let payload_len = cursor
+            .u16_be(f.message_length)
+            .map_err(|_| MoqFormatError::UnexpectedEof("control.message_length"))?
+            as usize;
+
+        cursor
+            .sub_bytes(f.message_payload, payload_len, |payload| {
+                let msg = match msg_type {
+                    MSG_SETUP => {
+                        let bytes = payload.remaining_bytes(f.message_payload);
+                        let mut r = ByteReader::new(bytes);
+                        let raw_kvps = decode_single_stream_kvps(&mut r, "setup.options")?;
+                        let options = raw_kvps
+                            .into_iter()
+                            .map(SetupOption::from_raw)
+                            .collect::<MoqFormatResult<Vec<_>>>()?;
+                        Self::Setup(SetupMessage { options })
+                    }
+                    MSG_GOAWAY => {
+                        let new_session_uri = read_varint_string_cursor(
+                            payload,
+                            f.new_session_uri_len,
+                            f.new_session_uri,
+                            "goaway.new_session_uri",
+                        )?;
+                        let timeout = if payload.has_remaining() {
+                            Some(Duration::from_millis(read_varint_u64_cursor(
+                                payload,
+                                f.timeout,
+                                "goaway.timeout",
+                            )?))
+                        } else {
+                            None
+                        };
+                        Self::Goaway(GoawayMessage {
+                            new_session_uri,
+                            timeout,
+                        })
+                    }
+                    MSG_MAX_REQUEST_ID => {
+                        let id = RequestId(read_varint_u64_cursor(
+                            payload,
+                            f.request_id,
+                            "max_request_id",
+                        )?);
+                        Self::MaxRequestId(id)
+                    }
+                    MSG_REQUESTS_BLOCKED => {
+                        let id = RequestId(read_varint_u64_cursor(
+                            payload,
+                            f.request_id,
+                            "requests_blocked",
+                        )?);
+                        Self::RequestsBlocked(id)
+                    }
+                    other => {
+                        return Err(MoqFormatError::ProtocolViolation(format!(
+                            "unexpected message type {other:#x} on MOQT control stream"
+                        )));
+                    }
+                };
+
+                if payload.has_remaining() {
+                    return Err(MoqFormatError::ProtocolViolation(format!(
+                        "trailing bytes in control message {msg_type:#x}",
+                    )));
+                }
+                Ok(msg)
+            })
+            .map_err(|e| match e {
+                MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
+                    MoqFormatError::UnexpectedEof("control.message_payload")
+                }
+                other => other,
+            })
+    }
+}
+
 impl WireDecode for ControlStreamMessage {
     type Error = MoqFormatError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let msg_type = read_varint_u64(reader, "control.message_type")?;
-        let payload_len = reader
-            .read_u16_be()
-            .map_err(|_| MoqFormatError::UnexpectedEof("control.message_length"))?
-            as usize;
-        let mut payload = reader
-            .split_sub_reader(payload_len)
-            .map_err(|_| MoqFormatError::UnexpectedEof("control.message_payload"))?;
-
-        let msg = match msg_type {
-            MSG_SETUP => {
-                let raw_kvps = decode_single_stream_kvps(&mut payload, "setup.options")?;
-                let options = raw_kvps
-                    .into_iter()
-                    .map(SetupOption::from_raw)
-                    .collect::<MoqFormatResult<Vec<_>>>()?;
-                Self::Setup(SetupMessage { options })
-            }
-            MSG_GOAWAY => {
-                let new_session_uri = read_varint_string(&mut payload, "goaway.new_session_uri")?;
-                let timeout = if payload.has_remaining() {
-                    Some(Duration::from_millis(read_varint_u64(
-                        &mut payload,
-                        "goaway.timeout",
-                    )?))
-                } else {
-                    None
-                };
-                Self::Goaway(GoawayMessage {
-                    new_session_uri,
-                    timeout,
-                })
-            }
-            MSG_MAX_REQUEST_ID => {
-                let id = RequestId(read_varint_u64(&mut payload, "max_request_id")?);
-                Self::MaxRequestId(id)
-            }
-            MSG_REQUESTS_BLOCKED => {
-                let id = RequestId(read_varint_u64(&mut payload, "requests_blocked")?);
-                Self::RequestsBlocked(id)
-            }
-            other => {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "unexpected message type {other:#x} on MOQT control stream"
-                )));
-            }
-        };
-
-        if payload.has_remaining() {
-            return Err(MoqFormatError::ProtocolViolation(format!(
-                "trailing {} bytes in control message {msg_type:#x}",
-                payload.remaining()
-            )));
-        }
-        Ok(msg)
+        Self::decode_wire(reader)
     }
 }
 
@@ -407,7 +449,32 @@ pub struct RequestErrorMessage {
 }
 
 /// Strongly-typed message union carried over per-transaction Bidirectional Request Streams.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "request_stream_message")]
+#[wire_transient(message_type, hex)]
+#[wire_transient(message_length)]
+#[wire_transient(message_payload)]
+#[wire_transient(request_id)]
+#[wire_scope(track)]
+#[wire_scope(namespace)]
+#[wire_transient(track_alias)]
+#[wire_transient(group_order)]
+#[wire_transient(content_exists)]
+#[wire_scope(location)]
+#[wire_transient(forward)]
+#[wire_transient(priority)]
+#[wire_scope(filter)]
+#[wire_transient(status_code)]
+#[wire_transient(stream_count)]
+#[wire_transient(reason_len)]
+#[wire_transient(reason)]
+#[wire_transient(fetch_type)]
+#[wire_transient(joining_id)]
+#[wire_transient(joining_offset)]
+#[wire_transient(joining_group)]
+#[wire_transient(end_of_track)]
+#[wire_transient(retry_interval)]
+#[wire_transient(parameters)]
 pub enum RequestStreamMessage {
     Subscribe(SubscribeRequest),
     SubscribeOk(SubscribeOkMessage),
@@ -580,234 +647,372 @@ impl WireEncode for RequestStreamMessage {
     }
 }
 
+fn decode_parameters_cursor<C: ByteCursor>(
+    cursor: &mut C,
+    field: FieldSpec,
+) -> MoqFormatResult<Vec<MessageParameter>> {
+    let bytes = cursor.remaining_bytes(field);
+    let mut r = ByteReader::new(bytes);
+    let params = MessageParameter::decode_list(&mut r)?;
+    if r.has_remaining() {
+        return Err(MoqFormatError::ProtocolViolation(format!(
+            "trailing {} bytes after parameters",
+            r.remaining()
+        )));
+    }
+    Ok(params)
+}
+
+impl WireInspect for RequestStreamMessage {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let msg_type = read_varint_u64_cursor(cursor, f.message_type, "request.message_type")?;
+        let payload_len = cursor
+            .u16_be(f.message_length)
+            .map_err(|_| MoqFormatError::UnexpectedEof("request.message_length"))?
+            as usize;
+
+        cursor
+            .sub_bytes(f.message_payload, payload_len, |p| {
+                let msg = match msg_type {
+                    MSG_SUBSCRIBE => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "subscribe.request_id",
+                        )?);
+                        let track = p.scope(f.track, FullTrackName::decode_wire)?;
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::Subscribe(SubscribeRequest {
+                            request_id,
+                            track,
+                            parameters,
+                        })
+                    }
+                    MSG_SUBSCRIBE_OK => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "subscribe_ok.request_id",
+                        )?);
+                        let track_alias = TrackAlias(read_varint_u64_cursor(
+                            p,
+                            f.track_alias,
+                            "subscribe_ok.track_alias",
+                        )?);
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::SubscribeOk(SubscribeOkMessage {
+                            request_id,
+                            track_alias,
+                            parameters,
+                        })
+                    }
+                    MSG_PUBLISH_NAMESPACE => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "publish_namespace.request_id",
+                        )?);
+                        let namespace = p.scope(f.namespace, TrackNamespace::decode_wire)?;
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::PublishNamespace(PublishNamespaceRequest {
+                            request_id,
+                            namespace,
+                            parameters,
+                        })
+                    }
+                    MSG_SUBSCRIBE_NAMESPACE => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "subscribe_namespace.request_id",
+                        )?);
+                        let namespace_prefix = p.scope(f.namespace, TrackNamespace::decode_wire)?;
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::SubscribeNamespace(SubscribeNamespaceRequest {
+                            request_id,
+                            namespace_prefix,
+                            parameters,
+                        })
+                    }
+                    MSG_PUBLISH => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "publish.request_id",
+                        )?);
+                        let track = p.scope(f.track, FullTrackName::decode_wire)?;
+                        let track_alias = TrackAlias(read_varint_u64_cursor(
+                            p,
+                            f.track_alias,
+                            "publish.track_alias",
+                        )?);
+                        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
+                            p,
+                            f.group_order,
+                            "publish.group_order",
+                        )?)?;
+                        let content_exists =
+                            read_bool_u8_cursor(p, f.content_exists, "publish.content_exists")?;
+                        let largest_location = if content_exists {
+                            Some(p.scope(f.location, Location::decode_wire)?)
+                        } else {
+                            None
+                        };
+                        let forward = read_bool_u8_cursor(p, f.forward, "publish.forward")?;
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::Publish(PublishRequest {
+                            request_id,
+                            track,
+                            track_alias,
+                            group_order,
+                            largest_location,
+                            forward,
+                            parameters,
+                        })
+                    }
+                    MSG_PUBLISH_OK => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "publish_ok.request_id",
+                        )?);
+                        let forward = read_bool_u8_cursor(p, f.forward, "publish_ok.forward")?;
+                        let subscriber_priority =
+                            SubscriberPriority(p.u8(f.priority).map_err(|_| {
+                                MoqFormatError::UnexpectedEof("publish_ok.priority")
+                            })?);
+                        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
+                            p,
+                            f.group_order,
+                            "publish_ok.group_order",
+                        )?)?;
+                        let filter = p.scope(f.filter, SubscriptionFilter::decode_wire)?;
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::PublishOk(PublishOkMessage {
+                            request_id,
+                            forward,
+                            subscriber_priority,
+                            group_order,
+                            filter,
+                            parameters,
+                        })
+                    }
+                    MSG_PUBLISH_DONE => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "publish_done.request_id",
+                        )?);
+                        let status_code = RequestErrorCode::from_code(read_varint_u64_cursor(
+                            p,
+                            f.status_code,
+                            "publish_done.status",
+                        )?);
+                        let stream_count =
+                            read_varint_u64_cursor(p, f.stream_count, "publish_done.stream_count")?;
+                        let reason_phrase = read_varint_string_cursor(
+                            p,
+                            f.reason_len,
+                            f.reason,
+                            "publish_done.reason",
+                        )?;
+                        Self::PublishDone(PublishDoneMessage {
+                            request_id,
+                            status_code,
+                            stream_count,
+                            reason_phrase,
+                        })
+                    }
+                    MSG_FETCH => {
+                        let request_id =
+                            RequestId(read_varint_u64_cursor(p, f.request_id, "fetch.request_id")?);
+                        let subscriber_priority = SubscriberPriority(
+                            p.u8(f.priority)
+                                .map_err(|_| MoqFormatError::UnexpectedEof("fetch.priority"))?,
+                        );
+                        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
+                            p,
+                            f.group_order,
+                            "fetch.group_order",
+                        )?)?;
+                        let fetch_type = read_varint_u64_cursor(p, f.fetch_type, "fetch.type")?;
+                        let mode = match fetch_type {
+                            0x1 => {
+                                let track = p.scope(f.track, FullTrackName::decode_wire)?;
+                                let start = p.scope(f.location, Location::decode_wire)?;
+                                let end = p.scope(f.location, Location::decode_wire)?;
+                                FetchMode::Standalone { track, start, end }
+                            }
+                            0x2 => {
+                                let joining_request_id = RequestId(read_varint_u64_cursor(
+                                    p,
+                                    f.joining_id,
+                                    "fetch.joining_id",
+                                )?);
+                                let joining_start_offset = read_varint_u64_cursor(
+                                    p,
+                                    f.joining_offset,
+                                    "fetch.joining_offset",
+                                )?;
+                                FetchMode::RelativeJoining {
+                                    joining_request_id,
+                                    joining_start_offset,
+                                }
+                            }
+                            0x3 => {
+                                let joining_request_id = RequestId(read_varint_u64_cursor(
+                                    p,
+                                    f.joining_id,
+                                    "fetch.joining_id",
+                                )?);
+                                let joining_start_group = GroupId(read_varint_u64_cursor(
+                                    p,
+                                    f.joining_group,
+                                    "fetch.joining_group",
+                                )?);
+                                FetchMode::AbsoluteJoining {
+                                    joining_request_id,
+                                    joining_start_group,
+                                }
+                            }
+                            other => {
+                                return Err(MoqFormatError::ProtocolViolation(format!(
+                                    "unknown fetch_type {other:#x}"
+                                )));
+                            }
+                        };
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::Fetch(FetchRequest {
+                            request_id,
+                            subscriber_priority,
+                            group_order,
+                            mode,
+                            parameters,
+                        })
+                    }
+                    MSG_FETCH_OK => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "fetch_ok.request_id",
+                        )?);
+                        let group_order = GroupOrder::from_wire(read_varint_u64_cursor(
+                            p,
+                            f.group_order,
+                            "fetch_ok.group_order",
+                        )?)?;
+                        let end_of_track =
+                            read_bool_u8_cursor(p, f.end_of_track, "fetch_ok.end_of_track")?;
+                        let end_location = p.scope(f.location, Location::decode_wire)?;
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::FetchOk(FetchOkMessage {
+                            request_id,
+                            group_order,
+                            end_of_track,
+                            end_location,
+                            parameters,
+                        })
+                    }
+                    MSG_TRACK_STATUS => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "track_status.request_id",
+                        )?);
+                        let track = p.scope(f.track, FullTrackName::decode_wire)?;
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::TrackStatus(TrackStatusRequest {
+                            request_id,
+                            track,
+                            parameters,
+                        })
+                    }
+                    MSG_REQUEST_UPDATE => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "request_update.request_id",
+                        )?);
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::RequestUpdate(RequestUpdateMessage {
+                            request_id,
+                            parameters,
+                        })
+                    }
+                    MSG_REQUEST_OK => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "request_ok.request_id",
+                        )?);
+                        let parameters = decode_parameters_cursor(p, f.parameters)?;
+                        Self::RequestOk(RequestOkMessage {
+                            request_id,
+                            parameters,
+                        })
+                    }
+                    MSG_REQUEST_ERROR => {
+                        let request_id = RequestId(read_varint_u64_cursor(
+                            p,
+                            f.request_id,
+                            "request_error.request_id",
+                        )?);
+                        let error_code = RequestErrorCode::from_code(read_varint_u64_cursor(
+                            p,
+                            f.status_code,
+                            "request_error.code",
+                        )?);
+                        let retry_wire = read_varint_u64_cursor(
+                            p,
+                            f.retry_interval,
+                            "request_error.retry_interval",
+                        )?;
+                        let retry_interval_ms = retry_wire.checked_sub(1);
+                        let reason_phrase = read_varint_string_cursor(
+                            p,
+                            f.reason_len,
+                            f.reason,
+                            "request_error.reason",
+                        )?;
+                        Self::RequestError(RequestErrorMessage {
+                            request_id,
+                            error_code,
+                            retry_interval_ms,
+                            reason_phrase,
+                        })
+                    }
+                    other => {
+                        return Err(MoqFormatError::ProtocolViolation(format!(
+                            "unknown request stream message type {other:#x}"
+                        )));
+                    }
+                };
+
+                if p.has_remaining() {
+                    return Err(MoqFormatError::ProtocolViolation(format!(
+                        "trailing bytes in request message {msg_type:#x}",
+                    )));
+                }
+                Ok(msg)
+            })
+            .map_err(|e| match e {
+                MoqFormatError::Wire(WireCodecError::UnexpectedEof { .. }) => {
+                    MoqFormatError::UnexpectedEof("request.message_payload")
+                }
+                other => other,
+            })
+    }
+}
+
 impl WireDecode for RequestStreamMessage {
     type Error = MoqFormatError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let msg_type = read_varint_u64(reader, "request.message_type")?;
-        let payload_len = reader
-            .read_u16_be()
-            .map_err(|_| MoqFormatError::UnexpectedEof("request.message_length"))?
-            as usize;
-        let mut payload = reader
-            .split_sub_reader(payload_len)
-            .map_err(|_| MoqFormatError::UnexpectedEof("request.message_payload"))?;
-        let p = &mut payload;
-
-        let msg = match msg_type {
-            MSG_SUBSCRIBE => {
-                let request_id = RequestId(read_varint_u64(p, "subscribe.request_id")?);
-                let track = FullTrackName::decode(p)?;
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::Subscribe(SubscribeRequest {
-                    request_id,
-                    track,
-                    parameters,
-                })
-            }
-            MSG_SUBSCRIBE_OK => {
-                let request_id = RequestId(read_varint_u64(p, "subscribe_ok.request_id")?);
-                let track_alias = TrackAlias(read_varint_u64(p, "subscribe_ok.track_alias")?);
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::SubscribeOk(SubscribeOkMessage {
-                    request_id,
-                    track_alias,
-                    parameters,
-                })
-            }
-            MSG_PUBLISH_NAMESPACE => {
-                let request_id = RequestId(read_varint_u64(p, "publish_namespace.request_id")?);
-                let namespace = TrackNamespace::decode(p)?;
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::PublishNamespace(PublishNamespaceRequest {
-                    request_id,
-                    namespace,
-                    parameters,
-                })
-            }
-            MSG_SUBSCRIBE_NAMESPACE => {
-                let request_id = RequestId(read_varint_u64(p, "subscribe_namespace.request_id")?);
-                let namespace_prefix = TrackNamespace::decode(p)?;
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::SubscribeNamespace(SubscribeNamespaceRequest {
-                    request_id,
-                    namespace_prefix,
-                    parameters,
-                })
-            }
-            MSG_PUBLISH => {
-                let request_id = RequestId(read_varint_u64(p, "publish.request_id")?);
-                let track = FullTrackName::decode(p)?;
-                let track_alias = TrackAlias(read_varint_u64(p, "publish.track_alias")?);
-                let group_order =
-                    GroupOrder::from_wire(read_varint_u64(p, "publish.group_order")?)?;
-                let content_exists = read_bool_u8(p, "publish.content_exists")?;
-                let largest_location = if content_exists {
-                    Some(Location::decode(p)?)
-                } else {
-                    None
-                };
-                let forward = read_bool_u8(p, "publish.forward")?;
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::Publish(PublishRequest {
-                    request_id,
-                    track,
-                    track_alias,
-                    group_order,
-                    largest_location,
-                    forward,
-                    parameters,
-                })
-            }
-            MSG_PUBLISH_OK => {
-                let request_id = RequestId(read_varint_u64(p, "publish_ok.request_id")?);
-                let forward = read_bool_u8(p, "publish_ok.forward")?;
-                let subscriber_priority = SubscriberPriority(
-                    p.read_u8()
-                        .map_err(|_| MoqFormatError::UnexpectedEof("publish_ok.priority"))?,
-                );
-                let group_order =
-                    GroupOrder::from_wire(read_varint_u64(p, "publish_ok.group_order")?)?;
-                let filter = SubscriptionFilter::decode(p)?;
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::PublishOk(PublishOkMessage {
-                    request_id,
-                    forward,
-                    subscriber_priority,
-                    group_order,
-                    filter,
-                    parameters,
-                })
-            }
-            MSG_PUBLISH_DONE => {
-                let request_id = RequestId(read_varint_u64(p, "publish_done.request_id")?);
-                let status_code =
-                    RequestErrorCode::from_code(read_varint_u64(p, "publish_done.status")?);
-                let stream_count = read_varint_u64(p, "publish_done.stream_count")?;
-                let reason_phrase = read_varint_string(p, "publish_done.reason")?;
-                Self::PublishDone(PublishDoneMessage {
-                    request_id,
-                    status_code,
-                    stream_count,
-                    reason_phrase,
-                })
-            }
-            MSG_FETCH => {
-                let request_id = RequestId(read_varint_u64(p, "fetch.request_id")?);
-                let subscriber_priority = SubscriberPriority(
-                    p.read_u8()
-                        .map_err(|_| MoqFormatError::UnexpectedEof("fetch.priority"))?,
-                );
-                let group_order = GroupOrder::from_wire(read_varint_u64(p, "fetch.group_order")?)?;
-                let fetch_type = read_varint_u64(p, "fetch.type")?;
-                let mode = match fetch_type {
-                    0x1 => {
-                        let track = FullTrackName::decode(p)?;
-                        let start = Location::decode(p)?;
-                        let end = Location::decode(p)?;
-                        FetchMode::Standalone { track, start, end }
-                    }
-                    0x2 => {
-                        let joining_request_id = RequestId(read_varint_u64(p, "fetch.joining_id")?);
-                        let joining_start_offset = read_varint_u64(p, "fetch.joining_offset")?;
-                        FetchMode::RelativeJoining {
-                            joining_request_id,
-                            joining_start_offset,
-                        }
-                    }
-                    0x3 => {
-                        let joining_request_id = RequestId(read_varint_u64(p, "fetch.joining_id")?);
-                        let joining_start_group =
-                            GroupId(read_varint_u64(p, "fetch.joining_group")?);
-                        FetchMode::AbsoluteJoining {
-                            joining_request_id,
-                            joining_start_group,
-                        }
-                    }
-                    other => {
-                        return Err(MoqFormatError::ProtocolViolation(format!(
-                            "unknown fetch_type {other:#x}"
-                        )));
-                    }
-                };
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::Fetch(FetchRequest {
-                    request_id,
-                    subscriber_priority,
-                    group_order,
-                    mode,
-                    parameters,
-                })
-            }
-            MSG_FETCH_OK => {
-                let request_id = RequestId(read_varint_u64(p, "fetch_ok.request_id")?);
-                let group_order =
-                    GroupOrder::from_wire(read_varint_u64(p, "fetch_ok.group_order")?)?;
-                let end_of_track = read_bool_u8(p, "fetch_ok.end_of_track")?;
-                let end_location = Location::decode(p)?;
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::FetchOk(FetchOkMessage {
-                    request_id,
-                    group_order,
-                    end_of_track,
-                    end_location,
-                    parameters,
-                })
-            }
-            MSG_TRACK_STATUS => {
-                let request_id = RequestId(read_varint_u64(p, "track_status.request_id")?);
-                let track = FullTrackName::decode(p)?;
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::TrackStatus(TrackStatusRequest {
-                    request_id,
-                    track,
-                    parameters,
-                })
-            }
-            MSG_REQUEST_UPDATE => {
-                let request_id = RequestId(read_varint_u64(p, "request_update.request_id")?);
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::RequestUpdate(RequestUpdateMessage {
-                    request_id,
-                    parameters,
-                })
-            }
-            MSG_REQUEST_OK => {
-                let request_id = RequestId(read_varint_u64(p, "request_ok.request_id")?);
-                let parameters = MessageParameter::decode_list(p)?;
-                Self::RequestOk(RequestOkMessage {
-                    request_id,
-                    parameters,
-                })
-            }
-            MSG_REQUEST_ERROR => {
-                let request_id = RequestId(read_varint_u64(p, "request_error.request_id")?);
-                let error_code =
-                    RequestErrorCode::from_code(read_varint_u64(p, "request_error.code")?);
-                let retry_wire = read_varint_u64(p, "request_error.retry_interval")?;
-                let retry_interval_ms = retry_wire.checked_sub(1);
-                let reason_phrase = read_varint_string(p, "request_error.reason")?;
-                Self::RequestError(RequestErrorMessage {
-                    request_id,
-                    error_code,
-                    retry_interval_ms,
-                    reason_phrase,
-                })
-            }
-            other => {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "unknown request stream message type {other:#x}"
-                )));
-            }
-        };
-
-        if p.has_remaining() {
-            return Err(MoqFormatError::ProtocolViolation(format!(
-                "trailing {} bytes in request message {msg_type:#x}",
-                p.remaining()
-            )));
-        }
-        Ok(msg)
+        Self::decode_wire(reader)
     }
 }
 
@@ -818,12 +1023,13 @@ impl WireFrame for RequestStreamMessage {
     }
 }
 
-fn read_bool_u8<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
+fn read_bool_u8_cursor<C: ByteCursor>(
+    cursor: &mut C,
+    field_spec: FieldSpec,
     field: &'static str,
 ) -> MoqFormatResult<bool> {
-    let b = reader
-        .read_u8()
+    let b = cursor
+        .u8(field_spec)
         .map_err(|_| MoqFormatError::UnexpectedEof(field))?;
     match b {
         0 => Ok(false),

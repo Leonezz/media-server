@@ -4,7 +4,8 @@ use std::num::NonZeroU32;
 
 use codec_vp8::vpcc::{VpBitDepth, VpChromaSubsampling, VpProfile};
 use wire_codec::{
-    BitRead, BitWrite, MsbBitReader, MsbBitWriter,
+    BitCursor, BitWrite, ByteCursor, InspectLabel, MsbBitReader, MsbBitWriter, StructSchema,
+    WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -18,7 +19,7 @@ pub const VP9_FRAME_SYNC_CODE: [u8; 3] = [0x49, 0x83, 0x42];
 
 /// Normative VP9 coding profile (`0..=3`, §6.2).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
 pub enum Vp9Profile {
     /// Profile 0: `8-bit` sample depth, `4:2:0` chroma subsampling only.
     #[default]
@@ -115,7 +116,7 @@ impl Vp9FrameType {
 
 /// VP9 §6.2.2 `color_space` 3-bit enumeration.
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum Vp9ColorSpace {
     #[default]
     Unknown = 0,
@@ -321,7 +322,34 @@ pub enum Vp9FrameHeaderKind {
 }
 
 /// Parsed VP9 §6.2 uncompressed frame header summary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "vp9_uncompressed_header")]
+#[wire_scope(header_bits)]
+#[wire_transient(header_bytes)]
+#[wire_scope(color_config)]
+#[wire_transient(frame_marker)]
+#[wire_transient(profile_low_bit)]
+#[wire_transient(profile_high_bit)]
+#[wire_transient(reserved_zero)]
+#[wire_transient(show_existing_frame)]
+#[wire_transient(frame_to_show_map_idx)]
+#[wire_transient(frame_type)]
+#[wire_transient(show_frame)]
+#[wire_transient(error_resilient_mode)]
+#[wire_transient(intra_only)]
+#[wire_transient(reset_frame_context)]
+#[wire_transient(frame_sync_code, hex)]
+#[wire_transient(ten_or_twelve_bit)]
+#[wire_transient(color_space)]
+#[wire_transient(color_range)]
+#[wire_transient(subsampling_x)]
+#[wire_transient(subsampling_y)]
+#[wire_transient(refresh_frame_flags, hex)]
+#[wire_transient(frame_width_minus_1, unit = "px")]
+#[wire_transient(frame_height_minus_1, unit = "px")]
+#[wire_transient(render_and_frame_size_different)]
+#[wire_transient(render_width_minus_1, unit = "px")]
+#[wire_transient(render_height_minus_1, unit = "px")]
 pub struct Vp9FrameHeader {
     pub profile: Vp9Profile,
     pub kind: Vp9FrameHeaderKind,
@@ -334,21 +362,34 @@ impl Vp9FrameHeader {
             return Err(Vp9CodecError::EmptyFrame);
         }
         let mut br = MsbBitReader::new(raw);
-        let marker = br.read_u8(2)?;
-        if marker != VP9_FRAME_MARKER {
-            return Err(Vp9CodecError::InvalidFrameMarker(marker));
-        }
-        let profile_low = u8::from(br.read_bit()?);
-        let profile_high = u8::from(br.read_bit()?);
+        Self::decode_bits(&mut br)
+    }
+
+    pub fn decode_bits<C: BitCursor>(b: &mut C) -> Vp9CodecResult<Self> {
+        let f = &Self::F;
+        let _marker = b.try_map_bits(f.frame_marker, 2, |m| {
+            let m = m as u8;
+            if m != VP9_FRAME_MARKER {
+                return Err(Vp9CodecError::InvalidFrameMarker(m));
+            }
+            Ok(m)
+        })?;
+        let profile_low = u8::from(b.bit(f.profile_low_bit)?);
+        let profile_high = u8::from(b.bit(f.profile_high_bit)?);
         let profile = Vp9Profile::try_from_u8((profile_high << 1) | profile_low)?;
-        if profile == Vp9Profile::Profile3 && br.read_bit()? {
-            return Err(Vp9CodecError::NonZeroReservedBit {
-                context: "profile 3 reserved_zero",
-            });
+        if profile == Vp9Profile::Profile3 {
+            let _res = b.try_map_bit(f.reserved_zero, |bit| {
+                if bit {
+                    return Err(Vp9CodecError::NonZeroReservedBit {
+                        context: "profile 3 reserved_zero",
+                    });
+                }
+                Ok(bit)
+            })?;
         }
 
-        if br.read_bit()? {
-            let idx = br.read_u8(3)?;
+        if b.bit(f.show_existing_frame)? {
+            let idx = b.u8_bits(f.frame_to_show_map_idx, 3)?;
             return Ok(Self {
                 profile,
                 kind: Vp9FrameHeaderKind::ShowExistingFrame {
@@ -357,14 +398,16 @@ impl Vp9FrameHeader {
             });
         }
 
-        let is_non_key = br.read_bit()?;
-        let show_frame = br.read_bit()?;
-        let error_resilient_mode = br.read_bit()?;
+        let is_non_key = b.bit(f.frame_type)?;
+        let show_frame = b.bit(f.show_frame)?;
+        let error_resilient_mode = b.bit(f.error_resilient_mode)?;
 
         if !is_non_key {
-            verify_sync_code(&mut br)?;
-            let color_config = read_color_config(&mut br, profile)?;
-            let (width, height, render_width, render_height) = read_frame_and_render_size(&mut br)?;
+            verify_sync_code_cursor(b)?;
+            let color_config =
+                b.scope(f.color_config, |cb| read_color_config_cursor(cb, profile))?;
+            let (width, height, render_width, render_height) =
+                read_frame_and_render_size_cursor(b)?;
             return Ok(Self {
                 profile,
                 kind: Vp9FrameHeaderKind::KeyFrame {
@@ -381,15 +424,19 @@ impl Vp9FrameHeader {
             });
         }
 
-        let intra_only = if !show_frame { br.read_bit()? } else { false };
+        let intra_only = if !show_frame {
+            b.bit(f.intra_only)?
+        } else {
+            false
+        };
         if !error_resilient_mode {
-            let _reset_frame_context = br.read_u8(2)?;
+            let _reset_frame_context = b.u8_bits(f.reset_frame_context, 2)?;
         }
 
         if intra_only {
-            verify_sync_code(&mut br)?;
+            verify_sync_code_cursor(b)?;
             let color_config = if profile != Vp9Profile::Profile0 {
-                read_color_config(&mut br, profile)?
+                b.scope(f.color_config, |cb| read_color_config_cursor(cb, profile))?
             } else {
                 Vp9ColorConfig {
                     bit_depth: VpBitDepth::Bit8,
@@ -399,8 +446,9 @@ impl Vp9FrameHeader {
                     subsampling_y: true,
                 }
             };
-            let refresh_frame_flags = br.read_u8(8)?;
-            let (width, height, render_width, render_height) = read_frame_and_render_size(&mut br)?;
+            let refresh_frame_flags = b.u8_bits(f.refresh_frame_flags, 8)?;
+            let (width, height, render_width, render_height) =
+                read_frame_and_render_size_cursor(b)?;
             return Ok(Self {
                 profile,
                 kind: Vp9FrameHeaderKind::IntraOnly {
@@ -513,13 +561,44 @@ impl Vp9FrameHeader {
     }
 }
 
-fn verify_sync_code(br: &mut MsbBitReader<'_>) -> Vp9CodecResult<()> {
-    let s0 = br.read_u8(8)?;
-    let s1 = br.read_u8(8)?;
-    let s2 = br.read_u8(8)?;
-    if [s0, s1, s2] != VP9_FRAME_SYNC_CODE {
-        return Err(Vp9CodecError::InvalidSyncCode(s0, s1, s2));
+impl WireInspect for Vp9FrameHeader {
+    type Error = Vp9CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let mut buf = [0u8; 16];
+        let n = c.peek_up_to(&mut buf);
+        if n == 0 {
+            return Err(Vp9CodecError::EmptyFrame);
+        }
+        let mut probe = MsbBitReader::new(&buf[..n]);
+        let res = Self::decode_bits(&mut probe);
+        if !C::TRACING {
+            let hdr = res?;
+            let consumed = probe.position_bits().div_ceil(8);
+            c.advance(Self::F.header_bytes, consumed)?;
+            return Ok(hdr);
+        }
+        let slice_len = if res.is_ok() {
+            probe.position_bits().div_ceil(8)
+        } else {
+            n
+        };
+        c.msb_bits(Self::F.header_bits, slice_len, Self::decode_bits)
     }
+}
+
+fn verify_sync_code_cursor<C: BitCursor>(b: &mut C) -> Vp9CodecResult<()> {
+    let f = &Vp9FrameHeader::F;
+    b.try_map_bits(f.frame_sync_code, 24, |v| {
+        let s0 = ((v >> 16) & 0xFF) as u8;
+        let s1 = ((v >> 8) & 0xFF) as u8;
+        let s2 = (v & 0xFF) as u8;
+        if [s0, s1, s2] != VP9_FRAME_SYNC_CODE {
+            return Err(Vp9CodecError::InvalidSyncCode(s0, s1, s2));
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -528,12 +607,13 @@ fn write_sync_code(bw: &mut MsbBitWriter) -> Vp9CodecResult<()> {
     Ok(())
 }
 
-fn read_color_config(
-    br: &mut MsbBitReader<'_>,
+fn read_color_config_cursor<C: BitCursor>(
+    b: &mut C,
     profile: Vp9Profile,
 ) -> Vp9CodecResult<Vp9ColorConfig> {
+    let f = &Vp9FrameHeader::F;
     let bit_depth = if profile.is_high_bit_depth() {
-        if br.read_bit()? {
+        if b.bit(f.ten_or_twelve_bit)? {
             VpBitDepth::Bit12
         } else {
             VpBitDepth::Bit10
@@ -541,17 +621,22 @@ fn read_color_config(
     } else {
         VpBitDepth::Bit8
     };
-    let color_space = Vp9ColorSpace::from_3bits(br.read_u8(3)?);
+    let color_space = b.try_map_bits(f.color_space, 3, |v| {
+        Ok::<_, Vp9CodecError>(Vp9ColorSpace::from_3bits(v as u8))
+    })?;
     if color_space != Vp9ColorSpace::Srgb {
-        let color_range = Vp9ColorRange::from_bool(br.read_bit()?);
+        let color_range = Vp9ColorRange::from_bool(b.bit(f.color_range)?);
         let (subsampling_x, subsampling_y) = if profile.allows_non_420() {
-            let sx = br.read_bit()?;
-            let sy = br.read_bit()?;
-            if br.read_bit()? {
-                return Err(Vp9CodecError::NonZeroReservedBit {
-                    context: "color_config non-sRGB reserved_zero",
-                });
-            }
+            let sx = b.bit(f.subsampling_x)?;
+            let sy = b.bit(f.subsampling_y)?;
+            let _res = b.try_map_bit(f.reserved_zero, |bit| {
+                if bit {
+                    return Err(Vp9CodecError::NonZeroReservedBit {
+                        context: "color_config non-sRGB reserved_zero",
+                    });
+                }
+                Ok(bit)
+            })?;
             (sx, sy)
         } else {
             (true, true)
@@ -567,11 +652,14 @@ fn read_color_config(
         if !profile.allows_non_420() {
             return Err(Vp9CodecError::InvalidSrgbProfile(profile.as_u8()));
         }
-        if br.read_bit()? {
-            return Err(Vp9CodecError::NonZeroReservedBit {
-                context: "color_config sRGB reserved_zero",
-            });
-        }
+        let _res = b.try_map_bit(f.reserved_zero, |bit| {
+            if bit {
+                return Err(Vp9CodecError::NonZeroReservedBit {
+                    context: "color_config sRGB reserved_zero",
+                });
+            }
+            Ok(bit)
+        })?;
         Ok(Vp9ColorConfig {
             bit_depth,
             color_space,
@@ -607,14 +695,15 @@ fn write_color_config(
     Ok(())
 }
 
-fn read_frame_and_render_size(
-    br: &mut MsbBitReader<'_>,
+fn read_frame_and_render_size_cursor<C: BitCursor>(
+    b: &mut C,
 ) -> Vp9CodecResult<(NonZeroU32, NonZeroU32, NonZeroU32, NonZeroU32)> {
-    let w = NonZeroU32::new(u32::from(br.read_u16(16)?) + 1).unwrap();
-    let h = NonZeroU32::new(u32::from(br.read_u16(16)?) + 1).unwrap();
-    let (rw, rh) = if br.read_bit()? {
-        let rw = NonZeroU32::new(u32::from(br.read_u16(16)?) + 1).unwrap();
-        let rh = NonZeroU32::new(u32::from(br.read_u16(16)?) + 1).unwrap();
+    let f = &Vp9FrameHeader::F;
+    let w = NonZeroU32::new(u32::from(b.u16_bits(f.frame_width_minus_1, 16)?) + 1).unwrap();
+    let h = NonZeroU32::new(u32::from(b.u16_bits(f.frame_height_minus_1, 16)?) + 1).unwrap();
+    let (rw, rh) = if b.bit(f.render_and_frame_size_different)? {
+        let rw = NonZeroU32::new(u32::from(b.u16_bits(f.render_width_minus_1, 16)?) + 1).unwrap();
+        let rh = NonZeroU32::new(u32::from(b.u16_bits(f.render_height_minus_1, 16)?) + 1).unwrap();
         (rw, rh)
     } else {
         (w, h)

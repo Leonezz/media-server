@@ -29,3 +29,6 @@ itertools = { workspace = true }
 base64 = { workspace = true }
 iana-formats = { workspace = true }
 sdp-formats = { workspace = true }
+
+[dev-dependencies]
+rtsp-formats = { workspace = true }

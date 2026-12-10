@@ -1,7 +1,10 @@
 use std::{num::NonZeroU64, str::FromStr};
 
 use tokio_util::bytes::{Buf, Bytes};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{
     codec_id::WebCodecsCodec,
@@ -16,7 +19,9 @@ use crate::{
 pub const LOC_MICROSECOND_TIMESCALE: u64 = 1_000_000;
 
 /// RFC 9626 Video Frame Marking bitfield carried in LOC property `0x09`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "video_frame_marking")]
+#[wire_transient(flags)]
 pub struct VideoFrameMarking {
     /// `S` bit (`0x80`): Start of Frame.
     pub start_of_frame: bool,
@@ -74,38 +79,64 @@ impl VideoFrameMarking {
     }
 }
 
-impl WireDecode for VideoFrameMarking {
+impl WireInspect for VideoFrameMarking {
     type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let len = reader.remaining();
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let len = cursor.remaining();
         if !(1..=3).contains(&len) {
             return Err(MoqFormatError::InvalidLocProperty {
                 property_id: LocProperty::ID_VIDEO_FRAME_MARKING,
                 reason: format!("expected 1..=3 bytes, got {len}"),
             });
         }
-        let b0 = reader.read_u8()?;
-        let spatial_layer_id = if reader.has_remaining() {
-            Some(reader.read_u8()? >> 2)
+        let (
+            start_of_frame,
+            end_of_frame,
+            independent,
+            discardable,
+            base_layer_sync,
+            temporal_layer_id,
+        ) = cursor.msb_fields::<1, _, _, MoqFormatError, _>(f.flags, |b| {
+            Ok((
+                b.bit(f.start_of_frame)?,
+                b.bit(f.end_of_frame)?,
+                b.bit(f.independent)?,
+                b.bit(f.discardable)?,
+                b.bit(f.base_layer_sync)?,
+                b.bits(f.temporal_layer_id, 3)? as u8,
+            ))
+        })?;
+        let spatial_layer_id = if cursor.has_remaining() {
+            Some(cursor.u8(f.spatial_layer_id)? >> 2)
         } else {
             None
         };
-        let tl0_pic_idx = if reader.has_remaining() {
-            Some(reader.read_u8()?)
+        let tl0_pic_idx = if cursor.has_remaining() {
+            Some(cursor.u8(f.tl0_pic_idx)?)
         } else {
             None
         };
         Ok(Self {
-            start_of_frame: (b0 & 0x80) != 0,
-            end_of_frame: (b0 & 0x40) != 0,
-            independent: (b0 & 0x20) != 0,
-            discardable: (b0 & 0x10) != 0,
-            base_layer_sync: (b0 & 0x08) != 0,
-            temporal_layer_id: b0 & 0x07,
+            start_of_frame,
+            end_of_frame,
+            independent,
+            discardable,
+            base_layer_sync,
+            temporal_layer_id,
             spatial_layer_id,
             tl0_pic_idx,
         })
+    }
+}
+
+impl WireDecode for VideoFrameMarking {
+    type Error = MoqFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

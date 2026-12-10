@@ -149,4 +149,92 @@ mod tests {
         assert_eq!(u8::from(VpChromaSubsampling::try_from(3u8).unwrap()), 3);
         assert!(VpChromaSubsampling::try_from(4u8).is_err());
     }
+
+    #[test]
+    fn test_vp8_wire_inspect_lsb0_bit_spans_and_invalid_version_pinning() {
+        use std::borrow::Cow;
+        use wire_codec::{BitOrder, BitPos, NodeStatus, SyntaxValue, WireInspect};
+
+        let kf_hdr = Vp8FrameHeader {
+            version: Vp8Version::BicubicNormalLoop,
+            show_frame: true,
+            first_partition_size: Vp8Partition0Size::try_new(4).unwrap(),
+            kind: Vp8FrameKind::Key(Vp8KeyFrameHeader {
+                width: Vp8Dimension::try_new("width", 1280).unwrap(),
+                horizontal_scale: Vp8UpscaleFactor::None,
+                height: Vp8Dimension::try_new("height", 720).unwrap(),
+                vertical_scale: Vp8UpscaleFactor::FiveFourths,
+                color_space: Some(Vp8ColorSpace::YuvRec601),
+                clamping: Some(Vp8Clamping::ClampRequired),
+            }),
+        };
+        let kf = Vp8Frame::new(
+            kf_hdr,
+            Bytes::from_static(&[0x00, 0x00, 0x11, 0x22, 0xAA, 0xBB]),
+        )
+        .unwrap();
+        let raw = kf.encode_to_bytes().unwrap();
+
+        let report = Vp8Frame::inspect_bytes(raw);
+        assert!(report.is_ok(), "tree:\n{}", report.tree);
+
+        // 3-byte frame_tag uses Lsb0 bit ordering:
+        // frame_type (1b): [0:0..0:1], version (3b): [0:1..0:4], show_frame (1b): [0:4..0:5], first_partition_size (19b): [0:5..3:0]
+        let part0 = report
+            .tree
+            .find_by_path("frame_tag.first_partition_size")
+            .unwrap();
+        assert_eq!(part0.span.bit_order, BitOrder::Lsb0);
+        assert_eq!(part0.span.start, BitPos::new(0, 5));
+        assert_eq!(part0.span.end, BitPos::new(3, 0));
+        assert_eq!(part0.span.effective_bits, 19);
+        assert_eq!(part0.value, SyntaxValue::UInt(4));
+
+        // Keyframe 2-byte LE vertical_size_code @ bytes 8..10: height (14b Lsb0) + vertical_scale (2b Lsb0 = 5:4)
+        let h_node = report
+            .tree
+            .find_by_path("keyframe_header.vertical_size_code.height")
+            .unwrap();
+        assert_eq!(h_node.span.bit_order, BitOrder::Lsb0);
+        assert_eq!(h_node.span.start, BitPos::new(8, 0));
+        assert_eq!(h_node.span.end, BitPos::new(9, 6));
+        assert_eq!(h_node.value, SyntaxValue::UInt(720));
+
+        let vscale = report
+            .tree
+            .find_by_path("keyframe_header.vertical_size_code.vertical_scale")
+            .unwrap();
+        assert_eq!(vscale.span.start, BitPos::new(9, 6));
+        assert_eq!(vscale.span.end, BitPos::new(10, 0));
+        assert_eq!(vscale.meaning.as_deref(), Some("5:4"));
+
+        let disp = report
+            .tree
+            .find_by_path("keyframe_header.display_dimensions")
+            .unwrap();
+        assert_eq!(disp.role(), wire_codec::FieldRole::Computed);
+        assert_eq!(disp.value, SyntaxValue::Text(Cow::Borrowed("1280x900")));
+
+        let sync = report
+            .tree
+            .find_by_path("keyframe_header.start_code")
+            .unwrap();
+        assert_eq!(sync.role(), wire_codec::FieldRole::Transient);
+        assert_eq!(
+            sync.doc(),
+            Some("RFC 6386 3-byte keyframe sync code 0x9D 0x01 0x2A")
+        );
+        assert_eq!(Vp8Frame::SCHEMA.name(), "vp8_frame");
+
+        // Corrupt VP8 version = 5 (`(5 << 1) | 1 = 0x0B`): pins InvalidVersion(5) to Lsb0 bits [0:1..0:4]!
+        let bad = Vp8FrameHeader::inspect_slice(&[0x0B, 0x00, 0x00]);
+        assert!(matches!(bad.parsed, Err(Vp8CodecError::InvalidVersion(5))));
+        let bad_ver = bad.tree.find_by_path("frame_tag.version").unwrap();
+        assert_eq!(bad_ver.status, NodeStatus::Invalid);
+        assert_eq!(bad_ver.span.bit_order, BitOrder::Lsb0);
+        assert_eq!(bad_ver.span.start, BitPos::new(0, 1));
+        assert_eq!(bad_ver.span.end, BitPos::new(0, 4));
+        assert_eq!(bad_ver.value, SyntaxValue::UInt(5));
+        assert_eq!(bad.tree.diagnostics[0].node_id, bad_ver.id);
+    }
 }

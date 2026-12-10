@@ -1,220 +1,29 @@
 use std::{
-    io::{BufRead, Cursor, Read, Seek},
     net::{Ipv4Addr, Ipv6Addr},
     str::FromStr,
 };
 
-use tokio_util::bytes::Buf;
 use url::Url;
+use wire_codec::{InspectLabel, PlainTextReader, TextCursor};
+
+struct ParsedValue<T>(T);
+impl<T> InspectLabel for ParsedValue<T> {}
 
 use crate::{
-    CRLF, LF,
-    attributes::SDPAttribute,
+    attributes::{
+        SDPAttribute,
+        extension::{NoopSdpExtensionInspector, SdpExtensionInspector},
+    },
     errors::{SDPError, SDPResult},
     session::{
-        SDPBandWidthInformation, SDPConnectionInformation, SDPEncryptionKeys, SDPMediaDescription,
-        SDPRepeatTime, SDPTimeInformation, SDPTimeZoneAdjustment, Sdp,
+        SDPAddrType, SDPBandWidthInformation, SDPBandwidthType, SDPConnectionInformation,
+        SDPEncryptionKeys, SDPMediaDescription, SDPMediaLine, SDPMediaProtocol, SDPMediaType,
+        SDPNetType, SDPOrigin, SDPRangedPort, SDPRepeatTime, SDPTimeInformation,
+        SDPTimeZoneAdjustment, Sdp,
     },
 };
 
-// @see: 9. SDP Grammar
-/// ; SDP Syntax
-/// session-description = version-field
-///                       origin-field
-///                       session-name-field
-///                       [information-field]
-///                       [uri-field]
-///                       *email-field
-///                       *phone-field
-///                       [connection-field]
-///                       *bandwidth-field
-///                       1*time-description
-///                       [key-field]
-///                       *attribute-field
-///                       *media-description
-/// version-field = %s"v" "=" 1*DIGIT CRLF
-///                 ;this memo describes version 0
-/// origin-field = %s"o" "=" username SP sess-id SP sess-version SP nettype SP addrtype SP unicast-address CRLF
-/// session-name-field = %s"s" "=" text CRLF
-/// information-field = %s"i" "=" text CRLF
-/// uri-field = %s"u" "=" uri CRLF
-/// email-field = %s"e" "=" email-address CRLF
-/// phone-field = %s"p" "=" phone-number CRLF
-/// connection-field = %s"c" "=" nettype SP addrtype SP connection-address CRLF
-///                    ;a connection field must be present
-///                    ;in every media description or at the
-///                    ;session level
-/// bandwidth-field = %s"b" "=" bwtype ":" bandwidth CRLF
-/// time-description = time-field
-///                    [repeat-description]
-/// repeat-description = 1*repeat-field
-///                      [zone-field]
-/// time-field = %s"t" "=" start-time SP stop-time CRLF
-/// repeat-field = %s"r" "=" repeat-interval SP typed-time 1*(SP typed-time) CRLF
-/// zone-field = %s"z" "=" time SP ["-"] typed-time *(SP time SP ["-"] typed-time) CRLF
-/// key-field = %s"k" "=" key-type CRLF
-/// attribute-field = %s"a" "=" attribute CRLF
-///
-/// media-description = media-field
-///                     [information-field]
-///                     *connection-field
-///                     *bandwidth-field
-///                     [key-field]
-///                     *attribute-field
-/// media-field = %s"m" "=" media SP port ["/" integer] SP proto 1*(SP fmt) CRLF
-///
-/// ; sub-rules of 'o='
-/// username = non-ws-string
-///            ;pretty wide definition, but doesn't
-///            ;include space
-/// sess-id = 1*DIGIT
-///           ;should be unique for this username/host
-/// sess-version = 1*DIGIT
-/// nettype = token
-///           ;typically "IN"
-/// addrtype = token
-///            ;typically "IP4" or "IP6"
-///
-/// ; sub-rules of 'u='
-/// uri = URI-reference
-///       ; see RFC 3986
-///
-/// ; sub-rules of 'e=', see RFC 5322 for definitions
-/// email-address = address-and-comment / dispname-and-address / addr-spec
-/// address-and-comment = addr-spec 1*SP "(" 1*email-safe ")"
-/// dispname-and-address = 1*email-safe 1*SP "<" addr-spec ">"
-///
-/// ; sub-rules of 'p='
-/// phone-number = phone *SP "(" 1*email-safe ")" / 1*email-safe "<" phone ">" / phone
-/// phone = ["+"] DIGIT 1*(SP / "-" / DIGIT)
-///
-/// ; sub-rules of 'c='
-/// connection-address = multicast-address / unicast-address
-///
-/// ; sub-rules of 'b='
-/// bwtype = token
-/// bandwidth = 1*DIGIT
-///
-/// ; sub-rules of 't='
-/// start-time = time / "0"
-/// stop-time = time / "0"
-/// time = POS-DIGIT 9*DIGIT
-///        ; Decimal representation of time in
-///        ; seconds since January 1, 1900 UTC.
-///        ; The representation is an unbounded
-///        ; length field containing at least
-///        ; 10 digits. Unlike some representations
-///        ; used elsewhere, time in SDP does not
-///        ; wrap in the year 2036.
-///
-/// ; sub-rules of 'r=' and 'z='
-/// repeat-interval = POS-DIGIT *DIGIT [fixed-len-time-unit]
-/// typed-time = 1*DIGIT [fixed-len-time-unit]
-/// fixed-len-time-unit = %s"d" / %s"h" / %s"m" / %s"s"
-/// ; NOTE: These units are case-sensitive.
-///
-/// ; sub-rules of 'k='
-/// key-type = %s"prompt" / %s"clear:" text / %s"base64:" base64 / %s"uri:" uri
-///            ; NOTE: These names are case-sensitive.
-/// base64 = *base64-unit [base64-pad]
-/// base64-unit = 4base64-char
-/// base64-pad = 2base64-char "==" / 3base64-char "="
-/// base64-char = ALPHA / DIGIT / "+" / "/"
-///
-/// ; sub-rules of 'a='
-/// attribute = (attribute-name ":" attribute-value) / attribute-name
-/// attribute-name = token
-/// attribute-value = byte-string
-/// att-field = attribute-name ; for backward compatibility
-///
-/// ; sub-rules of 'm='
-/// media = token
-///         ;typically "audio", "video", "text", "image"
-///         ;or "application"
-/// fmt = token
-///       ;typically an RTP payload type for audio
-///       ;and video media
-/// proto = token *("/" token)
-///         ;typically "RTP/AVP", "RTP/SAVP", "udp",
-///         ;or "RTP/SAVPF"
-/// port = 1*DIGIT
-///
-/// ; generic sub-rules:
-/// addressing unicast-address = IP4-address / IP6-address / FQDN / extn-addr
-/// multicast-address = IP4-multicast / IP6-multicast / FQDN / extn-addr
-/// IP4-multicast = m1 3( "." decimal-uchar ) "/" ttl [ "/" numaddr ]
-///                 ; IP4 multicast addresses may be in the
-///                 ; range 224.0.0.0 to 239.255.255.255
-/// m1 = ("22" ("4"/"5"/"6"/"7"/"8"/"9")) / ("23" DIGIT )
-/// IP6-multicast = IP6-address [ "/" numaddr ]
-///                 ; IP6 address starting with FF
-/// numaddr = integer
-/// ttl = (POS-DIGIT *2DIGIT) / "0"
-/// FQDN = 4*(alpha-numeric / "-" / ".")
-///        ; fully qualified domain name as specified
-///        ; in RFC 1035 (and updates)
-/// IP4-address = b1 3("." decimal-uchar)
-/// b1 = decimal-uchar
-///      ; less than "224"
-/// IP6-address =                              6( h16 ":" ) ls32
-///               /                       "::" 5( h16 ":" ) ls32
-///               /               [ h16 ] "::" 4( h16 ":" ) ls32
-///               / [ *1( h16 ":" ) h16 ] "::" 3( h16 ":" ) ls32
-///               / [ *2( h16 ":" ) h16 ] "::" 2( h16 ":" ) ls32
-///               / [ *3( h16 ":" ) h16 ] "::"    h16   ":" ls32
-///               / [ *4( h16 ":" ) h16 ] "::"              ls32
-///               / [ *5( h16 ":" ) h16 ] "::"              h16
-///               / [ *6( h16 ":" ) h16 ] "::"
-/// h16 = 1*4HEXDIG
-/// ls32 = ( h16 ":" h16 ) / IP4-address
-///
-/// ; Generic for other address families
-/// extn-addr = non-ws-string
-///
-/// ; generic sub-rules: datatypes
-/// text = byte-string
-///        ;default is to interpret this as UTF8 text.
-///        ;ISO 8859-1 requires "a=charset:ISO-8859-1"
-///        ;session-level attribute to be used
-/// byte-string = 1*(%x01-09/%x0B-0C/%x0E-FF)
-///               ;any byte except NUL, CR, or LF
-/// non-ws-string = 1*(VCHAR/%x80-FF)
-///                 ;string of visible characters
-/// token-char = ALPHA / DIGIT
-///                    / "!" / "#" / "$" / "%" / "&"
-///                    / "'" ; (single quote)
-///                    / "*" / "+" / "-" / "." / "^" / "_"
-///                    / "`" ; (Grave accent)
-///                    / "{" / "|" / "}" / "~"
-/// token = 1*(token-char)
-/// email-safe = %x01-09/%x0B-0C/%x0E-27/%x2A-3B/%x3D/%x3F-FF
-///              ;any byte except NUL, CR, LF, or the quoting
-///              ;characters ()<>
-/// integer = POS-DIGIT *DIGIT
-/// zero-based-integer = "0" / integer
-/// non-zero-int-or-real = integer / non-zero-real
-/// non-zero-real = zero-based-integer "." *DIGIT POS-DIGIT
-///
-/// ; generic sub-rules: primitives
-/// alpha-numeric = ALPHA / DIGIT
-/// POS-DIGIT = %x31-39 ; 1 - 9
-/// decimal-uchar = DIGIT
-///                 / POS-DIGIT DIGIT
-///                 / ("1" 2(DIGIT))
-///                 / ("2" ("0"/"1"/"2"/"3"/"4") DIGIT)
-///                 / ("2" "5" ("0"/"1"/"2"/"3"/"4"/"5"))
-///
-/// ; external references:
-/// ALPHA = <ALPHA definition from RFC 5234>
-/// DIGIT = <DIGIT definition from RFC 5234>
-/// CRLF = <CRLF definition from RFC 5234>
-/// HEXDIG = <HEXDIG definition from RFC 5234>
-/// SP = <SP definition from RFC 5234>
-/// VCHAR = <VCHAR definition from RFC 5234>
-/// URI-reference = <URI-reference definition from RFC 3986>
-/// addr-spec = <addr-spec definition from RFC 5322>
-///
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum SessionDescriptionReadState {
     #[default]
     Version,
@@ -230,17 +39,14 @@ enum SessionDescriptionReadState {
     SessionKey,
     SessionAttribute,
     MediaField,
-    MediaInformation,
-    MediaConnection,
-    MediaBandwidth,
-    MediaKey,
-    MediaAttribute,
     Finished,
 }
+
 pub struct SessionDescriptionReader {
     session_description: Sdp,
     read_state: SessionDescriptionReadState,
 }
+
 impl SessionDescriptionReader {
     pub fn new() -> Self {
         Self {
@@ -248,186 +54,130 @@ impl SessionDescriptionReader {
             read_state: Default::default(),
         }
     }
-    pub fn read_from(mut self, text: &str) -> SDPResult<Sdp> {
+
+    pub fn read_from(self, text: &str) -> SDPResult<Sdp> {
+        let mut reader = PlainTextReader::new(text);
+        self.read_from_cursor(&mut reader, &NoopSdpExtensionInspector)
+    }
+
+    pub fn read_from_cursor<'a, C: TextCursor<'a>>(
+        mut self,
+        c: &mut C,
+        ext: &dyn SdpExtensionInspector,
+    ) -> SDPResult<Sdp> {
+        let text = c.remaining_str();
         if text.is_empty() {
             return Err(SDPError::InvalidPayload(format!(
                 "payload is empty: {}",
                 text
             )));
         }
-        let lines: Vec<&str> = text
-            .split(LF)
-            .map(|item| item.trim())
-            .filter(|item| !item.is_empty())
-            .collect();
-        if lines.len() < 4 {
+
+        let mut line_count = 0usize;
+        for raw_line in text.split('\n') {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() < 3 {
+                return Err(SDPError::InvalidPayload(format!(
+                    "too short lines found in payload, {}",
+                    text
+                )));
+            }
+            line_count += 1;
+        }
+        if line_count < 4 {
             return Err(SDPError::InvalidPayload(format!(
                 "too few lines: {}, {}",
-                lines.len(),
-                text
-            )));
-        }
-        if lines.iter().any(|line| line.len() < 3) {
-            return Err(SDPError::InvalidPayload(format!(
-                "too short lines found in payload, {}",
-                text
+                line_count, text
             )));
         }
 
-        let trimmed_text = lines.join(CRLF) + CRLF;
-        let mut reader = Cursor::new(trimmed_text.as_bytes());
+        let mut session_attr_idx = 0u32;
+        let mut media_idx = 0u32;
+
         loop {
             match self.read_state {
-                SessionDescriptionReadState::Version => self.read_version_line(&mut reader)?,
-                SessionDescriptionReadState::Origin => self.read_origin_line(&mut reader)?,
-                SessionDescriptionReadState::SessionName => {
-                    self.read_session_name_line(&mut reader)?;
-                }
+                SessionDescriptionReadState::Version => self.read_version_line(c)?,
+                SessionDescriptionReadState::Origin => self.read_origin_line(c)?,
+                SessionDescriptionReadState::SessionName => self.read_session_name_line(c)?,
                 SessionDescriptionReadState::SessionInformation => {
-                    self.read_information_line(&mut reader, false)?;
+                    self.read_session_information_line(c)?;
                 }
-                SessionDescriptionReadState::SessionUri => {
-                    self.read_session_uri_line(&mut reader)?;
-                }
-                SessionDescriptionReadState::SessionEmail => {
-                    self.read_session_email_line(&mut reader)?;
-                }
-                SessionDescriptionReadState::SessionPhone => {
-                    self.read_session_phone_line(&mut reader)?;
-                }
+                SessionDescriptionReadState::SessionUri => self.read_session_uri_line(c)?,
+                SessionDescriptionReadState::SessionEmail => self.read_session_email_line(c)?,
+                SessionDescriptionReadState::SessionPhone => self.read_session_phone_line(c)?,
                 SessionDescriptionReadState::SessionConnection => {
-                    self.read_connection_line(&mut reader, false)?;
+                    self.read_session_connection_line(c)?;
                 }
                 SessionDescriptionReadState::SessionBandwidth => {
-                    self.read_bandwidth_line(&mut reader, false)?;
+                    self.read_session_bandwidth_line(c)?;
                 }
-                SessionDescriptionReadState::SessionTime => {
-                    self.read_session_time_line(&mut reader)?;
-                }
-                SessionDescriptionReadState::SessionKey => {
-                    self.read_key_line(&mut reader, false)?;
-                }
+                SessionDescriptionReadState::SessionTime => self.read_session_time_line(c)?,
+                SessionDescriptionReadState::SessionKey => self.read_session_key_line(c)?,
                 SessionDescriptionReadState::SessionAttribute => {
-                    self.read_attribute_line(&mut reader, false)?;
+                    self.read_session_attribute_line(c, ext, session_attr_idx)?;
+                    session_attr_idx += 1;
                 }
                 SessionDescriptionReadState::MediaField => {
-                    self.read_media_field(&mut reader)?;
-                }
-                SessionDescriptionReadState::MediaInformation => {
-                    self.read_information_line(&mut reader, true)?;
-                }
-                SessionDescriptionReadState::MediaConnection => {
-                    self.read_connection_line(&mut reader, true)?;
-                }
-                SessionDescriptionReadState::MediaBandwidth => {
-                    self.read_bandwidth_line(&mut reader, true)?;
-                }
-                SessionDescriptionReadState::MediaKey => {
-                    self.read_key_line(&mut reader, true)?;
-                }
-                SessionDescriptionReadState::MediaAttribute => {
-                    self.read_attribute_line(&mut reader, true)?;
+                    self.read_media_section(c, ext, media_idx)?;
+                    media_idx += 1;
                 }
                 SessionDescriptionReadState::Finished => break,
             }
         }
+
         Ok(self.session_description)
     }
 
-    fn read_line_type(reader: &mut Cursor<&[u8]>) -> SDPResult<[u8; 2]> {
-        let mut result = [0_u8; 2];
-        reader.read_exact(&mut result)?;
-        Ok(result)
-    }
-
-    fn take_line_type(reader: &mut Cursor<&[u8]>) -> SDPResult<[u8; 2]> {
-        let result = Self::read_line_type(reader)?;
-        reader.seek_relative(-2)?;
-        Ok(result)
-    }
-
-    fn read_line(reader: &mut Cursor<&[u8]>) -> SDPResult<String> {
-        let mut result = String::new();
-        reader.read_line(&mut result)?;
-        if !result.ends_with(LF) {
-            return Err(SDPError::InvalidPayload(format!(
-                "invalid line not ends with LF: {}",
-                result
-            )));
-        }
-        Ok(result.trim().into())
-    }
-
-    fn expect_line_type(reader: &mut Cursor<&[u8]>, expected: &[u8; 2]) -> SDPResult<()> {
-        let line_type = &Self::read_line_type(reader)?;
-        if expected != line_type {
+    fn expect_prefix<'a>(line: &'a str, expected: &[u8; 2]) -> SDPResult<&'a str> {
+        let bytes = line.as_bytes();
+        if bytes.len() < 2 || &bytes[..2] != expected {
+            let (g0, g1) = (
+                bytes.first().copied().unwrap_or(b'?'),
+                bytes.get(1).copied().unwrap_or(b'?'),
+            );
             return Err(SDPError::SyntaxError(format!(
                 "expect line type: {}{}, got: {}{}",
                 std::ascii::escape_default(expected[0]),
                 std::ascii::escape_default(expected[1]),
-                std::ascii::escape_default(line_type[0]),
-                std::ascii::escape_default(line_type[1])
+                std::ascii::escape_default(g0),
+                std::ascii::escape_default(g1),
             )));
         }
-        Ok(())
+        Ok(&line[2..])
     }
 
-    fn read_version_line(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"v=")?;
-        let version = Self::read_line(reader)?;
-        self.session_description.version = version.parse::<u32>().map_err(|err| {
-            SDPError::SyntaxError(format!("parse version failed: {}, {}", version, err))
-        })?;
-
-        self.read_state = SessionDescriptionReadState::Origin;
-        Ok(())
-    }
-
-    fn read_origin_line(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"o=")?;
-        let line = Self::read_line(reader)?;
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() != 6 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid origin line, fields count is not 6: {}",
-                line,
-            )));
+    fn peek_prefix<'a, C: TextCursor<'a>>(c: &C) -> Option<[u8; 2]> {
+        let line = c.peek_non_empty_trimmed_line()?;
+        let b = line.as_bytes();
+        if b.len() < 2 {
+            return None;
         }
-
-        self.session_description.origin.user_name = fields[0].to_owned();
-        self.session_description.origin.session_id = fields[1].parse::<_>().map_err(|err| {
-            SDPError::SyntaxError(format!("parse session id failed: {}, {}", fields[1], err))
-        })?;
-        self.session_description.origin.session_version =
-            fields[2].parse::<_>().map_err(|err| {
-                SDPError::SyntaxError(format!(
-                    "parse session version failed: {}, {}",
-                    fields[2], err
-                ))
-            })?;
-        self.session_description.origin.net_type = fields[3].into();
-        self.session_description.origin.addr_type = fields[4].into();
-        self.session_description.origin.unicast_address = fields[5].to_owned();
-
-        self.read_state = SessionDescriptionReadState::SessionName;
-        Ok(())
+        Some([b[0], b[1]])
     }
 
-    fn read_next_line_type(
+    fn next_line_with_prefix<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        expected: &[u8; 2],
+    ) -> SDPResult<(&'a str, &'a str)> {
+        let line = c.next_non_empty_trimmed_line().ok_or_else(|| {
+            SDPError::InvalidPayload("unexpected EOF while reading SDP line".to_owned())
+        })?;
+        let val = Self::expect_prefix(line, expected)?;
+        Ok((line, val))
+    }
+
+    fn transition_session_state<'a, C: TextCursor<'a>>(
         &mut self,
-        reader: &mut Cursor<&[u8]>,
+        c: &C,
         expected_types: &[&[u8; 2]],
-        reading_media: bool,
     ) -> SDPResult<()> {
-        if !reader.has_remaining() || reader.remaining() < 2 {
+        let Some(line_type) = Self::peek_prefix(c) else {
             self.read_state = SessionDescriptionReadState::Finished;
             return Ok(());
-        }
-        let line_type = Self::take_line_type(reader)?;
-        if &line_type == b"\r\n" {
-            self.read_state = SessionDescriptionReadState::Finished;
-            return Ok(());
-        }
+        };
         if !expected_types.contains(&&line_type) {
             return Err(SDPError::SyntaxError(format!(
                 "invalid line type: {}{} in current context",
@@ -435,48 +185,17 @@ impl SessionDescriptionReader {
                 std::ascii::escape_default(line_type[1])
             )));
         }
-
-        match &line_type {
-            b"i=" => {
-                self.read_state = if reading_media {
-                    SessionDescriptionReadState::MediaInformation
-                } else {
-                    SessionDescriptionReadState::SessionInformation
-                }
-            }
-            b"u=" => self.read_state = SessionDescriptionReadState::SessionUri,
-            b"e=" => self.read_state = SessionDescriptionReadState::SessionEmail,
-            b"p=" => self.read_state = SessionDescriptionReadState::SessionPhone,
-            b"c=" => {
-                self.read_state = if reading_media {
-                    SessionDescriptionReadState::MediaConnection
-                } else {
-                    SessionDescriptionReadState::SessionConnection
-                }
-            }
-            b"b=" => {
-                self.read_state = if reading_media {
-                    SessionDescriptionReadState::MediaBandwidth
-                } else {
-                    SessionDescriptionReadState::SessionBandwidth
-                }
-            }
-            b"t=" => self.read_state = SessionDescriptionReadState::SessionTime,
-            b"k=" => {
-                self.read_state = if reading_media {
-                    SessionDescriptionReadState::MediaKey
-                } else {
-                    SessionDescriptionReadState::SessionKey
-                }
-            }
-            b"a=" => {
-                self.read_state = if reading_media {
-                    SessionDescriptionReadState::MediaAttribute
-                } else {
-                    SessionDescriptionReadState::SessionAttribute
-                }
-            }
-            b"m=" => self.read_state = SessionDescriptionReadState::MediaField,
+        self.read_state = match &line_type {
+            b"i=" => SessionDescriptionReadState::SessionInformation,
+            b"u=" => SessionDescriptionReadState::SessionUri,
+            b"e=" => SessionDescriptionReadState::SessionEmail,
+            b"p=" => SessionDescriptionReadState::SessionPhone,
+            b"c=" => SessionDescriptionReadState::SessionConnection,
+            b"b=" => SessionDescriptionReadState::SessionBandwidth,
+            b"t=" => SessionDescriptionReadState::SessionTime,
+            b"k=" => SessionDescriptionReadState::SessionKey,
+            b"a=" => SessionDescriptionReadState::SessionAttribute,
+            b"m=" => SessionDescriptionReadState::MediaField,
             t => {
                 return Err(SDPError::SyntaxError(format!(
                     "invalid line type: {}{} in current context",
@@ -484,80 +203,118 @@ impl SessionDescriptionReader {
                     std::ascii::escape_default(t[1])
                 )));
             }
-        }
+        };
         Ok(())
     }
 
-    fn read_session_name_line(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"s=")?;
-        let session_name = Self::read_line(reader)?;
-        self.session_description.session_name = session_name;
-
-        self.read_next_line_type(
-            reader,
-            &[b"i=", b"u=", b"e=", b"p=", b"c=", b"b=", b"t="],
-            false,
-        )?;
-
+    fn read_version_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"v=")?;
+        self.session_description.version =
+            c.parse_uint_str::<u32, _, _>(f.version, val, |err| {
+                SDPError::SyntaxError(format!("parse version failed: {}, {}", val, err))
+            })?;
+        self.read_state = SessionDescriptionReadState::Origin;
         Ok(())
     }
 
-    fn read_information_line(
-        &mut self,
-        reader: &mut Cursor<&[u8]>,
-        reading_media: bool,
-    ) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"i=")?;
-        let information = Self::read_line(reader)?;
-        if reading_media {
-            if let Some(media_info) = self.session_description.media_description.last_mut() {
-                media_info.media_title = Some(information);
-            } else {
-                return Err(SDPError::SyntaxError(
-                    "got information in media mode while there is no media info".to_owned(),
-                ));
+    fn read_origin_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let of = &SDPOrigin::F;
+        let (line, val) = Self::next_line_with_prefix(c, b"o=")?;
+        let origin = c.scope_str(f.origin, line, |oc| {
+            let fields: Vec<&'a str> = val.split_whitespace().collect();
+            if fields.len() != 6 {
+                return Err(SDPError::SyntaxError(format!(
+                    "invalid origin line, fields count is not 6: {}",
+                    val,
+                )));
             }
-        } else {
-            self.session_description.session_information = Some(information);
-        }
-
-        if reading_media {
-            self.read_next_line_type(reader, &[b"m=", b"c=", b"b=", b"k=", b"a="], true)?;
-        } else {
-            self.read_next_line_type(reader, &[b"u=", b"e=", b"p=", b"c=", b"b=", b"t="], false)?;
-        }
+            let user_name = oc.record_str(of.user_name, fields[0]).to_owned();
+            let session_id = oc.parse_uint_str::<u64, _, _>(of.session_id, fields[1], |err| {
+                SDPError::SyntaxError(format!("parse session id failed: {}, {}", fields[1], err))
+            })?;
+            let session_version =
+                oc.parse_uint_str::<u64, _, _>(of.session_version, fields[2], |err| {
+                    SDPError::SyntaxError(format!(
+                        "parse session version failed: {}, {}",
+                        fields[2], err
+                    ))
+                })?;
+            let net_type = oc.try_map_str(of.net_type, fields[3], |s| {
+                Ok::<_, SDPError>(SDPNetType::from(s))
+            })?;
+            let addr_type = oc.try_map_str(of.addr_type, fields[4], |s| {
+                Ok::<_, SDPError>(SDPAddrType::from(s))
+            })?;
+            let unicast_address = oc.record_str(of.unicast_address, fields[5]).to_owned();
+            Ok(crate::session::SDPOrigin {
+                user_name,
+                session_id,
+                session_version,
+                net_type,
+                addr_type,
+                unicast_address,
+            })
+        })?;
+        self.session_description.origin = origin;
+        self.read_state = SessionDescriptionReadState::SessionName;
         Ok(())
     }
 
-    fn read_session_uri_line(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"u=")?;
-        let url_str = Self::read_line(reader)?;
-        self.session_description.uri = Some(Url::parse(&url_str)?);
-
-        self.read_next_line_type(reader, &[b"e=", b"p=", b"c=", b"b=", b"t="], false)?;
-        Ok(())
+    fn read_session_name_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"s=")?;
+        self.session_description.session_name = c.record_str(f.session_name, val).to_owned();
+        self.transition_session_state(c, &[b"i=", b"u=", b"e=", b"p=", b"c=", b"b=", b"t="])
     }
 
-    fn read_session_email_line(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"e=")?;
-        let email = Self::read_line(reader)?;
-        self.session_description.email_address.push(email);
-
-        self.read_next_line_type(reader, &[b"e=", b"p=", b"c=", b"b=", b"t="], false)?;
-        Ok(())
+    fn read_session_information_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"i=")?;
+        self.session_description.session_information =
+            Some(c.record_str(f.session_information, val).to_owned());
+        self.transition_session_state(c, &[b"u=", b"e=", b"p=", b"c=", b"b=", b"t="])
     }
 
-    fn read_session_phone_line(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"p=")?;
-        let phone = Self::read_line(reader)?;
-        self.session_description.phone_number.push(phone);
-
-        self.read_next_line_type(reader, &[b"p=", b"c=", b"b=", b"t="], false)?;
-        Ok(())
+    fn read_session_uri_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"u=")?;
+        let parsed = c
+            .try_map_str(f.uri, val, |v| {
+                Url::parse(v).map(ParsedValue).map_err(SDPError::from)
+            })?
+            .0;
+        self.session_description.uri = Some(parsed);
+        self.transition_session_state(c, &[b"e=", b"p=", b"c=", b"b=", b"t="])
     }
 
-    fn parse_connection_information(text: &str) -> SDPResult<SDPConnectionInformation> {
-        let fields: Vec<&str> = text.split_whitespace().collect();
+    fn read_session_email_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"e=")?;
+        let idx = self.session_description.email_address.len() as u32;
+        self.session_description
+            .email_address
+            .push(c.record_str_indexed(f.email_address, idx, val).to_owned());
+        self.transition_session_state(c, &[b"e=", b"p=", b"c=", b"b=", b"t="])
+    }
+
+    fn read_session_phone_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"p=")?;
+        let idx = self.session_description.phone_number.len() as u32;
+        self.session_description
+            .phone_number
+            .push(c.record_str_indexed(f.phone_number, idx, val).to_owned());
+        self.transition_session_state(c, &[b"p=", b"c=", b"b=", b"t="])
+    }
+
+    fn parse_connection_info<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        text: &'a str,
+    ) -> SDPResult<SDPConnectionInformation> {
+        let cf = &SDPConnectionInformation::F;
+        let fields: Vec<&'a str> = text.split_whitespace().collect();
         if fields.len() < 3 {
             return Err(SDPError::SyntaxError(format!(
                 "invalid connection information line, too few fields: {}",
@@ -565,45 +322,51 @@ impl SessionDescriptionReader {
             )));
         }
 
+        let net_type = c.try_map_str(cf.net_type, fields[0], |s| {
+            Ok::<_, SDPError>(SDPNetType::from(s))
+        })?;
+        let addr_type = c.try_map_str(cf.addr_type, fields[1], |s| {
+            Ok::<_, SDPError>(SDPAddrType::from(s))
+        })?;
         let mut result = SDPConnectionInformation {
-            net_type: fields[0].into(),
-            addr_type: fields[1].into(),
+            net_type,
+            addr_type,
             connection_address: Default::default(),
         };
 
         if !fields[2].contains('/') {
-            result.connection_address.address = fields[2].to_owned();
+            result.connection_address.address = c.record_str(cf.address, fields[2]).to_owned();
             return Ok(result);
         }
-        let connection_address_fields: Vec<&str> = fields[2].split('/').collect();
-        if connection_address_fields.len() < 2 || connection_address_fields.len() > 3 {
+        let addr_parts: Vec<&'a str> = fields[2].split('/').collect();
+        if addr_parts.len() < 2 || addr_parts.len() > 3 {
             return Err(SDPError::SyntaxError(format!(
                 "invalid connection address field: {}, full line: {}",
                 fields[2], text
             )));
         }
-
-        result.connection_address.address = connection_address_fields[0].to_owned();
+        result.connection_address.address = c.record_str(cf.address, addr_parts[0]).to_owned();
         if result
             .connection_address
             .address
             .parse::<Ipv4Addr>()
             .is_ok()
         {
-            let ttl: u8 = connection_address_fields[1].parse().map_err(|err| {
+            let ttl = c.parse_uint_str::<u8, _, _>(cf.ttl, addr_parts[1], |err| {
                 SDPError::SyntaxError(format!(
                     "parse connection ttl failed: {}, {}",
-                    connection_address_fields[1], err
+                    addr_parts[1], err
                 ))
             })?;
             result.connection_address.ttl = Some(ttl.into());
-            if connection_address_fields.len() == 3 {
-                let number_addr: u64 = connection_address_fields[2].parse().map_err(|err| {
-                    SDPError::SyntaxError(format!(
-                        "parse connection address range failed: {}, {}",
-                        connection_address_fields[2], err
-                    ))
-                })?;
+            if addr_parts.len() == 3 {
+                let number_addr =
+                    c.parse_uint_str::<u64, _, _>(cf.range, addr_parts[2], |err| {
+                        SDPError::SyntaxError(format!(
+                            "parse connection address range failed: {}, {}",
+                            addr_parts[2], err
+                        ))
+                    })?;
                 result.connection_address.range = Some(number_addr);
             }
         } else if result
@@ -612,17 +375,16 @@ impl SessionDescriptionReader {
             .parse::<Ipv6Addr>()
             .is_ok()
         {
-            if connection_address_fields.len() == 3 {
+            if addr_parts.len() == 3 {
                 return Err(SDPError::SyntaxError(format!(
                     "invalid connection address field: {}, full line: {}",
-                    fields[3], text
+                    fields[2], text
                 )));
             }
-
-            let number_addr: u64 = fields[1].parse().map_err(|err| {
+            let number_addr = c.parse_uint_str::<u64, _, _>(cf.range, addr_parts[1], |err| {
                 SDPError::SyntaxError(format!(
                     "parse connection address range failed: {}, {}",
-                    fields[1], err
+                    addr_parts[1], err
                 ))
             })?;
             result.connection_address.range = Some(number_addr);
@@ -631,116 +393,46 @@ impl SessionDescriptionReader {
         Ok(result)
     }
 
-    fn read_connection_line(
-        &mut self,
-        reader: &mut Cursor<&[u8]>,
-        reading_media: bool,
-    ) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"c=")?;
-        let line = Self::read_line(reader)?;
-        let connection_info = Self::parse_connection_information(&line)?;
-
-        if reading_media {
-            if let Some(media_info) = self.session_description.media_description.last_mut() {
-                media_info.connection_information.push(connection_info);
-            } else {
-                return Err(SDPError::SyntaxError(
-                    "got connection information line in media mode while there is no media info"
-                        .to_owned(),
-                ));
-            }
-        } else {
-            self.session_description.connection_information = Some(connection_info);
-        }
-
-        if reading_media {
-            self.read_next_line_type(reader, &[b"m=", b"b=", b"k=", b"a="], true)?;
-        } else {
-            self.read_next_line_type(reader, &[b"b=", b"t="], false)?;
-        }
-        Ok(())
+    fn read_session_connection_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (line, val) = Self::next_line_with_prefix(c, b"c=")?;
+        let info = c.scope_str(f.connection_information, line, |cc| {
+            Self::parse_connection_info(cc, val)
+        })?;
+        self.session_description.connection_information = Some(info);
+        self.transition_session_state(c, &[b"b=", b"t="])
     }
 
-    fn parse_bandwidth(text: &str) -> SDPResult<SDPBandWidthInformation> {
-        let bandwidth_fields: Vec<&str> = text.split(':').collect();
-        if bandwidth_fields.len() != 2 {
+    fn parse_bandwidth<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        text: &'a str,
+    ) -> SDPResult<SDPBandWidthInformation> {
+        let bf = &SDPBandWidthInformation::F;
+        let parts: Vec<&'a str> = text.split(':').collect();
+        if parts.len() != 2 {
             return Err(SDPError::SyntaxError(format!(
                 "invalid bandwidth line: {}",
                 text
             )));
         }
-
-        let bandwidth: u64 = bandwidth_fields[1].parse().map_err(|err| {
-            SDPError::SyntaxError(format!(
-                "parse bandwidth failed: {}, {}",
-                bandwidth_fields[1], err
-            ))
+        let bw_type = c.parse_from_str::<SDPBandwidthType, _, _>(bf.bw_type, parts[0], |e| e)?;
+        let bandwidth = c.parse_uint_str::<u64, _, _>(bf.bandwidth, parts[1], |err| {
+            SDPError::SyntaxError(format!("parse bandwidth failed: {}, {}", parts[1], err))
         })?;
-        Ok(SDPBandWidthInformation {
-            bw_type: bandwidth_fields[0].parse()?,
-            bandwidth,
-        })
+        Ok(SDPBandWidthInformation { bw_type, bandwidth })
     }
 
-    fn read_bandwidth_line(
-        &mut self,
-        reader: &mut Cursor<&[u8]>,
-        reading_media: bool,
-    ) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"b=")?;
-        let line = Self::read_line(reader)?;
-        let bandwidth = Self::parse_bandwidth(&line)?;
-
-        if reading_media {
-            if let Some(media_info) = self.session_description.media_description.last_mut() {
-                media_info.bandwidth.push(bandwidth);
-            } else {
-                return Err(SDPError::SyntaxError(
-                    "got bandwidth information line in media mode while there is no media info"
-                        .to_owned(),
-                ));
-            }
-        } else {
-            self.session_description
-                .bandwidth_information
-                .push(bandwidth);
-        }
-
-        if reading_media {
-            self.read_next_line_type(reader, &[b"m=", b"b=", b"k=", b"a="], true)?;
-        } else {
-            self.read_next_line_type(reader, &[b"b=", b"t="], false)?;
-        }
-        Ok(())
+    fn read_session_bandwidth_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (line, val) = Self::next_line_with_prefix(c, b"b=")?;
+        let idx = self.session_description.bandwidth_information.len() as u32;
+        let bw = c.scope_str_indexed(f.bandwidth_information, idx, line, |bc| {
+            Self::parse_bandwidth(bc, val)
+        })?;
+        self.session_description.bandwidth_information.push(bw);
+        self.transition_session_state(c, &[b"b=", b"t="])
     }
 
-    fn parse_time(text: &str) -> SDPResult<SDPTimeInformation> {
-        let time_fields: Vec<&str> = text.split_whitespace().collect();
-        if time_fields.len() != 2 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid time line: {}",
-                text
-            )));
-        }
-
-        Ok(SDPTimeInformation {
-            start_time: time_fields[0].parse().map_err(|err| {
-                SDPError::SyntaxError(format!(
-                    "parse start time failed: {}, {}",
-                    time_fields[0], err
-                ))
-            })?,
-            stop_time: time_fields[1].parse().map_err(|err| {
-                SDPError::SyntaxError(format!(
-                    "parse stop time failed: {}, {}",
-                    time_fields[1], err
-                ))
-            })?,
-            repeat_times: Vec::new(),
-        })
-    }
-
-    // 1h -> 3600s
     fn parse_typed_time(text: &str) -> SDPResult<i64> {
         if text.is_empty() {
             return Err(SDPError::SyntaxError(
@@ -764,24 +456,24 @@ impl SessionDescriptionReader {
             })?;
 
         match last_char {
-            'd' => Ok(unit_number.checked_mul(86400).ok_or_else(|| {
+            'd' => unit_number.checked_mul(86400).ok_or_else(|| {
                 SDPError::IntegerOverflow(format!(
                     "multiply {} with {} as i64 overflow",
                     unit_number, 86400
                 ))
-            })?),
-            'h' => Ok(unit_number.checked_mul(3600).ok_or_else(|| {
+            }),
+            'h' => unit_number.checked_mul(3600).ok_or_else(|| {
                 SDPError::IntegerOverflow(format!(
                     "multiply {} with {} as i64 overflow",
                     unit_number, 3600
                 ))
-            })?),
-            'm' => Ok(unit_number.checked_mul(60).ok_or_else(|| {
+            }),
+            'm' => unit_number.checked_mul(60).ok_or_else(|| {
                 SDPError::IntegerOverflow(format!(
                     "multiply {} with {} as i64 overflow",
                     unit_number, 60
                 ))
-            })?),
+            }),
             's' => Ok(unit_number),
             _ => unreachable!(),
         }
@@ -795,14 +487,10 @@ impl SessionDescriptionReader {
                 text
             )));
         }
-
         let mut offsets: Vec<i64> = Vec::with_capacity(repeat_fields.len() - 2);
-        repeat_fields[2..].iter().try_for_each(|item| {
-            let value = Self::parse_typed_time(item)?;
-            offsets.push(value);
-            Ok::<(), SDPError>(())
-        })?;
-
+        for item in &repeat_fields[2..] {
+            offsets.push(Self::parse_typed_time(item)?);
+        }
         Ok(SDPRepeatTime {
             interval: Self::parse_typed_time(repeat_fields[0])?,
             duration: Self::parse_typed_time(repeat_fields[1])?,
@@ -819,9 +507,8 @@ impl SessionDescriptionReader {
                 text
             )));
         }
-
         let mut result: Vec<SDPTimeZoneAdjustment> = Vec::with_capacity(zone_fields.len() / 2);
-        zone_fields.chunks(2).try_for_each(|item| {
+        for item in zone_fields.chunks(2) {
             let adjust: i64 = item[0].parse().map_err(|err| {
                 SDPError::SyntaxError(format!(
                     "parse time zone adjustment failed: {}, {}",
@@ -832,23 +519,50 @@ impl SessionDescriptionReader {
                 adjustment_time: adjust,
                 offset: Self::parse_typed_time(item[1])?,
             });
-            Ok::<(), SDPError>(())
-        })?;
+        }
         Ok(result)
     }
 
-    fn read_time_information(reader: &mut Cursor<&[u8]>) -> SDPResult<SDPTimeInformation> {
-        Self::expect_line_type(reader, b"t=")?;
-        let line = Self::read_line(reader)?;
-        let mut time = Self::parse_time(&line)?;
+    fn read_session_time_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let idx = self.session_description.time_information.len() as u32;
+        let (t_line, val) = Self::next_line_with_prefix(c, b"t=")?;
+        let mut time = c.scope_str_indexed(f.time_information, idx, t_line, |tc| {
+            let time_fields: Vec<&'a str> = val.split_whitespace().collect();
+            if time_fields.len() != 2 {
+                return Err(SDPError::SyntaxError(format!("invalid time line: {}", val)));
+            }
+            let start_time =
+                tc.parse_uint_str::<u64, _, _>(f.start_time, time_fields[0], |err| {
+                    SDPError::SyntaxError(format!(
+                        "parse start time failed: {}, {}",
+                        time_fields[0], err
+                    ))
+                })?;
+            let stop_time = tc.parse_uint_str::<u64, _, _>(f.stop_time, time_fields[1], |err| {
+                SDPError::SyntaxError(format!(
+                    "parse stop time failed: {}, {}",
+                    time_fields[1], err
+                ))
+            })?;
+            Ok(SDPTimeInformation {
+                start_time,
+                stop_time,
+                repeat_times: Vec::new(),
+            })
+        })?;
 
-        while let Ok(next_line_type) = Self::take_line_type(reader) {
-            match &next_line_type {
+        while let Some(next_prefix) = Self::peek_prefix(c) {
+            match &next_prefix {
                 b"r=" => {
-                    reader.seek_relative(2)?;
-                    let repeat_line = Self::read_line(reader)?;
-                    let repeat = Self::parse_repeat(&repeat_line)?;
-                    time.repeat_times.push(repeat);
+                    let (_r_line, r_val) = Self::next_line_with_prefix(c, b"r=")?;
+                    let rep_idx = time.repeat_times.len() as u32;
+                    let rep = c
+                        .try_map_str_indexed(f.repeat_times, rep_idx, r_val, |rv| {
+                            Self::parse_repeat(rv).map(ParsedValue)
+                        })?
+                        .0;
+                    time.repeat_times.push(rep);
                 }
                 b"z=" => {
                     if time.repeat_times.is_empty() {
@@ -867,23 +581,21 @@ impl SessionDescriptionReader {
                             "got multiple zone line for one repeat line".to_owned(),
                         ));
                     }
-                    reader.seek_relative(2)?;
-                    let zone_line = Self::read_line(reader)?;
-                    let zone = Self::parse_zone(&zone_line)?;
-                    time.repeat_times.last_mut().unwrap().time_zone_adjustment = zone
+                    let (_z_line, z_val) = Self::next_line_with_prefix(c, b"z=")?;
+                    let zone_idx = (time.repeat_times.len() - 1) as u32;
+                    let zones = c
+                        .try_map_str_indexed(f.time_zones, zone_idx, z_val, |zv| {
+                            Self::parse_zone(zv).map(ParsedValue)
+                        })?
+                        .0;
+                    time.repeat_times.last_mut().unwrap().time_zone_adjustment = zones;
                 }
                 _ => break,
             }
         }
-        Ok(time)
-    }
 
-    fn read_session_time_line(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        let time = Self::read_time_information(reader)?;
         self.session_description.time_information.push(time);
-
-        self.read_next_line_type(reader, &[b"t=", b"k=", b"a=", b"m="], false)?;
-        Ok(())
+        self.transition_session_state(c, &[b"t=", b"k=", b"a=", b"m="])
     }
 
     fn parse_key(text: &str) -> SDPResult<SDPEncryptionKeys> {
@@ -900,106 +612,200 @@ impl SessionDescriptionReader {
                 key: Some(key_fields[1].to_owned()),
             });
         }
-
         Err(SDPError::SyntaxError(format!("invalid key line: {}", text)))
     }
 
-    fn read_key_line(&mut self, reader: &mut Cursor<&[u8]>, reading_media: bool) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"k=")?;
-        let line = Self::read_line(reader)?;
-        let key = Self::parse_key(&line)?;
-
-        if reading_media {
-            if let Some(media_info) = self.session_description.media_description.last_mut() {
-                media_info.encryption_key = Some(key);
-            } else {
-                return Err(SDPError::SyntaxError(
-                    "got key line in media mode while there is not media info".to_owned(),
-                ));
-            }
-        } else {
-            self.session_description.encryption_keys = Some(key);
-        }
-
-        if reading_media {
-            self.read_next_line_type(reader, &[b"m=", b"a="], true)?;
-        } else {
-            self.read_next_line_type(reader, &[b"a=", b"m="], false)?;
-        }
-        Ok(())
+    fn read_session_key_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"k=")?;
+        let key = c
+            .try_map_str(f.encryption_keys, val, |v| {
+                Self::parse_key(v).map(ParsedValue)
+            })?
+            .0;
+        self.session_description.encryption_keys = Some(key);
+        self.transition_session_state(c, &[b"a=", b"m="])
     }
 
-    fn parse_attribute(text: &str) -> SDPResult<SDPAttribute> {
-        text.parse()
-        // let fields: Vec<&str> = text.split(':').collect();
-        // if fields.is_empty() {
-        //     return Err(SDPError::SyntaxError(format!(
-        //         "invalid attribute line: {}",
-        //         text
-        //     )));
-        // }
-        // if fields.len() == 1 {
-        //     return Ok(SDPTrivialAttribute {
-        //         name: fields[0].to_owned(),
-        //         value: None,
-        //     });
-        // }
-
-        // Ok(SDPTrivialAttribute {
-        //     name: fields[0].to_owned(),
-        //     value: Some(fields[1..].join(":").to_owned()),
-        // })
-    }
-
-    fn read_attribute_line(
+    fn read_session_attribute_line<'a, C: TextCursor<'a>>(
         &mut self,
-        reader: &mut Cursor<&[u8]>,
-        reading_media: bool,
+        c: &mut C,
+        ext: &dyn SdpExtensionInspector,
+        attr_idx: u32,
     ) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"a=")?;
-        let line = Self::read_line(reader)?;
-        let attribute = Self::parse_attribute(&line)?;
-
-        if reading_media {
-            if let Some(media_info) = self.session_description.media_description.last_mut() {
-                media_info.attributes.push(attribute);
-            } else {
-                return Err(SDPError::SyntaxError(
-                    "got attribute line in media mode while there is no media info".to_owned(),
-                ));
-            }
-        } else {
-            self.session_description.attributes.push(attribute);
-        }
-
-        if reading_media {
-            self.read_next_line_type(reader, &[b"a=", b"m="], true)?;
-        } else {
-            self.read_next_line_type(reader, &[b"a=", b"m="], false)?;
-        }
-        Ok(())
+        let f = &Sdp::F;
+        let (_line, val) = Self::next_line_with_prefix(c, b"a=")?;
+        let attr = c.scope_str_indexed(f.attributes, attr_idx, val, |ac| {
+            SDPAttribute::decode_text_with(ac, ext, &|_| None)
+        })?;
+        self.session_description.attributes.push(attr);
+        self.transition_session_state(c, &[b"a=", b"m="])
     }
 
-    fn read_media_field(&mut self, reader: &mut Cursor<&[u8]>) -> SDPResult<()> {
-        Self::expect_line_type(reader, b"m=")?;
-        let line = Self::read_line(reader)?;
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 4 {
-            return Err(SDPError::SyntaxError(format!(
-                "invalid media field line: {}",
-                line
-            )));
+    /// Find the slice of `rem` covering the current `m=` media section up to (but excluding)
+    /// the next `m=` line, and advance `c` past that block.
+    fn take_media_block_slice<'a, C: TextCursor<'a>>(c: &mut C) -> SDPResult<&'a str> {
+        let rem = c.remaining_str();
+        let mut scan_offset = 0usize;
+        let mut first_m_seen = false;
+        let mut end_offset = rem.len();
+        let mut last_non_empty_end = 0usize;
+
+        while scan_offset < rem.len() {
+            let tail = &rem[scan_offset..];
+            let (raw_line, next_off) = match tail.find('\n') {
+                Some(nl) => (&tail[..nl], scan_offset + nl + 1),
+                None => (tail, rem.len()),
+            };
+            let trimmed = raw_line.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with("m=") {
+                    if first_m_seen {
+                        end_offset = scan_offset;
+                        break;
+                    }
+                    first_m_seen = true;
+                }
+                let trimmed_rel_end =
+                    (trimmed.as_ptr() as usize - rem.as_ptr() as usize) + trimmed.len();
+                last_non_empty_end = trimmed_rel_end;
+            }
+            scan_offset = next_off;
         }
 
-        let mut media: SDPMediaDescription = Default::default();
-        media.media_line.media_type = fields[0].into();
-        media.media_line.port = fields[1].try_into()?;
-        media.media_line.protocol = fields[2].into();
-        media.media_line.format = fields[3..].iter().map(|item| item.to_string()).collect();
+        let _ = c.take_bytes(end_offset)?;
+        let span_end = if last_non_empty_end > 0 {
+            last_non_empty_end
+        } else {
+            end_offset
+        };
+        Ok(&rem[..span_end])
+    }
+
+    fn read_media_section<'a, C: TextCursor<'a>>(
+        &mut self,
+        c: &mut C,
+        ext: &dyn SdpExtensionInspector,
+        media_idx: u32,
+    ) -> SDPResult<()> {
+        let f = &Sdp::F;
+        let mf = &SDPMediaDescription::F;
+        let mlf = &SDPMediaLine::F;
+
+        let block_slice = Self::take_media_block_slice(c)?;
+        let media = c.scope_str_indexed(f.media_description, media_idx, block_slice, |mc| {
+            let (m_line, m_val) = Self::next_line_with_prefix(mc, b"m=")?;
+            let media_line = mc.scope_str(mf.media_line, m_line, |mlc| {
+                let fields: Vec<&'a str> = m_val.split_whitespace().collect();
+                if fields.len() < 4 {
+                    return Err(SDPError::SyntaxError(format!(
+                        "invalid media field line: {}",
+                        m_val
+                    )));
+                }
+                let media_type = mlc.try_map_str(mlf.media_type, fields[0], |s| {
+                    Ok::<_, SDPError>(SDPMediaType::from(s))
+                })?;
+                let port = mlc.parse_from_str::<SDPRangedPort, _, _>(mlf.port, fields[1], |e| e)?;
+                let protocol = mlc.try_map_str(mlf.protocol, fields[2], |s| {
+                    Ok::<_, SDPError>(SDPMediaProtocol::from(s))
+                })?;
+                let mut format = Vec::with_capacity(fields.len() - 3);
+                for (fidx, fmt_tok) in fields[3..].iter().enumerate() {
+                    format.push(
+                        mlc.record_str_indexed(mlf.format, fidx as u32, fmt_tok)
+                            .to_owned(),
+                    );
+                }
+                Ok(SDPMediaLine {
+                    media_type,
+                    port,
+                    protocol,
+                    format,
+                })
+            })?;
+
+            let mut media_desc = SDPMediaDescription {
+                media_line,
+                ..Default::default()
+            };
+
+            let mut allowed: &[&[u8; 2]] = &[b"i=", b"c=", b"b=", b"k=", b"a="];
+            let mut attr_idx = 0u32;
+            while let Some(prefix) = Self::peek_prefix(mc) {
+                if !allowed.contains(&&prefix) {
+                    return Err(SDPError::SyntaxError(format!(
+                        "invalid line type: {}{} in current context",
+                        std::ascii::escape_default(prefix[0]),
+                        std::ascii::escape_default(prefix[1])
+                    )));
+                }
+                match &prefix {
+                    b"i=" => {
+                        let (_l, val) = Self::next_line_with_prefix(mc, b"i=")?;
+                        media_desc.media_title =
+                            Some(mc.record_str(mf.media_title, val).to_owned());
+                        allowed = &[b"c=", b"b=", b"k=", b"a="];
+                    }
+                    b"c=" => {
+                        let (l, val) = Self::next_line_with_prefix(mc, b"c=")?;
+                        let ci_idx = media_desc.connection_information.len() as u32;
+                        let ci =
+                            mc.scope_str_indexed(mf.connection_information, ci_idx, l, |cc| {
+                                Self::parse_connection_info(cc, val)
+                            })?;
+                        media_desc.connection_information.push(ci);
+                        allowed = &[b"c=", b"b=", b"k=", b"a="];
+                    }
+                    b"b=" => {
+                        let (l, val) = Self::next_line_with_prefix(mc, b"b=")?;
+                        let bw_idx = media_desc.bandwidth.len() as u32;
+                        let bw = mc.scope_str_indexed(mf.bandwidth, bw_idx, l, |bc| {
+                            Self::parse_bandwidth(bc, val)
+                        })?;
+                        media_desc.bandwidth.push(bw);
+                        allowed = &[b"b=", b"k=", b"a="];
+                    }
+                    b"k=" => {
+                        let (_l, val) = Self::next_line_with_prefix(mc, b"k=")?;
+                        let key = mc
+                            .try_map_str(mf.encryption_key, val, |v| {
+                                Self::parse_key(v).map(ParsedValue)
+                            })?
+                            .0;
+                        media_desc.encryption_key = Some(key);
+                        allowed = &[b"a="];
+                    }
+                    b"a=" => {
+                        let (_l, val) = Self::next_line_with_prefix(mc, b"a=")?;
+                        let existing_attrs = &media_desc.attributes;
+                        let attr = mc.scope_str_indexed(mf.attributes, attr_idx, val, |ac| {
+                            SDPAttribute::decode_text_with(ac, ext, &|pt| {
+                                existing_attrs.iter().find_map(|a| match a {
+                                    SDPAttribute::RtpMap(rm) if rm.payload_type == pt => {
+                                        Some(rm.encoding_name.clone())
+                                    }
+                                    _ => None,
+                                })
+                            })
+                        })?;
+                        media_desc.attributes.push(attr);
+                        attr_idx += 1;
+                        allowed = &[b"a="];
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            Ok(media_desc)
+        })?;
+
         self.session_description.media_description.push(media);
-
-        self.read_next_line_type(reader, &[b"m=", b"i=", b"c=", b"b=", b"k=", b"a="], true)?;
-
+        if Self::peek_prefix(c).is_some() {
+            self.transition_session_state(c, &[b"m="])?;
+        } else {
+            self.read_state = SessionDescriptionReadState::Finished;
+        }
         Ok(())
     }
 }

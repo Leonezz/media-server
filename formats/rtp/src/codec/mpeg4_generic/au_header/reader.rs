@@ -1,6 +1,8 @@
 use num::ToPrimitive;
 use tokio_util::bytes::Buf;
-use wire_codec::{BitRead, ByteReader, MsbBitReader, WireDecodeWith};
+use wire_codec::{
+    BitRead, ByteCursor, ByteReader, MsbBitReader, StructSchema, WireDecodeWith, WireInspectWith,
+};
 
 use crate::codec::mpeg4_generic::{
     errors::{RtpMpeg4Error, RtpMpeg4Result},
@@ -99,15 +101,17 @@ impl AuHeader {
     }
 }
 
-impl WireDecodeWith<&RtpMpeg4Fmtp> for AuHeaderSection {
+impl WireInspectWith<&RtpMpeg4Fmtp> for AuHeaderSection {
     type Error = RtpMpeg4Error;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         param: &RtpMpeg4Fmtp,
     ) -> Result<Self, Self::Error> {
-        let au_headers_length = reader.read_u16_be()? as u64;
-        let header_bytes = reader.read_bytes((au_headers_length as usize).div_ceil(8))?;
+        let f = &Self::F;
+        let au_headers_length = cursor.u16_be(f.au_headers_length)? as u64;
+        let header_bytes = cursor.bytes(f.au_headers, (au_headers_length as usize).div_ceil(8))?;
         let mut bit_reader = MsbBitReader::new(&header_bytes);
         let mut headers = Vec::new();
         let mut bits_read = 0;
@@ -121,5 +125,16 @@ impl WireDecodeWith<&RtpMpeg4Fmtp> for AuHeaderSection {
             au_headers_length,
             au_headers: headers,
         })
+    }
+}
+
+impl WireDecodeWith<&RtpMpeg4Fmtp> for AuHeaderSection {
+    type Error = RtpMpeg4Error;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        param: &RtpMpeg4Fmtp,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, param)
     }
 }

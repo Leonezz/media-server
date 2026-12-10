@@ -196,13 +196,15 @@ impl fmt::Debug for Connection {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, wire_codec::WireSchema)]
+#[wire(name = "rtsp_transport_header")]
 pub struct TransportHeader {
     pub profile: Option<TransportProtocol>,
     pub cast: Option<TransportCast>,
     pub interleaved: Option<(u8, u8)>,
     pub ttl: Option<u8>,
     pub layers: Option<u8>,
+    #[wire(rename = "ssrc")]
     pub ssrc_list: Vec<u32>,
     pub mode: Vec<TransportMode>,
     pub dest_addr: Vec<Addr>,
@@ -308,64 +310,128 @@ impl fmt::Display for TransportHeader {
     }
 }
 
-impl FromStr for TransportHeader {
-    type Err = RtspMessageError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl wire_codec::InspectLabel for TransportProtocol {}
+impl wire_codec::InspectLabel for TransportCast {}
+impl wire_codec::InspectLabel for TransportMode {}
+impl wire_codec::InspectLabel for Addr {}
+impl wire_codec::InspectLabel for Setup {}
+impl wire_codec::InspectLabel for Connection {}
+
+impl wire_codec::TextInspect for TransportHeader {
+    type Error = RtspMessageError;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut result = Self::default();
-        let params: Vec<&str> = s.split(';').collect();
+        let params: Vec<&str> = cursor.remaining_str().split(';').collect();
         for param in params {
             let (k, v) = param.split_once('=').unwrap_or((param, ""));
             match k {
-                "RTP/AVP" | "RTP/AVP/UDP" => result.profile = Some(TransportProtocol::RtpAvpUdp),
-                "RTP/AVP/TCP" => result.profile = Some(TransportProtocol::RtpAvpTcp),
-                "RTP/AVPF" | "RTP/AVPF/UDP" => result.profile = Some(TransportProtocol::RtpAvpfUdp),
-                "RTP/AVPF/TCP" => result.profile = Some(TransportProtocol::RtpAvpfTcp),
-                "RTP/SAVP" | "RTP/SAVP/UDP" => result.profile = Some(TransportProtocol::RtpSavpUdp),
-                "RTP/SAVP/TCP" => result.profile = Some(TransportProtocol::RtpSavpTcp),
-                "RTP/SAVPF" | "RTP/SAVPF/UDP" => {
-                    result.profile = Some(TransportProtocol::RtpSavpfUdp)
+                "RTP/AVP" | "RTP/AVP/UDP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpAvpUdp)
+                    })?);
                 }
-                "RTP/SAVPF/TCP" => result.profile = Some(TransportProtocol::RtpSavpfTcp),
-                "unicast" => result.cast = Some(TransportCast::Unicast),
-                "multicast" => result.cast = Some(TransportCast::Multicast),
+                "RTP/AVP/TCP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpAvpTcp)
+                    })?);
+                }
+                "RTP/AVPF" | "RTP/AVPF/UDP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpAvpfUdp)
+                    })?);
+                }
+                "RTP/AVPF/TCP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpAvpfTcp)
+                    })?);
+                }
+                "RTP/SAVP" | "RTP/SAVP/UDP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpSavpUdp)
+                    })?);
+                }
+                "RTP/SAVP/TCP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpSavpTcp)
+                    })?);
+                }
+                "RTP/SAVPF" | "RTP/SAVPF/UDP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpSavpfUdp)
+                    })?);
+                }
+                "RTP/SAVPF/TCP" => {
+                    result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportProtocol::RtpSavpfTcp)
+                    })?);
+                }
+                "unicast" => {
+                    result.cast = Some(cursor.try_map_str(f.cast, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportCast::Unicast)
+                    })?);
+                }
+                "multicast" => {
+                    result.cast = Some(cursor.try_map_str(f.cast, k, |_| {
+                        Ok::<_, RtspMessageError>(TransportCast::Multicast)
+                    })?);
+                }
                 "layers" => {
-                    result.layers = Some(v.parse::<u8>().map_err(|err| {
-                        RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] parsed layers as u8 value failed, {}, {}",
-                            v, err
-                        ))
-                    })?)
+                    result.layers =
+                        Some(cursor.parse_uint_str::<u8, _, _>(f.layers, v, |err| {
+                            RtspMessageError::InvalidRtspMessageFormat(format!(
+                                "[transport header] parsed layers as u8 value failed, {}, {}",
+                                v, err
+                            ))
+                        })?);
                 }
                 "dest_addr" => {
                     for addr in v.split('/') {
-                        result.dest_addr.push(addr.parse()?);
+                        result
+                            .dest_addr
+                            .push(cursor.try_map_str(f.dest_addr, addr, |a| a.parse())?);
                     }
                 }
                 "src_addr" => {
                     for addr in v.split('/') {
-                        result.src_addr.push(addr.parse()?);
+                        result
+                            .src_addr
+                            .push(cursor.try_map_str(f.src_addr, addr, |a| a.parse())?);
                     }
                 }
                 "mode" => {
                     for mode in v.split(',') {
-                        match mode.trim().to_uppercase().as_str() {
-                            "PLAY" | "\"PLAY\"" => result.mode.push(TransportMode::Play),
-                            "RECORD" | "\"RECORD\"" => result.mode.push(TransportMode::Record),
-                            _ => result.mode.push(TransportMode::Other(v.to_owned())),
-                        }
+                        let m = cursor.try_map_str(f.mode, mode, |raw| {
+                            Ok::<_, RtspMessageError>(match raw.trim().to_uppercase().as_str() {
+                                "PLAY" | "\"PLAY\"" => TransportMode::Play,
+                                "RECORD" | "\"RECORD\"" => TransportMode::Record,
+                                _ => TransportMode::Other(v.to_owned()),
+                            })
+                        })?;
+                        result.mode.push(m);
                     }
                 }
                 "interleaved" => {
-                    result.interleaved = Some(parse_number_range::<u8>(v).map_err(|err| {
-                        RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] parse interleaved failed: {}, {}",
-                            v, err
-                        ))
-                    })?)
+                    cursor.try_map_str(f.interleaved, v, |raw| {
+                        result.interleaved =
+                            Some(parse_number_range::<u8>(raw).map_err(|err| {
+                                RtspMessageError::InvalidRtspMessageFormat(format!(
+                                    "[transport header] parse interleaved failed: {}, {}",
+                                    raw, err
+                                ))
+                            })?);
+                        Ok::<_, RtspMessageError>(())
+                    })?;
                 }
-                "MIKEY" => result.mikey = Some(v.to_owned()),
+                "MIKEY" => {
+                    result.mikey = Some(cursor.try_map_str(f.mikey, v, |raw| {
+                        Ok::<_, RtspMessageError>(raw.to_owned())
+                    })?);
+                }
                 "ttl" => {
-                    result.ttl = Some(v.parse().map_err(|err| {
+                    result.ttl = Some(cursor.parse_uint_str::<u8, _, _>(f.ttl, v, |err| {
                         RtspMessageError::InvalidRtspMessageFormat(format!(
                             "[transport header] parse ttl failed: {}, {}",
                             v, err,
@@ -374,68 +440,87 @@ impl FromStr for TransportHeader {
                 }
                 "ssrc" => {
                     for ssrc in v.split('/') {
-                        result.ssrc_list.push(ssrc.parse().map_err(|err| {
-                            RtspMessageError::InvalidRtspMessageFormat(format!(
-                                "[transport header] parse ssrc failed: {}, {}",
-                                v, err
-                            ))
+                        result
+                            .ssrc_list
+                            .push(cursor.try_map_str(f.ssrc_list, ssrc, |raw| {
+                                raw.parse().map_err(|err| {
+                                    RtspMessageError::InvalidRtspMessageFormat(format!(
+                                        "[transport header] parse ssrc failed: {}, {}",
+                                        raw, err
+                                    ))
+                                })
+                            })?);
+                    }
+                }
+                "RTCP-mux" => {
+                    result.rtcp_mux =
+                        cursor.try_map_str(f.rtcp_mux, k, |_| Ok::<_, RtspMessageError>(true))?;
+                }
+                "setup" => {
+                    result.setup = Some(cursor.try_map_str(f.setup, v, |raw| match raw {
+                        "active" => Ok(Setup::Active),
+                        "passive" => Ok(Setup::Passive),
+                        "actpass" => Ok(Setup::Actpass),
+                        _ => Err(RtspMessageError::InvalidRtspMessageFormat(format!(
+                            "[transport header] invalid setup: {}",
+                            raw
+                        ))),
+                    })?);
+                }
+                "connection" => {
+                    result.connection =
+                        Some(cursor.try_map_str(f.connection, v, |raw| match raw {
+                            "new" => Ok(Connection::New),
+                            "existing" => Ok(Connection::Existing),
+                            _ => Err(RtspMessageError::InvalidRtspMessageFormat(format!(
+                                "[transport header] invalid connection: {}",
+                                raw
+                            ))),
+                        })?);
+                }
+                "destination" => {
+                    if !v.is_empty() {
+                        result.destination = Some(cursor.try_map_str(f.destination, v, |raw| {
+                            Ok::<_, RtspMessageError>(raw.to_owned())
                         })?);
                     }
                 }
-                "RTCP-mux" => result.rtcp_mux = true,
-                "setup" => match v {
-                    "active" => result.setup = Some(Setup::Active),
-                    "passive" => result.setup = Some(Setup::Passive),
-                    "actpass" => result.setup = Some(Setup::Actpass),
-                    _ => {
-                        return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] invalid setup: {}",
-                            v
-                        )));
-                    }
-                },
-                "connection" => match v {
-                    "new" => result.connection = Some(Connection::New),
-                    "existing" => result.connection = Some(Connection::Existing),
-                    _ => {
-                        return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] invalid connection: {}",
-                            v
-                        )));
-                    }
-                },
-
-                "destination" => {
-                    if !v.is_empty() {
-                        result.destination = Some(v.to_owned())
-                    }
-                }
                 "append" => {
-                    result.append = true;
+                    result.append =
+                        cursor.try_map_str(f.append, k, |_| Ok::<_, RtspMessageError>(true))?;
                 }
                 "port" => {
-                    result.port = Some(parse_number_range::<u16>(v).map_err(|err| {
-                        RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] parse port range for port failed: {}, {}",
-                            v, err
-                        ))
-                    })?);
+                    cursor.try_map_str(f.port, v, |raw| {
+                        result.port = Some(parse_number_range::<u16>(raw).map_err(|err| {
+                            RtspMessageError::InvalidRtspMessageFormat(format!(
+                                "[transport header] parse port range for port failed: {}, {}",
+                                raw, err
+                            ))
+                        })?);
+                        Ok::<_, RtspMessageError>(())
+                    })?;
                 }
                 "client_port" => {
-                    result.client_port = Some(parse_number_range::<u16>(v).map_err(|err| {
-                        RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] parse port range for client_port failed: {}, {}",
-                            v, err
-                        ))
-                    })?)
+                    cursor.try_map_str(f.client_port, v, |raw| {
+                        result.client_port = Some(parse_number_range::<u16>(raw).map_err(|err| {
+                            RtspMessageError::InvalidRtspMessageFormat(format!(
+                                "[transport header] parse port range for client_port failed: {}, {}",
+                                raw, err
+                            ))
+                        })?);
+                        Ok::<_, RtspMessageError>(())
+                    })?;
                 }
                 "server_port" => {
-                    result.server_port = Some(parse_number_range::<u16>(v).map_err(|err| {
-                        RtspMessageError::InvalidRtspMessageFormat(format!(
-                            "[transport header] parse port range for server_port failed: {}, {}",
-                            v, err
-                        ))
-                    })?)
+                    cursor.try_map_str(f.server_port, v, |raw| {
+                        result.server_port = Some(parse_number_range::<u16>(raw).map_err(|err| {
+                            RtspMessageError::InvalidRtspMessageFormat(format!(
+                                "[transport header] parse port range for server_port failed: {}, {}",
+                                raw, err
+                            ))
+                        })?);
+                        Ok::<_, RtspMessageError>(())
+                    })?;
                 }
                 _ => {
                     // ignore
@@ -444,5 +529,12 @@ impl FromStr for TransportHeader {
         }
 
         Ok(result)
+    }
+}
+
+impl FromStr for TransportHeader {
+    type Err = RtspMessageError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }

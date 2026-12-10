@@ -1,5 +1,5 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecodeWith};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 
 use crate::{
     codec::mpeg4_generic::{
@@ -11,20 +11,26 @@ use crate::{
 
 use super::RtpMpeg4GenericPacket;
 
-impl WireDecodeWith<(&RtpMpeg4Fmtp, &RtpHeader)> for RtpMpeg4GenericPacket {
+impl WireInspectWith<(&RtpMpeg4Fmtp, &RtpHeader)> for RtpMpeg4GenericPacket {
     type Error = RtpMpeg4Error;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_with<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
         (param, rtp_header): (&RtpMpeg4Fmtp, &RtpHeader),
     ) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let au_header = if !param.guess_has_au_headers() {
             None
         } else {
-            Some(AuHeaderSection::decode_with(reader, param)?)
+            Some(cursor.scope(f.au_header_section, |c| {
+                AuHeaderSection::decode_wire_with(c, param)
+            })?)
         };
         let auxiliary = if param.auxiliary_data_size_length.is_some() {
-            Some(AuxiliaryData::decode_with(reader, param)?)
+            Some(cursor.scope(f.auxiliary_data_section, |c| {
+                AuxiliaryData::decode_wire_with(c, param)
+            })?)
         } else {
             None
         };
@@ -35,20 +41,33 @@ impl WireDecodeWith<(&RtpMpeg4Fmtp, &RtpHeader)> for RtpMpeg4GenericPacket {
             .map(|item| item.au_headers.as_slice())
             .unwrap_or(&[]);
 
-        let au_section = AccessUnitSection::decode_with(
-            reader,
-            (
-                au_headers_slice,
-                rtp_header.timestamp,
-                in_fragment_mode,
-                param,
-            ),
-        )?;
+        let au_section = cursor.scope(f.au_section, |c| {
+            AccessUnitSection::decode_wire_with(
+                c,
+                (
+                    au_headers_slice,
+                    rtp_header.timestamp,
+                    in_fragment_mode,
+                    param,
+                ),
+            )
+        })?;
         Ok(Self {
             header: rtp_header.clone(),
             au_header_section: au_header,
             auxiliary_data_section: auxiliary,
             au_section,
         })
+    }
+}
+
+impl WireDecodeWith<(&RtpMpeg4Fmtp, &RtpHeader)> for RtpMpeg4GenericPacket {
+    type Error = RtpMpeg4Error;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        ctx: (&RtpMpeg4Fmtp, &RtpHeader),
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, ctx)
     }
 }

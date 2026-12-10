@@ -1,5 +1,5 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecode};
+use wire_codec::{BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
 
 use crate::{
     errors::H264CodecError,
@@ -13,31 +13,47 @@ use super::{
     AvcDecoderConfigurationRecord, ParameterSetInAvcDecoderConfigurationRecord, SpsExtRelated,
 };
 
-impl WireDecode for SpsExtRelated {
+impl WireInspect for SpsExtRelated {
     type Error = H264CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let byte = reader.read_u8()?;
-        let chroma_format_idc: ChromaFormatIdc = (byte & 0b11).try_into()?;
-        let reserved_6_bits_1 = (byte >> 2) & 0b111_111;
-        let byte2 = reader.read_u8()?;
-        let bit_depth_luma_minus8 = byte2 & 0b111;
-        let reserved_5_bits_1 = (byte2 >> 3) & 0b11_111;
-        let byte3 = reader.read_u8()?;
-        let bit_depth_chroma_minus8 = byte3 & 0b111;
-        let _reserved_5_bits_1 = (byte3 >> 3) & 0b11_111;
-        let num_of_sequence_parameter_ext = reader.read_u8()?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let (reserved_6_bits_1, chroma_format_idc) =
+            c.msb_fields::<1, _, _, H264CodecError, _>(f.chroma_format_byte, |b| {
+                let reserved = b.u8_bits(f.reserved_6_bits_1, 6)?;
+                let chroma = b.try_map_bits(f.chroma_format_idc, 2, |v| {
+                    ChromaFormatIdc::try_from(v as u8)
+                })?;
+                Ok((reserved, chroma))
+            })?;
+        let (reserved_5_bits_1, bit_depth_luma_minus8) = c
+            .msb_fields::<1, _, _, H264CodecError, _>(f.bit_depth_luma_byte, |b| {
+                let reserved = b.u8_bits(f.reserved_5_bits_1, 5)?;
+                let luma = b.u8_bits(f.bit_depth_luma_minus8, 3)?;
+                Ok((reserved, luma))
+            })?;
+        let (_reserved_5_bits_1, bit_depth_chroma_minus8) = c
+            .msb_fields::<1, _, _, H264CodecError, _>(f.bit_depth_chroma_byte, |b| {
+                let reserved = b.u8_bits(f._reserved_5_bits_1, 5)?;
+                let chroma = b.u8_bits(f.bit_depth_chroma_minus8, 3)?;
+                Ok((reserved, chroma))
+            })?;
+        let num_of_sequence_parameter_ext = c.u8(f.num_of_sequence_parameter_ext)?;
         let mut sequence_parameter_set_ext =
             Vec::with_capacity(num_of_sequence_parameter_ext as usize);
-        for _ in 0..num_of_sequence_parameter_ext {
-            let len = reader.read_u16_be()?;
-            let nalu_bytes = reader.read_bytes(len as usize)?;
-            let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
-            let sps_ext = SpsExt::try_from(&nalu)?;
-            sequence_parameter_set_ext.push(ParameterSetInAvcDecoderConfigurationRecord {
-                sequence_parameter_set_length: len,
-                parameter_set: sps_ext,
-            });
+        for idx in 0..num_of_sequence_parameter_ext {
+            let entry = c.scope_indexed(f.sequence_parameter_set_ext, u32::from(idx), |ec| {
+                let len = ec.u16_be(f.nalu_length)?;
+                let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
+                let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
+                let sps_ext = SpsExt::try_from(&nalu)?;
+                Ok::<_, H264CodecError>(ParameterSetInAvcDecoderConfigurationRecord {
+                    sequence_parameter_set_length: len,
+                    parameter_set: sps_ext,
+                })
+            })?;
+            sequence_parameter_set_ext.push(entry);
         }
         Ok(Self {
             reserved_6_bits_1,
@@ -52,42 +68,65 @@ impl WireDecode for SpsExtRelated {
     }
 }
 
-impl WireDecode for AvcDecoderConfigurationRecord {
+impl WireDecode for SpsExtRelated {
     type Error = H264CodecError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let configuration_version = reader.read_u8()?;
-        if configuration_version != 1 {
-            return Err(H264CodecError::UnknownAvcDecoderConfigurationVersion(
-                configuration_version,
-            ));
-        }
-        let avc_profile_indication = reader.read_u8()?;
-        let profile_compatibility = reader.read_u8()?;
-        let avc_level_indication = reader.read_u8()?;
-        let byte = reader.read_u8()?;
-        let length_size_minus_one = byte & 0b11;
-        if length_size_minus_one > 3 || length_size_minus_one == 2 {
-            return Err(H264CodecError::InvalidLengthSizeMinusOne(
-                length_size_minus_one,
-            ));
-        }
-        let reserved_6_bits_1 = (byte >> 2) & 0b111_111;
-        let byte2 = reader.read_u8()?;
-        let num_of_sequence_parameter_sets = byte2 & 0b11_111;
-        let reserved_3_bits_1 = (byte2 >> 5) & 0b111;
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireInspect for AvcDecoderConfigurationRecord {
+    type Error = H264CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let configuration_version = c.try_map_u8(f.configuration_version, |v| {
+            if v != 1 {
+                return Err(H264CodecError::UnknownAvcDecoderConfigurationVersion(v));
+            }
+            Ok(v)
+        })?;
+        let avc_profile_indication = c.u8(f.avc_profile_indication)?;
+        let profile_compatibility = c.u8(f.profile_compatibility)?;
+        let avc_level_indication = c.u8(f.avc_level_indication)?;
+
+        let (reserved_6_bits_1, length_size_minus_one) = c
+            .msb_fields::<1, _, _, H264CodecError, _>(f.nalu_length_size_byte, |b| {
+                let reserved = b.u8_bits(f.reserved_6_bits_1, 6)?;
+                let len_m1 = b.try_map_bits(f.length_size_minus_one, 2, |v| {
+                    let v = v as u8;
+                    if v > 3 || v == 2 {
+                        return Err(H264CodecError::InvalidLengthSizeMinusOne(v));
+                    }
+                    Ok(v)
+                })?;
+                Ok((reserved, len_m1))
+            })?;
+
+        let (reserved_3_bits_1, num_of_sequence_parameter_sets) = c
+            .msb_fields::<1, _, _, H264CodecError, _>(f.sps_count_byte, |b| {
+                let reserved = b.u8_bits(f.reserved_3_bits_1, 3)?;
+                let count = b.u8_bits(f.num_of_sequence_parameter_sets, 5)?;
+                Ok((reserved, count))
+            })?;
 
         let mut sequence_parameter_sets =
             Vec::with_capacity(num_of_sequence_parameter_sets as usize);
-        for _ in 0..num_of_sequence_parameter_sets {
-            let len = reader.read_u16_be()?;
-            let nalu_bytes = reader.read_bytes(len as usize)?;
-            let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
-            let sps = Sps::try_from(&nalu)?;
-            sequence_parameter_sets.push(ParameterSetInAvcDecoderConfigurationRecord {
-                sequence_parameter_set_length: len,
-                parameter_set: sps,
-            });
+        for idx in 0..num_of_sequence_parameter_sets {
+            let entry = c.scope_indexed(f.sequence_parameter_sets, u32::from(idx), |ec| {
+                let len = ec.u16_be(f.nalu_length)?;
+                let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
+                let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
+                let sps = Sps::try_from(&nalu)?;
+                Ok::<_, H264CodecError>(ParameterSetInAvcDecoderConfigurationRecord {
+                    sequence_parameter_set_length: len,
+                    parameter_set: sps,
+                })
+            })?;
+            sequence_parameter_sets.push(entry);
         }
 
         let chroma = sequence_parameter_sets
@@ -95,23 +134,26 @@ impl WireDecode for AvcDecoderConfigurationRecord {
             .and_then(|s| s.parameter_set.get_chroma_format_idc())
             .unwrap_or(ChromaFormatIdc::Chroma420);
 
-        let num_of_picture_parameter_sets = reader.read_u8()?;
+        let num_of_picture_parameter_sets = c.u8(f.num_of_picture_parameter_sets)?;
         let mut picture_parameter_sets = Vec::with_capacity(num_of_picture_parameter_sets as usize);
-        for _ in 0..num_of_picture_parameter_sets {
-            let len = reader.read_u16_be()?;
-            let nalu_bytes = reader.read_bytes(len as usize)?;
-            let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
-            let pps = Pps::try_from((chroma, &nalu))?;
-            picture_parameter_sets.push(ParameterSetInAvcDecoderConfigurationRecord {
-                sequence_parameter_set_length: len,
-                parameter_set: pps,
-            });
+        for idx in 0..num_of_picture_parameter_sets {
+            let entry = c.scope_indexed(f.picture_parameter_sets, u32::from(idx), |ec| {
+                let len = ec.u16_be(f.nalu_length)?;
+                let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
+                let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
+                let pps = Pps::try_from((chroma, &nalu))?;
+                Ok::<_, H264CodecError>(ParameterSetInAvcDecoderConfigurationRecord {
+                    sequence_parameter_set_length: len,
+                    parameter_set: pps,
+                })
+            })?;
+            picture_parameter_sets.push(entry);
         }
 
         // Note: real-world encoders (FFmpeg/OBS) sometimes omit the optional High-profile tail!
         let sps_ext_related =
-            if [100, 110, 122, 144].contains(&avc_profile_indication) && reader.remaining() >= 4 {
-                Some(SpsExtRelated::decode(reader)?)
+            if [100, 110, 122, 144].contains(&avc_profile_indication) && c.remaining() >= 4 {
+                Some(c.scope(f.sps_ext_related, SpsExtRelated::decode_wire)?)
             } else {
                 None
             };
@@ -130,5 +172,14 @@ impl WireDecode for AvcDecoderConfigurationRecord {
             picture_parameter_sets,
             sps_ext_related,
         })
+    }
+}
+
+impl WireDecode for AvcDecoderConfigurationRecord {
+    type Error = H264CodecError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }

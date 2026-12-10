@@ -9,7 +9,8 @@ use sdp_formats::{
 
 use super::rfc8830::Msid;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_ssrc")]
 pub struct Ssrc {
     pub id: u32,
     pub attribute: String,
@@ -86,25 +87,40 @@ impl SdpAttributeExtension for Ssrc {
     }
 }
 
-impl FromStr for Ssrc {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl wire_codec::TextInspect for Ssrc {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let s = cursor.remaining_str();
         let (id_str, rest) = s
             .trim()
             .split_once(' ')
             .ok_or_else(|| format!("invalid ssrc attribute: {}", s))?;
-        let id: u32 = id_str
-            .parse()
-            .map_err(|e| format!("invalid ssrc id: {}", e))?;
+        let id: u32 = cursor.parse_uint_str(f.id, id_str, |e| format!("invalid ssrc id: {}", e))?;
         let (attribute, value) = match rest.split_once(':') {
-            Some((a, v)) => (a.to_owned(), Some(v.to_owned())),
-            None => (rest.to_owned(), None),
+            Some((a, v)) => (
+                cursor.try_map_str(f.attribute, a, |x| Ok::<_, String>(x.to_owned()))?,
+                Some(cursor.try_map_str(f.value, v, |x| Ok::<_, String>(x.to_owned()))?),
+            ),
+            None => (
+                cursor.try_map_str(f.attribute, rest, |x| Ok::<_, String>(x.to_owned()))?,
+                None,
+            ),
         };
         Ok(Self {
             id,
             attribute,
             value,
         })
+    }
+}
+
+impl FromStr for Ssrc {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 
@@ -166,9 +182,11 @@ impl fmt::Display for SsrcGroupSemantics {
 }
 
 /// RFC 5576 §4.2 `a=ssrc-group:<semantics> <ssrc-id> ...` attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_ssrc_group")]
 pub struct SsrcGroup {
     pub semantics: SsrcGroupSemantics,
+    #[wire(rename = "ssrc")]
     pub ssrcs: Vec<u32>,
 }
 
@@ -228,26 +246,41 @@ impl SdpAttributeExtension for SsrcGroup {
     }
 }
 
-impl FromStr for SsrcGroup {
-    type Err = String;
+impl wire_codec::InspectLabel for SsrcGroupSemantics {}
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl wire_codec::TextInspect for SsrcGroup {
+    type Error = String;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
         let sem_raw = parts
             .next()
             .ok_or_else(|| format!("missing semantics in ssrc-group: {}", s))?;
-        let semantics: SsrcGroupSemantics = sem_raw.parse().expect("infallible");
+        let semantics: SsrcGroupSemantics = cursor.try_map_str(f.semantics, sem_raw, |x| {
+            Ok::<_, String>(x.parse().expect("infallible"))
+        })?;
         let mut ssrcs = Vec::new();
         for tok in parts {
-            let id: u32 = tok
-                .parse()
-                .map_err(|e| format!("invalid ssrc '{}' in ssrc-group: {}", tok, e))?;
+            let id: u32 = cursor.parse_uint_str(f.ssrcs, tok, |e| {
+                format!("invalid ssrc '{}' in ssrc-group: {}", tok, e)
+            })?;
             ssrcs.push(id);
         }
         if ssrcs.is_empty() {
             return Err(format!("ssrc-group missing ssrc ids: {}", s));
         }
         Ok(Self { semantics, ssrcs })
+    }
+}
+
+impl FromStr for SsrcGroup {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as wire_codec::TextInspect>::parse_text(s)
     }
 }
 

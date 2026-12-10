@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use amf_formats::AmfComplexObject;
 use tokio_util::either::Either;
+use wire_codec::WireSchema;
 
 use crate::chunk::errors::ChunkMessageError;
 
@@ -258,7 +259,7 @@ impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct ConnectCommandRequest {
     pub command_name: String, // "connect"
     pub transaction_id: u8,   // always 1
@@ -277,7 +278,7 @@ impl ConnectCommandRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct ConnectCommandResponse {
     // command_name: String, // "_result" or "_error"
     pub success: bool,
@@ -286,7 +287,7 @@ pub struct ConnectCommandResponse {
     pub information: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct CallCommandRequest {
     pub procedure_name: String,
     pub transaction_id: f64,
@@ -294,7 +295,7 @@ pub struct CallCommandRequest {
     pub optional_arguments: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct CallCommandResponse {
     pub command_name: String,
     pub transaction_id: f64,
@@ -302,7 +303,7 @@ pub struct CallCommandResponse {
     pub response: Option<HashMap<String, amf_formats::Value>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct CreateStreamCommandRequest {
     pub command_name: String, // "createStream"
     pub transaction_id: f64,
@@ -319,7 +320,7 @@ impl CreateStreamCommandRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct CreateStreamCommandResponse {
     // command_name: String, // "_result" or "_error"
     pub success: bool,
@@ -328,7 +329,7 @@ pub struct CreateStreamCommandResponse {
     pub stream_id: f64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct OnStatusCommand {
     pub command_name: String, // "onStatus"
     pub transaction_id: u8,   // 0
@@ -336,7 +337,7 @@ pub struct OnStatusCommand {
     pub info_object: HashMap<String, amf_formats::Value>, // at least: level, code, description
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct PlayCommand {
     _command_name: String, // "play"
     _transaction_id: u8,   // 0
@@ -360,7 +361,7 @@ impl PlayCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct Play2Command {
     _command_name: String, // "play2"
     _transaction_id: u8,   // 0
@@ -378,7 +379,7 @@ impl Play2Command {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct DeleteStreamCommand {
     _command_name: String, // "deleteStream"
     _transaction_id: u8,   // 0
@@ -396,7 +397,7 @@ impl DeleteStreamCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct ReceiveAudioCommand {
     _command_name: String, // "receiveAudio"
     _transaction_id: u8,   // 0
@@ -414,7 +415,7 @@ impl ReceiveAudioCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct ReceiveVideoCommand {
     _command_name: String, // "receiveVideo"
     _transaction_id: u8,   // 0
@@ -432,7 +433,7 @@ impl ReceiveVideoCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct PublishCommand {
     _command_name: String, // "publish"
     _transaction_id: u8,   // 0
@@ -452,7 +453,7 @@ impl PublishCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct SeekCommand {
     _command_name: String, // "seek"
     _transaction_id: u8,   // 0
@@ -470,7 +471,7 @@ impl SeekCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub struct PauseCommand {
     _command_name: String, // "pause"
     _transaction_id: u8,   // 0
@@ -490,7 +491,7 @@ impl PauseCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub enum RtmpC2SCommands {
     Connect(ConnectCommandRequest),
     Call(CallCommandRequest),
@@ -505,7 +506,7 @@ pub enum RtmpC2SCommands {
     Pause(PauseCommand),
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
 pub enum RtmpS2CCommands {
     Connect(ConnectCommandResponse),
     Call(CallCommandResponse),

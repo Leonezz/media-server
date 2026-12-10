@@ -1,5 +1,6 @@
 use flv_tag_body::FLVTagBodyWithFilter;
 use flv_tag_header::FLVTagHeader;
+use wire_codec::WireSchema;
 
 pub mod audio_tag_header;
 pub mod audio_tag_header_info;
@@ -14,7 +15,8 @@ pub mod video_tag_header;
 pub mod video_tag_header_info;
 pub mod writer;
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "flv_tag")]
 pub struct FLVTag {
     pub tag_header: FLVTagHeader,
     pub body_with_filter: FLVTagBodyWithFilter,

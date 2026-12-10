@@ -1,4 +1,5 @@
 use tokio_util::bytes::Bytes;
+use wire_codec::WireSchema;
 
 pub mod builder;
 pub mod framed;
@@ -15,7 +16,10 @@ pub(crate) const DOLLAR_SIGN: u8 = 0x24;
 /// :         Binary data (Length according to Length field)        :
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtsp_interleaved_packet")]
+#[wire_transient(dollar_sign, hex)]
+#[wire_transient(length, unit = "bytes")]
 pub struct RtspInterleavedPacket {
     pub channel_id: u8,
     pub payload: Bytes,

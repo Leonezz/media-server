@@ -3,11 +3,13 @@
 use std::{fmt, num::NonZeroU32, str::FromStr};
 
 use sdp_formats::attributes::fmtp::FormatParameters;
+use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::RtpError;
 
 /// Normative RFC 7741 §6.1 SDP `a=fmtp` parameters for `VP8/90000`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtp_vp8_fmtp")]
 pub struct RtpVp8Fmtp {
     /// Maximum frame rate in frames/second (`max-fr`, strictly `> 0`).
     pub max_fr: Option<NonZeroU32>,
@@ -40,12 +42,14 @@ fn parse_nonzero_u32(key: &str, raw: &str) -> Result<NonZeroU32, RtpError> {
     })
 }
 
-impl FromStr for RtpVp8Fmtp {
-    type Err = RtpError;
+impl TextInspect for RtpVp8Fmtp {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut out = Self::default();
-        for part in s.split(';') {
+        for part in cursor.remaining_str().split(';') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
@@ -56,12 +60,22 @@ impl FromStr for RtpVp8Fmtp {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("max-fr") {
-                out.max_fr = Some(parse_nonzero_u32(key, val)?);
+                out.max_fr =
+                    Some(cursor.try_map_str(f.max_fr, val, |s| parse_nonzero_u32(key, s))?);
             } else if key.eq_ignore_ascii_case("max-fs") {
-                out.max_fs = Some(parse_nonzero_u32(key, val)?);
+                out.max_fs =
+                    Some(cursor.try_map_str(f.max_fs, val, |s| parse_nonzero_u32(key, s))?);
             }
         }
         Ok(out)
+    }
+}
+
+impl FromStr for RtpVp8Fmtp {
+    type Err = RtpError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
     }
 }
 

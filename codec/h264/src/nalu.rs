@@ -1,11 +1,13 @@
 use std::fmt;
 
 use tokio_util::bytes::Bytes;
+use wire_codec::WireSchema;
 
 use crate::nalu_header::NaluHeader;
 
 /// H.264 NAL Unit with wire-native EBSP `body` (`0x00 0x00 0x03` preserved zero-copy).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "h264_nal_unit")]
 pub struct NalUnit {
     pub header: NaluHeader,
     /// Wire-ready EBSP payload bytes excluding the 1-byte NAL header.

@@ -35,7 +35,7 @@ pub const RTSP_METHODS: [&str; 12] = [
     method_names::RECORD,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
 pub enum RtspMethod {
     Describe,
     GetParameter,

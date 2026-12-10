@@ -1,20 +1,24 @@
 pub mod writer;
 
-use wire_codec::BitRead;
+use wire_codec::{BitCursor, BitRead, BitReadCursor, FieldSpec, WireSchema};
 
 use crate::errors::{H264CodecError, H264CodecResult};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct SeqScalingMatrix {
     pub(crate) seq_scaling_list_present_flag: [bool; 12], // u(1)
-    /// if seq_scaling_list_present_flag[i]
+    // if seq_scaling_list_present_flag[i]
+    #[wire(skip)]
     pub scaling_list_4x4: [ScalingListRaw<16>; 6], // TODO-
+    #[wire(skip)]
     pub scaling_list_8x8: [ScalingListRaw<64>; 6],
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(name = "scaling_list")]
 pub struct ScalingListRaw<const C: usize> {
     pub(crate) delta_scale: [Option<i64>; C], // for write only
+    #[wire(skip)]
     pub scale: [i64; C],
 }
 
@@ -28,8 +32,9 @@ impl<const C: usize> Default for ScalingListRaw<C> {
 }
 
 impl<const C: usize> ScalingListRaw<C> {
-    pub fn new<R: BitRead + ?Sized>(
-        reader: &mut R,
+    pub fn new_cursor<B: BitCursor>(
+        cursor: &mut B,
+        delta_field: FieldSpec,
         use_default_scaling_matrix_flag: &mut bool,
     ) -> H264CodecResult<Self> {
         let mut last_scale: i64 = 8;
@@ -38,7 +43,7 @@ impl<const C: usize> ScalingListRaw<C> {
         let mut delta_scale = [None; C];
         for (i, item) in scale.iter_mut().enumerate() {
             if next_scale != 0 {
-                let delta = reader.read_se()?;
+                let delta = cursor.se(delta_field)?;
                 delta_scale[i] = Some(delta);
                 next_scale = last_scale
                     .checked_add(delta)
@@ -57,5 +62,16 @@ impl<const C: usize> ScalingListRaw<C> {
             last_scale = *item;
         }
         Ok(Self { scale, delta_scale })
+    }
+
+    pub fn new<R: BitRead + ?Sized>(
+        reader: &mut R,
+        use_default_scaling_matrix_flag: &mut bool,
+    ) -> H264CodecResult<Self> {
+        Self::new_cursor(
+            &mut BitReadCursor::new(reader),
+            Self::F.delta_scale,
+            use_default_scaling_matrix_flag,
+        )
     }
 }

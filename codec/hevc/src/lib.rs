@@ -115,4 +115,114 @@ mod tests {
             1080
         );
     }
+
+    #[test]
+    fn test_hevc_sps_wire_inspect_ebsp_0x03_spans_and_invalid_field_pinning() {
+        use std::borrow::Cow;
+        use wire_codec::{
+            BitCoding, BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxValue, WireInspect,
+        };
+
+        let ptl = HevcProfileTierLevel::default();
+        let mut sps = HevcSps::minimal_main(
+            NonZeroU32::new(1920).unwrap(),
+            NonZeroU32::new(1088).unwrap(),
+            ptl,
+        );
+        sps.conformance_window = Some(HevcConformanceWindow {
+            left_offset: 0,
+            right_offset: 0,
+            top_offset: 0,
+            bottom_offset: 4,
+        });
+
+        let nalu_bytes = HevcNalUnit::from(&sps).encode_to_bytes().unwrap();
+        let report = HevcSps::inspect_bytes(nalu_bytes);
+        assert_eq!(report.parsed.as_ref().ok(), Some(&sps));
+
+        // Default PTL compatibility (0x6000_0000) & constraint flags (0xB000_0000_0000) contain
+        // consecutive 0x00 bytes that require ITU-T 0x03 emulation-prevention bytes on the wire!
+        assert!(
+            !report.tree.ebsp_escapes.is_empty(),
+            "expected 0x03 escape bytes in EBSP SPS NALU"
+        );
+
+        let nalu_type_node = report
+            .tree
+            .find_by_path("nalu_header.nal_unit_type")
+            .unwrap();
+        assert_eq!(nalu_type_node.span.start, BitPos::new(0, 1));
+        assert_eq!(nalu_type_node.span.end, BitPos::new(0, 7));
+        assert_eq!(nalu_type_node.meaning.as_deref(), Some("SPS_NUT"));
+
+        let cflags = report
+            .tree
+            .find_by_path("sps_rbsp.profile_tier_level.general_constraint_indicator_flags")
+            .unwrap();
+        assert_eq!(cflags.span.effective_bits, 48);
+        assert!(
+            cflags.span.wire_bits() > 48,
+            "48-bit constraint flags crossed 0x03 escapes so wire span ({}) must exceed 48",
+            cflags.span.wire_bits()
+        );
+
+        // Clicking a 0x03 byte in Hex hits EmulationPreventionByte enclosed by PTL/SPS!
+        let first_escape = report.tree.ebsp_escapes[0];
+        assert!(matches!(
+            report.tree.node_at_bit(BitPos::new(first_escape, 2)),
+            BitHit::EmulationPreventionByte { byte, enclosing_node: Some(_) } if byte == first_escape
+        ));
+
+        let cropped = report
+            .tree
+            .find_by_path("sps_rbsp.cropped_resolution")
+            .unwrap();
+        assert_eq!(cropped.span.effective_bits, 0);
+        assert_eq!(cropped.role(), wire_codec::FieldRole::Computed);
+        assert_eq!(cropped.value, SyntaxValue::Text(Cow::Borrowed("1920x1080")));
+
+        let cw_flag = report
+            .tree
+            .find_by_path("sps_rbsp.conformance_window_flag")
+            .unwrap();
+        assert_eq!(cw_flag.role(), wire_codec::FieldRole::Transient);
+        assert_eq!(HevcSps::SCHEMA.name(), "hevc_sps_nalu");
+
+        // Synthesize an invalid SPS where `sps_seq_parameter_set_id` = ue(20) (> 15 normative limit)
+        let mut bw = MsbBitWriter::new();
+        bw.write_bits(4, 0).unwrap(); // vps_id = 0
+        bw.write_bits(3, 0).unwrap(); // max_sub_layers_minus1 = 0
+        bw.write_bit(true); // nesting = 1
+        ptl.write_rbsp(&mut bw, Default::default()).unwrap();
+        bw.write_ue(20).unwrap(); // INVALID sps_id = 20 (> 15)!
+        bw.write_ue(1).unwrap();
+        bw.write_rbsp_trailing_bits();
+        let bad_nalu = HevcNalUnit::new(
+            HevcNaluHeader::new(HevcNaluType::SpsNut),
+            bw.into_ebsp_bytes(),
+        )
+        .encode_to_bytes()
+        .unwrap();
+
+        let bad_report = HevcSps::inspect_bytes(bad_nalu);
+        assert!(bad_report.parsed.is_err());
+        // Preceding PTL must still be completely intact!
+        assert_eq!(
+            bad_report
+                .tree
+                .find_by_path("sps_rbsp.profile_tier_level")
+                .unwrap()
+                .status,
+            NodeStatus::Ok
+        );
+        // Failing `sps_seq_parameter_set_id` must be recorded with raw value 20, Ue coding, and Invalid status!
+        let bad_sps_id = bad_report
+            .tree
+            .find_by_path("sps_rbsp.sps_seq_parameter_set_id")
+            .unwrap();
+        assert_eq!(bad_sps_id.status, NodeStatus::Invalid);
+        assert_eq!(bad_sps_id.coding, BitCoding::Ue);
+        assert_eq!(bad_sps_id.value, SyntaxValue::UInt(20));
+        assert_eq!(bad_report.tree.diagnostics[0].node_id, bad_sps_id.id);
+    }
 }

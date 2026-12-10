@@ -2,16 +2,29 @@ use serde::{Deserialize, Serialize};
 use tokio_util::bytes::{Buf, Bytes};
 pub use wire_codec::QUIC_VARINT_MAX;
 use wire_codec::{
-    ByteReader, ByteWriter, WireCodecError, WireDecode, WireEncode, WireFrame, quic_varint_len,
+    ByteCursor, ByteReader, ByteWriter, FieldSpec, StructSchema, WireCodecError, WireDecode,
+    WireEncode, WireFrame, WireInspect, WireSchema, quic_varint_len,
 };
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
 
 /// RFC 9000 §16 62-bit variable-length integer (`vi64` in MOQT specifications).
 #[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    WireSchema,
 )]
-pub struct QuicVarInt(pub u64);
+#[wire(name = "quic_varint")]
+pub struct QuicVarInt(#[wire(name = "value")] pub u64);
 
 impl QuicVarInt {
     pub const ZERO: Self = Self(0);
@@ -80,12 +93,22 @@ impl From<QuicVarInt> for u64 {
     }
 }
 
+impl WireInspect for QuicVarInt {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    #[inline]
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Ok(Self(cursor.quic_varint(Self::F.value)?))
+    }
+}
+
 impl WireDecode for QuicVarInt {
     type Error = MoqFormatError;
 
     #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        Ok(Self(reader.read_quic_varint()?))
+        Self::decode_wire(reader)
     }
 }
 
@@ -121,6 +144,46 @@ pub fn write_varint_u64(writer: &mut ByteWriter<'_>, val: u64) -> MoqFormatResul
     }
     writer.write_quic_varint(val)?;
     Ok(())
+}
+
+/// Read a 62-bit `vi64` from `cursor`, tagging EOF errors with `ctx`.
+#[inline]
+pub fn read_varint_u64_cursor<C: ByteCursor>(
+    cursor: &mut C,
+    field: FieldSpec,
+    ctx: &'static str,
+) -> MoqFormatResult<u64> {
+    cursor.quic_varint(field).map_err(|e| match e {
+        WireCodecError::UnexpectedEof { .. } => MoqFormatError::UnexpectedEof(ctx),
+        other => MoqFormatError::Wire(other),
+    })
+}
+
+/// Read a `vi64` length-prefixed [`Bytes`] from `cursor`.
+pub fn read_varint_bytes_cursor<C: ByteCursor>(
+    cursor: &mut C,
+    len_field: FieldSpec,
+    bytes_field: FieldSpec,
+    ctx: &'static str,
+) -> MoqFormatResult<Bytes> {
+    let len = read_varint_u64_cursor(cursor, len_field, ctx)? as usize;
+    cursor
+        .bytes(bytes_field, len)
+        .map_err(|_| MoqFormatError::UnexpectedEof(ctx))
+}
+
+/// Read a `vi64` length-prefixed UTF-8 string from `cursor`.
+pub fn read_varint_string_cursor<C: ByteCursor>(
+    cursor: &mut C,
+    len_field: FieldSpec,
+    bytes_field: FieldSpec,
+    field_name: &'static str,
+) -> MoqFormatResult<String> {
+    let raw = read_varint_bytes_cursor(cursor, len_field, bytes_field, field_name)?;
+    String::from_utf8(raw.to_vec()).map_err(|source| MoqFormatError::InvalidUtf8 {
+        field: field_name,
+        source,
+    })
 }
 
 /// Read a 62-bit `vi64` from `reader`, tagging EOF errors with `ctx`.

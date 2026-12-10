@@ -3,12 +3,13 @@
 use std::{fmt, str::FromStr};
 
 use tokio_util::bytes::BytesMut;
-use wire_codec::{ByteReader, ByteWriter};
+use wire_codec::{ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::{header::RtpHeader, packet::RtpTrivialPacket};
 
 /// Parsed RFC 4588 §8.1 `a=fmtp:<rtx-pt> apt=<associated-pt>[;rtx-time=<ms>]` parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtx_fmtp")]
 pub struct RtxFmtp {
     /// Associated primary media payload type (`apt`).
     pub apt: u8,
@@ -30,14 +31,16 @@ impl RtxFmtp {
     }
 }
 
-impl FromStr for RtxFmtp {
-    type Err = String;
+impl TextInspect for RtxFmtp {
+    type Error = String;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut apt: Option<u8> = None;
         let mut rtx_time: Option<u32> = None;
 
-        for token in s.split(';') {
+        for token in cursor.remaining_str().split(';') {
             let trimmed = token.trim();
             if trimmed.is_empty() {
                 continue;
@@ -48,20 +51,32 @@ impl FromStr for RtxFmtp {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("apt") {
-                apt = Some(
-                    val.parse::<u8>()
-                        .map_err(|e| format!("invalid rtx apt '{}': {}", val, e))?,
-                );
+                apt =
+                    Some(cursor.parse_uint_str(f.apt, val, |e| {
+                        format!("invalid rtx apt '{}': {}", val, e)
+                    })?);
             } else if key.eq_ignore_ascii_case("rtx-time") {
-                rtx_time = Some(
-                    val.parse::<u32>()
-                        .map_err(|e| format!("invalid rtx-time '{}': {}", val, e))?,
-                );
+                rtx_time = Some(cursor.parse_uint_str(f.rtx_time, val, |e| {
+                    format!("invalid rtx-time '{}': {}", val, e)
+                })?);
             }
         }
 
-        let apt = apt.ok_or_else(|| format!("missing mandatory apt= in rtx fmtp: {}", s))?;
+        let apt = apt.ok_or_else(|| {
+            format!(
+                "missing mandatory apt= in rtx fmtp: {}",
+                cursor.remaining_str()
+            )
+        })?;
         Ok(Self { apt, rtx_time })
+    }
+}
+
+impl FromStr for RtxFmtp {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
     }
 }
 

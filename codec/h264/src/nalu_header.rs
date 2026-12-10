@@ -1,12 +1,17 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{
     errors::H264CodecError,
     nalu_type::{H264_NALU_TYPE_U8_MASK, NALUType},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "h264_nalu_header")]
+#[wire_scope(bits)]
 pub struct NaluHeader {
     /// 1 bit (`forbidden_zero_bit`, must be 0)
     pub forbidden_zero_bit: bool,
@@ -44,12 +49,40 @@ impl TryFrom<u8> for NaluHeader {
     }
 }
 
+impl WireInspect for NaluHeader {
+    type Error = H264CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let mut raw = [0u8; 1];
+        let _ = c.peek_up_to(&mut raw);
+        c.msb_fields::<1, _, _, H264CodecError, _>(f.bits, |b| {
+            let forbidden_zero_bit = b.try_map_bit(f.forbidden_zero_bit, |bit| {
+                if bit {
+                    return Err(H264CodecError::ForbiddenZeroBitSet(raw[0]));
+                }
+                Ok(bit)
+            })?;
+            let nal_ref_idc = b.u8_bits(f.nal_ref_idc, 2)?;
+            let nal_unit_type = b.try_map_bits(f.nal_unit_type, 5, |v| {
+                NALUType::try_from((v as u8) & H264_NALU_TYPE_U8_MASK)
+            })?;
+            Ok(Self {
+                forbidden_zero_bit,
+                nal_ref_idc,
+                nal_unit_type,
+            })
+        })
+    }
+}
+
 impl WireDecode for NaluHeader {
     type Error = H264CodecError;
 
     #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        reader.read_u8()?.try_into()
+        Self::decode_wire(reader)
     }
 }
 
@@ -65,5 +98,18 @@ impl WireEncode for NaluHeader {
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_zero_bit_error_preserves_offending_byte() {
+        assert!(matches!(
+            NaluHeader::decode_from_slice(&[0xE7]),
+            Err(H264CodecError::ForbiddenZeroBitSet(0xE7))
+        ));
     }
 }

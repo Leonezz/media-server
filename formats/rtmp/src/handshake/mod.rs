@@ -1,24 +1,29 @@
 use core::time;
 
+use wire_codec::WireSchema;
+
 pub mod consts;
 pub mod digest;
 pub mod errors;
 pub mod reader;
 pub mod writer;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtmp_c0s0_packet")]
 pub struct C0S0Packet {
     pub version: Version,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtmp_c1s1_packet")]
 pub struct C1S1Packet {
     pub timestamp: time::Duration,
     pub zeros: u32,
     pub random_bytes: [u8; 1528],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtmp_c2s2_packet")]
 pub struct C2S2Packet {
     pub timestamp: time::Duration,
     pub timestamp2: time::Duration,

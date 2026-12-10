@@ -7,7 +7,10 @@ use tokio_util::{
     bytes::{Buf, BytesMut},
     codec::{Decoder, Encoder},
 };
-use wire_codec::{ByteReader, ByteWriter, FramedWireCodec, WireDecode, WireEncode, WireFrame};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, FramedWireCodec, StructSchema, WireDecode, WireEncode,
+    WireFrame, WireInspect, WireSchema,
+};
 
 use crate::{
     attributes::{
@@ -20,7 +23,8 @@ use crate::{
     methods::StunMethod,
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stun_message")]
 pub struct Message {
     header: MessageHeader,
     attributes: Vec<RawAttribute>,
@@ -200,17 +204,32 @@ impl Message {
     }
 }
 
+impl WireInspect for Message {
+    type Error = StunMessageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let header = c.scope(f.header, MessageHeader::decode_wire)?;
+        let attributes = c.sub_bytes(f.attributes, header.message_length as usize, |bc| {
+            let mut attrs = Vec::new();
+            let mut idx = 0u32;
+            while bc.has_remaining() {
+                attrs.push(bc.scope_indexed(f.attributes, idx, RawAttribute::decode_wire)?);
+                idx += 1;
+            }
+            Ok::<_, StunMessageError>(attrs)
+        })?;
+        Ok(Self { header, attributes })
+    }
+}
+
 impl WireDecode for Message {
     type Error = StunMessageError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let header = MessageHeader::decode(reader)?;
-        let mut body = reader.split_sub_reader(header.message_length as usize)?;
-        let mut attributes = Vec::new();
-        while body.has_remaining() {
-            attributes.push(RawAttribute::decode(&mut body)?);
-        }
-        Ok(Self { header, attributes })
+        Self::decode_wire(reader)
     }
 }
 

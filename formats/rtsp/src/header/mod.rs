@@ -258,6 +258,8 @@ impl FromStr for RtspHeader {
     }
 }
 
+impl wire_codec::InspectLabel for RtspHeader {}
+
 #[derive(Debug, Default, Clone)]
 pub struct RtspHeaders(Vec<(RtspHeader, String)>);
 

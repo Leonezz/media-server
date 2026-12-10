@@ -1,5 +1,7 @@
 pub mod reader;
 pub mod writer;
+
+use wire_codec::WireSchema;
 ///
 /// In encrypted FLV files, the AdditionalHeader object shall be present,
 /// and shall include the Encryption Header object.
@@ -92,7 +94,10 @@ pub struct FlashAccessV2Object {
     _meta_data: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "encryption_tag_header")]
+#[wire_scope(amf_filter_name)]
+#[wire_computed(filter_name)]
 pub struct EncryptionTagHeader {
     /// Number of filters applied to the packet. Shall be 1.
     num_filters: u8,
@@ -102,6 +107,7 @@ pub struct EncryptionTagHeader {
     /// ELSE
     ///   ‘SE’
     /// SE stands for Selective Encryption.
+    #[wire(skip)]
     pub filter_name: String,
     /// Length of FilterParams in bytes
     pub length: u32,
@@ -120,22 +126,26 @@ pub struct FilterParams {
     pub filter_params: Either<EncryptionFilterParams, SelectiveEncryptionFilterParams>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "encryption_filter_params")]
 pub struct EncryptionFilterParams {
     /// Contains 16 bytes of IV data for AES-CBC.
     /// "IV"
     iv: [u8; 16],
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "selective_encryption_filter_params")]
+#[wire_transient(encrypted_au)]
 pub struct SelectiveEncryptionFilterParams {
-    /// Selective Encryption indicator shows if the packet is encrypted.
-    /// 0 = packet is not encrypted
-    /// 1 = packet is encrypted.
-    /// "EncryptedAU"
+    // Selective Encryption indicator shows if the packet is encrypted.
+    // 0 = packet is not encrypted
+    // 1 = packet is encrypted.
+    // "EncryptedAU"
     // encrypted_au: bool,
-    /// F EncryptedAU == 1
-    /// Only present if the packet is encrypted.
+    // F EncryptedAU == 1
+    // Only present if the packet is encrypted.
     /// Contains 16 bytes of IV data for AES-CBC
+    #[wire(hex)]
     iv: Option<[u8; 16]>,
 }
