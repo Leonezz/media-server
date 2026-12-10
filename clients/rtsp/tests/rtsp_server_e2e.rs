@@ -1075,3 +1075,207 @@ async fn test_rtsps_tls13_push_and_pull_e2e() {
         })
     )));
 }
+
+#[tokio::test]
+async fn test_rtsp_single_track_tcp_fallback_preserves_earlier_udp_track() {
+    use tokio::net::UdpSocket;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rtsp_port = listener.local_addr().unwrap().port();
+    let srv_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srv_udp_port = srv_udp.local_addr().unwrap().port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut read_buf = vec![0u8; 8192];
+        let mut pending = Vec::new();
+        let mut track0_client_rtp_port: Option<u16> = None;
+        let mut track1_interleaved_ch: u8 = 2;
+
+        loop {
+            while pending.first().copied() == Some(b'$') {
+                while pending.len() < 4 {
+                    let n = tcp.read(&mut read_buf).await.unwrap();
+                    assert!(n > 0);
+                    pending.extend_from_slice(&read_buf[..n]);
+                }
+                let frame_len = u16::from_be_bytes([pending[2], pending[3]]) as usize;
+                while pending.len() < 4 + frame_len {
+                    let n = tcp.read(&mut read_buf).await.unwrap();
+                    assert!(n > 0);
+                    pending.extend_from_slice(&read_buf[..n]);
+                }
+                pending.drain(..4 + frame_len);
+            }
+            while !pending.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tcp.read(&mut read_buf).await.unwrap();
+                assert!(n > 0, "unexpected client EOF during RTSP negotiation");
+                pending.extend_from_slice(&read_buf[..n]);
+            }
+            if pending.first().copied() == Some(b'$') {
+                continue;
+            }
+            let head_end = pending.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let req_text = String::from_utf8(pending.drain(..head_end).collect()).unwrap();
+            let first_line = req_text.lines().next().unwrap();
+            let cseq = req_text
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .and_then(|(k, v)| k.trim().eq_ignore_ascii_case("CSeq").then(|| v.trim()))
+                })
+                .unwrap();
+
+            if first_line.starts_with("OPTIONS ") {
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n"
+                );
+                tcp.write_all(resp.as_bytes()).await.unwrap();
+            } else if first_line.starts_with("DESCRIBE ") {
+                let sdp = "\
+v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=mixed\r\n\
+t=0 0\r\n\
+a=control:*\r\n\
+m=video 0 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 packetization-mode=1\r\n\
+a=control:streamid=0\r\n\
+m=audio 0 RTP/AVP 111\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=control:streamid=1\r\n";
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+                    sdp.len()
+                );
+                tcp.write_all(resp.as_bytes()).await.unwrap();
+            } else if first_line.starts_with("SETUP ") && first_line.contains("streamid=0") {
+                let transport = req_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':').and_then(|(k, v)| {
+                            k.trim().eq_ignore_ascii_case("Transport").then(|| v.trim())
+                        })
+                    })
+                    .unwrap();
+                let cp = transport
+                    .split(';')
+                    .find_map(|part| part.strip_prefix("client_port="))
+                    .unwrap();
+                let rtp_p: u16 = cp.split('-').next().unwrap().parse().unwrap();
+                track0_client_rtp_port = Some(rtp_p);
+                let resp = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: SESS42\r\nTransport: RTP/AVP;unicast;client_port={rtp_p}-{};server_port={srv_udp_port}-{}\r\n\r\n",
+                    rtp_p + 1,
+                    srv_udp_port + 1
+                );
+                tcp.write_all(resp.as_bytes()).await.unwrap();
+            } else if first_line.starts_with("SETUP ") && first_line.contains("streamid=1") {
+                let transport = req_text
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':').and_then(|(k, v)| {
+                            k.trim().eq_ignore_ascii_case("Transport").then(|| v.trim())
+                        })
+                    })
+                    .unwrap();
+                if !transport.contains("interleaved=") {
+                    let resp =
+                        format!("RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n");
+                    tcp.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let il = transport
+                        .split(';')
+                        .find_map(|part| part.strip_prefix("interleaved="))
+                        .unwrap();
+                    track1_interleaved_ch = il.split('-').next().unwrap().parse().unwrap();
+                    let resp = format!(
+                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: SESS42\r\nTransport: RTP/AVP/TCP;unicast;interleaved={il}\r\n\r\n"
+                    );
+                    tcp.write_all(resp.as_bytes()).await.unwrap();
+                }
+            } else if first_line.starts_with("PLAY ") {
+                let resp = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: SESS42\r\n\r\n");
+                tcp.write_all(resp.as_bytes()).await.unwrap();
+
+                // Send H.264 IDR + P RTP over UDP to track 0 (TimestampGrouper flushes AU 1 on timestamp change)
+                let dst = SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    track0_client_rtp_port.unwrap(),
+                );
+                let mut h264_rtp_1 = vec![
+                    0x80, 0xE0, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44,
+                ];
+                h264_rtp_1.extend_from_slice(&[0x65, 0x88, 0x84, 0x00, 0x10]);
+                srv_udp.send_to(&h264_rtp_1, dst).await.unwrap();
+
+                let mut h264_rtp_2 = vec![
+                    0x80, 0xE0, 0x00, 0x02, 0x00, 0x00, 0x0B, 0xB8, 0x11, 0x22, 0x33, 0x44,
+                ];
+                h264_rtp_2.extend_from_slice(&[0x41, 0x9A, 0x24, 0x6C]);
+                srv_udp.send_to(&h264_rtp_2, dst).await.unwrap();
+
+                // Send Opus RTP over TCP interleaved on track 1
+                let mut opus_rtp = vec![
+                    0x80, 0xEF, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x55, 0x66, 0x77, 0x88,
+                ];
+                opus_rtp.extend_from_slice(b"opus-tcp");
+                let mut frame = Vec::with_capacity(4 + opus_rtp.len());
+                frame.push(b'$');
+                frame.push(track1_interleaved_ch);
+                frame.extend_from_slice(&(opus_rtp.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&opus_rtp);
+                tcp.write_all(&frame).await.unwrap();
+            } else if first_line.starts_with("TEARDOWN ") {
+                let resp = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: SESS42\r\n\r\n");
+                tcp.write_all(resp.as_bytes()).await.unwrap();
+                break;
+            }
+        }
+    });
+
+    let cfg = RtspClientConfig {
+        engine: RtspClientEngineConfig {
+            transport: RtspTransportPreference::UdpWithTcpFallback,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = RtspClient::new(cfg);
+    let url = format!("rtsp://127.0.0.1:{rtsp_port}/live/mixed");
+    let (mut sink, mut rx) = FuturesMpscMediaSink::channel(16);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+
+    let pull_task =
+        tokio::spawn(async move { client.pull(&url, &mut sink, Some(&mut ctrl_rx)).await });
+
+    let mut got_udp_video = false;
+    let mut got_tcp_audio = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && (!got_udp_video || !got_tcp_audio) {
+        if let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(2), rx.next()).await {
+            match item.frame {
+                MediaFrame::Video { .. } => got_udp_video = true,
+                MediaFrame::Audio { .. } => got_tcp_audio = true,
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        got_udp_video,
+        "track 0 UDP video must still arrive when track 1 falls back to TCP"
+    );
+    assert!(got_tcp_audio, "track 1 TCP interleaved audio must arrive");
+
+    ctrl_tx.send(ClientControl::Stop).await.unwrap();
+    let rep = tokio::time::timeout(Duration::from_secs(3), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(rep.udp_fell_back_to_tcp);
+    assert_eq!(rep.negotiated_transports.len(), 2);
+    server_task.await.unwrap();
+}

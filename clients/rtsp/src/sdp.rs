@@ -178,10 +178,23 @@ pub fn build_announce_presentation(
         let encoding_name = audio_get_rtp_encoding_name(codec_id).ok_or_else(|| {
             RtspClientError::Protocol(format!("missing RTP audio encoding name: {codec_id:?}"))
         })?;
-        let clock_rate = audio_get_rtp_clockrate(codec_id).ok_or_else(|| {
-            RtspClientError::Protocol(format!("missing RTP audio clockrate: {codec_id:?}"))
-        })?;
-        let encoding_params = (codec_id == AudioCodecCommon::OPUS).then_some(2);
+        let (clock_rate, encoding_params) = match audio_config {
+            AudioConfig::AAC(_) => {
+                let fmt = audio_config.audio_format().map_err(|e| {
+                    RtspClientError::Protocol(format!("invalid AAC audio config: {e}"))
+                })?;
+                (
+                    u64::from(fmt.sample_rate.as_hz()),
+                    Some(u64::from(fmt.channels.count())),
+                )
+            }
+            AudioConfig::Opus(_) => {
+                let rate = audio_get_rtp_clockrate(codec_id).ok_or_else(|| {
+                    RtspClientError::Protocol(format!("missing RTP audio clockrate: {codec_id:?}"))
+                })?;
+                (rate, Some(2))
+            }
+        };
         let control_rel = format!("streamid={next_stream_idx}");
         next_stream_idx += 1;
 
@@ -357,5 +370,27 @@ mod tests {
         let vp8_plan = build_announce_presentation(&base_url, &vp8_only).unwrap();
         assert_eq!(vp8_plan.tracks.len(), 1);
         assert_eq!(vp8_plan.tracks[0].rtpmap.encoding_name, "VP8");
+
+        // AAC 48kHz stereo ANNOUNCE SDP must advertise actual sample rate & channels (`mpeg4-generic/48000/2`)
+        let asc =
+            codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(&[
+                0x11, 0x90,
+            ])
+            .unwrap();
+        let aac_tracks = RtspPublishTracks::new(None, Some(AudioConfig::AAC(Box::new(asc))));
+        let aac_plan = build_announce_presentation(&base_url, &aac_tracks).unwrap();
+        assert_eq!(aac_plan.tracks.len(), 1);
+        let rtpmap = &aac_plan.tracks[0].rtpmap;
+        assert_eq!(rtpmap.encoding_name, "mpeg4-generic");
+        assert_eq!(rtpmap.clock_rate, 48_000);
+        assert_eq!(rtpmap.encoding_params, Some(2));
+        let egress = rtp_adapter::engine::RtpEgressTrackEngine::from_sdp(
+            0x1234_5678,
+            rtpmap,
+            aac_plan.tracks[0].fmtp.as_ref(),
+            1200,
+        )
+        .unwrap();
+        assert_eq!(egress.clock_rate(), 48_000);
     }
 }

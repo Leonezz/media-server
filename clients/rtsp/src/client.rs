@@ -672,9 +672,9 @@ async fn drain_engine_events<S: MediaSink, T: WireTap>(
                     tap,
                 )?;
             }
-            RtspClientEvent::UdpFallbackToTcp { .. } => {
+            RtspClientEvent::UdpFallbackToTcp { track_index } => {
                 *udp_fell_back_to_tcp = true;
-                udp_sockets.clear();
+                udp_sockets.retain(|s| s.track_index != track_index);
             }
             RtspClientEvent::TrackSetupCompleted {
                 track_index,
