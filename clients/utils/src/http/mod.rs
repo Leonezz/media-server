@@ -93,16 +93,21 @@ impl HttpEndpoint {
                 )));
             }
         };
-        let host = url
-            .host_str()
-            .ok_or_else(|| ClientUtilsError::InvalidUrl("URL missing host".into()))?
-            .to_owned();
+        let (host, host_for_header) = match url.host() {
+            Some(url::Host::Domain(d)) if !d.is_empty() => (d.to_owned(), d.to_owned()),
+            Some(url::Host::Ipv4(ip4)) => {
+                let s = ip4.to_string();
+                (s.clone(), s)
+            }
+            Some(url::Host::Ipv6(ip6)) => (ip6.to_string(), format!("[{ip6}]")),
+            _ => return Err(ClientUtilsError::InvalidUrl("URL missing host".into())),
+        };
         let default_port = if is_tls { 443 } else { 80 };
         let port = url.port().unwrap_or(default_port);
         let host_header = if port == default_port {
-            host.clone()
+            host_for_header
         } else {
-            format!("{host}:{port}")
+            format!("{host_for_header}:{port}")
         };
         let mut path_and_query = if url.path().is_empty() {
             "/".to_owned()
@@ -395,14 +400,17 @@ impl<B: HttpClientBackend> HttpClient<B> {
         mut body: Bytes,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<(Url, HttpResponseHead, B::Connection<T>)> {
+        let initial_origin = HttpEndpoint::from_url(initial_url)?;
         let mut current_url = initial_url.clone();
         let mut redirects = 0usize;
         let mut auth_retried = false;
         let mut reactive_auth_header: Option<String> = None;
+        let mut reactive_basic_header: Option<String> = None;
         let mut cached_conn: Option<(HttpEndpoint, B::Connection<T>)> = None;
 
         loop {
             let endpoint = HttpEndpoint::from_url(&current_url)?;
+            let same_as_initial_origin = endpoint.same_origin(&initial_origin);
             let mut conn = match cached_conn.take() {
                 Some((prev_ep, existing)) if prev_ep.same_origin(&endpoint) => existing,
                 _ => {
@@ -420,22 +428,28 @@ impl<B: HttpClientBackend> HttpClient<B> {
                 .with_header("Host", endpoint.host_header.clone())
                 .with_header("User-Agent", self.config.user_agent.clone());
             for (k, v) in &extra_headers {
+                if !same_as_initial_origin && is_sensitive_auth_header(k) {
+                    continue;
+                }
                 req.set_header(k, v.clone());
             }
-            if let Some(ref auth_val) = reactive_auth_header {
-                req.set_header("Authorization", auth_val.clone());
-            } else if let Some(ref auth) = self.config.auth
-                && let Some(pre) = auth.preemptive_header()
-                && !req.has_header("Authorization")
-            {
-                req.set_header("Authorization", pre);
+            if same_as_initial_origin {
+                if let Some(ref auth_val) = reactive_auth_header {
+                    req.set_header("Authorization", auth_val.clone());
+                } else if let Some(ref auth) = self.config.auth
+                    && let Some(pre) = auth.preemptive_header()
+                    && !req.has_header("Authorization")
+                {
+                    req.set_header("Authorization", pre);
+                }
             }
             req = req.with_body(body.clone());
 
             let head = conn.send_request(req).await?;
 
-            // Reactive 401 WWW-Authenticate Basic / Digest retry
+            // Reactive 401 WWW-Authenticate Basic / Digest retry (same origin as initial request only)
             if head.status == 401
+                && same_as_initial_origin
                 && !auth_retried
                 && let Some(ref auth) = self.config.auth
                 && let Some((user, pass)) = auth.credentials()
@@ -444,14 +458,18 @@ impl<B: HttpClientBackend> HttpClient<B> {
             {
                 let _ = conn.collect_body(64 * 1024).await;
                 auth_retried = true;
-                reactive_auth_header = Some(challenge.respond(
+                let resp_val = challenge.respond(
                     method.as_str(),
                     &endpoint.path_and_query,
                     user,
                     pass,
                     1,
                     None,
-                ));
+                );
+                if matches!(challenge, WwwAuthenticateChallenge::Basic { .. }) {
+                    reactive_basic_header = Some(resp_val.clone());
+                }
+                reactive_auth_header = Some(resp_val);
                 let conn_close = head
                     .header("Connection")
                     .is_some_and(|v| v.eq_ignore_ascii_case("close"));
@@ -470,6 +488,7 @@ impl<B: HttpClientBackend> HttpClient<B> {
                     ));
                 }
                 let next_url = current_url.join(loc)?;
+                let next_ep = HttpEndpoint::from_url(&next_url)?;
                 let _ = conn.collect_body(64 * 1024).await;
                 // RFC 9110 §15.4: 301/302/303 convert POST to GET with empty body; 307/308 preserve method & body.
                 if head.status == 303
@@ -486,13 +505,25 @@ impl<B: HttpClientBackend> HttpClient<B> {
                 }
                 current_url = next_url;
                 redirects += 1;
-                reactive_auth_header = None;
+                auth_retried = false;
+                if next_ep.same_origin(&initial_origin) {
+                    reactive_auth_header = reactive_basic_header.clone();
+                } else {
+                    reactive_auth_header = None;
+                    reactive_basic_header = None;
+                }
                 continue;
             }
 
             return Ok((current_url, head, conn));
         }
     }
+}
+
+fn is_sensitive_auth_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
 }
 
 #[cfg(test)]
@@ -767,5 +798,377 @@ mod tests {
     #[tokio::test]
     async fn test_hyper_https_tls13_roundtrip_and_tap() {
         run_tls_backend_suite::<hyper_backend::HyperHttpBackend>().await;
+    }
+
+    #[test]
+    fn test_ipv6_endpoint_strips_brackets_for_dial_and_tls_keeps_host_header() {
+        let ep_http = HttpEndpoint::from_url(&Url::parse("http://[::1]:8080/live").unwrap())
+            .expect("valid IPv6 HTTP URL");
+        assert_eq!(ep_http.host, "::1");
+        assert_eq!(ep_http.port, 8080);
+        assert_eq!(ep_http.host_header, "[::1]:8080");
+        assert_eq!(ep_http.path_and_query, "/live");
+
+        let ep_https = HttpEndpoint::from_url(&Url::parse("https://[::1]/live?a=1").unwrap())
+            .expect("valid IPv6 HTTPS URL");
+        assert_eq!(ep_https.host, "::1");
+        assert_eq!(ep_https.port, 443);
+        assert_eq!(ep_https.host_header, "[::1]");
+        assert_eq!(ep_https.path_and_query, "/live?a=1");
+        assert!(rustls::pki_types::ServerName::try_from(ep_https.host).is_ok());
+    }
+
+    #[derive(Debug)]
+    struct MockScriptedBackend;
+
+    #[derive(Debug, Clone)]
+    struct ScriptedExchange {
+        expected_host: String,
+        expected_tls: bool,
+        expected_target: String,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    }
+
+    struct MockScriptedConnection {
+        endpoint: HttpEndpoint,
+        pending_body: Bytes,
+    }
+
+    type ScriptQueue = Mutex<std::collections::VecDeque<ScriptedExchange>>;
+    type CapturedRequests = Mutex<Vec<(HttpEndpoint, HttpRequest)>>;
+
+    static MOCK_SCRIPT: std::sync::OnceLock<ScriptQueue> = std::sync::OnceLock::new();
+    static MOCK_CAPTURED: std::sync::OnceLock<CapturedRequests> = std::sync::OnceLock::new();
+    static MOCK_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    fn mock_queues() -> (&'static ScriptQueue, &'static CapturedRequests) {
+        let s = MOCK_SCRIPT.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
+        let c = MOCK_CAPTURED.get_or_init(|| Mutex::new(Vec::new()));
+        (s, c)
+    }
+
+    impl HttpClientBackend for MockScriptedBackend {
+        type Connection<T: WireTap> = MockScriptedConnection;
+
+        async fn connect<T: WireTap>(
+            endpoint: &HttpEndpoint,
+            _tls_cfg: &ClientTlsConfig,
+            _connect_timeout: Duration,
+            _tap: Arc<Mutex<T>>,
+        ) -> ClientUtilsResult<Self::Connection<T>> {
+            Ok(MockScriptedConnection {
+                endpoint: endpoint.clone(),
+                pending_body: Bytes::new(),
+            })
+        }
+    }
+
+    impl HttpClientConnection for MockScriptedConnection {
+        async fn send_request(&mut self, req: HttpRequest) -> ClientUtilsResult<HttpResponseHead> {
+            let (global_s, global_c) = mock_queues();
+            let step = global_s
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected request without scripted response");
+            assert_eq!(self.endpoint.host, step.expected_host);
+            assert_eq!(self.endpoint.is_tls, step.expected_tls);
+            assert_eq!(req.target, step.expected_target);
+            global_c.lock().unwrap().push((self.endpoint.clone(), req));
+            self.pending_body = step.body;
+            Ok(HttpResponseHead {
+                version: "HTTP/1.1".to_owned(),
+                status: step.status,
+                reason: String::new(),
+                headers: step.headers,
+            })
+        }
+
+        async fn next_body_chunk(&mut self) -> ClientUtilsResult<Option<Bytes>> {
+            if self.pending_body.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(std::mem::take(&mut self.pending_body)))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cross_origin_and_https_downgrade_redirect_strips_auth_headers() {
+        let _guard = MOCK_TEST_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let (s, c) = mock_queues();
+        let tap = Arc::new(Mutex::new(crate::tap::NoopTap));
+
+        // 1. Cross-origin redirect: https://origin.example/a -> 307 http://other.example/b -> 401 -> must NOT attach token or retry
+        {
+            s.lock().unwrap().clear();
+            c.lock().unwrap().clear();
+            let mut q = s.lock().unwrap();
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: true,
+                expected_target: "/a".into(),
+                status: 307,
+                headers: vec![
+                    ("Location".into(), "http://other.example/b".into()),
+                    ("Connection".into(), "close".into()),
+                ],
+                body: Bytes::new(),
+            });
+            q.push_back(ScriptedExchange {
+                expected_host: "other.example".into(),
+                expected_tls: false,
+                expected_target: "/b".into(),
+                status: 401,
+                headers: vec![("WWW-Authenticate".into(), "Basic realm=\"x\"".into())],
+                body: Bytes::new(),
+            });
+        }
+
+        let client = HttpClient::<MockScriptedBackend>::new(HttpClientConfig {
+            auth: Some(ClientAuth::Bearer {
+                token: "super-secret".into(),
+            }),
+            ..Default::default()
+        });
+        let (_u, head, _conn) = client
+            .execute_with_tap(
+                &Url::parse("https://origin.example/a").unwrap(),
+                HttpMethod::Get,
+                vec![
+                    ("Cookie".into(), "sid=secret".into()),
+                    ("X-Trace".into(), "keep-me".into()),
+                ],
+                Bytes::new(),
+                tap.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status, 401);
+
+        let cap = c.lock().unwrap().clone();
+        assert_eq!(cap.len(), 2);
+        assert!(
+            cap[0]
+                .1
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("Authorization") && v == "Bearer super-secret")
+        );
+        assert!(
+            cap[0]
+                .1
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Cookie"))
+        );
+        assert!(
+            !cap[1]
+                .1
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization")),
+            "cross-origin target must not receive Authorization: {:?}",
+            cap[1].1.headers
+        );
+        assert!(
+            !cap[1]
+                .1
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Cookie")),
+            "cross-origin target must not receive Cookie"
+        );
+        assert!(
+            cap[1]
+                .1
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("X-Trace") && v == "keep-me")
+        );
+
+        // 2. HTTPS -> HTTP downgrade to same host must also strip auth headers & refuse reactive retry
+        {
+            s.lock().unwrap().clear();
+            c.lock().unwrap().clear();
+            let mut q = s.lock().unwrap();
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: true,
+                expected_target: "/a".into(),
+                status: 307,
+                headers: vec![
+                    ("Location".into(), "http://origin.example/b".into()),
+                    ("Connection".into(), "close".into()),
+                ],
+                body: Bytes::new(),
+            });
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/b".into(),
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::from_static(b"ok"),
+            });
+        }
+        let (_u, head2, _conn2) = client
+            .execute_with_tap(
+                &Url::parse("https://origin.example/a").unwrap(),
+                HttpMethod::Get,
+                vec![("Authorization".into(), "Bearer extra-tok".into())],
+                Bytes::new(),
+                tap,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head2.status, 200);
+        let cap2 = c.lock().unwrap().clone();
+        assert_eq!(cap2.len(), 2);
+        assert!(
+            !cap2[1]
+                .1
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization")),
+            "downgraded http://origin.example must not receive Authorization"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_same_origin_redirect_after_401_reauthenticates() {
+        let _guard = MOCK_TEST_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let (s, c) = mock_queues();
+        let tap = Arc::new(Mutex::new(crate::tap::NoopTap));
+        let client = HttpClient::<MockScriptedBackend>::new(HttpClientConfig {
+            auth: Some(ClientAuth::UsernamePassword {
+                username: "alice".into(),
+                password: "secret".into(),
+            }),
+            ..Default::default()
+        });
+
+        // Case A: /start -> 401 Basic -> retry -> 307 /actual -> 200 (keeps Basic auth header) OR 401 -> 200
+        {
+            s.lock().unwrap().clear();
+            c.lock().unwrap().clear();
+            let mut q = s.lock().unwrap();
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/start".into(),
+                status: 401,
+                headers: vec![("WWW-Authenticate".into(), "Basic realm=\"r\"".into())],
+                body: Bytes::new(),
+            });
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/start".into(),
+                status: 307,
+                headers: vec![("Location".into(), "/actual".into())],
+                body: Bytes::new(),
+            });
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/actual".into(),
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::from_static(b"done"),
+            });
+        }
+        let (_u, head_basic, _conn) = client
+            .execute_with_tap(
+                &Url::parse("http://origin.example/start").unwrap(),
+                HttpMethod::Get,
+                Vec::new(),
+                Bytes::new(),
+                tap.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_basic.status, 200);
+        let cap_basic = c.lock().unwrap().clone();
+        assert!(
+            cap_basic[2]
+                .1
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("Authorization") && v.starts_with("Basic "))
+        );
+
+        // Case B: /start -> 401 Digest -> retry -> 307 /actual -> 401 Digest -> must re-authenticate with uri="/actual" -> 200
+        {
+            s.lock().unwrap().clear();
+            c.lock().unwrap().clear();
+            let mut q = s.lock().unwrap();
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/start".into(),
+                status: 401,
+                headers: vec![(
+                    "WWW-Authenticate".into(),
+                    "Digest realm=\"r\", nonce=\"n1\", algorithm=SHA-256, qop=\"auth\"".into(),
+                )],
+                body: Bytes::new(),
+            });
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/start".into(),
+                status: 307,
+                headers: vec![("Location".into(), "/actual".into())],
+                body: Bytes::new(),
+            });
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/actual".into(),
+                status: 401,
+                headers: vec![(
+                    "WWW-Authenticate".into(),
+                    "Digest realm=\"r\", nonce=\"n2\", algorithm=SHA-256, qop=\"auth\"".into(),
+                )],
+                body: Bytes::new(),
+            });
+            q.push_back(ScriptedExchange {
+                expected_host: "origin.example".into(),
+                expected_tls: false,
+                expected_target: "/actual".into(),
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::from_static(b"done-digest"),
+            });
+        }
+        let (_u, head_digest, _conn2) = client
+            .execute_with_tap(
+                &Url::parse("http://origin.example/start").unwrap(),
+                HttpMethod::Get,
+                Vec::new(),
+                Bytes::new(),
+                tap,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_digest.status, 200);
+        let cap_digest = c.lock().unwrap().clone();
+        assert_eq!(cap_digest.len(), 4);
+        assert!(
+            cap_digest[3].1.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("Authorization") && v.contains("uri=\"/actual\"")
+            }),
+            "Digest retry on /actual must compute response for uri=\"/actual\": {:?}",
+            cap_digest[3].1.headers
+        );
     }
 }
