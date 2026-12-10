@@ -614,7 +614,9 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         };
 
         consider(self.ice.next_timeout());
-        consider(self.dtls.next_timeout());
+        if self.selected_pair.is_some() {
+            consider(self.dtls.next_timeout());
+        }
         if let Some(ref vi) = self.video_ingest {
             consider(vi.poll_timeout());
         }
@@ -1164,10 +1166,21 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let is_rtcp = is_rtcp_packet(raw);
         let plaintext = {
             let srtp = self.srtp.as_mut().expect("checked srtp.is_some()");
-            if is_rtcp {
-                srtp.inbound.unprotect_rtcp(raw)?
+            let res = if is_rtcp {
+                srtp.inbound.unprotect_rtcp(raw)
             } else {
-                srtp.inbound.unprotect_rtp(raw)?
+                srtp.inbound.unprotect_rtp(raw)
+            };
+            match res {
+                Ok(pt) => pt,
+                Err(e) => {
+                    tracing::debug!(
+                        %src_addr,
+                        is_rtcp,
+                        "dropping invalid or replayed SRTP/SRTCP packet: {e}"
+                    );
+                    return Ok(());
+                }
             }
         };
 
@@ -1187,7 +1200,17 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             );
         }
 
-        let out = self.mux_engine.on_incoming_packet(&plaintext, now)?;
+        let out = match self.mux_engine.on_incoming_packet(&plaintext, now) {
+            Ok(out) => out,
+            Err(e) => {
+                tracing::debug!(
+                    %src_addr,
+                    is_rtcp,
+                    "dropping malformed decrypted RTP/RTCP packet: {e}"
+                );
+                return Ok(());
+            }
+        };
         match out {
             MuxedPacketOutput::Rtp(rtp_pkt) => {
                 let is_rtx = self
@@ -2094,5 +2117,187 @@ mod tests {
                 .expect("FrameLineage for recovered VP8 keyframe");
             assert_eq!(lineage, (3, 0, true));
         }
+    }
+
+    #[test]
+    fn replayed_or_invalid_srtp_packet_is_dropped_without_closing_session_and_dtls_timer_waits_for_ice()
+     {
+        let t0 = Instant::now();
+        let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
+        let cli_addr: SocketAddr = "127.0.0.1:51002".parse().unwrap();
+        let srv_addr: SocketAddr = "127.0.0.1:8082".parse().unwrap();
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+
+        let cli_cert = WebRtcCertificate::generate().unwrap();
+        let srv_cert = WebRtcCertificate::generate().unwrap();
+
+        let mut cli_ice = IceAgent::new(
+            t0,
+            IceAgentConfig {
+                mode: IceMode::Full,
+                initial_role: IceRole::Controlling,
+                ..Default::default()
+            },
+        );
+        cli_ice.add_local_host_candidates(&ips, cli_addr.port(), None);
+        let cli_cands = build_client_local_candidates(&ips, Some(cli_addr.port()), false);
+        let mut cli_neg = build_whep_client_offer(WhepClientOfferParams {
+            local_ufrag: cli_ice.local_ufrag(),
+            local_pwd: cli_ice.local_pwd(),
+            cert_fingerprint: &cli_cert.sha256_fingerprint,
+            local_candidates: &cli_cands,
+            want_video: true,
+            want_audio: false,
+            preferred_video_codec: Some(RtpVideoCodec::Vp8),
+            enable_trickle: false,
+        })
+        .unwrap();
+
+        let mut srv_ice = IceAgent::new(t0, IceAgentConfig::default());
+        srv_ice.add_local_host_candidates(&ips, srv_addr.port(), None);
+        let srv_neg = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhepPlay,
+            offer_sdp: &cli_neg.local_sdp,
+            local_ufrag: srv_ice.local_ufrag(),
+            local_pwd: srv_ice.local_pwd(),
+            cert_fingerprint: &srv_cert.sha256_fingerprint,
+            candidate_ips: &ips,
+            udp_port: srv_addr.port(),
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: false,
+            whep_msid: WhepMsidConfig {
+                preferred_video_codec: Some(VideoCodecCommon::VP8),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        srv_ice.set_remote_credentials(srv_neg.remote_ufrag.clone(), srv_neg.remote_pwd.clone());
+        apply_client_offer_answer(&mut cli_neg, &srv_neg.answer_sdp).unwrap();
+
+        let mut cli_engine = WebRtcClientEngine::new(
+            t0,
+            anchor,
+            cli_ice,
+            cli_cert,
+            cli_neg,
+            1200,
+            client_utils::tap::NoopTap,
+        )
+        .unwrap();
+
+        // 1. Verify DTLS timer does NOT busy-spin while waiting for ICE (`selected_pair.is_none()`)
+        let t1 = t0 + Duration::from_millis(1);
+        cli_engine.handle_timeout(t1).unwrap();
+        if let Some(next_dl) = cli_engine.poll_timeout() {
+            assert!(
+                next_dl > t1,
+                "poll_timeout must not return an already-expired initial DTLS deadline {t0:?} at {t1:?}: got {next_dl:?}"
+            );
+        }
+
+        // Complete ICE + DTLS handshake
+        let hub = ObservabilityHub::noop();
+        let srv_obs = WebRtcSessionObs::register(
+            &hub,
+            "srv-whep-replay".into(),
+            "live/vp8".into(),
+            IceMode::Lite,
+            IceRole::Controlled,
+            srv_ice.local_ufrag().to_owned(),
+            &srv_neg,
+            &ips,
+            srv_addr.port(),
+        );
+        let mut srv_engine = WebRtcPeerEngine::new(
+            "srv-whep-replay".into(),
+            anchor,
+            srv_ice,
+            srv_cert.dtls_cert,
+            srv_neg,
+            (Vec::new(), None),
+            srv_obs,
+        )
+        .unwrap();
+        srv_engine.start(t0).unwrap();
+
+        let mut now = t0;
+        for _ in 0..20 {
+            now += Duration::from_millis(2);
+            while let Some(tx) = cli_engine.pop_transmit() {
+                srv_engine
+                    .handle_packet(now, TransportId::UdpV4, cli_addr, &tx.bytes)
+                    .unwrap();
+            }
+            while let Some(tx) = srv_engine.pop_transmit() {
+                cli_engine
+                    .handle_packet(now, TransportId::UdpV4, srv_addr, &tx.bytes)
+                    .unwrap();
+            }
+            if cli_engine.is_srtp_ready() && srv_engine.is_srtp_ready() {
+                break;
+            }
+        }
+        assert!(cli_engine.is_srtp_ready() && srv_engine.is_srtp_ready());
+
+        // 2. Send a VP8 keyframe packet, replay the EXACT same SRTP packet + corrupt bytes, then send a fresh keyframe!
+        let mut raw_vp8 = vec![0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];
+        raw_vp8.resize(200, 0x42);
+        let make_kf = |ts_ms: u64| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from(raw_vp8.clone()),
+            },
+        };
+        now += Duration::from_millis(10);
+        srv_engine.push_egress_frame(now, make_kf(100)).unwrap();
+        let pkt1 = loop {
+            if let Some(tx) = srv_engine.pop_transmit()
+                && tx.is_media
+            {
+                break tx.bytes;
+            }
+        };
+
+        // First delivery succeeds
+        cli_engine
+            .handle_packet(now, TransportId::UdpV4, srv_addr, &pkt1)
+            .unwrap();
+        // Duplicate delivery hits SRTP replay protection -> must NOT error or close session!
+        cli_engine
+            .handle_packet(now, TransportId::UdpV4, srv_addr, &pkt1)
+            .unwrap();
+        // Forged/corrupted SRTP packet -> must NOT error or close session!
+        let mut bad_pkt = pkt1.to_vec();
+        *bad_pkt.last_mut().unwrap() ^= 0xFF;
+        cli_engine
+            .handle_packet(now, TransportId::UdpV4, srv_addr, &bad_pkt)
+            .unwrap();
+        assert!(!cli_engine.is_closed());
+
+        // Fresh subsequent packet still decrypts & emits MediaFrame!
+        now += Duration::from_millis(33);
+        srv_engine.push_egress_frame(now, make_kf(133)).unwrap();
+        while let Some(tx) = srv_engine.pop_transmit() {
+            if tx.is_media {
+                cli_engine
+                    .handle_packet(now, TransportId::UdpV4, srv_addr, &tx.bytes)
+                    .unwrap();
+            }
+        }
+        let mut video_count = 0usize;
+        while let Some(ev) = cli_engine.pop_event() {
+            if let WebRtcClientEvent::MediaFrame(sf) = ev
+                && matches!(sf.frame, MediaFrame::Video { .. })
+            {
+                video_count += 1;
+            }
+        }
+        assert_eq!(video_count, 2);
     }
 }

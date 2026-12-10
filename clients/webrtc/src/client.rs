@@ -350,8 +350,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             &mut connected_tcp_remotes,
             &mut next_tcp_conn_id,
             &tcp_tx_ev,
+            false,
         )
         .await?;
+        let mut tcp_fallback_at = self.arm_tcp_fallback_deadline(&engine, &connected_tcp_remotes);
 
         let mut pending_trickle = Vec::new();
         drain_transmits(&mut engine, udp_sockets.as_ref(), &tcp_senders).await;
@@ -370,7 +372,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let mut prev_buf_v4 = vec![0u8; 65536];
 
         while !engine.is_closed() {
-            let deadline = engine.poll_timeout();
+            if engine.ice().selected_pair().is_some() {
+                tcp_fallback_at = None;
+            }
+            let deadline = merge_deadlines(engine.poll_timeout(), tcp_fallback_at);
 
             tokio::select! {
                 biased;
@@ -391,6 +396,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                             let resp_body = self.exchange_ice_restart_http(&mut resource, req_body).await?;
                             if !resp_body.trim().is_empty() {
                                 engine.apply_ice_restart_response(Instant::now(), &resp_body)?;
+                                tcp_fallback_at =
+                                    self.arm_tcp_fallback_deadline(&engine, &connected_tcp_remotes);
                             }
                         }
                         Some(WebRtcControl::RebindUdpAndRestart) => {
@@ -405,6 +412,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                                 let resp_body = self.exchange_ice_restart_http(&mut resource, req_body).await?;
                                 if !resp_body.trim().is_empty() {
                                     engine.apply_ice_restart_response(Instant::now(), &resp_body)?;
+                                    tcp_fallback_at =
+                                        self.arm_tcp_fallback_deadline(&engine, &connected_tcp_remotes);
                                 }
                             }
                         }
@@ -435,6 +444,22 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 () = sleep_until_opt(deadline) => {
                     engine.handle_timeout(Instant::now())?;
                 }
+            }
+
+            if let Some(fb) = tcp_fallback_at
+                && Instant::now() >= fb
+                && engine.ice().selected_pair().is_none()
+            {
+                tcp_fallback_at = None;
+                self.maybe_connect_tcp_candidates(
+                    &mut engine,
+                    &mut tcp_senders,
+                    &mut connected_tcp_remotes,
+                    &mut next_tcp_conn_id,
+                    &tcp_tx_ev,
+                    true,
+                )
+                .await?;
             }
 
             drain_transmits(&mut engine, udp_sockets.as_ref(), &tcp_senders).await;
@@ -557,8 +582,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             &mut connected_tcp_remotes,
             &mut next_tcp_conn_id,
             &tcp_tx_ev,
+            false,
         )
         .await?;
+        let mut tcp_fallback_at = self.arm_tcp_fallback_deadline(&engine, &connected_tcp_remotes);
 
         let mut pending_trickle = Vec::new();
         drain_transmits(&mut engine, udp_sockets.as_ref(), &tcp_senders).await;
@@ -590,7 +617,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 break;
             }
 
-            let deadline = engine.poll_timeout();
+            if engine.ice().selected_pair().is_some() {
+                tcp_fallback_at = None;
+            }
+            let deadline = merge_deadlines(engine.poll_timeout(), tcp_fallback_at);
             let srtp_ready = engine.is_srtp_ready();
 
             tokio::select! {
@@ -607,6 +637,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                             let resp_body = self.exchange_ice_restart_http(&mut resource, req_body).await?;
                             if !resp_body.trim().is_empty() {
                                 engine.apply_ice_restart_response(Instant::now(), &resp_body)?;
+                                tcp_fallback_at =
+                                    self.arm_tcp_fallback_deadline(&engine, &connected_tcp_remotes);
                             }
                         }
                         Some(WebRtcControl::RebindUdpAndRestart) => {
@@ -621,6 +653,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                                 let resp_body = self.exchange_ice_restart_http(&mut resource, req_body).await?;
                                 if !resp_body.trim().is_empty() {
                                     engine.apply_ice_restart_response(Instant::now(), &resp_body)?;
+                                    tcp_fallback_at =
+                                        self.arm_tcp_fallback_deadline(&engine, &connected_tcp_remotes);
                                 }
                             }
                         }
@@ -661,6 +695,22 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 () = sleep_until_opt(deadline) => {
                     engine.handle_timeout(Instant::now())?;
                 }
+            }
+
+            if let Some(fb) = tcp_fallback_at
+                && Instant::now() >= fb
+                && engine.ice().selected_pair().is_none()
+            {
+                tcp_fallback_at = None;
+                self.maybe_connect_tcp_candidates(
+                    &mut engine,
+                    &mut tcp_senders,
+                    &mut connected_tcp_remotes,
+                    &mut next_tcp_conn_id,
+                    &tcp_tx_ev,
+                    true,
+                )
+                .await?;
             }
 
             drain_transmits(&mut engine, udp_sockets.as_ref(), &tcp_senders).await;
@@ -775,6 +825,23 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         }
     }
 
+    fn arm_tcp_fallback_deadline(
+        &self,
+        engine: &WebRtcClientEngine<Arc<Mutex<T>>>,
+        connected_tcp_remotes: &HashSet<SocketAddr>,
+    ) -> Option<Instant> {
+        if self.config.transport_policy == IceTransportPolicy::UdpAndTcp {
+            let remote_addrs = engine.remote_tcp_passive_addrs();
+            if remote_addrs
+                .iter()
+                .any(|addr| !connected_tcp_remotes.contains(addr))
+            {
+                return Some(Instant::now() + Duration::from_millis(300));
+            }
+        }
+        None
+    }
+
     async fn maybe_connect_tcp_candidates(
         &self,
         engine: &mut WebRtcClientEngine<Arc<Mutex<T>>>,
@@ -782,16 +849,19 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         connected_remotes: &mut HashSet<SocketAddr>,
         next_conn_id: &mut u64,
         tcp_tx_ev: &mpsc::Sender<TcpInboundEvent>,
+        force_tcp: bool,
     ) -> WebRtcClientResult<()> {
         let should_connect_tcp = match self.config.transport_policy {
             IceTransportPolicy::TcpOnly => true,
             IceTransportPolicy::UdpAndTcp => {
-                // Connect active TCP immediately if server offered only TCP candidates (no UDP).
-                !engine
-                    .negotiated()
-                    .remote_candidates
-                    .iter()
-                    .any(Candidate::is_udp)
+                // Connect active TCP immediately if server offered only TCP candidates (no UDP),
+                // or on fallback once UDP connectivity checks fail to produce a selected pair.
+                force_tcp
+                    || !engine
+                        .negotiated()
+                        .remote_candidates
+                        .iter()
+                        .any(Candidate::is_udp)
             }
             IceTransportPolicy::UdpOnly | IceTransportPolicy::RelayOnly => false,
         };
@@ -799,16 +869,18 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             return Ok(());
         }
 
+        let dial_timeout = if force_tcp {
+            self.config.http.connect_timeout.min(Duration::from_secs(2))
+        } else {
+            self.config.http.connect_timeout
+        };
         let remote_addrs = engine.remote_tcp_passive_addrs();
         for remote_addr in remote_addrs {
             if connected_remotes.contains(&remote_addr) {
                 continue;
             }
-            if let Ok(Ok(stream)) = time::timeout(
-                self.config.http.connect_timeout,
-                TcpStream::connect(remote_addr),
-            )
-            .await
+            if let Ok(Ok(stream)) =
+                time::timeout(dial_timeout, TcpStream::connect(remote_addr)).await
             {
                 let _ = stream.set_nodelay(true);
                 let Ok(local_addr) = stream.local_addr() else {
@@ -1417,6 +1489,13 @@ async fn recv_frame_when_ready(
         rx.recv().await
     } else {
         pending().await
+    }
+}
+
+fn merge_deadlines(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
     }
 }
 
