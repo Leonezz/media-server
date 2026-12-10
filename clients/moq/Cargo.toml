@@ -20,6 +20,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 client-utils = { workspace = true, default-features = false }
+codec-common = { workspace = true }
 moq-adapter = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }
@@ -29,7 +30,6 @@ wire-codec = { workspace = true }
 [dev-dependencies]
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }
-codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 codec-hevc = { workspace = true }
 codec-vp8 = { workspace = true }

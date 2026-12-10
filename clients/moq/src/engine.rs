@@ -15,10 +15,12 @@ use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
         NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSequencer, TapSignalingEvent,
-        TapTransportKind, WireTap,
+        TapTransportKind, TapUnitId, WireTap,
     },
 };
+use codec_common::video::VideoCodecCommon;
 use moq_adapter::{
+    codec_bridge::{decode_audio_config_from_track, decode_video_config_from_track},
     egress::{MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject},
     ingest::MoqIngestEngine,
 };
@@ -47,7 +49,7 @@ use quinn_proto::{
     Transmit,
 };
 use smallvec::smallvec;
-use stream_center::gop::MediaFrame;
+use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::ByteWriter;
 
@@ -150,6 +152,22 @@ struct PeerTrackSubscription {
     group_order: GroupOrder,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VideoTrackConfigKey {
+    track_name: String,
+    codec: Option<String>,
+    init_data: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioTrackConfigKey {
+    codec: Option<String>,
+    init_data: Option<String>,
+    samplerate: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MoqClientEngineParams {
     pub local_addr: SocketAddr,
@@ -203,6 +221,8 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     catalog_received: bool,
     selected_video_track_override: Option<String>,
     subscribed_media_tracks: HashMap<String, (RequestId, bool)>,
+    last_emitted_video_cfg_key: Option<VideoTrackConfigKey>,
+    last_emitted_audio_cfg_keys: HashMap<String, AudioTrackConfigKey>,
     active_fetch_req_id: Option<RequestId>,
     pending_fetch_objects: VecDeque<FetchedMoqObject>,
     collected_fetch_objects: Vec<FetchedMoqObject>,
@@ -276,6 +296,8 @@ impl<T: WireTap> MoqClientEngine<T> {
             catalog_received: false,
             selected_video_track_override: None,
             subscribed_media_tracks: HashMap::new(),
+            last_emitted_video_cfg_key: None,
+            last_emitted_audio_cfg_keys: HashMap::new(),
             active_fetch_req_id: None,
             pending_fetch_objects: VecDeque::new(),
             collected_fetch_objects: Vec::new(),
@@ -460,6 +482,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
         }
         self.reconcile_catalog_subscriptions();
+        self.emit_selected_catalog_configs(now, None, false);
         self.drive(now);
     }
 
@@ -848,24 +871,35 @@ impl<T: WireTap> MoqClientEngine<T> {
             Ok(frames) => {
                 if is_catalog {
                     self.catalog_received = true;
-                }
+                    let replayed_media = frames.into_iter().filter(|f| {
+                        matches!(f, MediaFrame::Video { .. } | MediaFrame::Audio { .. })
+                    });
 
-                if matches!(self.mode, MoqSessionMode::PullFetch { .. }) {
+                    if matches!(self.mode, MoqSessionMode::PullFetch { .. }) {
+                        self.emit_selected_catalog_configs(now, unit_id, true);
+                        for frame in replayed_media {
+                            let seq = self.emit_sequenced_frame_item(now, frame, unit_id);
+                            self.collected_fetch_frames.push(seq);
+                        }
+                        self.drain_buffered_fetch_objects(now);
+                        self.try_finalize_standalone_fetch(now);
+                    } else {
+                        self.reconcile_catalog_subscriptions();
+                        self.emit_selected_catalog_configs(now, unit_id, false);
+                        for frame in replayed_media {
+                            let seq = self.emit_sequenced_frame_item(now, frame, unit_id);
+                            self.pending_events.push(MoqClientEngineEvent::Frame(seq));
+                        }
+                    }
+                } else if matches!(self.mode, MoqSessionMode::PullFetch { .. }) {
                     for frame in frames {
                         let seq = self.emit_sequenced_frame_item(now, frame, unit_id);
                         self.collected_fetch_frames.push(seq);
-                    }
-                    if is_catalog {
-                        self.drain_buffered_fetch_objects(now);
-                        self.try_finalize_standalone_fetch(now);
                     }
                 } else {
                     for frame in frames {
                         let seq = self.emit_sequenced_frame_item(now, frame, unit_id);
                         self.pending_events.push(MoqClientEngineEvent::Frame(seq));
-                    }
-                    if is_catalog {
-                        self.reconcile_catalog_subscriptions();
                     }
                 }
             }
@@ -1023,6 +1057,114 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         self.pending_events
             .push(MoqClientEngineEvent::FetchCompleted(batch));
+    }
+
+    fn emit_selected_catalog_configs(
+        &mut self,
+        now: Instant,
+        unit_id: Option<TapUnitId>,
+        into_fetch_buf: bool,
+    ) {
+        let Some(cat) = self.ingest.catalog().cloned() else {
+            return;
+        };
+
+        let selected_names: HashSet<String> = match &self.mode {
+            MoqSessionMode::PullFetch { track_name, .. } => HashSet::from([track_name.clone()]),
+            MoqSessionMode::PullSubscribe { .. } => {
+                self.subscribed_media_tracks.keys().cloned().collect()
+            }
+            MoqSessionMode::Push { .. } => return,
+        };
+        if selected_names.is_empty() {
+            return;
+        }
+
+        let mut meta = StreamMetadata::default();
+        let mut has_meta = false;
+        let mut cfg_frames = Vec::new();
+
+        for track in &cat.tracks {
+            if !selected_names.contains(&track.name) {
+                continue;
+            }
+            let role = classify_msf_track_role(track);
+            let codec_str = track.codec.as_ref().map(ToString::to_string);
+            match role {
+                MsfTrackRole::Video => {
+                    let key = VideoTrackConfigKey {
+                        track_name: track.name.clone(),
+                        codec: codec_str,
+                        init_data: track.init_data.clone(),
+                        width: track.width,
+                        height: track.height,
+                    };
+                    if self.last_emitted_video_cfg_key.as_ref() != Some(&key)
+                        && let Ok(Some(vcfg)) = decode_video_config_from_track(track)
+                    {
+                        self.last_emitted_video_cfg_key = Some(key);
+                        meta.video_codec = Some(VideoCodecCommon::from(&vcfg));
+                        meta.width = track.width;
+                        meta.height = track.height;
+                        meta.frame_rate = track.framerate;
+                        meta.video_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
+                        has_meta = true;
+                        cfg_frames.push(MediaFrame::VideoConfig {
+                            timestamp_nano: 0,
+                            config: Box::new(vcfg),
+                            layer_id: None,
+                        });
+                    }
+                }
+                MsfTrackRole::Audio => {
+                    let key = AudioTrackConfigKey {
+                        codec: codec_str,
+                        init_data: track.init_data.clone(),
+                        samplerate: track.samplerate,
+                    };
+                    if self.last_emitted_audio_cfg_keys.get(&track.name) != Some(&key)
+                        && let Ok(Some((afmt, acfg))) = decode_audio_config_from_track(track)
+                    {
+                        self.last_emitted_audio_cfg_keys
+                            .insert(track.name.clone(), key);
+                        meta.audio_codec = Some((&acfg).into());
+                        meta.audio_sample_rate = Some(afmt.sample_rate.as_hz());
+                        meta.audio_sample_size = Some(afmt.sample_format.bit_depth());
+                        meta.audio_channels = Some(afmt.channels.count());
+                        meta.audio_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
+                        has_meta = true;
+                        cfg_frames.push(MediaFrame::AudioConfig {
+                            timestamp_nano: 0,
+                            audio_format: afmt,
+                            config: Box::new(acfg),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if cfg_frames.is_empty() {
+            return;
+        }
+        if has_meta {
+            cfg_frames.insert(
+                0,
+                MediaFrame::Metadata {
+                    timestamp_nano: 0,
+                    metadata: Box::new(meta),
+                },
+            );
+        }
+
+        for frame in cfg_frames {
+            let seq = self.emit_sequenced_frame_item(now, frame, unit_id);
+            if into_fetch_buf {
+                self.collected_fetch_frames.push(seq);
+            } else {
+                self.pending_events.push(MoqClientEngineEvent::Frame(seq));
+            }
+        }
     }
 
     fn reconcile_catalog_subscriptions(&mut self) {
@@ -1798,5 +1940,283 @@ mod tests {
                     .any(|(_, e)| matches!(e, TapEvent::Qos(TapQosEvent::FrameLineage { .. })))
             );
         }
+    }
+
+    #[test]
+    fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
+        use codec_h264::{
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+            nalu::NalUnit,
+            pps::Pps,
+            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+        };
+        use moq_formats::msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument, MsfPackaging};
+        use wire_codec::{WireDecode as _, WireEncode as _};
+
+        // Baseline 320x192 H.264 SPS & PPS
+        let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+            0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+        ]))
+        .unwrap();
+        let pps = NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20]))
+            .unwrap();
+        let parsed_sps = Sps::try_from(&sps).unwrap();
+        let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+        let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+        let avcc_bytes = avcc.encode_to_bytes().unwrap();
+
+        let catalog = MsfCatalog {
+            version: MSF_CATALOG_VERSION,
+            generated_at: None,
+            is_complete: Some(true),
+            tracks: vec![
+                MsfTrack {
+                    namespace: None,
+                    name: "video_low".to_owned(),
+                    packaging: MsfPackaging::Loc,
+                    role: Some(MsfTrackRole::Video),
+                    is_live: true,
+                    stream_mapping: None,
+                    codec: Some(WebCodecsCodec::Avc1 {
+                        profile_idc: 0x42,
+                        constraint_flags: 0xC0,
+                        level_idc: 0x1E,
+                    }),
+                    width: Some(320),
+                    height: Some(192),
+                    framerate: Some(30.0),
+                    bitrate: Some(400_000),
+                    timescale: Some(1_000_000),
+                    samplerate: None,
+                    channel_config: None,
+                    init_data: None,
+                    render_group: Some(1),
+                    alt_group: None,
+                    depends: Vec::new(),
+                }
+                .with_init_data_bytes(&avcc_bytes),
+                MsfTrack {
+                    namespace: None,
+                    name: "video_high".to_owned(),
+                    packaging: MsfPackaging::Loc,
+                    role: Some(MsfTrackRole::Video),
+                    is_live: true,
+                    stream_mapping: None,
+                    codec: Some("vp09.00.31.08".parse().unwrap()),
+                    width: Some(1280),
+                    height: Some(720),
+                    framerate: Some(60.0),
+                    bitrate: Some(2_500_000),
+                    timescale: Some(1_000_000),
+                    samplerate: None,
+                    channel_config: None,
+                    init_data: None,
+                    render_group: Some(1),
+                    alt_group: None,
+                    depends: Vec::new(),
+                },
+            ],
+        };
+        let cat_json = Bytes::from(MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap());
+
+        let srv_cfg_raw = MoqServerConfig::default();
+        let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).unwrap();
+        let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
+        let quic_client_cfg = build_quic_client_config(
+            &[ALPN_MOQT.to_vec()],
+            MoqCertVerification::PinnedSha256Hex(pinned_hashes),
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+
+        let mut srv_ep = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(quic_server_cfg)),
+            true,
+            None,
+        );
+        let mut srv_conn_slot: Option<(ConnectionHandle, QuicMoqConnectionDriver)> = None;
+
+        let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51010);
+        let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
+        let ns = TrackNamespace::from_yams_stream("live", "multirate");
+        let now = Instant::now();
+
+        let mut cli = MoqClientEngine::connect(
+            now,
+            quic_client_cfg,
+            MoqClientEngineParams {
+                local_addr: cli_addr,
+                remote_addr: srv_addr,
+                server_name: "localhost".to_owned(),
+                authority: "localhost:4443".to_owned(),
+                path_and_query: "/moq/live/multirate".to_owned(),
+                namespace: ns,
+                mode: MoqSessionMode::PullSubscribe {
+                    want_video: true,
+                    want_audio: false,
+                    filter: SubscriptionFilter::LatestObject,
+                    group_order: GroupOrder::Ascending,
+                },
+                auth: None,
+                moqt_cfg: MoqtEngineConfig::default(),
+            },
+            NoopTap,
+        )
+        .unwrap();
+
+        // AVCC length-prefixed IDR NALU WITHOUT inline LocProperty::VideoConfig
+        let idr_nal = [0x65u8, 0x88, 0x84, 0x00, 0x10];
+        let mut avcc_idr = Vec::with_capacity(4 + idr_nal.len());
+        avcc_idr.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
+        avcc_idr.extend_from_slice(&idr_nal);
+
+        let cat_obj = PackagedMoqObject {
+            track: MoqStandardTrackKind::Catalog,
+            group_id: GroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: PublisherPriority(0),
+            properties: Vec::new(),
+            payload: cat_json,
+            is_keyframe: true,
+        };
+        let low_idr_obj = PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: PublisherPriority(96),
+            properties: vec![
+                LocProperty::Timestamp(0),
+                LocProperty::VideoFrameMarking(moq_formats::loc::VideoFrameMarking::keyframe()),
+            ],
+            payload: Bytes::from(avcc_idr),
+            is_keyframe: true,
+        };
+
+        let mut tx_buf = Vec::with_capacity(65536);
+        let mut srv_resp_buf = Vec::with_capacity(4096);
+        let mut initial_frames = Vec::new();
+        let mut pump = |cli: &mut MoqClientEngine<NoopTap>,
+                        srv_conn_slot: &mut Option<(ConnectionHandle, QuicMoqConnectionDriver)>,
+                        out_frames: &mut Vec<MediaFrame>| {
+            for _ in 0..25 {
+                let mut progressed = false;
+                while let Some((_, size)) = cli.poll_transmit(now, &mut tx_buf) {
+                    progressed = true;
+                    let pkt = BytesMut::from(&tx_buf[..size]);
+                    srv_resp_buf.clear();
+                    match srv_ep.handle(
+                        now,
+                        cli_addr,
+                        Some(srv_addr.ip()),
+                        None,
+                        pkt,
+                        &mut srv_resp_buf,
+                    ) {
+                        Some(DatagramEvent::NewConnection(incoming)) => {
+                            let (ch, conn) = srv_ep
+                                .accept(incoming, now, &mut srv_resp_buf, None)
+                                .unwrap();
+                            *srv_conn_slot = Some((
+                                ch,
+                                QuicMoqConnectionDriver::new(
+                                    conn,
+                                    "/moq",
+                                    MoqtEngineConfig::default(),
+                                ),
+                            ));
+                        }
+                        Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                            if let Some((_, drv)) = srv_conn_slot {
+                                drv.handle_connection_event(cev);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((srv_ch, srv_drv)) = srv_conn_slot {
+                    let poll = srv_drv.drive(now);
+                    for ep_ev in poll.endpoint_events {
+                        if let Some(rev) = srv_ep.handle_event(*srv_ch, ep_ev) {
+                            srv_drv.handle_connection_event(rev);
+                        }
+                    }
+                    for ev in poll.moqt_events {
+                        if let MoqtSessionEvent::SubscribeRequested { request, .. } = ev
+                            && let Some(moqt) = srv_drv.moqt_mut()
+                        {
+                            let alias = moqt.accept_subscribe(
+                                request.request_id,
+                                &request.track,
+                                PublisherPriority(0),
+                            );
+                            if request.track.name == FullTrackName::CATALOG_TRACK_NAME {
+                                moqt.send_subgroup_object(alias, &cat_obj, GroupOrder::Ascending);
+                            } else if request.track.name == "video_low" {
+                                moqt.send_subgroup_object(
+                                    alias,
+                                    &low_idr_obj,
+                                    GroupOrder::Ascending,
+                                );
+                            }
+                        }
+                    }
+                    let _ = srv_drv.drive(now);
+                    while let Some(tx) = srv_drv.poll_transmit(now, 1, &mut tx_buf) {
+                        progressed = true;
+                        cli.handle_datagram(now, srv_addr, BytesMut::from(&tx_buf[..tx.size]));
+                    }
+                }
+                for ev in cli.poll_events() {
+                    if let MoqClientEngineEvent::Frame(sf) = ev {
+                        out_frames.push(sf.frame);
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        };
+
+        pump(&mut cli, &mut srv_conn_slot, &mut initial_frames);
+
+        // Must emit ONLY `video_low`'s H264 config (NEVER `video_high`'s VP9 config!)
+        let vcfgs: Vec<&VideoConfig> = initial_frames
+            .iter()
+            .filter_map(|f| match f {
+                MediaFrame::VideoConfig { config, .. } => Some(config.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            vcfgs.len(),
+            1,
+            "expected exactly 1 VideoConfig for selected rendition"
+        );
+        assert!(matches!(vcfgs[0], VideoConfig::H264(_)));
+        assert!(!initial_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::VideoConfig { config, .. } if matches!(config.as_ref(), VideoConfig::Vp9(_))
+        )));
+        assert!(initial_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::Video { frame_info, .. } if frame_info.codec_id == VideoCodecCommon::AVC
+        )));
+
+        // Switching to `video_high` must cancel `video_low`, subscribe `video_high`, and immediately emit VP9 config!
+        let mut switch_frames = Vec::new();
+        cli.select_video_track(now, "video_high");
+        for ev in cli.poll_events() {
+            if let MoqClientEngineEvent::Frame(sf) = ev {
+                switch_frames.push(sf.frame);
+            }
+        }
+        assert!(switch_frames.iter().any(|f| matches!(
+            f,
+            MediaFrame::VideoConfig { config, .. }
+                if matches!(config.as_ref(), VideoConfig::Vp9(c) if c.width == Some(1280) && c.height == Some(720))
+        )));
     }
 }
