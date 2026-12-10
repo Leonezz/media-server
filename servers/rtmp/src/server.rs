@@ -42,6 +42,13 @@ impl RtmpServer {
         tracing::info!("rtmp server is running: {:?}", self.config);
         let listener =
             tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
+        self.serve_with_listener(listener).await
+    }
+
+    pub async fn serve_with_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+    ) -> RtmpServerResult<()> {
         loop {
             let (tcp_stream, addr) = listener.accept().await?;
             let peer_addr = tcp_stream.peer_addr().ok().or(Some(addr));

@@ -15,7 +15,7 @@ use tokio_util::codec::Framed;
 use utils::net::protocol::Protocol;
 
 use crate::{
-    engine::{StunDatagramAction, StunDiscardReason, StunIntegrityParams, StunServerEngine},
+    engine::{StunDatagramAction, StunDiscardReason, StunServerEngine},
     errors::STUNSessionResult,
     obs::StunServerObs,
 };
@@ -157,7 +157,7 @@ pub(crate) async fn process_stun_packet(
 
     match auth.authenticate_stun(&auth_req).await {
         Ok(secret) => {
-            let integrity = StunIntegrityParams::from_secret(req_username, secret);
+            let integrity = crate::engine::integrity_from_secret(req_username, secret);
             engine.handle_binding_with_integrity(raw, peer_addr, &integrity)
         }
         Err(decision) => {

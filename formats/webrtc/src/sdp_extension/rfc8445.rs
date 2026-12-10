@@ -16,7 +16,8 @@ use sdp_formats::{
 pub const TYPE_PREF_UDP_HOST: u32 = 126;
 pub const TYPE_PREF_PRFLX: u32 = 110;
 pub const TYPE_PREF_SRFLX: u32 = 100;
-/// RFC 6544 §4.1 TCP passive host candidate type preference (lower than UDP so UDP is preferred).
+/// RFC 6544 §4.1 TCP active/passive host candidate type preferences (lower than UDP so UDP is preferred).
+pub const TYPE_PREF_TCP_ACTIVE_HOST: u32 = 95;
 pub const TYPE_PREF_TCP_PASSIVE_HOST: u32 = 90;
 pub const TYPE_PREF_RELAY: u32 = 0;
 
@@ -642,6 +643,24 @@ impl Candidate {
             rel_addr: None,
             rel_port: None,
             tcp_type: Some(CandidateTcpType::Passive),
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Construct an RFC 6544 §4.5 active TCP host candidate (`tcptype active`, discard port `9` or local port).
+    pub fn tcp_active_host(index: usize, ip: IpAddr, port: u16) -> Self {
+        let local_pref = compute_local_preference(ip, index);
+        Self {
+            foundation: compute_foundation(&CandidateType::Host, ip, &CandidateTransport::Tcp),
+            component: CandidateComponent::Rtp,
+            transport: CandidateTransport::Tcp,
+            priority: compute_candidate_priority(TYPE_PREF_TCP_ACTIVE_HOST, local_pref, 1),
+            connection_address: CandidateAddress::Ip(ip),
+            port,
+            candidate_type: CandidateType::Host,
+            rel_addr: None,
+            rel_port: None,
+            tcp_type: Some(CandidateTcpType::Active),
             extensions: Vec::new(),
         }
     }

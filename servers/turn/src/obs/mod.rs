@@ -1,15 +1,13 @@
-//! TURN Server Allocation (`KIND = "turn_allocation"`) and TURN Client (`KIND = "turn_client"`)
-//! runtime introspection, structured events, and low-cardinality Prometheus metrics.
+//! TURN Server Allocation (`KIND = "turn_allocation"`) runtime introspection, structured events,
+//! and low-cardinality Prometheus metrics.
 
 mod models;
 mod node;
 mod probe;
 
-pub use models::{
-    TurnAllocationSnapshot, TurnChannelBindingSnapshot, TurnClientSnapshot, TurnSubTablesSnapshot,
-};
-pub use node::{TurnAllocationNode, TurnClientNode};
-pub use probe::{TurnAllocationGuard, TurnAllocationObs, TurnClientObs};
+pub use models::{TurnAllocationSnapshot, TurnChannelBindingSnapshot, TurnSubTablesSnapshot};
+pub use node::TurnAllocationNode;
+pub use probe::{TurnAllocationGuard, TurnAllocationObs};
 
 #[cfg(test)]
 mod tests {

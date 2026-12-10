@@ -85,7 +85,7 @@ impl Debug for RtmpUserMessageBody {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtmpMessageType {
     AMF3Command = 17,
     AMF0Command = 20,

@@ -1,5 +1,3 @@
-//! Pure deterministic Sans-I/O protocol engines for WebTransport/Raw-QUIC framing and MOQT sessions.
+//! Pure deterministic Sans-I/O protocol engines re-exported from [`moq_proto`].
 
-pub mod connection_driver;
-pub mod moqt_engine;
-pub mod underlay_engine;
+pub use moq_proto::{connection_driver, moqt_engine, underlay_engine};

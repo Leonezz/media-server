@@ -1,0 +1,39 @@
+[package]
+name = "webrtc-proto"
+description = "Server-agnostic pure Sans-I/O WebRTC Layer 2 transport stack (Lite & Full ICE, TURN Relay, DTLS-SRTP 1.2, SRTP/SRTCP, RFC 7983 demux, and bidirectional WHIP/WHEP SDP negotiation)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+ctr = { workspace = true }
+dimpl = { workspace = true }
+p256 = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "io-util"] }
+tokio-util = { workspace = true, features = ["codec"] }
+
+codec-common = { workspace = true }
+iana-formats = { workspace = true }
+rtp-formats = { workspace = true }
+sdp-formats = { workspace = true }
+stun-formats = { workspace = true }
+stun-proto = { workspace = true }
+turn-client = { workspace = true }
+utils = { workspace = true }
+webrtc-formats = { workspace = true }
+wire-codec = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

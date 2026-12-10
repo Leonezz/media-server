@@ -128,6 +128,7 @@ impl TryInto<ExVideoTagHeader> for &VideoTagHeaderWithoutMultiTrack {
             VideoTrackInfo {
                 codec: self.codec_id.try_into()?,
                 composition_time: self.composition_time,
+                payload: None,
             },
         );
 
@@ -168,14 +169,20 @@ impl From<&video_tag_header::LegacyVideoTagHeader> for VideoTagHeaderWithoutMult
 impl TryFrom<&ExVideoTagHeader> for VideoTagHeaderWithoutMultiTrack {
     type Error = FLVError;
     fn try_from(value: &ExVideoTagHeader) -> Result<Self, Self::Error> {
-        let track_info = value.tracks.get(&0);
-        if track_info.is_none() {
-            return Err(FLVError::InconsistentHeader(format!(
-                "expect a valid ExVideoHeader, got {:?} instead",
-                value
-            )));
-        }
-        let track_info = track_info.unwrap();
+        let track_info = value
+            .tracks
+            .get(&0)
+            .or_else(|| {
+                (value.tracks.len() == 1)
+                    .then(|| value.tracks.values().next())
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                FLVError::InconsistentHeader(format!(
+                    "expect a valid single-track ExVideoHeader, got {:?} instead",
+                    value
+                ))
+            })?;
         Ok(Self {
             packet_type: value.packet_type,
             codec_id: track_info.codec.into(),

@@ -126,7 +126,7 @@ impl TryFrom<u8> for SetPeerBandWidthLimitType {
 /// |  Limit Type   |
 /// +-+-+-+-+-+-+-+-+
 ///       Payload for the "Set Peer Bandwidth" protocol message
-#[derive(Debug, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtmp_set_peer_bandwidth")]
 pub struct SetPeerBandwidth {
     pub size: u32,

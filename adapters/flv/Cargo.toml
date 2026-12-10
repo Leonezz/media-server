@@ -11,6 +11,7 @@ crate-type = ["lib"]
 
 [dependencies]
 num = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

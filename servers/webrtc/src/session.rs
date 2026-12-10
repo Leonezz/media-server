@@ -272,9 +272,6 @@ impl WebRtcSession {
     }
 
     async fn drain_engine(&mut self) {
-        while let Some(tx) = self.engine.pop_transmit() {
-            self.send_transmit(tx).await;
-        }
         while let Some(ev) = self.engine.pop_event() {
             match ev {
                 WebRtcPeerEvent::IngressMediaFrame(frame) => {
@@ -309,6 +306,9 @@ impl WebRtcSession {
                 }
                 WebRtcPeerEvent::Closed(_) => {}
             }
+        }
+        while let Some(tx) = self.engine.pop_transmit() {
+            self.send_transmit(tx).await;
         }
     }
 

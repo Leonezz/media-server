@@ -33,6 +33,17 @@ use super::{
     errors::ChunkMessageResult,
 };
 
+#[derive(Debug, Clone)]
+pub struct RawOutboundChunk {
+    pub csid: u32,
+    pub msid: u32,
+    pub msg_type_id: u8,
+    pub timestamp: u32,
+    pub fmt: u8,
+    pub raw_header: Bytes,
+    pub raw_chunk_data: Bytes,
+}
+
 #[derive(Debug, Default)]
 struct WriteContext {
     timestamp: u32,
@@ -101,9 +112,22 @@ impl Writer {
 
     pub fn write(
         &mut self,
-        mut value: ChunkMessage,
+        value: ChunkMessage,
         version: amf_formats::Version,
     ) -> ChunkMessageResult<()> {
+        let _ = self.write_observed(value, version, None::<fn(RawOutboundChunk)>)?;
+        Ok(())
+    }
+
+    pub fn write_observed<F>(
+        &mut self,
+        mut value: ChunkMessage,
+        version: amf_formats::Version,
+        mut observer: Option<F>,
+    ) -> ChunkMessageResult<Bytes>
+    where
+        F: FnMut(RawOutboundChunk),
+    {
         let bytes: Bytes = match value.chunk_message_body {
             RtmpChunkMessageBody::ProtocolControl(message) => message.encode_to_bytes()?,
             RtmpChunkMessageBody::UserControl(message) => message.encode_to_bytes()?,
@@ -117,49 +141,92 @@ impl Writer {
         };
 
         value.header.message_length = bytes.len() as u32;
+        let msid = value.header.message_stream_id;
+        let msg_type_id = value.header.message_type_id;
+        let ts = value.header.timestamp;
         let (basic_header, message_header) = self.justify_message_type(&value.header);
+        let csid = basic_header.chunk_stream_id;
 
         match self.chunk_size {
             None => {
+                let hdr_start = self.inner.len();
                 self.write_basic_header(&basic_header)?;
-                self.write_message_header(&message_header, basic_header.chunk_stream_id)?;
+                self.write_message_header(&message_header, csid)?;
+                let hdr_end = self.inner.len();
+                if let Some(ref mut cb) = observer {
+                    cb(RawOutboundChunk {
+                        csid,
+                        msid,
+                        msg_type_id,
+                        timestamp: ts,
+                        fmt: basic_header.fmt,
+                        raw_header: Bytes::copy_from_slice(&self.inner[hdr_start..hdr_end]),
+                        raw_chunk_data: bytes.clone(),
+                    });
+                }
 
                 self.inner.extend_from_slice(&bytes);
 
-                self.bytes_written += (bytes.len()
-                    + basic_header.encoded_len()
-                    + message_header.encoded_len()) as u64;
+                self.bytes_written += (bytes.len() + (hdr_end - hdr_start)) as u64;
             }
             Some(len) => {
                 let chunk_len = (len as usize).max(1);
                 let first_len = min(bytes.len(), chunk_len);
+                let hdr_start = self.inner.len();
                 self.write_basic_header(&basic_header)?;
-                self.write_message_header(&message_header, basic_header.chunk_stream_id)?;
+                self.write_message_header(&message_header, csid)?;
+                let hdr_end = self.inner.len();
+                let first_slice = bytes.slice(..first_len);
+                if let Some(ref mut cb) = observer {
+                    cb(RawOutboundChunk {
+                        csid,
+                        msid,
+                        msg_type_id,
+                        timestamp: ts,
+                        fmt: basic_header.fmt,
+                        raw_header: Bytes::copy_from_slice(&self.inner[hdr_start..hdr_end]),
+                        raw_chunk_data: first_slice,
+                    });
+                }
 
                 self.inner.extend_from_slice(&bytes[..first_len]);
 
-                self.bytes_written +=
-                    (first_len + basic_header.encoded_len() + message_header.encoded_len()) as u64;
+                self.bytes_written += (first_len + (hdr_end - hdr_start)) as u64;
 
-                for cont_chunk in bytes[first_len..].chunks(chunk_len) {
+                let mut offset = first_len;
+                while offset < bytes.len() {
+                    let end = min(offset + chunk_len, bytes.len());
                     let cont_hdr = ChunkBasicHeader {
                         fmt: 3,
                         header_type: basic_header.header_type.clone(),
-                        chunk_stream_id: basic_header.chunk_stream_id,
+                        chunk_stream_id: csid,
                     };
+                    let cont_hdr_start = self.inner.len();
                     self.write_basic_header(&cont_hdr)?;
-                    let mut ext_bytes = 0usize;
-                    if value.header.timestamp >= MAX_TIMESTAMP {
-                        ByteWriter::new(&mut self.inner).write_u32_be(value.header.timestamp);
-                        ext_bytes = 4;
+                    if ts >= MAX_TIMESTAMP {
+                        ByteWriter::new(&mut self.inner).write_u32_be(ts);
                     }
-                    self.inner.extend_from_slice(cont_chunk);
-                    self.bytes_written +=
-                        (cont_chunk.len() + cont_hdr.encoded_len() + ext_bytes) as u64;
+                    let cont_hdr_end = self.inner.len();
+                    if let Some(ref mut cb) = observer {
+                        cb(RawOutboundChunk {
+                            csid,
+                            msid,
+                            msg_type_id,
+                            timestamp: ts,
+                            fmt: 3,
+                            raw_header: Bytes::copy_from_slice(
+                                &self.inner[cont_hdr_start..cont_hdr_end],
+                            ),
+                            raw_chunk_data: bytes.slice(offset..end),
+                        });
+                    }
+                    self.inner.extend_from_slice(&bytes[offset..end]);
+                    self.bytes_written += ((end - offset) + (cont_hdr_end - cont_hdr_start)) as u64;
+                    offset = end;
                 }
             }
         }
-        Ok(())
+        Ok(bytes)
     }
 
     pub fn write_set_chunk_size(&mut self, chunk_size: u32) -> ChunkMessageResult<()> {
@@ -704,6 +771,63 @@ impl Writer {
     }
 
     pub fn write_video(&mut self, message: Bytes, timestamp: u32) -> ChunkMessageResult<()> {
+        self.write_video_on_stream(0, message, timestamp)
+    }
+
+    pub fn write_meta_on_stream(
+        &mut self,
+        message_stream_id: u32,
+        meta: Bytes,
+        timestamp: u32,
+    ) -> ChunkMessageResult<()> {
+        self.write(
+            ChunkMessage {
+                header: ChunkMessageCommonHeader {
+                    basic_header: ChunkBasicHeader::new(0, csid::NET_CONNECTION_COMMAND2.into())?,
+                    timestamp,
+                    message_length: 0,
+                    message_type_id: RtmpMessageType::AMF0Data.into(),
+                    message_stream_id,
+                    extended_timestamp_enabled: timestamp >= MAX_TIMESTAMP,
+                },
+                chunk_message_body: RtmpChunkMessageBody::RtmpUserMessage(Box::new(
+                    RtmpUserMessageBody::MetaData { payload: meta },
+                )),
+            },
+            amf_formats::Version::Amf0,
+        )
+    }
+
+    pub fn write_audio_on_stream(
+        &mut self,
+        message_stream_id: u32,
+        message: Bytes,
+        timestamp: u32,
+    ) -> ChunkMessageResult<()> {
+        self.write(
+            ChunkMessage {
+                header: ChunkMessageCommonHeader {
+                    basic_header: ChunkBasicHeader::new(0, csid::AUDIO.into())?,
+                    timestamp,
+                    message_length: 0,
+                    message_type_id: RtmpMessageType::Audio.into(),
+                    message_stream_id,
+                    extended_timestamp_enabled: timestamp >= MAX_TIMESTAMP,
+                },
+                chunk_message_body: RtmpChunkMessageBody::RtmpUserMessage(Box::new(
+                    RtmpUserMessageBody::Audio { payload: message },
+                )),
+            },
+            amf_formats::Version::Amf0,
+        )
+    }
+
+    pub fn write_video_on_stream(
+        &mut self,
+        message_stream_id: u32,
+        message: Bytes,
+        timestamp: u32,
+    ) -> ChunkMessageResult<()> {
         self.write(
             ChunkMessage {
                 header: ChunkMessageCommonHeader {
@@ -711,7 +835,7 @@ impl Writer {
                     timestamp,
                     message_length: 0,
                     message_type_id: RtmpMessageType::Video.into(),
-                    message_stream_id: 0,
+                    message_stream_id,
                     extended_timestamp_enabled: timestamp >= MAX_TIMESTAMP,
                 },
                 chunk_message_body: RtmpChunkMessageBody::RtmpUserMessage(Box::new(

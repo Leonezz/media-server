@@ -1,0 +1,46 @@
+[package]
+name = "rtsp-client"
+description = "Sans-I/O RTSP 1.0/2.0 Play (DESCRIBE/SETUP/PLAY) and Publish (ANNOUNCE/SETUP/RECORD) client engine with TCP Interleaved, UDP Unicast, RTSPS TLS, Digest auth, and zero-cost WireTap lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+rand = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+client-utils = { workspace = true, default-features = false }
+codec-common = { workspace = true }
+iana-formats = { workspace = true }
+rtp-adapter = { workspace = true }
+rtp-formats = { workspace = true }
+rtp-session = { workspace = true }
+rtsp-formats = { workspace = true }
+sdp-formats = { workspace = true }
+stream-center = { workspace = true }
+wire-codec = { workspace = true }
+
+[dev-dependencies]
+codec-aac = { workspace = true }
+codec-av1 = { workspace = true }
+codec-h264 = { workspace = true }
+codec-hevc = { workspace = true }
+codec-opus = { workspace = true }
+codec-vp8 = { workspace = true }
+codec-vp9 = { workspace = true }
+futures = { workspace = true }
+p256 = { workspace = true }
+rcgen = { workspace = true }
+rtsp-server = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+server-utils = { workspace = true }

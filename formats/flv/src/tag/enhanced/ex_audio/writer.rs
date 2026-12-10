@@ -59,11 +59,62 @@ impl WireEncode for ExAudioTagHeader {
                 writer.write_u32_be(u32::from(track.codec));
                 writer.write_u8(track_id);
             }
-            Some(other) => {
-                return Err(FLVError::InconsistentHeader(format!(
-                    "ExAudioTagHeader multi-track mode {:?} requires per-track payload framing",
-                    other
-                )));
+            Some(AvMultiTrackType::ManyTracks) => {
+                if self.tracks.is_empty() {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExAudioTagHeader ManyTracks mode requires at least 1 track".to_owned(),
+                    ));
+                }
+                let mut sorted_ids: Vec<u8> = self.tracks.keys().copied().collect();
+                sorted_ids.sort_unstable();
+                let shared_codec = self.tracks[&sorted_ids[0]].codec;
+                let mt_byte = (u8::from(AvMultiTrackType::ManyTracks) << 4)
+                    | (u8::from(self.packet_type) & 0x0F);
+                writer.write_u8(mt_byte);
+                writer.write_u32_be(u32::from(shared_codec));
+                for track_id in sorted_ids {
+                    let track = &self.tracks[&track_id];
+                    if track.codec != shared_codec {
+                        return Err(FLVError::InconsistentHeader(
+                            "ExAudioTagHeader ManyTracks requires identical codec across tracks"
+                                .to_owned(),
+                        ));
+                    }
+                    let payload = track.payload.as_ref().ok_or_else(|| {
+                        FLVError::InconsistentHeader(
+                            "ExAudioTagHeader ManyTracks requires per-track payload".to_owned(),
+                        )
+                    })?;
+                    writer.write_u8(track_id);
+                    writer.write_u24_be(payload.len() as u32)?;
+                    writer.write_slice(payload);
+                }
+            }
+            Some(AvMultiTrackType::ManyTracksManyCodecs) => {
+                if self.tracks.is_empty() {
+                    return Err(FLVError::InconsistentHeader(
+                        "ExAudioTagHeader ManyTracksManyCodecs requires at least 1 track"
+                            .to_owned(),
+                    ));
+                }
+                let mut sorted_ids: Vec<u8> = self.tracks.keys().copied().collect();
+                sorted_ids.sort_unstable();
+                let mt_byte = (u8::from(AvMultiTrackType::ManyTracksManyCodecs) << 4)
+                    | (u8::from(self.packet_type) & 0x0F);
+                writer.write_u8(mt_byte);
+                for track_id in sorted_ids {
+                    let track = &self.tracks[&track_id];
+                    let payload = track.payload.as_ref().ok_or_else(|| {
+                        FLVError::InconsistentHeader(
+                            "ExAudioTagHeader ManyTracksManyCodecs requires per-track payload"
+                                .to_owned(),
+                        )
+                    })?;
+                    writer.write_u32_be(u32::from(track.codec));
+                    writer.write_u8(track_id);
+                    writer.write_u24_be(payload.len() as u32)?;
+                    writer.write_slice(payload);
+                }
             }
         }
         Ok(())

@@ -1412,7 +1412,7 @@ impl WebRtcPeerEngine {
             }
             Err(err) => {
                 self.obs.on_srtp_unprotect_err(is_rtcp);
-                return Err(err);
+                return Err(err.into());
             }
         };
 

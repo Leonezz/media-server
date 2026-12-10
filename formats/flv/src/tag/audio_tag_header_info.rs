@@ -141,6 +141,7 @@ impl TryInto<ExAudioTagHeader> for &AudioTagHeaderWithoutMultiTrack {
             0,
             AudioTrackInfo {
                 codec: self.codec_id.try_into()?,
+                payload: None,
             },
         );
 
@@ -180,14 +181,20 @@ impl From<&audio_tag_header::LegacyAudioTagHeader> for AudioTagHeaderWithoutMult
 impl TryFrom<&ExAudioTagHeader> for AudioTagHeaderWithoutMultiTrack {
     type Error = FLVError;
     fn try_from(value: &ExAudioTagHeader) -> Result<Self, Self::Error> {
-        let track_info = value.tracks.get(&0);
-        if track_info.is_none() {
-            return Err(FLVError::InconsistentHeader(format!(
-                "expect a valid ExAudioHeader, got {:?} instead",
-                value
-            )));
-        }
-        let track_info = track_info.unwrap();
+        let track_info = value
+            .tracks
+            .get(&0)
+            .or_else(|| {
+                (value.tracks.len() == 1)
+                    .then(|| value.tracks.values().next())
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                FLVError::InconsistentHeader(format!(
+                    "expect a valid single-track ExAudioHeader, got {:?} instead",
+                    value
+                ))
+            })?;
 
         Ok(Self {
             packet_type: value.packet_type,

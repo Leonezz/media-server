@@ -13,6 +13,7 @@ pub struct RtspServer {
     config: RtspServerConfig,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
+    enable_dialog_file_dump: bool,
 }
 
 impl RtspServer {
@@ -25,6 +26,7 @@ impl RtspServer {
             config,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
+            enable_dialog_file_dump: true,
         }
     }
 
@@ -38,10 +40,22 @@ impl RtspServer {
         self
     }
 
+    pub fn with_dialog_file_dump(mut self, enabled: bool) -> Self {
+        self.enable_dialog_file_dump = enabled;
+        self
+    }
+
     pub async fn run(&self) -> RtspServerResult<()> {
         tracing::info!("rtsp server is starting with config: {:?}", self.config);
         let listener =
             tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
+        self.serve_with_listener(listener).await
+    }
+
+    pub async fn serve_with_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+    ) -> RtspServerResult<()> {
         loop {
             let (tcp_stream, addr) = listener.accept().await?;
             let _ = tcp_stream.set_nodelay(true);
@@ -56,16 +70,20 @@ impl RtspServer {
             )
             .with_observability(session_obs)
             .with_auth(self.auth.clone())
-            .with_middleware(Box::new(middleware::file_dumpper::DialogFileDumpper::new(
-                format!(
-                    "./debug/rtsp-{}.log",
-                    chrono::Local::now().format("%Y%m%d-%H%M%S")
-                )
-                .as_str(),
-            )))
             .with_middleware(Box::new(
                 middleware::response_header_appender::ResponseHeaderAppender {},
             ));
+            if self.enable_dialog_file_dump {
+                session = session.with_middleware(Box::new(
+                    middleware::file_dumpper::DialogFileDumpper::new(
+                        format!(
+                            "./debug/rtsp-{}.log",
+                            chrono::Local::now().format("%Y%m%d-%H%M%S")
+                        )
+                        .as_str(),
+                    ),
+                ));
+            }
             tokio::task::spawn(async move {
                 let reason = match session.run().await {
                     Ok(()) => {

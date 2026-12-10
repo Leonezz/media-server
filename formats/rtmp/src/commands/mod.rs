@@ -255,6 +255,63 @@ impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
                 version,
             ),
         );
+        if let Some(caps) = value.caps_ex_info {
+            map.insert(
+                "capsEx".into(),
+                amf_formats::number(u8::from(caps), version),
+            );
+        }
+        if let Some(four_cc_list) = value.four_cc_list {
+            let arr_val = match version {
+                amf_formats::Version::Amf0 => {
+                    amf_formats::Value::AMF0Value(amf_formats::amf0::Value::StrictArray(
+                        four_cc_list
+                            .into_iter()
+                            .map(amf_formats::amf0::string)
+                            .collect(),
+                    ))
+                }
+                amf_formats::Version::Amf3 => {
+                    amf_formats::Value::AMF3Value(amf_formats::amf3::Value::Array {
+                        assoc_entries: Vec::new(),
+                        dense_entries: four_cc_list
+                            .into_iter()
+                            .map(amf_formats::amf3::string)
+                            .collect(),
+                    })
+                }
+            };
+            map.insert("fourCcList".into(), arr_val);
+        }
+        let encode_four_cc_map = |info_map: HashMap<String, FourCCInfo>| -> amf_formats::Value {
+            match version {
+                amf_formats::Version::Amf0 => {
+                    amf_formats::Value::AMF0Value(amf_formats::amf0::Value::Object {
+                        name: None,
+                        entries: info_map
+                            .into_iter()
+                            .map(|(k, v)| (k, amf_formats::amf0::number(u8::from(v))))
+                            .collect(),
+                    })
+                }
+                amf_formats::Version::Amf3 => {
+                    amf_formats::Value::AMF3Value(amf_formats::amf3::Value::Object {
+                        name: None,
+                        sealed_fields_count: 0,
+                        entries: info_map
+                            .into_iter()
+                            .map(|(k, v)| (k, amf_formats::amf3::number(u8::from(v))))
+                            .collect(),
+                    })
+                }
+            }
+        };
+        if let Some(v_map) = value.video_four_cc_info {
+            map.insert("videoFourCcInfoMap".into(), encode_four_cc_map(v_map));
+        }
+        if let Some(a_map) = value.audio_four_cc_info {
+            map.insert("audioFourCcInfoMap".into(), encode_four_cc_map(a_map));
+        }
         map
     }
 }
@@ -514,7 +571,7 @@ pub enum RtmpS2CCommands {
     OnStatus(OnStatusCommand),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtmpS2CCommandsType {
     Connect,
     Call,

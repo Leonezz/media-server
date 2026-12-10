@@ -244,7 +244,7 @@ impl fmt::Display for TransportHeader {
                 "ssrc={}",
                 self.ssrc_list
                     .iter()
-                    .map(|ssrc| ssrc.to_string())
+                    .map(|ssrc| format!("{ssrc:08X}"))
                     .collect::<Vec<String>>()
                     .join("/")
             ));
@@ -326,7 +326,14 @@ impl wire_codec::TextInspect for TransportHeader {
         let mut result = Self::default();
         let params: Vec<&str> = cursor.remaining_str().split(';').collect();
         for param in params {
-            let (k, v) = param.split_once('=').unwrap_or((param, ""));
+            let param = param.trim();
+            if param.is_empty() {
+                continue;
+            }
+            let (k, v) = param
+                .split_once('=')
+                .map(|(k, v)| (k.trim(), v.trim()))
+                .unwrap_or((param, ""));
             match k {
                 "RTP/AVP" | "RTP/AVP/UDP" => {
                     result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
@@ -443,7 +450,14 @@ impl wire_codec::TextInspect for TransportHeader {
                         result
                             .ssrc_list
                             .push(cursor.try_map_str(f.ssrc_list, ssrc, |raw| {
-                                raw.parse().map_err(|err| {
+                                let token =
+                                    raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+                                let parsed = if token.len() <= 8 {
+                                    u32::from_str_radix(token, 16)
+                                } else {
+                                    token.parse::<u32>()
+                                };
+                                parsed.map_err(|err| {
                                     RtspMessageError::InvalidRtspMessageFormat(format!(
                                         "[transport header] parse ssrc failed: {}, {}",
                                         raw, err
@@ -536,5 +550,23 @@ impl FromStr for TransportHeader {
     type Err = RtspMessageError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as wire_codec::TextInspect>::parse_text(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_format_hex_ssrc_and_whitespace_parameters() {
+        let th: TransportHeader =
+            "RTP/AVP/TCP; unicast; interleaved=0-1; ssrc=DEADBEEF; mode=\"RECORD\""
+                .parse()
+                .unwrap();
+        assert!(th.profile.unwrap().is_tcp());
+        assert_eq!(th.interleaved, Some((0, 1)));
+        assert_eq!(th.ssrc_list, vec![0xDEAD_BEEF]);
+        assert!(matches!(th.mode.first(), Some(TransportMode::Record)));
+        assert!(th.to_string().contains("ssrc=DEADBEEF"));
     }
 }

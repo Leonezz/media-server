@@ -456,8 +456,30 @@ impl StreamCenter {
                     .obs
                     .on_subscriber_joined(uuid, &protocol, &endpoint, &dist);
             }
+            let legacy_flv = stream
+                .data_distributer
+                .read()
+                .await
+                .get(&uuid)
+                .and_then(|h| h.context.get("legacy"))
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let enhanced_flv_audio = !legacy_flv
+                && stream
+                    .data_distributer
+                    .read()
+                    .await
+                    .get(&uuid)
+                    .is_some_and(|h| {
+                        h.context
+                            .get("modex")
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            || h.context
+                                .get("enhanced")
+                                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    });
             let info = stream.stream_dynamic_info.read().await;
             let opus_unsupported_in_flv = matches!(protocol, PlayProtocol::HTTPFLV)
+                && !enhanced_flv_audio
                 && (matches!(stream.publish_protocol, PublishProtocol::WebRTC)
                     || matches!(info.audio_config.as_ref(), Some(AudioConfig::Opus(_))));
             source_has_video = info.has_video;

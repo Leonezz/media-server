@@ -1,10 +1,14 @@
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use client_utils::{
+    sink::{ClientControl, FuturesMpscMediaSink},
+    tap::{MemoryTap, TapEvent, TapSignalingEvent},
+};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
@@ -19,46 +23,18 @@ use codec_h264::{
     pps::Pps,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
+use futures::StreamExt;
 use http_server::{
     config::{HttpServerConfig, MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
+use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_formats::{
-    codec_id::WebCodecsCodec,
-    loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
-    msf::{
-        MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument, MsfPackaging, MsfTrack, MsfTrackRole,
-    },
-    primitives::{
-        ALPN_H3, ALPN_MOQT, FullTrackName, GroupId, Location, ObjectId, PublisherPriority,
-        RequestId, TrackAlias, TrackNamespace,
-    },
-    transport::{
-        data_streams::{
-            FetchHeader, FetchObjectRecord, ObjectStatus, SubgroupHeader, SubgroupIdMode,
-            SubgroupObjectRecord, UniStreamHeader,
-        },
-        messages::{
-            ControlStreamMessage, FetchMode, FetchRequest, PublishRequest, RequestStreamMessage,
-            SetupMessage, SubscribeRequest,
-        },
-        params::{GroupOrder, SetupOption},
-    },
-    webtransport::{
-        H3Frame, H3UniStreamType, qpack::HeaderField, write_wt_bi_header, write_wt_uni_header,
-    },
+    msf::MsfCatalogDocument,
+    primitives::{GroupId, Location, ObjectId},
 };
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use observability::ObservabilityHub;
-use quinn_proto::{
-    ClientConfig as QuinnClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint,
-    EndpointConfig, StreamId,
-};
-use rustls::{
-    ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-};
 use server_utils::service_bus::ServiceBus;
 use stream_center::{
     events::{EndpointInfo, StreamCenterEvent, StreamTrackIds},
@@ -68,12 +44,12 @@ use stream_center::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
-    sync::oneshot,
-    time::timeout,
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot},
+    time::{interval, timeout},
 };
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireEncodeWith};
+use tokio_util::bytes::Bytes;
+use wire_codec::WireDecode;
 
 const TEST_SPS_NALU: &[u8] = &[
     0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
@@ -83,92 +59,15 @@ const TEST_PPS_NALU: &[u8] = &[0x68, 0xcb, 0x83, 0xcb, 0x20];
 const TEST_IDR_NALU: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
 const TEST_NON_IDR_NALU: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
-fn make_test_video_config() -> VideoConfig {
+fn make_test_video_config() -> (NalUnit, NalUnit, NalUnit, NalUnit, VideoConfig) {
     let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_SPS_NALU)).unwrap();
     let pps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let idr_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let p_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-    VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)))
-}
-
-fn make_annexb_idr_with_sps_pps() -> Bytes {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&[0, 0, 0, 1]);
-    buf.extend_from_slice(TEST_SPS_NALU);
-    buf.extend_from_slice(&[0, 0, 0, 1]);
-    buf.extend_from_slice(TEST_PPS_NALU);
-    buf.extend_from_slice(&[0, 0, 0, 1]);
-    buf.extend_from_slice(TEST_IDR_NALU);
-    Bytes::from(buf)
-}
-
-fn make_annexb_p_frame() -> Bytes {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&[0, 0, 0, 1]);
-    buf.extend_from_slice(TEST_NON_IDR_NALU);
-    Bytes::from(buf)
-}
-
-#[derive(Debug)]
-struct CertSha256PinVerifier {
-    expected_sha256_hex: String,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl ServerCertVerifier for CertSha256PinVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let digest = utils::crypto::hash::sha256_hash(end_entity.as_ref());
-        let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        if actual == self.expected_sha256_hex {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(TlsError::General(format!(
-                "certificate SHA-256 mismatch: expected {}, got {}",
-                self.expected_sha256_hex, actual
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)));
+    (sps_nalu, pps_nalu, idr_nalu, p_nalu, vcfg)
 }
 
 async fn http_get_json(port: u16, path: &str) -> serde_json::Value {
@@ -184,375 +83,6 @@ async fn http_get_json(port: u16, path: &str) -> serde_json::Value {
         "unexpected HTTP head: {head}"
     );
     serde_json::from_str(body).unwrap()
-}
-
-/// Lightweight real-UDP `quinn_proto` MoQ test client supporting both Raw QUIC (`ALPN: moqt`)
-/// and WebTransport over HTTP/3 (`ALPN: h3`).
-struct TestQuicMoqClient {
-    udp: UdpSocket,
-    ep: Endpoint,
-    ch: ConnectionHandle,
-    conn: Connection,
-    is_webtransport: bool,
-    wt_connect_sid: Option<StreamId>,
-    stream_rx_bufs: HashMap<StreamId, BytesMut>,
-}
-
-impl TestQuicMoqClient {
-    #[allow(deprecated)]
-    async fn connect(
-        server_addr: SocketAddr,
-        alpn: &[u8],
-        pinned_sha256: &str,
-        path: &str,
-    ) -> Self {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls = RustlsClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(CertSha256PinVerifier {
-                expected_sha256_hex: pinned_sha256.to_owned(),
-                provider,
-            }))
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![alpn.to_vec()];
-        let quic_crypto =
-            quinn_proto::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls)).unwrap();
-        let client_cfg = QuinnClientConfig::new(Arc::new(quic_crypto));
-
-        let now = Instant::now();
-        let (ch, conn) = ep
-            .connect(now, client_cfg, server_addr, "localhost")
-            .unwrap();
-
-        let mut client = Self {
-            udp,
-            ep,
-            ch,
-            conn,
-            is_webtransport: alpn == ALPN_H3,
-            wt_connect_sid: None,
-            stream_rx_bufs: HashMap::new(),
-        };
-
-        // Complete TLS 1.3 QUIC handshake
-        let mut connected = false;
-        while !connected {
-            let events = client.step_io().await;
-            if events
-                .iter()
-                .any(|e| matches!(e, quinn_proto::Event::Connected))
-            {
-                connected = true;
-            }
-        }
-
-        // Send MOQT SETUP (and H3 Extended CONNECT if WebTransport)
-        let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
-            options: vec![
-                SetupOption::Path(path.to_owned()),
-                SetupOption::MoqtImplementation("yams-e2e-client".to_owned()),
-            ],
-        })
-        .encode_to_bytes()
-        .unwrap();
-
-        let ctrl_sid = if client.is_webtransport {
-            let h3_ctrl_uni = client.conn.streams().open(Dir::Uni).unwrap();
-            client
-                .conn
-                .send_stream(h3_ctrl_uni)
-                .write(&H3Frame::encode_server_control_stream_init())
-                .unwrap();
-
-            let connect_bi = client.conn.streams().open(Dir::Bi).unwrap();
-            client.wt_connect_sid = Some(connect_bi);
-            let h3_req = H3Frame::Headers(vec![
-                HeaderField::new(":method", "CONNECT"),
-                HeaderField::new(":protocol", "webtransport"),
-                HeaderField::new(":scheme", "https"),
-                HeaderField::new(":authority", format!("127.0.0.1:{}", server_addr.port())),
-                HeaderField::new(":path", path),
-                HeaderField::new("wt-available-protocols", "\"moqt-23\""),
-            ])
-            .encode_to_bytes()
-            .unwrap();
-            client.conn.send_stream(connect_bi).write(&h3_req).unwrap();
-
-            let wt_ctrl = client.conn.streams().open(Dir::Bi).unwrap();
-            let mut framed = BytesMut::new();
-            write_wt_bi_header(u64::from(connect_bi), &mut ByteWriter::new(&mut framed)).unwrap();
-            framed.extend_from_slice(&setup_bytes);
-            client.conn.send_stream(wt_ctrl).write(&framed).unwrap();
-            wt_ctrl
-        } else {
-            let raw_ctrl = client.conn.streams().open(Dir::Bi).unwrap();
-            client
-                .conn
-                .send_stream(raw_ctrl)
-                .write(&setup_bytes)
-                .unwrap();
-            raw_ctrl
-        };
-
-        // Wait for Server SETUP reply on `ctrl_sid`
-        loop {
-            client.step_io().await;
-            if let Some(buf) = client.stream_rx_bufs.get_mut(&ctrl_sid)
-                && let Some(ControlStreamMessage::Setup(_)) =
-                    ControlStreamMessage::try_decode(buf).unwrap()
-            {
-                break;
-            }
-        }
-
-        client
-    }
-
-    async fn step_io(&mut self) -> Vec<quinn_proto::Event> {
-        let mut tx_buf = Vec::with_capacity(65536);
-        let now = Instant::now();
-        loop {
-            tx_buf.clear();
-            let Some(tx) = self.conn.poll_transmit(now, 1, &mut tx_buf) else {
-                break;
-            };
-            self.udp
-                .send_to(&tx_buf[..tx.size], tx.destination)
-                .await
-                .unwrap();
-        }
-
-        let mut rx_pkt = vec![0u8; 65536];
-        let mut resp_buf = Vec::with_capacity(4096);
-        let local_ip = self.udp.local_addr().ok().map(|a| a.ip());
-
-        if let Ok(Ok((n, src))) =
-            timeout(Duration::from_millis(8), self.udp.recv_from(&mut rx_pkt)).await
-        {
-            let now = Instant::now();
-            let data = BytesMut::from(&rx_pkt[..n]);
-            if let Some(DatagramEvent::ConnectionEvent(_, cev)) =
-                self.ep
-                    .handle(now, src, local_ip, None, data, &mut resp_buf)
-            {
-                self.conn.handle_event(cev);
-            }
-            // Drain any extra queued datagrams immediately
-            while let Ok((n2, src2)) = self.udp.try_recv_from(&mut rx_pkt) {
-                resp_buf.clear();
-                let d2 = BytesMut::from(&rx_pkt[..n2]);
-                if let Some(DatagramEvent::ConnectionEvent(_, cev)) =
-                    self.ep
-                        .handle(Instant::now(), src2, local_ip, None, d2, &mut resp_buf)
-                {
-                    self.conn.handle_event(cev);
-                }
-            }
-        } else {
-            self.conn.handle_timeout(Instant::now());
-        }
-
-        while let Some(ep_ev) = self.conn.poll_endpoint_events() {
-            if let Some(rev) = self.ep.handle_event(self.ch, ep_ev) {
-                self.conn.handle_event(rev);
-            }
-        }
-
-        let mut events = Vec::new();
-        while let Some(ev) = self.conn.poll() {
-            match ev {
-                quinn_proto::Event::Stream(quinn_proto::StreamEvent::Opened { dir }) => {
-                    while let Some(sid) = self.conn.streams().accept(dir) {
-                        self.drain_stream(sid);
-                    }
-                }
-                quinn_proto::Event::Stream(quinn_proto::StreamEvent::Readable { id }) => {
-                    self.drain_stream(id);
-                }
-                _ => {}
-            }
-            events.push(ev);
-        }
-
-        // Also flush any ACK/response transmits immediately
-        let now2 = Instant::now();
-        loop {
-            tx_buf.clear();
-            let Some(tx) = self.conn.poll_transmit(now2, 1, &mut tx_buf) else {
-                break;
-            };
-            self.udp
-                .send_to(&tx_buf[..tx.size], tx.destination)
-                .await
-                .unwrap();
-        }
-
-        events
-    }
-
-    fn drain_stream(&mut self, sid: StreamId) {
-        let mut rs = self.conn.recv_stream(sid);
-        let Ok(mut chunks) = rs.read(true) else {
-            return;
-        };
-        while let Ok(Some(chunk)) = chunks.next(65536) {
-            self.stream_rx_bufs
-                .entry(sid)
-                .or_default()
-                .extend_from_slice(&chunk.bytes);
-        }
-        let _ = chunks.finalize();
-    }
-
-    fn open_moqt_bi(&mut self) -> StreamId {
-        let sid = self.conn.streams().open(Dir::Bi).unwrap();
-        if let Some(wt_sid) = self.wt_connect_sid {
-            let mut hdr = BytesMut::new();
-            write_wt_bi_header(u64::from(wt_sid), &mut ByteWriter::new(&mut hdr)).unwrap();
-            self.conn.send_stream(sid).write(&hdr).unwrap();
-        }
-        sid
-    }
-
-    fn open_moqt_uni(&mut self) -> StreamId {
-        let sid = self.conn.streams().open(Dir::Uni).unwrap();
-        if let Some(wt_sid) = self.wt_connect_sid {
-            let mut hdr = BytesMut::new();
-            write_wt_uni_header(u64::from(wt_sid), &mut ByteWriter::new(&mut hdr)).unwrap();
-            self.conn.send_stream(sid).write(&hdr).unwrap();
-        }
-        sid
-    }
-
-    async fn send_request_and_wait_reply(
-        &mut self,
-        msg: RequestStreamMessage,
-    ) -> (StreamId, RequestStreamMessage) {
-        let sid = self.open_moqt_bi();
-        let raw = msg.encode_to_bytes().unwrap();
-        self.conn.send_stream(sid).write(&raw).unwrap();
-
-        loop {
-            self.step_io().await;
-            if let Some(buf) = self.stream_rx_bufs.get_mut(&sid)
-                && let Some(reply) = RequestStreamMessage::try_decode(buf).unwrap()
-            {
-                return (sid, reply);
-            }
-        }
-    }
-
-    fn send_subgroup_objects(
-        &mut self,
-        alias: TrackAlias,
-        group_id: GroupId,
-        prio: PublisherPriority,
-        objects: &[(u64, Vec<LocProperty>, Bytes)],
-        finish: bool,
-    ) {
-        let sid = self.open_moqt_uni();
-        let mut buf = BytesMut::new();
-        let has_props = objects.iter().any(|(_, p, _)| !p.is_empty());
-        {
-            let mut writer = ByteWriter::new(&mut buf);
-            SubgroupHeader {
-                track_alias: alias,
-                group_id,
-                subgroup_id_mode: SubgroupIdMode::Zero,
-                publisher_priority: Some(prio),
-                has_properties: has_props,
-                end_of_group_on_fin: finish,
-            }
-            .encode(&mut writer)
-            .unwrap();
-
-            let mut prev_id: Option<u64> = None;
-            for (oid, props, payload) in objects {
-                let delta = match prev_id {
-                    None => *oid,
-                    Some(p) => oid - p - 1,
-                };
-                prev_id = Some(*oid);
-                SubgroupObjectRecord {
-                    object_id_delta: delta,
-                    properties: props.clone(),
-                    status: ObjectStatus::Normal,
-                    payload: payload.clone(),
-                }
-                .encode_with(&mut writer, has_props)
-                .unwrap();
-            }
-        }
-
-        let mut ss = self.conn.send_stream(sid);
-        ss.write(&buf).unwrap();
-        if finish {
-            let _ = ss.finish();
-        }
-    }
-}
-
-type DecodedUniStreams = (
-    Vec<(SubgroupHeader, Vec<SubgroupObjectRecord>)>,
-    Vec<(FetchHeader, Vec<FetchObjectRecord>)>,
-);
-
-/// Decode all received complete unidirectional MOQT Subgroup & Fetch streams in `client.stream_rx_bufs`.
-fn collect_decoded_uni_streams(client: &TestQuicMoqClient) -> DecodedUniStreams {
-    let mut subgroups = Vec::new();
-    let mut fetches = Vec::new();
-
-    for (&sid, raw_buf) in &client.stream_rx_bufs {
-        if sid.dir() != Dir::Uni || sid.initiator() == quinn_proto::Side::Client {
-            continue;
-        }
-        let mut slice = raw_buf.clone();
-        if client.is_webtransport {
-            let mut peek = ByteReader::from_slice(&slice[..]);
-            let start_len = peek.remaining();
-            let Some(stype) = peek.try_read_quic_varint() else {
-                continue;
-            };
-            if H3UniStreamType::from_wire(stype) != H3UniStreamType::WebTransport {
-                continue;
-            }
-            let Some(_wt_sid) = peek.try_read_quic_varint() else {
-                continue;
-            };
-            slice.advance(start_len - peek.remaining());
-        }
-        let Ok(Some(hdr)) = UniStreamHeader::try_decode(&mut slice) else {
-            continue;
-        };
-        match hdr {
-            UniStreamHeader::Subgroup(sh) => {
-                let mut objs = Vec::new();
-                while let Ok(Some(o)) =
-                    SubgroupObjectRecord::try_decode(sh.has_properties, &mut slice)
-                {
-                    objs.push(o);
-                }
-                if !objs.is_empty() {
-                    subgroups.push((sh, objs));
-                }
-            }
-            UniStreamHeader::Fetch(fh) => {
-                let mut objs = Vec::new();
-                while let Ok(Some(o)) = FetchObjectRecord::try_decode(&mut slice) {
-                    objs.push(o);
-                }
-                if !objs.is_empty() {
-                    fetches.push((fh, objs));
-                }
-            }
-        }
-    }
-
-    (subgroups, fetches)
 }
 
 #[test]
@@ -637,323 +167,202 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         .to_owned();
     assert_eq!(cert_hash.len(), 64);
 
-    let moq_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), moq_port);
-    let ns = TrackNamespace::from_yams_stream("live", "moq_e2e");
+    let raw_quic_url = format!("moqt://127.0.0.1:{moq_port}/moq/live/moq_e2e");
+    let wt_url = format!("https://127.0.0.1:{moq_port}/moq/live/moq_e2e");
 
-    // 2. Also attach a cross-protocol HTTP-FLV StreamCenter subscriber to verify MoQ Ingest -> StreamCenter bridging!
-    // First connect Native QUIC (`ALPN: moqt`) Publisher
-    let mut pub_client = timeout(
-        Duration::from_secs(5),
-        TestQuicMoqClient::connect(moq_addr, ALPN_MOQT, &cert_hash, "/moq/live/moq_e2e"),
-    )
-    .await
-    .expect("Native QUIC publisher handshake timed out");
+    // 2. Connect Native QUIC (`ALPN: moqt`) Publisher via `MoqClient`
+    let pub_client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash.clone()]),
+    );
+    let (pub_tx, pub_rx) = mpsc::channel(64);
+    let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(8);
+    let push_url = raw_quic_url.clone();
+    let push_task =
+        tokio::spawn(async move { pub_client.push(&push_url, pub_rx, Some(pub_ctrl_rx)).await });
 
-    // Announce catalog, video, and audio via PUBLISH
-    for (req_id, tname, alias) in [(0u64, "catalog", 1u64), (2, "video", 2), (4, "audio", 3)] {
-        let (_, reply) = pub_client
-            .send_request_and_wait_reply(RequestStreamMessage::Publish(PublishRequest {
-                request_id: RequestId(req_id),
-                track: FullTrackName::new(ns.clone(), tname),
-                track_alias: TrackAlias(alias),
-                group_order: GroupOrder::Ascending,
-                largest_location: None,
-                forward: true,
-                parameters: vec![],
-            }))
-            .await;
-        assert!(
-            matches!(reply, RequestStreamMessage::PublishOk(_)),
-            "expected PublishOk for {tname}, got {reply:?}"
-        );
-    }
-
-    // Subscribe from StreamCenter as an HTTP-FLV consumer to verify cross-protocol MoQ Ingest -> StreamCenter
-    let (flv_tx, flv_rx) = oneshot::channel();
-    sc_tx
-        .send(StreamCenterEvent::Subscribe {
-            stream_id: StreamIdentifier {
-                app: "live".to_owned(),
-                stream_name: "moq_e2e".to_owned(),
-            },
-            protocol: PlayProtocol::HTTPFLV,
-            endpoint: EndpointInfo::new(Some("flv-bridge-check".to_owned()), None),
-            context: HashMap::new(),
-            result_sender: flv_tx,
-        })
-        .unwrap();
-    let mut flv_sub = flv_rx.await.unwrap().unwrap();
-
-    // Publish MSF Catalog Snapshot + 2 GOPs of H.264 (Annex-B avc3) + Opus Audio
-    let catalog = MsfCatalog {
-        version: MSF_CATALOG_VERSION,
-        generated_at: Some(1_700_000_000_000),
-        is_complete: Some(true),
-        tracks: vec![
-            MsfTrack {
-                namespace: None,
-                name: "video".to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: None,
-                codec: Some(WebCodecsCodec::Avc3 {
-                    profile_idc: 0x42,
-                    constraint_flags: 0xc0,
-                    level_idc: 0x1e,
-                }),
-                width: Some(64),
-                height: Some(64),
-                framerate: Some(30.0),
-                bitrate: Some(500_000),
-                timescale: Some(LOC_MICROSECOND_TIMESCALE),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: vec![],
-            },
-            MsfTrack {
-                namespace: None,
-                name: "audio".to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Audio),
-                is_live: true,
-                stream_mapping: None,
-                codec: Some(WebCodecsCodec::Opus),
-                width: None,
-                height: None,
-                framerate: None,
-                bitrate: Some(64_000),
-                timescale: Some(LOC_MICROSECOND_TIMESCALE),
-                samplerate: Some(48_000),
-                channel_config: Some("2".to_owned()),
-                init_data: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: vec![],
-            },
-        ],
+    let (sps_nal, pps_nal, idr_nal, p_nal, vcfg) = make_test_video_config();
+    let afmt = AudioFormat {
+        sample_rate: SampleRate::Hz48000,
+        sample_format: SampleFormat::S16,
+        channels: ChannelLayout::Stereo,
     };
-    let cat_json = Bytes::from(MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap());
-    pub_client.send_subgroup_objects(
-        TrackAlias(1),
-        GroupId(0),
-        PublisherPriority(0),
-        &[(0, vec![], cat_json)],
-        true,
-    );
 
-    // GOP 0: KeyFrame + P-frame + Opus packet
-    pub_client.send_subgroup_objects(
-        TrackAlias(2),
-        GroupId(0),
-        PublisherPriority(64),
-        &[
-            (
-                0,
-                vec![
-                    LocProperty::Timestamp(0),
-                    LocProperty::VideoFrameMarking(VideoFrameMarking::keyframe()),
-                ],
-                make_annexb_idr_with_sps_pps(),
-            ),
-            (
-                1,
-                vec![
-                    LocProperty::Timestamp(33_333),
-                    LocProperty::VideoFrameMarking(VideoFrameMarking::delta_frame(true)),
-                ],
-                make_annexb_p_frame(),
-            ),
-        ],
-        true,
-    );
-    pub_client.send_subgroup_objects(
-        TrackAlias(3),
-        GroupId(0),
-        PublisherPriority(32),
-        &[
-            (
-                0,
-                vec![LocProperty::Timestamp(20_000)],
-                Bytes::from_static(b"opus-frame-0"),
-            ),
-            (
-                1,
-                vec![LocProperty::Timestamp(40_000)],
-                Bytes::from_static(b"opus-frame-1"),
-            ),
-            (
-                2,
-                vec![LocProperty::Timestamp(60_000)],
-                Bytes::from_static(b"opus-frame-2"),
-            ),
-        ],
-        true,
-    );
+    pub_tx
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_tx
+        .send(MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+        })
+        .await
+        .unwrap();
 
-    // GOP 1: Second KeyFrame + Audio so StreamCenter MixQueue flushes both GOP 0 and GOP 1
-    pub_client.send_subgroup_objects(
-        TrackAlias(2),
-        GroupId(1),
-        PublisherPriority(64),
-        &[(
-            0,
-            vec![
-                LocProperty::Timestamp(66_666),
-                LocProperty::VideoFrameMarking(VideoFrameMarking::keyframe()),
-            ],
-            make_annexb_idr_with_sps_pps(),
-        )],
-        false,
-    );
-    pub_client.send_subgroup_objects(
-        TrackAlias(3),
-        GroupId(1),
-        PublisherPriority(32),
-        &[(
-            0,
-            vec![LocProperty::Timestamp(80_000)],
-            Bytes::from_static(b"opus-frame-3"),
-        )],
-        false,
-    );
-
-    for _ in 0..8 {
-        pub_client.step_io().await;
+    // GOP 0 + GOP 1 frames
+    for (ts_ms, is_key) in [(0u64, true), (33, false), (66, true)] {
+        let nals = if is_key {
+            vec![sps_nal.clone(), pps_nal.clone(), idr_nal.clone()]
+        } else {
+            vec![p_nal.clone()]
+        };
+        pub_tx
+            .send(MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    if is_key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                ),
+                payload: VideoFrameUnit::H264 { nal_units: nals },
+            })
+            .await
+            .unwrap();
+        pub_tx
+            .send(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ts_ms * 1_000_000,
+                ),
+                payload: Bytes::from_static(b"opus-frame-moq"),
+            })
+            .await
+            .unwrap();
     }
 
-    // Verify cross-protocol HTTP-FLV subscriber received VideoConfig + Video + Audio from MoQ publisher!
-    let mut got_vcfg = false;
-    let mut got_video = 0usize;
-    let mut got_audio = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && (!got_vcfg || got_video < 2 || got_audio < 1) {
-        pub_client.step_io().await;
-        while let Ok(f) = flv_sub.media_receiver.try_recv() {
-            match f {
-                MediaFrame::VideoConfig { .. } => got_vcfg = true,
-                MediaFrame::Video { .. } => got_video += 1,
-                MediaFrame::Audio { .. } => got_audio += 1,
-                _ => {}
+    // Wait briefly for publisher ingest registration, then attach cross-protocol HTTP-FLV StreamCenter subscriber
+    let mut flv_sub = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (flv_tx, flv_rx) = oneshot::channel();
+            sc_tx
+                .send(StreamCenterEvent::Subscribe {
+                    stream_id: StreamIdentifier {
+                        app: "live".to_owned(),
+                        stream_name: "moq_e2e".to_owned(),
+                    },
+                    protocol: PlayProtocol::HTTPFLV,
+                    endpoint: EndpointInfo::new(Some("flv-bridge-check".to_owned()), None),
+                    context: HashMap::from([("backtraceGopCnt".to_owned(), "1".to_owned())]),
+                    result_sender: flv_tx,
+                })
+                .unwrap();
+            if let Ok(Ok(sub)) = flv_rx.await {
+                break sub;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for MoQ stream registration in StreamCenter"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+
+    // 3. Connect WebTransport over HTTP/3 (`ALPN: h3`) Subscriber via `MoqClient` with `MemoryTap`
+    let sub_tap = MemoryTap::new();
+    let sub_client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash.clone()]),
+    )
+    .with_tap(sub_tap.clone());
+    let (sink, mut wt_rx) = FuturesMpscMediaSink::channel(64);
+    let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
+    let pull_url = wt_url.clone();
+    let pull_task = tokio::spawn(async move {
+        sub_client
+            .pull_into_sink(&pull_url, sink, Some(sub_ctrl_rx))
+            .await
+    });
+
+    let mut flv_got_vcfg = false;
+    let mut flv_got_video = 0usize;
+    let mut flv_got_audio = 0usize;
+    let mut wt_got_vcfg = false;
+    let mut wt_got_video = 0usize;
+    let mut wt_got_audio = 0usize;
+
+    let mut ts_ms = 100u64;
+    let mut tick = interval(Duration::from_millis(25));
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    while Instant::now() < deadline
+        && (!flv_got_vcfg
+            || flv_got_video < 2
+            || flv_got_audio < 1
+            || !wt_got_vcfg
+            || wt_got_video < 1
+            || wt_got_audio < 1)
+    {
+        tokio::select! {
+            maybe_wt = wt_rx.next() => {
+                if let Some(item) = maybe_wt {
+                    match item.frame {
+                        MediaFrame::VideoConfig { .. } => wt_got_vcfg = true,
+                        MediaFrame::Video { .. } => wt_got_video += 1,
+                        MediaFrame::Audio { .. } => wt_got_audio += 1,
+                        _ => {}
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let _ = pub_tx.try_send(MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![sps_nal.clone(), pps_nal.clone(), idr_nal.clone()],
+                    },
+                });
+                let _ = pub_tx.try_send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        ts_ms * 1_000_000,
+                    ),
+                    payload: Bytes::from_static(b"opus-live-tick"),
+                });
+                ts_ms += 33;
+
+                while let Ok(f) = flv_sub.media_receiver.try_recv() {
+                    match f {
+                        MediaFrame::VideoConfig { .. } => flv_got_vcfg = true,
+                        MediaFrame::Video { .. } => flv_got_video += 1,
+                        MediaFrame::Audio { .. } => flv_got_audio += 1,
+                        _ => {}
+                    }
+                }
             }
         }
     }
-    assert!(
-        got_vcfg,
-        "HTTP-FLV subscriber did not receive VideoConfig from MoQ publisher"
-    );
-    assert!(got_video >= 2, "expected >=2 video frames, got {got_video}");
-    assert!(got_audio >= 1, "expected >=1 audio frames, got {got_audio}");
 
-    // 3. Connect a WebTransport over HTTP/3 (`ALPN: h3`) Subscriber on the SAME UDP port!
-    let mut sub_wt = timeout(
-        Duration::from_secs(5),
-        TestQuicMoqClient::connect(moq_addr, ALPN_H3, &cert_hash, "/moq/live/moq_e2e"),
-    )
-    .await
-    .expect("WebTransport subscriber handshake timed out");
+    assert!(flv_got_vcfg && flv_got_video >= 2 && flv_got_audio >= 1);
+    assert!(wt_got_vcfg && wt_got_video >= 1 && wt_got_audio >= 1);
 
-    for (req_id, tname) in [(0u64, "catalog"), (2, "video"), (4, "audio")] {
-        let (_, reply) = sub_wt
-            .send_request_and_wait_reply(RequestStreamMessage::Subscribe(SubscribeRequest {
-                request_id: RequestId(req_id),
-                track: FullTrackName::new(ns.clone(), tname),
-                parameters: vec![],
-            }))
-            .await;
-        assert!(
-            matches!(reply, RequestStreamMessage::SubscribeOk(_)),
-            "expected SubscribeOk for {tname}, got {reply:?}"
-        );
-    }
-
-    // Push live P-frame + Audio from publisher so MixQueue flushes and live egress delivers alongside GOP bootstrap
-    pub_client.send_subgroup_objects(
-        TrackAlias(2),
-        GroupId(1),
-        PublisherPriority(64),
-        &[(
-            1,
-            vec![
-                LocProperty::Timestamp(100_000),
-                LocProperty::VideoFrameMarking(VideoFrameMarking::delta_frame(true)),
-            ],
-            make_annexb_p_frame(),
-        )],
-        true,
-    );
-    pub_client.send_subgroup_objects(
-        TrackAlias(3),
-        GroupId(1),
-        PublisherPriority(32),
-        &[(
-            1,
-            vec![LocProperty::Timestamp(100_000)],
-            Bytes::from_static(b"opus-frame-4"),
-        )],
-        true,
-    );
-
-    // Flush publisher UDP datagrams and let subscriber ingest the GOP bootstrap + live frames before issuing FETCH
-    for _ in 0..8 {
-        pub_client.step_io().await;
-        sub_wt.step_io().await;
-    }
-
-    // Issue a standalone FETCH for video Group 0..=1 over WebTransport
-    let (_, fetch_reply) = sub_wt
-        .send_request_and_wait_reply(RequestStreamMessage::Fetch(FetchRequest {
-            request_id: RequestId(6),
-            subscriber_priority: moq_formats::primitives::SubscriberPriority(128),
-            group_order: GroupOrder::Ascending,
-            mode: FetchMode::Standalone {
-                track: FullTrackName::new(ns.clone(), "video"),
-                start: Location {
-                    group: GroupId(0),
-                    object: ObjectId(0),
-                },
-                end: Location {
-                    group: GroupId(1),
-                    object: ObjectId(10),
-                },
-            },
-            parameters: vec![],
-        }))
-        .await;
-    assert!(
-        matches!(fetch_reply, RequestStreamMessage::FetchOk(_)),
-        "expected FetchOk, got {fetch_reply:?}"
-    );
-
-    // Drive both clients briefly to receive Subgroup + Fetch uni streams
-    for _ in 0..12 {
-        pub_client.step_io().await;
-        sub_wt.step_io().await;
-    }
-
-    let (subgroups, fetches) = collect_decoded_uni_streams(&sub_wt);
-    assert!(
-        subgroups.len() >= 2,
-        "expected WebTransport subscriber to receive catalog + media Subgroup streams, got {}",
-        subgroups.len()
-    );
-    assert!(
-        !fetches.is_empty(),
-        "expected WebTransport subscriber to receive FETCH data stream"
-    );
-
-    // Verify decoded MSF Catalog snapshot sent by YAMS MoqEgressEngine contains `avc1.*` + initData
-    let found_catalog = subgroups.iter().any(|(_, objs)| {
-        objs.iter().any(|o| {
-            matches!(
-                MsfCatalogDocument::from_json_slice(&o.payload),
-                Ok(MsfCatalogDocument::Snapshot(cat))
-                    if cat.tracks.iter().any(|t| t.name == "video" && t.init_data.is_some())
-            )
-        })
+    // Verify decoded MSF Catalog snapshot captured by subscriber's `MemoryTap` contains `avc1.*` + `initData`
+    let tap_events = sub_tap.snapshot();
+    let found_catalog = tap_events.iter().any(|(_, ev)| match ev {
+        TapEvent::Signaling(TapSignalingEvent::MsfCatalog { raw_json, .. }) => matches!(
+            MsfCatalogDocument::from_json_slice(raw_json),
+            Ok(MsfCatalogDocument::Snapshot(cat))
+                if cat.tracks.iter().any(|t| t.name == "video" && t.init_data.is_some())
+        ),
+        _ => false,
     });
     assert!(
         found_catalog,
@@ -977,6 +386,92 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
             && n["snapshot"]["transport"]["underlay"] == "webtransport"
             && n["snapshot"]["stream_id"] == "live/moq_e2e"
     }));
+
+    // 5. Issue standalone `MoqClient::fetch` over WebTransport for video Group 0..=5 while publisher ticks
+    let pump_tx = pub_tx.clone();
+    let pump_sps = sps_nal.clone();
+    let pump_pps = pps_nal.clone();
+    let pump_idr = idr_nal.clone();
+    let pump_task = tokio::spawn(async move {
+        let mut tick = interval(Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            if pump_tx
+                .send(MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![pump_sps.clone(), pump_pps.clone(), pump_idr.clone()],
+                    },
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if pump_tx
+                .send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        ts_ms * 1_000_000,
+                    ),
+                    payload: Bytes::from_static(b"opus-fetch-tick"),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            ts_ms += 33;
+        }
+    });
+
+    let fetch_client =
+        MoqClient::new(MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]));
+    let fetch_batch = timeout(
+        Duration::from_secs(4),
+        fetch_client.fetch(
+            &wt_url,
+            "video",
+            Location {
+                group: GroupId(0),
+                object: ObjectId(0),
+            },
+            Location {
+                group: GroupId(10),
+                object: ObjectId(10),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        !fetch_batch.objects.is_empty(),
+        "expected standalone WebTransport FETCH to retrieve cached video objects"
+    );
+
+    pump_task.abort();
+    let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
+    let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
+    drop(pub_tx);
+    timeout(Duration::from_secs(3), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(3), push_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1003,7 +498,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         let _ = moq_srv.run().await;
     });
 
-    // 1. Publish into StreamCenter simulating an RTMP/WebRTC upstream source
+    // 1. Publish into StreamCenter simulating an RTMP upstream source
     let stream_id = StreamIdentifier {
         app: "live".to_owned(),
         stream_name: "rtmp_src".to_owned(),
@@ -1012,7 +507,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     sc_tx
         .send(StreamCenterEvent::Publish {
             protocol: PublishProtocol::RTMP,
-            stream_id: stream_id.clone(),
+            stream_id,
             endpoint: EndpointInfo::new(Some("rtmp-pub-1".to_owned()), None),
             track_ids: Box::new(StreamTrackIds::default()),
             context: HashMap::new(),
@@ -1021,15 +516,13 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         .unwrap();
     let pub_resp = pub_rx.await.unwrap().unwrap();
 
-    let vcfg = make_test_video_config();
+    let (sps_nal, pps_nal, idr_nal, p_nal, vcfg) = make_test_video_config();
     let acfg = AudioConfig::Opus(OpusConfig::default());
     let afmt = AudioFormat {
         sample_rate: SampleRate::Hz48000,
         sample_format: SampleFormat::S16,
         channels: ChannelLayout::Stereo,
     };
-    let idr_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_IDR_NALU)).unwrap();
-    let p_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
 
     pub_resp
         .frame_sender
@@ -1058,7 +551,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
                 MediaFrameTimestamp::with_timestamp_nano(0),
             ),
             payload: VideoFrameUnit::H264 {
-                nal_units: vec![idr_nal],
+                nal_units: vec![sps_nal.clone(), pps_nal.clone(), idr_nal.clone()],
             },
         })
         .await
@@ -1078,98 +571,73 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         })
         .await
         .unwrap();
-    pub_resp
-        .frame_sender
-        .send(MediaFrame::Video {
-            frame_info: VideoFrameInfo::new(
-                VideoCodecCommon::AVC,
-                FrameType::CodedFrames,
-                MediaFrameTimestamp::with_timestamp_nano(33_333_000),
-            ),
-            payload: VideoFrameUnit::H264 {
-                nal_units: vec![p_nal.clone()],
-            },
-        })
-        .await
-        .unwrap();
-    pub_resp
-        .frame_sender
-        .send(MediaFrame::Audio {
-            frame_info: AudioFrameInfo::new(
-                AudioCodecCommon::OPUS,
-                FrameType::CodedFrames,
-                SampleRate::Hz48000,
-                SampleFormat::S16,
-                ChannelLayout::Stereo,
-                40_000_000,
-            ),
-            payload: Bytes::from_static(b"rtmp-bridged-audio-1"),
-        })
-        .await
-        .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
 
-    // 2. Connect MoQ subscriber and verify GOP fast-start + synthesized MSF catalog + live A/V delivery
-    let moq_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), moq_port);
-    let mut sub = timeout(
-        Duration::from_secs(5),
-        TestQuicMoqClient::connect(moq_addr, ALPN_MOQT, &cert_hash, "/moq/live/rtmp_src"),
-    )
-    .await
-    .unwrap();
+    // 2. Connect MoQ subscriber via `MoqClient` and verify GOP fast-start + synthesized MSF catalog + live A/V delivery
+    let url = format!("moqt://127.0.0.1:{moq_port}/moq/live/rtmp_src");
+    let sub_client =
+        MoqClient::new(MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]));
+    let (sink, mut sub_rx) = FuturesMpscMediaSink::channel(64);
+    let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
+    let pull_task = tokio::spawn(async move {
+        sub_client
+            .pull_into_sink(&url, sink, Some(sub_ctrl_rx))
+            .await
+    });
 
-    let ns = TrackNamespace::from_yams_stream("live", "rtmp_src");
-    for (req_id, tname) in [(0u64, "catalog"), (2, "video"), (4, "audio")] {
-        let (_, reply) = sub
-            .send_request_and_wait_reply(RequestStreamMessage::Subscribe(SubscribeRequest {
-                request_id: RequestId(req_id),
-                track: FullTrackName::new(ns.clone(), tname),
-                parameters: vec![],
-            }))
-            .await;
-        assert!(matches!(reply, RequestStreamMessage::SubscribeOk(_)));
+    let mut got_vcfg = false;
+    let mut got_acfg = false;
+    let mut got_video = false;
+    let mut got_audio = false;
+    let mut ts_ms = 33u64;
+    let mut tick = interval(Duration::from_millis(25));
+    let deadline = Instant::now() + Duration::from_secs(4);
+
+    while Instant::now() < deadline && (!got_vcfg || !got_acfg || !got_video || !got_audio) {
+        tokio::select! {
+            maybe_item = sub_rx.next() => {
+                let Some(item) = maybe_item else { break; };
+                match item.frame {
+                    MediaFrame::VideoConfig { .. } => got_vcfg = true,
+                    MediaFrame::AudioConfig { .. } => got_acfg = true,
+                    MediaFrame::Video { .. } => got_video = true,
+                    MediaFrame::Audio { .. } => got_audio = true,
+                    MediaFrame::Metadata { .. } => {}
+                }
+            }
+            _ = tick.tick() => {
+                let _ = pub_resp.frame_sender.try_send(MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::CodedFrames,
+                        MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![p_nal.clone()],
+                    },
+                });
+                let _ = pub_resp.frame_sender.try_send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        ts_ms * 1_000_000,
+                    ),
+                    payload: Bytes::from_static(b"rtmp-bridged-audio-live"),
+                });
+                ts_ms += 33;
+            }
+        }
     }
 
-    // Emit next live RTMP A/V tick so StreamSource::on_new_consumer flushes GOP cache + live frames
-    pub_resp
-        .frame_sender
-        .send(MediaFrame::Video {
-            frame_info: VideoFrameInfo::new(
-                VideoCodecCommon::AVC,
-                FrameType::CodedFrames,
-                MediaFrameTimestamp::with_timestamp_nano(66_666_000),
-            ),
-            payload: VideoFrameUnit::H264 {
-                nal_units: vec![p_nal],
-            },
-        })
+    assert!(got_vcfg && got_acfg && got_video && got_audio);
+    let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
+    timeout(Duration::from_secs(3), pull_task)
         .await
+        .unwrap()
+        .unwrap()
         .unwrap();
-    pub_resp
-        .frame_sender
-        .send(MediaFrame::Audio {
-            frame_info: AudioFrameInfo::new(
-                AudioCodecCommon::OPUS,
-                FrameType::CodedFrames,
-                SampleRate::Hz48000,
-                SampleFormat::S16,
-                ChannelLayout::Stereo,
-                60_000_000,
-            ),
-            payload: Bytes::from_static(b"rtmp-bridged-audio-2"),
-        })
-        .await
-        .unwrap();
-
-    for _ in 0..10 {
-        sub.step_io().await;
-    }
-
-    let (subgroups, _) = collect_decoded_uni_streams(&sub);
-    assert!(
-        subgroups.len() >= 3,
-        "expected catalog + video + audio fast-start Subgroup streams from RTMP source, got {}",
-        subgroups.len()
-    );
 }

@@ -27,7 +27,7 @@ use stream_center::{
     events::{EndpointInfo, StreamCenterEvent, StreamTrackIds},
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
-use stun_server::tx_pool::extract_transaction_tag;
+use stun_proto::tx_pool::extract_transaction_tag;
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, oneshot},
@@ -172,12 +172,15 @@ impl WebRtcServer {
                 recv4 = recv_udp_opt(udp_sockets.v4.as_deref(), &mut recv_buf_v4) => {
                     match recv4 {
                         Ok((n, src_addr)) => {
-                            self.dispatch_packet(IncomingPacket {
-                                transport_id: TransportId::UdpV4,
-                                src_addr,
-                                tcp_tx: None,
-                                data: recv_buf_v4[..n].to_vec(),
-                            });
+                            self.dispatch_packet(
+                                IncomingPacket {
+                                    transport_id: TransportId::UdpV4,
+                                    src_addr,
+                                    tcp_tx: None,
+                                    data: recv_buf_v4[..n].to_vec(),
+                                },
+                                &mut notify_rx,
+                            );
                         }
                         Err(err) => {
                             tracing::warn!("WebRtcServer UDPv4 recv_from error: {}", err);
@@ -187,12 +190,15 @@ impl WebRtcServer {
                 recv6 = recv_udp_opt(udp_sockets.v6.as_deref(), &mut recv_buf_v6) => {
                     match recv6 {
                         Ok((n, src_addr)) => {
-                            self.dispatch_packet(IncomingPacket {
-                                transport_id: TransportId::UdpV6,
-                                src_addr,
-                                tcp_tx: None,
-                                data: recv_buf_v6[..n].to_vec(),
-                            });
+                            self.dispatch_packet(
+                                IncomingPacket {
+                                    transport_id: TransportId::UdpV6,
+                                    src_addr,
+                                    tcp_tx: None,
+                                    data: recv_buf_v6[..n].to_vec(),
+                                },
+                                &mut notify_rx,
+                            );
                         }
                         Err(err) => {
                             tracing::warn!("WebRtcServer UDPv6 recv_from error: {}", err);
@@ -213,7 +219,7 @@ impl WebRtcServer {
                 }
                 Some(tcp_ev) = tcp_ev_rx.recv() => {
                     match tcp_ev {
-                        TcpMuxEvent::Packet(pkt) => self.dispatch_packet(pkt),
+                        TcpMuxEvent::Packet(pkt) => self.dispatch_packet(pkt, &mut notify_rx),
                         TcpMuxEvent::Closed(conn_id) => {
                             self.tcp_routes.remove(&conn_id);
                         }
@@ -285,7 +291,15 @@ impl WebRtcServer {
         }
     }
 
-    fn dispatch_packet(&mut self, pkt: IncomingPacket) {
+    fn dispatch_packet(
+        &mut self,
+        pkt: IncomingPacket,
+        notify_rx: &mut mpsc::UnboundedReceiver<SessionNotify>,
+    ) {
+        while let Ok(notify) = notify_rx.try_recv() {
+            self.handle_session_notify(notify);
+        }
+
         if let TransportId::Tcp(conn_id) = pkt.transport_id
             && let Some(entry) = self.tcp_routes.get(&conn_id)
         {
@@ -428,6 +442,10 @@ impl WebRtcServer {
                 .as_ref()
                 .map(|t| t.simulcast_layers.iter().map(|l| l.rid.clone()).collect())
                 .unwrap_or_default(),
+            announced_video_codec: negotiated
+                .video
+                .as_ref()
+                .map(|t| codec_common::video::VideoCodecCommon::from(t.codec)),
         };
 
         let (res_tx, res_rx) = oneshot::channel();
@@ -591,7 +609,8 @@ impl WebRtcServer {
             preferred_video_codec: desc
                 .video_config
                 .as_ref()
-                .map(codec_common::video::VideoCodecCommon::from),
+                .map(codec_common::video::VideoCodecCommon::from)
+                .or(desc.track_ids.announced_video_codec),
         };
 
         let negotiated = match req.offer_sdp.as_deref() {

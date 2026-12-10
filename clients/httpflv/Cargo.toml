@@ -1,0 +1,42 @@
+[package]
+name = "httpflv-client"
+description = "Sans-I/O FLV / Enhanced FLV stream demux engine and dual-backend HTTP/HTTPS-FLV pull client with zero-cost WireTap lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = ["hyper-client"]
+hyper-client = ["client-utils/hyper-client"]
+
+[dependencies]
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+client-utils = { workspace = true, default-features = false }
+flv-adapter = { workspace = true }
+flv-formats = { workspace = true }
+wire-codec = { workspace = true }
+
+[dev-dependencies]
+codec-aac = { workspace = true }
+codec-av1 = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+codec-hevc = { workspace = true }
+codec-opus = { workspace = true }
+codec-vp8 = { workspace = true }
+codec-vp9 = { workspace = true }
+futures = { workspace = true }
+http-server = { workspace = true }
+server-utils = { workspace = true }
+stream-center = { workspace = true }
+uuid = { workspace = true, features = ["v7", "fast-rng"] }

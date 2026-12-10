@@ -1,4 +1,5 @@
 use thiserror::Error;
+use webrtc_proto::errors::WebRtcProtoError;
 
 #[derive(Debug, Error)]
 pub enum WebRtcServerError {
@@ -28,6 +29,22 @@ pub enum WebRtcServerError {
     Ice(String),
     #[error("session not found: {0}")]
     SessionNotFound(String),
+}
+
+impl From<WebRtcProtoError> for WebRtcServerError {
+    fn from(err: WebRtcProtoError) -> Self {
+        match err {
+            WebRtcProtoError::Io(e) => Self::Io(e),
+            WebRtcProtoError::Sdp(e) => Self::Sdp(e),
+            WebRtcProtoError::Stun(e) => Self::Stun(e),
+            WebRtcProtoError::RtpFormat(e) => Self::RtpFormat(e),
+            WebRtcProtoError::Cert(msg) => Self::Cert(msg),
+            WebRtcProtoError::Dtls(msg) => Self::Dtls(msg),
+            WebRtcProtoError::Srtp(msg) => Self::Srtp(msg),
+            WebRtcProtoError::Negotiation(msg) => Self::Negotiation(msg),
+            WebRtcProtoError::Ice(msg) => Self::Ice(msg),
+        }
+    }
 }
 
 pub type WebRtcServerResult<T> = Result<T, WebRtcServerError>;
