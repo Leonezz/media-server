@@ -1,4 +1,4 @@
-use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor, WireSchema};
+use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor};
 
 use crate::{
     errors::AACCodecError,
@@ -12,29 +12,12 @@ use crate::{
 
 use super::{GAExtension, GASpecificConfig};
 
-#[derive(WireSchema)]
-#[wire(name = "aac_ga_specific_config")]
-#[wire_transient(frame_length_flag)]
-#[wire_transient(depends_on_core_coder)]
-#[wire_transient(core_coder_delay)]
-#[wire_transient(extension_flag)]
-#[wire_scope(program_config_element)]
-#[wire_transient(layer_nr)]
-#[wire_scope(extension)]
-#[wire_transient(num_of_sub_frame)]
-#[wire_transient(layer_length)]
-#[wire_transient(aac_section_data_resilience_flag)]
-#[wire_transient(aac_scalefactor_data_resilience_flag)]
-#[wire_transient(aac_spectral_data_resilience_flag)]
-#[wire_transient(extension_flag3)]
-struct GASpecificConfigSchema;
-
 impl GAExtension {
     pub fn decode_bits_with_cursor<C: BitCursor>(
         cursor: &mut C,
         audio_object_type: AudioObjectType,
     ) -> Result<Self, AACCodecError> {
-        let f = &GASpecificConfigSchema::F;
+        let f = &Self::F;
         let (num_of_sub_frame, layer_length) = if audio_object_type == AudioObjectType::ERBSAC {
             (
                 Some(cursor.bits(f.num_of_sub_frame, 5)? as u8),
@@ -80,7 +63,7 @@ impl GASpecificConfig {
         cursor: &mut C,
         header: (AudioObjectType, u8, SamplingFrequencyIndex),
     ) -> Result<Self, AACCodecError> {
-        let f = &GASpecificConfigSchema::F;
+        let f = &Self::F;
         let (audio_object_type, channel_configuration, _sampling_frequency_index) = header;
         let frame_length_flag = cursor.bit(f.frame_length_flag)?;
         let depends_on_core_coder = cursor.bit(f.depends_on_core_coder)?;

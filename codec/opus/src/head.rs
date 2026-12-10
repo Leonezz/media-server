@@ -347,7 +347,13 @@ impl AmbisonicsLayout {
 }
 
 /// Normative RFC 7845 §5.1.1 & RFC 8486 Channel Mapping Family and multistream routing table.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "channel_mapping_table")]
+#[wire_transient(stream_count)]
+#[wire_transient(coupled_count)]
+#[wire_transient(mapping_entry)]
+#[wire_transient(demixing_matrix_q15)]
+#[wire_transient(raw_mapping)]
 pub enum OpusChannelMapping {
     /// Family `0` (RFC 7845 §5.1.1.1): Single-stream RTP mono (`1`ch) or stereo (`2`ch), no mapping table.
     Family0,
@@ -520,22 +526,13 @@ impl OpusChannelMapping {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "channel_mapping_table")]
-#[wire_transient(stream_count)]
-#[wire_transient(coupled_count)]
-#[wire_transient(mapping_entry)]
-#[wire_transient(demixing_matrix_q15)]
-#[wire_transient(raw_mapping)]
-struct OpusChannelMappingSchema {}
-
 impl OpusChannelMapping {
     pub(crate) fn decode_table_wire<C: ByteCursor>(
         c: &mut C,
         family: u8,
         output_channel_count: NonZeroU8,
     ) -> OpusCodecResult<Self> {
-        let mf = &OpusChannelMappingSchema::F;
+        let mf = &Self::F;
         let ch = output_channel_count.get();
         if family == 0 {
             let m = Self::Family0;
@@ -696,7 +693,7 @@ fn read_mapping_entries_wire<C: ByteCursor>(
     c: &mut C,
     count: usize,
 ) -> OpusCodecResult<Vec<ChannelMapEntry>> {
-    let mf = &OpusChannelMappingSchema::F;
+    let mf = &OpusChannelMapping::F;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(ChannelMapEntry::from_byte(c.u8(mf.mapping_entry)?));

@@ -8,14 +8,17 @@ use crate::errors::RtpError;
 
 use super::simple_ntp::SimpleShortNtp;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_report_block")]
 pub struct ReportBlock {
+    #[wire(hex)]
     pub ssrc: u32,
     pub fraction_lost: f64,
     pub cumulative_packet_lost: i32,
     pub highest_sequence_number_received: u16,
     pub sequence_number_cycles: u16,
     pub interarrival_jitter: u32,
+    #[wire(hex)]
     pub last_sender_report_timestamp: SimpleShortNtp,
     /// The delay, expressed in units of 1/65536 seconds,
     /// between receiving the last SR packet from source SSRC n
@@ -33,24 +36,12 @@ impl ReportBlock {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_report_block")]
-#[wire_transient(ssrc, hex)]
-#[wire_transient(fraction_lost)]
-#[wire_transient(cumulative_packet_lost)]
-#[wire_transient(sequence_number_cycles)]
-#[wire_transient(highest_sequence_number_received)]
-#[wire_transient(interarrival_jitter)]
-#[wire_transient(last_sender_report_timestamp, hex)]
-#[wire_transient(delay_since_last_sender_report)]
-struct ReportBlockSchema;
-
 impl WireInspect for ReportBlock {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &ReportBlockSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &ReportBlockSchema::F;
+        let f = &Self::F;
         let ssrc = cursor.u32_be(f.ssrc)?;
         let fraction_lost = cursor.u8(f.fraction_lost)?;
         let cumulative_packet_lost = cursor.i24_be(f.cumulative_packet_lost)?;

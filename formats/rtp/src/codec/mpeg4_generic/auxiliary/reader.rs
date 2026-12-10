@@ -2,28 +2,21 @@ use num::ToPrimitive;
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitRead, ByteCursor, ByteReader, MsbBitReader, StructSchema, WireDecodeWith, WireInspectWith,
-    WireSchema,
 };
 
 use crate::codec::mpeg4_generic::{errors::RtpMpeg4Error, parameters::rfc3640::RtpMpeg4Fmtp};
 
 use super::AuxiliaryData;
 
-#[derive(WireSchema)]
-#[wire(name = "auxiliary_data")]
-#[wire_transient(auxiliary_data_size)]
-#[wire_transient(data)]
-struct AuxiliaryDataSchema;
-
 impl WireInspectWith<&RtpMpeg4Fmtp> for AuxiliaryData {
     type Error = RtpMpeg4Error;
-    const SCHEMA: &'static StructSchema = &AuxiliaryDataSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         param: &RtpMpeg4Fmtp,
     ) -> Result<Self, Self::Error> {
-        let f = &AuxiliaryDataSchema::F;
+        let f = &Self::F;
         let auxiliary_data_size_length = param.auxiliary_data_size_length.unwrap_or(0);
         if auxiliary_data_size_length == 0 {
             return Err(RtpMpeg4Error::AuxiliaryDataEmpty);

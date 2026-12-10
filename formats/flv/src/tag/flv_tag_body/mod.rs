@@ -1,6 +1,7 @@
 use std::fmt;
 
 use tokio_util::bytes::Bytes;
+use wire_codec::WireSchema;
 
 use super::{
     audio_tag_header::AudioTagHeader,
@@ -11,7 +12,8 @@ use super::{
 pub mod reader;
 pub mod writer;
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "flv_filter")]
 pub struct Filter {
     encryption_header: EncryptionTagHeader,
     filter_params: FilterParams,
@@ -51,7 +53,10 @@ impl fmt::Debug for FLVTagBody {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "flv_tag_body_with_filter")]
+#[wire_transient(payload)]
+#[wire_transient(script_data)]
 pub struct FLVTagBodyWithFilter {
     pub filter: Option<Filter>,
     pub body: FLVTagBody,

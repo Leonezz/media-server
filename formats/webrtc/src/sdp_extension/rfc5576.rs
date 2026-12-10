@@ -9,7 +9,8 @@ use sdp_formats::{
 
 use super::rfc8830::Msid;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_ssrc")]
 pub struct Ssrc {
     pub id: u32,
     pub attribute: String,
@@ -86,19 +87,12 @@ impl SdpAttributeExtension for Ssrc {
     }
 }
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_ssrc")]
-#[wire_transient(id)]
-#[wire_transient(attribute)]
-#[wire_transient(value)]
-struct SsrcSchema;
-
 impl wire_codec::TextInspect for Ssrc {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &SsrcSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SsrcSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let (id_str, rest) = s
             .trim()
@@ -188,9 +182,11 @@ impl fmt::Display for SsrcGroupSemantics {
 }
 
 /// RFC 5576 §4.2 `a=ssrc-group:<semantics> <ssrc-id> ...` attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_ssrc_group")]
 pub struct SsrcGroup {
     pub semantics: SsrcGroupSemantics,
+    #[wire(rename = "ssrc")]
     pub ssrcs: Vec<u32>,
 }
 
@@ -252,18 +248,12 @@ impl SdpAttributeExtension for SsrcGroup {
 
 impl wire_codec::InspectLabel for SsrcGroupSemantics {}
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_ssrc_group")]
-#[wire_transient(semantics)]
-#[wire_transient(ssrc)]
-struct SsrcGroupSchema;
-
 impl wire_codec::TextInspect for SsrcGroup {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &SsrcGroupSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SsrcGroupSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
         let sem_raw = parts
@@ -274,7 +264,7 @@ impl wire_codec::TextInspect for SsrcGroup {
         })?;
         let mut ssrcs = Vec::new();
         for tok in parts {
-            let id: u32 = cursor.parse_uint_str(f.ssrc, tok, |e| {
+            let id: u32 = cursor.parse_uint_str(f.ssrcs, tok, |e| {
                 format!("invalid ssrc '{}' in ssrc-group: {}", tok, e)
             })?;
             ssrcs.push(id);

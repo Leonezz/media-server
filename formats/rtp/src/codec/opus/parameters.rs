@@ -232,7 +232,8 @@ impl fmt::Display for OpusPtimeMs {
 }
 
 /// Normative RFC 7587 §6.1 SDP `a=fmtp` parameters for `opus/48000/2`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtp_opus_fmtp")]
 pub struct RtpOpusFmtp {
     /// Maximum playback sample rate in Hz (`8000..=48000`, default `48000`).
     pub maxplaybackrate: Option<OpusSampleRateHint>,
@@ -324,27 +325,12 @@ impl wire_codec::InspectLabel for OpusSampleRateHint {}
 impl wire_codec::InspectLabel for OpusBitrateBps {}
 impl wire_codec::InspectLabel for OpusPtimeMs {}
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_opus_fmtp")]
-#[wire_transient(maxplaybackrate)]
-#[wire_transient(sprop_maxcapturerate)]
-#[wire_transient(maxaveragebitrate)]
-#[wire_transient(stereo)]
-#[wire_transient(sprop_stereo)]
-#[wire_transient(cbr)]
-#[wire_transient(useinbandfec)]
-#[wire_transient(usedtx)]
-#[wire_transient(ptime)]
-#[wire_transient(minptime)]
-#[wire_transient(maxptime)]
-struct RtpOpusFmtpSchema;
-
 impl TextInspect for RtpOpusFmtp {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtpOpusFmtpSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpOpusFmtpSchema::F;
+        let f = &Self::F;
         let mut out = Self::default();
         for part in cursor.remaining_str().split(';') {
             let trimmed = part.trim();

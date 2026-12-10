@@ -127,8 +127,10 @@ impl From<FuIndicator> for u8 {
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtp_h264_fu_a")]
 pub struct FUAPacket {
+    #[wire(skip)]
     pub indicator: FuIndicator,
     pub fu_header: FUHeader,
     pub payload: Bytes,
@@ -141,21 +143,15 @@ impl FUAPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_fu_a")]
-#[wire_transient(fu_header)]
-#[wire_transient(payload)]
-struct FUAPacketSchema;
-
 impl WireInspectWith<FuIndicator> for FUAPacket {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &FUAPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         indicator: FuIndicator,
     ) -> Result<Self, Self::Error> {
-        let f = &FUAPacketSchema::F;
+        let f = &Self::F;
         let fu_header: FUHeader = cursor.u8(f.fu_header)?.into();
         let payload = cursor.remaining_bytes(f.payload);
         Ok(Self {
@@ -207,8 +203,10 @@ impl WireEncode for FUAPacket {
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_fu_b")]
 pub struct FUBPacket {
+    #[wire(skip)]
     pub indicator: FuIndicator,
     pub fu_header: FUHeader,
     pub decode_order_number: u16,
@@ -222,22 +220,15 @@ impl FUBPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_fu_b")]
-#[wire_transient(fu_header)]
-#[wire_transient(decode_order_number)]
-#[wire_transient(payload)]
-struct FUBPacketSchema;
-
 impl WireInspectWith<FuIndicator> for FUBPacket {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &FUBPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         indicator: FuIndicator,
     ) -> Result<Self, Self::Error> {
-        let f = &FUBPacketSchema::F;
+        let f = &Self::F;
         let fu_header: FUHeader = cursor.u8(f.fu_header)?.into();
         let decode_order_number = cursor.u16_be(f.decode_order_number)?;
         let payload = cursor.remaining_bytes(f.payload);
@@ -278,7 +269,8 @@ impl WireEncode for FUBPacket {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_fragmented_unit")]
 pub enum FragmentedUnit {
     FuA(FUAPacket),
     FuB(FUBPacket),
@@ -294,13 +286,9 @@ impl FragmentedUnit {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_fragmented_unit")]
-struct FragmentedUnitSchema;
-
 impl WireInspectWith<FuIndicator> for FragmentedUnit {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &FragmentedUnitSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,

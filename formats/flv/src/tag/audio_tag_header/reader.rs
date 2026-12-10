@@ -1,21 +1,15 @@
 use tokio_util::bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireInspectWith,
-    WireSchema,
 };
 
 use crate::{errors::FLVError, tag::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader};
 
 use super::{AudioTagHeader, LegacyAudioTagHeader, SoundFormat, SoundRate, SoundSize, SoundType};
 
-#[derive(WireSchema)]
-#[wire(name = "audio_tag_header")]
-#[wire_transient(enhanced)]
-struct AudioTagHeaderSchema;
-
 impl WireInspect for AudioTagHeader {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &AudioTagHeaderSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let mut first = [0u8; 1];
@@ -23,8 +17,8 @@ impl WireInspect for AudioTagHeader {
             return Err(FLVError::Wire(wire_codec::WireCodecError::eof_bytes(1, 0)));
         }
         if ((first[0] >> 4) & 0b1111) == 9 {
-            let ex_header = c.scope(AudioTagHeaderSchema::F.enhanced, |ec| {
-                let header = ec.u8(AudioTagHeaderSchema::F.enhanced)?;
+            let ex_header = c.scope(Self::F.enhanced, |ec| {
+                let header = ec.u8(Self::F.enhanced)?;
                 ExAudioTagHeader::decode_wire_with(ec, header)
             })?;
             return Ok(AudioTagHeader::Enhanced(ex_header));

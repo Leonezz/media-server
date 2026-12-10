@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use wire_codec::InspectLabel;
+use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{
     errors::FLVError,
@@ -185,13 +185,26 @@ pub struct VideoTrackInfo {
     pub composition_time: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "ex_video_tag_header")]
+#[wire_transient(mod_ex_data_size)]
+#[wire_transient(mod_ex_data)]
+#[wire_computed(timestamp_nano)]
+#[wire_transient(four_cc, fourcc)]
+#[wire_transient(track_id)]
+#[wire_transient(track_data_size)]
+#[wire_transient(track_payload)]
+#[wire_transient(composition_time)]
 pub struct ExVideoTagHeader {
     pub packet_type: VideoPacketType,
+    #[wire(skip)]
     pub frame_type: FrameTypeFLV,
+    #[wire(skip)]
     pub packet_mod_ex: VideoModEx,
+    #[wire(rename = "multi_track_type")]
     pub track_type: Option<AvMultiTrackType>,
     pub video_command: Option<VideoCommand>,
+    #[wire(skip)]
     pub tracks: HashMap<u8, VideoTrackInfo>,
 }
 

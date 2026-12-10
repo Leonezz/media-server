@@ -1,26 +1,16 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireInspect, WireSchema,
-};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireInspect};
 
 use crate::errors::FLVError;
 
 use super::{EncryptionFilterParams, EncryptionTagHeader, SelectiveEncryptionFilterParams};
 
-#[derive(WireSchema)]
-#[wire(name = "encryption_tag_header")]
-#[wire_transient(num_filters)]
-#[wire_scope(amf_filter_name)]
-#[wire_computed(filter_name)]
-#[wire_transient(length)]
-struct EncryptionTagHeaderSchema;
-
 impl WireInspect for EncryptionTagHeader {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &EncryptionTagHeaderSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &EncryptionTagHeaderSchema::F;
+        let f = &Self::F;
         let num_filters = cursor.u8(f.num_filters)?;
         let name = cursor.scope(f.amf_filter_name, amf_formats::amf0::Value::decode_wire)?;
         let filter_name = match name {
@@ -56,17 +46,12 @@ impl WireDecode for EncryptionTagHeader {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "encryption_filter_params")]
-#[wire_transient(iv)]
-struct EncryptionFilterParamsSchema;
-
 impl WireInspect for EncryptionFilterParams {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &EncryptionFilterParamsSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let iv = cursor.array::<16>(EncryptionFilterParamsSchema::F.iv)?;
+        let iv = cursor.array::<16>(Self::F.iv)?;
         Ok(Self { iv })
     }
 }
@@ -79,18 +64,12 @@ impl WireDecode for EncryptionFilterParams {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "selective_encryption_filter_params")]
-#[wire_transient(encrypted_au)]
-#[wire_transient(iv, hex)]
-struct SelectiveEncryptionFilterParamsSchema;
-
 impl WireInspect for SelectiveEncryptionFilterParams {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &SelectiveEncryptionFilterParamsSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SelectiveEncryptionFilterParamsSchema::F;
+        let f = &Self::F;
         let byte = cursor.u8(f.encrypted_au)?;
         let au = ((byte >> 7) & 0b1) != 0;
         if au {

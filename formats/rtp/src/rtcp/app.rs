@@ -25,10 +25,14 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 /// |                   application-dependent data                ...
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtcp_app_packet")]
 pub struct RtcpAppPacket {
+    #[wire(skip)]
     pub header: RtcpCommonHeader,
+    #[wire(hex)]
     pub ssrc: u32,
+    #[wire(fourcc)]
     pub name: [u8; 4],
     pub payload: Bytes,
 }
@@ -50,16 +54,9 @@ impl RtcpPacketSizeTrait for RtcpAppPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_app_packet")]
-#[wire_transient(ssrc, hex)]
-#[wire_transient(name, fourcc)]
-#[wire_transient(payload)]
-struct RtcpAppPacketSchema;
-
 impl WireInspectWith<RtcpCommonHeader> for RtcpAppPacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpAppPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
@@ -71,7 +68,7 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpAppPacket {
                 header.payload_type
             )));
         }
-        let f = &RtcpAppPacketSchema::F;
+        let f = &Self::F;
         let ssrc = cursor.u32_be(f.ssrc)?;
         let name = cursor.array::<4>(f.name)?;
         let payload = cursor.remaining_bytes(f.payload);

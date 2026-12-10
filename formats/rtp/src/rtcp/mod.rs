@@ -49,7 +49,11 @@ pub trait RtcpPacketTrait {
     fn sde_chunks(&self) -> Option<Vec<sdes::SDESChunk>>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtcp_packet")]
+#[wire_scope(common_header)]
+#[wire_scope(body)]
+#[wire_transient(raw_payload)]
 pub enum RtcpPacket {
     SenderReport(RtcpSenderReport),
     ReceiverReport(RtcpReceiverReport),
@@ -188,22 +192,15 @@ impl RtcpPacketSizeTrait for RtcpPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_packet")]
-#[wire_scope(common_header)]
-#[wire_scope(body)]
-#[wire_transient(raw_payload)]
-struct RtcpPacketSchema;
-
 impl WireInspectWith<RtcpCommonHeader> for RtcpPacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
-        let f = &RtcpPacketSchema::F;
+        let f = &Self::F;
         let bytes_remaining = (header.length as usize) * 4;
         cursor.sub_bytes(f.body, bytes_remaining, |sub| {
             if header.padding && sub.has_remaining() {
@@ -234,10 +231,10 @@ impl WireDecodeWith<RtcpCommonHeader> for RtcpPacket {
 
 impl WireInspect for RtcpPacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtcpPacketSchema::F;
+        let f = &Self::F;
         let header = cursor.scope(f.common_header, RtcpCommonHeader::decode_wire)?;
         Self::decode_wire_with(cursor, header)
     }

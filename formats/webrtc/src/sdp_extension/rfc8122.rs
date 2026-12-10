@@ -7,7 +7,8 @@ use sdp_formats::{
     errors::SDPError,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_fingerprint")]
 pub struct Fingerprint {
     pub hash_func: String,
     pub value: String,
@@ -55,18 +56,12 @@ impl SdpAttributeExtension for Fingerprint {
     }
 }
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_fingerprint")]
-#[wire_transient(hash_func)]
-#[wire_transient(value)]
-struct FingerprintSchema;
-
 impl wire_codec::TextInspect for Fingerprint {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &FingerprintSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &FingerprintSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let (hash_func, value) = s
             .trim()

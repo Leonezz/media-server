@@ -7,7 +7,8 @@ use sdp_formats::{
     errors::SDPError,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_rtcp_fb")]
 pub struct RtcpFb {
     /// Payload type string (numeric PT like `"96"` or wildcard `"*"`).
     pub payload_type: String,
@@ -93,19 +94,12 @@ impl SdpAttributeExtension for RtcpFb {
     }
 }
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_rtcp_fb")]
-#[wire_transient(payload_type)]
-#[wire_transient(fb_type)]
-#[wire_transient(param)]
-struct RtcpFbSchema;
-
 impl wire_codec::TextInspect for RtcpFb {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &RtcpFbSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtcpFbSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
         let pt_tok = parts

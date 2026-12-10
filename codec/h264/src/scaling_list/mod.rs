@@ -2,24 +2,23 @@ pub mod writer;
 
 use wire_codec::{BitCursor, BitRead, BitReadCursor, FieldSpec, WireSchema};
 
-#[derive(WireSchema)]
-#[wire(name = "scaling_list")]
-#[wire_transient(delta_scale)]
-struct ScalingListSchema;
-
 use crate::errors::{H264CodecError, H264CodecResult};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
 pub struct SeqScalingMatrix {
     pub(crate) seq_scaling_list_present_flag: [bool; 12], // u(1)
-    /// if seq_scaling_list_present_flag[i]
+    // if seq_scaling_list_present_flag[i]
+    #[wire(skip)]
     pub scaling_list_4x4: [ScalingListRaw<16>; 6], // TODO-
+    #[wire(skip)]
     pub scaling_list_8x8: [ScalingListRaw<64>; 6],
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(name = "scaling_list")]
 pub struct ScalingListRaw<const C: usize> {
     pub(crate) delta_scale: [Option<i64>; C], // for write only
+    #[wire(skip)]
     pub scale: [i64; C],
 }
 
@@ -71,7 +70,7 @@ impl<const C: usize> ScalingListRaw<C> {
     ) -> H264CodecResult<Self> {
         Self::new_cursor(
             &mut BitReadCursor::new(reader),
-            ScalingListSchema::F.delta_scale,
+            Self::F.delta_scale,
             use_default_scaling_matrix_flag,
         )
     }

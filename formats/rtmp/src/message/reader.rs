@@ -1,7 +1,5 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
-};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 
 use crate::{
     chunk::{ChunkMessageCommonHeader, errors::ChunkMessageError},
@@ -10,27 +8,17 @@ use crate::{
 
 use super::{RtmpMessageType, RtmpUserMessageBody};
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_user_message_body")]
-#[wire_scope(payload)]
-#[wire_scope(command)]
-#[wire_transient(metadata)]
-#[wire_transient(audio)]
-#[wire_transient(video)]
-#[wire_transient(aggregate)]
-struct RtmpUserMessageBodySchema;
-
 impl WireInspectWith<(amf_formats::Version, bool, &ChunkMessageCommonHeader)>
     for RtmpUserMessageBody
 {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpUserMessageBodySchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: (amf_formats::Version, bool, &ChunkMessageCommonHeader),
     ) -> Result<Self, Self::Error> {
-        let f = &RtmpUserMessageBodySchema::F;
+        let f = &Self::F;
         let (version, c2s, header) = header;
         cursor.sub_bytes(
             f.payload,

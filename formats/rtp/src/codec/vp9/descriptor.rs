@@ -420,13 +420,22 @@ impl Vp9PictureGroupEntry {
 }
 
 /// RFC 9628 §4.2.1 Scalability Structure (`SS`, present when `V = 1`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire_transient(ss_header)]
+#[wire_transient(ss_width)]
+#[wire_transient(ss_height)]
+#[wire_transient(ss_n_g)]
+#[wire_transient(ss_pg_header)]
+#[wire_transient(ss_p_diff)]
 pub struct Vp9ScalabilityStructure {
     /// `N_S` (`0..=7`), signaling `N_S + 1` spatial layers.
+    #[wire(skip)]
     spatial_layers_minus_1: u8,
     /// Optional `(width, height)` for each of the `N_S + 1` spatial layers (`Y = 1`).
+    #[wire(skip)]
     pub resolutions: Option<Vec<Vp9SpatialResolution>>,
     /// Optional picture group description (`G = 1`, `0..=255` entries).
+    #[wire(skip)]
     pub picture_group: Option<Vec<Vp9PictureGroupEntry>>,
 }
 
@@ -488,7 +497,7 @@ impl Vp9ScalabilityStructure {
     }
 
     fn decode_ss_cursor<C: ByteCursor>(cursor: &mut C) -> Result<Self, RtpError> {
-        let f = &Vp9PayloadDescriptorSchema::F;
+        let f = &Self::F;
         let hdr = cursor.u8(f.ss_header)?;
         let n_s = (hdr >> 5) & 0x07;
         let has_y = (hdr & 0x10) != 0;
@@ -566,19 +575,33 @@ impl Vp9ScalabilityStructure {
 }
 
 /// Normative RFC 9628 §4.2 VP9 RTP Payload Descriptor.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "vp9_payload_descriptor")]
+#[wire_transient(header_byte)]
+#[wire_transient(i)]
+#[wire_transient(p)]
+#[wire_transient(l)]
+#[wire_transient(f_bit)]
+#[wire_transient(v_bit)]
+#[wire_transient(layer_header)]
+#[wire_transient(p_diff)]
+#[wire_transient(tl0_pic_idx)]
 pub struct Vp9PayloadDescriptor {
     /// `I`: Optional 7-bit or 15-bit PictureID.
     pub picture_id: Option<Vp9PictureId>,
     /// `P`, `L`, `F` mode & reference metadata.
+    #[wire(skip)]
     pub reference_mode: Vp9ReferenceMode,
     /// `B`: Start of a layer frame (`true` on the first RTP packet of a spatial-layer frame).
+    #[wire(rename = "b_bit")]
     pub start_of_frame: bool,
     /// `E`: End of a layer frame (`true` on the final RTP packet of a spatial-layer frame).
+    #[wire(rename = "e_bit")]
     pub end_of_frame: bool,
     /// `V`: Optional Scalability Structure (`SS`).
     pub scalability_structure: Option<Vp9ScalabilityStructure>,
     /// `Z`: Not used for inter-layer prediction (`true` when higher spatial layers do not depend on this frame).
+    #[wire(rename = "z_bit")]
     pub non_reference_for_upper_spatial: bool,
 }
 
@@ -615,36 +638,12 @@ impl Vp9PayloadDescriptor {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "vp9_payload_descriptor")]
-#[wire_transient(header_byte)]
-#[wire_transient(i)]
-#[wire_transient(p)]
-#[wire_transient(l)]
-#[wire_transient(f_bit)]
-#[wire_transient(b_bit)]
-#[wire_transient(e_bit)]
-#[wire_transient(v_bit)]
-#[wire_transient(z_bit)]
-#[wire_transient(picture_id)]
-#[wire_transient(layer_header)]
-#[wire_transient(p_diff)]
-#[wire_transient(tl0_pic_idx)]
-#[wire_scope(scalability_structure)]
-#[wire_transient(ss_header)]
-#[wire_transient(ss_width)]
-#[wire_transient(ss_height)]
-#[wire_transient(ss_n_g)]
-#[wire_transient(ss_pg_header)]
-#[wire_transient(ss_p_diff)]
-struct Vp9PayloadDescriptorSchema;
-
 impl WireInspect for Vp9PayloadDescriptor {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &Vp9PayloadDescriptorSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &Vp9PayloadDescriptorSchema::F;
+        let f = &Self::F;
         if !cursor.has_remaining() {
             return Err(RtpError::EmptyPayload);
         }
@@ -663,10 +662,10 @@ impl WireInspect for Vp9PayloadDescriptor {
                 b.bit(f.p)?,
                 b.bit(f.l)?,
                 b.bit(f.f_bit)?,
-                b.bit(f.b_bit)?,
-                b.bit(f.e_bit)?,
+                b.bit(f.start_of_frame)?,
+                b.bit(f.end_of_frame)?,
                 b.bit(f.v_bit)?,
-                b.bit(f.z_bit)?,
+                b.bit(f.non_reference_for_upper_spatial)?,
             ))
         })?;
 

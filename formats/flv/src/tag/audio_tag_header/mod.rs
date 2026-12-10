@@ -353,7 +353,9 @@ impl LegacyAudioTagHeader {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "audio_tag_header")]
+#[wire_transient(enhanced)]
 pub enum AudioTagHeader {
     Legacy(LegacyAudioTagHeader),
     Enhanced(ExAudioTagHeader),

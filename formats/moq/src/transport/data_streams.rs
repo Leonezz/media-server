@@ -129,7 +129,14 @@ impl WireEncode for FetchHeader {
 }
 
 /// Opening header of any MOQT unidirectional data stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
+#[wire(name = "uni_stream_header")]
+#[wire_transient(stream_type, hex)]
+#[wire_transient(request_id)]
+#[wire_transient(track_alias)]
+#[wire_transient(group_id)]
+#[wire_transient(subgroup_id)]
+#[wire_transient(publisher_priority)]
 pub enum UniStreamHeader {
     Subgroup(SubgroupHeader),
     Fetch(FetchHeader),
@@ -161,22 +168,12 @@ impl WireEncode for UniStreamHeader {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "uni_stream_header")]
-#[wire_transient(stream_type, hex)]
-#[wire_transient(request_id)]
-#[wire_transient(track_alias)]
-#[wire_transient(group_id)]
-#[wire_transient(subgroup_id)]
-#[wire_transient(publisher_priority)]
-struct UniStreamHeaderSchema;
-
 impl WireInspect for UniStreamHeader {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &UniStreamHeaderSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &UniStreamHeaderSchema::F;
+        let f = &Self::F;
         let raw_type = read_varint_u64_cursor(cursor, f.stream_type, "uni_stream.type")?;
         if raw_type == STREAM_TYPE_FETCH_HEADER {
             let req_id = read_varint_u64_cursor(cursor, f.request_id, "fetch_header.request_id")?;
@@ -323,7 +320,10 @@ impl ObjectStatus {
 }
 
 /// Individual object record transmitted along an open `SUBGROUP_HEADER` stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "subgroup_object_record")]
+#[wire_transient(prop_len)]
+#[wire_transient(payload_len)]
 pub struct SubgroupObjectRecord {
     /// Delta relative to `prev_object_id + 1` (or absolute `ObjectId` for the first object on stream).
     pub object_id_delta: u64,
@@ -411,25 +411,15 @@ impl WireEncodeWith<bool> for SubgroupObjectRecord {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "subgroup_object_record")]
-#[wire_transient(object_id_delta)]
-#[wire_transient(prop_len)]
-#[wire_transient(properties)]
-#[wire_transient(payload_len)]
-#[wire_transient(status)]
-#[wire_transient(payload)]
-struct SubgroupObjectRecordSchema;
-
 impl WireInspectWith<bool> for SubgroupObjectRecord {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &SubgroupObjectRecordSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         has_properties: bool,
     ) -> Result<Self, Self::Error> {
-        let f = &SubgroupObjectRecordSchema::F;
+        let f = &Self::F;
         let object_id_delta =
             read_varint_u64_cursor(cursor, f.object_id_delta, "subgroup_object.id_delta")?;
         let properties = if has_properties {
@@ -486,7 +476,10 @@ impl WireDecodeWith<bool> for SubgroupObjectRecord {
 }
 
 /// Individual object record transmitted along an open `FETCH_HEADER` (`0x05`) stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "fetch_object_record")]
+#[wire_transient(prop_len)]
+#[wire_transient(payload_len)]
 pub struct FetchObjectRecord {
     pub group_id: GroupId,
     pub subgroup_id: SubgroupId,
@@ -523,25 +516,12 @@ impl WireEncode for FetchObjectRecord {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "fetch_object_record")]
-#[wire_transient(group_id)]
-#[wire_transient(subgroup_id)]
-#[wire_transient(object_id)]
-#[wire_transient(publisher_priority)]
-#[wire_transient(prop_len)]
-#[wire_transient(properties)]
-#[wire_transient(payload_len)]
-#[wire_transient(status)]
-#[wire_transient(payload)]
-struct FetchObjectRecordSchema;
-
 impl WireInspect for FetchObjectRecord {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &FetchObjectRecordSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &FetchObjectRecordSchema::F;
+        let f = &Self::F;
         let group_id = GroupId(read_varint_u64_cursor(
             cursor,
             f.group_id,
@@ -648,12 +628,15 @@ impl WireFrame for FetchObjectRecord {
 }
 
 /// Unreliable QUIC Datagram object framing (`OBJECT_DATAGRAM`, bitfield `0b00X0XXXX`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "object_datagram")]
+#[wire_transient(flags, hex)]
 pub struct ObjectDatagram {
     pub track_alias: TrackAlias,
     pub group_id: GroupId,
     pub object_id: Option<ObjectId>,
     pub publisher_priority: Option<PublisherPriority>,
+    #[wire(skip)]
     pub end_of_group: bool,
     pub properties: Vec<LocProperty>,
     pub status: ObjectStatus,
@@ -713,24 +696,12 @@ impl WireEncode for ObjectDatagram {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "object_datagram")]
-#[wire_transient(flags, hex)]
-#[wire_transient(track_alias)]
-#[wire_transient(group_id)]
-#[wire_transient(object_id)]
-#[wire_transient(publisher_priority)]
-#[wire_transient(properties)]
-#[wire_transient(status)]
-#[wire_transient(payload)]
-struct ObjectDatagramSchema;
-
 impl WireInspect for ObjectDatagram {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &ObjectDatagramSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &ObjectDatagramSchema::F;
+        let f = &Self::F;
         let flags = read_varint_u64_cursor(cursor, f.flags, "datagram.flags")?;
         if (flags & 0x10) != 0 || (flags & !0x2F) != 0 {
             return Err(MoqFormatError::ProtocolViolation(format!(

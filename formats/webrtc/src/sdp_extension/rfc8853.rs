@@ -77,7 +77,8 @@ impl fmt::Display for SimulcastStream {
 }
 
 /// RFC 8853 media-level `a=simulcast:` attribute.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_simulcast")]
 pub struct Simulcast {
     pub send: Vec<SimulcastStream>,
     pub recv: Vec<SimulcastStream>,
@@ -188,18 +189,12 @@ impl SdpAttributeExtension for Simulcast {
     }
 }
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_simulcast")]
-#[wire_transient(send)]
-#[wire_transient(recv)]
-struct SimulcastSchema;
-
 impl wire_codec::TextInspect for Simulcast {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &SimulcastSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SimulcastSchema::F;
+        let f = &Self::F;
         let mut tokens = cursor.remaining_str().split_whitespace();
         let mut send = Vec::new();
         let mut recv = Vec::new();

@@ -75,7 +75,14 @@ pub const H3_SETTING_WT_MAX_SESSIONS_DRAFT14: u64 = 0x14e9_cd29;
 pub const H3_SETTING_WT_ENABLED: u64 = 0x2c7c_f000;
 
 /// Strongly-typed HTTP/3 Control / Request stream frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "h3_frame")]
+#[wire_transient(frame_type)]
+#[wire_transient(frame_length)]
+#[wire_transient(frame_payload)]
+#[wire_transient(setting_id)]
+#[wire_transient(setting_val)]
+#[wire_transient(goaway_id)]
 pub enum H3Frame {
     Data(Bytes),
     Headers(Vec<HeaderField>),
@@ -173,22 +180,12 @@ impl WireEncode for H3Frame {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "h3_frame")]
-#[wire_transient(frame_type)]
-#[wire_transient(frame_length)]
-#[wire_transient(frame_payload)]
-#[wire_transient(setting_id)]
-#[wire_transient(setting_val)]
-#[wire_transient(goaway_id)]
-struct H3FrameSchema;
-
 impl WireInspect for H3Frame {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &H3FrameSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &H3FrameSchema::F;
+        let f = &Self::F;
         let frame_type = read_varint_u64_cursor(cursor, f.frame_type, "h3.frame_type")?;
         let frame_len = read_varint_u64_cursor(cursor, f.frame_length, "h3.frame_length")? as usize;
         cursor

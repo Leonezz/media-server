@@ -7,9 +7,11 @@ use sdp_formats::{
     errors::SDPError,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_group")]
 pub struct Group {
     pub semantics: String,
+    #[wire(rename = "mid")]
     pub mids: Vec<String>,
 }
 
@@ -63,18 +65,12 @@ impl SdpAttributeExtension for Group {
     }
 }
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_group")]
-#[wire_transient(semantics)]
-#[wire_transient(mid)]
-struct GroupSchema;
-
 impl wire_codec::TextInspect for Group {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &GroupSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &GroupSchema::F;
+        let f = &Self::F;
         let mut parts = cursor.remaining_str().split_whitespace();
         let semantics_tok = parts
             .next()
@@ -84,7 +80,7 @@ impl wire_codec::TextInspect for Group {
         })?;
         let mut mids = Vec::new();
         for p in parts {
-            mids.push(cursor.try_map_str(f.mid, p, |m| Ok::<_, String>(m.to_owned()))?);
+            mids.push(cursor.try_map_str(f.mids, p, |m| Ok::<_, String>(m.to_owned()))?);
         }
         Ok(Self { semantics, mids })
     }

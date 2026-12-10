@@ -12,6 +12,7 @@ use codec_h264::{
 };
 use num::ToPrimitive;
 use sdp_formats::{attributes::extension::SdpAttributeExtension, errors::SDPError};
+use wire_codec::WireSchema;
 
 #[derive(Debug, Clone)]
 pub struct SpropParameterSets {
@@ -20,9 +21,11 @@ pub struct SpropParameterSets {
     pub pps: Option<Pps>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, WireSchema)]
+#[wire(name = "rtp_h264_fmtp")]
 pub struct RtpH264Fmtp {
-    pub fmt: u8,                                             // compatibility only
+    #[wire(skip)]
+    pub fmt: u8, // compatibility only
     pub profile_level_id: Option<RtpH264FmtpProfileLevelId>, // TODO: make this a concrete level id
     pub max_recv_level: Option<[u8; 2]>,
     pub packetization_mode: Option<PacketizationMode>, // 0, 1, 2. default to 0

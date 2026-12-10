@@ -4,13 +4,18 @@ use tokio_util::{
     bytes::{Bytes, BytesMut},
     either::Either,
 };
+use wire_codec::WireSchema;
 pub mod packet_size;
 pub mod reader;
 pub mod writer;
+#[derive(WireSchema)]
+#[wire(name = "access_unit")]
 pub struct AccessUnit {
+    #[wire(skip)]
     pub header: AuHeader,
     pub body: Bytes,
 
+    #[wire(skip)]
     pub presentation_timestamp_ms: u32,
 }
 
@@ -26,11 +31,14 @@ impl fmt::Debug for AccessUnit {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "access_unit_fragment")]
 pub struct AccessUnitFragment {
+    #[wire(skip)]
     pub header: AuHeader,
     pub body: BytesMut,
 
+    #[wire(skip)]
     pub timestamp: u32,
 }
 impl AccessUnitFragment {
@@ -59,7 +67,11 @@ impl AccessUnitFragment {
 /// |AU(n) continued|
 /// |-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "access_unit_section")]
+#[wire_scope(fragment)]
+#[wire_scope(access_unit)]
 pub struct AccessUnitSection {
+    #[wire(skip)]
     pub access_units_or_fragment: Either<Vec<AccessUnit>, AccessUnitFragment>,
 }

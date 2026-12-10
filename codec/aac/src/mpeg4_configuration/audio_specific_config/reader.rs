@@ -1,6 +1,4 @@
-use wire_codec::{
-    BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor, StructSchema, WireSchema,
-};
+use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor};
 
 use crate::{
     errors::AACCodecError,
@@ -23,43 +21,9 @@ use super::{
     sampling_frequency_index::SamplingFrequencyIndex,
 };
 
-#[derive(WireSchema)]
-#[wire(name = "aac_audio_specific_config")]
-#[wire_transient(bits)]
-#[wire_transient(audio_object_type)]
-#[wire_transient(audio_object_type_ext)]
-#[wire_transient(sampling_frequency_index)]
-#[wire_transient(sampling_frequency)]
-#[wire_transient(channel_configuration)]
-#[wire_transient(extension_sampling_frequency_index)]
-#[wire_transient(extension_sampling_frequency)]
-#[wire_transient(extension_channel_configuration)]
-#[wire_scope(specific_config)]
-#[wire_scope(ep_config)]
-#[wire_transient(ep_config_val)]
-#[wire_transient(direct_mapping)]
-#[wire_transient(sync_extension_type, hex)]
-#[wire_scope(sync_extension_5)]
-#[wire_transient(sbr_present_flag)]
-#[wire_transient(ps_present_flag)]
-#[wire_scope(sync_extension_22)]
-#[wire_transient(mpeg_extension)]
-#[wire_transient(als_fill_bits)]
-pub(crate) struct AudioSpecificConfigSchema;
-
-impl AudioSpecificConfigSchema {
-    pub(crate) const fn schema() -> &'static StructSchema {
-        &Self::SCHEMA
-    }
-
-    pub(crate) const fn bits_field() -> wire_codec::FieldSpec {
-        Self::F.bits
-    }
-}
-
 impl AudioObjectType {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
-        let f = &AudioSpecificConfigSchema::F;
+        let f = &AudioSpecificConfig::F;
         let mut audio_object_type = cursor.bits(f.audio_object_type, 5)? as u8;
         if audio_object_type == 31 {
             let audio_object_type_ext = cursor.bits(f.audio_object_type_ext, 6)? as u8;
@@ -71,7 +35,7 @@ impl AudioObjectType {
 
 impl AudioSpecificConfig {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
-        let f = &AudioSpecificConfigSchema::F;
+        let f = &Self::F;
         let mut audio_object_type = AudioObjectType::decode_bits_cursor(cursor)?;
         let sampling_frequency_index: SamplingFrequencyIndex =
             (cursor.bits(f.sampling_frequency_index, 4)? as u8).try_into()?;
@@ -145,13 +109,13 @@ impl AudioSpecificConfig {
                 sync_extension_audio_object_type = Some(sync_aot);
                 if sync_aot == AudioObjectType::SBR {
                     sync_extension_audio_object_type5 = Some(cursor.scope(
-                        f.sync_extension_5,
+                        f.sync_extension_audio_object_type5,
                         SyncExtensionAudioObjectType5::decode_bits_cursor,
                     )?);
                 }
                 if sync_aot == AudioObjectType::ERBSAC {
                     sync_extension_audio_object_type22 = Some(cursor.scope(
-                        f.sync_extension_22,
+                        f.sync_extension_audio_object_type22,
                         SyncExtensionAudioObjectType22::decode_bits_cursor,
                     )?);
                 }
@@ -183,7 +147,7 @@ impl SpecificConfig {
         cursor: &mut C,
         header: (AudioObjectType, u8, SamplingFrequencyIndex),
     ) -> Result<Self, AACCodecError> {
-        let f = &AudioSpecificConfigSchema::F;
+        let f = &AudioSpecificConfig::F;
         let (audio_object_type, channel_configuration, sampling_frequency_index) = header;
         match audio_object_type {
             AudioObjectType::AACMain
@@ -267,8 +231,8 @@ impl SpecificConfig {
 
 impl EpConfig {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
-        let f = &AudioSpecificConfigSchema::F;
-        let ep_config = cursor.bits(f.ep_config_val, 2)? as u8;
+        let f = &Self::F;
+        let ep_config = cursor.bits(f.ep_config, 2)? as u8;
         let error_protection_specific_config = if ep_config == 2 || ep_config == 3 {
             Some(ErrorProtectionSpecificConfig::decode_bits(cursor)?)
         } else {
@@ -294,7 +258,7 @@ impl EpConfig {
 
 impl SyncExtensionAudioObjectType5 {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
-        let f = &AudioSpecificConfigSchema::F;
+        let f = &Self::F;
         let sbr_present_flag = cursor.bit(f.sbr_present_flag)?;
         if !sbr_present_flag {
             return Ok(Self {
@@ -336,7 +300,7 @@ impl SyncExtensionAudioObjectType5 {
 
 impl SyncExtensionAudioObjectType22 {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
-        let f = &AudioSpecificConfigSchema::F;
+        let f = &Self::F;
         let sbr_present_flag = cursor.bit(f.sbr_present_flag)?;
         let extension_sampling_frequency_index = if sbr_present_flag {
             Some(SamplingFrequencyIndex::try_from(

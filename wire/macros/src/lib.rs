@@ -265,14 +265,17 @@ fn to_screaming_snake_case(s: &str) -> String {
 
 /// Derive compile-time `Self::F` typed field handles and `Self::SCHEMA` static metadata.
 ///
+/// Supported targets: named structs, tuple structs (fields annotated with `#[wire(name = "...")]`),
+/// unit structs, and enums (with container attributes).
+///
 /// Supported attributes:
 /// - Container:
 ///   - `#[wire(name = "custom_root_name")]`
 ///   - `#[wire_scope(ident, rename = "...", doc = "...")]`
 ///   - `#[wire_transient(ident, rename = "...", hex, binary, fourcc, unit = "...", doc = "...")]`
 ///   - `#[wire_computed(ident, rename = "...", unit = "...", doc = "...")]`
-/// - Struct fields:
-///   - `#[wire(rename = "...", hex, binary, fourcc, unit = "...", doc = "...", skip)]`
+/// - Struct fields (named & tuple):
+///   - `#[wire(rename = "...", name = "...", hex, binary, fourcc, unit = "...", doc = "...", skip)]`
 #[proc_macro_derive(
     WireSchema,
     attributes(wire, wire_scope, wire_transient, wire_computed)
@@ -353,17 +356,56 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 }
             }
             Fields::Unit => {}
-            Fields::Unnamed(_) => {
-                return Err(Error::new_spanned(
-                    struct_ident,
-                    "`WireSchema` only supports named structs or unit schema structs",
-                ));
+            Fields::Unnamed(unnamed) => {
+                for field in &unnamed.unnamed {
+                    let has_wire = field.attrs.iter().any(|attr| attr.path().is_ident("wire"));
+                    if !has_wire {
+                        continue;
+                    }
+                    let mut mods = FieldModifiers {
+                        doc: extract_first_doc_line(&field.attrs),
+                        ..Default::default()
+                    };
+                    for attr in &field.attrs {
+                        if attr.path().is_ident("wire") {
+                            let metas: Punctuated<Meta, Token![,]> = attr
+                                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+                            for meta in &metas {
+                                apply_modifier_meta(&mut mods, meta)?;
+                            }
+                        }
+                    }
+                    if mods.skip {
+                        continue;
+                    }
+                    let Some(name) = mods.rename else {
+                        return Err(Error::new_spanned(
+                            field,
+                            "tuple struct fields with `#[wire(...)]` must specify `name = \"...\"` (or `skip`)",
+                        ));
+                    };
+                    let rust_ident = syn::parse_str::<Ident>(&name).map_err(|err| {
+                        Error::new_spanned(
+                            field,
+                            format!("tuple struct `#[wire(name = \"{name}\")]` must be a valid Rust identifier: {err}"),
+                        )
+                    })?;
+                    items.push(SchemaItem {
+                        rust_ident,
+                        wire_name: name,
+                        role: ItemRole::Stored,
+                        display: mods.display,
+                        unit: mods.unit,
+                        doc: mods.doc,
+                    });
+                }
             }
         },
-        _ => {
+        Data::Enum(_) => {}
+        Data::Union(_) => {
             return Err(Error::new_spanned(
                 struct_ident,
-                "`WireSchema` can only be derived on structs (use `InspectLabel` for enums)",
+                "`WireSchema` cannot be derived on unions",
             ));
         }
     }

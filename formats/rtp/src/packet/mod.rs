@@ -18,7 +18,8 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "rtp_trivial_packet")]
 pub struct RtpTrivialPacket {
     pub header: RtpHeader,
     pub payload: Bytes,
@@ -74,18 +75,12 @@ impl RtpPacketTrait for RtpTrivialPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_trivial_packet")]
-#[wire_scope(header)]
-#[wire_transient(payload)]
-struct RtpTrivialPacketSchema;
-
 impl WireInspect for RtpTrivialPacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtpTrivialPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpTrivialPacketSchema::F;
+        let f = &Self::F;
         let header = cursor.scope(f.header, RtpHeader::decode_wire)?;
         if !cursor.has_remaining() {
             return Err(RtpError::EmptyPayload);

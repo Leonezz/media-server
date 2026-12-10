@@ -14,8 +14,10 @@ use super::{
     report_block::ReportBlock, simple_ntp::SimpleNtp,
 };
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_sender_info")]
 pub struct SenderInfo {
+    #[wire(hex)]
     pub ntp_timestamp: SimpleNtp,
     pub rtp_timestamp: u32,
     pub sender_packet_count: u32,
@@ -26,20 +28,12 @@ impl SenderInfo {
     pub const LEN: usize = 20;
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_sender_info")]
-#[wire_transient(ntp_timestamp, hex)]
-#[wire_transient(rtp_timestamp)]
-#[wire_transient(sender_packet_count)]
-#[wire_transient(sender_octet_count)]
-struct SenderInfoSchema;
-
 impl WireInspect for SenderInfo {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &SenderInfoSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SenderInfoSchema::F;
+        let f = &Self::F;
         let ntp_timestamp = cursor.u64_be(f.ntp_timestamp)?;
         let rtp_timestamp = cursor.u32_be(f.rtp_timestamp)?;
         let sender_packet_count = cursor.u32_be(f.sender_packet_count)?;
@@ -116,11 +110,15 @@ impl WireEncode for SenderInfo {
 ///        |                profile-specific extensions                    |
 ///        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_sender_report")]
 pub struct RtcpSenderReport {
+    #[wire(skip)]
     pub header: RtcpCommonHeader,
+    #[wire(hex)]
     pub sender_ssrc: u32,
     pub sender_info: SenderInfo,
+    #[wire(rename = "report_block")]
     pub report_blocks: Vec<ReportBlock>,
     pub profile_specific_extension: Option<Bytes>,
 }
@@ -155,17 +153,9 @@ impl RtcpPacketSizeTrait for RtcpSenderReport {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_sender_report")]
-#[wire_transient(sender_ssrc, hex)]
-#[wire_scope(sender_info)]
-#[wire_scope(report_block)]
-#[wire_transient(profile_specific_extension)]
-struct RtcpSenderReportSchema;
-
 impl WireInspectWith<RtcpCommonHeader> for RtcpSenderReport {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpSenderReportSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
@@ -178,14 +168,14 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpSenderReport {
             )));
         }
 
-        let f = &RtcpSenderReportSchema::F;
+        let f = &Self::F;
         let sender_ssrc = cursor.u32_be(f.sender_ssrc)?;
         let sender_info = cursor.scope(f.sender_info, SenderInfo::decode_wire)?;
 
         let mut report_blocks = Vec::with_capacity(header.count as usize);
         for i in 0..header.count as usize {
             report_blocks.push(cursor.scope_indexed(
-                f.report_block,
+                f.report_blocks,
                 i as u32,
                 ReportBlock::decode_wire,
             )?);

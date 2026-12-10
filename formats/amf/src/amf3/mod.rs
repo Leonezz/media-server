@@ -2,7 +2,7 @@
 use core::time;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecodeWith};
+use wire_codec::{ByteReader, WireDecodeWith, WireSchema};
 
 mod reader;
 mod reader_test;
@@ -35,7 +35,18 @@ mod amf3_marker {
     pub const DICTIONARY: u8 = 0x11;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(name = "amf3_value")]
+#[wire_transient(marker, hex)]
+#[wire_transient(u29)]
+#[wire_transient(double)]
+#[wire_transient(string)]
+#[wire_transient(date_timestamp)]
+#[wire_transient(byte_array)]
+#[wire_transient(is_fixed)]
+#[wire_transient(is_weak)]
+#[wire_transient(entry_val)]
+#[wire_scope(entry)]
 pub enum Value {
     /// @see: 3.2 undefined Type
     Undefined,

@@ -12,7 +12,10 @@ pub mod amf0;
 pub mod amf3;
 pub mod errors;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "amf_value")]
+#[wire_scope(amf0)]
+#[wire_scope(amf3)]
 pub enum Value {
     AMF0Value(amf0::Value),
     AMF3Value(amf3::Value),
@@ -38,21 +41,15 @@ pub enum Version {
     Amf3 = 3,
 }
 
-#[derive(WireSchema)]
-#[wire(name = "amf_value")]
-#[wire_scope(amf0)]
-#[wire_scope(amf3)]
-struct AmfValueSchema;
-
 impl WireInspectWith<Version> for Value {
     type Error = AmfError;
-    const SCHEMA: &'static StructSchema = &AmfValueSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         version: Version,
     ) -> Result<Self, Self::Error> {
-        let f = &AmfValueSchema::F;
+        let f = &Self::F;
         match version {
             Version::Amf0 => cursor
                 .scope(f.amf0, amf0::Value::decode_wire)

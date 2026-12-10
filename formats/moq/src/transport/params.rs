@@ -15,7 +15,12 @@ use crate::{
 };
 
 /// Normative `AUTHORIZATION_TOKEN` alias mode (`draft-ietf-moq-transport` §9.2.1.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "auth_token")]
+#[wire_transient(alias_type)]
+#[wire_transient(alias)]
+#[wire_transient(token_type)]
+#[wire_transient(token_value)]
 pub enum AuthToken {
     /// `DELETE` (`0x0`): Evict `alias` from peer token cache.
     Delete { alias: u64 },
@@ -43,20 +48,12 @@ impl AuthToken {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "auth_token")]
-#[wire_transient(alias_type)]
-#[wire_transient(alias)]
-#[wire_transient(token_type)]
-#[wire_transient(token_value)]
-struct AuthTokenSchema;
-
 impl WireInspect for AuthToken {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &AuthTokenSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &AuthTokenSchema::F;
+        let f = &Self::F;
         let alias_type = read_varint_u64_cursor(cursor, f.alias_type, "auth_token.alias_type")
             .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias_type".to_owned()))?;
         match alias_type {
@@ -327,7 +324,11 @@ impl GroupOrder {
 }
 
 /// Strongly-typed subscription filter (`SUBSCRIPTION_FILTER` parameter `0x21` or inline filter).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
+#[wire(name = "subscription_filter")]
+#[wire_transient(filter_type)]
+#[wire_scope(start)]
+#[wire_transient(end_group)]
 pub enum SubscriptionFilter {
     /// `0x1`: Start at Object 0 of the next Group produced.
     NextGroupStart,
@@ -363,19 +364,12 @@ impl SubscriptionFilter {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "subscription_filter")]
-#[wire_transient(filter_type)]
-#[wire_scope(start)]
-#[wire_transient(end_group)]
-struct SubscriptionFilterSchema;
-
 impl WireInspect for SubscriptionFilter {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &SubscriptionFilterSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SubscriptionFilterSchema::F;
+        let f = &Self::F;
         let kind = read_varint_u64_cursor(cursor, f.filter_type, "subscription_filter.type")?;
         match kind {
             Self::FILTER_NEXT_GROUP_START => Ok(Self::NextGroupStart),

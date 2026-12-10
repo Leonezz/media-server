@@ -3,31 +3,12 @@ use core::time;
 use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, FieldSpec, StructSchema, WireDecode, WireDecodeWith, WireInspect,
-    WireInspectWith, WireSchema,
+    WireInspectWith,
 };
 
 use crate::errors::{AmfError, AmfResult};
 
 use super::{Value, amf0_marker, amf3};
-
-#[derive(WireSchema)]
-#[wire(name = "amf0_value")]
-#[wire_transient(marker, hex)]
-#[wire_transient(number)]
-#[wire_transient(boolean)]
-#[wire_transient(length)]
-#[wire_transient(string)]
-#[wire_transient(key_length)]
-#[wire_transient(key)]
-#[wire_transient(reference_index)]
-#[wire_transient(ecma_count)]
-#[wire_transient(array_count)]
-#[wire_transient(date_timestamp)]
-#[wire_transient(time_zone)]
-#[wire_transient(class_name)]
-#[wire_scope(entry)]
-#[wire_scope(avmplus)]
-struct Amf0ValueSchema;
 
 /// Object reference table maintained across nested/sequential AMF0 values.
 #[derive(Debug, Default)]
@@ -44,7 +25,7 @@ fn read_key_value_pairs<C: ByteCursor>(
     cursor: &mut C,
     ctx: &mut Amf0DecodeContext,
 ) -> AmfResult<Vec<(String, Value)>> {
-    let f = &Amf0ValueSchema::F;
+    let f = &Value::F;
     let mut result: Vec<(String, Value)> = Vec::new();
     let mut idx = 0u32;
     loop {
@@ -78,13 +59,13 @@ where
 
 impl WireInspectWith<&mut Amf0DecodeContext> for Value {
     type Error = AmfError;
-    const SCHEMA: &'static StructSchema = &Amf0ValueSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         ctx: &mut Amf0DecodeContext,
     ) -> Result<Self, Self::Error> {
-        let f = &Amf0ValueSchema::F;
+        let f = &Self::F;
         let marker = cursor.u8(f.marker)?;
         match marker {
             amf0_marker::NUMBER => Ok(Value::Number(f64::from_be_bytes(
@@ -189,7 +170,7 @@ impl WireDecodeWith<&mut Amf0DecodeContext> for Value {
 
 impl WireInspect for Value {
     type Error = AmfError;
-    const SCHEMA: &'static StructSchema = &Amf0ValueSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let mut ctx = Amf0DecodeContext::default();

@@ -26,9 +26,14 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 /// (opt) |     length    |             reason for leaving              ...
 ///       +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_bye_packet")]
+#[wire_transient(reason_length)]
+#[wire_transient(padding)]
 pub struct RtcpByePacket {
+    #[wire(skip)]
     pub header: RtcpCommonHeader,
+    #[wire(rename = "ssrc", hex)]
     pub ssrc_list: Vec<u32>,
     pub leave_reason: Option<String>,
 }
@@ -58,17 +63,9 @@ impl RtcpPacketSizeTrait for RtcpByePacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_bye_packet")]
-#[wire_transient(ssrc, hex)]
-#[wire_transient(reason_length)]
-#[wire_transient(leave_reason)]
-#[wire_transient(padding)]
-struct RtcpByePacketSchema;
-
 impl WireInspectWith<RtcpCommonHeader> for RtcpByePacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpByePacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
@@ -80,10 +77,10 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpByePacket {
                 header.payload_type
             )));
         }
-        let f = &RtcpByePacketSchema::F;
+        let f = &Self::F;
         let mut ssrc_list = Vec::with_capacity(header.count as usize);
         for i in 0..header.count as usize {
-            ssrc_list.push(cursor.u32_be_indexed(f.ssrc, i as u32)?);
+            ssrc_list.push(cursor.u32_be_indexed(f.ssrc_list, i as u32)?);
         }
 
         let leave_reason = if cursor.has_remaining() {

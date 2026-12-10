@@ -1,7 +1,6 @@
 use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireInspect, WireInspectWith,
-    WireSchema,
 };
 
 use crate::chunk::errors::ChunkMessageError;
@@ -11,20 +10,15 @@ use super::{
     SetChunkSize, SetPeerBandwidth, WindowAckSize, consts::MAX_CHUNK_SIZE,
 };
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_protocol_control_message")]
-#[wire_scope(body)]
-struct ProtocolControlMessageSchema;
-
 impl WireInspectWith<ProtocolControlMessageType> for ProtocolControlMessage {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &ProtocolControlMessageSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: ProtocolControlMessageType,
     ) -> Result<Self, Self::Error> {
-        let f = &ProtocolControlMessageSchema::F;
+        let f = &Self::F;
         match header {
             ProtocolControlMessageType::SetChunkSize => Ok(ProtocolControlMessage::SetChunkSize(
                 cursor.scope(f.body, SetChunkSize::decode_wire)?,
@@ -58,17 +52,12 @@ impl WireDecodeWith<ProtocolControlMessageType> for ProtocolControlMessage {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_set_chunk_size")]
-#[wire_transient(chunk_size)]
-struct SetChunkSizeSchema;
-
 impl WireInspect for SetChunkSize {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &SetChunkSizeSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let chunk_size = cursor.u32_be(SetChunkSizeSchema::F.chunk_size)?;
+        let chunk_size = cursor.u32_be(Self::F.chunk_size)?;
         if (chunk_size as i32) < 0 {
             return Err(ChunkMessageError::InvalidMessage(format!(
                 "invalid set chunk size message, the first bit of chunk size is not zero, chunk size bits: {:#b}",
@@ -95,18 +84,13 @@ impl WireDecode for SetChunkSize {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_abort_message")]
-#[wire_transient(chunk_stream_id)]
-struct AbortMessageSchema;
-
 impl WireInspect for AbortMessage {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &AbortMessageSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         Ok(AbortMessage {
-            chunk_stream_id: cursor.u32_be(AbortMessageSchema::F.chunk_stream_id)?,
+            chunk_stream_id: cursor.u32_be(Self::F.chunk_stream_id)?,
         })
     }
 }
@@ -119,18 +103,13 @@ impl WireDecode for AbortMessage {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_acknowledgement")]
-#[wire_transient(sequence_number)]
-struct AcknowledgementSchema;
-
 impl WireInspect for Acknowledgement {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &AcknowledgementSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         Ok(Acknowledgement {
-            sequence_number: cursor.u32_be(AcknowledgementSchema::F.sequence_number)?,
+            sequence_number: cursor.u32_be(Self::F.sequence_number)?,
         })
     }
 }
@@ -143,18 +122,13 @@ impl WireDecode for Acknowledgement {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_window_ack_size")]
-#[wire_transient(size)]
-struct WindowAckSizeSchema;
-
 impl WireInspect for WindowAckSize {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &WindowAckSizeSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         Ok(WindowAckSize {
-            size: cursor.u32_be(WindowAckSizeSchema::F.size)?,
+            size: cursor.u32_be(Self::F.size)?,
         })
     }
 }
@@ -167,18 +141,12 @@ impl WireDecode for WindowAckSize {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_set_peer_bandwidth")]
-#[wire_transient(size)]
-#[wire_transient(limit_type)]
-struct SetPeerBandwidthSchema;
-
 impl WireInspect for SetPeerBandwidth {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &SetPeerBandwidthSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SetPeerBandwidthSchema::F;
+        let f = &Self::F;
         let size = cursor.u32_be(f.size)?;
         let limit_type = cursor.u8(f.limit_type)?;
 

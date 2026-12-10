@@ -1,5 +1,5 @@
 use wire_codec::{
-    BitCursor, BitDecode, BitRead, BitReadCursor, ByteCursor, StructSchema, WireInspect, WireSchema,
+    BitCursor, BitDecode, BitRead, BitReadCursor, ByteCursor, StructSchema, WireInspect,
 };
 
 use crate::{
@@ -12,57 +12,9 @@ use super::{
     FrameCropping, PicOrderCntType1, ProfileIdcRelated, Sps, chroma_format_idc::ChromaFormatIdc,
 };
 
-#[derive(WireSchema)]
-#[wire(name = "h264_sps")]
-#[wire_transient(rbsp)]
-#[wire_transient(profile_idc)]
-#[wire_transient(constraint_set0_flag)]
-#[wire_transient(constraint_set1_flag)]
-#[wire_transient(constraint_set2_flag)]
-#[wire_transient(constraint_set3_flag)]
-#[wire_transient(constraint_set4_flag)]
-#[wire_transient(constraint_set5_flag)]
-#[wire_transient(reserved_zero_2bits)]
-#[wire_transient(level_idc)]
-#[wire_transient(seq_parameter_set_id)]
-#[wire_scope(profile_idc_related)]
-#[wire_transient(chroma_format_idc)]
-#[wire_transient(separate_colour_plane_flag)]
-#[wire_transient(bit_depth_luma_minus8)]
-#[wire_transient(bit_depth_chroma_minus8)]
-#[wire_transient(qpprime_y_zero_transform_bypass_flag)]
-#[wire_transient(seq_scaling_matrix_present_flag)]
-#[wire_transient(seq_scaling_list_present_flag)]
-#[wire_transient(delta_scale)]
-#[wire_transient(log2_max_frame_num_minus4)]
-#[wire_transient(pic_order_cnt_type)]
-#[wire_transient(log2_max_pic_order_cnt_lsb_minus4)]
-#[wire_scope(pic_order_cnt_type_1)]
-#[wire_transient(delta_pic_order_always_zero_flag)]
-#[wire_transient(offset_for_non_ref_pic)]
-#[wire_transient(offset_for_top_to_bottom_field)]
-#[wire_transient(num_ref_frames_in_pic_order_cnt_cycle)]
-#[wire_transient(offset_for_ref_frame)]
-#[wire_transient(max_num_ref_frames)]
-#[wire_transient(gaps_in_frame_num_value_allowed_flag)]
-#[wire_transient(pic_width_in_mbs_minus1)]
-#[wire_transient(pic_height_in_map_units_minus1)]
-#[wire_transient(frame_mbs_only_flag)]
-#[wire_transient(mb_adaptive_frame_field_flag)]
-#[wire_transient(direct_8x8_inference_flag)]
-#[wire_transient(frame_cropping_flag)]
-#[wire_scope(frame_cropping)]
-#[wire_transient(frame_crop_left_offset)]
-#[wire_transient(frame_crop_right_offset)]
-#[wire_transient(frame_crop_top_offset)]
-#[wire_transient(frame_crop_bottom_offset)]
-#[wire_transient(vui_parameters_present_flag)]
-#[wire_scope(vui_parameters)]
-struct SpsSchema;
-
 impl ProfileIdcRelated {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
-        let f = &SpsSchema::F;
+        let f = &Self::F;
         let chroma_format_idc = cursor.try_map_ue(f.chroma_format_idc, |raw| {
             let chroma_raw =
                 u8::try_from(raw).map_err(|_| H264CodecError::UnknownChromaFormatIdc(u8::MAX))?;
@@ -91,18 +43,19 @@ impl ProfileIdcRelated {
             let mut use_default_scaling_matrix_8x8_flag = [false; 6];
             let mut scaling_list_8x8 = [ScalingListRaw::<64>::default(); 6];
             for i in 0..cnt {
-                seq_scaling_list_present_flag[i] = cursor.bit(f.seq_scaling_list_present_flag)?;
+                seq_scaling_list_present_flag[i] =
+                    cursor.bit(SeqScalingMatrix::F.seq_scaling_list_present_flag)?;
                 if seq_scaling_list_present_flag[i] {
                     if i < 6 {
                         scaling_list_4x4[i] = ScalingListRaw::<16>::new_cursor(
                             cursor,
-                            f.delta_scale,
+                            ScalingListRaw::<16>::F.delta_scale,
                             &mut use_default_scaling_matrix_4x4_flag[i],
                         )?;
                     } else {
                         scaling_list_8x8[i - 6] = ScalingListRaw::<64>::new_cursor(
                             cursor,
-                            f.delta_scale,
+                            ScalingListRaw::<64>::F.delta_scale,
                             &mut use_default_scaling_matrix_8x8_flag[i - 6],
                         )?;
                     }
@@ -130,7 +83,7 @@ impl ProfileIdcRelated {
 
 impl PicOrderCntType1 {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
-        let f = &SpsSchema::F;
+        let f = &Self::F;
         let delta_pic_order_always_zero_flag = cursor.bit(f.delta_pic_order_always_zero_flag)?;
         let offset_for_non_ref_pic = cursor.se(f.offset_for_non_ref_pic)?;
         let offset_for_top_to_bottom_field = cursor.se(f.offset_for_top_to_bottom_field)?;
@@ -158,7 +111,7 @@ impl PicOrderCntType1 {
 
 impl FrameCropping {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
-        let f = &SpsSchema::F;
+        let f = &Self::F;
         Ok(Self {
             frame_crop_left_offset: cursor.ue(f.frame_crop_left_offset)?,
             frame_crop_right_offset: cursor.ue(f.frame_crop_right_offset)?,
@@ -170,7 +123,7 @@ impl FrameCropping {
 
 impl Sps {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
-        let f = &SpsSchema::F;
+        let f = &Self::F;
         let profile_idc = cursor.bits(f.profile_idc, 8)? as u8;
         let constraint_set0_flag = cursor.bit(f.constraint_set0_flag)?;
         let constraint_set1_flag = cursor.bit(f.constraint_set1_flag)?;
@@ -266,11 +219,11 @@ impl Sps {
 
 impl WireInspect for Sps {
     type Error = H264CodecError;
-    const SCHEMA: &'static StructSchema = &SpsSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let rem = cursor.remaining();
-        cursor.rbsp_bits(SpsSchema::F.rbsp, rem, Self::decode_bits_cursor)
+        cursor.rbsp_bits(Self::F.rbsp, rem, Self::decode_bits_cursor)
     }
 }
 

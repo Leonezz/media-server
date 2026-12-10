@@ -50,9 +50,16 @@ impl<T: Into<u32>> From<(NalUnit, u8, T)> for MtapNalUnit<T> {
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_mtap16")]
+#[wire_transient(nal_size)]
+#[wire_transient(don_diff)]
+#[wire_transient(ts_offset)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
 pub struct Mtap16Format {
     pub decode_order_number_base: u16,
+    #[wire(skip)]
     pub nal_units: Vec<MtapNalUnit<u16>>,
 }
 
@@ -66,22 +73,12 @@ impl Mtap16Format {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_mtap16")]
-#[wire_transient(decode_order_number_base)]
-#[wire_transient(nal_size)]
-#[wire_transient(don_diff)]
-#[wire_transient(ts_offset)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
-struct Mtap16FormatSchema;
-
 impl WireInspect for Mtap16Format {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &Mtap16FormatSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &Mtap16FormatSchema::F;
+        let f = &Self::F;
         let decode_order_number_base = cursor.u16_be(f.decode_order_number_base)?;
         let nal_units = util::read_aggregated_mtap16_nal_units(
             cursor,
@@ -156,9 +153,16 @@ impl WireEncode for Mtap16Format {
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_mtap24")]
+#[wire_transient(nal_size)]
+#[wire_transient(don_diff)]
+#[wire_transient(ts_offset)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
 pub struct Mtap24Format {
     pub decode_order_number_base: u16,
+    #[wire(skip)]
     pub nal_units: Vec<MtapNalUnit<u32>>,
 }
 
@@ -172,22 +176,12 @@ impl Mtap24Format {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_mtap24")]
-#[wire_transient(decode_order_number_base)]
-#[wire_transient(nal_size)]
-#[wire_transient(don_diff)]
-#[wire_transient(ts_offset)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
-struct Mtap24FormatSchema;
-
 impl WireInspect for Mtap24Format {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &Mtap24FormatSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &Mtap24FormatSchema::F;
+        let f = &Self::F;
         let decode_order_number_base = cursor.u16_be(f.decode_order_number_base)?;
         let nal_units = util::read_aggregated_mtap24_nal_units(
             cursor,

@@ -61,7 +61,8 @@ impl fmt::Display for RidDirection {
 }
 
 /// RFC 8851 media-level `a=rid:<id> <send|recv> [pt=...;max-width=...;...]` attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_rid")]
 pub struct Rid {
     pub id: String,
     pub direction: RidDirection,
@@ -159,19 +160,12 @@ impl SdpAttributeExtension for Rid {
 
 impl wire_codec::InspectLabel for RidDirection {}
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_rid")]
-#[wire_transient(id)]
-#[wire_transient(direction)]
-#[wire_transient(params)]
-struct RidSchema;
-
 impl wire_codec::TextInspect for Rid {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &RidSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RidSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let trimmed = s.trim();
         let (id_tok, rest) = trimmed

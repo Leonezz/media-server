@@ -3,26 +3,12 @@ use core::time;
 use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, FieldSpec, StructSchema, WireDecode, WireDecodeWith, WireInspect,
-    WireInspectWith, WireSchema,
+    WireInspectWith,
 };
 
 use crate::errors::{AmfError, AmfResult};
 
 use super::{Amf3Trait, Value, amf3_marker};
-
-#[derive(WireSchema)]
-#[wire(name = "amf3_value")]
-#[wire_transient(marker, hex)]
-#[wire_transient(u29)]
-#[wire_transient(double)]
-#[wire_transient(string)]
-#[wire_transient(date_timestamp)]
-#[wire_transient(byte_array)]
-#[wire_transient(is_fixed)]
-#[wire_transient(is_weak)]
-#[wire_transient(entry_val)]
-#[wire_scope(entry)]
-struct Amf3ValueSchema;
 
 enum SizeOrIndex {
     Size(usize),
@@ -51,7 +37,7 @@ fn read_u29<C: ByteCursor>(cursor: &mut C, field: FieldSpec) -> AmfResult<u32> {
 }
 
 fn read_size_or_index<C: ByteCursor>(cursor: &mut C) -> AmfResult<SizeOrIndex> {
-    let u29 = read_u29(cursor, Amf3ValueSchema::F.u29)? as usize;
+    let u29 = read_u29(cursor, Value::F.u29)? as usize;
     if (u29 & 0b01) == 0 {
         Ok(SizeOrIndex::Index(u29 >> 1))
     } else {
@@ -60,7 +46,7 @@ fn read_size_or_index<C: ByteCursor>(cursor: &mut C) -> AmfResult<SizeOrIndex> {
 }
 
 fn read_utf8<C: ByteCursor>(cursor: &mut C, len: usize) -> AmfResult<String> {
-    let buf = cursor.bytes(Amf3ValueSchema::F.string, len)?;
+    let buf = cursor.bytes(Value::F.string, len)?;
     Ok(String::from_utf8(buf.to_vec())?)
 }
 
@@ -166,7 +152,7 @@ fn read_pairs<C: ByteCursor>(
     cursor: &mut C,
     ctx: &mut Amf3DecodeContext,
 ) -> AmfResult<Vec<(String, Value)>> {
-    let f = &Amf3ValueSchema::F;
+    let f = &Value::F;
     let mut result = Vec::new();
     let mut idx = 0u32;
     loop {
@@ -183,13 +169,13 @@ fn read_pairs<C: ByteCursor>(
 
 impl WireInspectWith<&mut Amf3DecodeContext> for Value {
     type Error = AmfError;
-    const SCHEMA: &'static StructSchema = &Amf3ValueSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         ctx: &mut Amf3DecodeContext,
     ) -> Result<Self, Self::Error> {
-        let f = &Amf3ValueSchema::F;
+        let f = &Self::F;
         let marker = cursor.u8(f.marker)?;
         match marker {
             amf3_marker::UNDEFINED => Ok(Value::Undefined),
@@ -340,7 +326,7 @@ impl WireDecodeWith<&mut Amf3DecodeContext> for Value {
 
 impl WireInspect for Value {
     type Error = AmfError;
-    const SCHEMA: &'static StructSchema = &Amf3ValueSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let mut ctx = Amf3DecodeContext::default();

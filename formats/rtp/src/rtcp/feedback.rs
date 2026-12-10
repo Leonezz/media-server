@@ -631,7 +631,11 @@ impl WireEncode for RtcpTwccPacket {
 }
 
 /// Unified RTCP AVPF feedback packet enum (covers PT=205 RTPFB and PT=206 PSFB).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtcp_feedback_packet")]
+#[wire_transient(sender_ssrc, hex)]
+#[wire_transient(media_ssrc, hex)]
+#[wire_transient(fci)]
 pub enum RtcpFeedbackPacket {
     Nack(RtcpNackPacket),
     Twcc(RtcpTwccPacket),
@@ -694,22 +698,15 @@ impl RtcpPacketSizeTrait for RtcpFeedbackPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_feedback_packet")]
-#[wire_transient(sender_ssrc, hex)]
-#[wire_transient(media_ssrc, hex)]
-#[wire_transient(fci)]
-struct RtcpFeedbackPacketSchema;
-
 impl WireInspectWith<RtcpCommonHeader> for RtcpFeedbackPacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpFeedbackPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: RtcpCommonHeader,
     ) -> Result<Self, Self::Error> {
-        let f = &RtcpFeedbackPacketSchema::F;
+        let f = &Self::F;
         let sender_ssrc = cursor.u32_be(f.sender_ssrc)?;
         let media_ssrc = cursor.u32_be(f.media_ssrc)?;
         let fci_bytes = cursor.remaining_bytes(f.fci);

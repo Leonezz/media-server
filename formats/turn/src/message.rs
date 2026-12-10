@@ -21,13 +21,10 @@ use crate::{
     errors::{TurnMessageError, TurnMessageResult},
 };
 
-#[derive(WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "turn_message")]
-#[wire_transient(stun)]
-#[wire_transient(channel_data)]
-struct TurnMessageSchema;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[wire_scope(stun)]
+#[wire_scope(channel_data)]
 pub enum Message {
     Stun(stun_formats::message::Message),
     ChannelData(ChannelData),
@@ -68,7 +65,7 @@ impl Message {
 
 impl WireInspect for Message {
     type Error = TurnMessageError;
-    const SCHEMA: &'static StructSchema = &TurnMessageSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let mut first = [0u8; 1];
@@ -77,7 +74,7 @@ impl WireInspect for Message {
                 wire_codec::WireCodecError::eof_bytes(1, 0),
             ));
         }
-        let f = &TurnMessageSchema::F;
+        let f = &Self::F;
         match first[0] {
             0..=3 => Ok(Self::Stun(c.scope(f.stun, |sc| {
                 stun_formats::message::Message::decode_wire(sc).map_err(TurnMessageError::from)

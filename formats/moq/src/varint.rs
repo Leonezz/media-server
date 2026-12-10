@@ -10,9 +10,21 @@ use crate::errors::{MoqFormatError, MoqFormatResult};
 
 /// RFC 9000 §16 62-bit variable-length integer (`vi64` in MOQT specifications).
 #[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    WireSchema,
 )]
-pub struct QuicVarInt(pub u64);
+#[wire(name = "quic_varint")]
+pub struct QuicVarInt(#[wire(name = "value")] pub u64);
 
 impl QuicVarInt {
     pub const ZERO: Self = Self(0);
@@ -81,18 +93,13 @@ impl From<QuicVarInt> for u64 {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "quic_varint")]
-#[wire_transient(value)]
-struct QuicVarIntSchema;
-
 impl WireInspect for QuicVarInt {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &QuicVarIntSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     #[inline]
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        Ok(Self(cursor.quic_varint(QuicVarIntSchema::F.value)?))
+        Ok(Self(cursor.quic_varint(Self::F.value)?))
     }
 }
 

@@ -23,7 +23,8 @@ pub const EXTMAP_URI_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_RTP_STREAM_ID;
 /// RFC 8852 §4.2: `RepairedRtpStreamId` SDES RTP header extension URI for Simulcast RTX packets.
 pub const EXTMAP_URI_REPAIRED_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_extmap")]
 pub struct ExtMap {
     pub id: u16,
     pub direction: Option<String>,
@@ -76,19 +77,12 @@ impl SdpAttributeExtension for ExtMap {
     }
 }
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_extmap")]
-#[wire_transient(id)]
-#[wire_transient(direction)]
-#[wire_transient(uri)]
-struct ExtMapSchema;
-
 impl wire_codec::TextInspect for ExtMap {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &ExtMapSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &ExtMapSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let mut parts = s.split_whitespace();
         let id_part = parts

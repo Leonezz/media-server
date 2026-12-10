@@ -8,7 +8,8 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 use crate::errors::RtpError;
 
 /// Normative RFC 7741 §6.1 SDP `a=fmtp` parameters for `VP8/90000`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtp_vp8_fmtp")]
 pub struct RtpVp8Fmtp {
     /// Maximum frame rate in frames/second (`max-fr`, strictly `> 0`).
     pub max_fr: Option<NonZeroU32>,
@@ -41,18 +42,12 @@ fn parse_nonzero_u32(key: &str, raw: &str) -> Result<NonZeroU32, RtpError> {
     })
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_vp8_fmtp")]
-#[wire_transient(max_fr)]
-#[wire_transient(max_fs)]
-struct RtpVp8FmtpSchema;
-
 impl TextInspect for RtpVp8Fmtp {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtpVp8FmtpSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpVp8FmtpSchema::F;
+        let f = &Self::F;
         let mut out = Self::default();
         for part in cursor.remaining_str().split(';') {
             let trimmed = part.trim();

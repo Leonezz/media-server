@@ -83,9 +83,16 @@ pub enum AggregatedPayload {
     Mtap24(Mtap24Format),
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_aggregation_nal_units")]
+#[wire_scope(stap_a)]
+#[wire_scope(stap_b)]
+#[wire_scope(mtap16)]
+#[wire_scope(mtap24)]
 pub struct AggregationNalUnits {
+    #[wire(skip)]
     pub header: AggregatedHeader,
+    #[wire(skip)]
     pub payload: AggregatedPayload,
 }
 
@@ -102,23 +109,15 @@ impl AggregationNalUnits {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_aggregation_nal_units")]
-#[wire_scope(stap_a)]
-#[wire_scope(stap_b)]
-#[wire_scope(mtap16)]
-#[wire_scope(mtap24)]
-struct AggregationNalUnitsSchema;
-
 impl WireInspectWith<AggregatedHeader> for AggregationNalUnits {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &AggregationNalUnitsSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: AggregatedHeader,
     ) -> Result<Self, Self::Error> {
-        let f = &AggregationNalUnitsSchema::F;
+        let f = &Self::F;
         let payload = match header.aggregate_type {
             AggregationPacketType::STAPA => {
                 AggregatedPayload::StapA(cursor.scope(f.stap_a, StapAFormat::decode_wire)?)

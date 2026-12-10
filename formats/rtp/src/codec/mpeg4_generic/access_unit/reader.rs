@@ -3,9 +3,7 @@ use tokio_util::{
     bytes::{Buf, BytesMut},
     either::Either,
 };
-use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
-};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 
 use crate::codec::mpeg4_generic::{
     au_header::AuHeader, errors::RtpMpeg4Error, parameters::rfc3640::RtpMpeg4Fmtp,
@@ -13,14 +11,9 @@ use crate::codec::mpeg4_generic::{
 
 use super::{AccessUnit, AccessUnitFragment, AccessUnitSection};
 
-#[derive(WireSchema)]
-#[wire(name = "access_unit")]
-#[wire_transient(body)]
-struct AccessUnitSchema;
-
 impl WireInspectWith<(&AuHeader, u32, &RtpMpeg4Fmtp)> for AccessUnit {
     type Error = RtpMpeg4Error;
-    const SCHEMA: &'static StructSchema = &AccessUnitSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
@@ -35,7 +28,7 @@ impl WireInspectWith<(&AuHeader, u32, &RtpMpeg4Fmtp)> for AccessUnit {
             return Err(RtpMpeg4Error::AccessUnitEmpty);
         }
 
-        let body = cursor.bytes(AccessUnitSchema::F.body, bytes_cnt)?;
+        let body = cursor.bytes(Self::F.body, bytes_cnt)?;
         Ok(Self {
             header: au_header.clone(),
             body,
@@ -80,20 +73,15 @@ impl WireDecodeWith<(&AuHeader, u32, &RtpMpeg4Fmtp)> for AccessUnit {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "access_unit_fragment")]
-#[wire_transient(body)]
-struct AccessUnitFragmentSchema;
-
 impl WireInspectWith<(u32, &AuHeader)> for AccessUnitFragment {
     type Error = RtpMpeg4Error;
-    const SCHEMA: &'static StructSchema = &AccessUnitFragmentSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         (timestamp, au_header): (u32, &AuHeader),
     ) -> Result<Self, Self::Error> {
-        let rem = cursor.remaining_bytes(AccessUnitFragmentSchema::F.body);
+        let rem = cursor.remaining_bytes(Self::F.body);
         let mut body = BytesMut::with_capacity(rem.len());
         body.extend_from_slice(&rem);
         Ok(Self {
@@ -123,15 +111,9 @@ impl WireDecodeWith<(u32, &AuHeader)> for AccessUnitFragment {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "access_unit_section")]
-#[wire_scope(fragment)]
-#[wire_scope(access_unit)]
-struct AccessUnitSectionSchema;
-
 impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSection {
     type Error = RtpMpeg4Error;
-    const SCHEMA: &'static StructSchema = &AccessUnitSectionSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
@@ -141,7 +123,7 @@ impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSect
             return Err(RtpMpeg4Error::AccessUnitEmpty);
         }
 
-        let f = &AccessUnitSectionSchema::F;
+        let f = &Self::F;
         let first_au_size = au_headers[0]
             .au_size
             .unwrap_or(0)

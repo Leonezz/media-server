@@ -52,7 +52,8 @@ impl TryFrom<u8> for SDESItemType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdes_body")]
 pub struct SDESBody {
     length: u8,
     value: String,
@@ -79,18 +80,12 @@ impl SDESBody {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "sdes_body")]
-#[wire_transient(length)]
-#[wire_transient(value)]
-struct SDESBodySchema;
-
 impl WireInspect for SDESBody {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &SDESBodySchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SDESBodySchema::F;
+        let f = &Self::F;
         let length = cursor.u8(f.length)?;
         let bytes = cursor.bytes(f.value, length as usize)?;
         let value = String::from_utf8(bytes.to_vec())?;
@@ -121,7 +116,8 @@ impl WireEncode for SDESBody {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdes_item")]
 pub struct SDESItem {
     item_type: SDESItemType,
     item_body: SDESBody,
@@ -134,18 +130,12 @@ impl SDESItem {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "sdes_item")]
-#[wire_transient(item_type)]
-#[wire_scope(item_body)]
-struct SDESItemSchema;
-
 impl WireInspect for SDESItem {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &SDESItemSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SDESItemSchema::F;
+        let f = &Self::F;
         let item_type: SDESItemType = cursor.try_map_u8(f.item_type, SDESItemType::try_from)?;
         if item_type == SDESItemType::PRIV {
             todo!()
@@ -181,9 +171,15 @@ impl WireEncode for SDESItem {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, WireSchema)]
+#[wire(name = "sdes_chunk")]
+#[wire_transient(item_type)]
+#[wire_transient(padding)]
+#[wire_scope(item_body)]
 pub struct SDESChunk {
+    #[wire(hex)]
     pub ssrc: u32,
+    #[wire(skip)]
     pub items: Vec<SDESItem>,
 }
 
@@ -204,20 +200,12 @@ impl RtpPaddedPacketTrait for SDESChunk {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "sdes_chunk")]
-#[wire_transient(ssrc, hex)]
-#[wire_transient(item_type)]
-#[wire_transient(padding)]
-#[wire_scope(item_body)]
-struct SDESChunkSchema;
-
 impl WireInspect for SDESChunk {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &SDESChunkSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &SDESChunkSchema::F;
+        let f = &Self::F;
         let ssrc = cursor.u32_be(f.ssrc)?;
         let mut bytes_read = 4usize;
         let mut items = Vec::new();
@@ -299,9 +287,12 @@ impl WireEncode for SDESChunk {
 ///        |                                ...                            |
 ///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_sdes_packet")]
 pub struct RtcpSourceDescriptionPacket {
+    #[wire(skip)]
     pub header: RtcpCommonHeader,
+    #[wire(rename = "chunk")]
     pub chunks: Vec<SDESChunk>,
 }
 
@@ -322,14 +313,9 @@ impl RtcpPacketSizeTrait for RtcpSourceDescriptionPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_sdes_packet")]
-#[wire_scope(chunk)]
-struct RtcpSourceDescriptionPacketSchema;
-
 impl WireInspectWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpSourceDescriptionPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
@@ -342,10 +328,10 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
             )));
         }
 
-        let f = &RtcpSourceDescriptionPacketSchema::F;
+        let f = &Self::F;
         let mut chunks = Vec::with_capacity(header.count as usize);
         for i in 0..header.count as usize {
-            chunks.push(cursor.scope_indexed(f.chunk, i as u32, SDESChunk::decode_wire)?);
+            chunks.push(cursor.scope_indexed(f.chunks, i as u32, SDESChunk::decode_wire)?);
         }
 
         Ok(Self { header, chunks })

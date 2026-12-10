@@ -11,7 +11,7 @@ use codec_h264::{
 };
 use itertools::Itertools;
 use std::str::FromStr;
-use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireDecode, WireSchema};
+use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireDecode};
 
 fn parse_profile_level_id(value: &str) -> Result<[u8; 3], H264SDPError> {
     if !value.is_ascii() || value.len() != 6 {
@@ -44,34 +44,6 @@ fn parse_max_recv_level(value: &str) -> Result<[u8; 2], H264SDPError> {
     }
     Ok(result)
 }
-
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_fmtp")]
-#[wire_transient(profile_level_id)]
-#[wire_transient(max_recv_level)]
-#[wire_transient(packetization_mode)]
-#[wire_transient(sprop_deint_buf_req)]
-#[wire_transient(sprop_interleaving_depth)]
-#[wire_transient(sprop_max_don_diff)]
-#[wire_transient(sprop_init_buf_time)]
-#[wire_transient(max_mbps)]
-#[wire_transient(max_smbps)]
-#[wire_transient(max_fs)]
-#[wire_transient(max_cpb)]
-#[wire_transient(max_dpb)]
-#[wire_transient(max_br)]
-#[wire_transient(redundant_pic_cap)]
-#[wire_transient(deint_buf_cap)]
-#[wire_transient(max_rcmd_nalu_size)]
-#[wire_transient(sar_understood)]
-#[wire_transient(sar_supported)]
-#[wire_transient(in_band_parameter_sets)]
-#[wire_transient(use_level_src_parameter_sets)]
-#[wire_transient(level_asymmetry_allowed)]
-#[wire_transient(sprop_parameter_sets)]
-#[wire_transient(sprop_level_parameter_sets)]
-#[wire_transient(unknown)]
-struct RtpH264FmtpSchema;
 
 struct ParsedValue<T>(T);
 impl<T> InspectLabel for ParsedValue<T> {}
@@ -135,10 +107,10 @@ where
 
 impl TextInspect for RtpH264Fmtp {
     type Error = H264SDPError;
-    const SCHEMA: &'static StructSchema = &RtpH264FmtpSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpH264FmtpSchema::F;
+        let f = &Self::F;
         let mut result = Self::default();
         for item in cursor.remaining_str().split(";") {
             let (key, value) = item

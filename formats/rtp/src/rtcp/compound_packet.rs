@@ -13,8 +13,11 @@ use super::{
     payload_types::RtcpPayloadType,
 };
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_compound_packet")]
+#[wire_scope(common_header)]
 pub struct RtcpCompoundPacket {
+    #[wire(rename = "packet")]
     packets: Vec<RtcpPacket>,
 }
 
@@ -28,24 +31,18 @@ impl RtcpPacketSizeTrait for RtcpCompoundPacket {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_compound_packet")]
-#[wire_scope(common_header)]
-#[wire_scope(packet)]
-struct RtcpCompoundPacketSchema;
-
 impl WireInspect for RtcpCompoundPacket {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpCompoundPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtcpCompoundPacketSchema::F;
+        let f = &Self::F;
         let mut packets = Vec::new();
         let mut idx = 0usize;
         while cursor.has_remaining() {
             let header =
                 cursor.scope_indexed(f.common_header, idx as u32, RtcpCommonHeader::decode_wire)?;
-            let packet = cursor.scope_indexed(f.packet, idx as u32, |c| {
+            let packet = cursor.scope_indexed(f.packets, idx as u32, |c| {
                 RtcpPacket::decode_wire_with(c, header)
             })?;
             packets.push(packet);

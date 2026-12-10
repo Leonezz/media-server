@@ -492,4 +492,72 @@ mod tests {
         assert_eq!(unaligned.read_bytes_vec(2).unwrap(), vec![0x12, 0x34]);
         assert!(unaligned.read_bytes_vec(1).is_err());
     }
+
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(name = "tuple_hex")]
+    struct TupleHex(#[wire(name = "val", hex)] u16, u8);
+
+    impl WireInspect for TupleHex {
+        type Error = WireCodecError;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+        fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+            let val = c.u16_be(Self::F.val)?;
+            Ok(Self(val, 0))
+        }
+    }
+
+    #[test]
+    fn test_wire_schema_on_tuple_struct() {
+        assert_eq!(TupleHex::SCHEMA.name(), "tuple_hex");
+        assert_eq!(TupleHex::SCHEMA.items.len(), 1);
+        assert_eq!(TupleHex::F.val.descriptor().role, FieldRole::Stored);
+        assert_eq!(TupleHex::F.val.descriptor().display, DisplayHint::Hex);
+
+        let report = TupleHex::inspect_slice(&[0x12, 0x34]);
+        assert_eq!(report.parsed.unwrap(), TupleHex(0x1234, 0));
+        let node = report.tree.find_by_path("val").unwrap();
+        assert_eq!(node.role(), FieldRole::Stored);
+        assert_eq!(node.formatted_value(), "0x1234");
+    }
+
+    /// Demo enum schema.
+    #[derive(Debug, PartialEq, Eq, InspectLabel, WireSchema)]
+    #[wire(name = "enum_packet")]
+    #[wire_transient(tag)]
+    #[wire_scope(inner)]
+    enum EnumPacket {
+        A(u8),
+        B(u16),
+    }
+
+    impl WireInspect for EnumPacket {
+        type Error = WireCodecError;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+        fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+            let f = &Self::F;
+            let tag = c.u8(f.tag)?;
+            match tag {
+                1 => Ok(Self::A(c.u8(f.tag)?)),
+                2 => Ok(Self::B(c.scope(f.inner, |sc| sc.u16_be(f.tag))?)),
+                _ => Err(WireCodecError::InvalidData("unknown tag")),
+            }
+        }
+    }
+
+    #[test]
+    fn test_wire_schema_on_enum() {
+        assert_eq!(EnumPacket::SCHEMA.name(), "enum_packet");
+        assert_eq!(EnumPacket::SCHEMA.doc(), Some("Demo enum schema."));
+        assert_eq!(EnumPacket::SCHEMA.items.len(), 2);
+
+        let rep = EnumPacket::inspect_slice(&[0x02, 0x00, 0x2A]);
+        assert_eq!(rep.parsed.unwrap(), EnumPacket::B(42));
+        assert!(rep.tree.find_by_path("tag").is_some());
+        assert_eq!(
+            rep.tree.find_by_path("inner.tag").unwrap().value,
+            SyntaxValue::UInt(42)
+        );
+    }
 }

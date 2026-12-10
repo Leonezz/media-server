@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecode, WireDecodeWith, WireInspect,
-    WireInspectWith, WireSchema,
+    WireInspectWith,
 };
 
 use crate::{
@@ -23,25 +23,12 @@ use super::{
     ex_audio_header::{AudioModEx, ExAudioTagHeader},
 };
 
-#[derive(WireSchema)]
-#[wire(name = "ex_audio_tag_header")]
-#[wire_transient(packet_type)]
-#[wire_transient(mod_ex_data_size)]
-#[wire_transient(mod_ex_data)]
-#[wire_computed(timestamp_nano)]
-#[wire_transient(multi_track_type)]
-#[wire_transient(four_cc, fourcc)]
-#[wire_transient(track_id)]
-#[wire_transient(track_data_size)]
-#[wire_transient(track_payload)]
-struct ExAudioTagHeaderSchema;
-
 impl WireInspectWith<u8> for ExAudioTagHeader {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &ExAudioTagHeaderSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(cursor: &mut C, header: u8) -> Result<Self, Self::Error> {
-        let f = &ExAudioTagHeaderSchema::F;
+        let f = &Self::F;
         let mut audio_packet_type: AudioPacketType = (header & 0b1111).try_into()?;
         let mut timestamp_nano: Option<u32> = None;
         let mut audio_four_cc: AudioFourCC = AudioFourCC::AAC;
@@ -74,7 +61,7 @@ impl WireInspectWith<u8> for ExAudioTagHeader {
         }
 
         if audio_packet_type == AudioPacketType::MultiTrack {
-            let mtt = cursor.try_map_u8(f.multi_track_type, |byte| {
+            let mtt = cursor.try_map_u8(f.track_type, |byte| {
                 let mtt: AvMultiTrackType = ((byte >> 4) & 0b1111).try_into()?;
                 let pkt: AudioPacketType = (byte & 0b1111).try_into()?;
                 if pkt == AudioPacketType::MultiTrack {
@@ -146,20 +133,12 @@ impl WireDecodeWith<u8> for ExAudioTagHeader {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "audio_multichannel_config")]
-#[wire_transient(channel_order)]
-#[wire_transient(channel_count)]
-#[wire_transient(channel_mask, hex)]
-#[wire_transient(channel_mapping)]
-struct AudioMultichannelConfigSchema;
-
 impl WireInspect for AudioMultichannelConfig {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &AudioMultichannelConfigSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &AudioMultichannelConfigSchema::F;
+        let f = &Self::F;
         let audio_channel_order =
             cursor.try_map_u8(f.channel_order, AudioChannelOrder::try_from)?;
         let channel_cnt = cursor.u8(f.channel_count)? as usize;

@@ -336,13 +336,27 @@ impl From<Vp8TemporalKeyField> for u8 {
 }
 
 /// Normative RFC 7741 §4.2 VP8 RTP Payload Descriptor (`1..=6` octets).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "vp8_payload_descriptor")]
+#[wire_transient(header_byte)]
+#[wire_transient(x)]
+#[wire_transient(r1)]
+#[wire_transient(r2)]
+#[wire_transient(ext_byte)]
+#[wire_transient(i)]
+#[wire_transient(l)]
+#[wire_transient(t)]
+#[wire_transient(k)]
+#[wire_transient(rsv)]
 pub struct Vp8PayloadDescriptor {
     /// `N`: Non-reference frame (`true` => frame may be discarded without affecting other frames).
+    #[wire(rename = "n")]
     pub non_reference: bool,
     /// `S`: Start of VP8 partition (`true` when the first payload octet is the start of partition `PID`).
+    #[wire(rename = "s")]
     pub start_of_partition: bool,
     /// `PID`: Partition index (`0..=7`).
+    #[wire(rename = "pid")]
     pub partition_index: Vp8PartitionIndex,
     /// `I`: Optional 7-bit or 15-bit PictureID.
     pub picture_id: Option<Vp8PictureId>,
@@ -381,32 +395,12 @@ impl Vp8PayloadDescriptor {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "vp8_payload_descriptor")]
-#[wire_transient(header_byte)]
-#[wire_transient(x)]
-#[wire_transient(r1)]
-#[wire_transient(n)]
-#[wire_transient(s)]
-#[wire_transient(r2)]
-#[wire_transient(pid)]
-#[wire_transient(ext_byte)]
-#[wire_transient(i)]
-#[wire_transient(l)]
-#[wire_transient(t)]
-#[wire_transient(k)]
-#[wire_transient(rsv)]
-#[wire_transient(picture_id)]
-#[wire_transient(tl0_pic_idx)]
-#[wire_transient(temporal_key)]
-struct Vp8PayloadDescriptorSchema;
-
 impl WireInspect for Vp8PayloadDescriptor {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &Vp8PayloadDescriptorSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &Vp8PayloadDescriptorSchema::F;
+        let f = &Self::F;
         if !cursor.has_remaining() {
             return Err(RtpError::EmptyPayload);
         }
@@ -414,10 +408,10 @@ impl WireInspect for Vp8PayloadDescriptor {
             .msb_fields::<1, _, _, RtpError, _>(f.header_byte, |b| {
                 let x = b.bit(f.x)?;
                 let _r1 = b.bit(f.r1)?;
-                let n = b.bit(f.n)?;
-                let s = b.bit(f.s)?;
+                let n = b.bit(f.non_reference)?;
+                let s = b.bit(f.start_of_partition)?;
                 let _r2 = b.bit(f.r2)?;
-                let pid = Vp8PartitionIndex(b.bits(f.pid, 3)? as u8);
+                let pid = Vp8PartitionIndex(b.bits(f.partition_index, 3)? as u8);
                 Ok((x, n, s, pid))
             })?;
 

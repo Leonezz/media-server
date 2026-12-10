@@ -3,7 +3,7 @@
 use core::time;
 
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteReader, WireDecodeWith};
+use wire_codec::{ByteReader, WireDecodeWith, WireSchema};
 
 pub use self::reader::Amf0DecodeContext;
 use crate::amf3;
@@ -34,7 +34,23 @@ mod amf0_marker {
     pub const AVMPLUS_OBJECT: u8 = 0x11;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(name = "amf0_value")]
+#[wire_transient(marker, hex)]
+#[wire_transient(number)]
+#[wire_transient(boolean)]
+#[wire_transient(length)]
+#[wire_transient(string)]
+#[wire_transient(key_length)]
+#[wire_transient(key)]
+#[wire_transient(reference_index)]
+#[wire_transient(ecma_count)]
+#[wire_transient(array_count)]
+#[wire_transient(date_timestamp)]
+#[wire_transient(time_zone)]
+#[wire_transient(class_name)]
+#[wire_scope(entry)]
+#[wire_scope(avmplus)]
 pub enum Value {
     /// @see: 2.2 Number Type
     Number(f64),

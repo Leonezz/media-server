@@ -1,27 +1,14 @@
 use wire_codec::{
-    BitCursor, BitDecode, BitRead, BitReadCursor, ByteCursor, StructSchema, WireInspect, WireSchema,
+    BitCursor, BitDecode, BitRead, BitReadCursor, ByteCursor, StructSchema, WireInspect,
 };
 
 use crate::errors::H264CodecError;
 
 use super::{AuxFormatIdcRelated, SpsExt};
 
-#[derive(WireSchema)]
-#[wire(name = "h264_sps_ext")]
-#[wire_transient(rbsp)]
-#[wire_transient(seq_parameter_set_id)]
-#[wire_transient(aux_format_idc)]
-#[wire_scope(aux_format_idc_related)]
-#[wire_transient(bit_depth_aux_minus8)]
-#[wire_transient(alpha_incr_flag)]
-#[wire_transient(alpha_opaque_value)]
-#[wire_transient(alpha_transparent_value)]
-#[wire_transient(additional_extension_flag)]
-struct SpsExtSchema;
-
 impl AuxFormatIdcRelated {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
-        let f = &SpsExtSchema::F;
+        let f = &Self::F;
         let bit_depth_aux_minus8 = u8::try_from(cursor.ue(f.bit_depth_aux_minus8)?)
             .map_err(|_| H264CodecError::SyntaxError("bit_depth_aux_minus8 exceeds u8".into()))?;
         if bit_depth_aux_minus8 > 4 {
@@ -52,7 +39,7 @@ impl BitDecode for AuxFormatIdcRelated {
 
 impl SpsExt {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
-        let f = &SpsExtSchema::F;
+        let f = &Self::F;
         let seq_parameter_set_id = cursor.ue(f.seq_parameter_set_id)?;
         let aux_format_idc = u8::try_from(cursor.ue(f.aux_format_idc)?)
             .map_err(|_| H264CodecError::SyntaxError("aux_format_idc exceeds u8".into()))?;
@@ -76,11 +63,11 @@ impl SpsExt {
 
 impl WireInspect for SpsExt {
     type Error = H264CodecError;
-    const SCHEMA: &'static StructSchema = &SpsExtSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let rem = cursor.remaining();
-        cursor.rbsp_bits(SpsExtSchema::F.rbsp, rem, Self::decode_bits_cursor)
+        cursor.rbsp_bits(Self::F.rbsp, rem, Self::decode_bits_cursor)
     }
 }
 

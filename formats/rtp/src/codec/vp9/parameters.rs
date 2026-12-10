@@ -9,7 +9,8 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 use crate::errors::RtpError;
 
 /// Normative RFC 9628 §6 SDP `a=fmtp` parameters for `VP9/90000`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtp_vp9_fmtp")]
 pub struct RtpVp9Fmtp {
     /// VP9 coding profile (`profile-id` in `0..=3`, default `Profile0` when omitted).
     pub profile_id: Option<Vp9Profile>,
@@ -46,19 +47,12 @@ fn parse_nonzero_u32(key: &str, raw: &str) -> Result<NonZeroU32, RtpError> {
     })
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_vp9_fmtp")]
-#[wire_transient(profile_id)]
-#[wire_transient(max_fr)]
-#[wire_transient(max_fs)]
-struct RtpVp9FmtpSchema;
-
 impl TextInspect for RtpVp9Fmtp {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtpVp9FmtpSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpVp9FmtpSchema::F;
+        let f = &Self::F;
         let mut out = Self::default();
         for part in cursor.remaining_str().split(';') {
             let trimmed = part.trim();

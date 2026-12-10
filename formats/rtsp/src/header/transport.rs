@@ -196,13 +196,15 @@ impl fmt::Debug for Connection {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, wire_codec::WireSchema)]
+#[wire(name = "rtsp_transport_header")]
 pub struct TransportHeader {
     pub profile: Option<TransportProtocol>,
     pub cast: Option<TransportCast>,
     pub interleaved: Option<(u8, u8)>,
     pub ttl: Option<u8>,
     pub layers: Option<u8>,
+    #[wire(rename = "ssrc")]
     pub ssrc_list: Vec<u32>,
     pub mode: Vec<TransportMode>,
     pub dest_addr: Vec<Addr>,
@@ -315,34 +317,12 @@ impl wire_codec::InspectLabel for Addr {}
 impl wire_codec::InspectLabel for Setup {}
 impl wire_codec::InspectLabel for Connection {}
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "rtsp_transport_header")]
-#[wire_transient(profile)]
-#[wire_transient(cast)]
-#[wire_transient(layers)]
-#[wire_transient(dest_addr)]
-#[wire_transient(src_addr)]
-#[wire_transient(mode)]
-#[wire_transient(interleaved)]
-#[wire_transient(mikey)]
-#[wire_transient(ttl)]
-#[wire_transient(ssrc)]
-#[wire_transient(rtcp_mux)]
-#[wire_transient(setup)]
-#[wire_transient(connection)]
-#[wire_transient(destination)]
-#[wire_transient(append)]
-#[wire_transient(port)]
-#[wire_transient(client_port)]
-#[wire_transient(server_port)]
-struct TransportHeaderSchema;
-
 impl wire_codec::TextInspect for TransportHeader {
     type Error = RtspMessageError;
-    const SCHEMA: &'static wire_codec::StructSchema = &TransportHeaderSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &TransportHeaderSchema::F;
+        let f = &Self::F;
         let mut result = Self::default();
         let params: Vec<&str> = cursor.remaining_str().split(';').collect();
         for param in params {
@@ -462,7 +442,7 @@ impl wire_codec::TextInspect for TransportHeader {
                     for ssrc in v.split('/') {
                         result
                             .ssrc_list
-                            .push(cursor.try_map_str(f.ssrc, ssrc, |raw| {
+                            .push(cursor.try_map_str(f.ssrc_list, ssrc, |raw| {
                                 raw.parse().map_err(|err| {
                                     RtspMessageError::InvalidRtspMessageFormat(format!(
                                         "[transport header] parse ssrc failed: {}, {}",

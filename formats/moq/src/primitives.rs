@@ -164,8 +164,20 @@ impl Default for PublisherPriority {
 
 /// Two-dimensional object coordinate `(Group, Object)` within a track.
 #[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    WireSchema,
 )]
+#[wire(name = "location")]
 pub struct Location {
     pub group: GroupId,
     pub object: ObjectId,
@@ -182,18 +194,12 @@ impl Location {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "location")]
-#[wire_transient(group)]
-#[wire_transient(object)]
-struct LocationSchema;
-
 impl WireInspect for Location {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &LocationSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &LocationSchema::F;
+        let f = &Self::F;
         let group = GroupId(read_varint_u64_cursor(cursor, f.group, "location.group")?);
         let object = ObjectId(read_varint_u64_cursor(cursor, f.object, "location.object")?);
         Ok(Self { group, object })
@@ -223,8 +229,13 @@ impl WireEncode for Location {
 }
 
 /// Ordered tuple of `1..=32` namespace segments identifying a broadcast scope.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct TrackNamespace(pub Vec<String>);
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
+)]
+#[wire(name = "track_namespace")]
+#[wire_transient(count)]
+#[wire_transient(segment_len)]
+pub struct TrackNamespace(#[wire(name = "segment")] pub Vec<String>);
 
 impl TrackNamespace {
     pub const MIN_TUPLES: usize = 1;
@@ -273,19 +284,12 @@ impl TrackNamespace {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "track_namespace")]
-#[wire_transient(count)]
-#[wire_transient(segment_len)]
-#[wire_transient(segment)]
-struct TrackNamespaceSchema;
-
 impl WireInspect for TrackNamespace {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &TrackNamespaceSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &TrackNamespaceSchema::F;
+        let f = &Self::F;
         let count = read_varint_u64_cursor(cursor, f.count, "track_namespace.count")? as usize;
         if !(Self::MIN_TUPLES..=Self::MAX_TUPLES).contains(&count) {
             return Err(MoqFormatError::InvalidNamespaceLength(count));
@@ -337,7 +341,11 @@ impl fmt::Display for TrackNamespace {
 }
 
 /// Fully qualified MOQT track identity (`TrackNamespace` + `TrackName`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
+)]
+#[wire(name = "full_track_name")]
+#[wire_transient(name_len)]
 pub struct FullTrackName {
     pub namespace: TrackNamespace,
     pub name: String,
@@ -360,19 +368,12 @@ impl FullTrackName {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "full_track_name")]
-#[wire_scope(namespace)]
-#[wire_transient(name_len)]
-#[wire_transient(name)]
-struct FullTrackNameSchema;
-
 impl WireInspect for FullTrackName {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &FullTrackNameSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &FullTrackNameSchema::F;
+        let f = &Self::F;
         let namespace = cursor.scope(f.namespace, TrackNamespace::decode_wire)?;
         let name = read_varint_string_cursor(cursor, f.name_len, f.name, "full_track_name.name")?;
         Ok(Self { namespace, name })

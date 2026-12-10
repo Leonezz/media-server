@@ -1,4 +1,5 @@
 use builder::AuHeaderBuilder;
+use wire_codec::WireSchema;
 
 pub mod builder;
 pub mod packet_size;
@@ -44,7 +45,8 @@ impl AuHeader {
 /// |AU-headers-length|AU-header|AU-header|      |AU-header|padding|
 /// |                 |   (1)   |   (2)   |      |   (n)   |  bits |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+- .. -+-+-+-+-+-+-+-+-+-+
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "au_header_section")]
 pub struct AuHeaderSection {
     pub au_headers_length: u64,
     pub au_headers: Vec<AuHeader>,

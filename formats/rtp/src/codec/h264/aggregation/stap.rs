@@ -27,8 +27,13 @@ use crate::codec::h264::{errors::RtpH264Error, util};
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_stap_a")]
+#[wire_transient(nal_size)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
 pub struct StapAFormat {
+    #[wire(skip)]
     pub nal_units: Vec<NalUnit>,
 }
 
@@ -38,19 +43,12 @@ impl StapAFormat {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_stap_a")]
-#[wire_transient(nal_size)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
-struct StapAFormatSchema;
-
 impl WireInspect for StapAFormat {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &StapAFormatSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &StapAFormatSchema::F;
+        let f = &Self::F;
         let nal_units =
             util::read_aggregated_trivial_nal_units(cursor, f.nal_size, f.nal_header, f.nal_unit)?;
         Ok(Self { nal_units })
@@ -102,9 +100,14 @@ impl WireEncode for StapAFormat {
 /// |                               :...OPTIONAL RTP padding        |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_stap_b")]
+#[wire_transient(nal_size)]
+#[wire_transient(nal_header)]
+#[wire_transient(nal_unit)]
 pub struct StapBFormat {
     pub decode_order_number: u16,
+    #[wire(skip)]
     pub nal_units: Vec<NalUnit>,
 }
 
@@ -118,20 +121,12 @@ impl StapBFormat {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_stap_b")]
-#[wire_transient(decode_order_number)]
-#[wire_transient(nal_size)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
-struct StapBFormatSchema;
-
 impl WireInspect for StapBFormat {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &StapBFormatSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &StapBFormatSchema::F;
+        let f = &Self::F;
         let decode_order_number = cursor.u16_be(f.decode_order_number)?;
         let nal_units =
             util::read_aggregated_trivial_nal_units(cursor, f.nal_size, f.nal_header, f.nal_unit)?;

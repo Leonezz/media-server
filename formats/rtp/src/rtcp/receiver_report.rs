@@ -14,10 +14,14 @@ use super::{
     report_block::ReportBlock,
 };
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, WireSchema)]
+#[wire(name = "rtcp_receiver_report")]
 pub struct RtcpReceiverReport {
+    #[wire(skip)]
     pub header: RtcpCommonHeader,
+    #[wire(hex)]
     pub sender_ssrc: u32,
+    #[wire(rename = "report_block")]
     pub report_blocks: Vec<ReportBlock>,
     pub profile_specific_extension: Option<Bytes>,
 }
@@ -45,16 +49,9 @@ impl RtcpPacketSizeTrait for RtcpReceiverReport {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtcp_receiver_report")]
-#[wire_transient(sender_ssrc, hex)]
-#[wire_scope(report_block)]
-#[wire_transient(profile_specific_extension)]
-struct RtcpReceiverReportSchema;
-
 impl WireInspectWith<RtcpCommonHeader> for RtcpReceiverReport {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtcpReceiverReportSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
@@ -67,12 +64,12 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpReceiverReport {
             )));
         }
 
-        let f = &RtcpReceiverReportSchema::F;
+        let f = &Self::F;
         let sender_ssrc = cursor.u32_be(f.sender_ssrc)?;
         let mut report_blocks = Vec::with_capacity(header.count as usize);
         for i in 0..header.count as usize {
             report_blocks.push(cursor.scope_indexed(
-                f.report_block,
+                f.report_blocks,
                 i as u32,
                 ReportBlock::decode_wire,
             )?);

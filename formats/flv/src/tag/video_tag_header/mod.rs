@@ -262,7 +262,9 @@ impl LegacyVideoTagHeader {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "video_tag_header")]
+#[wire_transient(enhanced)]
 pub enum VideoTagHeader {
     Legacy(LegacyVideoTagHeader),
     Enhanced(ExVideoTagHeader),

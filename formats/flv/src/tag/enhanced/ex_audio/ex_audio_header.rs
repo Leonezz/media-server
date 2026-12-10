@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use codec_common::FrameType;
-use wire_codec::InspectLabel;
+use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{
     errors::FLVError,
@@ -197,12 +197,23 @@ pub struct AudioTrackInfo {
     // payload: BytesMut,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, WireSchema)]
+#[wire(name = "ex_audio_tag_header")]
+#[wire_transient(mod_ex_data_size)]
+#[wire_transient(mod_ex_data)]
+#[wire_computed(timestamp_nano)]
+#[wire_transient(four_cc, fourcc)]
+#[wire_transient(track_id)]
+#[wire_transient(track_data_size)]
+#[wire_transient(track_payload)]
 pub struct ExAudioTagHeader {
     pub packet_type: AudioPacketType,
+    #[wire(skip)]
     pub packet_mod_ex: AudioModEx,
+    #[wire(rename = "multi_track_type")]
     pub track_type: Option<AvMultiTrackType>,
 
+    #[wire(skip)]
     pub tracks: HashMap<u8, AudioTrackInfo>,
 }
 

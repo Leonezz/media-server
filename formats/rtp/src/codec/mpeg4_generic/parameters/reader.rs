@@ -4,34 +4,14 @@ use crate::codec::mpeg4_generic::{
 };
 use std::{fmt::Display, str::FromStr};
 use tokio_util::bytes::Bytes;
-use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
-
-#[derive(WireSchema)]
-#[wire(name = "rtp_mpeg4_fmtp")]
-#[wire_transient(profile_level_id)]
-#[wire_transient(config, hex)]
-#[wire_transient(mode)]
-#[wire_transient(object_type)]
-#[wire_transient(constant_size)]
-#[wire_transient(constant_duration)]
-#[wire_transient(max_displacement)]
-#[wire_transient(de_interleave_buffer_size)]
-#[wire_transient(size_length)]
-#[wire_transient(index_length)]
-#[wire_transient(index_delta_length)]
-#[wire_transient(cts_delta_length)]
-#[wire_transient(dts_delta_length)]
-#[wire_transient(random_access_indication)]
-#[wire_transient(stream_state_indication)]
-#[wire_transient(auxiliary_data_size_length)]
-struct RtpMpeg4FmtpSchema;
+use wire_codec::{StructSchema, TextCursor, TextInspect};
 
 impl TextInspect for RtpMpeg4Fmtp {
     type Error = RtpMpeg4Error;
-    const SCHEMA: &'static StructSchema = &RtpMpeg4FmtpSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpMpeg4FmtpSchema::F;
+        let f = &Self::F;
         let mut result = Self::default();
         fn parse_from_str<E: Display, T: FromStr<Err = E>>(
             key: &str,

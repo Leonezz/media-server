@@ -12,7 +12,8 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 use crate::errors::RtpError;
 
 /// Normative RTP Payload Format for AV1 §7.2.2 SDP `a=fmtp` parameters.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtp_av1_fmtp")]
 pub struct RtpAv1Fmtp {
     /// `profile` (`0..=2`).
     pub profile: Option<Av1Profile>,
@@ -60,19 +61,12 @@ impl From<&Av1SequenceHeader> for RtpAv1Fmtp {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_av1_fmtp")]
-#[wire_transient(profile)]
-#[wire_transient(level_idx)]
-#[wire_transient(tier)]
-struct RtpAv1FmtpSchema;
-
 impl TextInspect for RtpAv1Fmtp {
     type Error = RtpError;
-    const SCHEMA: &'static StructSchema = &RtpAv1FmtpSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpAv1FmtpSchema::F;
+        let f = &Self::F;
         let mut out = Self::new();
         for raw_pair in cursor.remaining_str().split(';') {
             let pair = raw_pair.trim();

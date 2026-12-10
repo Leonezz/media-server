@@ -1,7 +1,5 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
-};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 
 use crate::{
     codec::mpeg4_generic::{
@@ -13,22 +11,15 @@ use crate::{
 
 use super::RtpMpeg4GenericPacket;
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_mpeg4_generic_packet")]
-#[wire_scope(au_header_section)]
-#[wire_scope(auxiliary_data_section)]
-#[wire_scope(au_section)]
-struct RtpMpeg4GenericPacketSchema;
-
 impl WireInspectWith<(&RtpMpeg4Fmtp, &RtpHeader)> for RtpMpeg4GenericPacket {
     type Error = RtpMpeg4Error;
-    const SCHEMA: &'static StructSchema = &RtpMpeg4GenericPacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         (param, rtp_header): (&RtpMpeg4Fmtp, &RtpHeader),
     ) -> Result<Self, Self::Error> {
-        let f = &RtpMpeg4GenericPacketSchema::F;
+        let f = &Self::F;
         let au_header = if !param.guess_has_au_headers() {
             None
         } else {

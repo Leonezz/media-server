@@ -2,13 +2,7 @@ use std::backtrace::Backtrace;
 
 use num::ToPrimitive;
 use tokio_util::{bytes::Buf, either::Either};
-use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
-};
-
-#[derive(WireSchema)]
-#[wire(name = "rtmp_command")]
-struct RtmpCommandSchema;
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 
 use crate::{chunk::errors::ChunkMessageError, commands::consts::s2c_command_names};
 
@@ -22,7 +16,7 @@ use super::{
 
 impl WireInspectWith<amf_formats::Version> for RtmpC2SCommands {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -89,7 +83,7 @@ impl WireDecodeWith<amf_formats::Version> for RtmpC2SCommands {
 
 impl WireInspectWith<amf_formats::Version> for ConnectCommandRequest {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -145,7 +139,7 @@ impl WireDecodeWith<amf_formats::Version> for ConnectCommandRequest {
 
 impl WireInspectWith<amf_formats::Version> for CreateStreamCommandRequest {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -184,7 +178,7 @@ impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandRequest {
 
 impl WireInspectWith<amf_formats::Version> for PlayCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -256,7 +250,7 @@ impl WireDecodeWith<amf_formats::Version> for PlayCommand {
 
 impl WireInspectWith<amf_formats::Version> for Play2Command {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -310,7 +304,7 @@ impl WireDecodeWith<amf_formats::Version> for Play2Command {
 
 impl WireInspectWith<amf_formats::Version> for DeleteStreamCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -362,7 +356,7 @@ impl WireDecodeWith<amf_formats::Version> for DeleteStreamCommand {
 
 impl WireInspectWith<amf_formats::Version> for ReceiveAudioCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -416,7 +410,7 @@ impl WireDecodeWith<amf_formats::Version> for ReceiveAudioCommand {
 
 impl WireInspectWith<amf_formats::Version> for ReceiveVideoCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -470,7 +464,7 @@ impl WireDecodeWith<amf_formats::Version> for ReceiveVideoCommand {
 
 impl WireInspectWith<amf_formats::Version> for PublishCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -543,7 +537,7 @@ impl WireDecodeWith<amf_formats::Version> for PublishCommand {
 
 impl WireInspectWith<amf_formats::Version> for SeekCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -597,7 +591,7 @@ impl WireDecodeWith<amf_formats::Version> for SeekCommand {
 
 impl WireInspectWith<amf_formats::Version> for PauseCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -657,7 +651,7 @@ impl WireDecodeWith<amf_formats::Version> for PauseCommand {
 
 impl WireInspectWith<(amf_formats::Version, String)> for CallCommandRequest {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -699,7 +693,7 @@ impl WireDecodeWith<(amf_formats::Version, String)> for CallCommandRequest {
 
 impl WireInspectWith<amf_formats::Version> for RtmpS2CCommands {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -797,7 +791,7 @@ impl WireDecodeWith<amf_formats::Version> for RtmpS2CCommands {
 
 impl WireInspectWith<(amf_formats::Version, RtmpS2CCommandsType)> for RtmpS2CCommands {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -833,7 +827,7 @@ impl WireDecodeWith<(amf_formats::Version, RtmpS2CCommandsType)> for RtmpS2CComm
 
 impl WireInspectWith<amf_formats::Version> for ConnectCommandResponse {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -899,7 +893,7 @@ impl WireDecodeWith<amf_formats::Version> for ConnectCommandResponse {
 
 impl WireInspectWith<amf_formats::Version> for CallCommandResponse {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -949,7 +943,7 @@ impl WireDecodeWith<amf_formats::Version> for CallCommandResponse {
 
 impl WireInspectWith<amf_formats::Version> for CreateStreamCommandResponse {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,
@@ -1003,7 +997,7 @@ impl WireDecodeWith<amf_formats::Version> for CreateStreamCommandResponse {
 
 impl WireInspectWith<amf_formats::Version> for OnStatusCommand {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &RtmpCommandSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         reader: &mut C,

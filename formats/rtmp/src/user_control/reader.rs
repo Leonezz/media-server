@@ -1,24 +1,16 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireSchema};
+use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
 
 use crate::chunk::errors::ChunkMessageError;
 
 use super::{UserControlEvent, UserControlEventType};
 
-#[derive(WireSchema)]
-#[wire(name = "rtmp_user_control_event")]
-#[wire_transient(event_type)]
-#[wire_transient(stream_id)]
-#[wire_transient(buffer_length)]
-#[wire_transient(timestamp)]
-struct UserControlEventSchema;
-
 impl WireInspect for UserControlEvent {
     type Error = ChunkMessageError;
-    const SCHEMA: &'static StructSchema = &UserControlEventSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &UserControlEventSchema::F;
+        let f = &Self::F;
         let event_type = cursor.u16_be(f.event_type)?;
         let event_type: UserControlEventType = event_type.try_into()?;
         match event_type {

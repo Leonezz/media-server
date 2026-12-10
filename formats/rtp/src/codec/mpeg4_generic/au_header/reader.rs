@@ -2,7 +2,6 @@ use num::ToPrimitive;
 use tokio_util::bytes::Buf;
 use wire_codec::{
     BitRead, ByteCursor, ByteReader, MsbBitReader, StructSchema, WireDecodeWith, WireInspectWith,
-    WireSchema,
 };
 
 use crate::codec::mpeg4_generic::{
@@ -102,21 +101,15 @@ impl AuHeader {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "au_header_section")]
-#[wire_transient(au_headers_length)]
-#[wire_transient(au_headers)]
-struct AuHeaderSectionSchema;
-
 impl WireInspectWith<&RtpMpeg4Fmtp> for AuHeaderSection {
     type Error = RtpMpeg4Error;
-    const SCHEMA: &'static StructSchema = &AuHeaderSectionSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         param: &RtpMpeg4Fmtp,
     ) -> Result<Self, Self::Error> {
-        let f = &AuHeaderSectionSchema::F;
+        let f = &Self::F;
         let au_headers_length = cursor.u16_be(f.au_headers_length)? as u64;
         let header_bytes = cursor.bytes(f.au_headers, (au_headers_length as usize).div_ceil(8))?;
         let mut bit_reader = MsbBitReader::new(&header_bytes);

@@ -15,7 +15,8 @@ use crate::{
 
 use super::{RtpH264NalUnit, errors::RtpH264Error};
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_packet")]
 pub struct RtpH264Packet {
     pub header: RtpHeader,
     pub payload: RtpH264NalUnit,
@@ -46,18 +47,12 @@ impl RtpPacketTrait for RtpH264Packet {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_packet")]
-#[wire_scope(header)]
-#[wire_scope(payload)]
-struct RtpH264PacketSchema;
-
 impl WireInspect for RtpH264Packet {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &RtpH264PacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpH264PacketSchema::F;
+        let f = &Self::F;
         let header = cursor.scope(f.header, RtpHeader::decode_wire)?;
         Self::decode_wire_with(cursor, header)
     }
@@ -73,14 +68,14 @@ impl WireDecode for RtpH264Packet {
 
 impl WireInspectWith<RtpHeader> for RtpH264Packet {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &RtpH264PacketSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: RtpHeader,
     ) -> Result<Self, Self::Error> {
         let payload = cursor
-            .scope(RtpH264PacketSchema::F.payload, RtpH264NalUnit::decode_wire)
+            .scope(Self::F.payload, RtpH264NalUnit::decode_wire)
             .inspect_err(|err| {
                 tracing::error!(
                     "read rtp h264 failed, rtp_header: {:?}, err: {}",

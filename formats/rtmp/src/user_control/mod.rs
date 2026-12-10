@@ -1,4 +1,6 @@
 //! @see: 7.1.7. User Control Message Events
+use wire_codec::WireSchema;
+
 use crate::chunk::errors::ChunkMessageError;
 
 pub mod consts;
@@ -6,7 +8,12 @@ mod errors;
 pub mod reader;
 pub mod writer;
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtmp_user_control_event")]
+#[wire_transient(event_type)]
+#[wire_transient(stream_id)]
+#[wire_transient(buffer_length)]
+#[wire_transient(timestamp)]
 pub enum UserControlEvent {
     StreamBegin {
         stream_id: u32,

@@ -8,7 +8,8 @@ use wire_codec::{ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, 
 use crate::{header::RtpHeader, packet::RtpTrivialPacket};
 
 /// Parsed RFC 4588 §8.1 `a=fmtp:<rtx-pt> apt=<associated-pt>[;rtx-time=<ms>]` parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "rtx_fmtp")]
 pub struct RtxFmtp {
     /// Associated primary media payload type (`apt`).
     pub apt: u8,
@@ -30,18 +31,12 @@ impl RtxFmtp {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtx_fmtp")]
-#[wire_transient(apt)]
-#[wire_transient(rtx_time)]
-struct RtxFmtpSchema;
-
 impl TextInspect for RtxFmtp {
     type Error = String;
-    const SCHEMA: &'static StructSchema = &RtxFmtpSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtxFmtpSchema::F;
+        let f = &Self::F;
         let mut apt: Option<u8> = None;
         let mut rtx_time: Option<u32> = None;
 

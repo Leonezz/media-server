@@ -55,7 +55,8 @@ pub fn sanitize_msid_token(raw: &str, fallback: &str) -> String {
 }
 
 /// RFC 8830 §2 media-level `a=msid:<msid-id> [<msid-appdata>]` attribute.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::WireSchema)]
+#[wire(name = "sdp_msid")]
 pub struct Msid {
     pub id: String,
     pub appdata: Option<String>,
@@ -144,18 +145,12 @@ impl SdpAttributeExtension for Msid {
     }
 }
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_msid")]
-#[wire_transient(id)]
-#[wire_transient(appdata)]
-struct MsidSchema;
-
 impl wire_codec::TextInspect for Msid {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &MsidSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &MsidSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let trimmed = s.trim();
         if trimmed.is_empty() {

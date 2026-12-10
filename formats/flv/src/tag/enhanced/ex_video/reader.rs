@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecodeWith, WireInspectWith, WireSchema,
+    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecodeWith, WireInspectWith,
 };
 
 use crate::{
@@ -20,27 +20,12 @@ use crate::{
 
 use super::ex_video_header::ExVideoTagHeader;
 
-#[derive(WireSchema)]
-#[wire(name = "ex_video_tag_header")]
-#[wire_transient(packet_type)]
-#[wire_transient(mod_ex_data_size)]
-#[wire_transient(mod_ex_data)]
-#[wire_computed(timestamp_nano)]
-#[wire_transient(video_command)]
-#[wire_transient(multi_track_type)]
-#[wire_transient(four_cc, fourcc)]
-#[wire_transient(track_id)]
-#[wire_transient(track_data_size)]
-#[wire_transient(track_payload)]
-#[wire_transient(composition_time)]
-struct ExVideoTagHeaderSchema;
-
 impl WireInspectWith<u8> for ExVideoTagHeader {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &ExVideoTagHeaderSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(cursor: &mut C, header: u8) -> Result<Self, Self::Error> {
-        let f = &ExVideoTagHeaderSchema::F;
+        let f = &Self::F;
         assert!(((header >> 7) & 0b1) == 0b1);
         let video_frame_type: FrameTypeFLV = ((header >> 4) & 0b111).try_into()?;
         let mut video_packet_type: VideoPacketType = (header & 0b1111).try_into()?;
@@ -76,7 +61,7 @@ impl WireInspectWith<u8> for ExVideoTagHeader {
         {
             video_command = Some(cursor.try_map_u8(f.video_command, VideoCommand::try_from)?);
         } else if video_packet_type == VideoPacketType::Multitrack {
-            let mtt = cursor.try_map_u8(f.multi_track_type, |byte| {
+            let mtt = cursor.try_map_u8(f.track_type, |byte| {
                 let mtt: AvMultiTrackType = ((byte >> 4) & 0b1111).try_into()?;
                 let pkt: VideoPacketType = (byte & 0b1111).try_into()?;
                 assert!(pkt != VideoPacketType::Multitrack);

@@ -1,7 +1,6 @@
 use tokio_util::{bytes::Buf, either::Either};
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireInspect, WireInspectWith,
-    WireSchema,
 };
 
 use crate::{
@@ -19,18 +18,12 @@ use crate::{
 
 use super::{FLVTagBody, FLVTagBodyWithFilter, Filter};
 
-#[derive(WireSchema)]
-#[wire(name = "flv_filter")]
-#[wire_scope(encryption_header)]
-#[wire_scope(filter_params)]
-struct FilterSchema;
-
 impl WireInspect for Filter {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &FilterSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &FilterSchema::F;
+        let f = &Self::F;
         let tag_header = cursor.scope(f.encryption_header, EncryptionTagHeader::decode_wire)?;
         let filter_params = cursor.sub_bytes(
             f.filter_params,
@@ -62,23 +55,15 @@ impl WireDecode for Filter {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "flv_tag_body_with_filter")]
-#[wire_scope(filter)]
-#[wire_scope(body)]
-#[wire_transient(payload)]
-#[wire_transient(script_data)]
-struct FLVTagBodyWithFilterSchema;
-
 impl WireInspectWith<&FLVTagHeader> for FLVTagBodyWithFilter {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &FLVTagBodyWithFilterSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: &FLVTagHeader,
     ) -> Result<Self, Self::Error> {
-        let f = &FLVTagBodyWithFilterSchema::F;
+        let f = &Self::F;
         cursor.sub_bytes(f.body, header.data_size as usize, |sub| {
             let filter = if !header.filter_enabled {
                 None

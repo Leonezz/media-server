@@ -135,7 +135,15 @@ pub struct GoawayMessage {
 }
 
 /// Messages permitted on the primary session Control Stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "control_stream_message")]
+#[wire_transient(message_type, hex)]
+#[wire_transient(message_length)]
+#[wire_transient(message_payload)]
+#[wire_transient(new_session_uri_len)]
+#[wire_transient(new_session_uri)]
+#[wire_transient(timeout)]
+#[wire_transient(request_id)]
 pub enum ControlStreamMessage {
     Setup(SetupMessage),
     Goaway(GoawayMessage),
@@ -181,23 +189,12 @@ impl WireEncode for ControlStreamMessage {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "control_stream_message")]
-#[wire_transient(message_type, hex)]
-#[wire_transient(message_length)]
-#[wire_transient(message_payload)]
-#[wire_transient(new_session_uri_len)]
-#[wire_transient(new_session_uri)]
-#[wire_transient(timeout)]
-#[wire_transient(request_id)]
-struct ControlStreamMessageSchema;
-
 impl WireInspect for ControlStreamMessage {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &ControlStreamMessageSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &ControlStreamMessageSchema::F;
+        let f = &Self::F;
         let msg_type = read_varint_u64_cursor(cursor, f.message_type, "control.message_type")?;
         let payload_len = cursor
             .u16_be(f.message_length)
@@ -452,7 +449,32 @@ pub struct RequestErrorMessage {
 }
 
 /// Strongly-typed message union carried over per-transaction Bidirectional Request Streams.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "request_stream_message")]
+#[wire_transient(message_type, hex)]
+#[wire_transient(message_length)]
+#[wire_transient(message_payload)]
+#[wire_transient(request_id)]
+#[wire_scope(track)]
+#[wire_scope(namespace)]
+#[wire_transient(track_alias)]
+#[wire_transient(group_order)]
+#[wire_transient(content_exists)]
+#[wire_scope(location)]
+#[wire_transient(forward)]
+#[wire_transient(priority)]
+#[wire_scope(filter)]
+#[wire_transient(status_code)]
+#[wire_transient(stream_count)]
+#[wire_transient(reason_len)]
+#[wire_transient(reason)]
+#[wire_transient(fetch_type)]
+#[wire_transient(joining_id)]
+#[wire_transient(joining_offset)]
+#[wire_transient(joining_group)]
+#[wire_transient(end_of_track)]
+#[wire_transient(retry_interval)]
+#[wire_transient(parameters)]
 pub enum RequestStreamMessage {
     Subscribe(SubscribeRequest),
     SubscribeOk(SubscribeOkMessage),
@@ -625,34 +647,6 @@ impl WireEncode for RequestStreamMessage {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "request_stream_message")]
-#[wire_transient(message_type, hex)]
-#[wire_transient(message_length)]
-#[wire_transient(message_payload)]
-#[wire_transient(request_id)]
-#[wire_scope(track)]
-#[wire_scope(namespace)]
-#[wire_transient(track_alias)]
-#[wire_transient(group_order)]
-#[wire_transient(content_exists)]
-#[wire_scope(location)]
-#[wire_transient(forward)]
-#[wire_transient(priority)]
-#[wire_scope(filter)]
-#[wire_transient(status_code)]
-#[wire_transient(stream_count)]
-#[wire_transient(reason_len)]
-#[wire_transient(reason)]
-#[wire_transient(fetch_type)]
-#[wire_transient(joining_id)]
-#[wire_transient(joining_offset)]
-#[wire_transient(joining_group)]
-#[wire_transient(end_of_track)]
-#[wire_transient(retry_interval)]
-#[wire_transient(parameters)]
-struct RequestStreamMessageSchema;
-
 fn decode_parameters_cursor<C: ByteCursor>(
     cursor: &mut C,
     field: FieldSpec,
@@ -671,10 +665,10 @@ fn decode_parameters_cursor<C: ByteCursor>(
 
 impl WireInspect for RequestStreamMessage {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &RequestStreamMessageSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RequestStreamMessageSchema::F;
+        let f = &Self::F;
         let msg_type = read_varint_u64_cursor(cursor, f.message_type, "request.message_type")?;
         let payload_len = cursor
             .u16_be(f.message_length)

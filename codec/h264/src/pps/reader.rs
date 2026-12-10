@@ -1,6 +1,6 @@
 use wire_codec::{
     BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor, ByteCursor, FieldSpec,
-    RbspBitCursor, RbspBitReader, StructSchema, WireInspectWith, WireSchema,
+    RbspBitCursor, RbspBitReader, StructSchema, WireInspectWith,
 };
 
 use crate::{
@@ -13,41 +13,6 @@ use super::{
     MoreData, NumSliceGroupsMinus1Positive, Pps, SliceGroupMapType0, SliceGroupMapType2,
     SliceGroupMapType6, SliceGroupMapType345, SliceGroupMapTypeRelated, SliceGroupMaptype2Item,
 };
-
-#[derive(WireSchema)]
-#[wire(name = "h264_pps")]
-#[wire_transient(rbsp)]
-#[wire_transient(pic_parameter_set_id)]
-#[wire_transient(seq_parameter_set_id)]
-#[wire_transient(entropy_coding_mode_flag)]
-#[wire_transient(bottom_field_pic_order_in_frame_present_flag)]
-#[wire_transient(num_slice_groups_minus1)]
-#[wire_scope(slice_group)]
-#[wire_transient(slice_group_map_type)]
-#[wire_transient(run_length_minus1)]
-#[wire_transient(top_left)]
-#[wire_transient(bottom_right)]
-#[wire_transient(slice_group_change_direction_flag)]
-#[wire_transient(slice_group_change_rate_minus1)]
-#[wire_transient(pic_size_in_map_units_minus1)]
-#[wire_transient(slice_group_id)]
-#[wire_transient(num_ref_idx_l0_default_active_minus1)]
-#[wire_transient(num_ref_idx_l1_default_active_minus1)]
-#[wire_transient(weighted_pred_flag)]
-#[wire_transient(weighted_bipred_idc)]
-#[wire_transient(pic_init_qp_minus26)]
-#[wire_transient(pic_init_qs_minus26)]
-#[wire_transient(chroma_qp_index_offset)]
-#[wire_transient(deblocking_filter_control_present_flag)]
-#[wire_transient(constrained_intra_pred_flag)]
-#[wire_transient(redundant_pic_cnt_present_flag)]
-#[wire_scope(more_data)]
-#[wire_transient(transform_8x8_flag)]
-#[wire_transient(pic_scaling_matrix_present_flag)]
-#[wire_transient(pic_scaling_list_present_flag)]
-#[wire_transient(delta_scale)]
-#[wire_transient(second_chroma_qp_index_offset)]
-struct PpsSchema;
 
 fn ue_u8_cursor<C: BitCursor>(
     cursor: &mut C,
@@ -72,7 +37,7 @@ impl SliceGroupMapType0 {
         cursor: &mut C,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, H264CodecError> {
-        let f = &PpsSchema::F;
+        let f = &Self::F;
         let mut run_length_minus1 = Vec::with_capacity(num_slice_groups_minus1);
         for _ in 0..num_slice_groups_minus1 {
             run_length_minus1.push(cursor.ue(f.run_length_minus1)?);
@@ -86,7 +51,7 @@ impl SliceGroupMapType2 {
         cursor: &mut C,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, H264CodecError> {
-        let f = &PpsSchema::F;
+        let f = &SliceGroupMaptype2Item::F;
         let mut items = Vec::with_capacity(num_slice_groups_minus1);
         for _ in 0..num_slice_groups_minus1 {
             items.push(SliceGroupMaptype2Item {
@@ -100,7 +65,7 @@ impl SliceGroupMapType2 {
 
 impl SliceGroupMapType345 {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, H264CodecError> {
-        let f = &PpsSchema::F;
+        let f = &Self::F;
         Ok(Self {
             slice_group_change_direction_flag: cursor.bit(f.slice_group_change_direction_flag)?,
             slice_group_change_rate_minus1: cursor.ue(f.slice_group_change_rate_minus1)?,
@@ -113,7 +78,7 @@ impl SliceGroupMapType6 {
         cursor: &mut C,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, H264CodecError> {
-        let f = &PpsSchema::F;
+        let f = &Self::F;
         let pic_size_in_map_units_minus1 = cursor.ue(f.pic_size_in_map_units_minus1)?;
         let count = usize::try_from(pic_size_in_map_units_minus1.saturating_add(1))
             .map_err(|_| H264CodecError::SyntaxError("pic_size_in_map_units overflow".into()))?;
@@ -172,7 +137,7 @@ impl NumSliceGroupsMinus1Positive {
         cursor: &mut C,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, H264CodecError> {
-        let f = &PpsSchema::F;
+        let f = &Self::F;
         let slice_group_map_type =
             ue_u8_cursor(cursor, f.slice_group_map_type, "slice_group_map_type")?;
         let slice_group_map_type_related = SliceGroupMapTypeRelated::decode_bits_with_cursor(
@@ -191,7 +156,7 @@ impl MoreData {
         cursor: &mut C,
         chroma_format_idc: ChromaFormatIdc,
     ) -> Result<Self, H264CodecError> {
-        let f = &PpsSchema::F;
+        let f = &Self::F;
         let transform_8x8_flag = cursor.bit(f.transform_8x8_flag)?;
         let pic_scaling_matrix_present_flag = cursor.bit(f.pic_scaling_matrix_present_flag)?;
         let pic_scaling_matrix = if pic_scaling_matrix_present_flag {
@@ -216,13 +181,13 @@ impl MoreData {
                     if i < 6 {
                         scaling_list_4x4[i] = ScalingListRaw::<16>::new_cursor(
                             cursor,
-                            f.delta_scale,
+                            ScalingListRaw::<16>::F.delta_scale,
                             &mut use_default_scaling_matrix_4x4_flag[i],
                         )?;
                     } else {
                         scaling_list_8x8[i - 6] = ScalingListRaw::<64>::new_cursor(
                             cursor,
-                            f.delta_scale,
+                            ScalingListRaw::<64>::F.delta_scale,
                             &mut use_default_scaling_matrix_8x8_flag[i - 6],
                         )?;
                     }
@@ -251,7 +216,7 @@ impl Pps {
         chroma_format_idc: ChromaFormatIdc,
         cursor: &mut C,
     ) -> Result<Self, H264CodecError> {
-        let f = &PpsSchema::F;
+        let f = &Self::F;
         let pic_parameter_set_id =
             ue_u8_cursor(cursor, f.pic_parameter_set_id, "pic_parameter_set_id")?;
         let seq_parameter_set_id =
@@ -266,7 +231,7 @@ impl Pps {
             )));
         }
         let num_slice_groups_minus1_positive = if num_slice_groups_minus1 > 0 {
-            Some(cursor.scope(f.slice_group, |c| {
+            Some(cursor.scope(f.num_slice_groups_minus1_positive, |c| {
                 NumSliceGroupsMinus1Positive::decode_bits_with_cursor(
                     c,
                     num_slice_groups_minus1 as usize,
@@ -277,12 +242,12 @@ impl Pps {
         };
         let num_ref_idx_10_default_active_minus1 = ue_u8_cursor(
             cursor,
-            f.num_ref_idx_l0_default_active_minus1,
+            f.num_ref_idx_10_default_active_minus1,
             "num_ref_idx_l0_default_active_minus1",
         )?;
         let num_ref_idx_11_default_active_minus1 = ue_u8_cursor(
             cursor,
-            f.num_ref_idx_l1_default_active_minus1,
+            f.num_ref_idx_11_default_active_minus1,
             "num_ref_idx_l1_default_active_minus1",
         )?;
         let weighted_pred_flag = cursor.bit(f.weighted_pred_flag)?;
@@ -328,14 +293,14 @@ impl Pps {
 
 impl WireInspectWith<ChromaFormatIdc> for Pps {
     type Error = H264CodecError;
-    const SCHEMA: &'static StructSchema = &PpsSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         chroma_format_idc: ChromaFormatIdc,
     ) -> Result<Self, Self::Error> {
         let rem = cursor.remaining();
-        cursor.rbsp_bits(PpsSchema::F.rbsp, rem, |c| {
+        cursor.rbsp_bits(Self::F.rbsp, rem, |c| {
             Self::decode_bits_with_cursor(chroma_format_idc, c)
         })
     }

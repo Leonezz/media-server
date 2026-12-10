@@ -50,7 +50,12 @@ impl TryFrom<u8> for PayloadStructureType {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_h264_nal_unit")]
+#[wire_transient(first_byte)]
+#[wire_scope(single_nalu)]
+#[wire_scope(aggregated)]
+#[wire_scope(fragmented)]
 pub enum RtpH264NalUnit {
     SingleNalu(SingleNalUnit),
     Aggregated(AggregationNalUnits),
@@ -93,20 +98,12 @@ impl RtpH264NalUnit {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "rtp_h264_nal_unit")]
-#[wire_transient(first_byte)]
-#[wire_scope(single_nalu)]
-#[wire_scope(aggregated)]
-#[wire_scope(fragmented)]
-struct RtpH264NalUnitSchema;
-
 impl WireInspect for RtpH264NalUnit {
     type Error = RtpH264Error;
-    const SCHEMA: &'static StructSchema = &RtpH264NalUnitSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &RtpH264NalUnitSchema::F;
+        let f = &Self::F;
         let first_byte = cursor.u8(f.first_byte)?;
         let payload_structure: PayloadStructureType = first_byte.try_into()?;
         match payload_structure {

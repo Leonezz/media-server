@@ -5,7 +5,7 @@ pub mod sequencer;
 pub mod writer;
 
 use tokio_util::bytes::BytesMut;
-use wire_codec::{ByteWriter, WireDecodeWith, WireEncode, WireEncodeWith};
+use wire_codec::{ByteWriter, WireDecodeWith, WireEncode, WireEncodeWith, WireSchema};
 
 use crate::{
     codec::mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp, header::RtpHeader,
@@ -17,8 +17,10 @@ use super::{
     errors::RtpMpeg4Error,
 };
 
-#[derive(Debug)]
+#[derive(Debug, WireSchema)]
+#[wire(name = "rtp_mpeg4_generic_packet")]
 pub struct RtpMpeg4GenericPacket {
+    #[wire(skip)]
     pub header: RtpHeader,
     pub au_header_section: Option<AuHeaderSection>,
     pub auxiliary_data_section: Option<AuxiliaryData>,

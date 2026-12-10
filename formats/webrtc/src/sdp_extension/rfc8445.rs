@@ -574,7 +574,8 @@ impl CandidateExtension {
 }
 
 /// RFC 8839 §5.1 ICE Candidate (`a=candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
+#[wire(name = "sdp_ice_candidate")]
 pub struct Candidate {
     pub foundation: String,
     pub component: CandidateComponent,
@@ -586,6 +587,7 @@ pub struct Candidate {
     pub rel_addr: Option<CandidateAddress>,
     pub rel_port: Option<u16>,
     pub tcp_type: Option<CandidateTcpType>,
+    #[wire(skip)]
     pub extensions: Vec<CandidateExtension>,
 }
 
@@ -791,26 +793,12 @@ impl wire_codec::InspectLabel for CandidateAddress {}
 impl wire_codec::InspectLabel for CandidateType {}
 impl wire_codec::InspectLabel for CandidateTcpType {}
 
-#[derive(wire_codec::WireSchema)]
-#[wire(name = "sdp_ice_candidate")]
-#[wire_transient(foundation)]
-#[wire_transient(component)]
-#[wire_transient(transport)]
-#[wire_transient(priority)]
-#[wire_transient(connection_address)]
-#[wire_transient(port)]
-#[wire_transient(candidate_type)]
-#[wire_transient(rel_addr)]
-#[wire_transient(rel_port)]
-#[wire_transient(tcp_type)]
-struct CandidateSchema;
-
 impl wire_codec::TextInspect for Candidate {
     type Error = String;
-    const SCHEMA: &'static wire_codec::StructSchema = &CandidateSchema::SCHEMA;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &CandidateSchema::F;
+        let f = &Self::F;
         let s = cursor.remaining_str();
         let trimmed = s.trim().strip_prefix("candidate:").unwrap_or(s.trim());
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();

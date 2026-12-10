@@ -19,7 +19,9 @@ use crate::{
 pub const LOC_MICROSECOND_TIMESCALE: u64 = 1_000_000;
 
 /// RFC 9626 Video Frame Marking bitfield carried in LOC property `0x09`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "video_frame_marking")]
+#[wire_transient(flags)]
 pub struct VideoFrameMarking {
     /// `S` bit (`0x80`): Start of Frame.
     pub start_of_frame: bool,
@@ -77,25 +79,12 @@ impl VideoFrameMarking {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(name = "video_frame_marking")]
-#[wire_transient(flags)]
-#[wire_transient(start_of_frame)]
-#[wire_transient(end_of_frame)]
-#[wire_transient(independent)]
-#[wire_transient(discardable)]
-#[wire_transient(base_layer_sync)]
-#[wire_transient(temporal_layer_id)]
-#[wire_transient(spatial_layer_id)]
-#[wire_transient(tl0_pic_idx)]
-struct VideoFrameMarkingSchema;
-
 impl WireInspect for VideoFrameMarking {
     type Error = MoqFormatError;
-    const SCHEMA: &'static StructSchema = &VideoFrameMarkingSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &VideoFrameMarkingSchema::F;
+        let f = &Self::F;
         let len = cursor.remaining();
         if !(1..=3).contains(&len) {
             return Err(MoqFormatError::InvalidLocProperty {

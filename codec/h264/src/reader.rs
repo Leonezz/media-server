@@ -1,24 +1,17 @@
 use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireInspect, WireInspectWith,
-    WireSchema,
 };
 
 use crate::{errors::H264CodecError, nalu::NalUnit, nalu_header::NaluHeader};
 
-#[derive(WireSchema)]
-#[wire(name = "h264_nal_unit")]
-#[wire_scope(header)]
-#[wire_transient(body)]
-struct NalUnitSchema;
-
 impl WireInspect for NalUnit {
     type Error = H264CodecError;
-    const SCHEMA: &'static StructSchema = &NalUnitSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     #[inline]
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let f = &NalUnitSchema::F;
+        let f = &Self::F;
         let header = cursor.scope(f.header, NaluHeader::decode_wire)?;
         let body = cursor.remaining_bytes(f.body);
         Ok(Self { header, body })
@@ -36,14 +29,14 @@ impl WireDecode for NalUnit {
 
 impl WireInspectWith<NaluHeader> for NalUnit {
     type Error = H264CodecError;
-    const SCHEMA: &'static StructSchema = &NalUnitSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     #[inline]
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         header: NaluHeader,
     ) -> Result<Self, Self::Error> {
-        let body = cursor.remaining_bytes(NalUnitSchema::F.body);
+        let body = cursor.remaining_bytes(Self::F.body);
         Ok(Self { header, body })
     }
 }
@@ -62,14 +55,14 @@ impl WireDecodeWith<NaluHeader> for NalUnit {
 
 impl WireInspectWith<(NaluHeader, usize)> for NalUnit {
     type Error = H264CodecError;
-    const SCHEMA: &'static StructSchema = &NalUnitSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     #[inline]
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
         (header, body_len): (NaluHeader, usize),
     ) -> Result<Self, Self::Error> {
-        let body = cursor.bytes(NalUnitSchema::F.body, body_len)?;
+        let body = cursor.bytes(Self::F.body, body_len)?;
         Ok(Self { header, body })
     }
 }

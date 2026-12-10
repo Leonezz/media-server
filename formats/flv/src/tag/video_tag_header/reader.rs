@@ -1,7 +1,6 @@
 use tokio_util::bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireInspectWith,
-    WireSchema,
 };
 
 use crate::{errors::FLVError, tag::enhanced::ex_video::ex_video_header::ExVideoTagHeader};
@@ -10,14 +9,9 @@ use super::{
     AVCPacketType, CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoCommand, VideoTagHeader,
 };
 
-#[derive(WireSchema)]
-#[wire(name = "video_tag_header")]
-#[wire_transient(enhanced)]
-struct VideoTagHeaderSchema;
-
 impl WireInspect for VideoTagHeader {
     type Error = FLVError;
-    const SCHEMA: &'static StructSchema = &VideoTagHeaderSchema::SCHEMA;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let mut first = [0u8; 1];
@@ -26,8 +20,8 @@ impl WireInspect for VideoTagHeader {
         }
         let is_ex_header = ((first[0] >> 7) & 0b1) == 0b1;
         if is_ex_header {
-            let ex_header = c.scope(VideoTagHeaderSchema::F.enhanced, |ec| {
-                let header = ec.u8(VideoTagHeaderSchema::F.enhanced)?;
+            let ex_header = c.scope(Self::F.enhanced, |ec| {
+                let header = ec.u8(Self::F.enhanced)?;
                 ExVideoTagHeader::decode_wire_with(ec, header)
             })?;
             return Ok(VideoTagHeader::Enhanced(ex_header));
