@@ -1,0 +1,142 @@
+use std::fmt::Write;
+
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_av1::obu::Av1Obu;
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    nalu::NalUnit,
+    pps::Pps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
+use codec_hevc::{hvcc::HevcDecoderConfigurationRecord, nalu::HevcNalUnit};
+use flv_formats::{header::FLVHeader, tag::FLVTag};
+use rtp_formats::header::RtpHeader;
+use tokio_util::bytes::Bytes;
+use wire_codec::{InspectReport, SyntaxTree, WireInspect, WireInspectWith};
+
+use crate::{
+    errors::AnalyzerResult,
+    model::{AnalysisSession, InspectTarget, LineageLayer},
+};
+
+/// Result of running on-demand [`WireInspect`] on a single [`LineageLayer`].
+#[derive(Debug, Clone)]
+pub struct InspectView {
+    pub target: InspectTarget,
+    pub label: String,
+    /// Exact byte buffer matching `tree`'s [`wire_codec::BitSpan`] coordinates 1:1.
+    pub raw_bytes: Bytes,
+    pub tree: SyntaxTree,
+    pub error_message: Option<String>,
+}
+
+/// Inspect a specific [`LineageLayer`] on demand, returning the exact byte slice, populated
+/// [`SyntaxTree`], EBSP `0x03` escape offsets, and any partial parse diagnostic.
+pub fn inspect_layer(
+    session: &AnalysisSession,
+    layer: &LineageLayer,
+) -> AnalyzerResult<InspectView> {
+    let slice = session.source.slice_bytes(layer.byte_range.clone())?;
+    let (raw_bytes, tree, error_message) = match layer.target {
+        InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
+        InspectTarget::FlvTag => from_report(&slice, FLVTag::inspect_bytes(slice.clone())),
+        InspectTarget::H264Nalu => from_report(&slice, NalUnit::inspect_bytes(slice.clone())),
+        InspectTarget::H264Sps => {
+            let body = if slice.len() > 1 {
+                slice.slice(1..)
+            } else {
+                slice.clone()
+            };
+            from_report(&body, Sps::inspect_bytes(body.clone()))
+        }
+        InspectTarget::H264Pps => {
+            let body = if slice.len() > 1 {
+                slice.slice(1..)
+            } else {
+                slice.clone()
+            };
+            from_report(
+                &body,
+                Pps::inspect_bytes_with(body.clone(), ChromaFormatIdc::Chroma420),
+            )
+        }
+        InspectTarget::H264AvccConfig => from_report(
+            &slice,
+            AvcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
+        ),
+        InspectTarget::HevcNalu => from_report(&slice, HevcNalUnit::inspect_bytes(slice.clone())),
+        InspectTarget::HevcHvccConfig => from_report(
+            &slice,
+            HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
+        ),
+        InspectTarget::Av1Obu => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
+        InspectTarget::AacAudioSpecificConfig => {
+            from_report(&slice, AudioSpecificConfig::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::RtpPacket => from_report(&slice, RtpHeader::inspect_bytes(slice.clone())),
+        InspectTarget::RawBytes => (slice, SyntaxTree::default(), None),
+    };
+
+    Ok(InspectView {
+        target: layer.target,
+        label: layer.label.clone(),
+        raw_bytes,
+        tree,
+        error_message,
+    })
+}
+
+fn from_report<T, E: std::fmt::Display>(
+    buf: &Bytes,
+    report: InspectReport<T, E>,
+) -> (Bytes, SyntaxTree, Option<String>) {
+    let err = report.parsed.err().map(|e| e.to_string());
+    (buf.clone(), report.tree, err)
+}
+
+/// Format a [`SyntaxTree`] into indented human-readable lines with byte/bit coordinates.
+pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
+    let mut out = String::new();
+    for node in &tree.nodes {
+        let indent = "  ".repeat(node.depth as usize);
+        let span = node.span;
+        let meaning = node
+            .meaning
+            .as_ref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let unit = node.unit().map(|u| format!(" {u}")).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{indent}{name}: {val}{unit}{meaning}  [@{b}:{bit}, {eb}b/{pb}b]",
+            name = node.display_name(),
+            val = node.formatted_value(),
+            b = span.start.byte,
+            bit = span.start.bit,
+            eb = span.effective_bits,
+            pb = span.wire_bits(),
+        );
+    }
+    if !tree.ebsp_escapes.is_empty() {
+        let _ = writeln!(out, "EBSP 0x03 escapes at bytes: {:?}", tree.ebsp_escapes);
+    }
+    if !tree.diagnostics.is_empty() {
+        for diag in &tree.diagnostics {
+            let _ = writeln!(
+                out,
+                "Diagnostic [@{}:{}]: {}",
+                diag.span.start.byte, diag.span.start.bit, diag.message
+            );
+        }
+    }
+    for att in &tree.attachments {
+        let _ = writeln!(
+            out,
+            "--- Attachment: {} ({}B) ---",
+            att.label,
+            att.bytes.len()
+        );
+        out.push_str(&format_syntax_tree_text(&att.tree));
+    }
+    out
+}

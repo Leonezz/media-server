@@ -1,0 +1,260 @@
+use std::{fs, path::PathBuf};
+
+use analyzer_core::{
+    AnalysisSession, AnalyzerError, AnalyzerResult, ExportRange, FrameId, demo, export_doctor_json,
+    export_doctor_markdown, export_sample_bytes, format_syntax_tree_text, inspect_layer,
+};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "yams-probe",
+    about = "YAMS headless multi-layer media stream diagnostic & syntax inspection CLI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run Stream Doctor anomaly diagnosis on a capture file or built-in demo stream.
+    Doctor {
+        #[command(flatten)]
+        input: InputArgs,
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+    },
+    /// Inspect bit-accurate WireInspect syntax tree & EBSP escape offsets for a frame layer.
+    Inspect {
+        #[command(flatten)]
+        input: InputArgs,
+        #[arg(long, default_value_t = 0)]
+        frame: u32,
+        /// Lineage layer index (0 = container tag, 1 = codec sub-unit).
+        #[arg(long, default_value_t = 0)]
+        layer: usize,
+        /// Optional sub-unit index inside the frame to build lineage from.
+        #[arg(long)]
+        sub_unit: Option<usize>,
+    },
+    /// Extract a playable media slice (optionally snapping start backward to nearest IDR).
+    Extract {
+        #[command(flatten)]
+        input: InputArgs,
+        #[arg(long)]
+        start: usize,
+        #[arg(long)]
+        end: usize,
+        #[arg(long, default_value_t = false)]
+        no_snap_idr: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Debug, Args)]
+struct InputArgs {
+    /// Path to recording/bitstream file (FLV, .h264, .h265).
+    #[arg(value_name = "FILE", required_unless_present = "demo")]
+    file: Option<PathBuf>,
+    /// Load built-in self-contained demo FLV stream with intentional anomalies.
+    #[arg(long, default_value_t = false)]
+    demo: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReportFormat {
+    Text,
+    Json,
+    Markdown,
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
+    if input.demo {
+        return AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None);
+    }
+    let path = input
+        .file
+        .as_ref()
+        .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
+    AnalysisSession::open_file(path)
+}
+
+fn run(cli: Cli) -> AnalyzerResult<()> {
+    match cli.command {
+        Command::Doctor { input, format } => {
+            let session = load_session(&input)?;
+            let output = render_doctor_report(&session, format)?;
+            println!("{output}");
+        }
+        Command::Inspect {
+            input,
+            frame,
+            layer,
+            sub_unit,
+        } => {
+            let session = load_session(&input)?;
+            let out = render_inspect_report(&session, FrameId(frame), sub_unit, layer)?;
+            print!("{out}");
+        }
+        Command::Extract {
+            input,
+            start,
+            end,
+            no_snap_idr,
+            output,
+        } => {
+            let session = load_session(&input)?;
+            let bytes = export_sample_bytes(
+                &session,
+                ExportRange {
+                    start_frame: start,
+                    end_frame: end,
+                    snap_to_gop_idr: !no_snap_idr,
+                },
+            )?;
+            fs::write(&output, &bytes)?;
+            println!(
+                "Extracted {} bytes to {} (snap_to_gop_idr={})",
+                bytes.len(),
+                output.display(),
+                !no_snap_idr
+            );
+        }
+    }
+    Ok(())
+}
+
+fn render_doctor_report(session: &AnalysisSession, format: ReportFormat) -> AnalyzerResult<String> {
+    match format {
+        ReportFormat::Json => export_doctor_json(session),
+        ReportFormat::Markdown => Ok(export_doctor_markdown(session)),
+        ReportFormat::Text => {
+            let mut out = String::new();
+            use std::fmt::Write;
+            let _ = writeln!(
+                out,
+                "Session: {} | Format: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
+                session.name,
+                session.summary.format.short_label(),
+                session.summary.total_bytes,
+                session.summary.duration_ms,
+                session.summary.frame_count,
+                session.summary.keyframe_count,
+            );
+            let _ = writeln!(out, "Tracks:");
+            for t in &session.tracks {
+                let _ = writeln!(
+                    out,
+                    "  #{} {} [{:?} / {}]",
+                    t.id.0,
+                    t.label,
+                    t.kind,
+                    t.codec.short_name()
+                );
+            }
+            let _ = writeln!(
+                out,
+                "Diagnostics ({} errors, {} warnings):",
+                session.summary.error_count, session.summary.warning_count
+            );
+            for issue in &session.diagnostics {
+                let frame_str = issue
+                    .frame_id
+                    .map(|f| format!("frame #{}", f.0))
+                    .unwrap_or_else(|| "global".to_owned());
+                let _ = writeln!(
+                    out,
+                    "  [{}] {} ({}): {}",
+                    issue.severity.label(),
+                    issue.code,
+                    frame_str,
+                    issue.title
+                );
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn render_inspect_report(
+    session: &AnalysisSession,
+    frame_id: FrameId,
+    sub_unit_idx: Option<usize>,
+    layer_idx: usize,
+) -> AnalyzerResult<String> {
+    let breadcrumb = if let Some(su_idx) = sub_unit_idx {
+        let subs = session.sub_units_of(frame_id);
+        let sub = subs.get(su_idx).ok_or_else(|| {
+            AnalyzerError::InvalidRange(format!(
+                "sub-unit index {su_idx} out of range for frame #{} ({} sub-units)",
+                frame_id.0,
+                subs.len()
+            ))
+        })?;
+        session.lineage_for_sub_unit(sub.id)
+    } else {
+        session.lineage_for_frame(frame_id)
+    };
+
+    let layer = breadcrumb.layers.get(layer_idx).ok_or_else(|| {
+        AnalyzerError::InvalidRange(format!(
+            "layer index {layer_idx} out of range (available {})",
+            breadcrumb.layers.len()
+        ))
+    })?;
+
+    let view = inspect_layer(session, layer)?;
+    let mut out = format!(
+        "Layer [{}]: {} ({} bytes @ file offset {}..{})\n",
+        layer.badge,
+        view.label,
+        view.raw_bytes.len(),
+        layer.byte_range.start,
+        layer.byte_range.end
+    );
+    if let Some(err) = &view.error_message {
+        out.push_str(&format!("Parse status: ERROR ({err})\n"));
+    }
+    out.push_str(&format_syntax_tree_text(&view.tree));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_parse_and_demo_doctor_inspect() {
+        let cli =
+            Cli::try_parse_from(["yams-probe", "doctor", "--demo", "--format", "json"]).unwrap();
+        let Command::Doctor { input, format } = cli.command else {
+            panic!("expected Doctor command");
+        };
+        assert_eq!(format, ReportFormat::Json);
+        let session = load_session(&input).unwrap();
+        let json = render_doctor_report(&session, format).unwrap();
+        assert!(json.contains("DTS_ROLLBACK"));
+
+        // Inspect frame #1 layer #1 (avcC sequence header) -> verify bit-accurate syntax tree output
+        let tree_txt = render_inspect_report(&session, FrameId(1), None, 1).unwrap();
+        assert!(tree_txt.contains("AVCProfileIndication: 100"));
+
+        // Inspect sub-unit #1 (SPS) of frame #1 -> verify EBSP 0x03 escapes printed
+        let sps_txt = render_inspect_report(&session, FrameId(1), Some(1), 1).unwrap();
+        assert!(sps_txt.contains("EBSP 0x03 escapes at bytes"));
+    }
+}

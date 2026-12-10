@@ -27,6 +27,7 @@ path = "src/turn_server.rs"
 members = [
     ".",
     "adapters/*",
+    "analyzer/*",
     "clients/*",
     "codec/*",
     "formats/*",
@@ -107,6 +108,13 @@ http-body-util = "0.1"
 hyper = "1.13"
 hyper-util = "0.1"
 smallvec = "1.16"
+memmap2 = "0.9"
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["runtime_shaders"] }
+image = { version = "0.25", default-features = false }
+
+analyzer-core = { path = "analyzer/core" }
+analyzer-decode = { path = "analyzer/decode" }
 
 observability = { path = "observability" }
 
