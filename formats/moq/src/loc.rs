@@ -96,16 +96,11 @@ impl WireInspect for VideoFrameMarking {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &VideoFrameMarkingSchema::F;
-        let mut probe = [0u8; 4];
-        let len = cursor.peek_up_to(&mut probe);
+        let len = cursor.remaining();
         if !(1..=3).contains(&len) {
             return Err(MoqFormatError::InvalidLocProperty {
                 property_id: LocProperty::ID_VIDEO_FRAME_MARKING,
-                reason: if len == 4 {
-                    "expected 1..=3 bytes, got >= 4".to_owned()
-                } else {
-                    format!("expected 1..=3 bytes, got {len}")
-                },
+                reason: format!("expected 1..=3 bytes, got {len}"),
             });
         }
         let (
@@ -125,12 +120,12 @@ impl WireInspect for VideoFrameMarking {
                 b.bits(f.temporal_layer_id, 3)? as u8,
             ))
         })?;
-        let spatial_layer_id = if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        let spatial_layer_id = if cursor.has_remaining() {
             Some(cursor.u8(f.spatial_layer_id)? >> 2)
         } else {
             None
         };
-        let tl0_pic_idx = if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        let tl0_pic_idx = if cursor.has_remaining() {
             Some(cursor.u8(f.tl0_pic_idx)?)
         } else {
             None

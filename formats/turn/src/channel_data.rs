@@ -69,6 +69,13 @@ impl WireInspect for ChannelData {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
+        let mut first = [0u8; 1];
+        if c.peek_up_to(&mut first) == 1
+            && !(TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX)
+                .contains(&first[0])
+        {
+            return Err(TurnMessageError::NotChannelData(first[0]));
+        }
         let channel_number = c.try_map_u16_be(f.channel_number, |ch| {
             let first_byte = (ch >> 8) as u8;
             if !(TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX)
@@ -115,5 +122,25 @@ impl WireEncode for ChannelData {
         writer.write_u16_be(len);
         writer.write_slice(&self.application_data);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_channel_data_returns_not_channel_data_without_advancing() {
+        assert!(matches!(
+            ChannelData::decode(&[0x00]),
+            Err(TurnMessageError::NotChannelData(0x00))
+        ));
+
+        let mut reader = ByteReader::from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        assert!(matches!(
+            <ChannelData as WireDecode>::decode(&mut reader),
+            Err(TurnMessageError::NotChannelData(0x00))
+        ));
+        assert_eq!(reader.remaining(), 4);
     }
 }

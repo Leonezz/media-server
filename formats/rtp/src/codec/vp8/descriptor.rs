@@ -407,7 +407,7 @@ impl WireInspect for Vp8PayloadDescriptor {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Vp8PayloadDescriptorSchema::F;
-        if cursor.peek_up_to(&mut [0u8; 1]) == 0 {
+        if !cursor.has_remaining() {
             return Err(RtpError::EmptyPayload);
         }
         let (has_x, non_reference, start_of_partition, partition_index) = cursor

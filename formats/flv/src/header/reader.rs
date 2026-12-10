@@ -11,12 +11,12 @@ impl WireInspect for FLVHeader {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let sig_bytes = c.bytes(f.flv_marker, 3)?;
-        let mut signature = [0u8; 3];
-        signature.copy_from_slice(&sig_bytes);
-        if &signature != b"FLV" {
-            return Err(FLVError::UnknownSignature(signature));
-        }
+        let signature = c.try_map_array::<3, [u8; 3], FLVError, _>(f.flv_marker, |sig| {
+            if &sig != b"FLV" {
+                return Err(FLVError::UnknownSignature(sig));
+            }
+            Ok(sig)
+        })?;
         let flv_version = c.u8(f.flv_version)?;
         let (has_audio, has_video) = c.msb_fields::<1, _, _, FLVError, _>(f.type_flags, |b| {
             let _r5 = b.u8_bits(f.type_flags_reserved_5bits, 5)?;

@@ -87,7 +87,7 @@ impl WireInspect for RtpTrivialPacket {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &RtpTrivialPacketSchema::F;
         let header = cursor.scope(f.header, RtpHeader::decode_wire)?;
-        if cursor.peek_up_to(&mut [0u8; 1]) == 0 {
+        if !cursor.has_remaining() {
             return Err(RtpError::EmptyPayload);
         }
         let payload = cursor.remaining_bytes(f.payload);

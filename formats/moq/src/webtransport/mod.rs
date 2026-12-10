@@ -202,7 +202,7 @@ impl WireInspect for H3Frame {
                 }
                 Self::TYPE_SETTINGS => {
                     let mut settings = Vec::new();
-                    while payload.peek_up_to(&mut [0u8; 1]) > 0 {
+                    while payload.has_remaining() {
                         let k = read_varint_u64_cursor(payload, f.setting_id, "h3.settings.id")?;
                         if matches!(k, 0x02..=0x05) {
                             return Err(MoqFormatError::WebTransportFraming(format!(

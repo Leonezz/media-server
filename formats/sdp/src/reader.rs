@@ -4,7 +4,10 @@ use std::{
 };
 
 use url::Url;
-use wire_codec::{PlainTextReader, TextCursor};
+use wire_codec::{InspectLabel, PlainTextReader, TextCursor};
+
+struct ParsedValue<T>(T);
+impl<T> InspectLabel for ParsedValue<T> {}
 
 use crate::{
     attributes::{
@@ -277,8 +280,12 @@ impl SessionDescriptionReader {
     fn read_session_uri_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
         let f = &Sdp::F;
         let (_line, val) = Self::next_line_with_prefix(c, b"u=")?;
-        let _ = c.record_str(f.uri, val);
-        self.session_description.uri = Some(Url::parse(val)?);
+        let parsed = c
+            .try_map_str(f.uri, val, |v| {
+                Url::parse(v).map(ParsedValue).map_err(SDPError::from)
+            })?
+            .0;
+        self.session_description.uri = Some(parsed);
         self.transition_session_state(c, &[b"e=", b"p=", b"c=", b"b=", b"t="])
     }
 
@@ -549,7 +556,13 @@ impl SessionDescriptionReader {
             match &next_prefix {
                 b"r=" => {
                     let (_r_line, r_val) = Self::next_line_with_prefix(c, b"r=")?;
-                    time.repeat_times.push(Self::parse_repeat(r_val)?);
+                    let rep_idx = time.repeat_times.len() as u32;
+                    let rep = c
+                        .try_map_str_indexed(f.repeat_times, rep_idx, r_val, |rv| {
+                            Self::parse_repeat(rv).map(ParsedValue)
+                        })?
+                        .0;
+                    time.repeat_times.push(rep);
                 }
                 b"z=" => {
                     if time.repeat_times.is_empty() {
@@ -569,8 +582,13 @@ impl SessionDescriptionReader {
                         ));
                     }
                     let (_z_line, z_val) = Self::next_line_with_prefix(c, b"z=")?;
-                    time.repeat_times.last_mut().unwrap().time_zone_adjustment =
-                        Self::parse_zone(z_val)?;
+                    let zone_idx = (time.repeat_times.len() - 1) as u32;
+                    let zones = c
+                        .try_map_str_indexed(f.time_zones, zone_idx, z_val, |zv| {
+                            Self::parse_zone(zv).map(ParsedValue)
+                        })?
+                        .0;
+                    time.repeat_times.last_mut().unwrap().time_zone_adjustment = zones;
                 }
                 _ => break,
             }
@@ -600,8 +618,12 @@ impl SessionDescriptionReader {
     fn read_session_key_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
         let f = &Sdp::F;
         let (_line, val) = Self::next_line_with_prefix(c, b"k=")?;
-        let _ = c.record_str(f.encryption_keys, val);
-        self.session_description.encryption_keys = Some(Self::parse_key(val)?);
+        let key = c
+            .try_map_str(f.encryption_keys, val, |v| {
+                Self::parse_key(v).map(ParsedValue)
+            })?
+            .0;
+        self.session_description.encryption_keys = Some(key);
         self.transition_session_state(c, &[b"a=", b"m="])
     }
 
@@ -746,8 +768,12 @@ impl SessionDescriptionReader {
                     }
                     b"k=" => {
                         let (_l, val) = Self::next_line_with_prefix(mc, b"k=")?;
-                        let _ = mc.record_str(mf.encryption_key, val);
-                        media_desc.encryption_key = Some(Self::parse_key(val)?);
+                        let key = mc
+                            .try_map_str(mf.encryption_key, val, |v| {
+                                Self::parse_key(v).map(ParsedValue)
+                            })?
+                            .0;
+                        media_desc.encryption_key = Some(key);
                         allowed = &[b"a="];
                     }
                     b"a=" => {

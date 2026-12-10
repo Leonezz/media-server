@@ -162,8 +162,8 @@ impl SDPAttribute {
                         ))
                     })?;
                     let params = fc.record_str(fp_f.params, second).to_owned();
-                    let codec_name = lookup_codec(fmt);
                     fc.inspect_with_tracer(|tc| {
+                        let codec_name = lookup_codec(fmt);
                         ext.inspect_fmtp_params(fmt, codec_name.as_deref(), second, tc);
                     });
                     Ok::<_, SDPError>(FormatParameters { fmt, params })

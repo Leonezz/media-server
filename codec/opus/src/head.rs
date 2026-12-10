@@ -899,19 +899,24 @@ impl WireInspect for OpusHead {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let magic = c.bytes(f.magic_signature, 8)?;
-        if magic.as_ref() != OPUS_HEAD_MAGIC {
-            return Err(OpusCodecError::InvalidMagicSignature {
-                expected: "OpusHead",
-            });
-        }
+        let _magic =
+            c.try_map_array::<8, [u8; 8], OpusCodecError, _>(f.magic_signature, |arr| {
+                if &arr != OPUS_HEAD_MAGIC {
+                    return Err(OpusCodecError::InvalidMagicSignature {
+                        expected: "OpusHead",
+                    });
+                }
+                Ok(arr)
+            })?;
         let version = c.try_map_u8(f.version, OpusHeadVersion::try_from_byte)?;
         let output_channel_count = c.try_map_u8(f.output_channel_count, |ch| {
             NonZeroU8::new(ch).ok_or(OpusCodecError::InvalidChannelCount(0))
         })?;
         let pre_skip = c.u16_le(f.pre_skip)?;
         let input_sample_rate = NonZeroU32::new(c.u32_le(f.input_sample_rate)?);
-        let output_gain = Q7_8Db::from_raw(c.i16_le(f.output_gain)?);
+        let output_gain = c.try_map_i16_le(f.output_gain, |raw| {
+            Ok::<_, OpusCodecError>(Q7_8Db::from_raw(raw))
+        })?;
         let mapping_family = c.u8(f.mapping_family)?;
         let channel_mapping = c.scope(f.channel_mapping, |mc| {
             OpusChannelMapping::decode_table_wire(mc, mapping_family, output_channel_count)

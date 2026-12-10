@@ -276,6 +276,7 @@ impl InspectLabel for HevcTemporalLayerCount {}
 #[wire_transient(reserved_1bit)]
 #[wire_transient(num_nalus)]
 #[wire_transient(nal_unit_length, unit = "bytes")]
+#[wire_transient(nal_unit)]
 pub struct HevcParameterSetArray {
     pub array_completeness: bool,
     #[wire(rename = "NAL_unit_type")]
@@ -419,7 +420,7 @@ impl WireInspect for HevcParameterSetArray {
         for idx in 0..num_nalus {
             nalus.push(c.scope_indexed(f.nalus, idx as u32, |nc| {
                 let nalu_len = nc.u16_be(f.nal_unit_length)? as usize;
-                nc.bytes(f.nalus, nalu_len)
+                nc.bytes(f.nal_unit, nalu_len)
             })?);
         }
         Ok(Self {
@@ -461,11 +462,13 @@ impl WireInspect for HevcDecoderConfigurationRecord {
                 })?;
             let general_profile_compatibility_flags =
                 pc.u32_be(ptl_f.general_profile_compatibility_flags)?;
-            let constraint_bytes = pc.bytes(ptl_f.general_constraint_indicator_flags, 6)?;
-            let mut arr = [0u8; 6];
-            arr.copy_from_slice(&constraint_bytes);
-            let general_constraint_indicator_flags = HevcConstraintFlags::from_bytes(arr);
-            let general_level_idc = HevcLevel::new(pc.u8(ptl_f.general_level_idc)?);
+            let general_constraint_indicator_flags = pc
+                .try_map_array::<6, _, _, _>(ptl_f.general_constraint_indicator_flags, |arr| {
+                    Ok::<_, HevcCodecError>(HevcConstraintFlags::from_bytes(arr))
+                })?;
+            let general_level_idc = pc.try_map_u8(ptl_f.general_level_idc, |v| {
+                Ok::<_, HevcCodecError>(HevcLevel::new(v))
+            })?;
             Ok::<_, HevcCodecError>(HevcProfileTierLevel {
                 general_profile_space,
                 general_tier_flag,

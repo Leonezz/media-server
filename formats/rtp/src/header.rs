@@ -365,9 +365,10 @@ impl WireInspect for RtpHeaderExtension {
 
         let bytes = c.sub_bytes(f.extension_data, byte_len, |sub| {
             let raw_copy = {
-                let mut tmp = vec![0u8; byte_len];
+                let mut tmp = vec![0u8; sub.remaining()];
                 let n = sub.peek_up_to(&mut tmp);
-                Bytes::from(tmp[..n].to_vec())
+                tmp.truncate(n);
+                Bytes::from(tmp)
             };
             if profile_defined == ONE_BYTE_EXTENSION_PROFILE {
                 let mut entry_idx = 0u32;
@@ -385,6 +386,11 @@ impl WireInspect for RtpHeaderExtension {
                         }
                         break;
                     }
+                    let ext_len = usize::from(peek[0] & 0x0F) + 1;
+                    if 1 + ext_len > sub.remaining() {
+                        let _ = sub.remaining_bytes(f.opaque_bytes);
+                        break;
+                    }
                     sub.scope_indexed(f.entry, entry_idx, |es| {
                         let (_, len_minus_one) =
                             es.msb_fields::<1, _, _, RtpError, _>(ef.header, |b| {
@@ -400,11 +406,15 @@ impl WireInspect for RtpHeaderExtension {
             } else if (profile_defined & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE {
                 let mut entry_idx = 0u32;
                 while sub.has_remaining() {
-                    let mut peek = [0u8; 1];
-                    sub.peek_up_to(&mut peek);
+                    let mut peek = [0u8; 2];
+                    let n = sub.peek_up_to(&mut peek);
                     if peek[0] == 0 {
                         sub.u8(f.padding_zero)?;
                         continue;
+                    }
+                    if n < 2 || 2 + usize::from(peek[1]) > sub.remaining() {
+                        let _ = sub.remaining_bytes(f.opaque_bytes);
+                        break;
                     }
                     sub.scope_indexed(f.entry, entry_idx, |es| {
                         let _id = es.u8(ef.id)?;

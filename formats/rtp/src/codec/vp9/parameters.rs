@@ -71,11 +71,14 @@ impl TextInspect for RtpVp9Fmtp {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("profile-id") {
-                let raw_p = cursor.parse_uint_str::<u8, _, _>(f.profile_id, val, |e| {
-                    RtpError::Vp9FmtpError(format!("invalid VP9 profile-id ('{val}'): {e}"))
+                let prof = cursor.try_map_uint_str(f.profile_id, val, |s| {
+                    let raw_p = s.parse::<u8>().map_err(|e| {
+                        RtpError::Vp9FmtpError(format!("invalid VP9 profile-id ('{val}'): {e}"))
+                    })?;
+                    let prof = Vp9Profile::try_from_u8(raw_p)
+                        .map_err(|e| RtpError::Vp9FmtpError(e.to_string()))?;
+                    Ok::<_, RtpError>((u64::from(raw_p), prof))
                 })?;
-                let prof = Vp9Profile::try_from_u8(raw_p)
-                    .map_err(|e| RtpError::Vp9FmtpError(e.to_string()))?;
                 out.profile_id = Some(prof);
             } else if key.eq_ignore_ascii_case("max-fr") {
                 out.max_fr =

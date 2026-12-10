@@ -191,7 +191,7 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpSenderReport {
             )?);
         }
 
-        let profile_specific_extension = if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        let profile_specific_extension = if cursor.has_remaining() {
             Some(cursor.remaining_bytes(f.profile_specific_extension))
         } else {
             None

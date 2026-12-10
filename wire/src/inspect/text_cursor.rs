@@ -311,7 +311,7 @@ impl<'a> TextCursor<'a> for PlainTextReader<'a> {
             }
             None => {
                 let raw = self.rem;
-                self.rem = "";
+                self.rem = &self.rem[self.rem.len()..];
                 Some(raw.strip_suffix('\r').unwrap_or(raw))
             }
         }
@@ -459,13 +459,20 @@ impl<'a> InspectTextReader<'a> {
     }
 
     pub fn finish<T, E: fmt::Display>(self, parsed: Result<T, E>) -> InspectReport<T, E> {
+        let cur = self.current_offset();
+        let max_child = self.builder.max_child_end_byte();
         let end_byte = if parsed.is_ok() {
-            self.root.len()
+            if cur == 0 {
+                self.root.len()
+            } else {
+                cur.max(max_child)
+            }
         } else {
-            self.current_offset()
+            cur.max(max_child)
         };
+        let eff_bits = end_byte.saturating_mul(8).min(u32::MAX as usize) as u32;
         self.builder
-            .finish(BitPos::from_byte(end_byte), (end_byte * 8) as u32, parsed)
+            .finish(BitPos::from_byte(end_byte), eff_bits, parsed)
     }
 
     fn run_scope<Sc, T, E, F>(
@@ -484,11 +491,16 @@ impl<'a> InspectTextReader<'a> {
         let scope_id =
             self.builder
                 .enter_scope(scope.scope_descriptor(), index, span.start, BitOrder::Msb0);
+        let diags_before = self.builder.diagnostics_len();
         let saved_rem = self.rem;
         self.rem = sub;
         let res = f(self);
         self.rem = saved_rem;
-        let failed = if res.is_err() {
+        let failed = if let Err(ref err) = res {
+            if self.builder.diagnostics_len() == diags_before {
+                self.builder
+                    .push_diagnostic(scope_id, span, err.to_string());
+            }
             Some(self.builder.latest_child_failure_since(scope_id))
         } else {
             None
@@ -575,7 +587,7 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
             }
             None => {
                 let raw = self.rem;
-                self.rem = "";
+                self.rem = &self.rem[self.rem.len()..];
                 Some(raw.strip_suffix('\r').unwrap_or(raw))
             }
         }

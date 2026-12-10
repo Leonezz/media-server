@@ -184,19 +184,17 @@ impl wire_codec::TextInspect for Rid {
             Ok(tok.to_owned())
         })?;
         let rest = rest.trim_start();
-        let (dir_str, params) = match rest.split_once(char::is_whitespace) {
+        let (dir_str, params_str) = match rest.split_once(char::is_whitespace) {
             Some((d, p)) => {
                 let p = p.trim();
-                let p_opt = if p.is_empty() {
-                    None
-                } else {
-                    Some(cursor.try_map_str(f.params, p, |v| Ok::<_, String>(v.to_owned()))?)
-                };
-                (d, p_opt)
+                (d, (!p.is_empty()).then_some(p))
             }
             None => (rest, None),
         };
         let direction: RidDirection = cursor.try_map_str(f.direction, dir_str, |v| v.parse())?;
+        let params = params_str
+            .map(|p| cursor.try_map_str(f.params, p, |v| Ok::<_, String>(v.to_owned())))
+            .transpose()?;
         Ok(Self {
             id,
             direction,

@@ -1,6 +1,6 @@
 use wire_codec::{
-    BitCursor, BitDecode, BitDecodeWith, BitRead, ByteCursor, FieldSpec, RbspBitCursor,
-    RbspBitReader, StructSchema, WireInspectWith, WireSchema,
+    BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor, ByteCursor, FieldSpec,
+    RbspBitCursor, RbspBitReader, StructSchema, WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -341,16 +341,6 @@ impl WireInspectWith<ChromaFormatIdc> for Pps {
     }
 }
 
-fn ue_u8<R: BitRead + ?Sized>(reader: &mut R, field: &'static str) -> Result<u8, H264CodecError> {
-    u8::try_from(reader.read_ue()?)
-        .map_err(|_| H264CodecError::SyntaxError(format!("{field} exceeds u8::MAX")))
-}
-
-fn se_i8<R: BitRead + ?Sized>(reader: &mut R, field: &'static str) -> Result<i8, H264CodecError> {
-    i8::try_from(reader.read_se()?)
-        .map_err(|_| H264CodecError::SyntaxError(format!("{field} out of i8 range")))
-}
-
 impl BitDecodeWith<usize> for SliceGroupMapType0 {
     type Error = H264CodecError;
 
@@ -358,11 +348,7 @@ impl BitDecodeWith<usize> for SliceGroupMapType0 {
         reader: &mut R,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, Self::Error> {
-        let mut run_length_minus1 = Vec::with_capacity(num_slice_groups_minus1);
-        for _ in 0..num_slice_groups_minus1 {
-            run_length_minus1.push(reader.read_ue()?);
-        }
-        Ok(Self { run_length_minus1 })
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), num_slice_groups_minus1)
     }
 }
 
@@ -373,14 +359,7 @@ impl BitDecodeWith<usize> for SliceGroupMapType2 {
         reader: &mut R,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, Self::Error> {
-        let mut items = Vec::with_capacity(num_slice_groups_minus1);
-        for _ in 0..num_slice_groups_minus1 {
-            items.push(SliceGroupMaptype2Item {
-                top_left: reader.read_ue()?,
-                bottom_right: reader.read_ue()?,
-            });
-        }
-        Ok(Self { items })
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), num_slice_groups_minus1)
     }
 }
 
@@ -388,10 +367,7 @@ impl BitDecode for SliceGroupMapType345 {
     type Error = H264CodecError;
 
     fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
-        Ok(Self {
-            slice_group_change_direction_flag: reader.read_bit()?,
-            slice_group_change_rate_minus1: reader.read_ue()?,
-        })
+        Self::decode_bits_cursor(&mut BitReadCursor::new(reader))
     }
 }
 
@@ -402,25 +378,7 @@ impl BitDecodeWith<usize> for SliceGroupMapType6 {
         reader: &mut R,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, Self::Error> {
-        let pic_size_in_map_units_minus1 = reader.read_ue()?;
-        let count = usize::try_from(pic_size_in_map_units_minus1.saturating_add(1))
-            .map_err(|_| H264CodecError::SyntaxError("pic_size_in_map_units overflow".into()))?;
-        if count > 1_048_576 {
-            return Err(H264CodecError::SyntaxError(format!(
-                "unreasonable pic_size_in_map_units: {count}"
-            )));
-        }
-        let groups = (num_slice_groups_minus1 as u64).saturating_add(1);
-        let bits_cnt = u64::BITS - groups.saturating_sub(1).leading_zeros();
-        let mut slice_group_id = Vec::with_capacity(count);
-        for _ in 0..count {
-            slice_group_id.push(reader.read_bits(bits_cnt)?);
-        }
-        Ok(Self {
-            pic_size_in_map_units_minus1,
-            bits_cnt,
-            slice_group_id,
-        })
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), num_slice_groups_minus1)
     }
 }
 
@@ -429,32 +387,9 @@ impl BitDecodeWith<(usize, u8)> for SliceGroupMapTypeRelated {
 
     fn decode_bits_with<R: BitRead + ?Sized>(
         reader: &mut R,
-        (num_slice_groups_minus1, slice_group_map_type): (usize, u8),
+        ctx: (usize, u8),
     ) -> Result<Self, Self::Error> {
-        match slice_group_map_type {
-            0 => Ok(Self::Type0(SliceGroupMapType0::decode_bits_with(
-                reader,
-                num_slice_groups_minus1,
-            )?)),
-            1 => {
-                // Dispersed slice group map type 1 carries zero additional syntax bits
-                Ok(Self::Type0(SliceGroupMapType0 {
-                    run_length_minus1: Vec::new(),
-                }))
-            }
-            2 => Ok(Self::Type2(SliceGroupMapType2::decode_bits_with(
-                reader,
-                num_slice_groups_minus1,
-            )?)),
-            3..=5 => Ok(Self::Type345(SliceGroupMapType345::decode_bits(reader)?)),
-            6 => Ok(Self::Type6(SliceGroupMapType6::decode_bits_with(
-                reader,
-                num_slice_groups_minus1,
-            )?)),
-            other => Err(H264CodecError::SyntaxError(format!(
-                "invalid slice_group_map_type {other} (expected 0..=6)"
-            ))),
-        }
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), ctx)
     }
 }
 
@@ -465,15 +400,7 @@ impl BitDecodeWith<usize> for NumSliceGroupsMinus1Positive {
         reader: &mut R,
         num_slice_groups_minus1: usize,
     ) -> Result<Self, Self::Error> {
-        let slice_group_map_type = ue_u8(reader, "slice_group_map_type")?;
-        let slice_group_map_type_related = SliceGroupMapTypeRelated::decode_bits_with(
-            reader,
-            (num_slice_groups_minus1, slice_group_map_type),
-        )?;
-        Ok(Self {
-            slice_group_map_type,
-            slice_group_map_type_related,
-        })
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), num_slice_groups_minus1)
     }
 }
 
@@ -484,116 +411,16 @@ impl BitDecodeWith<ChromaFormatIdc> for MoreData {
         reader: &mut R,
         chroma_format_idc: ChromaFormatIdc,
     ) -> Result<Self, Self::Error> {
-        let transform_8x8_flag = reader.read_bit()?;
-        let pic_scaling_matrix_present_flag = reader.read_bit()?;
-        let pic_scaling_matrix = if pic_scaling_matrix_present_flag {
-            let extra = if transform_8x8_flag {
-                if !matches!(chroma_format_idc, ChromaFormatIdc::Chroma444) {
-                    2usize
-                } else {
-                    6usize
-                }
-            } else {
-                0usize
-            };
-            let cnt = 6 + extra;
-            let mut seq_scaling_list_present_flag = [false; 12];
-            let mut use_default_scaling_matrix_4x4_flag = [false; 6];
-            let mut scaling_list_4x4 = [ScalingListRaw::<16>::default(); 6];
-            let mut use_default_scaling_matrix_8x8_flag = [false; 6];
-            let mut scaling_list_8x8 = [ScalingListRaw::<64>::default(); 6];
-            for i in 0..cnt {
-                seq_scaling_list_present_flag[i] = reader.read_bit()?;
-                if seq_scaling_list_present_flag[i] {
-                    if i < 6 {
-                        scaling_list_4x4[i] = ScalingListRaw::<16>::new(
-                            reader,
-                            &mut use_default_scaling_matrix_4x4_flag[i],
-                        )?;
-                    } else {
-                        scaling_list_8x8[i - 6] = ScalingListRaw::<64>::new(
-                            reader,
-                            &mut use_default_scaling_matrix_8x8_flag[i - 6],
-                        )?;
-                    }
-                }
-            }
-            Some(SeqScalingMatrix {
-                scaling_list_4x4,
-                scaling_list_8x8,
-                seq_scaling_list_present_flag,
-            })
-        } else {
-            None
-        };
-        let second_chroma_qp_index_offset = reader.read_se()?;
-        Ok(Self {
-            transform_8x8_flag,
-            pic_scaling_matrix_present_flag,
-            pic_scaling_matrix,
-            second_chroma_qp_index_offset,
-        })
+        Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), chroma_format_idc)
     }
 }
 
 impl Pps {
+    #[inline]
     pub fn decode_rbsp(
         chroma_format_idc: ChromaFormatIdc,
         reader: &mut RbspBitReader<'_>,
     ) -> Result<Self, H264CodecError> {
-        let pic_parameter_set_id = ue_u8(reader, "pic_parameter_set_id")?;
-        let seq_parameter_set_id = ue_u8(reader, "seq_parameter_set_id")?;
-        let entropy_coding_mode_flag = reader.read_bit()?;
-        let bottom_field_pic_order_in_frame_present_flag = reader.read_bit()?;
-        let num_slice_groups_minus1 = reader.read_ue()?;
-        if num_slice_groups_minus1 > 7 {
-            return Err(H264CodecError::SyntaxError(format!(
-                "num_slice_groups_minus1 out of range [0, 7]: {num_slice_groups_minus1}"
-            )));
-        }
-        let num_slice_groups_minus1_positive = if num_slice_groups_minus1 > 0 {
-            Some(NumSliceGroupsMinus1Positive::decode_bits_with(
-                reader,
-                num_slice_groups_minus1 as usize,
-            )?)
-        } else {
-            None
-        };
-        let num_ref_idx_10_default_active_minus1 =
-            ue_u8(reader, "num_ref_idx_l0_default_active_minus1")?;
-        let num_ref_idx_11_default_active_minus1 =
-            ue_u8(reader, "num_ref_idx_l1_default_active_minus1")?;
-        let weighted_pred_flag = reader.read_bit()?;
-        let weighted_bipred_idc = reader.read_u8(2)?;
-        let pic_init_qp_minus26 = se_i8(reader, "pic_init_qp_minus26")?;
-        let pic_init_qs_minus26 = se_i8(reader, "pic_init_qs_minus26")?;
-        let chroma_qp_index_offset = se_i8(reader, "chroma_qp_index_offset")?;
-        let deblocking_filter_control_present_flag = reader.read_bit()?;
-        let constrained_intra_pred_flag = reader.read_bit()?;
-        let redundant_pic_cnt_present_flag = reader.read_bit()?;
-        let more_data = if reader.more_rbsp_data() {
-            Some(MoreData::decode_bits_with(reader, chroma_format_idc)?)
-        } else {
-            None
-        };
-        Ok(Self {
-            pic_parameter_set_id,
-            seq_parameter_set_id,
-            entropy_coding_mode_flag,
-            bottom_field_pic_order_in_frame_present_flag,
-            num_slice_groups_minus1,
-            num_slice_groups_minus1_positive,
-            num_ref_idx_10_default_active_minus1,
-            num_ref_idx_11_default_active_minus1,
-            weighted_pred_flag,
-            weighted_bipred_idc,
-            pic_init_qp_minus26,
-            pic_init_qs_minus26,
-            chroma_qp_index_offset,
-            deblocking_filter_control_present_flag,
-            constrained_intra_pred_flag,
-            redundant_pic_cnt_present_flag,
-            more_data,
-        })
+        Self::decode_bits_with_cursor(chroma_format_idc, reader)
     }
 }

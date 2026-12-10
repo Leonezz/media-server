@@ -206,7 +206,7 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpPacket {
         let f = &RtcpPacketSchema::F;
         let bytes_remaining = (header.length as usize) * 4;
         cursor.sub_bytes(f.body, bytes_remaining, |sub| {
-            if header.padding && sub.peek_up_to(&mut [0u8; 1]) > 0 {
+            if header.padding && sub.has_remaining() {
                 let raw = sub.remaining_bytes(f.raw_payload);
                 let padding_bytes = *raw.last().unwrap() as usize;
                 if padding_bytes == 0 || padding_bytes > raw.len() {

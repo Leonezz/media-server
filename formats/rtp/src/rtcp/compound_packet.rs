@@ -42,7 +42,7 @@ impl WireInspect for RtcpCompoundPacket {
         let f = &RtcpCompoundPacketSchema::F;
         let mut packets = Vec::new();
         let mut idx = 0usize;
-        while cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        while cursor.has_remaining() {
             let header =
                 cursor.scope_indexed(f.common_header, idx as u32, RtcpCommonHeader::decode_wire)?;
             let packet = cursor.scope_indexed(f.packet, idx as u32, |c| {

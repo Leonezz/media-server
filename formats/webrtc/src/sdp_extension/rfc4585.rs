@@ -97,7 +97,7 @@ impl SdpAttributeExtension for RtcpFb {
 #[wire(name = "sdp_rtcp_fb")]
 #[wire_transient(payload_type)]
 #[wire_transient(fb_type)]
-#[wire_computed(param)]
+#[wire_transient(param)]
 struct RtcpFbSchema;
 
 impl wire_codec::TextInspect for RtcpFb {
@@ -121,14 +121,12 @@ impl wire_codec::TextInspect for RtcpFb {
         let param = if rest.is_empty() {
             None
         } else {
-            let joined = rest.join(" ");
-            cursor.computed(f.param, || {
-                (
-                    wire_codec::SyntaxValue::Text(std::borrow::Cow::Owned(joined.clone())),
-                    None,
-                )
-            });
-            Some(joined)
+            let first = rest[0];
+            let last = rest[rest.len() - 1];
+            let start = first.as_ptr() as usize - s.as_ptr() as usize;
+            let end = last.as_ptr() as usize + last.len() - s.as_ptr() as usize;
+            let _ = cursor.record_str(f.param, &s[start..end]);
+            Some(rest.join(" "))
         };
         Ok(Self {
             payload_type,

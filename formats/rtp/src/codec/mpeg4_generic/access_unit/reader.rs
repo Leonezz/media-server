@@ -147,12 +147,7 @@ impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSect
             .unwrap_or(0)
             .to_usize()
             .expect("au_size overflow usize");
-        let truncated = if !is_fragment && first_au_size > 0 {
-            let mut probe = vec![0u8; first_au_size];
-            cursor.peek_up_to(&mut probe) < first_au_size
-        } else {
-            false
-        };
+        let truncated = !is_fragment && first_au_size > 0 && cursor.remaining() < first_au_size;
 
         if is_fragment || truncated {
             return Ok(AccessUnitSection {
@@ -184,5 +179,38 @@ impl WireDecodeWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSecti
         ctx: (&[AuHeader], u32, bool, &RtpMpeg4Fmtp),
     ) -> Result<Self, Self::Error> {
         Self::decode_wire_with(reader, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::WireDecodeWith;
+
+    #[test]
+    fn huge_au_size_on_small_buffer_does_not_oom() {
+        let au_header = AuHeader {
+            au_size: Some(1 << 28),
+            ..Default::default()
+        };
+        let params = RtpMpeg4Fmtp::default();
+        let mut reader = ByteReader::from_slice(&[0x11, 0x22, 0x33]);
+        let section =
+            AccessUnitSection::decode_with(&mut reader, (&[au_header], 1000, false, &params))
+                .unwrap();
+        assert!(matches!(section.access_units_or_fragment, Either::Right(_)));
+
+        let max_au_header = AuHeader {
+            au_size: Some(u64::MAX),
+            ..Default::default()
+        };
+        let mut tiny = ByteReader::from_slice(&[0x42]);
+        let max_section =
+            AccessUnitSection::decode_with(&mut tiny, (&[max_au_header], 1000, false, &params))
+                .unwrap();
+        assert!(matches!(
+            max_section.access_units_or_fragment,
+            Either::Right(_)
+        ));
     }
 }

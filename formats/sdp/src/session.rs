@@ -629,6 +629,8 @@ impl fmt::Display for SDPMediaDescription {
 #[wire(name = "sdp")]
 #[wire_transient(start_time)]
 #[wire_transient(stop_time)]
+#[wire_transient(repeat_times)]
+#[wire_transient(time_zones)]
 pub struct Sdp {
     pub version: SDPVersion,
     pub origin: SDPOrigin,

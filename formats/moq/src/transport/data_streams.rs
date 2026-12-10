@@ -788,7 +788,7 @@ impl WireInspect for ObjectDatagram {
                 f.status,
                 "datagram.status",
             )?)?;
-            if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+            if cursor.has_remaining() {
                 return Err(MoqFormatError::ProtocolViolation(
                     "trailing bytes in status OBJECT_DATAGRAM".to_owned(),
                 ));

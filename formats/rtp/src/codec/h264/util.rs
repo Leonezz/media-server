@@ -11,7 +11,7 @@ pub fn read_aggregated_trivial_nal_units<C: ByteCursor>(
     nal_field: FieldSpec,
 ) -> RtpH264Result<Vec<NalUnit>> {
     let mut result = Vec::new();
-    while cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+    while cursor.has_remaining() {
         let nal_size = cursor.u16_be(size_field)? as usize;
         if nal_size == 0 {
             return Err(H264CodecError::SyntaxError(
@@ -37,7 +37,7 @@ pub fn read_aggregated_mtap16_nal_units<C: ByteCursor>(
     nal_field: FieldSpec,
 ) -> RtpH264Result<Vec<(NalUnit, u8, u16)>> {
     let mut result = Vec::new();
-    while cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+    while cursor.has_remaining() {
         let nal_size = cursor.u16_be(size_field)? as usize;
         if nal_size < 4 {
             return Err(H264CodecError::SyntaxError(format!(
@@ -65,7 +65,7 @@ pub fn read_aggregated_mtap24_nal_units<C: ByteCursor>(
     nal_field: FieldSpec,
 ) -> RtpH264Result<Vec<(NalUnit, u8, u32)>> {
     let mut result = Vec::new();
-    while cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+    while cursor.has_remaining() {
         let nal_size = cursor.u16_be(size_field)? as usize;
         if nal_size < 5 {
             return Err(H264CodecError::SyntaxError(format!(

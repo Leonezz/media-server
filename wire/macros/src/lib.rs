@@ -200,6 +200,12 @@ fn parse_extra_attr(attr: &Attribute, role: ItemRole) -> syn::Result<SchemaItem>
     for meta in iter {
         apply_modifier_meta(&mut mods, meta)?;
     }
+    if mods.skip {
+        return Err(Error::new_spanned(
+            attr,
+            "`skip` is only valid on struct `#[wire(...)]` fields",
+        ));
+    }
     let wire_name = mods.rename.unwrap_or_else(|| ident.to_string());
     Ok(SchemaItem {
         rust_ident: ident.clone(),
@@ -380,11 +386,10 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let static_desc_idents: Vec<Ident> = items
         .iter()
         .map(|item| {
+            let raw_name = item.rust_ident.to_string();
+            let clean_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
             Ident::new(
-                &format!(
-                    "__DESC_{}",
-                    item.rust_ident.to_string().to_ascii_uppercase()
-                ),
+                &format!("__DESC_{}", clean_name.to_ascii_uppercase()),
                 Span::call_site(),
             )
         })

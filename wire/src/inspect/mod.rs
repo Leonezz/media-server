@@ -18,8 +18,8 @@ use std::fmt;
 use tokio_util::bytes::Bytes;
 
 pub use bit_cursor::{
-    BitCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader, OwnedRbspBitReader,
-    RbspBitCursor, TracedBitSource, inspect_rbsp,
+    BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
+    OwnedRbspBitReader, RbspBitCursor, TracedBitSource, inspect_rbsp,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader};
 pub use text_cursor::{InspectTextReader, PlainTextReader, TextCursor};
@@ -391,5 +391,105 @@ mod tests {
         assert_eq!(bad_ssrc.status, NodeStatus::Invalid);
         assert_eq!(bad_ssrc.span.byte_range(), 0..7);
         assert_eq!(bad.tree.diagnostics[0].node_id, bad_ssrc.id);
+        assert_eq!(bad.tree.root().unwrap().span.byte_range(), 0..7);
+    }
+
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(name = "raw_ident_pkt")]
+    #[wire_scope(bit_group)]
+    #[wire_transient(pad)]
+    #[wire_transient(tail)]
+    struct RawIdentPkt {
+        r#type: u8,
+    }
+
+    #[test]
+    fn test_raw_ident_align_bits_and_truncated_scope_invariant() {
+        // 1. Raw identifier `r#type` compiles cleanly and preserves descriptor name
+        assert_eq!(RawIdentPkt::F.r#type.descriptor().name, "r#type");
+
+        // 2. Non-zero alignment bits are faithfully recorded (1 bit = 1, 7 align bits = 0b101_0101 = 0x55)
+        let mut cursor = InspectByteReader::new_root(
+            RawIdentPkt::SCHEMA.root,
+            Bytes::from_static(&[0b1_1010101]),
+        );
+        let parsed =
+            cursor.msb_fields::<1, _, _, WireCodecError, _>(RawIdentPkt::F.bit_group, |b| {
+                let _flag = b.bit(RawIdentPkt::F.r#type)?;
+                b.align_byte(RawIdentPkt::F.pad);
+                Ok::<_, WireCodecError>(())
+            });
+        let rep = cursor.finish(parsed);
+        assert!(rep.is_ok());
+        let pad = rep.tree.find_by_path("bit_group.pad").unwrap();
+        assert_eq!(pad.value, SyntaxValue::UInt(0b101_0101));
+        assert_eq!(pad.span.effective_bits, 7);
+
+        // 3. Truncated child inside bit scope expands parent scope span to cover truncated child
+        let mut trunc_cursor =
+            InspectByteReader::new_root(RawIdentPkt::SCHEMA.root, Bytes::from_static(&[0xFF]));
+        let trunc_res = trunc_cursor.msb_bits(RawIdentPkt::F.bit_group, 1, |b| {
+            b.scope(RawIdentPkt::F.pad, |sb| {
+                let _ = sb.u8_bits(RawIdentPkt::F.r#type, 4)?;
+                sb.u8_bits(RawIdentPkt::F.tail, 8)
+            })
+        });
+        let trunc_rep = trunc_cursor.finish(trunc_res);
+        assert!(trunc_rep.parsed.is_err());
+        let outer = trunc_rep.tree.find_by_path("bit_group").unwrap();
+        let inner = trunc_rep.tree.find_by_path("bit_group.pad").unwrap();
+        let leaf = trunc_rep.tree.find_by_path("bit_group.pad.tail").unwrap();
+        assert!(outer.span.end >= leaf.span.end);
+        assert!(inner.span.end >= leaf.span.end);
+    }
+
+    #[derive(WireSchema)]
+    #[wire(name = "scoped_text_demo")]
+    #[wire_scope(inner)]
+    #[wire_computed(end_mark)]
+    struct ScopedTextDemo;
+
+    #[test]
+    fn test_text_cursor_next_line_provenance_and_scope_diagnostic() {
+        let input = "alpha\nbeta|trailing";
+        let mut reader = InspectTextReader::new_root(ScopedTextDemo::SCHEMA.root, input);
+        let f = &ScopedTextDemo::F;
+        let res = reader.scope_str(f.inner, &input[0..10], |sc| {
+            assert_eq!(sc.next_line(), Some("alpha"));
+            assert_eq!(sc.next_line(), Some("beta"));
+            assert_eq!(sc.current_offset(), 10);
+            sc.computed(f.end_mark, || (SyntaxValue::UInt(1), None));
+            Err::<(), _>("direct scope error")
+        });
+        let rep = reader.finish(res);
+        assert!(rep.parsed.is_err());
+        let mark = rep.tree.find_by_path("inner.end_mark").unwrap();
+        assert_eq!(mark.span.start.byte, 10);
+        let inner_node = rep.tree.find_by_path("inner").unwrap();
+        assert_eq!(rep.tree.diagnostics.len(), 1);
+        assert_eq!(rep.tree.diagnostics[0].node_id, inner_node.id);
+        assert_eq!(rep.tree.diagnostics[0].span.byte_range(), 0..10);
+    }
+
+    #[test]
+    fn test_owned_msb_bit_reader_read_bytes_vec_aligned_unaligned_and_eof() {
+        use crate::bit_reader::BitRead;
+
+        let mut buf = vec![0xA5u8];
+        buf.extend(0u8..=254);
+        let mut aligned = OwnedMsbBitReader::new(buf.as_slice());
+        assert_eq!(aligned.read_u8(8).unwrap(), 0xA5);
+        let bulk = aligned.read_bytes_vec(255).unwrap();
+        assert_eq!(bulk.len(), 255);
+        assert_eq!(bulk[0], 0);
+        assert_eq!(bulk[254], 254);
+        assert!(aligned.read_bytes_vec(1).is_err());
+
+        // Unaligned after 3 bits: reads 0x12, 0x34 shifted across byte boundaries
+        let raw = [0b101_00010u8, 0b010_00110u8, 0b100_00000u8];
+        let mut unaligned = OwnedMsbBitReader::new(&raw);
+        assert_eq!(unaligned.read_u8(3).unwrap(), 0b101);
+        assert_eq!(unaligned.read_bytes_vec(2).unwrap(), vec![0x12, 0x34]);
+        assert!(unaligned.read_bytes_vec(1).is_err());
     }
 }

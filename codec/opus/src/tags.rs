@@ -95,6 +95,7 @@ impl fmt::Display for OpusCommentTag {
 #[wire_transient(vendor_length, unit = "bytes")]
 #[wire_transient(user_comment_list_length)]
 #[wire_transient(comment_length, unit = "bytes")]
+#[wire_transient(comment_data)]
 pub struct OpusTags {
     pub vendor: String,
     pub comments: Vec<OpusCommentTag>,
@@ -196,12 +197,15 @@ impl WireInspect for OpusTags {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let magic = c.bytes(f.magic_signature, 8)?;
-        if magic.as_ref() != OPUS_TAGS_MAGIC {
-            return Err(OpusCodecError::InvalidMagicSignature {
-                expected: "OpusTags",
-            });
-        }
+        let _magic =
+            c.try_map_array::<8, [u8; 8], OpusCodecError, _>(f.magic_signature, |arr| {
+                if &arr != OPUS_TAGS_MAGIC {
+                    return Err(OpusCodecError::InvalidMagicSignature {
+                        expected: "OpusTags",
+                    });
+                }
+                Ok(arr)
+            })?;
         let vendor_len = c.u32_le(f.vendor_length)? as usize;
         let vendor_bytes = c.bytes(f.vendor, vendor_len)?;
         let vendor = String::from_utf8(vendor_bytes.to_vec())
@@ -221,7 +225,7 @@ impl WireInspect for OpusTags {
         for idx in 0..count {
             let comment = c.scope_indexed(f.comments, idx as u32, |cc| {
                 let len = cc.u32_le(f.comment_length)? as usize;
-                let raw_bytes = cc.bytes(f.comments, len)?;
+                let raw_bytes = cc.bytes(f.comment_data, len)?;
                 let raw = String::from_utf8(raw_bytes.to_vec())
                     .map_err(|e| OpusCodecError::Wire(WireCodecError::InvalidUtf8(e)))?;
                 raw.parse::<OpusCommentTag>()

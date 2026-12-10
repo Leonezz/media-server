@@ -238,7 +238,11 @@ impl OpusPacketSummary {
 #[wire_scope(toc)]
 #[wire_scope(code3_header)]
 #[wire_scope(code3_payload)]
+#[wire_scope(frame_length_entry)]
 #[wire_transient(frame_length, unit = "bytes")]
+#[wire_transient(frame_length_b1)]
+#[wire_transient(frame_length_b2)]
+#[wire_computed(frame_length_decoded, unit = "bytes")]
 #[wire_transient(vbr)]
 #[wire_transient(padding_flag)]
 #[wire_transient(frame_count)]
@@ -436,16 +440,34 @@ fn frame_has_silk_lbrr(frame: &[u8], silk_subframes: u32, stereo: bool) -> bool 
 
 /// RFC 6716 §3.2.1 1- or 2-byte frame length decoder (`0..=1275`).
 pub fn read_frame_length<B: Buf + Clone>(reader: &mut ByteReader<B>) -> OpusCodecResult<usize> {
-    read_frame_length_cursor(reader)
+    read_frame_length_cursor(reader, None)
 }
 
-fn read_frame_length_cursor<C: ByteCursor>(c: &mut C) -> OpusCodecResult<usize> {
-    let b1 = c.u8(OpusPacket::F.frame_length)? as usize;
-    if b1 < 252 {
-        Ok(b1)
-    } else {
-        let b2 = c.u8(OpusPacket::F.frame_length)? as usize;
-        Ok(b2 * 4 + b1)
+fn read_frame_length_cursor<C: ByteCursor>(c: &mut C, idx: Option<u32>) -> OpusCodecResult<usize> {
+    let f = &OpusPacket::F;
+    let mut peek = [0u8; 1];
+    if c.peek_up_to(&mut peek) == 1 && peek[0] < 252 {
+        let b1 = match idx {
+            Some(i) => c.u8_indexed(f.frame_length, i)? as usize,
+            None => c.u8(f.frame_length)? as usize,
+        };
+        return Ok(b1);
+    }
+    let read_two = |lc: &mut C| -> OpusCodecResult<usize> {
+        let b1 = lc.u8(f.frame_length_b1)? as usize;
+        if b1 < 252 {
+            return Ok(b1);
+        }
+        let b2 = lc.u8(f.frame_length_b2)? as usize;
+        let len = b2 * 4 + b1;
+        lc.computed(f.frame_length_decoded, || {
+            (wire_codec::SyntaxValue::UInt(len as u64), None)
+        });
+        Ok(len)
+    };
+    match idx {
+        Some(i) => c.scope_indexed(f.frame_length_entry, i, read_two),
+        None => c.scope(f.frame_length_entry, read_two),
     }
 }
 
@@ -538,7 +560,7 @@ impl WireInspect for OpusPacket {
                 (OpusFramePacking::TwoEqualFrames, vec![f1, f2])
             }
             OpusFrameCountCode::TwoDifferentFrames => {
-                let n1 = read_frame_length_cursor(c)?;
+                let n1 = read_frame_length_cursor(c, None)?;
                 if c.remaining() < n1 {
                     return Err(OpusCodecError::InvalidCode3Packet(
                         "Code 2 first frame length exceeds remaining packet bytes".to_owned(),
@@ -587,8 +609,8 @@ impl WireInspect for OpusPacket {
                     if vbr {
                         let mut lengths = Vec::with_capacity(m - 1);
                         let mut sum = 0usize;
-                        for _ in 0..(m - 1) {
-                            let n = read_frame_length_cursor(fc)?;
+                        for idx in 0..(m - 1) {
+                            let n = read_frame_length_cursor(fc, Some(idx as u32))?;
                             sum = sum.checked_add(n).ok_or_else(|| {
                                 OpusCodecError::InvalidCode3Packet(
                                     "VBR length sum overflow".to_owned(),
@@ -620,7 +642,7 @@ impl WireInspect for OpusPacket {
                     Ok::<_, OpusCodecError>(frames)
                 })?;
                 if pad_len > 0 {
-                    let _ = c.bytes(f.padding_bytes, pad_len)?;
+                    c.advance(f.padding_bytes, pad_len)?;
                 }
                 (
                     OpusFramePacking::ArbitraryFrames {

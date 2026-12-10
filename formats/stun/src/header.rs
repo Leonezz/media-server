@@ -293,9 +293,7 @@ impl WireInspect for MessageHeader {
             }
             Ok(cookie)
         })?;
-        let tx_bytes = c.bytes(f.transaction_id, 12)?;
-        let mut tx = [0u8; 12];
-        tx.copy_from_slice(&tx_bytes);
+        let tx = c.array::<12>(f.transaction_id)?;
         Ok(Self {
             stun_message_type,
             message_length,

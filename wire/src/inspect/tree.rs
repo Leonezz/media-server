@@ -232,10 +232,16 @@ impl BitSpan {
     #[inline]
     pub const fn from_byte_range(start_byte: usize, end_byte: usize) -> Self {
         let len_bytes = end_byte.saturating_sub(start_byte);
+        let eff_bits = len_bytes.saturating_mul(8);
+        let effective_bits = if eff_bits > u32::MAX as usize {
+            u32::MAX
+        } else {
+            eff_bits as u32
+        };
         Self {
             start: BitPos::from_byte(start_byte),
             end: BitPos::from_byte(end_byte),
-            effective_bits: (len_bytes * 8) as u32,
+            effective_bits,
             bit_order: BitOrder::Msb0,
         }
     }
@@ -868,6 +874,20 @@ impl SyntaxTreeBuilder {
             span,
             message,
         });
+    }
+
+    #[inline]
+    pub(crate) fn diagnostics_len(&self) -> usize {
+        self.diagnostics.len()
+    }
+
+    pub(crate) fn max_child_end_byte(&self) -> usize {
+        self.nodes
+            .iter()
+            .skip(1)
+            .map(|n| n.span.end.byte as usize)
+            .max()
+            .unwrap_or(0)
     }
 
     pub(crate) fn enter_scope(

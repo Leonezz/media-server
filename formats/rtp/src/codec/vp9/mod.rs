@@ -432,5 +432,11 @@ mod tests {
         assert_eq!(fmtp.profile_id, Some(Vp9Profile::Profile2));
         assert_eq!(fmtp.to_string().parse::<RtpVp9Fmtp>().unwrap(), fmtp);
         assert!("profile-id=4".parse::<RtpVp9Fmtp>().is_err());
+
+        let bad = <RtpVp9Fmtp as wire_codec::TextInspect>::inspect_text("profile-id=9");
+        assert!(bad.parsed.is_err());
+        let bad_node = bad.tree.find_by_path("profile_id").unwrap();
+        assert_eq!(bad_node.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(bad.tree.diagnostics[0].node_id, bad_node.id);
     }
 }

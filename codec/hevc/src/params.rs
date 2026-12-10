@@ -533,7 +533,7 @@ impl WireInspect for HevcVps {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let header = c.scope(HevcNalUnit::F.header, HevcNaluHeader::decode_wire)?;
+        let header = HevcNaluHeader::decode_wire(c)?;
         if header.nal_unit_type != HevcNaluType::VpsNut {
             return Err(HevcCodecError::UnexpectedNaluType {
                 expected: HevcNaluType::VpsNut,
@@ -953,7 +953,7 @@ impl WireInspect for HevcPps {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let header = c.scope(HevcNalUnit::F.header, HevcNaluHeader::decode_wire)?;
+        let header = HevcNaluHeader::decode_wire(c)?;
         if header.nal_unit_type != HevcNaluType::PpsNut {
             return Err(HevcCodecError::UnexpectedNaluType {
                 expected: HevcNaluType::PpsNut,

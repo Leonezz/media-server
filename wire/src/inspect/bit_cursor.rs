@@ -171,6 +171,50 @@ impl RbspBitCursor for RbspBitReader<'_> {
     }
 }
 
+/// Zero-cost adapter wrapping any `&mut R` (`R: BitRead + ?Sized`) as a non-tracing [`BitCursor`].
+pub struct BitReadCursor<'a, R: BitRead + ?Sized>(&'a mut R);
+
+impl<'a, R: BitRead + ?Sized> BitReadCursor<'a, R> {
+    #[inline]
+    pub fn new(reader: &'a mut R) -> Self {
+        Self(reader)
+    }
+}
+
+impl<R: BitRead + ?Sized> BitRead for BitReadCursor<'_, R> {
+    #[inline(always)]
+    fn read_bit(&mut self) -> WireCodecResult<bool> {
+        self.0.read_bit()
+    }
+
+    #[inline(always)]
+    fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
+        self.0.read_bits(count)
+    }
+
+    #[inline(always)]
+    fn is_byte_aligned(&self) -> bool {
+        self.0.is_byte_aligned()
+    }
+
+    #[inline(always)]
+    fn byte_align(&mut self) {
+        self.0.byte_align();
+    }
+
+    #[inline(always)]
+    fn has_bits(&self, count: usize) -> bool {
+        self.0.has_bits(count)
+    }
+
+    #[inline(always)]
+    fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
+        self.0.read_bytes_vec(len)
+    }
+}
+
+impl<R: BitRead + ?Sized> BitCursor for BitReadCursor<'_, R> {}
+
 /// Stack-allocated MSB-first bit reader over `[u8; N]` or `Bytes`.
 #[derive(Debug, Clone)]
 pub struct OwnedMsbBitReader<B> {
@@ -210,12 +254,36 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
     }
 
     fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
+        if count > 64 {
+            return Err(WireCodecError::InvalidBitCount { count, max: 64 });
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let rem = self.remaining_bits();
+        if (count as usize) > rem {
+            return Err(WireCodecError::eof_bits(count as usize, rem));
+        }
         let slice = self.buf.as_ref();
-        let mut r = MsbBitReader::new(slice);
-        r.skip_bits(self.bit_pos as u32)?;
-        let val = r.read_bits(count)?;
-        self.bit_pos = r.position_bits();
-        Ok(val)
+        let mut needed = count as usize;
+        let mut acc = 0u64;
+        while needed > 0 {
+            let byte_idx = self.bit_pos >> 3;
+            let bit_offset = self.bit_pos & 7;
+            let avail = 8 - bit_offset;
+            let take = needed.min(avail);
+            let shift = avail - take;
+            let mask = if take == 8 { 0xFFu8 } else { (1u8 << take) - 1 };
+            let bits = (slice[byte_idx] >> shift) & mask;
+            acc = if take == 64 {
+                bits as u64
+            } else {
+                (acc << take) | (bits as u64)
+            };
+            self.bit_pos += take;
+            needed -= take;
+        }
+        Ok(acc)
     }
 
     #[inline]
@@ -234,6 +302,27 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
     #[inline]
     fn has_bits(&self, count: usize) -> bool {
         self.remaining_bits() >= count
+    }
+
+    fn read_bytes_vec(&mut self, len: usize) -> WireCodecResult<Vec<u8>> {
+        let needed_bits = len.checked_mul(8).ok_or(WireCodecError::LengthOverflow {
+            value: len,
+            max: usize::MAX / 8,
+        })?;
+        let rem = self.remaining_bits();
+        if needed_bits > rem {
+            return Err(WireCodecError::eof_bits(needed_bits, rem));
+        }
+        if (self.bit_pos & 7) == 0 {
+            let start = self.bit_pos >> 3;
+            self.bit_pos += needed_bits;
+            return Ok(self.buf.as_ref()[start..start + len].to_vec());
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_u8(8)?);
+        }
+        Ok(out)
     }
 }
 
@@ -861,16 +950,20 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         let res = f(self);
         self.source
             .flush_escapes(self.base_byte, &mut self.builder.ebsp_escapes);
-        let end = self.source.wire_pos(self.base_byte);
-        let eff = self
-            .source
-            .logical_bits_read()
-            .saturating_sub(start_logical);
         let failed = if res.is_err() {
             Some(self.builder.latest_child_failure_since(scope_id))
         } else {
             None
         };
+        let (end, end_logical) = if failed == Some(NodeStatus::Truncated) {
+            self.source.eof_pos(self.base_byte)
+        } else {
+            (
+                self.source.wire_pos(self.base_byte),
+                self.source.logical_bits_read(),
+            )
+        };
+        let eff = end_logical.saturating_sub(start_logical);
         self.builder.exit_scope(scope_id, end, eff, failed);
         res
     }
@@ -1004,9 +1097,24 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
 
     fn align_byte(&mut self, field: FieldSpec) {
         if !self.source.is_byte_aligned() {
+            self.source
+                .prepare_field_start(self.base_byte, &mut self.builder.ebsp_escapes);
             let start = self.source.wire_pos(self.base_byte);
             let before = self.source.logical_bits_read();
-            self.source.byte_align();
+            let mut val = 0u64;
+            let mut bit_idx = 0u32;
+            while !self.source.is_byte_aligned() {
+                let Ok(b) = self.source.read_bit() else {
+                    break;
+                };
+                match S::BIT_ORDER {
+                    BitOrder::Msb0 => val = (val << 1) | u64::from(b),
+                    BitOrder::Lsb0 => val |= u64::from(b) << bit_idx,
+                }
+                bit_idx += 1;
+            }
+            self.source
+                .flush_escapes(self.base_byte, &mut self.builder.ebsp_escapes);
             let end = self.source.wire_pos(self.base_byte);
             let eff = self.source.logical_bits_read().saturating_sub(before);
             self.builder.push_node(
@@ -1019,7 +1127,7 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
                     bit_order: S::BIT_ORDER,
                 },
                 BitCoding::Bits(eff as u8),
-                SyntaxValue::UInt(0),
+                SyntaxValue::UInt(val),
                 Some(Cow::Borrowed("byte_alignment")),
                 NodeStatus::Ok,
             );

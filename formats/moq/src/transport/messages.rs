@@ -224,7 +224,7 @@ impl WireInspect for ControlStreamMessage {
                             f.new_session_uri,
                             "goaway.new_session_uri",
                         )?;
-                        let timeout = if payload.peek_up_to(&mut [0u8; 1]) > 0 {
+                        let timeout = if payload.has_remaining() {
                             Some(Duration::from_millis(read_varint_u64_cursor(
                                 payload,
                                 f.timeout,
@@ -261,7 +261,7 @@ impl WireInspect for ControlStreamMessage {
                     }
                 };
 
-                if payload.peek_up_to(&mut [0u8; 1]) > 0 {
+                if payload.has_remaining() {
                     return Err(MoqFormatError::ProtocolViolation(format!(
                         "trailing bytes in control message {msg_type:#x}",
                     )));
@@ -998,7 +998,7 @@ impl WireInspect for RequestStreamMessage {
                     }
                 };
 
-                if p.peek_up_to(&mut [0u8; 1]) > 0 {
+                if p.has_remaining() {
                     return Err(MoqFormatError::ProtocolViolation(format!(
                         "trailing bytes in request message {msg_type:#x}",
                     )));

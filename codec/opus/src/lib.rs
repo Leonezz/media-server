@@ -306,6 +306,15 @@ mod tests {
                 .role(),
             wire_codec::FieldRole::Transient
         );
+        assert_eq!(
+            f2_report
+                .tree
+                .find_by_path("output_gain")
+                .unwrap()
+                .meaning
+                .as_deref(),
+            Some("0.00 dB")
+        );
         assert_eq!(OpusHead::decode_from_bytes(f2_bytes).unwrap(), foa_head_f2);
 
         // Family 3 Projection Ambisonics: C=4, N=2, M=2 => N+M=4 => 4*4 = 16 S16LE Q15 matrix entries

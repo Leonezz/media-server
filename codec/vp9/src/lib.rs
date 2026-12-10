@@ -131,5 +131,55 @@ mod tests {
         assert_eq!(split[1], visible);
         // Zero-copy slice check
         assert_eq!(split[0].as_ptr(), packed.as_ptr());
+
+        // Inspecting 2-byte superframe frame_size emits numeric UInt (not BytesRange)
+        let sf_rep =
+            <crate::superframe::Vp9Superframe as wire_codec::WireInspect>::inspect_bytes(packed);
+        assert!(sf_rep.is_ok());
+        let fs0 = sf_rep
+            .tree
+            .find_by_path("superframe_index.frame_size[0]")
+            .unwrap();
+        assert_eq!(fs0.value, wire_codec::SyntaxValue::UInt(300));
+    }
+
+    #[test]
+    fn test_vp9_frame_header_does_not_drain_payload_or_over_span() {
+        use wire_codec::{ByteReader, WireInspect};
+
+        let kf = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Bt709,
+                        color_range: Vp9ColorRange::StudioSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(1280).unwrap(),
+                    height: NonZeroU32::new(720).unwrap(),
+                    render_width: NonZeroU32::new(1280).unwrap(),
+                    render_height: NonZeroU32::new(720).unwrap(),
+                },
+            },
+        };
+        let tail = vec![0xAB; 1024];
+        let raw = kf.encode_prefix_with_tail(&tail).unwrap();
+        let header_len = raw.len() - 1024;
+
+        let mut reader = ByteReader::from_slice(&raw);
+        let decoded = Vp9FrameHeader::decode_wire(&mut reader).unwrap();
+        assert_eq!(decoded, kf);
+        assert_eq!(reader.remaining(), 1024);
+
+        let report = Vp9FrameHeader::inspect_slice(&raw);
+        assert!(report.is_ok());
+        let hdr_bits = report.tree.find_by_path("header_bits").unwrap();
+        assert_eq!(hdr_bits.span.byte_range(), 0..header_len);
+        assert!(hdr_bits.span.byte_range().len() < 16);
     }
 }

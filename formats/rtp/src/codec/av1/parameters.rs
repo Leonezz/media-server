@@ -86,19 +86,25 @@ impl TextInspect for RtpAv1Fmtp {
             let val = v.trim();
             match key.as_str() {
                 "profile" => {
-                    let p: u8 = cursor.parse_uint_str(f.profile, val, |_| {
-                        RtpError::Av1FmtpError(format!("invalid profile: {val}"))
+                    let prof = cursor.try_map_uint_str(f.profile, val, |s| {
+                        let p = s.parse::<u8>().map_err(|_| {
+                            RtpError::Av1FmtpError(format!("invalid profile: {val}"))
+                        })?;
+                        let prof = Av1Profile::try_from_u8(p)
+                            .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
+                        Ok::<_, RtpError>((u64::from(p), prof))
                     })?;
-                    let prof = Av1Profile::try_from_u8(p)
-                        .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
                     out.profile = Some(prof);
                 }
                 "level-idx" => {
-                    let l: u8 = cursor.parse_uint_str(f.level_idx, val, |_| {
-                        RtpError::Av1FmtpError(format!("invalid level-idx: {val}"))
+                    let lvl = cursor.try_map_uint_str(f.level_idx, val, |s| {
+                        let l = s.parse::<u8>().map_err(|_| {
+                            RtpError::Av1FmtpError(format!("invalid level-idx: {val}"))
+                        })?;
+                        let lvl = Av1Level::try_new(l)
+                            .map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
+                        Ok::<_, RtpError>((u64::from(l), lvl))
                     })?;
-                    let lvl =
-                        Av1Level::try_new(l).map_err(|e| RtpError::Av1FmtpError(e.to_string()))?;
                     out.level_idx = Some(lvl);
                 }
                 "tier" => {

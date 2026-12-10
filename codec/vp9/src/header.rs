@@ -325,6 +325,7 @@ pub enum Vp9FrameHeaderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "vp9_uncompressed_header")]
 #[wire_scope(header_bits)]
+#[wire_transient(header_bytes)]
 #[wire_scope(color_config)]
 #[wire_transient(frame_marker)]
 #[wire_transient(profile_low_bit)]
@@ -565,11 +566,25 @@ impl WireInspect for Vp9FrameHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        if !c.has_remaining() {
+        let mut buf = [0u8; 16];
+        let n = c.peek_up_to(&mut buf);
+        if n == 0 {
             return Err(Vp9CodecError::EmptyFrame);
         }
-        let rem = c.remaining();
-        c.msb_bits(Self::F.header_bits, rem, Self::decode_bits)
+        let mut probe = MsbBitReader::new(&buf[..n]);
+        let res = Self::decode_bits(&mut probe);
+        if !C::TRACING {
+            let hdr = res?;
+            let consumed = probe.position_bits().div_ceil(8);
+            c.advance(Self::F.header_bytes, consumed)?;
+            return Ok(hdr);
+        }
+        let slice_len = if res.is_ok() {
+            probe.position_bits().div_ceil(8)
+        } else {
+            n
+        };
+        c.msb_bits(Self::F.header_bits, slice_len, Self::decode_bits)
     }
 }
 

@@ -63,7 +63,7 @@ impl WireInspect for AuthToken {
             0x0 => {
                 let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
-                if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+                if cursor.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
                         "trailing bytes in DELETE token".to_owned(),
                     ));
@@ -86,7 +86,7 @@ impl WireInspect for AuthToken {
             0x2 => {
                 let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
-                if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+                if cursor.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
                         "trailing bytes in USE_ALIAS token".to_owned(),
                     ));

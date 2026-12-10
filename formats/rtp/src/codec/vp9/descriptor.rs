@@ -645,7 +645,7 @@ impl WireInspect for Vp9PayloadDescriptor {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Vp9PayloadDescriptorSchema::F;
-        if cursor.peek_up_to(&mut [0u8; 1]) == 0 {
+        if !cursor.has_remaining() {
             return Err(RtpError::EmptyPayload);
         }
         let (

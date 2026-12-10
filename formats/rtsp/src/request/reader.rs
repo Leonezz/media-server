@@ -163,11 +163,12 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
         let mut entries = Vec::new();
         let mut hdr_idx = 0u32;
         loop {
-            let Some(line) = c.next_line() else {
+            let Some((line, consumed)) = c.peek_line_crlf() else {
                 return Err(RtspMessageError::InvalidRtspMessageFormat(
                     "the message headers are incomplete".into(),
                 ));
             };
+            let _ = c.take_bytes(consumed)?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 break;
@@ -179,8 +180,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
                         line
                     )));
                 };
-                let key =
-                    ec.parse_from_str::<RtspHeader, _, _>(f.header_name, raw_key.trim(), |e| e)?;
+                let key = ec.parse_from_str::<RtspHeader, _, _>(f.header_name, raw_key, |e| e)?;
                 let val_trimmed = raw_value.trim();
                 let _ = ec.record_str(f.header_value, val_trimmed);
                 Ok::<_, RtspMessageError>((key, val_trimmed.to_owned()))
@@ -195,26 +195,34 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
             .first()
             .map(|s| s.parse::<usize>().ok());
 
-        c.skip_crlf();
         let body = if let Some(Some(length)) = content_length
             && length > 0
         {
-            let raw_body = c.take_bytes(length).map_err(|_| {
-                RtspMessageError::InvalidRtspMessageFormat("rtsp request is not complete".into())
-            })?;
-            let trimmed_body = raw_body
-                .trim_start_matches(CR_STR)
-                .trim_start_matches(LF_STR);
-            let is_sdp = headers
-                .get_unique(RtspHeader::ContentType)
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/sdp"));
-            c.scope_str(f.body, trimmed_body, |bc| {
-                if C::TRACING && is_sdp {
-                    let _ = Sdp::decode_text_with(bc, ext);
+            let raw_body = c.take_bytes(length).map_err(|err| match err {
+                wire_codec::WireCodecError::InvalidData(msg) => {
+                    RtspMessageError::InvalidRtspMessageFormat(msg.into())
                 }
-                Ok::<_, RtspMessageError>(())
+                _ => RtspMessageError::InvalidRtspMessageFormat(
+                    "rtsp request is not complete".into(),
+                ),
             })?;
-            Some(trimmed_body.to_owned())
+            if C::TRACING {
+                let is_sdp = headers
+                    .get_unique(RtspHeader::ContentType)
+                    .is_some_and(|ct| {
+                        ct.len() >= 15
+                            && ct
+                                .as_bytes()
+                                .windows(15)
+                                .any(|w| w.eq_ignore_ascii_case(b"application/sdp"))
+                    });
+                if is_sdp {
+                    let _ = c.scope_str(f.body, raw_body, |bc| Sdp::decode_text_with(bc, ext));
+                } else {
+                    let _ = c.record_str(f.body, raw_body);
+                }
+            }
+            Some(raw_body.to_owned())
         } else {
             None
         };

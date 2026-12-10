@@ -86,7 +86,7 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpByePacket {
             ssrc_list.push(cursor.u32_be_indexed(f.ssrc, i as u32)?);
         }
 
-        let leave_reason = if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+        let leave_reason = if cursor.has_remaining() {
             let length = cursor.u8(f.reason_length)? as usize;
             let reason = if length > 0 {
                 let bytes = cursor.bytes(f.leave_reason, length)?;
@@ -94,7 +94,7 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpByePacket {
             } else {
                 None
             };
-            if cursor.peek_up_to(&mut [0u8; 1]) > 0 {
+            if cursor.has_remaining() {
                 let _ = cursor.remaining_bytes(f.padding);
             }
             reason

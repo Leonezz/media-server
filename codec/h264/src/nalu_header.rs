@@ -55,10 +55,12 @@ impl WireInspect for NaluHeader {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
+        let mut raw = [0u8; 1];
+        let _ = c.peek_up_to(&mut raw);
         c.msb_fields::<1, _, _, H264CodecError, _>(f.bits, |b| {
             let forbidden_zero_bit = b.try_map_bit(f.forbidden_zero_bit, |bit| {
                 if bit {
-                    return Err(H264CodecError::ForbiddenZeroBitSet(0x80));
+                    return Err(H264CodecError::ForbiddenZeroBitSet(raw[0]));
                 }
                 Ok(bit)
             })?;
@@ -96,5 +98,18 @@ impl WireEncode for NaluHeader {
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_zero_bit_error_preserves_offending_byte() {
+        assert!(matches!(
+            NaluHeader::decode_from_slice(&[0xE7]),
+            Err(H264CodecError::ForbiddenZeroBitSet(0xE7))
+        ));
     }
 }
