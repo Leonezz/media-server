@@ -1,6 +1,6 @@
 use gpui::KeyBinding;
 
-gpui::actions!(
+gpui_kit::actions!(
     yams_analyzer,
     [
         NextFrame,

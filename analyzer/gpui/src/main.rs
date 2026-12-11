@@ -1,4 +1,7 @@
+extern crate gpui_kit as gpui;
+
 mod actions;
+mod components;
 mod state;
 mod theme;
 mod views;
@@ -7,7 +10,7 @@ use std::path::PathBuf;
 
 use analyzer_core::{AnalysisSession, demo};
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
-use gpui_platform::application;
+use gpui_kit::component::theme::{Theme, ThemeMode};
 
 use crate::views::AnalyzerWorkbench;
 
@@ -39,24 +42,29 @@ fn main() {
         sessions.push(("demo.flv (built-in)".to_owned(), None, demo_session));
     }
 
-    application().run(move |cx: &mut App| {
-        actions::register_keybindings(cx);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            actions::register_keybindings(cx);
 
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let initial_sessions = sessions;
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| {
-                let view = cx.new(|cx| AnalyzerWorkbench::new(initial_sessions, cx));
-                let focus = view.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
-                view
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let initial_sessions = sessions;
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let view = cx.new(|cx| AnalyzerWorkbench::new(initial_sessions, window, cx));
+                    let focus = view.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                    view
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }

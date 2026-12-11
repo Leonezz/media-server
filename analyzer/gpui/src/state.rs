@@ -1,12 +1,13 @@
-use std::{cell::Cell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use analyzer_core::{
-    AnalysisSession, ExportRange, FilterExpr, FilterMode, FrameId, FrameKind, InspectView,
-    LineageBreadcrumb, PacketId, QuickFilter, SignalingId, SubUnitId, inspect_layer,
+    AnalysisSession, ExportRange, FilterExpr, FilterMode, FrameId, FrameKind, InputFormat,
+    InspectView, LineageBreadcrumb, PacketId, QuickFilter, SignalingId, SubUnitId,
+    export_doctor_json, export_doctor_markdown, export_sample_bytes, inspect_layer,
 };
 use analyzer_decode::{ChannelView, DecodeState, HybridVideoDecoder, VideoDecoder};
 use analyzer_live::LiveCaptureHandle;
-use gpui::{Bounds, Pixels, Point, RenderImage, Window};
+use gpui::{Bounds, Context, PathPromptOptions, Pixels, Point, RenderImage, Window};
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
 use wire_codec::NodeId;
@@ -576,6 +577,335 @@ impl SessionTab {
     }
 }
 
+/// Shared reactive application store observed by independent panel entities.
+pub struct WorkspaceState {
+    pub tabs: Vec<SessionTab>,
+    pub active_tab: usize,
+    pub mode: WorkspaceMode,
+    pub live_bar_open: bool,
+    pub editing_input: bool,
+    pub live_poller_running: bool,
+    pub status_message: Option<(String, bool)>,
+    /// Bumped whenever the active filter string changes programmatically (tab switch,
+    /// preset click, clear) so `FilterBar` updates its `InputState` without fighting user edits.
+    pub filter_sync_rev: u64,
+}
+
+impl WorkspaceState {
+    pub fn new(initial_sessions: Vec<(String, Option<PathBuf>, AnalysisSession)>) -> Self {
+        let tabs = initial_sessions
+            .into_iter()
+            .map(|(title, path, session)| SessionTab::new(title, path, session))
+            .collect();
+        Self {
+            tabs,
+            active_tab: 0,
+            mode: WorkspaceMode::Workbench,
+            live_bar_open: false,
+            editing_input: false,
+            live_poller_running: false,
+            status_message: None,
+            filter_sync_rev: 1,
+        }
+    }
+
+    #[inline]
+    pub fn active_tab(&self) -> &SessionTab {
+        &self.tabs[self.active_tab]
+    }
+
+    #[inline]
+    pub fn active_tab_mut(&mut self) -> &mut SessionTab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = Some((msg.into(), is_error));
+    }
+
+    pub fn bump_filter_sync(&mut self) {
+        self.filter_sync_rev = self.filter_sync_rev.wrapping_add(1);
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            WorkspaceMode::Workbench => WorkspaceMode::Review,
+            WorkspaceMode::Review => WorkspaceMode::Workbench,
+        };
+    }
+
+    pub fn switch_tab(&mut self, idx: usize, window: Option<&mut Window>) {
+        if idx < self.tabs.len() && self.active_tab != idx {
+            self.active_tab = idx;
+            self.active_tab_mut().refresh_gpu_image(window);
+            self.bump_filter_sync();
+        }
+    }
+
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: Option<&mut Window>) {
+        let mut last_opened = None;
+        let mut errors = Vec::new();
+
+        for path in paths {
+            match AnalysisSession::open_file(&path) {
+                Ok(session) => {
+                    let title = session.name.clone();
+                    let tab = SessionTab::new(title, Some(path), session);
+                    self.tabs.push(tab);
+                    last_opened = Some(self.tabs.len() - 1);
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {err}", path.display()));
+                }
+            }
+        }
+
+        if let Some(idx) = last_opened {
+            self.active_tab = idx;
+            self.active_tab_mut().refresh_gpu_image(window);
+            self.bump_filter_sync();
+            let name = self.active_tab().title.clone();
+            self.set_status(format!("Opened {name}"), false);
+        }
+        if !errors.is_empty() {
+            self.set_status(errors.join("; "), true);
+        }
+    }
+
+    pub fn close_tab(&mut self, idx: usize, mut window: Option<&mut Window>) {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return;
+        }
+        let mut removed = self.tabs.remove(idx);
+        if let Some(handle) = removed.live_handle.take() {
+            handle.stop();
+        }
+        if let Some(w) = window.as_deref_mut()
+            && let Some(img) = removed.cached_render_image.take()
+        {
+            let _ = w.drop_image(img);
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.active_tab_mut().refresh_gpu_image(window);
+        self.bump_filter_sync();
+    }
+
+    pub fn start_live_capture(&mut self, raw_url: &str, cx: &mut Context<Self>) -> bool {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            self.set_status(
+                "Enter a valid stream URL (http://, rtmp://, rtsp://, moq://)",
+                true,
+            );
+            cx.notify();
+            return false;
+        }
+        match LiveCaptureHandle::start(trimmed) {
+            Ok(handle) => {
+                let initial = handle.snapshot();
+                let mut tab = SessionTab::new(format!("LIVE: {trimmed}"), None, initial);
+                tab.live_handle = Some(handle);
+                self.tabs.push(tab);
+                self.active_tab = self.tabs.len() - 1;
+                self.live_bar_open = false;
+                self.editing_input = false;
+                self.bump_filter_sync();
+                self.set_status(format!("Connected live capture: {trimmed}"), false);
+                self.ensure_live_poller(cx);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.set_status(format!("Live pull error: {err}"), true);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn ensure_live_poller(&mut self, cx: &mut Context<Self>) {
+        if self.live_poller_running {
+            return;
+        }
+        self.live_poller_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this
+                    .update(cx, |store, cx| {
+                        let mut any_active = false;
+                        for tab in &mut store.tabs {
+                            if let Some(handle) = tab.live_handle.clone() {
+                                let status = handle.status();
+                                if !status.is_terminal() {
+                                    any_active = true;
+                                }
+                                if !tab.live_paused {
+                                    tab.apply_live_snapshot(handle.snapshot());
+                                }
+                            }
+                        }
+                        if !any_active {
+                            store.live_poller_running = false;
+                        }
+                        cx.notify();
+                        any_active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_live_pause(&mut self) {
+        let tab = self.active_tab_mut();
+        tab.live_paused = !tab.live_paused;
+        if let Some(h) = &tab.live_handle {
+            h.set_paused(tab.live_paused);
+        }
+    }
+
+    pub fn request_live_idr(&mut self) {
+        if let Some(h) = &self.active_tab().live_handle {
+            h.request_keyframe();
+            self.set_status("Sent RequestKeyFrame", false);
+        }
+    }
+
+    pub fn stop_live_capture(&mut self) {
+        if let Some(h) = &self.active_tab().live_handle {
+            h.stop();
+            self.set_status("Stopping live capture", false);
+        }
+    }
+
+    pub fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open Media Stream or Capture".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |store, cx| {
+                store.open_paths(paths, None);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn prompt_export_slice(&mut self, cx: &mut Context<Self>) {
+        let tab = self.active_tab();
+        let Some(range) = tab.effective_export_range() else {
+            self.set_status("No frame range available to export", true);
+            cx.notify();
+            return;
+        };
+        let format = tab.session.format;
+        let ext = match format {
+            InputFormat::Flv => "flv",
+            InputFormat::AnnexBH264 => "h264",
+            InputFormat::AnnexBHevc => "h265",
+            InputFormat::Av1Obu => "obu",
+            InputFormat::Ivf => "ivf",
+            InputFormat::AacAdts => "aac",
+            other => {
+                self.set_status(
+                    format!("Sample export not supported for {}", other.short_label()),
+                    true,
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let default_dir = tab
+            .source_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext);
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |store, cx| {
+                let res = export_sample_bytes(&store.active_tab().session, range)
+                    .and_then(|bytes| std::fs::write(&dest, &bytes).map_err(Into::into));
+                match res {
+                    Ok(()) => {
+                        store
+                            .set_status(format!("Exported GOP slice to {}", dest.display()), false);
+                    }
+                    Err(err) => {
+                        store.set_status(format!("Export failed: {err}"), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn prompt_export_report(&mut self, cx: &mut Context<Self>) {
+        let tab = self.active_tab();
+        let default_dir = tab
+            .source_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = format!("{}_doctor.md", tab.title.replace(' ', "_"));
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |store, cx| {
+                let session = &store.active_tab().session;
+                let content_res = if dest
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    export_doctor_json(session)
+                } else {
+                    Ok(export_doctor_markdown(session))
+                };
+                match content_res.and_then(|txt| std::fs::write(&dest, txt).map_err(Into::into)) {
+                    Ok(()) => {
+                        store.set_status(
+                            format!("Saved Stream Doctor report to {}", dest.display()),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        store.set_status(format!("Report save failed: {err}"), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use analyzer_core::demo;
@@ -628,5 +958,28 @@ mod tests {
                 snap_to_gop_idr: true
             })
         );
+    }
+
+    #[test]
+    fn test_workspace_state_tab_and_filter_sync() {
+        let s1 = AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let s2 = AnalysisSession::from_bytes("b.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let mut store = WorkspaceState::new(vec![
+            ("a.flv".to_owned(), None, s1),
+            ("b.flv".to_owned(), None, s2),
+        ]);
+        let rev0 = store.filter_sync_rev;
+        assert_eq!(store.active_tab, 0);
+        store.switch_tab(1, None);
+        assert_eq!(store.active_tab, 1);
+        assert_eq!(store.filter_sync_rev, rev0 + 1);
+
+        assert_eq!(store.mode, WorkspaceMode::Workbench);
+        store.toggle_mode();
+        assert_eq!(store.mode, WorkspaceMode::Review);
+
+        store.close_tab(1, None);
+        assert_eq!(store.tabs.len(), 1);
+        assert_eq!(store.active_tab, 0);
     }
 }
