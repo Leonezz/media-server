@@ -13,6 +13,7 @@ crate-type = ["lib"]
 quinn-proto = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+webpki-roots = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }

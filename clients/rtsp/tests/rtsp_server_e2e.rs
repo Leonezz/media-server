@@ -1012,10 +1012,13 @@ async fn test_rtsps_tls13_push_and_pull_e2e() {
     let pub_url = rtsps_url.clone();
     let pub_tap_clone = pub_tap.clone();
     let pub_task = tokio::spawn(async move {
-        RtspClient::default()
-            .with_tap(pub_tap_clone)
-            .push(&pub_url, &mut pub_rx, Some(&mut pub_ctrl_rx))
-            .await
+        RtspClient::new(RtspClientConfig {
+            tls: client_utils::tls::ClientTlsConfig::insecure(),
+            ..Default::default()
+        })
+        .with_tap(pub_tap_clone)
+        .push(&pub_url, &mut pub_rx, Some(&mut pub_ctrl_rx))
+        .await
     });
 
     let mut seq = build_codec_opus_sequence(VideoCodecCommon::AV1);
@@ -1029,9 +1032,12 @@ async fn test_rtsps_tls13_push_and_pull_e2e() {
     let (play_ctrl_tx, mut play_ctrl_rx) = mpsc::channel(4);
     let play_url = rtsps_url.clone();
     let play_task = tokio::spawn(async move {
-        RtspClient::default()
-            .pull(&play_url, &mut play_sink, Some(&mut play_ctrl_rx))
-            .await
+        RtspClient::new(RtspClientConfig {
+            tls: client_utils::tls::ClientTlsConfig::insecure(),
+            ..Default::default()
+        })
+        .pull(&play_url, &mut play_sink, Some(&mut play_ctrl_rx))
+        .await
     });
 
     tokio::time::sleep(Duration::from_millis(60)).await;

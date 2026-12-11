@@ -2,7 +2,10 @@
 //! W3C WebTransport `serverCertificateHashes` SHA-256 leaf fingerprint pinning, and
 //! development skip-verification mode.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use quinn_proto::{ClientConfig as QuinnClientConfig, TransportConfig, VarInt};
 use rustls::{
@@ -161,6 +164,18 @@ fn normalize_hex_digest(input: &str) -> String {
         .filter(char::is_ascii_hexdigit)
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+/// Shared default Mozilla WebPKI root CA store for standard QUIC/WebTransport verification.
+pub fn default_root_cert_store() -> Arc<RootCertStore> {
+    static STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(roots)
+        })
+        .clone()
 }
 
 /// Build a `quinn_proto::ClientConfig` tuned for low-latency live MOQT Subgroup & Datagram transport.

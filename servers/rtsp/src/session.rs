@@ -409,6 +409,23 @@ where
     }
 
     async fn handle_setup(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
+        let is_record = request.headers().transport().is_some_and(|t| {
+            matches!(
+                t.mode.first(),
+                Some(rtsp_formats::header::transport::TransportMode::Record)
+            )
+        });
+        let auth_action = if is_record {
+            AuthAction::Publish
+        } else {
+            AuthAction::Play
+        };
+        let parsed_props: Option<StreamProperties> = request.uri().try_into().ok();
+        let stream_props = self.engine.stream_properties().or(parsed_props.as_ref());
+        if let Some(resp) = self.check_auth(request, auth_action, stream_props).await? {
+            return Ok(resp);
+        }
+
         let plan = match self.engine.prepare_setup(request) {
             Ok(p) => p,
             Err(resp) => return Ok(resp),
@@ -1101,5 +1118,40 @@ a=control:streamid=0\r\n";
             stream_report.snapshot["topology"]["publisher"]["session_id"],
             "rtsp-pub-1"
         );
+    }
+
+    #[tokio::test]
+    async fn rtsp_setup_requires_auth_without_prior_describe_or_announce() {
+        let stream_center_tx = spawn_stream_center();
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut session = RtspSession::new(
+            stream_center_tx,
+            server_io,
+            "127.0.0.1:50001".parse().unwrap(),
+        )
+        .with_auth(server_utils::auth::BearerTokenAuthMiddleware::shared([
+            "rtsp-secret".to_owned(),
+        ]))
+        .with_middleware(Box::new(ResponseHeaderAppender));
+
+        tokio::spawn(async move {
+            let _ = session.run().await;
+        });
+
+        let mut client = Framed::new(client_io, RtspMessageFramed);
+        let setup_no_auth = RtspRequest::builder()
+            .method(RtspMethod::Setup)
+            .uri(
+                "rtsp://127.0.0.1/live/direct_setup/trackID=0"
+                    .parse()
+                    .unwrap(),
+            )
+            .version(RtspVersion::V1)
+            .header(RtspHeader::CSeq, "1")
+            .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=0-1")
+            .build()
+            .unwrap();
+        let res = send_and_recv_response(&mut client, setup_no_auth).await;
+        assert_eq!(res.status(), RtspStatus::Unauthorized);
     }
 }

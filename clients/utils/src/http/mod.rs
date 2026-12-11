@@ -650,7 +650,7 @@ mod tests {
     }
 
     #[allow(deprecated)]
-    async fn run_tls_backend_suite<B: HttpClientBackend>() {
+    fn build_ephemeral_localhost_tls_config() -> Arc<rustls::ServerConfig> {
         use p256::{
             ecdsa::{Signature, SigningKey as P256SigningKey, signature::Signer as _},
             pkcs8::EncodePrivateKey as _,
@@ -661,7 +661,7 @@ mod tests {
             SigningKey as RcgenSigningKey,
         };
         use rustls::{
-            ServerConfig, ServerConnection,
+            ServerConfig,
             pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         };
 
@@ -701,14 +701,20 @@ mod tests {
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec()));
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let server_cfg = Arc::new(
+        Arc::new(
             ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert_der], key_der)
                 .unwrap(),
-        );
+        )
+    }
+
+    async fn run_tls_backend_suite<B: HttpClientBackend>() {
+        use rustls::ServerConnection;
+
+        let server_cfg = build_ephemeral_localhost_tls_config();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -759,7 +765,10 @@ mod tests {
             }
         });
 
-        let client = HttpClient::<B>::default();
+        let client = HttpClient::<B>::new(HttpClientConfig {
+            tls: ClientTlsConfig::insecure(),
+            ..Default::default()
+        });
         let tap = Arc::new(Mutex::new(MemoryTap::new()));
         let url = Url::parse(&format!("https://localhost:{port}/webrtc/v1/whip")).unwrap();
         let (_u, head, mut conn) = client
@@ -787,6 +796,76 @@ mod tests {
                 ..
             }) if !peer_certs_der.is_empty()
         )));
+    }
+
+    #[tokio::test]
+    async fn test_native_https_default_rejects_self_signed_cert() {
+        run_https_self_signed_rejection_suite::<native::NativeHttp1Backend>().await;
+    }
+
+    #[cfg(feature = "hyper-client")]
+    #[tokio::test]
+    async fn test_hyper_https_default_rejects_self_signed_cert() {
+        run_https_self_signed_rejection_suite::<hyper_backend::HyperHttpBackend>().await;
+    }
+
+    async fn run_https_self_signed_rejection_suite<B: HttpClientBackend>() {
+        use tokio::io::AsyncReadExt;
+
+        let server_cfg = build_ephemeral_localhost_tls_config();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut srv = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut rx_buf = [0u8; 4096];
+            loop {
+                while srv.wants_write() {
+                    let mut out = Vec::new();
+                    if srv.write_tls(&mut out).is_err() || tcp.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+                let Ok(n) = tcp.read(&mut rx_buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let mut slice = &rx_buf[..n];
+                while !slice.is_empty() {
+                    match srv.read_tls(&mut slice) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    if srv.process_new_packets().is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let client = HttpClient::<B>::default();
+        let url = Url::parse(&format!("https://localhost:{port}/webrtc/v1/whip")).unwrap();
+        let Err(err) = client
+            .execute_with_tap(
+                &url,
+                HttpMethod::Get,
+                Vec::new(),
+                Bytes::new(),
+                Arc::new(Mutex::new(MemoryTap::new())),
+            )
+            .await
+        else {
+            panic!("expected TLS verification failure for self-signed cert with default config");
+        };
+        assert!(
+            matches!(err, ClientUtilsError::Tls(_)),
+            "expected TLS verification error for self-signed cert with default config, got: {err:?}"
+        );
+
+        server.abort();
     }
 
     #[tokio::test]

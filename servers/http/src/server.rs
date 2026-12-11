@@ -1,7 +1,18 @@
-use axum::routing::{delete, get, options, post};
+use std::collections::HashMap;
+
+use axum::{
+    extract::{Query, Request, State},
+    http::{Method, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::{delete, get, options, post},
+};
 use observability::ObservabilityHub;
 use server_utils::{
-    auth::{SharedAuthMiddleware, noop_auth_middleware},
+    auth::{
+        AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest, SharedAuthMiddleware,
+        noop_auth_middleware,
+    },
     contracts::webrtc::IceServerConfig,
     service_bus::ServiceBus,
 };
@@ -10,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{DynamicCertHashesGetter, HttpServerConfig, ServerProtocolsInfo},
-    errors::HttpServerResult,
+    errors::{HttpServerError, HttpServerResult},
     routes,
 };
 
@@ -77,7 +88,7 @@ impl HttpServer {
     }
 
     pub fn build_router(context: HttpServerContext) -> axum::Router {
-        axum::Router::new()
+        let rest_router = axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
             .route(
                 "/metrics",
@@ -134,6 +145,13 @@ impl HttpServer {
                 get(routes::observability::stream_events)
                     .options(routes::observability::cors_preflight),
             )
+            .layer(axum::middleware::from_fn_with_state(
+                context.clone(),
+                rest_api_auth_middleware,
+            ));
+
+        axum::Router::new()
+            .merge(rest_router)
             .route(
                 "/live_stream/v1/{app}/{stream}",
                 get(routes::httpflv::serve),
@@ -251,4 +269,119 @@ async fn trace_signaling_http_requests(
     let resp = next.run(req).instrument(span.clone()).await;
     span.record("http.status_code", resp.status().as_u16() as i64);
     resp
+}
+
+async fn rest_api_auth_middleware(
+    State(ctx): State<HttpServerContext>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let query_params = Query::<HashMap<String, String>>::try_from_uri(req.uri())
+        .map(|q| q.0)
+        .unwrap_or_default();
+    let credential = AuthCredential::from_header_or_query(auth_header, &query_params);
+    let auth_req = AuthRequest::new(AuthProtocol::HttpRest, AuthAction::Inspect)
+        .with_resource_id(req.uri().path().to_owned())
+        .with_credential(credential)
+        .with_query_params(query_params);
+
+    match ctx.auth.authenticate(&auth_req).await {
+        AuthDecision::Allow => next.run(req).await,
+        AuthDecision::Unauthorized { reason, challenge } => {
+            HttpServerError::Unauthorized { reason, challenge }.into_response()
+        }
+        AuthDecision::Forbidden { reason } => HttpServerError::Forbidden(reason).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use server_utils::auth::BearerTokenAuthMiddleware;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    async fn send_http_request(addr: std::net::SocketAddr, raw_req: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn rest_api_auth_middleware_protects_rest_metrics_and_pprof() {
+        let (sc_tx, _sc_rx) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = HttpServer::new(
+            HttpServerConfig {
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: addr.port(),
+                workers: 1,
+            },
+            sc_tx,
+            ServiceBus::new(),
+        )
+        .with_auth(BearerTokenAuthMiddleware::shared(["top-secret".to_owned()]));
+
+        let task = tokio::spawn(async move {
+            let _ = srv.serve_with_listener(listener).await;
+        });
+
+        for path in [
+            "/metrics",
+            "/rest/v1/overview",
+            "/rest/v1/streams",
+            "/debug/pprof/profile?seconds=1&hz=10",
+            "/rest/v1/hello",
+        ] {
+            let unauth_resp = send_http_request(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                unauth_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+                "expected 401 for unauthenticated {path}, got: {unauth_resp}"
+            );
+        }
+
+        // CORS preflight OPTIONS must remain allowed without credentials.
+        let options_resp = send_http_request(
+            addr,
+            "OPTIONS /rest/v1/overview HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            options_resp.starts_with("HTTP/1.1 200") || options_resp.starts_with("HTTP/1.1 204"),
+            "expected OPTIONS preflight success, got: {options_resp}"
+        );
+
+        // Authorized via Bearer header and via ?token= query param.
+        for req in [
+            "GET /rest/v1/overview HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer top-secret\r\nConnection: close\r\n\r\n",
+            "GET /metrics?token=top-secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        ] {
+            let ok_resp = send_http_request(addr, req).await;
+            assert!(
+                ok_resp.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 OK for authorized request, got: {ok_resp}"
+            );
+        }
+
+        task.abort();
+    }
 }
