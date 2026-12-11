@@ -23,7 +23,7 @@ impl MediaFrameTimestamp {
     }
 
     pub fn with_timestamp_ms(ts: u64) -> Self {
-        let ts = ts.checked_mul(1_000_000).unwrap();
+        let ts = ts.saturating_mul(1_000_000);
         Self::with_timestamp_nano(ts)
     }
 
@@ -33,7 +33,7 @@ impl MediaFrameTimestamp {
     }
 
     pub fn set_pts_ms(&mut self, pts_ms: u64) -> &mut Self {
-        let ts = pts_ms.checked_mul(1_000_000).unwrap();
+        let ts = pts_ms.saturating_mul(1_000_000);
         self.set_pts(ts)
     }
 
@@ -43,20 +43,18 @@ impl MediaFrameTimestamp {
     }
 
     pub fn set_dts_ms(&mut self, dts_ms: u64) -> &mut Self {
-        let ts = dts_ms.checked_mul(1_000_000).unwrap();
+        let ts = dts_ms.saturating_mul(1_000_000);
         self.set_dts(ts)
     }
 
     pub fn apply_offset_nano(&mut self, cts_nano: u64) -> &mut Self {
-        self.presentation_timestamp_nano = self
-            .presentation_timestamp_nano
-            .checked_add(cts_nano)
-            .unwrap();
+        self.presentation_timestamp_nano =
+            self.presentation_timestamp_nano.saturating_add(cts_nano);
         self
     }
 
     pub fn apply_offset_ms(&mut self, cts_ms: u64) -> &mut Self {
-        let ts = cts_ms.checked_mul(1_000_000).unwrap();
+        let ts = cts_ms.saturating_mul(1_000_000);
         self.apply_offset_nano(ts)
     }
 
@@ -65,7 +63,7 @@ impl MediaFrameTimestamp {
     }
 
     pub fn pts_ms(&self) -> u64 {
-        self.pts().checked_div(1_000_000).unwrap()
+        self.pts() / 1_000_000
     }
 
     pub fn dts(&self) -> u64 {
@@ -73,7 +71,7 @@ impl MediaFrameTimestamp {
     }
 
     pub fn dts_ms(&self) -> u64 {
-        self.dts().checked_div(1_000_000).unwrap()
+        self.dts() / 1_000_000
     }
 
     pub fn to_debug_str(&self) -> String {
@@ -96,4 +94,25 @@ pub enum FrameType {
     CodedFrames,
     KeyFrame,
     SequenceEnd,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MediaFrameTimestamp;
+
+    #[test]
+    fn extreme_timestamps_saturate_without_panic() {
+        let mut ts = MediaFrameTimestamp::with_timestamp_ms(u64::MAX);
+        assert_eq!(ts.pts(), u64::MAX);
+        assert_eq!(ts.dts(), u64::MAX);
+        assert_eq!(ts.pts_ms(), u64::MAX / 1_000_000);
+        assert_eq!(ts.dts_ms(), u64::MAX / 1_000_000);
+
+        ts.set_pts_ms(u64::MAX);
+        ts.set_dts_ms(u64::MAX);
+        ts.apply_offset_nano(u64::MAX);
+        ts.apply_offset_ms(u64::MAX);
+        assert_eq!(ts.pts(), u64::MAX);
+        assert_eq!(ts.dts(), u64::MAX);
+    }
 }

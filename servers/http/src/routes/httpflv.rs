@@ -15,11 +15,77 @@ use crate::{
     },
 };
 
+fn deserialize_flexible_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct FlexibleOptBoolVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for FlexibleOptBoolVisitor {
+        type Value = Option<bool>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a boolean or 0/1 query flag")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            match v {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(E::custom(format!("invalid boolean integer flag: {v}"))),
+            }
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Ok(Some(true)),
+                "false" | "0" => Ok(Some(false)),
+                _ => Err(E::custom(format!(
+                    "provided string was not `true`, `false`, `1`, or `0`: {v}"
+                ))),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(FlexibleOptBoolVisitor)
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct HttpFlvPullRequest {
-    #[serde(alias = "audioOnly", alias = "audio_only", alias = "audio-only")]
+    #[serde(
+        default,
+        alias = "audioOnly",
+        alias = "audio_only",
+        alias = "audio-only",
+        deserialize_with = "deserialize_flexible_opt_bool"
+    )]
     audio_only: Option<bool>,
-    #[serde(alias = "videoOnly", alias = "video_only", alias = "vudio-only")]
+    #[serde(
+        default,
+        alias = "videoOnly",
+        alias = "video_only",
+        alias = "video-only",
+        deserialize_with = "deserialize_flexible_opt_bool"
+    )]
     video_only: Option<bool>,
     #[serde(
         alias = "backtrackGopCnt",
@@ -129,4 +195,30 @@ pub(crate) async fn serve(
         .header(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(axum::body::Body::from_stream(body_stream).into_data_stream())
         .unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HttpFlvPullRequest;
+    use axum::extract::Query;
+
+    #[test]
+    fn httpflv_query_aliases_parse_video_only_and_audio_only() {
+        let uri: axum::http::Uri = "/live_stream/v1/live/test?video-only=1&audio-only=1"
+            .parse()
+            .unwrap();
+        let Query(params) = Query::<HttpFlvPullRequest>::try_from_uri(&uri).unwrap();
+        assert_eq!(params.video_only, Some(true));
+        assert_eq!(params.audio_only, Some(true));
+
+        for qs in ["?videoOnly=true", "?video_only=1", "?video-only=false"] {
+            let uri: axum::http::Uri = format!("/live_stream/v1/live/test{qs}").parse().unwrap();
+            let Query(parsed) = Query::<HttpFlvPullRequest>::try_from_uri(&uri).unwrap();
+            assert_eq!(
+                parsed.video_only,
+                Some(!qs.ends_with("false")),
+                "failed for query {qs}"
+            );
+        }
+    }
 }

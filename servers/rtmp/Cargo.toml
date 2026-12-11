@@ -30,4 +30,3 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
 [dev-dependencies]
-debug-tools = { workspace = true }

@@ -13,7 +13,6 @@ pub struct RtspServer {
     config: RtspServerConfig,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
-    enable_dialog_file_dump: bool,
 }
 
 impl RtspServer {
@@ -26,7 +25,6 @@ impl RtspServer {
             config,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
-            enable_dialog_file_dump: true,
         }
     }
 
@@ -37,11 +35,6 @@ impl RtspServer {
 
     pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
         self.auth = auth;
-        self
-    }
-
-    pub fn with_dialog_file_dump(mut self, enabled: bool) -> Self {
-        self.enable_dialog_file_dump = enabled;
         self
     }
 
@@ -73,17 +66,6 @@ impl RtspServer {
             .with_middleware(Box::new(
                 middleware::response_header_appender::ResponseHeaderAppender {},
             ));
-            if self.enable_dialog_file_dump {
-                session = session.with_middleware(Box::new(
-                    middleware::file_dumpper::DialogFileDumpper::new(
-                        format!(
-                            "./debug/rtsp-{}.log",
-                            chrono::Local::now().format("%Y%m%d-%H%M%S")
-                        )
-                        .as_str(),
-                    ),
-                ));
-            }
             tokio::task::spawn(async move {
                 let reason = match session.run().await {
                     Ok(()) => {

@@ -96,10 +96,23 @@ impl TurnServer {
                         continue;
                     };
 
-                    if let Some(tx) = sessions.get(&remote_addr)
-                        && tx.try_send(msg.clone()).is_ok()
-                    {
-                        continue;
+                    match try_dispatch_existing(&mut sessions, remote_addr, &msg) {
+                        UdpDispatchDecision::Delivered => continue,
+                        UdpDispatchDecision::DroppedFull => {
+                            tracing::warn!(
+                                remote = %remote_addr,
+                                "TURN UDP session ingress queue full; dropping datagram"
+                            );
+                            continue;
+                        }
+                        UdpDispatchDecision::RemovedClosed => {
+                            tracing::debug!(
+                                remote = %remote_addr,
+                                "TURN UDP session channel closed; removing stale entry"
+                            );
+                            continue;
+                        }
+                        UdpDispatchDecision::NeedsNewSession => {}
                     }
 
                     let (in_tx, in_rx) = mpsc::channel(256);
@@ -217,5 +230,76 @@ async fn handle_tcp_session(
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpDispatchDecision {
+    Delivered,
+    DroppedFull,
+    RemovedClosed,
+    NeedsNewSession,
+}
+
+fn try_dispatch_existing(
+    sessions: &mut HashMap<SocketAddr, mpsc::Sender<Message>>,
+    remote_addr: SocketAddr,
+    msg: &Message,
+) -> UdpDispatchDecision {
+    let Some(tx) = sessions.get(&remote_addr) else {
+        return UdpDispatchDecision::NeedsNewSession;
+    };
+    match tx.try_send(msg.clone()) {
+        Ok(()) => UdpDispatchDecision::Delivered,
+        Err(mpsc::error::TrySendError::Full(_)) => UdpDispatchDecision::DroppedFull,
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            sessions.remove(&remote_addr);
+            UdpDispatchDecision::RemovedClosed
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn udp_dispatch_full_retains_live_session_and_closed_removes_stale_entry() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000));
+        let msg = Message::ChannelData(turn_formats::channel_data::ChannelData {
+            channel_number: 0x4000,
+            length: 0,
+            application_data: Vec::new(),
+        });
+
+        // Unknown peer needs a new session
+        let mut sessions = HashMap::new();
+        assert_eq!(
+            try_dispatch_existing(&mut sessions, addr, &msg),
+            UdpDispatchDecision::NeedsNewSession
+        );
+
+        // Full channel must keep the existing session entry intact
+        let (tx, mut rx) = mpsc::channel(1);
+        sessions.insert(addr, tx);
+        assert_eq!(
+            try_dispatch_existing(&mut sessions, addr, &msg),
+            UdpDispatchDecision::Delivered
+        );
+        assert_eq!(
+            try_dispatch_existing(&mut sessions, addr, &msg),
+            UdpDispatchDecision::DroppedFull
+        );
+        assert!(sessions.contains_key(&addr));
+        assert!(rx.try_recv().is_ok());
+
+        // Closed channel removes stale entry and reports teardown without rebuilding immediately
+        drop(rx);
+        assert_eq!(
+            try_dispatch_existing(&mut sessions, addr, &msg),
+            UdpDispatchDecision::RemovedClosed
+        );
+        assert!(!sessions.contains_key(&addr));
     }
 }
