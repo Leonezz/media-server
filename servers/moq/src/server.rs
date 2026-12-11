@@ -12,7 +12,7 @@ use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::events::StreamCenterEvent;
 use tokio::{net::UdpSocket, sync::mpsc, time};
-use tokio_util::bytes::BytesMut;
+use tokio_util::{bytes::BytesMut, sync::CancellationToken};
 
 use crate::{
     cert::{
@@ -42,6 +42,7 @@ pub struct MoqServer {
     stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
+    shutdown: CancellationToken,
 }
 
 impl MoqServer {
@@ -58,6 +59,7 @@ impl MoqServer {
             stream_center_tx,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
+            shutdown: CancellationToken::new(),
         })
     }
 
@@ -91,7 +93,13 @@ impl MoqServer {
         self
     }
 
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
     pub async fn run(mut self) -> MoqServerResult<()> {
+        let shutdown = self.shutdown.clone();
         let sockets = match self.sockets.take() {
             Some(s) => s,
             None => bind_dual_stack_udp(self.config.address, self.config.port)?,
@@ -129,6 +137,10 @@ impl MoqServer {
 
         loop {
             tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("MoqServer shutting down gracefully");
+                    return Ok(());
+                }
                 res4 = recv_udp_opt(sockets.v4.as_deref(), &mut recv_buf_v4) => {
                     if let Ok((n, src_addr)) = res4 {
                         self.handle_incoming_datagram(

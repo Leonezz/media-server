@@ -154,7 +154,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     })
     .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes_handle.current_sha256_hashes()));
     tokio::spawn(async move {
-        let _ = http_srv.serve_with_listener(http_listener).await;
+        let _ = http_srv.with_listener(http_listener).run().await;
     });
 
     // 1. Verify `/rest/v1/server-info` exposes dynamic self-signed ECDSA P-256 SHA-256 cert fingerprint

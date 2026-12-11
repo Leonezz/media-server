@@ -22,6 +22,8 @@ pub enum StreamCenterError {
     InvalidLayer(String),
     #[error("mix queue full: {0} {1}")]
     MixQueueFull(String, usize),
+    #[error("stream center control timeout after {0:?}")]
+    ControlTimeout(std::time::Duration),
 }
 
 pub type StreamCenterResult<T> = Result<T, StreamCenterError>;

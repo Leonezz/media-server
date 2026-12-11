@@ -1,7 +1,10 @@
+use std::time::Duration;
+
 use observability::ObservabilityHub;
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{config::RtmpSessionConfig, obs::RtmpSessionObs};
 
@@ -13,6 +16,8 @@ pub struct RtmpServer {
     stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
+    listener: Option<tokio::net::TcpListener>,
+    shutdown: CancellationToken,
 }
 
 impl RtmpServer {
@@ -25,6 +30,8 @@ impl RtmpServer {
             stream_center_event_sender,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
+            listener: None,
+            shutdown: CancellationToken::new(),
         }
     }
 
@@ -38,19 +45,53 @@ impl RtmpServer {
         self
     }
 
-    pub async fn run(&mut self) -> RtmpServerResult<()> {
-        tracing::info!("rtmp server is running: {:?}", self.config);
-        let listener =
-            tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
-        self.serve_with_listener(listener).await
+    pub fn with_listener(mut self, listener: tokio::net::TcpListener) -> Self {
+        self.listener = Some(listener);
+        self
     }
 
-    pub async fn serve_with_listener(
-        &self,
-        listener: tokio::net::TcpListener,
-    ) -> RtmpServerResult<()> {
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    pub async fn bind(&mut self) -> RtmpServerResult<std::net::SocketAddr> {
+        if let Some(ref listener) = self.listener {
+            return Ok(listener.local_addr()?);
+        }
+        let listener =
+            tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
+        let addr = listener.local_addr()?;
+        self.listener = Some(listener);
+        Ok(addr)
+    }
+
+    pub async fn run(mut self) -> RtmpServerResult<()> {
+        tracing::info!("rtmp server is running: {:?}", self.config);
+        let listener = match self.listener.take() {
+            Some(l) => l,
+            None => tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?,
+        };
+        let shutdown = self.shutdown.clone();
         loop {
-            let (tcp_stream, addr) = listener.accept().await?;
+            let (tcp_stream, addr) = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("rtmp server shutting down gracefully");
+                    return Ok(());
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!("rtmp server accept error: {}; retrying briefly", err);
+                            tokio::select! {
+                                _ = shutdown.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                            }
+                        }
+                    }
+                }
+            };
             let peer_addr = tcp_stream.peer_addr().ok().or(Some(addr));
             tracing::info!(
                 "got new rtmp connection, addr: {}, peer addr: {:?}",

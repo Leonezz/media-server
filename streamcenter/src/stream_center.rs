@@ -1,4 +1,9 @@
-use std::{backtrace::Backtrace, collections::HashMap, sync::Arc, time::SystemTime};
+use std::{
+    backtrace::Backtrace,
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use observability::ObservabilityHub;
@@ -7,6 +12,7 @@ use tokio::sync::{
     mpsc::{self, UnboundedSender},
     oneshot,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -21,9 +27,28 @@ use crate::{
     signal::StreamSignal,
     stream_source::{
         ParsedContext, PlayProtocol, PublishProtocol, StreamIdentifier, StreamSource,
-        SubscribeHandler, SubscriberLayerState,
+        StreamSourceLimits, SubscribeHandler, SubscriberLayerState,
     },
 };
+
+pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct StreamCenterConfig {
+    pub subscriber_channel_capacity: usize,
+    pub control_timeout: Duration,
+    pub source_limits: StreamSourceLimits,
+}
+
+impl Default for StreamCenterConfig {
+    fn default() -> Self {
+        Self {
+            subscriber_channel_capacity: 4_096,
+            control_timeout: DEFAULT_CONTROL_TIMEOUT,
+            source_limits: StreamSourceLimits::default(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct StreamSourceDynamicInfo {
@@ -52,10 +77,12 @@ struct StreamSourceHandles {
 
 #[derive(Debug)]
 pub struct StreamCenter {
+    config: StreamCenterConfig,
     streams: HashMap<StreamIdentifier, StreamSourceHandles>,
     event_receiver: mpsc::UnboundedReceiver<StreamCenterEvent>,
     event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     obs_hub: ObservabilityHub,
+    shutdown: CancellationToken,
 }
 
 impl StreamCenter {
@@ -64,13 +91,24 @@ impl StreamCenter {
     }
 
     pub fn with_observability(obs_hub: ObservabilityHub) -> Self {
+        Self::with_config(StreamCenterConfig::default(), obs_hub)
+    }
+
+    pub fn with_config(config: StreamCenterConfig, obs_hub: ObservabilityHub) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
+            config,
             streams: HashMap::new(),
             event_receiver: rx,
             event_sender: tx,
             obs_hub,
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     pub fn get_event_sender(&self) -> mpsc::UnboundedSender<StreamCenterEvent> {
@@ -80,15 +118,27 @@ impl StreamCenter {
     pub async fn run(&mut self) -> StreamCenterResult<()> {
         tracing::info!("stream center is running");
         loop {
-            match self.event_receiver.recv().await {
-                None => {}
-                Some(event) => {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => {
+                    tracing::info!("stream center received shutdown signal");
+                    break;
+                }
+                maybe_event = self.event_receiver.recv() => {
+                    let Some(event) = maybe_event else {
+                        tracing::info!("stream center event channel closed; stopping");
+                        break;
+                    };
                     if let Err(err) = self.process_event(event).await {
                         tracing::error!("process stream center event failed, {:?}", err);
                     }
                 }
             }
         }
+        for (_id, handles) in self.streams.drain() {
+            let _ = handles.signal_sender.try_send(StreamSignal::Stop);
+            handles.obs.close("shutdown");
+        }
+        Ok(())
     }
 
     async fn process_event(&mut self, event: StreamCenterEvent) -> StreamCenterResult<()> {
@@ -280,7 +330,7 @@ impl StreamCenter {
         let (center_obs, source_obs) =
             StreamCenterObs::register(&self.obs_hub, &stream_id, &protocol, &endpoint);
 
-        let mut source = StreamSource::new(
+        let mut source = StreamSource::new_with_limits(
             &stream_id.stream_name,
             &stream_id.app,
             frame_receiver,
@@ -289,6 +339,7 @@ impl StreamCenter {
             publisher_control_sender,
             Arc::clone(&data_distributer),
             Arc::clone(&stream_source_dynamic_info),
+            self.config.source_limits.clone(),
             source_obs,
         )
         .with_simulcast_rids(track_ids.simulcast_rids.clone());
@@ -405,7 +456,7 @@ impl StreamCenter {
                 });
         }
 
-        let (tx, rx) = mpsc::channel(100_000);
+        let (tx, rx) = mpsc::channel(self.config.subscriber_channel_capacity.max(1));
         let uuid = Uuid::now_v7();
         let source_has_video;
         let source_has_audio;
@@ -611,20 +662,18 @@ impl StreamCenter {
                 }
             })?;
 
-        match rx.await {
-            Err(_err) => {
+        match await_control_reply(rx, DEFAULT_CONTROL_TIMEOUT).await {
+            Err(err @ StreamCenterError::ChannelSendFailed { .. }) => {
                 let _ = span.enter();
                 tracing::error!("channel closed while trying to receive publish result");
-                Err(StreamCenterError::ChannelSendFailed {
-                    backtrace: Backtrace::capture(),
-                })
+                Err(err)
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 let _ = span.enter();
                 tracing::error!("publish to stream center failed: {}", err);
                 Err(err)
             }
-            Ok(Ok(sender)) => {
+            Ok(sender) => {
                 let _ = span.enter();
                 tracing::info!("publish to stream center success");
                 Ok(sender)
@@ -656,20 +705,18 @@ impl StreamCenter {
                 }
             })?;
 
-        match rx.await {
-            Err(_err) => {
+        match await_control_reply(rx, DEFAULT_CONTROL_TIMEOUT).await {
+            Err(err @ StreamCenterError::ChannelSendFailed { .. }) => {
                 let _ = span.enter();
                 tracing::error!("channel closed while trying to received unpublish result");
-                Err(StreamCenterError::ChannelSendFailed {
-                    backtrace: Backtrace::capture(),
-                })
+                Err(err)
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 let _ = span.enter();
                 tracing::error!("stream unpublish from stream center failed: {}", err);
                 Err(err)
             }
-            Ok(Ok(())) => {
+            Ok(()) => {
                 let _ = span.enter();
                 tracing::info!("unpublish from stream center success");
                 Ok(())
@@ -722,20 +769,18 @@ impl StreamCenter {
                     backtrace: Backtrace::capture(),
                 }
             })?;
-        match rx.await {
-            Err(_err) => {
+        match await_control_reply(rx, DEFAULT_CONTROL_TIMEOUT).await {
+            Err(err @ StreamCenterError::ChannelSendFailed { .. }) => {
                 let _ = span.enter();
                 tracing::error!("channel closed while trying receive subscribe event");
-                Err(StreamCenterError::ChannelSendFailed {
-                    backtrace: Backtrace::capture(),
-                })
+                Err(err)
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 let _ = span.enter();
                 tracing::error!("subscribe from stream center failed: {}", err);
                 Err(err)
             }
-            Ok(Ok(response)) => {
+            Ok(response) => {
                 let _ = span.enter();
                 tracing::info!(
                     "subscribe from stream center succeed, reponse: {:?}",
@@ -772,20 +817,18 @@ impl StreamCenter {
                     backtrace: Backtrace::capture(),
                 }
             })?;
-        match rx.await {
-            Err(_err) => {
+        match await_control_reply(rx, DEFAULT_CONTROL_TIMEOUT).await {
+            Err(err @ StreamCenterError::ChannelSendFailed { .. }) => {
                 let _ = span.enter();
                 tracing::error!("channel closed while trying to receive unsubscribe result");
-                Err(StreamCenterError::ChannelSendFailed {
-                    backtrace: Backtrace::capture(),
-                })
+                Err(err)
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 let _ = span.enter();
                 tracing::error!("unsubscribe from stream center failed: {}", err);
                 Err(err)
             }
-            Ok(Ok(())) => {
+            Ok(()) => {
                 let _ = span.enter();
                 tracing::info!("unsubscribe from stream center success");
                 Ok(())
@@ -796,6 +839,19 @@ impl StreamCenter {
     pub async fn describe(
         stream_center_event_sender: &UnboundedSender<StreamCenterEvent>,
         stream_id: &StreamIdentifier,
+    ) -> StreamCenterResult<StreamDescription> {
+        Self::describe_with_timeout(
+            stream_center_event_sender,
+            stream_id,
+            DEFAULT_CONTROL_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn describe_with_timeout(
+        stream_center_event_sender: &UnboundedSender<StreamCenterEvent>,
+        stream_id: &StreamIdentifier,
+        timeout: Duration,
     ) -> StreamCenterResult<StreamDescription> {
         let (tx, rx) = oneshot::channel();
         let span = tracing::trace_span!(
@@ -816,25 +872,36 @@ impl StreamCenter {
                     backtrace: Backtrace::capture(),
                 }
             })?;
-        match rx.await {
-            Err(_err) => {
+        match await_control_reply(rx, timeout).await {
+            Err(err @ StreamCenterError::ChannelSendFailed { .. }) => {
                 let _ = span.enter();
                 tracing::error!("channel closed while trying to receive describe result");
-                Err(StreamCenterError::ChannelSendFailed {
-                    backtrace: Backtrace::capture(),
-                })
+                Err(err)
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 let _ = span.enter();
                 tracing::error!("describe from stream center failed: {}", err);
                 Err(err)
             }
-            Ok(Ok(res)) => {
+            Ok(res) => {
                 let _ = span.enter();
                 tracing::info!("describe from stream center success: {:?}", res);
                 Ok(res)
             }
         }
+    }
+}
+
+async fn await_control_reply<T>(
+    rx: oneshot::Receiver<StreamCenterResult<T>>,
+    timeout: Duration,
+) -> StreamCenterResult<T> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(StreamCenterError::ChannelSendFailed {
+            backtrace: Backtrace::capture(),
+        }),
+        Err(_) => Err(StreamCenterError::ControlTimeout(timeout)),
     }
 }
 
@@ -1236,5 +1303,117 @@ mod tests {
         assert_eq!(after_switch.switch_count, 1);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_run_stops_cleanly_on_shutdown_or_sender_drop_and_times_out() {
+        let shutdown = CancellationToken::new();
+        let mut center = StreamCenter::new().with_shutdown(shutdown.clone());
+        let handle = tokio::spawn(async move { center.run().await });
+        shutdown.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("run must return promptly on cancellation")
+            .unwrap();
+        assert!(res.is_ok());
+
+        // When external event senders are gone / receiver closes, run() breaks instead of busy-looping.
+        let mut center_drop = StreamCenter::new();
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+        center_drop.event_receiver = closed_rx;
+        drop(closed_tx);
+        let drop_handle = tokio::spawn(async move { center_drop.run().await });
+        let drop_res = tokio::time::timeout(Duration::from_secs(1), drop_handle)
+            .await
+            .expect("run() must break when event receiver closes")
+            .unwrap();
+        assert!(drop_res.is_ok());
+
+        // Stalled StreamCenter event receiver triggers ControlTimeout.
+        let (stalled_tx, _stalled_rx) = mpsc::unbounded_channel();
+        let err = StreamCenter::describe_with_timeout(
+            &stalled_tx,
+            &StreamIdentifier {
+                app: "live".to_owned(),
+                stream_name: "stalled".to_owned(),
+            },
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StreamCenterError::ControlTimeout(_)));
+    }
+
+    #[tokio::test]
+    async fn test_slow_subscriber_is_kicked_with_configured_capacity_while_healthy_continues() {
+        use codec_common::audio::{
+            AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        };
+        use tokio_util::bytes::Bytes;
+
+        let mut cfg = StreamCenterConfig {
+            subscriber_channel_capacity: 2,
+            ..Default::default()
+        };
+        cfg.source_limits.mix_queue_max_audio_only = 1;
+        let (hub, _layer) = ObservabilityHub::with_defaults();
+        let shutdown = CancellationToken::new();
+        let mut center =
+            StreamCenter::with_config(cfg, hub.clone()).with_shutdown(shutdown.clone());
+        let tx = center.get_event_sender();
+        let handle = tokio::spawn(async move { center.run().await });
+
+        let stream_id = StreamIdentifier {
+            app: "live".to_owned(),
+            stream_name: "slow_sub".to_owned(),
+        };
+        let pub_res =
+            StreamCenter::publish(&tx, PublishProtocol::RTMP, &stream_id, &HashMap::new())
+                .await
+                .unwrap();
+        let mut healthy_sub =
+            StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &stream_id, &HashMap::new())
+                .await
+                .unwrap();
+        let slow_sub =
+            StreamCenter::subscribe(&tx, PlayProtocol::RTMP, &stream_id, &HashMap::new())
+                .await
+                .unwrap();
+
+        let make_audio = |ts_ms: u64| MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                codec_common::FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ts_ms * 1_000_000,
+            ),
+            payload: Bytes::from_static(&[0x01, 0x02]),
+        };
+
+        for ts in 0..8u64 {
+            pub_res
+                .frame_sender
+                .send(make_audio(ts * 20))
+                .await
+                .unwrap();
+            while healthy_sub.media_receiver.try_recv().is_ok() {}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let desc = StreamCenter::describe(&tx, &stream_id).await.unwrap();
+        assert!(
+            desc.subscribers.contains_key(&healthy_sub.subscribe_id),
+            "healthy subscriber must remain subscribed"
+        );
+        assert!(
+            !desc.subscribers.contains_key(&slow_sub.subscribe_id),
+            "slow subscriber should be kicked once capacity=2 overflows"
+        );
+
+        shutdown.cancel();
+        let _ = handle.await;
     }
 }

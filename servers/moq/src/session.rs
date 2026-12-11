@@ -98,6 +98,9 @@ struct IngestStreamBinding {
     track_stats: HashMap<String, IngestTrackStats>,
 }
 
+const STREAM_CENTER_OP_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_CENTER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct MoqSessionTask {
     session_id: String,
     handle: ConnectionHandle,
@@ -506,8 +509,9 @@ impl MoqSessionTask {
         let PublishResponse {
             frame_sender,
             control_receiver,
-        } = res_rx
+        } = time::timeout(STREAM_CENTER_OP_TIMEOUT, res_rx)
             .await
+            .map_err(|_| "StreamCenter publish timed out".to_owned())?
             .map_err(|_| "StreamCenter publish canceled".to_owned())?
             .map_err(|e| e.to_string())?;
 
@@ -878,7 +882,7 @@ impl MoqSessionTask {
                 result_sender: desc_tx,
             })
             .is_ok()
-            && let Ok(Ok(desc)) = desc_rx.await
+            && let Ok(Ok(Ok(desc))) = time::timeout(STREAM_CENTER_OP_TIMEOUT, desc_rx).await
         {
             if let Some(vcfg) = desc.video_config {
                 let _ = packager.push_frame(&MediaFrame::VideoConfig {
@@ -919,8 +923,9 @@ impl MoqSessionTask {
             mut media_receiver,
             control_sender,
             ..
-        } = sub_rx
+        } = time::timeout(STREAM_CENTER_OP_TIMEOUT, sub_rx)
             .await
+            .map_err(|_| "StreamCenter subscribe timed out".to_owned())?
             .map_err(|_| "StreamCenter subscribe canceled".to_owned())?
             .map_err(|e| e.to_string())?;
 
@@ -1178,7 +1183,7 @@ impl MoqSessionTask {
                 uuid: eg.subscribe_id,
                 result_sender: tx,
             });
-            let _ = rx.await;
+            let _ = time::timeout(STREAM_CENTER_CLEANUP_TIMEOUT, rx).await;
         }
         if let Some(ing) = self.ingest.take() {
             let (tx, rx) = oneshot::channel();
@@ -1186,7 +1191,7 @@ impl MoqSessionTask {
                 stream_id: ing.stream_id,
                 result_sender: tx,
             });
-            let _ = rx.await;
+            let _ = time::timeout(STREAM_CENTER_CLEANUP_TIMEOUT, rx).await;
         }
         if let Some(obs) = self.obs.take() {
             obs.close(reason);

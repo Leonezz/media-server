@@ -151,7 +151,7 @@ impl TestWebRtcEnv {
             http_server = http_server.with_auth(auth_mw);
         }
         tokio::spawn(async move {
-            let _ = http_server.serve_with_listener(listener).await;
+            let _ = http_server.with_listener(listener).run().await;
         });
 
         // Give WebRtcServer a moment to register ServiceBus receivers

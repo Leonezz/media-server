@@ -102,7 +102,7 @@ impl TestRtspEnv {
             srv = srv.with_auth(auth_mw);
         }
         tokio::spawn(async move {
-            let _ = srv.serve_with_listener(listener).await;
+            let _ = srv.with_listener(listener).run().await;
         });
 
         Self { addr }

@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use observability::ObservabilityHub;
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::RtspServerConfig, errors::RtspServerResult, middleware, obs::RtspSessionObs,
@@ -13,6 +16,8 @@ pub struct RtspServer {
     config: RtspServerConfig,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
+    listener: Option<tokio::net::TcpListener>,
+    shutdown: CancellationToken,
 }
 
 impl RtspServer {
@@ -25,6 +30,8 @@ impl RtspServer {
             config,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
+            listener: None,
+            shutdown: CancellationToken::new(),
         }
     }
 
@@ -38,19 +45,53 @@ impl RtspServer {
         self
     }
 
-    pub async fn run(&self) -> RtspServerResult<()> {
-        tracing::info!("rtsp server is starting with config: {:?}", self.config);
-        let listener =
-            tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
-        self.serve_with_listener(listener).await
+    pub fn with_listener(mut self, listener: tokio::net::TcpListener) -> Self {
+        self.listener = Some(listener);
+        self
     }
 
-    pub async fn serve_with_listener(
-        &self,
-        listener: tokio::net::TcpListener,
-    ) -> RtspServerResult<()> {
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    pub async fn bind(&mut self) -> RtspServerResult<std::net::SocketAddr> {
+        if let Some(ref listener) = self.listener {
+            return Ok(listener.local_addr()?);
+        }
+        let listener =
+            tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
+        let addr = listener.local_addr()?;
+        self.listener = Some(listener);
+        Ok(addr)
+    }
+
+    pub async fn run(mut self) -> RtspServerResult<()> {
+        tracing::info!("rtsp server is starting with config: {:?}", self.config);
+        let listener = match self.listener.take() {
+            Some(l) => l,
+            None => tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?,
+        };
+        let shutdown = self.shutdown.clone();
         loop {
-            let (tcp_stream, addr) = listener.accept().await?;
+            let (tcp_stream, addr) = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("rtsp server shutting down gracefully");
+                    return Ok(());
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!("rtsp server accept error: {}; retrying briefly", err);
+                            tokio::select! {
+                                _ = shutdown.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                            }
+                        }
+                    }
+                }
+            };
             let _ = tcp_stream.set_nodelay(true);
             tracing::info!("got new rtsp connection, peer addr: {}", addr);
 
