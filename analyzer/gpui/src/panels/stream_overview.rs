@@ -1,12 +1,13 @@
 use analyzer_app::AppCommand;
 use analyzer_core::{EntityAnchor, TrackKind};
 use gpui::{
-    Context, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    Context, IntoElement, ParentElement, Render, Styled, Subscription, Window, assets::IconName,
+    div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Sizable as _,
+    Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    separator::Separator,
 };
 
 use crate::{components::StatusBadge, stores::AppServices, theme::colors};
@@ -83,10 +84,16 @@ impl Render for StreamOverviewBar {
                     .items_center()
                     .gap_2()
                     .child(StatusBadge::new(overview_txt))
+                    .when(has_container_hdr || !track_specs.is_empty(), |el| {
+                        el.child(Separator::vertical().h(px(14.)))
+                    })
                     .when(has_container_hdr, |el| {
                         let is_sel = active_anchor == EntityAnchor::ContainerHeader;
                         let btn = Button::new("overview-hdr-btn")
-                            .label("Container Header ↗")
+                            .icon(IconName::FileCode)
+                            .label("Header")
+                            .selected(is_sel)
+                            .tooltip("Inspect container header")
                             .xsmall()
                             .on_click(move |_ev, window, cx| {
                                 svc_hdr.dispatch(
@@ -101,24 +108,22 @@ impl Render for StreamOverviewBar {
                         let anchor = EntityAnchor::TrackConfig(tid);
                         let is_sel = active_anchor == anchor;
                         let svc_t = self.services.clone();
-                        let suffix = if matches!(kind, TrackKind::Video | TrackKind::Audio) {
-                            format!("{label} ↗")
-                        } else {
-                            label
+                        let icon = match kind {
+                            TrackKind::Video => IconName::Video,
+                            TrackKind::Audio => IconName::AudioLines,
+                            TrackKind::Script | TrackKind::Signaling => IconName::Layers,
                         };
                         let btn = Button::new(("overview-track", tid.0 as usize))
-                            .label(suffix)
+                            .icon(icon)
+                            .label(label)
+                            .selected(is_sel)
+                            .tooltip("Inspect track decoder config")
                             .xsmall()
                             .on_click(move |_ev, window, cx| {
                                 svc_t.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
                             });
                         if is_sel { btn.primary() } else { btn.ghost() }
                     })),
-            )
-            .child(
-                div()
-                    .text_color(colors::text_muted())
-                    .child("Click Container or Track chips to inspect decoder/header config"),
             )
     }
 }

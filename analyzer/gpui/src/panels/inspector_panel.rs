@@ -11,13 +11,15 @@ use analyzer_core::{
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
+    UniformListScrollHandle, Window, assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Selectable as _, Sizable as _,
+    breadcrumb::{Breadcrumb, BreadcrumbItem},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
     resizable::{h_resizable, resizable_panel},
+    separator::Separator,
     tab::{Tab, TabBar},
 };
 use wire_codec::{BitSpan, FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxTree};
@@ -139,6 +141,40 @@ impl InspectorPanel {
         let stack = &tab.lineage_stack;
         let preferred_lbl = tab.preferred_role.label();
 
+        let active_sib_info = stack
+            .slots
+            .get(stack.active_slot)
+            .filter(|slot| slot.siblings.len() > 1)
+            .map(|slot| (stack.active_slot, slot.active_idx, slot.siblings.len()));
+
+        let breadcrumb =
+            stack
+                .slots
+                .iter()
+                .enumerate()
+                .fold(Breadcrumb::new(), |bc, (slot_idx, slot)| {
+                    let active_slot = slot_idx == stack.active_slot;
+                    let sib_count = slot.siblings.len();
+                    let active_idx = slot.active_idx;
+                    let label = match slot.active_node() {
+                        Some(n) if sib_count > 1 => {
+                            format!("{} ({}/{})", n.label, active_idx + 1, sib_count)
+                        }
+                        Some(n) => format!("[{}] {}", n.badge, n.label),
+                        None => slot.role.label().to_owned(),
+                    };
+                    let svc_sel = self.services.clone();
+                    let mut item = BreadcrumbItem::new(label).on_click(move |_ev, window, cx| {
+                        svc_sel.dispatch(AppCommand::SelectLineageSlot(slot_idx), Some(window), cx);
+                    });
+                    if active_slot {
+                        item = item
+                            .text_color(colors::accent_blue())
+                            .font_weight(gpui::FontWeight::SEMIBOLD);
+                    }
+                    bc.child(item)
+                });
+
         div()
             .w_full()
             .px_2()
@@ -155,105 +191,62 @@ impl InspectorPanel {
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors::text_muted())
-                            .child("Lineage:"),
-                    )
-                    .children(stack.slots.iter().enumerate().map(|(slot_idx, slot)| {
-                        let active_slot = slot_idx == stack.active_slot;
-                        let sib_count = slot.siblings.len();
-                        let active_idx = slot.active_idx;
-                        let active_node = slot.active_node();
-                        let label = match active_node {
-                            Some(n) if sib_count > 1 => {
-                                format!(
-                                    "[{}] {} ({}/{})",
-                                    n.badge,
-                                    n.label,
-                                    active_idx + 1,
-                                    sib_count
-                                )
-                            }
-                            Some(n) => format!("[{}] {}", n.badge, n.label),
-                            None => slot.role.label().to_owned(),
-                        };
-                        let svc_sel = self.services.clone();
+                    .gap_2()
+                    .text_xs()
+                    .child(breadcrumb)
+                    .when_some(active_sib_info, |el, (slot_idx, active_idx, sib_count)| {
                         let svc_prev = self.services.clone();
                         let svc_next = self.services.clone();
-
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .when(slot_idx > 0, |el| {
-                                el.child(
-                                    div().text_xs().text_color(colors::text_muted()).child("▸"),
-                                )
-                            })
-                            .child({
-                                let btn = Button::new(("crumb", slot_idx))
-                                    .label(label)
+                        el.child(Separator::vertical().h(px(14.)))
+                            .child(
+                                ButtonGroup::new("lineage-sib-step")
                                     .xsmall()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_sel.dispatch(
-                                            AppCommand::SelectLineageSlot(slot_idx),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    });
-                                if active_slot {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                }
-                            })
-                            .when(sib_count > 1, |el| {
-                                el.child(
-                                    Button::new(("sib-prev", slot_idx))
-                                        .label("<")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .on_click(move |_ev, window, cx| {
-                                            svc_prev.dispatch(
-                                                AppCommand::StepLineageSibling {
-                                                    slot_idx,
-                                                    delta: -1,
-                                                },
-                                                Some(window),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                                .child(
-                                    Button::new(("sib-next", slot_idx))
-                                        .label(">")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .on_click(move |_ev, window, cx| {
-                                            svc_next.dispatch(
-                                                AppCommand::StepLineageSibling {
-                                                    slot_idx,
-                                                    delta: 1,
-                                                },
-                                                Some(window),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            })
-                    })),
+                                    .ghost()
+                                    .compact()
+                                    .child(
+                                        Button::new("sib-prev")
+                                            .icon(IconName::ChevronLeft)
+                                            .tooltip("Previous sibling")
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_prev.dispatch(
+                                                    AppCommand::StepLineageSibling {
+                                                        slot_idx,
+                                                        delta: -1,
+                                                    },
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("sib-next")
+                                            .icon(IconName::ChevronRight)
+                                            .tooltip("Next sibling")
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_next.dispatch(
+                                                    AppCommand::StepLineageSibling {
+                                                        slot_idx,
+                                                        delta: 1,
+                                                    },
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_color(colors::text_muted())
+                                    .child(format!("{}/{sib_count}", active_idx + 1)),
+                            )
+                    }),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(StatusBadge::new(format!("Depth Pref: {preferred_lbl}")).muted()),
+                    .child(StatusBadge::new(format!("Depth: {preferred_lbl}")).muted()),
             )
     }
 
@@ -697,7 +690,8 @@ impl InspectorPanel {
             None => div().into_any_element(),
         };
 
-        let svc_mode = self.services.clone();
+        let svc_txt = self.services.clone();
+        let svc_hex = self.services.clone();
         let svc_bit = self.services.clone();
 
         div()
@@ -726,7 +720,7 @@ impl InspectorPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .when(view.payload_kind == PayloadKind::EbspNal, |el| {
                                 el.child(StatusBadge::custom(
                                     "EBSP 0x03 Tracked",
@@ -734,57 +728,62 @@ impl InspectorPanel {
                                     colors::ebsp_purple(),
                                 ))
                             })
-                            .when(is_text, |el| {
-                                el.child(
-                                    Button::new("toggle-text-hex")
-                                        .label(if show_text {
-                                            "View: Text -> Hex"
-                                        } else {
-                                            "View: Hex -> Text"
-                                        })
-                                        .xsmall()
-                                        .outline()
-                                        .on_click(move |_ev, window, cx| {
-                                            let next = match data_mode {
-                                                InspectorDataMode::Auto => {
-                                                    InspectorDataMode::ForceHex
-                                                }
-                                                InspectorDataMode::ForceHex
-                                                | InspectorDataMode::BitLens => {
-                                                    InspectorDataMode::Auto
-                                                }
-                                            };
-                                            svc_mode.dispatch(
-                                                AppCommand::SetInspectorDataMode(next),
-                                                Some(window),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            })
-                            .child({
-                                let is_bit_lens = data_mode == InspectorDataMode::BitLens;
-                                let btn = Button::new("toggle-bit-lens")
-                                    .label("Bit Lens")
+                            .child(
+                                ButtonGroup::new("inspector-data-mode")
                                     .xsmall()
-                                    .on_click(move |_ev, window, cx| {
-                                        let next = if is_bit_lens {
-                                            InspectorDataMode::Auto
-                                        } else {
-                                            InspectorDataMode::BitLens
-                                        };
-                                        svc_bit.dispatch(
-                                            AppCommand::SetInspectorDataMode(next),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    });
-                                if is_bit_lens {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                }
-                            }),
+                                    .outline()
+                                    .when(is_text, |grp| {
+                                        grp.child(
+                                            Button::new("mode-text-btn")
+                                                .label("Text")
+                                                .selected(show_text)
+                                                .on_click(move |_ev, window, cx| {
+                                                    svc_txt.dispatch(
+                                                        AppCommand::SetInspectorDataMode(
+                                                            InspectorDataMode::Auto,
+                                                        ),
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("mode-hex-btn")
+                                            .label("Hex")
+                                            .selected(if is_text {
+                                                data_mode == InspectorDataMode::ForceHex
+                                            } else {
+                                                data_mode != InspectorDataMode::BitLens
+                                            })
+                                            .on_click(move |_ev, window, cx| {
+                                                let next = if is_text {
+                                                    InspectorDataMode::ForceHex
+                                                } else {
+                                                    InspectorDataMode::Auto
+                                                };
+                                                svc_hex.dispatch(
+                                                    AppCommand::SetInspectorDataMode(next),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("mode-bit-btn")
+                                            .label("Bit Lens")
+                                            .selected(data_mode == InspectorDataMode::BitLens)
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_bit.dispatch(
+                                                    AppCommand::SetInspectorDataMode(
+                                                        InspectorDataMode::BitLens,
+                                                    ),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            ),
                     ),
             )
             .child(body)

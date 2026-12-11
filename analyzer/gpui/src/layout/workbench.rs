@@ -1,22 +1,25 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{cell::Cell, path::PathBuf, sync::Arc};
 
 use analyzer_app::{AppCommand, WorkspaceMode};
 use analyzer_core::AnalysisSession;
 use analyzer_decode::ChannelView;
 use gpui::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Render, Styled, Subscription, Window, div, px,
+    IntoElement, ParentElement, Render, Styled, Subscription, Window, assets::IconName, div, px,
 };
-use gpui_kit::component::dock::{
-    BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, PanelHandle,
+use gpui_kit::component::{
+    WindowExt as _,
+    command::{Command, CommandGroup, CommandItem, CommandState},
+    dock::{BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, PanelHandle},
 };
 
 use crate::{
     actions::{
         ClearMarks, ClearSelection, ExportReport, ExportSlice, FocusFilter, MarkIn, MarkOut,
-        NextFrame, NextKeyframe, NextProblem, OpenFile, PrevFrame, PrevKeyframe, PrevProblem, Quit,
-        ResetZoom, SelectChannelRgb, SelectChannelU, SelectChannelV, SelectChannelY,
-        ToggleFilterMode, ToggleHistogram, ToggleLiveBar, ToggleReviewMode, ZoomIn, ZoomOut,
+        NextFrame, NextKeyframe, NextProblem, OpenCommandPalette, OpenFile, PrevFrame,
+        PrevKeyframe, PrevProblem, Quit, ResetZoom, SelectChannelRgb, SelectChannelU,
+        SelectChannelV, SelectChannelY, ToggleFilterMode, ToggleHistogram, ToggleLiveBar,
+        ToggleReviewMode, ZoomIn, ZoomOut,
     },
     panels::{
         FilterBar, InspectorPanel, ListPanel, LiveBar, StagePanel, StatusBar, StreamOverviewBar,
@@ -142,7 +145,235 @@ impl AnalyzerWorkbench {
         match event {
             TopBarEvent::ToggleLiveBar => self.toggle_live_bar_and_focus(window, cx),
             TopBarEvent::ToggleMode => self.toggle_workspace_mode(window, cx),
+            TopBarEvent::OpenCommandPalette => self.open_command_palette(window, cx),
         }
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+
+        let cmd_state = cx.new(|cx| CommandState::new(window, cx));
+        let initial_focus = Cell::new(true);
+        let svc = self.services.clone();
+        let filter_bar = self.filter_bar.clone();
+        let workbench = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                cmd_state.focus_handle(cx).focus(window, cx);
+            }
+
+            let svc_confirm = svc.clone();
+            let filter_bar_confirm = filter_bar.clone();
+            let workbench_confirm = workbench.clone();
+
+            let command = Command::new(&cmd_state)
+                .bordered(false)
+                .highlight_matches(true)
+                .placeholder("Type a command or search...")
+                .group(
+                    CommandGroup::new()
+                        .label("Stream & Export")
+                        .item(
+                            CommandItem::new()
+                                .label("Open Media File…")
+                                .icon(IconName::FolderOpen)
+                                .keywords(["open", "file", "flv", "pcap", "h264"])
+                                .action(Box::new(OpenFile)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Live Stream Pull")
+                                .icon(IconName::Radio)
+                                .keywords(["live", "rtmp", "rtsp", "http", "stream"])
+                                .action(Box::new(ToggleLiveBar)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Export Media Slice…")
+                                .icon(IconName::Scissors)
+                                .keywords(["export", "slice", "trim"])
+                                .action(Box::new(ExportSlice)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Export Doctor Report (JSON)…")
+                                .icon(IconName::FileText)
+                                .keywords(["doctor", "report", "json", "export"])
+                                .action(Box::new(ExportReport)),
+                        ),
+                )
+                .group(
+                    CommandGroup::new()
+                        .label("Navigation & Filter")
+                        .item(
+                            CommandItem::new()
+                                .label("Focus Filter Input")
+                                .icon(IconName::Search)
+                                .keywords(["filter", "search", "query"])
+                                .action(Box::new(FocusFilter)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Next Keyframe")
+                                .icon(IconName::ChevronRight)
+                                .keywords(["next", "keyframe", "idr"])
+                                .action(Box::new(NextKeyframe)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Previous Keyframe")
+                                .icon(IconName::ChevronLeft)
+                                .keywords(["prev", "previous", "keyframe", "idr"])
+                                .action(Box::new(PrevKeyframe)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Next Diagnostic Problem")
+                                .icon(IconName::Activity)
+                                .keywords(["problem", "issue", "error", "warning"])
+                                .action(Box::new(NextProblem)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Filter / Highlight Mode")
+                                .icon(IconName::Funnel)
+                                .keywords(["filter", "highlight", "dim", "hide"])
+                                .action(Box::new(ToggleFilterMode)),
+                        ),
+                )
+                .group(
+                    CommandGroup::new()
+                        .label("Timeline & View")
+                        .item(
+                            CommandItem::new()
+                                .label("Switch Workbench / Review Mode")
+                                .icon(IconName::PanelBottom)
+                                .keywords(["mode", "workbench", "review", "dock"])
+                                .action(Box::new(ToggleReviewMode)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Mark Range In")
+                                .icon(IconName::Bookmark)
+                                .keywords(["mark", "in", "range", "trim"])
+                                .action(Box::new(MarkIn)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Mark Range Out")
+                                .icon(IconName::Bookmark)
+                                .keywords(["mark", "out", "range", "trim"])
+                                .action(Box::new(MarkOut)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Clear Range Marks")
+                                .icon(IconName::X)
+                                .keywords(["clear", "mark", "range"])
+                                .action(Box::new(ClearMarks)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Video Histogram")
+                                .icon(IconName::ChartColumn)
+                                .keywords(["histogram", "luma", "video"])
+                                .action(Box::new(ToggleHistogram)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Reset Canvas Zoom")
+                                .icon(IconName::RefreshCw)
+                                .keywords(["zoom", "reset", "100%"])
+                                .action(Box::new(ResetZoom)),
+                        ),
+                )
+                .on_confirm(move |ix, window, cx| {
+                    window.close_dialog(cx);
+                    match (ix.section, ix.row) {
+                        (0, 0) => svc_confirm.dispatch(
+                            AppCommand::RequestOpenFileDialog,
+                            Some(window),
+                            cx,
+                        ),
+                        (0, 1) => {
+                            let _ = workbench_confirm.update(cx, |wb, cx| {
+                                wb.toggle_live_bar_and_focus(window, cx);
+                            });
+                        }
+                        (0, 2) => {
+                            svc_confirm.dispatch(AppCommand::RequestExportSlice, Some(window), cx)
+                        }
+                        (0, 3) => {
+                            svc_confirm.dispatch(AppCommand::RequestExportReport, Some(window), cx)
+                        }
+                        (1, 0) => {
+                            filter_bar_confirm.update(cx, |bar, cx| {
+                                bar.focus_input(window, cx);
+                            });
+                        }
+                        (1, 1) => svc_confirm.dispatch(
+                            AppCommand::StepKeyframe { forward: true },
+                            Some(window),
+                            cx,
+                        ),
+                        (1, 2) => svc_confirm.dispatch(
+                            AppCommand::StepKeyframe { forward: false },
+                            Some(window),
+                            cx,
+                        ),
+                        (1, 3) => svc_confirm.dispatch(
+                            AppCommand::StepProblem { forward: true },
+                            Some(window),
+                            cx,
+                        ),
+                        (1, 4) => {
+                            svc_confirm.dispatch(AppCommand::ToggleFilterMode, Some(window), cx)
+                        }
+                        (2, 0) => {
+                            let _ = workbench_confirm.update(cx, |wb, cx| {
+                                wb.toggle_workspace_mode(window, cx);
+                            });
+                        }
+                        (2, 1) => svc_confirm.dispatch(AppCommand::MarkIn, Some(window), cx),
+                        (2, 2) => svc_confirm.dispatch(AppCommand::MarkOut, Some(window), cx),
+                        (2, 3) => svc_confirm.dispatch(AppCommand::ClearMarks, Some(window), cx),
+                        (2, 4) => {
+                            svc_confirm.viewport.update(cx, |state, cx| {
+                                state.show_histogram = !state.show_histogram;
+                                cx.notify();
+                            });
+                        }
+                        (2, 5) => {
+                            svc_confirm.viewport.update(cx, |state, cx| {
+                                state.set_zoom(1.0);
+                                cx.notify();
+                            });
+                        }
+                        _ => {}
+                    }
+                });
+
+            dialog
+                .w(px(520.))
+                .p_0()
+                .close_button(false)
+                .overlay_closable(true)
+                .keyboard(true)
+                .child(command)
+        });
+    }
+
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_command_palette(window, cx);
     }
 
     fn on_next_frame(&mut self, _: &NextFrame, w: &mut Window, cx: &mut Context<Self>) {
@@ -359,6 +590,7 @@ impl Render for AnalyzerWorkbench {
             .on_action(cx.listener(Self::on_chan_v))
             .on_action(cx.listener(Self::on_toggle_hist))
             .on_action(cx.listener(Self::on_clear))
+            .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_quit))
             .size_full()
             .bg(colors::bg_canvas())

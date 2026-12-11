@@ -2,21 +2,29 @@ use analyzer_app::{AppCommand, WorkspaceMode};
 use analyzer_core::InputFormat;
 use analyzer_live::LiveStatus;
 use gpui::{
-    Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    Anchor, Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription,
+    Window, assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Disableable as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    separator::Separator,
     tab::{Tab, TabBar},
 };
 
-use crate::{components::StatusBadge, stores::AppServices, theme::colors};
+use crate::{
+    actions::{OpenFile, ToggleLiveBar, ToggleReviewMode},
+    components::StatusBadge,
+    stores::AppServices,
+    theme::colors,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarEvent {
     ToggleLiveBar,
     ToggleMode,
+    OpenCommandPalette,
 }
 
 pub struct TopBar {
@@ -113,10 +121,11 @@ impl Render for TopBar {
                                 .when(can_close, |el| {
                                     el.child(
                                         Button::new(("close-tab", idx))
-                                            .label("×")
+                                            .icon(IconName::X)
                                             .xsmall()
                                             .ghost()
                                             .compact()
+                                            .tooltip("Close tab")
                                             .on_click(move |_ev, window, cx| {
                                                 cx.stop_propagation();
                                                 svc_close.dispatch(
@@ -164,29 +173,40 @@ impl Render for TopBar {
                             .text_sm()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(colors::accent_blue())
-                            .child("YAMS ANALYZER"),
+                            .child("YAMS"),
                     )
+                    .child(Separator::vertical().h(px(16.)))
                     .child(
-                        Button::new("nav-back-btn")
-                            .label("◀")
+                        ButtonGroup::new("nav-history")
                             .xsmall()
                             .ghost()
                             .compact()
-                            .disabled(!can_back)
-                            .on_click(move |_ev, window, cx| {
-                                svc_back.dispatch(AppCommand::NavigateBack, Some(window), cx);
-                            }),
-                    )
-                    .child(
-                        Button::new("nav-fwd-btn")
-                            .label("▶")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .disabled(!can_forward)
-                            .on_click(move |_ev, window, cx| {
-                                svc_fwd.dispatch(AppCommand::NavigateForward, Some(window), cx);
-                            }),
+                            .child(
+                                Button::new("nav-back-btn")
+                                    .icon(IconName::ChevronLeft)
+                                    .tooltip("Back")
+                                    .disabled(!can_back)
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_back.dispatch(
+                                            AppCommand::NavigateBack,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .child(
+                                Button::new("nav-fwd-btn")
+                                    .icon(IconName::ChevronRight)
+                                    .tooltip("Forward")
+                                    .disabled(!can_forward)
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_fwd.dispatch(
+                                            AppCommand::NavigateForward,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }),
+                            ),
                     )
                     .child(
                         TabBar::new("session-tabs")
@@ -197,9 +217,15 @@ impl Render for TopBar {
                     )
                     .child(
                         Button::new("open-file-btn")
-                            .label("+ Open (Cmd+O)")
+                            .icon(IconName::FolderOpen)
+                            .label("Open")
                             .xsmall()
-                            .outline()
+                            .ghost()
+                            .tooltip_with_action(
+                                "Open media file",
+                                &OpenFile,
+                                Some("AnalyzerWorkbench"),
+                            )
                             .on_click(move |_ev, window, cx| {
                                 svc_open.dispatch(
                                     AppCommand::RequestOpenFileDialog,
@@ -210,15 +236,21 @@ impl Render for TopBar {
                     )
                     .child({
                         let btn = Button::new("live-pull-btn")
-                            .label("Live Pull (Cmd+L)")
+                            .icon(IconName::Radio)
+                            .label("Live")
                             .xsmall()
+                            .tooltip_with_action(
+                                "Toggle live pull bar",
+                                &ToggleLiveBar,
+                                Some("AnalyzerWorkbench"),
+                            )
                             .on_click(cx.listener(|_this, _ev, _window, cx| {
                                 cx.emit(TopBarEvent::ToggleLiveBar);
                             }));
                         if live_bar_open {
                             btn.primary()
                         } else {
-                            btn.outline()
+                            btn.ghost()
                         }
                     }),
             )
@@ -236,86 +268,136 @@ impl Render for TopBar {
                                 .child(StatusBadge::new(pill_txt).live(pill_color))
                                 .when(live_is_running, |el| {
                                     el.child(
-                                        Button::new("live-pause-btn")
-                                            .label(if active_live_paused {
-                                                "Resume"
-                                            } else {
-                                                "Pause"
-                                            })
+                                        ButtonGroup::new("live-controls")
                                             .xsmall()
                                             .outline()
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_pause.dispatch(
-                                                    AppCommand::ToggleLivePause,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("live-idr-btn")
-                                            .label("Req IDR")
-                                            .xsmall()
-                                            .outline()
-                                            .on_click(move |_ev, _w, cx| {
-                                                svc_idr.engine.update(cx, |s, cx| {
-                                                    s.request_live_idr(cx);
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("live-stop-btn")
-                                            .label("Stop")
-                                            .xsmall()
-                                            .danger()
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_stop.dispatch(
-                                                    AppCommand::StopLiveCapture,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
+                                            .child(
+                                                Button::new("live-pause-btn")
+                                                    .icon(if active_live_paused {
+                                                        IconName::Play
+                                                    } else {
+                                                        IconName::Pause
+                                                    })
+                                                    .tooltip(if active_live_paused {
+                                                        "Resume live capture"
+                                                    } else {
+                                                        "Pause live capture"
+                                                    })
+                                                    .on_click(move |_ev, window, cx| {
+                                                        svc_pause.dispatch(
+                                                            AppCommand::ToggleLivePause,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("live-idr-btn")
+                                                    .label("IDR")
+                                                    .tooltip("Request keyframe")
+                                                    .on_click(move |_ev, _w, cx| {
+                                                        svc_idr.engine.update(cx, |s, cx| {
+                                                            s.request_live_idr(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("live-stop-btn")
+                                                    .icon(IconName::Square)
+                                                    .danger()
+                                                    .tooltip("Stop capture")
+                                                    .on_click(move |_ev, window, cx| {
+                                                        svc_stop.dispatch(
+                                                            AppCommand::StopLiveCapture,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    }),
+                                            ),
                                     )
                                 }),
                         )
                     })
                     .child(
-                        Button::new("top-export-slice")
-                            .label("Export Slice")
+                        Button::new("cmd-palette-btn")
+                            .icon(IconName::Command)
+                            .label("⌘K")
                             .xsmall()
                             .ghost()
-                            .on_click(move |_ev, window, cx| {
-                                svc_slice.dispatch(
-                                    AppCommand::RequestExportSlice,
-                                    Some(window),
-                                    cx,
-                                );
-                            }),
+                            .tooltip("Command Palette (Cmd+K)")
+                            .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                cx.emit(TopBarEvent::OpenCommandPalette);
+                            })),
                     )
                     .child(
-                        Button::new("top-export-report")
-                            .label("Report")
+                        Button::new("top-export-menu")
+                            .icon(IconName::Download)
+                            .label("Export")
+                            .dropdown_caret(true)
                             .xsmall()
                             .ghost()
-                            .on_click(move |_ev, window, cx| {
-                                svc_report.dispatch(
-                                    AppCommand::RequestExportReport,
-                                    Some(window),
-                                    cx,
-                                );
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _w, _cx| {
+                                let s1 = svc_slice.clone();
+                                let s2 = svc_report.clone();
+                                menu.item(
+                                    PopupMenuItem::new("Export Media Slice…")
+                                        .icon(IconName::Scissors)
+                                        .on_click(move |_, w, cx| {
+                                            s1.dispatch(
+                                                AppCommand::RequestExportSlice,
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Doctor Report (JSON)…")
+                                        .icon(IconName::FileText)
+                                        .on_click(move |_, w, cx| {
+                                            s2.dispatch(
+                                                AppCommand::RequestExportReport,
+                                                Some(w),
+                                                cx,
+                                            );
+                                        }),
+                                )
                             }),
                     )
+                    .child(Separator::vertical().h(px(16.)))
                     .child(
-                        Button::new("mode-toggle")
-                            .label(match mode {
-                                WorkspaceMode::Workbench => "Mode: Workbench (Tab)",
-                                WorkspaceMode::Review => "Mode: Review (Tab)",
-                            })
+                        ButtonGroup::new("mode-group")
                             .xsmall()
                             .outline()
-                            .on_click(cx.listener(|_this, _ev, _w, cx| {
-                                cx.emit(TopBarEvent::ToggleMode);
-                            })),
+                            .child(
+                                Button::new("mode-workbench")
+                                    .label("Workbench")
+                                    .selected(mode == WorkspaceMode::Workbench)
+                                    .tooltip_with_action(
+                                        "Full workbench with inspector",
+                                        &ToggleReviewMode,
+                                        Some("AnalyzerWorkbench"),
+                                    )
+                                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                        if mode != WorkspaceMode::Workbench {
+                                            cx.emit(TopBarEvent::ToggleMode);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("mode-review")
+                                    .label("Review")
+                                    .selected(mode == WorkspaceMode::Review)
+                                    .tooltip_with_action(
+                                        "Review mode (hide bottom dock)",
+                                        &ToggleReviewMode,
+                                        Some("AnalyzerWorkbench"),
+                                    )
+                                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                        if mode != WorkspaceMode::Review {
+                                            cx.emit(TopBarEvent::ToggleMode);
+                                        }
+                                    })),
+                            ),
                     ),
             )
     }

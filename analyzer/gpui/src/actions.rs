@@ -28,6 +28,7 @@ gpui_kit::actions!(
         SelectChannelV,
         ToggleHistogram,
         ClearSelection,
+        OpenCommandPalette,
         Quit,
     ]
 );
@@ -39,6 +40,7 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
     vec![
         // Always-available Cmd shortcuts & Escape
         KeyBinding::new("cmd-o", OpenFile, global_ctx),
+        KeyBinding::new("cmd-k", OpenCommandPalette, global_ctx),
         KeyBinding::new("cmd-l", ToggleLiveBar, global_ctx),
         KeyBinding::new("cmd-f", FocusFilter, global_ctx),
         KeyBinding::new("cmd-e", ExportSlice, global_ctx),

@@ -3,14 +3,17 @@ use analyzer_core::{EntityAnchor, StageDataKind, VideoMetaSummary};
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    ScrollDelta, Styled, StyledImage, Window, canvas, div, img, prelude::FluentBuilder, px, rgb,
+    ScrollDelta, Styled, StyledImage, Window, assets::IconName, canvas, div, img,
+    prelude::FluentBuilder, px, rgb,
 };
 use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    separator::Separator,
 };
 
 use crate::{
+    actions::{ResetZoom, ToggleHistogram, ZoomIn, ZoomOut},
     components::StatusBadge,
     presenters::registry::{StagePresenter, StageRenderContext},
     slots::{StageShell, StageSlotContribution},
@@ -46,9 +49,9 @@ fn channel_btn(
     current: ChannelView,
 ) -> Button {
     let services = services.clone();
-    let btn = Button::new(("chan-btn", target as u8 as usize))
+    Button::new(("chan-btn", target as u8 as usize))
         .label(label)
-        .xsmall()
+        .selected(target == current)
         .on_click(move |_ev, window, cx| {
             services.viewport.update(cx, |state, cx| {
                 state.channel_view = target;
@@ -57,20 +60,21 @@ fn channel_btn(
             services.engine.update(cx, |store, cx| {
                 store.refresh_channel_view(target, Some(window), cx);
             });
-        });
-    if target == current {
-        btn.primary()
-    } else {
-        btn.outline()
-    }
+        })
 }
 
-fn zoom_btn(services: &AppServices, label: &'static str, id: &'static str, factor: f32) -> Button {
+fn zoom_btn(
+    services: &AppServices,
+    icon: IconName,
+    id: &'static str,
+    factor: f32,
+    tooltip: &'static str,
+    action: &'static dyn gpui::Action,
+) -> Button {
     let viewport = services.viewport.clone();
     Button::new(id)
-        .label(label)
-        .xsmall()
-        .outline()
+        .icon(icon)
+        .tooltip_with_action(tooltip, action, Some("AnalyzerWorkbench"))
         .on_click(move |_ev, _w, cx| {
             viewport.update(cx, |state, cx| {
                 state.adjust_zoom(factor);
@@ -121,34 +125,46 @@ fn render_video_stage(
         .child(render_viewport_content(services, cx));
 
     StageShell::new(body)
-        .header_left(channel_btn(
-            services,
-            "RGB",
-            ChannelView::Rgb,
-            active_channel,
-        ))
-        .header_left(channel_btn(
-            services,
-            "Y",
-            ChannelView::LumaY,
-            active_channel,
-        ))
-        .header_left(channel_btn(
-            services,
-            "U",
-            ChannelView::ChromaU,
-            active_channel,
-        ))
-        .header_left(channel_btn(
-            services,
-            "V",
-            ChannelView::ChromaV,
-            active_channel,
-        ))
+        .header_left(
+            ButtonGroup::new("video-channel-group")
+                .xsmall()
+                .outline()
+                .child(channel_btn(
+                    services,
+                    "RGB",
+                    ChannelView::Rgb,
+                    active_channel,
+                ))
+                .child(channel_btn(
+                    services,
+                    "Y",
+                    ChannelView::LumaY,
+                    active_channel,
+                ))
+                .child(channel_btn(
+                    services,
+                    "U",
+                    ChannelView::ChromaU,
+                    active_channel,
+                ))
+                .child(channel_btn(
+                    services,
+                    "V",
+                    ChannelView::ChromaV,
+                    active_channel,
+                )),
+        )
+        .header_left(Separator::vertical().h(px(14.)))
         .header_left({
             let btn = Button::new("hist-toggle")
-                .label("Histogram")
+                .icon(IconName::ChartColumn)
+                .label("Hist")
                 .xsmall()
+                .tooltip_with_action(
+                    "Toggle histogram",
+                    &ToggleHistogram,
+                    Some("AnalyzerWorkbench"),
+                )
                 .on_click(move |_ev, _w, cx| {
                     vp_hist.update(cx, |state, cx| {
                         state.show_histogram = !state.show_histogram;
@@ -161,20 +177,38 @@ fn render_video_stage(
                 btn.outline()
             }
         })
-        .header_left(zoom_btn(services, "-", "zoom-out", 1.0 / 1.25))
         .header_left(
-            Button::new("zoom-reset")
-                .label(format!("{:.0}%", zoom * 100.0))
+            ButtonGroup::new("video-zoom-group")
                 .xsmall()
-                .ghost()
-                .on_click(move |_ev, _w, cx| {
-                    vp_reset.update(cx, |state, cx| {
-                        state.set_zoom(1.0);
-                        cx.notify();
-                    });
-                }),
+                .outline()
+                .child(zoom_btn(
+                    services,
+                    IconName::Minus,
+                    "zoom-out",
+                    1.0 / 1.25,
+                    "Zoom out",
+                    &ZoomOut,
+                ))
+                .child(
+                    Button::new("zoom-reset")
+                        .label(format!("{:.0}%", zoom * 100.0))
+                        .tooltip_with_action("Reset zoom", &ResetZoom, Some("AnalyzerWorkbench"))
+                        .on_click(move |_ev, _w, cx| {
+                            vp_reset.update(cx, |state, cx| {
+                                state.set_zoom(1.0);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(zoom_btn(
+                    services,
+                    IconName::Plus,
+                    "zoom-in",
+                    1.25,
+                    "Zoom in",
+                    &ZoomIn,
+                )),
         )
-        .header_left(zoom_btn(services, "+", "zoom-in", 1.25))
         .header_right(
             div()
                 .text_xs()

@@ -1,15 +1,20 @@
-use analyzer_app::{AppCommand, TimelineAxisMode, TimelineDimension};
+use analyzer_app::{AppCommand, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension};
 use analyzer_core::TimelineItemCategory;
 use gpui::{
-    Context, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    Anchor, Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
+    assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    checkbox::Checkbox,
+    popover::Popover,
+    separator::Separator,
+    switch::Switch,
 };
 
 use crate::{
+    actions::{ClearMarks, MarkIn, MarkOut},
     components::StatusBadge,
     presenters::{PresenterRegistry, TimelineLaneContext, timeline::filtered_timeline_items},
     slots::LaneSlot,
@@ -33,31 +38,13 @@ impl TimelinePanel {
     }
 }
 
-fn cat_toggle_btn(
-    services: &AppServices,
-    id: &'static str,
-    label: &'static str,
-    cat: TimelineItemCategory,
-    active: bool,
-) -> Button {
-    let svc = services.clone();
-    let btn = Button::new(id)
-        .label(label)
-        .xsmall()
-        .on_click(move |_ev, window, cx| {
-            svc.dispatch(AppCommand::ToggleTimelineCategory(cat), Some(window), cx);
-        });
-    if active { btn.primary() } else { btn.outline() }
-}
-
 impl Render for TimelinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
-            next_axis,
-            axis_label,
             dimension,
             type_filter,
             curve,
+            axis_mode,
             mark_range,
             has_marks,
             summary_txt,
@@ -69,14 +56,6 @@ impl Render for TimelinePanel {
             let tab = store.active_tab();
             let tl = &tab.timeline_model;
             let (filtered_items, _, _) = filtered_timeline_items(tab);
-            let next_axis = match tab.timeline_axis {
-                TimelineAxisMode::TimeProportional => TimelineAxisMode::IndexUniform,
-                TimelineAxisMode::IndexUniform => TimelineAxisMode::TimeProportional,
-            };
-            let axis_label = match tab.timeline_axis {
-                TimelineAxisMode::TimeProportional => "Time-Scaled",
-                TimelineAxisMode::IndexUniform => "Frame-Uniform",
-            };
             let mark_range = tab.normalized_mark_range();
             let has_marks = tab.mark_in.is_some() || tab.mark_out.is_some();
             let summary_txt = match tab.timeline_dimension {
@@ -107,11 +86,10 @@ impl Render for TimelinePanel {
                     )
                 });
             (
-                next_axis,
-                axis_label,
                 tab.timeline_dimension,
                 tab.timeline_type_filter,
                 tab.timeline_curve,
+                tab.timeline_axis,
                 mark_range,
                 has_marks,
                 summary_txt,
@@ -142,16 +120,34 @@ impl Render for TimelinePanel {
                 .collect()
         };
 
+        let enabled_cats = usize::from(type_filter.video)
+            + usize::from(type_filter.audio)
+            + usize::from(type_filter.config)
+            + usize::from(type_filter.signaling);
+        let curve_short = match curve {
+            TimelineCurveOverlay::None => "",
+            TimelineCurveOverlay::BitrateKbps => "Bitrate",
+            TimelineCurveOverlay::DeltaPtsMs => "ΔPTS",
+            TimelineCurveOverlay::CtsMs => "CTS",
+        };
+        let view_customized = enabled_cats < 4
+            || curve != TimelineCurveOverlay::None
+            || axis_mode == TimelineAxisMode::TimeProportional;
+        let view_label = if enabled_cats < 4 {
+            format!("View ({enabled_cats}/4)")
+        } else if curve != TimelineCurveOverlay::None {
+            format!("View · {curve_short}")
+        } else {
+            "View".to_owned()
+        };
+
         let svc_dim_f = self.services.clone();
         let svc_dim_p = self.services.clone();
-        let svc_curve = self.services.clone();
+        let svc_view_pop = self.services.clone();
         let vp_reset = self.services.viewport.clone();
         let svc_in = self.services.clone();
         let svc_out = self.services.clone();
         let svc_clr = self.services.clone();
-        let svc_slice = self.services.clone();
-        let svc_doc = self.services.clone();
-        let svc_axis = self.services.clone();
 
         div()
             .w_full()
@@ -179,74 +175,162 @@ impl Render for TimelinePanel {
                                 div()
                                     .text_color(colors::text_secondary())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("ZONE 1 · TIMELINE"),
+                                    .child("Timeline"),
                             )
-                            .child({
-                                let btn = Button::new("tl-dim-frames")
-                                    .label("Frames")
+                            .child(
+                                ButtonGroup::new("tl-dim-group")
                                     .xsmall()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_dim_f.dispatch(
-                                            AppCommand::SetTimelineDimension(
-                                                TimelineDimension::Frames,
-                                            ),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    });
-                                if dimension == TimelineDimension::Frames {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                }
-                            })
-                            .child({
-                                let btn = Button::new("tl-dim-pkts")
-                                    .label("Packets")
-                                    .xsmall()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_dim_p.dispatch(
-                                            AppCommand::SetTimelineDimension(
-                                                TimelineDimension::Packets,
-                                            ),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    });
-                                if dimension == TimelineDimension::Packets {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                }
-                            })
-                            .child(cat_toggle_btn(
-                                &self.services,
-                                "tl-cat-video",
-                                "■ Video",
-                                TimelineItemCategory::Video,
-                                type_filter.video,
-                            ))
-                            .child(cat_toggle_btn(
-                                &self.services,
-                                "tl-cat-audio",
-                                "● Audio",
-                                TimelineItemCategory::Audio,
-                                type_filter.audio,
-                            ))
-                            .child(cat_toggle_btn(
-                                &self.services,
-                                "tl-cat-config",
-                                "◆ Config",
-                                TimelineItemCategory::Config,
-                                type_filter.config,
-                            ))
-                            .child(cat_toggle_btn(
-                                &self.services,
-                                "tl-cat-sig",
-                                "▲ Signal",
-                                TimelineItemCategory::Signaling,
-                                type_filter.signaling,
-                            ))
+                                    .outline()
+                                    .child(
+                                        Button::new("tl-dim-frames")
+                                            .label("Frames")
+                                            .selected(dimension == TimelineDimension::Frames)
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_dim_f.dispatch(
+                                                    AppCommand::SetTimelineDimension(
+                                                        TimelineDimension::Frames,
+                                                    ),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("tl-dim-pkts")
+                                            .label("Packets")
+                                            .selected(dimension == TimelineDimension::Packets)
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_dim_p.dispatch(
+                                                    AppCommand::SetTimelineDimension(
+                                                        TimelineDimension::Packets,
+                                                    ),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Popover::new("tl-view-popover")
+                                    .anchor(Anchor::TopLeft)
+                                    .trigger({
+                                        let btn = Button::new("tl-view-trigger")
+                                            .icon(IconName::SlidersHorizontal)
+                                            .label(view_label)
+                                            .dropdown_caret(true)
+                                            .xsmall()
+                                            .tooltip("Track filters, overlay curve, and time axis");
+                                        if view_customized {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        }
+                                    })
+                                    .content(move |_state, _window, cx| {
+                                        let (cur_filter, cur_curve, cur_axis) = {
+                                            let tab = svc_view_pop.engine.read(cx).active_tab();
+                                            (
+                                                tab.timeline_type_filter,
+                                                tab.timeline_curve,
+                                                tab.timeline_axis,
+                                            )
+                                        };
+                                        let cats = [
+                                            ("tl-chk-video", "Video", TimelineItemCategory::Video, cur_filter.video),
+                                            ("tl-chk-audio", "Audio", TimelineItemCategory::Audio, cur_filter.audio),
+                                            ("tl-chk-config", "Config", TimelineItemCategory::Config, cur_filter.config),
+                                            ("tl-chk-sig", "Signaling", TimelineItemCategory::Signaling, cur_filter.signaling),
+                                        ];
+                                        let curves = [
+                                            ("tl-c-off", "Off", TimelineCurveOverlay::None),
+                                            ("tl-c-br", "Bitrate", TimelineCurveOverlay::BitrateKbps),
+                                            ("tl-c-dpts", "ΔPTS", TimelineCurveOverlay::DeltaPtsMs),
+                                            ("tl-c-cts", "CTS", TimelineCurveOverlay::CtsMs),
+                                        ];
+                                        let svc_axis = svc_view_pop.clone();
+
+                                        div()
+                                            .w(px(236.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child("Track Visibility"),
+                                            )
+                                            .child(
+                                                div().flex().flex_col().gap_1().children(
+                                                    cats.into_iter().map(
+                                                        |(id, lbl, cat, checked)| {
+                                                            let svc = svc_view_pop.clone();
+                                                            Checkbox::new(id)
+                                                                .xsmall()
+                                                                .label(lbl)
+                                                                .checked(checked)
+                                                                .on_click(move |_checked, w, cx| {
+                                                                    svc.dispatch(
+                                                                        AppCommand::ToggleTimelineCategory(cat),
+                                                                        Some(w),
+                                                                        cx,
+                                                                    );
+                                                                })
+                                                        },
+                                                    ),
+                                                ),
+                                            )
+                                            .child(Separator::horizontal())
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child("Overlay Curve"),
+                                            )
+                                            .child(
+                                                ButtonGroup::new("tl-curve-group")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .children(curves.into_iter().map(
+                                                        |(id, lbl, variant)| {
+                                                            let svc = svc_view_pop.clone();
+                                                            Button::new(id)
+                                                                .label(lbl)
+                                                                .selected(cur_curve == variant)
+                                                                .on_click(move |_, w, cx| {
+                                                                    svc.dispatch(
+                                                                        AppCommand::SetTimelineCurve(variant),
+                                                                        Some(w),
+                                                                        cx,
+                                                                    );
+                                                                })
+                                                        },
+                                                    )),
+                                            )
+                                            .child(Separator::horizontal())
+                                            .child(
+                                                Switch::new("tl-axis-switch")
+                                                    .xsmall()
+                                                    .label("Time-Scaled Axis")
+                                                    .checked(
+                                                        cur_axis == TimelineAxisMode::TimeProportional,
+                                                    )
+                                                    .on_change(move |checked, w, cx| {
+                                                        let next = if *checked {
+                                                            TimelineAxisMode::TimeProportional
+                                                        } else {
+                                                            TimelineAxisMode::IndexUniform
+                                                        };
+                                                        svc_axis.dispatch(
+                                                            AppCommand::SetTimelineAxis(next),
+                                                            Some(w),
+                                                            cx,
+                                                        );
+                                                    }),
+                                            )
+                                    }),
+                            )
                             .child(div().text_color(colors::text_muted()).child(summary_txt))
                             .when_some(hover_readout, |el, txt| {
                                 el.child(StatusBadge::new(txt).config())
@@ -266,6 +350,7 @@ impl Render for TimelinePanel {
                                         .label(format!("{zoom:.1}×"))
                                         .xsmall()
                                         .ghost()
+                                        .tooltip("Reset timeline zoom")
                                         .on_click(move |_ev, _w, cx| {
                                             vp_reset.update(cx, |state, cx| {
                                                 state.reset_timeline_view();
@@ -275,42 +360,54 @@ impl Render for TimelinePanel {
                                 )
                             })
                             .child(
-                                Button::new("tl-curve-toggle")
-                                    .label(curve.label())
+                                ButtonGroup::new("tl-marks-group")
                                     .xsmall()
                                     .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_curve.dispatch(
-                                            AppCommand::SetTimelineCurve(curve.next()),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                Button::new("tl-mark-in")
-                                    .label("In (I)")
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_in.dispatch(AppCommand::MarkIn, Some(window), cx);
-                                    }),
-                            )
-                            .child(
-                                Button::new("tl-mark-out")
-                                    .label("Out (O)")
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_out.dispatch(AppCommand::MarkOut, Some(window), cx);
-                                    }),
+                                    .child(
+                                        Button::new("tl-mark-in")
+                                            .label("In")
+                                            .tooltip_with_action(
+                                                "Mark range In",
+                                                &MarkIn,
+                                                Some("AnalyzerWorkbench"),
+                                            )
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_in.dispatch(
+                                                    AppCommand::MarkIn,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("tl-mark-out")
+                                            .label("Out")
+                                            .tooltip_with_action(
+                                                "Mark range Out",
+                                                &MarkOut,
+                                                Some("AnalyzerWorkbench"),
+                                            )
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_out.dispatch(
+                                                    AppCommand::MarkOut,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
                             )
                             .when(has_marks, |el| {
                                 el.child(
                                     Button::new("tl-mark-clr")
-                                        .label("Clear")
+                                        .icon(IconName::X)
                                         .xsmall()
                                         .ghost()
+                                        .compact()
+                                        .tooltip_with_action(
+                                            "Clear In/Out marks",
+                                            &ClearMarks,
+                                            Some("AnalyzerWorkbench"),
+                                        )
                                         .on_click(move |_ev, window, cx| {
                                             svc_clr.dispatch(
                                                 AppCommand::ClearMarks,
@@ -319,46 +416,7 @@ impl Render for TimelinePanel {
                                             );
                                         }),
                                 )
-                            })
-                            .child(
-                                Button::new("tl-export-slice")
-                                    .label("Export Slice")
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_slice.dispatch(
-                                            AppCommand::RequestExportSlice,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                Button::new("tl-export-doc")
-                                    .label("Doctor Report")
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_doc.dispatch(
-                                            AppCommand::RequestExportReport,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                Button::new("timeline-axis-toggle")
-                                    .label(format!("Axis: {axis_label}"))
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_axis.dispatch(
-                                            AppCommand::SetTimelineAxis(next_axis),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                            ),
+                            }),
                     ),
             )
             .child(

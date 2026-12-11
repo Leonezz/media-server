@@ -2,15 +2,19 @@ use analyzer_app::{AppCommand, FilterPreset};
 use analyzer_core::{FieldRegistry, FilterMode};
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    Render, Styled, Subscription, Window, assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Disableable as _, Icon, Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    separator::Separator,
 };
 
-use crate::{components::StatusBadge, stores::AppServices, theme::colors};
+use crate::{
+    actions::ToggleFilterMode, components::StatusBadge, stores::AppServices, theme::colors,
+};
 
 pub struct FilterBar {
     services: AppServices,
@@ -206,11 +210,24 @@ impl Render for FilterBar {
 
         let svc_prev_match = self.services.clone();
         let svc_next_match = self.services.clone();
-        let svc_mode = self.services.clone();
+        let svc_preset_menu = self.services.clone();
+        let svc_mode_filter = self.services.clone();
+        let svc_mode_highlight = self.services.clone();
+
+        let preset_active = active_preset != FilterPreset::None && !target_text.is_empty();
+        let preset_btn_label = if preset_active {
+            presets
+                .iter()
+                .find(|(_, p)| *p == active_preset)
+                .map(|(name, _)| *name)
+                .unwrap_or("Presets")
+        } else {
+            "Presets"
+        };
 
         let match_label = match match_cursor {
-            Some(idx) if match_count > 0 => format!("Match {}/{match_count}", idx + 1),
-            _ => format!("Matches {match_count}"),
+            Some(idx) if match_count > 0 => format!("{}/{match_count}", idx + 1),
+            _ => format!("{match_count} matches"),
         };
 
         div()
@@ -236,32 +253,54 @@ impl Render for FilterBar {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_color(colors::text_muted()).child("Filter:"))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .xsmall()
+                                    .text_color(colors::text_muted()),
+                            )
                             .child(
                                 div()
-                                    .w(px(330.))
+                                    .w(px(340.))
                                     .child(Input::new(&self.filter_input).xsmall().cleanable(true)),
                             )
+                            .child({
+                                let btn = Button::new("filter-presets-btn")
+                                    .icon(IconName::Funnel)
+                                    .label(preset_btn_label)
+                                    .dropdown_caret(true)
+                                    .xsmall()
+                                    .tooltip("Quick filter presets");
+                                let btn = if preset_active {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                };
+                                btn.dropdown_menu(move |mut menu, _w, _cx| {
+                                    for (name, preset) in presets {
+                                        let svc = svc_preset_menu.clone();
+                                        let is_checked = if preset == FilterPreset::None {
+                                            target_text.is_empty()
+                                        } else {
+                                            active_preset == preset && !target_text.is_empty()
+                                        };
+                                        menu = menu.item(
+                                            PopupMenuItem::new(name).checked(is_checked).on_click(
+                                                move |_, w, cx| {
+                                                    svc.dispatch(
+                                                        AppCommand::ApplyFilterPreset(preset),
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                })
+                            })
                             .when_some(filter_error, |el, err| {
                                 el.child(StatusBadge::new(err).danger())
-                            })
-                            .children(presets.into_iter().enumerate().map(
-                                |(idx, (name, preset))| {
-                                    let active = active_preset == preset && !target_text.is_empty();
-                                    let svc = self.services.clone();
-                                    let btn = Button::new(("preset-chip", idx))
-                                        .label(name)
-                                        .xsmall()
-                                        .on_click(move |_ev, window, cx| {
-                                            svc.dispatch(
-                                                AppCommand::ApplyFilterPreset(preset),
-                                                Some(window),
-                                                cx,
-                                            );
-                                        });
-                                    if active { btn.primary() } else { btn.outline() }
-                                },
-                            )),
+                            }),
                     )
                     .child(
                         div()
@@ -269,55 +308,85 @@ impl Render for FilterBar {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("match-prev-btn")
-                                    .label("▲")
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .disabled(match_count == 0)
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_prev_match.dispatch(
-                                            AppCommand::StepFilterMatch { forward: false },
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
                                 div()
                                     .text_color(colors::text_secondary())
                                     .child(match_label),
                             )
                             .child(
-                                Button::new("match-next-btn")
-                                    .label("▼")
+                                ButtonGroup::new("match-nav")
                                     .xsmall()
                                     .ghost()
                                     .compact()
-                                    .disabled(match_count == 0)
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_next_match.dispatch(
-                                            AppCommand::StepFilterMatch { forward: true },
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
+                                    .child(
+                                        Button::new("match-prev-btn")
+                                            .icon(IconName::ChevronUp)
+                                            .tooltip("Previous match")
+                                            .disabled(match_count == 0)
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_prev_match.dispatch(
+                                                    AppCommand::StepFilterMatch { forward: false },
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("match-next-btn")
+                                            .icon(IconName::ChevronDown)
+                                            .tooltip("Next match")
+                                            .disabled(match_count == 0)
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_next_match.dispatch(
+                                                    AppCommand::StepFilterMatch { forward: true },
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
                             )
+                            .child(Separator::vertical().h(px(14.)))
                             .child(
-                                Button::new("filter-mode-btn")
-                                    .label(match filter_mode {
-                                        FilterMode::Filter => "Action: Filter (Hide)",
-                                        FilterMode::Highlight => "Action: Highlight (Dim)",
-                                    })
+                                ButtonGroup::new("filter-mode-group")
                                     .xsmall()
                                     .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_mode.dispatch(
-                                            AppCommand::ToggleFilterMode,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
+                                    .child(
+                                        Button::new("fm-filter")
+                                            .label("Filter")
+                                            .selected(filter_mode == FilterMode::Filter)
+                                            .tooltip_with_action(
+                                                "Hide non-matching rows",
+                                                &ToggleFilterMode,
+                                                Some("AnalyzerWorkbench"),
+                                            )
+                                            .on_click(move |_ev, window, cx| {
+                                                if filter_mode != FilterMode::Filter {
+                                                    svc_mode_filter.dispatch(
+                                                        AppCommand::ToggleFilterMode,
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("fm-highlight")
+                                            .label("Highlight")
+                                            .selected(filter_mode == FilterMode::Highlight)
+                                            .tooltip_with_action(
+                                                "Dim non-matching rows",
+                                                &ToggleFilterMode,
+                                                Some("AnalyzerWorkbench"),
+                                            )
+                                            .on_click(move |_ev, window, cx| {
+                                                if filter_mode != FilterMode::Highlight {
+                                                    svc_mode_highlight.dispatch(
+                                                        AppCommand::ToggleFilterMode,
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
