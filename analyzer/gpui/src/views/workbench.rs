@@ -242,7 +242,14 @@ fn render_top_tab_bar(
                         InputFormat::Flv => "FLV",
                         InputFormat::AnnexBH264 => "H264",
                         InputFormat::AnnexBHevc => "HEVC",
-                        _ => "RAW",
+                        InputFormat::Ivf => "IVF",
+                        InputFormat::Av1Obu => "AV1",
+                        InputFormat::AacAdts => "ADTS",
+                        InputFormat::Pcap => "PCAP",
+                        InputFormat::PcapNg => "PCAPNG",
+                        InputFormat::Rtsp => "RTSP",
+                        InputFormat::Sdp => "SDP",
+                        InputFormat::Unknown => "RAW",
                     };
                     let err_count = tab.session.summary.error_count;
                     div()

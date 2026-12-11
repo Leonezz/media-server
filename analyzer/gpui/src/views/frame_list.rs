@@ -300,6 +300,7 @@ fn render_packet_row(
         return div().into_any_element();
     };
     let linked_frame: Option<FrameId> = pkt.frame_id;
+    let pkt_id = pkt.id;
     let is_selected = linked_frame.is_some() && linked_frame == tab.selected_frame;
 
     div()
@@ -323,10 +324,8 @@ fn render_packet_row(
         .text_xs()
         .cursor_pointer()
         .on_click(cx.listener(move |this, _ev, window, cx| {
-            if let Some(fid) = linked_frame {
-                this.active_tab_mut().select_frame(fid, window);
-                cx.notify();
-            }
+            this.active_tab_mut().select_packet(pkt_id, window);
+            cx.notify();
         }))
         .flex()
         .items_center()
@@ -363,7 +362,7 @@ fn render_signaling_row(
     let Some(sig) = tab.session.signaling.get(row_idx) else {
         return div().into_any_element();
     };
-    let linked_frame = sig.frame_id;
+    let sig_id = sig.id;
     div()
         .id(("sig-row", row_idx))
         .w_full()
@@ -377,10 +376,8 @@ fn render_signaling_row(
         .text_xs()
         .cursor_pointer()
         .on_click(cx.listener(move |this, _ev, window, cx| {
-            if let Some(fid) = linked_frame {
-                this.active_tab_mut().select_frame(fid, window);
-                cx.notify();
-            }
+            this.active_tab_mut().select_signaling(sig_id, window);
+            cx.notify();
         }))
         .flex()
         .items_center()

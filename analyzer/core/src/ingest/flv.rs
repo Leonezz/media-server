@@ -140,6 +140,7 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                inspect_target: InspectTarget::FlvTag,
                 summary: format!(
                     "Truncated FLV {:?} tag ({} / {} bytes)",
                     tag_hdr.tag_type,
@@ -238,6 +239,7 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                     seq: Some(draft.packets.len() as u32),
                     byte_range: tag_range.clone(),
                     frame_id: Some(frame_id),
+                    inspect_target: InspectTarget::FlvTag,
                     summary: format!("Corrupted {:?} tag: {err}", tag_hdr.tag_type),
                 });
                 draft.frames.push(MediaFrame {
@@ -424,6 +426,7 @@ fn process_decoded_flv_tag(
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                inspect_target: InspectTarget::FlvTag,
                 summary: summary.clone(),
             });
             draft.frames.push(MediaFrame {
@@ -506,6 +509,7 @@ fn process_decoded_flv_tag(
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                inspect_target: InspectTarget::FlvTag,
                 summary: summary.clone(),
             });
             draft.frames.push(MediaFrame {
@@ -552,6 +556,7 @@ fn process_decoded_flv_tag(
                 summary: summary.clone(),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                inspect_target: InspectTarget::FlvTag,
                 raw_text: Some(format!("{value:#?}")),
             });
             draft.packets.push(PacketRecord {
@@ -562,6 +567,7 @@ fn process_decoded_flv_tag(
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                inspect_target: InspectTarget::FlvTag,
                 summary: summary.clone(),
             });
             draft.frames.push(MediaFrame {

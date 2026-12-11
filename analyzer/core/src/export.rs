@@ -67,7 +67,7 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
                 append_flv_tag_with_prev_size(&mut out, raw, frame.byte_range.clone());
             }
         }
-        InputFormat::AnnexBH264 | InputFormat::AnnexBHevc => {
+        InputFormat::AnnexBH264 | InputFormat::AnnexBHevc | InputFormat::Av1Obu => {
             for frame in &session.frames[..snapped_start] {
                 if frame.kind == FrameKind::Config {
                     out.extend_from_slice(&raw[frame.byte_range.clone()]);
@@ -75,6 +75,26 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
             }
             for frame in &session.frames[snapped_start..=range.end_frame] {
                 out.extend_from_slice(&raw[frame.byte_range.clone()]);
+            }
+        }
+        InputFormat::Ivf => {
+            if raw.len() < 32 {
+                return Err(AnalyzerError::InvalidRange(
+                    "IVF source missing 32-byte header".to_owned(),
+                ));
+            }
+            out.extend_from_slice(&raw[..32]);
+            for frame in &session.frames[snapped_start..=range.end_frame] {
+                if frame.byte_range.end <= raw.len() {
+                    out.extend_from_slice(&raw[frame.byte_range.clone()]);
+                }
+            }
+        }
+        InputFormat::AacAdts => {
+            for frame in &session.frames[range.start_frame..=range.end_frame] {
+                if frame.byte_range.end <= raw.len() {
+                    out.extend_from_slice(&raw[frame.byte_range.clone()]);
+                }
             }
         }
         other => {

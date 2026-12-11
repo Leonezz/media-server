@@ -7,8 +7,12 @@ use crate::{
     source::ByteSource,
 };
 
+pub mod adts;
 pub mod annexb;
+pub mod av1;
 pub mod flv;
+pub mod pcap;
+pub mod signaling;
 
 #[derive(Debug, Default)]
 pub struct IngestDraft {
@@ -25,9 +29,15 @@ pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult
         InputFormat::Flv => flv::ingest_flv(source),
         InputFormat::AnnexBH264 => annexb::ingest_annexb(source, false),
         InputFormat::AnnexBHevc => annexb::ingest_annexb(source, true),
-        other => Err(AnalyzerError::UnsupportedFormat(format!(
-            "{} is not yet supported by Phase-1 ingester (currently supports FLV and H.264/HEVC Annex-B)",
-            other.short_label()
-        ))),
+        InputFormat::Ivf => av1::ingest_ivf(source),
+        InputFormat::Av1Obu => av1::ingest_av1_obu(source),
+        InputFormat::AacAdts => adts::ingest_aac_adts(source),
+        InputFormat::Pcap => pcap::ingest_pcap(source),
+        InputFormat::PcapNg => pcap::ingest_pcapng(source),
+        InputFormat::Rtsp => signaling::ingest_rtsp(source),
+        InputFormat::Sdp => signaling::ingest_sdp(source),
+        InputFormat::Unknown => Err(AnalyzerError::UnsupportedFormat(
+            "unrecognized input format".to_owned(),
+        )),
     }
 }

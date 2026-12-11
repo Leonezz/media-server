@@ -11,7 +11,9 @@ use crate::{
     source::ByteSource,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct TrackId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -126,8 +128,19 @@ pub enum InspectTarget {
     HevcNalu,
     HevcHvccConfig,
     Av1Obu,
+    Av1SequenceHeader,
+    Vp8Frame,
+    Vp9FrameHeader,
     AacAudioSpecificConfig,
     RtpPacket,
+    RtpH264Packet,
+    RtcpCompound,
+    StunMessage,
+    TurnChannelData,
+    RtspRequest,
+    RtspResponse,
+    RtspInterleaved,
+    SdpSession,
     RawBytes,
 }
 
@@ -138,13 +151,23 @@ pub enum SubUnitKind {
     H264Nalu { nal_type: u8 },
     HevcNalu { nal_type: u8 },
     Av1Obu { obu_type: u8 },
+    Av1SequenceHeader,
+    Vp8Frame,
+    Vp9Frame,
+    AacAdtsFrame,
     AvcDecoderConfig,
     HevcDecoderConfig,
     AudioSpecificConfig,
+    RtpPacket { seq: u16, pt: u8 },
+    RtcpCompound,
+    StunMessage,
+    TurnChannelData,
+    RtspMessage,
+    SdpSession,
     RawPayload,
 }
 
-/// Inner codec/protocol structure nested inside a [`MediaFrame`] (e.g. SPS/PPS/IDR NALUs inside an FLV tag).
+/// Inner codec/protocol structure nested inside a [`MediaFrame`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubUnit {
     pub id: SubUnitId,
@@ -155,7 +178,7 @@ pub struct SubUnit {
     pub inspect_target: InspectTarget,
 }
 
-/// Primary time-ordered media unit displayed in Timeline, List, and Canvas.
+/// Primary time-ordered media or signaling unit displayed in Timeline, List, and Canvas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaFrame {
     pub id: FrameId,
@@ -186,6 +209,7 @@ pub struct PacketRecord {
     pub seq: Option<u32>,
     pub byte_range: Range<usize>,
     pub frame_id: Option<FrameId>,
+    pub inspect_target: InspectTarget,
     pub summary: String,
 }
 
@@ -199,10 +223,11 @@ pub struct SignalingEvent {
     pub summary: String,
     pub byte_range: Range<usize>,
     pub frame_id: Option<FrameId>,
+    pub inspect_target: InspectTarget,
     pub raw_text: Option<String>,
 }
 
-/// Single layer along a cross-layer lineage chain (File/Header -> Container Tag -> Codec Sub-Unit).
+/// Single layer along a cross-layer lineage chain (Packet / Container Tag -> Frame -> Codec Sub-Unit).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineageLayer {
     pub label: String,
@@ -268,8 +293,14 @@ impl AnalysisSession {
 
     pub fn from_source(source: ByteSource, format: InputFormat) -> AnalyzerResult<Self> {
         let mut draft = ingest::ingest_source(&source, format)?;
-        let diagnostics =
+        let mut diagnostics =
             StreamDoctor::analyze(&draft.tracks, &mut draft.frames, &DoctorConfig::default());
+        let pkt_issues = StreamDoctor::analyze_packets(&draft.packets);
+        let base_id = diagnostics.len() as u32;
+        for (i, mut issue) in pkt_issues.into_iter().enumerate() {
+            issue.id = DiagnosticId(base_id + i as u32);
+            diagnostics.push(issue);
+        }
 
         let min_dts = draft.frames.iter().map(|f| f.dts_ms).min().unwrap_or(0);
         let max_dts = draft.frames.iter().map(|f| f.dts_ms).max().unwrap_or(0);
@@ -328,6 +359,16 @@ impl AnalysisSession {
         self.sub_units.get(id.0 as usize)
     }
 
+    #[inline]
+    pub fn packet(&self, id: PacketId) -> Option<&PacketRecord> {
+        self.packets.get(id.0 as usize)
+    }
+
+    #[inline]
+    pub fn signaling_event(&self, id: SignalingId) -> Option<&SignalingEvent> {
+        self.signaling.get(id.0 as usize)
+    }
+
     pub fn sub_units_of(&self, frame_id: FrameId) -> Vec<&SubUnit> {
         let Some(frame) = self.frame(frame_id) else {
             return Vec::new();
@@ -366,28 +407,40 @@ impl AnalysisSession {
             .map(|f| f.id)
     }
 
-    /// Build the default Zone 4 Lineage Breadcrumb for `frame_id`, auto-including the first meaningful
-    /// codec sub-unit if present.
+    /// Build the default Zone 4 Lineage Breadcrumb for `frame_id`.
     pub fn lineage_for_frame(&self, frame_id: FrameId) -> LineageBreadcrumb {
         let Some(frame) = self.frame(frame_id) else {
             return LineageBreadcrumb::default();
         };
 
         let mut layers = Vec::new();
-        if self.format == InputFormat::Flv {
-            layers.push(LineageLayer {
-                label: format!("FLV Tag #{}", frame.index),
-                badge: "FLV".to_owned(),
-                byte_range: frame.byte_range.clone(),
-                target: InspectTarget::FlvTag,
-            });
-        } else {
-            layers.push(LineageLayer {
-                label: format!("Frame #{}", frame.index),
-                badge: frame.codec.short_name().to_owned(),
-                byte_range: frame.byte_range.clone(),
-                target: InspectTarget::RawBytes,
-            });
+        match self.format {
+            InputFormat::Flv => {
+                layers.push(LineageLayer {
+                    label: format!("FLV Tag #{}", frame.index),
+                    badge: "FLV".to_owned(),
+                    byte_range: frame.byte_range.clone(),
+                    target: InspectTarget::FlvTag,
+                });
+            }
+            InputFormat::Pcap | InputFormat::PcapNg => {
+                for pkt in self.packets_of(frame_id).into_iter().take(1) {
+                    layers.push(LineageLayer {
+                        label: format!("{} #{}", pkt.protocol, pkt.index),
+                        badge: pkt.protocol.clone(),
+                        byte_range: pkt.byte_range.clone(),
+                        target: pkt.inspect_target,
+                    });
+                }
+            }
+            _ => {
+                layers.push(LineageLayer {
+                    label: format!("Frame #{}", frame.index),
+                    badge: frame.codec.short_name().to_owned(),
+                    byte_range: frame.byte_range.clone(),
+                    target: InspectTarget::RawBytes,
+                });
+            }
         }
 
         if let Some(first_sub) = self
@@ -416,13 +469,26 @@ impl AnalysisSession {
         };
 
         let mut layers = Vec::new();
-        if self.format == InputFormat::Flv {
-            layers.push(LineageLayer {
-                label: format!("FLV Tag #{}", frame.index),
-                badge: "FLV".to_owned(),
-                byte_range: frame.byte_range.clone(),
-                target: InspectTarget::FlvTag,
-            });
+        match self.format {
+            InputFormat::Flv => {
+                layers.push(LineageLayer {
+                    label: format!("FLV Tag #{}", frame.index),
+                    badge: "FLV".to_owned(),
+                    byte_range: frame.byte_range.clone(),
+                    target: InspectTarget::FlvTag,
+                });
+            }
+            InputFormat::Pcap | InputFormat::PcapNg => {
+                if let Some(pkt) = self.packets_of(frame.id).into_iter().next() {
+                    layers.push(LineageLayer {
+                        label: format!("{} #{}", pkt.protocol, pkt.index),
+                        badge: pkt.protocol.clone(),
+                        byte_range: pkt.byte_range.clone(),
+                        target: pkt.inspect_target,
+                    });
+                }
+            }
+            _ => {}
         }
         layers.push(LineageLayer {
             label: sub.label.clone(),
@@ -430,6 +496,58 @@ impl AnalysisSession {
             byte_range: sub.byte_range.clone(),
             target: sub.inspect_target,
         });
+        LineageBreadcrumb { layers }
+    }
+
+    /// Build a Lineage Breadcrumb focused directly on a [`PacketId`] (useful for standalone STUN/RTCP/TURN/RTSP packets).
+    pub fn lineage_for_packet(&self, packet_id: PacketId) -> LineageBreadcrumb {
+        let Some(pkt) = self.packet(packet_id) else {
+            return LineageBreadcrumb::default();
+        };
+        let mut layers = vec![LineageLayer {
+            label: format!("{} #{}", pkt.protocol, pkt.index),
+            badge: pkt.protocol.clone(),
+            byte_range: pkt.byte_range.clone(),
+            target: pkt.inspect_target,
+        }];
+        if let Some(fid) = pkt.frame_id {
+            for sub in self.sub_units_of(fid).into_iter().take(1) {
+                if sub.byte_range != pkt.byte_range {
+                    layers.push(LineageLayer {
+                        label: sub.label.clone(),
+                        badge: sub_unit_badge(&sub.kind).to_owned(),
+                        byte_range: sub.byte_range.clone(),
+                        target: sub.inspect_target,
+                    });
+                }
+            }
+        }
+        LineageBreadcrumb { layers }
+    }
+
+    /// Build a Lineage Breadcrumb focused on a [`SignalingEvent`] (e.g. RTSP + nested SDP).
+    pub fn lineage_for_signaling(&self, sig_id: SignalingId) -> LineageBreadcrumb {
+        let Some(sig) = self.signaling_event(sig_id) else {
+            return LineageBreadcrumb::default();
+        };
+        let mut layers = vec![LineageLayer {
+            label: sig.summary.clone(),
+            badge: sig.protocol.clone(),
+            byte_range: sig.byte_range.clone(),
+            target: sig.inspect_target,
+        }];
+        if let Some(fid) = sig.frame_id {
+            for sub in self.sub_units_of(fid) {
+                if sub.byte_range != sig.byte_range {
+                    layers.push(LineageLayer {
+                        label: sub.label.clone(),
+                        badge: sub_unit_badge(&sub.kind).to_owned(),
+                        byte_range: sub.byte_range.clone(),
+                        target: sub.inspect_target,
+                    });
+                }
+            }
+        }
         LineageBreadcrumb { layers }
     }
 }
@@ -441,9 +559,19 @@ const fn sub_unit_badge(kind: &SubUnitKind) -> &'static str {
         SubUnitKind::H264Nalu { .. } => "AVC",
         SubUnitKind::HevcNalu { .. } => "HEVC",
         SubUnitKind::Av1Obu { .. } => "AV1",
+        SubUnitKind::Av1SequenceHeader => "SEQ",
+        SubUnitKind::Vp8Frame => "VP8",
+        SubUnitKind::Vp9Frame => "VP9",
+        SubUnitKind::AacAdtsFrame => "ADTS",
         SubUnitKind::AvcDecoderConfig => "avcC",
         SubUnitKind::HevcDecoderConfig => "hvcC",
         SubUnitKind::AudioSpecificConfig => "ASC",
+        SubUnitKind::RtpPacket { .. } => "RTP",
+        SubUnitKind::RtcpCompound => "RTCP",
+        SubUnitKind::StunMessage => "STUN",
+        SubUnitKind::TurnChannelData => "TURN",
+        SubUnitKind::RtspMessage => "RTSP",
+        SubUnitKind::SdpSession => "SDP",
         SubUnitKind::RawPayload => "RAW",
     }
 }

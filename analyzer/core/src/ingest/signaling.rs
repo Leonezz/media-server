@@ -1,0 +1,370 @@
+use rtsp_formats::RtspMessage;
+use sdp_formats::session::Sdp;
+use wire_codec::{ByteReader, WireDecode};
+
+use crate::{
+    errors::{AnalyzerError, AnalyzerResult},
+    ingest::IngestDraft,
+    model::{
+        CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
+        PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
+        TrackKind,
+    },
+    source::ByteSource,
+};
+
+/// Ingest a standalone SDP session description for TextInspect syntax inspection.
+pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    let bytes = source.as_slice();
+    let text = std::str::from_utf8(bytes).map_err(|e| AnalyzerError::ParseFailed {
+        context: "SDP".to_owned(),
+        detail: e.to_string(),
+    })?;
+
+    let (summary, corrupted) = match Sdp::parse(text) {
+        Ok(sdp) => (
+            format!(
+                "SDP `{}` ({} media)",
+                sdp.session_name,
+                sdp.media_description.len()
+            ),
+            false,
+        ),
+        Err(err) => (format!("Invalid SDP: {err}"), true),
+    };
+
+    let track_id = TrackId(0);
+    let frame_id = FrameId(0);
+    let sig_id = SignalingId(0);
+    let sub_id = SubUnitId(0);
+    let range = 0..bytes.len();
+
+    Ok(IngestDraft {
+        container_header_range: None,
+        tracks: vec![MediaTrack {
+            id: track_id,
+            kind: TrackKind::Signaling,
+            codec: CodecKind::Unknown("SDP".to_owned()),
+            label: "Session Description (SDP)".to_owned(),
+            timescale: 1000,
+            decoder_config: None,
+            width: None,
+            height: None,
+            sample_rate: None,
+            channels: None,
+        }],
+        frames: vec![MediaFrame {
+            id: frame_id,
+            track_id,
+            index: 0,
+            kind: FrameKind::Signaling,
+            codec: CodecKind::Unknown("SDP".to_owned()),
+            dts_ms: 0,
+            pts_ms: 0,
+            cts_ms: 0,
+            duration_ms: None,
+            byte_range: range.clone(),
+            payload_range: range.clone(),
+            gop_index: 0,
+            sub_units: vec![sub_id],
+            packet_ids: Vec::new(),
+            is_corrupted: corrupted,
+            is_error_propagated: false,
+            summary: summary.clone(),
+        }],
+        sub_units: vec![SubUnit {
+            id: sub_id,
+            frame_id,
+            kind: SubUnitKind::SdpSession,
+            label: summary.clone(),
+            byte_range: range.clone(),
+            inspect_target: InspectTarget::SdpSession,
+        }],
+        packets: Vec::new(),
+        signaling: vec![SignalingEvent {
+            id: sig_id,
+            index: 0,
+            timestamp_us: 0,
+            direction: "SESSION".to_owned(),
+            protocol: "SDP".to_owned(),
+            summary,
+            byte_range: range,
+            frame_id: Some(frame_id),
+            inspect_target: InspectTarget::SdpSession,
+            raw_text: Some(text.to_owned()),
+        }],
+    })
+}
+
+/// Ingest a concatenated RTSP transcript (`Request`, `Response` with optional SDP body, and `$` Interleaved packets).
+pub fn ingest_rtsp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    let bytes = source.as_slice();
+    if bytes.is_empty() {
+        return Err(AnalyzerError::ParseFailed {
+            context: "RTSP".to_owned(),
+            detail: "input is empty".to_owned(),
+        });
+    }
+
+    let track_id = TrackId(0);
+    let mut draft = IngestDraft {
+        tracks: vec![MediaTrack {
+            id: track_id,
+            kind: TrackKind::Signaling,
+            codec: CodecKind::Unknown("RTSP".to_owned()),
+            label: "RTSP Signaling & Interleaved".to_owned(),
+            timescale: 1000,
+            decoder_config: None,
+            width: None,
+            height: None,
+            sample_rate: None,
+            channels: None,
+        }],
+        ..Default::default()
+    };
+
+    let full = source.slice_bytes(0..bytes.len())?;
+    let mut reader = ByteReader::from_bytes(full);
+    let mut offset = 0usize;
+    let mut ts_ms = 0i64;
+
+    while !reader.is_empty() {
+        let start = offset;
+        let rem_before = reader.remaining();
+        let msg = match RtspMessage::decode(&mut reader) {
+            Ok(m) => m,
+            Err(err) => {
+                let frame_id = FrameId(draft.frames.len() as u32);
+                let sig_id = SignalingId(draft.signaling.len() as u32);
+                let range = start..bytes.len();
+                let summary = format!("RTSP parse error: {err}");
+                draft.signaling.push(SignalingEvent {
+                    id: sig_id,
+                    index: draft.signaling.len(),
+                    timestamp_us: ts_ms * 1000,
+                    direction: "ERR".to_owned(),
+                    protocol: "RTSP".to_owned(),
+                    summary: summary.clone(),
+                    byte_range: range.clone(),
+                    frame_id: Some(frame_id),
+                    inspect_target: InspectTarget::RawBytes,
+                    raw_text: None,
+                });
+                draft.frames.push(MediaFrame {
+                    id: frame_id,
+                    track_id,
+                    index: draft.frames.len(),
+                    kind: FrameKind::Signaling,
+                    codec: CodecKind::Unknown("RTSP".to_owned()),
+                    dts_ms: ts_ms,
+                    pts_ms: ts_ms,
+                    cts_ms: 0,
+                    duration_ms: None,
+                    byte_range: range.clone(),
+                    payload_range: range,
+                    gop_index: 0,
+                    sub_units: Vec::new(),
+                    packet_ids: Vec::new(),
+                    is_corrupted: true,
+                    is_error_propagated: false,
+                    summary,
+                });
+                break;
+            }
+        };
+
+        let consumed = rem_before - reader.remaining();
+        let end = start + consumed;
+        offset = end;
+
+        let frame_id = FrameId(draft.frames.len() as u32);
+        let pkt_id = PacketId(draft.packets.len() as u32);
+        let range = start..end;
+
+        match msg {
+            RtspMessage::Request(req) => {
+                let summary = format!("RTSP {} {}", req.method(), req.uri());
+                let body_opt = req.body().cloned();
+                push_rtsp_text_event(
+                    &mut draft,
+                    track_id,
+                    frame_id,
+                    pkt_id,
+                    ts_ms,
+                    "C -> S",
+                    summary,
+                    range,
+                    InspectTarget::RtspRequest,
+                    bytes,
+                    body_opt.as_deref(),
+                );
+            }
+            RtspMessage::Response(res) => {
+                let summary = format!("RTSP {}", res.status());
+                let body_opt = res.body().clone();
+                push_rtsp_text_event(
+                    &mut draft,
+                    track_id,
+                    frame_id,
+                    pkt_id,
+                    ts_ms,
+                    "S -> C",
+                    summary,
+                    range,
+                    InspectTarget::RtspResponse,
+                    bytes,
+                    body_opt.as_deref(),
+                );
+            }
+            RtspMessage::Interleaved(interleaved) => {
+                let ch = interleaved.channel_id;
+                let summary = format!("RTSP Interleaved ch={ch} ({consumed}B)");
+                let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                draft.sub_units.push(SubUnit {
+                    id: sub_id,
+                    frame_id,
+                    kind: SubUnitKind::RtspMessage,
+                    label: summary.clone(),
+                    byte_range: range.clone(),
+                    inspect_target: InspectTarget::RtspInterleaved,
+                });
+                draft.packets.push(PacketRecord {
+                    id: pkt_id,
+                    index: draft.packets.len(),
+                    arrival_us: ts_ms * 1000,
+                    protocol: "RTSP-$".to_owned(),
+                    seq: None,
+                    byte_range: range.clone(),
+                    frame_id: Some(frame_id),
+                    inspect_target: InspectTarget::RtspInterleaved,
+                    summary: summary.clone(),
+                });
+                draft.frames.push(MediaFrame {
+                    id: frame_id,
+                    track_id,
+                    index: draft.frames.len(),
+                    kind: FrameKind::Signaling,
+                    codec: CodecKind::Unknown("RTP/TCP".to_owned()),
+                    dts_ms: ts_ms,
+                    pts_ms: ts_ms,
+                    cts_ms: 0,
+                    duration_ms: None,
+                    byte_range: range.clone(),
+                    payload_range: range,
+                    gop_index: 0,
+                    sub_units: vec![sub_id],
+                    packet_ids: vec![pkt_id],
+                    is_corrupted: false,
+                    is_error_propagated: false,
+                    summary,
+                });
+            }
+        }
+
+        ts_ms += 10;
+    }
+
+    Ok(draft)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rtsp_text_event(
+    draft: &mut IngestDraft,
+    track_id: TrackId,
+    frame_id: FrameId,
+    pkt_id: PacketId,
+    ts_ms: i64,
+    direction: &str,
+    summary: String,
+    range: std::ops::Range<usize>,
+    target: InspectTarget,
+    all_bytes: &[u8],
+    body: Option<&str>,
+) {
+    let mut sub_units = Vec::new();
+    let msg_sub = SubUnitId(draft.sub_units.len() as u32);
+    draft.sub_units.push(SubUnit {
+        id: msg_sub,
+        frame_id,
+        kind: SubUnitKind::RtspMessage,
+        label: summary.clone(),
+        byte_range: range.clone(),
+        inspect_target: target,
+    });
+    sub_units.push(msg_sub);
+
+    if let Some(body_str) = body
+        && body_str.contains("v=0")
+        && let Some(sep_pos) = find_body_start_in_slice(&all_bytes[range.clone()])
+    {
+        let sdp_start = range.start + sep_pos;
+        if sdp_start < range.end {
+            let sdp_sub = SubUnitId(draft.sub_units.len() as u32);
+            draft.sub_units.push(SubUnit {
+                id: sdp_sub,
+                frame_id,
+                kind: SubUnitKind::SdpSession,
+                label: format!("Embedded SDP ({}B)", range.end - sdp_start),
+                byte_range: sdp_start..range.end,
+                inspect_target: InspectTarget::SdpSession,
+            });
+            sub_units.push(sdp_sub);
+        }
+    }
+
+    let sig_id = SignalingId(draft.signaling.len() as u32);
+    draft.signaling.push(SignalingEvent {
+        id: sig_id,
+        index: draft.signaling.len(),
+        timestamp_us: ts_ms * 1000,
+        direction: direction.to_owned(),
+        protocol: "RTSP".to_owned(),
+        summary: summary.clone(),
+        byte_range: range.clone(),
+        frame_id: Some(frame_id),
+        inspect_target: target,
+        raw_text: std::str::from_utf8(&all_bytes[range.clone()])
+            .ok()
+            .map(ToOwned::to_owned),
+    });
+    draft.packets.push(PacketRecord {
+        id: pkt_id,
+        index: draft.packets.len(),
+        arrival_us: ts_ms * 1000,
+        protocol: "RTSP".to_owned(),
+        seq: None,
+        byte_range: range.clone(),
+        frame_id: Some(frame_id),
+        inspect_target: target,
+        summary: summary.clone(),
+    });
+    draft.frames.push(MediaFrame {
+        id: frame_id,
+        track_id,
+        index: draft.frames.len(),
+        kind: FrameKind::Signaling,
+        codec: CodecKind::Unknown("RTSP".to_owned()),
+        dts_ms: ts_ms,
+        pts_ms: ts_ms,
+        cts_ms: 0,
+        duration_ms: None,
+        byte_range: range.clone(),
+        payload_range: range,
+        gop_index: 0,
+        sub_units,
+        packet_ids: vec![pkt_id],
+        is_corrupted: false,
+        is_error_propagated: false,
+        summary,
+    });
+}
+
+pub(crate) fn find_body_start_in_slice(slice: &[u8]) -> Option<usize> {
+    if let Some(pos) = slice.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos + 4);
+    }
+    if let Some(pos) = slice.windows(2).position(|w| w == b"\n\n") {
+        return Some(pos + 2);
+    }
+    None
+}

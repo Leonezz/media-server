@@ -2,7 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use analyzer_core::{
     AnalysisSession, FilterExpr, FilterMode, FrameId, FrameKind, InspectView, LineageBreadcrumb,
-    QuickFilter, SubUnitId, inspect_layer,
+    PacketId, QuickFilter, SignalingId, SubUnitId, inspect_layer,
 };
 use analyzer_decode::{ChannelView, DecodeState, DiagnosticSoftwareDecoder, VideoDecoder};
 use gpui::{RenderImage, Window};
@@ -206,6 +206,34 @@ impl SessionTab {
     pub fn select_layer(&mut self, idx: usize) {
         if idx < self.breadcrumb.layers.len() {
             self.active_layer_idx = idx;
+            self.refresh_inspect_view();
+        }
+    }
+
+    pub fn select_packet(&mut self, packet_id: PacketId, window: &mut Window) {
+        if let Some(pkt) = self.session.packet(packet_id).cloned() {
+            if let Some(fid) = pkt.frame_id {
+                self.selected_frame = Some(fid);
+                let state = self.decoder.decode_frame(&self.session, fid);
+                self.decode_state = Some(state);
+                self.refresh_gpu_image(Some(window));
+            }
+            self.breadcrumb = self.session.lineage_for_packet(packet_id);
+            self.active_layer_idx = 0;
+            self.refresh_inspect_view();
+        }
+    }
+
+    pub fn select_signaling(&mut self, sig_id: SignalingId, window: &mut Window) {
+        if let Some(sig) = self.session.signaling_event(sig_id).cloned() {
+            if let Some(fid) = sig.frame_id {
+                self.selected_frame = Some(fid);
+                let state = self.decoder.decode_frame(&self.session, fid);
+                self.decode_state = Some(state);
+                self.refresh_gpu_image(Some(window));
+            }
+            self.breadcrumb = self.session.lineage_for_signaling(sig_id);
+            self.active_layer_idx = 0;
             self.refresh_inspect_view();
         }
     }

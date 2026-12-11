@@ -4,8 +4,8 @@ use crate::{
     errors::{AnalyzerError, AnalyzerResult},
     ingest::{IngestDraft, flv::push_nalu_subunit},
     model::{
-        CodecKind, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, TrackId,
-        TrackKind,
+        CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
+        PacketRecord, TrackId, TrackKind,
     },
     source::ByteSource,
 };
@@ -100,6 +100,11 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
             seq: Some(draft.packets.len() as u32),
             byte_range: full_range.clone(),
             frame_id: Some(frame_id),
+            inspect_target: if is_hevc {
+                InspectTarget::HevcNalu
+            } else {
+                InspectTarget::H264Nalu
+            },
             summary: summary.clone(),
         });
 

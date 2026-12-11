@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{DiagnosticId, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, TrackKind};
+use crate::model::{
+    DiagnosticId, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, TrackKind,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DiagnosticSeverity {
@@ -226,6 +228,74 @@ impl StreamDoctor {
                     timestamp_ms: Some(v_pts.min(a_pts)),
                 });
             }
+        }
+
+        issues
+    }
+
+    /// Analyze packet-level anomalies (such as RTP sequence gaps and reordering).
+    pub fn analyze_packets(packets: &[PacketRecord]) -> Vec<DiagnosticIssue> {
+        let mut issues = Vec::new();
+        let mut last_seq_by_stream: HashMap<&str, u16> = HashMap::new();
+
+        for pkt in packets {
+            if !pkt.protocol.starts_with("RTP") {
+                continue;
+            }
+            let Some(seq_u32) = pkt.seq else {
+                continue;
+            };
+            let seq = seq_u32 as u16;
+            if let Some(&prev) = last_seq_by_stream.get(pkt.protocol.as_str()) {
+                let diff = seq.wrapping_sub(prev);
+                if diff == 0 {
+                    issues.push(DiagnosticIssue {
+                        id: DiagnosticId(issues.len() as u32),
+                        code: "RTP_DUP_SEQ".to_owned(),
+                        severity: DiagnosticSeverity::Warning,
+                        title: format!("Duplicate RTP seq {seq} on {}", pkt.protocol),
+                        detail: format!("Packet #{} repeated sequence number {seq}.", pkt.index),
+                        frame_id: pkt.frame_id,
+                        packet_id: Some(pkt.id),
+                        timestamp_ms: Some(pkt.arrival_us / 1000),
+                    });
+                } else if diff > 1 && diff < 0x8000 {
+                    let lost = diff - 1;
+                    issues.push(DiagnosticIssue {
+                        id: DiagnosticId(issues.len() as u32),
+                        code: "RTP_SEQ_GAP".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!(
+                            "RTP packet loss: {lost} missing packet(s) before seq {seq} ({})",
+                            pkt.protocol
+                        ),
+                        detail: format!(
+                            "Sequence jumped from {prev} to {seq} on packet #{}.",
+                            pkt.index
+                        ),
+                        frame_id: pkt.frame_id,
+                        packet_id: Some(pkt.id),
+                        timestamp_ms: Some(pkt.arrival_us / 1000),
+                    });
+                } else if diff >= 0x8000 {
+                    issues.push(DiagnosticIssue {
+                        id: DiagnosticId(issues.len() as u32),
+                        code: "RTP_OUT_OF_ORDER".to_owned(),
+                        severity: DiagnosticSeverity::Warning,
+                        title: format!("Out-of-order RTP seq {seq} (prev {prev})"),
+                        detail: format!(
+                            "Packet #{} arrived behind latest sequence {prev}.",
+                            pkt.index
+                        ),
+                        frame_id: pkt.frame_id,
+                        packet_id: Some(pkt.id),
+                        timestamp_ms: Some(pkt.arrival_us / 1000),
+                    });
+                    // Do not regress highest seen seq on out-of-order arrival.
+                    continue;
+                }
+            }
+            last_seq_by_stream.insert(pkt.protocol.as_str(), seq);
         }
 
         issues

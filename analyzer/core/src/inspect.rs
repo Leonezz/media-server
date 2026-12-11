@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_av1::obu::Av1Obu;
+use codec_av1::{obu::Av1Obu, seq::Av1SequenceHeader};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     nalu::NalUnit,
@@ -9,17 +9,28 @@ use codec_h264::{
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use codec_hevc::{hvcc::HevcDecoderConfigurationRecord, nalu::HevcNalUnit};
+use codec_vp8::frame::Vp8Frame;
+use codec_vp9::header::Vp9FrameHeader;
 use flv_formats::{header::FLVHeader, tag::FLVTag};
-use rtp_formats::header::RtpHeader;
+use rtp_formats::{
+    codec::h264::packet::RtpH264Packet, packet::RtpTrivialPacket,
+    rtcp::compound_packet::RtcpCompoundPacket,
+};
+use rtsp_formats::{
+    interleaved::RtspInterleavedPacket, request::RtspRequest, response::RtspResponse,
+};
+use sdp_formats::session::Sdp;
+use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
-use wire_codec::{InspectReport, SyntaxTree, WireInspect, WireInspectWith};
+use turn_formats::channel_data::ChannelData as TurnChannelData;
+use wire_codec::{InspectReport, SyntaxTree, TextInspect, WireInspect, WireInspectWith};
 
 use crate::{
     errors::AnalyzerResult,
     model::{AnalysisSession, InspectTarget, LineageLayer},
 };
 
-/// Result of running on-demand [`WireInspect`] on a single [`LineageLayer`].
+/// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageLayer`].
 #[derive(Debug, Clone)]
 pub struct InspectView {
     pub target: InspectTarget,
@@ -70,10 +81,37 @@ pub fn inspect_layer(
             HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
         ),
         InspectTarget::Av1Obu => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
+        InspectTarget::Av1SequenceHeader => {
+            from_report(&slice, Av1SequenceHeader::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::Vp8Frame => from_report(&slice, Vp8Frame::inspect_bytes(slice.clone())),
+        InspectTarget::Vp9FrameHeader => {
+            from_report(&slice, Vp9FrameHeader::inspect_bytes(slice.clone()))
+        }
         InspectTarget::AacAudioSpecificConfig => {
             from_report(&slice, AudioSpecificConfig::inspect_bytes(slice.clone()))
         }
-        InspectTarget::RtpPacket => from_report(&slice, RtpHeader::inspect_bytes(slice.clone())),
+        InspectTarget::RtpPacket => {
+            from_report(&slice, RtpTrivialPacket::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::RtpH264Packet => {
+            from_report(&slice, RtpH264Packet::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::RtcpCompound => {
+            from_report(&slice, RtcpCompoundPacket::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::StunMessage => {
+            from_report(&slice, StunMessage::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::TurnChannelData => {
+            from_report(&slice, TurnChannelData::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::RtspInterleaved => {
+            from_report(&slice, RtspInterleavedPacket::inspect_bytes(slice.clone()))
+        }
+        InspectTarget::RtspRequest => inspect_text_bytes::<RtspRequest>(&slice),
+        InspectTarget::RtspResponse => inspect_text_bytes::<RtspResponse>(&slice),
+        InspectTarget::SdpSession => inspect_text_bytes::<Sdp>(&slice),
         InspectTarget::RawBytes => (slice, SyntaxTree::default(), None),
     };
 
@@ -92,6 +130,13 @@ fn from_report<T, E: std::fmt::Display>(
 ) -> (Bytes, SyntaxTree, Option<String>) {
     let err = report.parsed.err().map(|e| e.to_string());
     (buf.clone(), report.tree, err)
+}
+
+fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
+    match std::str::from_utf8(buf) {
+        Ok(text) => from_report(buf, T::inspect_text(text)),
+        Err(err) => (buf.clone(), SyntaxTree::default(), Some(err.to_string())),
+    }
 }
 
 /// Format a [`SyntaxTree`] into indented human-readable lines with byte/bit coordinates.
