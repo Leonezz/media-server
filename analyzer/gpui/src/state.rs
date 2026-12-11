@@ -1,9 +1,18 @@
-use std::{cell::Cell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use analyzer_core::{
-    AnalysisSession, ExportRange, FilterExpr, FilterMode, FrameId, FrameKind, InputFormat,
-    InspectView, LineageBreadcrumb, PacketId, QuickFilter, SignalingId, SubUnitId,
-    export_doctor_json, export_doctor_markdown, export_sample_bytes, inspect_layer,
+    AnalysisSession, DiagnosticId, EntityAnchor, ExportRange, FilterExpr, FilterMode, FrameId,
+    FrameKind, InputFormat, InspectTarget, InspectView, LayerRole, LineageStack, PacketId,
+    QuickFilter, SignalingId, StageDataKind, SubUnitId, TimelineModel, build_timeline_model,
+    export_doctor_json, export_doctor_markdown, export_sample_bytes, inspect_lineage_node,
+    project_stage_data,
 };
 use analyzer_decode::{ChannelView, DecodeState, HybridVideoDecoder, VideoDecoder};
 use analyzer_live::LiveCaptureHandle;
@@ -38,6 +47,12 @@ pub enum TimelineAxisMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorDataMode {
+    Auto,
+    ForceHex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterPreset {
     None,
     Keyframes,
@@ -58,6 +73,107 @@ impl FilterPreset {
     }
 }
 
+/// High-frequency (60Hz) canvas interaction state isolated into its own entity so mouse move
+/// pixel probing and zoom changes only repaint `CanvasPanel` rather than Timeline/List/Inspector.
+pub struct CanvasInteractionState {
+    pub channel_view: ChannelView,
+    pub probe_coord: (u32, u32),
+    pub probe_locked: bool,
+    pub canvas_zoom: f32,
+    pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub show_histogram: bool,
+}
+
+impl Default for CanvasInteractionState {
+    fn default() -> Self {
+        Self {
+            channel_view: ChannelView::Rgb,
+            probe_coord: (96, 64),
+            probe_locked: false,
+            canvas_zoom: 1.0,
+            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            show_histogram: false,
+        }
+    }
+}
+
+impl CanvasInteractionState {
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.canvas_zoom = zoom.clamp(1.0, 8.0);
+    }
+
+    pub fn adjust_zoom(&mut self, factor: f32) {
+        self.set_zoom(self.canvas_zoom * factor);
+    }
+
+    /// Map a window mouse position inside Zone 3's viewport onto exact decoded video pixel `(x, y)`,
+    /// accounting for `ObjectFit::Contain` letterbox/pillarbox margins and `canvas_zoom`.
+    pub fn map_window_pos_to_pixel(
+        &self,
+        dims: (u32, u32),
+        pos: Point<Pixels>,
+    ) -> Option<(u32, u32)> {
+        let (frame_w, frame_h) = dims;
+        if frame_w == 0 || frame_h == 0 {
+            return None;
+        }
+        let bounds = self.viewport_bounds.get();
+        let vw: f32 = bounds.size.width.into();
+        let vh: f32 = bounds.size.height.into();
+        if vw <= 1.0 || vh <= 1.0 {
+            return None;
+        }
+
+        let origin_x: f32 = bounds.origin.x.into();
+        let origin_y: f32 = bounds.origin.y.into();
+        let mx: f32 = pos.x.into();
+        let my: f32 = pos.y.into();
+
+        if mx < origin_x || mx > origin_x + vw || my < origin_y || my > origin_y + vh {
+            return None;
+        }
+
+        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
+        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
+        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
+        let img_left = origin_x + (vw - disp_w) * 0.5;
+        let img_top = origin_y + (vh - disp_h) * 0.5;
+
+        let rel_x = ((mx - img_left) / disp_w).clamp(0.0, 0.999_99);
+        let rel_y = ((my - img_top) / disp_h).clamp(0.0, 0.999_99);
+        Some((
+            (rel_x * frame_w as f32).floor() as u32,
+            (rel_y * frame_h as f32).floor() as u32,
+        ))
+    }
+
+    /// Convert `probe_coord` back into normalized `(u, v)` `[0.0..1.0]` inside the rendered viewport box.
+    pub fn probe_normalized_viewport_pos(&self, dims: (u32, u32)) -> Option<(f32, f32)> {
+        let (frame_w, frame_h) = dims;
+        let bounds = self.viewport_bounds.get();
+        let vw: f32 = bounds.size.width.into();
+        let vh: f32 = bounds.size.height.into();
+        if vw <= 1.0 || vh <= 1.0 || frame_w == 0 || frame_h == 0 {
+            return None;
+        }
+        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
+        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
+        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
+        let img_left = (vw - disp_w) * 0.5;
+        let img_top = (vh - disp_h) * 0.5;
+
+        let px_x = (self.probe_coord.0.min(frame_w - 1) as f32 + 0.5) / frame_w as f32;
+        let px_y = (self.probe_coord.1.min(frame_h - 1) as f32 + 0.5) / frame_h as f32;
+        let vx = (img_left + px_x * disp_w) / vw;
+        let vy = (img_top + px_y * disp_h) / vh;
+        if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
+            Some((vx, vy))
+        } else {
+            None
+        }
+    }
+}
+
 pub struct SessionTab {
     pub title: String,
     pub source_path: Option<PathBuf>,
@@ -66,25 +182,31 @@ pub struct SessionTab {
     pub session: Arc<AnalysisSession>,
     pub decoder: HybridVideoDecoder,
 
+    pub anchor: EntityAnchor,
     pub selected_frame: Option<FrameId>,
+    pub selected_packet: Option<PacketId>,
+    pub selected_sub_unit: Option<SubUnitId>,
+    pub selected_signaling: Option<SignalingId>,
+    pub selected_issue: Option<DiagnosticId>,
     pub expanded_frame: Option<FrameId>,
-    pub breadcrumb: LineageBreadcrumb,
-    pub active_layer_idx: usize,
+
+    pub lineage_stack: LineageStack,
+    pub preferred_role: LayerRole,
+    pub timeline_model: TimelineModel,
+    pub stage_data: StageDataKind,
 
     pub inspect_view: Option<InspectView>,
     pub inspect_error: Option<String>,
+    pub inspector_data_mode: InspectorDataMode,
     pub selected_node_id: Option<NodeId>,
-    pub collapsed_nodes: HashSet<NodeId>,
+    /// Persistent fold memory keyed by `(InspectTarget, node_path)` so collapse state survives
+    /// frame stepping across frames.
+    pub collapsed_paths: HashSet<(InspectTarget, String)>,
     pub watched_fields: Vec<String>,
+    pub prev_watch_values: HashMap<String, String>,
 
     pub decode_state: Option<DecodeState>,
     pub cached_render_image: Option<Arc<RenderImage>>,
-    pub channel_view: ChannelView,
-    pub probe_coord: (u32, u32),
-    pub probe_locked: bool,
-    pub canvas_zoom: f32,
-    pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub show_histogram: bool,
 
     pub filter_mode: FilterMode,
     pub quick_filter: QuickFilter,
@@ -105,12 +227,15 @@ pub struct SessionTab {
 
 impl SessionTab {
     pub fn new(title: String, source_path: Option<PathBuf>, session: AnalysisSession) -> Self {
-        let initial_frame = session
+        let initial_anchor = session
             .frames
             .iter()
             .find(|f| f.kind == FrameKind::VideoKey)
             .or_else(|| session.frames.first())
-            .map(|f| f.id);
+            .map(|f| EntityAnchor::Frame(f.id))
+            .unwrap_or(EntityAnchor::ContainerHeader);
+
+        let timeline_model = build_timeline_model(&session);
 
         let mut tab = Self {
             title,
@@ -119,28 +244,33 @@ impl SessionTab {
             live_paused: false,
             session: Arc::new(session),
             decoder: HybridVideoDecoder::new(),
+            anchor: initial_anchor,
             selected_frame: None,
+            selected_packet: None,
+            selected_sub_unit: None,
+            selected_signaling: None,
+            selected_issue: None,
             expanded_frame: None,
-            breadcrumb: LineageBreadcrumb::default(),
-            active_layer_idx: 0,
+            lineage_stack: LineageStack::default(),
+            preferred_role: LayerRole::CodecUnit,
+            timeline_model,
+            stage_data: StageDataKind::Empty {
+                hint: "Select a frame, packet, track config, or signaling item",
+            },
             inspect_view: None,
             inspect_error: None,
+            inspector_data_mode: InspectorDataMode::Auto,
             selected_node_id: None,
-            collapsed_nodes: HashSet::new(),
+            collapsed_paths: HashSet::new(),
             watched_fields: vec![
                 "tag_header.tag_flags.tag_type".to_owned(),
                 "tag_header.effective_timestamp_ms".to_owned(),
                 "AVCProfileIndication".to_owned(),
                 "nal_unit_type".to_owned(),
             ],
+            prev_watch_values: HashMap::new(),
             decode_state: None,
             cached_render_image: None,
-            channel_view: ChannelView::Rgb,
-            probe_coord: (96, 64),
-            probe_locked: false,
-            canvas_zoom: 1.0,
-            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
-            show_histogram: false,
             filter_mode: FilterMode::Highlight,
             quick_filter: QuickFilter::default(),
             filter_preset: FilterPreset::None,
@@ -156,18 +286,17 @@ impl SessionTab {
         };
 
         tab.recompute_visible_frames();
-        if let Some(fid) = initial_frame {
-            tab.select_frame_without_window(fid);
-        }
+        tab.select_anchor(initial_anchor, ChannelView::Rgb, None);
         tab
     }
 
-    pub fn apply_live_snapshot(&mut self, session: AnalysisSession) {
+    pub fn apply_live_snapshot(&mut self, session: AnalysisSession, channel_view: ChannelView) {
         let prev_count = self.session.frames.len();
         let was_at_tail = self
             .selected_frame
             .is_none_or(|fid| (fid.0 as usize) + 1 >= prev_count);
         let new_count = session.frames.len();
+        self.timeline_model = build_timeline_model(&session);
         self.session = Arc::new(session);
         self.recompute_visible_frames();
 
@@ -186,7 +315,7 @@ impl SessionTab {
                     .or(Some(FrameId(0)))
             };
             if let Some(fid) = target_fid {
-                self.select_frame_without_window(fid);
+                self.select_anchor(EntityAnchor::Frame(fid), channel_view, None);
             }
         }
     }
@@ -284,14 +413,6 @@ impl SessionTab {
         }
     }
 
-    pub fn set_zoom(&mut self, zoom: f32) {
-        self.canvas_zoom = zoom.clamp(1.0, 8.0);
-    }
-
-    pub fn adjust_zoom(&mut self, factor: f32) {
-        self.set_zoom(self.canvas_zoom * factor);
-    }
-
     pub fn decoded_dimensions(&self) -> Option<(u32, u32)> {
         match &self.decode_state {
             Some(DecodeState::Ready(f)) => Some((f.width, f.height)),
@@ -302,144 +423,179 @@ impl SessionTab {
         }
     }
 
-    /// Map a window mouse position inside Zone 3's viewport onto exact decoded video pixel `(x, y)`,
-    /// accounting for `ObjectFit::Contain` letterbox/pillarbox margins and `canvas_zoom`.
-    pub fn map_window_pos_to_pixel(&self, pos: Point<Pixels>) -> Option<(u32, u32)> {
-        let (frame_w, frame_h) = self.decoded_dimensions()?;
-        if frame_w == 0 || frame_h == 0 {
-            return None;
-        }
-        let bounds = self.viewport_bounds.get();
-        let vw: f32 = bounds.size.width.into();
-        let vh: f32 = bounds.size.height.into();
-        if vw <= 1.0 || vh <= 1.0 {
-            return None;
-        }
-
-        let origin_x: f32 = bounds.origin.x.into();
-        let origin_y: f32 = bounds.origin.y.into();
-        let mx: f32 = pos.x.into();
-        let my: f32 = pos.y.into();
-
-        if mx < origin_x || mx > origin_x + vw || my < origin_y || my > origin_y + vh {
-            return None;
-        }
-
-        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
-        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
-        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
-        let img_left = origin_x + (vw - disp_w) * 0.5;
-        let img_top = origin_y + (vh - disp_h) * 0.5;
-
-        let rel_x = ((mx - img_left) / disp_w).clamp(0.0, 0.999_99);
-        let rel_y = ((my - img_top) / disp_h).clamp(0.0, 0.999_99);
-        Some((
-            (rel_x * frame_w as f32).floor() as u32,
-            (rel_y * frame_h as f32).floor() as u32,
-        ))
-    }
-
-    /// Convert `probe_coord` back into normalized `(u, v)` `[0.0..1.0]` inside the rendered viewport box.
-    pub fn probe_normalized_viewport_pos(&self) -> Option<(f32, f32)> {
-        let (frame_w, frame_h) = self.decoded_dimensions()?;
-        let bounds = self.viewport_bounds.get();
-        let vw: f32 = bounds.size.width.into();
-        let vh: f32 = bounds.size.height.into();
-        if vw <= 1.0 || vh <= 1.0 || frame_w == 0 || frame_h == 0 {
-            return None;
-        }
-        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
-        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
-        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
-        let img_left = (vw - disp_w) * 0.5;
-        let img_top = (vh - disp_h) * 0.5;
-
-        let px_x = (self.probe_coord.0.min(frame_w - 1) as f32 + 0.5) / frame_w as f32;
-        let px_y = (self.probe_coord.1.min(frame_h - 1) as f32 + 0.5) / frame_h as f32;
-        let vx = (img_left + px_x * disp_w) / vw;
-        let vy = (img_top + px_y * disp_h) / vh;
-        if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
-            Some((vx, vy))
-        } else {
-            None
+    fn snapshot_current_watches(&mut self) {
+        let Some(view) = &self.inspect_view else {
+            return;
+        };
+        for path in &self.watched_fields {
+            if let Some(node) = view.tree.find_by_path(path) {
+                self.prev_watch_values
+                    .insert(path.clone(), node.formatted_value());
+            }
         }
     }
 
-    /// Update selection across Timeline, List, Canvas decode, and Zone 4 Inspector.
-    pub fn select_frame(&mut self, frame_id: FrameId, window: &mut Window) {
-        self.select_frame_without_window(frame_id);
-        self.refresh_gpu_image(Some(window));
-    }
+    /// Unified cross-layer selection respecting `LayerRole` preference memory, 1:N sibling
+    /// preservation, and anti-jump canvas rules.
+    pub fn select_anchor(
+        &mut self,
+        anchor: EntityAnchor,
+        channel_view: ChannelView,
+        mut window: Option<&mut Window>,
+    ) {
+        self.snapshot_current_watches();
+        self.anchor = anchor;
 
-    pub fn select_frame_without_window(&mut self, frame_id: FrameId) {
-        self.selected_frame = Some(frame_id);
-        self.breadcrumb = self.session.lineage_for_frame(frame_id);
-        self.active_layer_idx = 0;
+        let prev_frame = self.selected_frame;
+        let mut next_frame = prev_frame;
+        let mut decode_needed = false;
+
+        match anchor {
+            EntityAnchor::ContainerHeader => {
+                self.selected_packet = None;
+                self.selected_sub_unit = None;
+                self.selected_signaling = None;
+                self.selected_issue = None;
+                self.lineage_stack = self.session.resolve_lineage(anchor);
+            }
+            EntityAnchor::TrackConfig(_tid) => {
+                self.selected_packet = None;
+                self.selected_sub_unit = None;
+                self.selected_signaling = None;
+                self.selected_issue = None;
+                self.lineage_stack = self.session.resolve_lineage(anchor);
+                if let Some(fid) = self.lineage_stack.active_node().and_then(|n| n.frame_id) {
+                    next_frame = Some(fid);
+                }
+            }
+            EntityAnchor::Frame(fid) => {
+                next_frame = Some(fid);
+                self.selected_packet = None;
+                self.selected_sub_unit = None;
+                self.selected_signaling = None;
+                self.selected_issue = None;
+                let mut stack = self.session.resolve_lineage(anchor);
+                stack.select_preferred_role(self.preferred_role);
+                self.lineage_stack = stack;
+                decode_needed = self
+                    .session
+                    .frame(fid)
+                    .is_some_and(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+            }
+            EntityAnchor::SubUnit(su_id) => {
+                self.selected_sub_unit = Some(su_id);
+                self.selected_issue = None;
+                let stack = self.session.resolve_lineage(anchor);
+                if let Some(active) = stack.active_node() {
+                    self.preferred_role = active.role;
+                    if let Some(fid) = active.frame_id {
+                        next_frame = Some(fid);
+                    }
+                }
+                self.lineage_stack = stack;
+                decode_needed = next_frame != prev_frame
+                    && next_frame
+                        .and_then(|f| self.session.frame(f))
+                        .is_some_and(|f| {
+                            matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                        });
+            }
+            EntityAnchor::Packet(pkt_id) => {
+                self.selected_packet = Some(pkt_id);
+                self.selected_sub_unit = None;
+                self.selected_signaling = None;
+                self.selected_issue = None;
+                let stack = self.session.resolve_lineage(anchor);
+                if let Some(active) = stack.active_node() {
+                    self.preferred_role = active.role;
+                    if let Some(fid) = active.frame_id {
+                        next_frame = Some(fid);
+                    }
+                }
+                self.lineage_stack = stack;
+                decode_needed = next_frame != prev_frame
+                    && next_frame
+                        .and_then(|f| self.session.frame(f))
+                        .is_some_and(|f| {
+                            matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                        });
+            }
+            EntityAnchor::Signaling(sig_id) => {
+                self.selected_signaling = Some(sig_id);
+                self.selected_packet = None;
+                self.selected_sub_unit = None;
+                self.selected_issue = None;
+                let stack = self.session.resolve_lineage(anchor);
+                if let Some(fid) = stack.active_node().and_then(|n| n.frame_id) {
+                    next_frame = Some(fid);
+                }
+                self.lineage_stack = stack;
+            }
+            EntityAnchor::Issue(diag_id) => {
+                self.selected_issue = Some(diag_id);
+                let issue = self.session.diagnostics.get(diag_id.0 as usize).cloned();
+                if let Some(ref is) = issue {
+                    self.selected_packet = is.packet_id;
+                    if let Some(fid) = is.frame_id {
+                        next_frame = Some(fid);
+                        decode_needed = self.session.frame(fid).is_some_and(|f| {
+                            matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                        });
+                    }
+                }
+                self.lineage_stack = self.session.resolve_lineage(anchor);
+            }
+        }
+
+        self.selected_frame = next_frame;
+        self.stage_data = project_stage_data(&self.session, anchor);
+        self.inspector_data_mode = InspectorDataMode::Auto;
         self.refresh_inspect_view();
 
-        let state = self.decoder.decode_frame(&self.session, frame_id);
-        self.decode_state = Some(state);
-        self.rebuild_cpu_render_image_only();
-    }
-
-    pub fn select_sub_unit(&mut self, sub_unit_id: SubUnitId, window: &mut Window) {
-        if let Some(sub) = self.session.sub_unit(sub_unit_id).cloned() {
-            if self.selected_frame != Some(sub.frame_id) {
-                self.selected_frame = Some(sub.frame_id);
-                let state = self.decoder.decode_frame(&self.session, sub.frame_id);
-                self.decode_state = Some(state);
-                self.refresh_gpu_image(Some(window));
-            }
-            self.breadcrumb = self.session.lineage_for_sub_unit(sub_unit_id);
-            self.active_layer_idx = self.breadcrumb.layers.len().saturating_sub(1);
-            self.refresh_inspect_view();
+        if decode_needed && let Some(fid) = next_frame {
+            let state = self.decoder.decode_frame(&self.session, fid);
+            self.decode_state = Some(state);
+            self.refresh_gpu_image(channel_view, window.as_deref_mut());
+        } else if matches!(self.stage_data, StageDataKind::Video { .. })
+            && self.decode_state.is_none()
+            && let Some(fid) = next_frame
+        {
+            let state = self.decoder.decode_frame(&self.session, fid);
+            self.decode_state = Some(state);
+            self.refresh_gpu_image(channel_view, window);
         }
     }
 
-    pub fn select_layer(&mut self, idx: usize) {
-        if idx < self.breadcrumb.layers.len() {
-            self.active_layer_idx = idx;
-            self.refresh_inspect_view();
+    pub fn select_lineage_slot(&mut self, slot_idx: usize) {
+        self.lineage_stack.select_slot(slot_idx);
+        if let Some(node) = self.lineage_stack.active_node() {
+            self.preferred_role = node.role;
+            self.selected_packet = node.packet_id;
+            self.selected_sub_unit = node.sub_unit_id;
         }
+        self.inspector_data_mode = InspectorDataMode::Auto;
+        self.refresh_inspect_view();
     }
 
-    pub fn select_packet(&mut self, packet_id: PacketId, window: &mut Window) {
-        if let Some(pkt) = self.session.packet(packet_id).cloned() {
-            if let Some(fid) = pkt.frame_id {
-                self.selected_frame = Some(fid);
-                let state = self.decoder.decode_frame(&self.session, fid);
-                self.decode_state = Some(state);
-                self.refresh_gpu_image(Some(window));
-            }
-            self.breadcrumb = self.session.lineage_for_packet(packet_id);
-            self.active_layer_idx = 0;
-            self.refresh_inspect_view();
+    pub fn step_lineage_sibling(&mut self, slot_idx: usize, delta: isize) {
+        self.lineage_stack.step_sibling(slot_idx, delta);
+        if let Some(node) = self.lineage_stack.active_node() {
+            self.preferred_role = node.role;
+            self.selected_packet = node.packet_id;
+            self.selected_sub_unit = node.sub_unit_id;
         }
-    }
-
-    pub fn select_signaling(&mut self, sig_id: SignalingId, window: &mut Window) {
-        if let Some(sig) = self.session.signaling_event(sig_id).cloned() {
-            if let Some(fid) = sig.frame_id {
-                self.selected_frame = Some(fid);
-                let state = self.decoder.decode_frame(&self.session, fid);
-                self.decode_state = Some(state);
-                self.refresh_gpu_image(Some(window));
-            }
-            self.breadcrumb = self.session.lineage_for_signaling(sig_id);
-            self.active_layer_idx = 0;
-            self.refresh_inspect_view();
-        }
+        self.inspector_data_mode = InspectorDataMode::Auto;
+        self.refresh_inspect_view();
     }
 
     pub fn refresh_inspect_view(&mut self) {
         self.selected_node_id = None;
-        self.collapsed_nodes.clear();
-        let Some(layer) = self.breadcrumb.layers.get(self.active_layer_idx) else {
+        let Some(node) = self.lineage_stack.active_node() else {
             self.inspect_view = None;
             self.inspect_error = None;
             return;
         };
-        match inspect_layer(&self.session, layer) {
+        match inspect_lineage_node(&self.session, node) {
             Ok(view) => {
                 self.selected_node_id = view.tree.nodes.first().map(|n| n.id);
                 self.inspect_error = view.error_message.clone();
@@ -456,9 +612,16 @@ impl SessionTab {
         self.selected_node_id = Some(node_id);
     }
 
-    pub fn toggle_node_collapsed(&mut self, node_id: NodeId) {
-        if !self.collapsed_nodes.remove(&node_id) {
-            self.collapsed_nodes.insert(node_id);
+    pub fn is_path_collapsed(&self, target: InspectTarget, path: &str) -> bool {
+        self.collapsed_paths
+            .iter()
+            .any(|(t, p)| *t == target && p == path)
+    }
+
+    pub fn toggle_path_collapsed(&mut self, target: InspectTarget, path: String) {
+        let key = (target, path);
+        if !self.collapsed_paths.remove(&key) {
+            self.collapsed_paths.insert(key);
         }
     }
 
@@ -481,28 +644,22 @@ impl SessionTab {
     pub fn toggle_watch_path(&mut self, path: String) {
         if let Some(pos) = self.watched_fields.iter().position(|p| p == &path) {
             self.watched_fields.remove(pos);
+            self.prev_watch_values.remove(&path);
         } else {
             self.watched_fields.push(path);
         }
     }
 
-    pub fn set_channel_view(&mut self, channel: ChannelView, window: &mut Window) {
-        if self.channel_view != channel {
-            self.channel_view = channel;
-            self.refresh_gpu_image(Some(window));
-        }
-    }
-
-    pub fn refresh_gpu_image(&mut self, window: Option<&mut Window>) {
+    pub fn refresh_gpu_image(&mut self, channel_view: ChannelView, window: Option<&mut Window>) {
         if let Some(w) = window
             && let Some(old) = self.cached_render_image.take()
         {
             let _ = w.drop_image(old);
         }
-        self.rebuild_cpu_render_image_only();
+        self.rebuild_cpu_render_image_only(channel_view);
     }
 
-    fn rebuild_cpu_render_image_only(&mut self) {
+    fn rebuild_cpu_render_image_only(&mut self, channel_view: ChannelView) {
         let decoded = match &self.decode_state {
             Some(DecodeState::Ready(f)) => Some(f),
             Some(DecodeState::CorruptedBestEffort { frame, .. }) => Some(frame),
@@ -510,23 +667,27 @@ impl SessionTab {
         };
 
         self.cached_render_image = decoded.and_then(|frame| {
-            let bgra = frame.to_bgra(self.channel_view);
+            let bgra = frame.to_bgra(channel_view);
             let rgba_img = RgbaImage::from_raw(frame.width, frame.height, bgra)?;
             let img_frame = ImageFrame::new(rgba_img);
             Some(Arc::new(RenderImage::new(SmallVec::from_buf([img_frame]))))
         });
     }
 
-    pub fn step_frame(&mut self, delta: isize, window: &mut Window) {
+    pub fn step_frame(&mut self, delta: isize, channel_view: ChannelView, window: &mut Window) {
         if self.session.frames.is_empty() {
             return;
         }
         let cur = self.selected_frame.map(|id| id.0 as isize).unwrap_or(0);
         let next = (cur + delta).clamp(0, (self.session.frames.len() - 1) as isize) as u32;
-        self.select_frame(FrameId(next), window);
+        self.select_anchor(
+            EntityAnchor::Frame(FrameId(next)),
+            channel_view,
+            Some(window),
+        );
     }
 
-    pub fn step_keyframe(&mut self, forward: bool, window: &mut Window) {
+    pub fn step_keyframe(&mut self, forward: bool, channel_view: ChannelView, window: &mut Window) {
         let cur = self.selected_frame.map(|id| id.0 as usize).unwrap_or(0);
         let target = if forward {
             self.session
@@ -542,11 +703,11 @@ impl SessionTab {
                 .map(|f| f.id)
         };
         if let Some(id) = target {
-            self.select_frame(id, window);
+            self.select_anchor(EntityAnchor::Frame(id), channel_view, Some(window));
         }
     }
 
-    pub fn step_problem(&mut self, forward: bool, window: &mut Window) {
+    pub fn step_problem(&mut self, forward: bool, channel_view: ChannelView, window: &mut Window) {
         if self.session.diagnostics.is_empty() {
             return;
         }
@@ -555,24 +716,20 @@ impl SessionTab {
             self.session
                 .diagnostics
                 .iter()
-                .find_map(|d| d.frame_id.filter(|fid| fid.0 > cur_idx))
-                .or_else(|| self.session.diagnostics.iter().find_map(|d| d.frame_id))
+                .find(|d| d.frame_id.is_some_and(|fid| fid.0 > cur_idx))
+                .or_else(|| self.session.diagnostics.first())
+                .map(|d| d.id)
         } else {
             self.session
                 .diagnostics
                 .iter()
                 .rev()
-                .find_map(|d| d.frame_id.filter(|fid| fid.0 < cur_idx))
-                .or_else(|| {
-                    self.session
-                        .diagnostics
-                        .iter()
-                        .rev()
-                        .find_map(|d| d.frame_id)
-                })
+                .find(|d| d.frame_id.is_some_and(|fid| fid.0 < cur_idx))
+                .or_else(|| self.session.diagnostics.last())
+                .map(|d| d.id)
         };
-        if let Some(fid) = target {
-            self.select_frame(fid, window);
+        if let Some(diag_id) = target {
+            self.select_anchor(EntityAnchor::Issue(diag_id), channel_view, Some(window));
         }
     }
 }
@@ -634,15 +791,26 @@ impl WorkspaceState {
         };
     }
 
-    pub fn switch_tab(&mut self, idx: usize, window: Option<&mut Window>) {
+    pub fn switch_tab(
+        &mut self,
+        idx: usize,
+        channel_view: ChannelView,
+        window: Option<&mut Window>,
+    ) {
         if idx < self.tabs.len() && self.active_tab != idx {
             self.active_tab = idx;
-            self.active_tab_mut().refresh_gpu_image(window);
+            self.active_tab_mut()
+                .refresh_gpu_image(channel_view, window);
             self.bump_filter_sync();
         }
     }
 
-    pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: Option<&mut Window>) {
+    pub fn open_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        channel_view: ChannelView,
+        window: Option<&mut Window>,
+    ) {
         let mut last_opened = None;
         let mut errors = Vec::new();
 
@@ -662,7 +830,8 @@ impl WorkspaceState {
 
         if let Some(idx) = last_opened {
             self.active_tab = idx;
-            self.active_tab_mut().refresh_gpu_image(window);
+            self.active_tab_mut()
+                .refresh_gpu_image(channel_view, window);
             self.bump_filter_sync();
             let name = self.active_tab().title.clone();
             self.set_status(format!("Opened {name}"), false);
@@ -672,7 +841,12 @@ impl WorkspaceState {
         }
     }
 
-    pub fn close_tab(&mut self, idx: usize, mut window: Option<&mut Window>) {
+    pub fn close_tab(
+        &mut self,
+        idx: usize,
+        channel_view: ChannelView,
+        mut window: Option<&mut Window>,
+    ) {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
@@ -688,7 +862,8 @@ impl WorkspaceState {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
-        self.active_tab_mut().refresh_gpu_image(window);
+        self.active_tab_mut()
+            .refresh_gpu_image(channel_view, window);
         self.bump_filter_sync();
     }
 
@@ -745,7 +920,7 @@ impl WorkspaceState {
                                     any_active = true;
                                 }
                                 if !tab.live_paused {
-                                    tab.apply_live_snapshot(handle.snapshot());
+                                    tab.apply_live_snapshot(handle.snapshot(), ChannelView::Rgb);
                                 }
                             }
                         }
@@ -786,7 +961,7 @@ impl WorkspaceState {
         }
     }
 
-    pub fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
+    pub fn prompt_open_file(&mut self, channel_view: ChannelView, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -798,7 +973,7 @@ impl WorkspaceState {
                 return;
             };
             let _ = this.update(cx, |store, cx| {
-                store.open_paths(paths, None);
+                store.open_paths(paths, channel_view, None);
                 cx.notify();
             });
         })
@@ -918,20 +1093,22 @@ mod tests {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
         let mut tab = SessionTab::new("demo.flv".to_owned(), None, session);
+        let canvas = CanvasInteractionState::default();
 
         // Decoded diagnostic frame is 320x180 (16:9). Place it in a 640x480 box -> 640x360 with 60px top/bottom letterbox.
-        tab.viewport_bounds.set(Bounds {
+        canvas.viewport_bounds.set(Bounds {
             origin: point(px(100.0), px(50.0)),
             size: gpui::size(px(640.0), px(480.0)),
         });
+        let dims = tab.decoded_dimensions().unwrap();
         // Center of box -> pixel (160, 90)
         assert_eq!(
-            tab.map_window_pos_to_pixel(point(px(420.0), px(290.0))),
+            canvas.map_window_pos_to_pixel(dims, point(px(420.0), px(290.0))),
             Some((160, 90))
         );
         // Outside box -> None
         assert_eq!(
-            tab.map_window_pos_to_pixel(point(px(10.0), px(290.0))),
+            canvas.map_window_pos_to_pixel(dims, point(px(10.0), px(290.0))),
             None
         );
 
@@ -970,7 +1147,7 @@ mod tests {
         ]);
         let rev0 = store.filter_sync_rev;
         assert_eq!(store.active_tab, 0);
-        store.switch_tab(1, None);
+        store.switch_tab(1, ChannelView::Rgb, None);
         assert_eq!(store.active_tab, 1);
         assert_eq!(store.filter_sync_rev, rev0 + 1);
 
@@ -978,7 +1155,7 @@ mod tests {
         store.toggle_mode();
         assert_eq!(store.mode, WorkspaceMode::Review);
 
-        store.close_tab(1, None);
+        store.close_tab(1, ChannelView::Rgb, None);
         assert_eq!(store.tabs.len(), 1);
         assert_eq!(store.active_tab, 0);
     }

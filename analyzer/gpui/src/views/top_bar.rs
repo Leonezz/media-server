@@ -12,27 +12,34 @@ use gpui_kit::component::{
 
 use crate::{
     components::StatusBadge,
-    state::{WorkspaceMode, WorkspaceState},
+    state::{CanvasInteractionState, WorkspaceMode, WorkspaceState},
     theme::colors,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarEvent {
     ToggleLiveBar,
+    ToggleMode,
 }
 
 pub struct TopBar {
     store: Entity<WorkspaceState>,
+    interaction: Entity<CanvasInteractionState>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<TopBarEvent> for TopBar {}
 
 impl TopBar {
-    pub fn new(store: Entity<WorkspaceState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<WorkspaceState>,
+        interaction: Entity<CanvasInteractionState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sub = cx.observe(&store, |_, _, cx| cx.notify());
         Self {
             store,
+            interaction,
             _subscriptions: vec![sub],
         }
     }
@@ -103,6 +110,8 @@ impl Render for TopBar {
             .map(|(idx, (title, fmt_badge, err_count))| {
                 let store_select = self.store.clone();
                 let store_close = self.store.clone();
+                let inter_select = self.interaction.clone();
+                let inter_close = self.interaction.clone();
                 Tab::new()
                     .prefix(StatusBadge::new(fmt_badge).config())
                     .label(title)
@@ -124,8 +133,9 @@ impl Render for TopBar {
                                             .compact()
                                             .on_click(move |_ev, window, cx| {
                                                 cx.stop_propagation();
+                                                let ch = inter_close.read(cx).channel_view;
                                                 store_close.update(cx, |s, cx| {
-                                                    s.close_tab(idx, Some(window));
+                                                    s.close_tab(idx, ch, Some(window));
                                                     cx.notify();
                                                 });
                                             }),
@@ -134,20 +144,21 @@ impl Render for TopBar {
                         )
                     })
                     .on_click(move |_ev, window, cx| {
+                        let ch = inter_select.read(cx).channel_view;
                         store_select.update(cx, |s, cx| {
-                            s.switch_tab(idx, Some(window));
+                            s.switch_tab(idx, ch, Some(window));
                             cx.notify();
                         });
                     })
             });
 
         let store_open = self.store.clone();
+        let inter_open = self.interaction.clone();
         let store_pause = self.store.clone();
         let store_idr = self.store.clone();
         let store_stop = self.store.clone();
         let store_slice = self.store.clone();
         let store_report = self.store.clone();
-        let store_mode = self.store.clone();
 
         div()
             .h(px(38.))
@@ -185,7 +196,8 @@ impl Render for TopBar {
                             .xsmall()
                             .outline()
                             .on_click(move |_ev, _window, cx| {
-                                store_open.update(cx, |s, cx| s.prompt_open_file(cx));
+                                let ch = inter_open.read(cx).channel_view;
+                                store_open.update(cx, |s, cx| s.prompt_open_file(ch, cx));
                             }),
                     )
                     .child({
@@ -279,17 +291,14 @@ impl Render for TopBar {
                     .child(
                         Button::new("mode-toggle")
                             .label(match mode {
-                                WorkspaceMode::Workbench => "Mode: Workbench",
+                                WorkspaceMode::Workbench => "Mode: Workbench (Tab)",
                                 WorkspaceMode::Review => "Mode: Review (Tab)",
                             })
                             .xsmall()
                             .outline()
-                            .on_click(move |_ev, _w, cx| {
-                                store_mode.update(cx, |s, cx| {
-                                    s.toggle_mode();
-                                    cx.notify();
-                                });
-                            }),
+                            .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                cx.emit(TopBarEvent::ToggleMode);
+                            })),
                     ),
             )
     }

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use analyzer_core::AnalysisSession;
 use analyzer_decode::ChannelView;
@@ -6,7 +6,9 @@ use gpui::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, Styled, Subscription, Window, div, px,
 };
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::dock::{
+    BasePanelView, DockArea, DockLayout, DockPlacement, DockSkin, PanelHandle,
+};
 
 use crate::{
     actions::{
@@ -15,24 +17,24 @@ use crate::{
         ResetZoom, SelectChannelRgb, SelectChannelU, SelectChannelV, SelectChannelY,
         ToggleFilterMode, ToggleHistogram, ToggleLiveBar, ToggleReviewMode, ZoomIn, ZoomOut,
     },
-    state::{FilterPreset, WorkspaceMode, WorkspaceState},
+    state::{CanvasInteractionState, FilterPreset, WorkspaceMode, WorkspaceState},
     theme::colors,
     views::{
-        CanvasPanel, FilterBar, FrameListPanel, InspectorPanel, LiveBar, StatusBar, TimelinePanel,
-        TopBar, TopBarEvent,
+        CanvasPanel, FilterBar, FrameListPanel, InspectorPanel, LiveBar, StatusBar,
+        StreamOverviewBar, TimelinePanel, TopBar, TopBarEvent,
     },
 };
 
 pub struct AnalyzerWorkbench {
     store: Entity<WorkspaceState>,
+    interaction: Entity<CanvasInteractionState>,
     focus_handle: FocusHandle,
     top_bar: Entity<TopBar>,
+    stream_overview: Entity<StreamOverviewBar>,
     live_bar: Entity<LiveBar>,
     filter_bar: Entity<FilterBar>,
     timeline: Entity<TimelinePanel>,
-    frame_list: Entity<FrameListPanel>,
-    canvas: Entity<CanvasPanel>,
-    inspector: Entity<InspectorPanel>,
+    dock_area: Entity<DockArea>,
     status_bar: Entity<StatusBar>,
     _subscriptions: Vec<Subscription>,
 }
@@ -44,28 +46,58 @@ impl AnalyzerWorkbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let store = cx.new(|_| WorkspaceState::new(initial_sessions));
-        let top_bar = cx.new(|cx| TopBar::new(store.clone(), cx));
+        let interaction = cx.new(|_| CanvasInteractionState::default());
+
+        let top_bar = cx.new(|cx| TopBar::new(store.clone(), interaction.clone(), cx));
+        let stream_overview =
+            cx.new(|cx| StreamOverviewBar::new(store.clone(), interaction.clone(), cx));
         let live_bar = cx.new(|cx| LiveBar::new(store.clone(), window, cx));
         let filter_bar = cx.new(|cx| FilterBar::new(store.clone(), window, cx));
-        let timeline = cx.new(|cx| TimelinePanel::new(store.clone(), cx));
-        let frame_list = cx.new(|cx| FrameListPanel::new(store.clone(), cx));
-        let canvas = cx.new(|cx| CanvasPanel::new(store.clone(), cx));
-        let inspector = cx.new(|cx| InspectorPanel::new(store.clone(), cx));
-        let status_bar = cx.new(|cx| StatusBar::new(store.clone(), cx));
+        let timeline = cx.new(|cx| TimelinePanel::new(store.clone(), interaction.clone(), cx));
+        let frame_list = cx.new(|cx| FrameListPanel::new(store.clone(), interaction.clone(), cx));
+        let canvas = cx.new(|cx| CanvasPanel::new(store.clone(), interaction.clone(), cx));
+        let inspector = cx.new(|cx| InspectorPanel::new(store.clone(), interaction.clone(), cx));
+        let status_bar = cx.new(|cx| StatusBar::new(store.clone(), interaction.clone(), cx));
+
+        let frame_list_view: Arc<dyn BasePanelView> = Arc::new(PanelHandle::new(frame_list));
+        let canvas_view: Arc<dyn BasePanelView> = Arc::new(PanelHandle::new(canvas));
+        let inspector_view: Arc<dyn BasePanelView> = Arc::new(PanelHandle::new(inspector));
+
+        let (dock_area, _dock_skin) = DockSkin::dock_area("yams-dock", Some(1), window, cx);
+        dock_area.update(cx, |area, cx| {
+            area.set_center(
+                DockLayout::h_split()
+                    .child(
+                        DockLayout::tabs().panel_view(frame_list_view, cx),
+                        Some(px(540.)),
+                    )
+                    .child(DockLayout::tabs().panel_view(canvas_view, cx), None),
+                window,
+                cx,
+            );
+            area.set_dock(
+                DockPlacement::Bottom,
+                DockLayout::tabs().panel_view(inspector_view, cx),
+                window,
+                cx,
+            );
+            area.set_dock_size(DockPlacement::Bottom, px(300.), window, cx);
+            area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
+        });
 
         let sub_store = cx.observe(&store, |_, _, cx| cx.notify());
         let sub_top_bar = cx.subscribe_in(&top_bar, window, Self::on_top_bar_event);
 
         Self {
             store,
+            interaction,
             focus_handle: cx.focus_handle(),
             top_bar,
+            stream_overview,
             live_bar,
             filter_bar,
             timeline,
-            frame_list,
-            canvas,
-            inspector,
+            dock_area,
             status_bar,
             _subscriptions: vec![sub_store, sub_top_bar],
         }
@@ -88,6 +120,26 @@ impl AnalyzerWorkbench {
         }
     }
 
+    fn toggle_workspace_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.store.update(cx, |s, cx| {
+            s.toggle_mode();
+            cx.notify();
+            s.mode
+        });
+        self.dock_area.update(cx, |area, cx| {
+            let bottom_open = area.is_dock_open(DockPlacement::Bottom);
+            match mode {
+                WorkspaceMode::Review if bottom_open => {
+                    area.toggle_dock(DockPlacement::Bottom, window, cx);
+                }
+                WorkspaceMode::Workbench if !bottom_open => {
+                    area.toggle_dock(DockPlacement::Bottom, window, cx);
+                }
+                _ => {}
+            }
+        });
+    }
+
     fn on_top_bar_event(
         &mut self,
         _emitter: &Entity<TopBar>,
@@ -97,56 +149,64 @@ impl AnalyzerWorkbench {
     ) {
         match event {
             TopBarEvent::ToggleLiveBar => self.toggle_live_bar_and_focus(window, cx),
+            TopBarEvent::ToggleMode => self.toggle_workspace_mode(window, cx),
         }
     }
 
+    fn current_channel(&self, cx: &gpui::App) -> ChannelView {
+        self.interaction.read(cx).channel_view
+    }
+
     fn on_next_frame(&mut self, _: &NextFrame, window: &mut Window, cx: &mut Context<Self>) {
+        let ch = self.current_channel(cx);
         self.store.update(cx, |s, cx| {
-            s.active_tab_mut().step_frame(1, window);
+            s.active_tab_mut().step_frame(1, ch, window);
             cx.notify();
         });
     }
 
     fn on_prev_frame(&mut self, _: &PrevFrame, window: &mut Window, cx: &mut Context<Self>) {
+        let ch = self.current_channel(cx);
         self.store.update(cx, |s, cx| {
-            s.active_tab_mut().step_frame(-1, window);
+            s.active_tab_mut().step_frame(-1, ch, window);
             cx.notify();
         });
     }
 
     fn on_next_keyframe(&mut self, _: &NextKeyframe, window: &mut Window, cx: &mut Context<Self>) {
+        let ch = self.current_channel(cx);
         self.store.update(cx, |s, cx| {
-            s.active_tab_mut().step_keyframe(true, window);
+            s.active_tab_mut().step_keyframe(true, ch, window);
             cx.notify();
         });
     }
 
     fn on_prev_keyframe(&mut self, _: &PrevKeyframe, window: &mut Window, cx: &mut Context<Self>) {
+        let ch = self.current_channel(cx);
         self.store.update(cx, |s, cx| {
-            s.active_tab_mut().step_keyframe(false, window);
+            s.active_tab_mut().step_keyframe(false, ch, window);
             cx.notify();
         });
     }
 
     fn on_next_problem(&mut self, _: &NextProblem, window: &mut Window, cx: &mut Context<Self>) {
+        let ch = self.current_channel(cx);
         self.store.update(cx, |s, cx| {
-            s.active_tab_mut().step_problem(true, window);
+            s.active_tab_mut().step_problem(true, ch, window);
             cx.notify();
         });
     }
 
     fn on_prev_problem(&mut self, _: &PrevProblem, window: &mut Window, cx: &mut Context<Self>) {
+        let ch = self.current_channel(cx);
         self.store.update(cx, |s, cx| {
-            s.active_tab_mut().step_problem(false, window);
+            s.active_tab_mut().step_problem(false, ch, window);
             cx.notify();
         });
     }
 
-    fn on_toggle_review(&mut self, _: &ToggleReviewMode, _w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.toggle_mode();
-            cx.notify();
-        });
+    fn on_toggle_review(&mut self, _: &ToggleReviewMode, w: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_workspace_mode(w, cx);
     }
 
     fn on_toggle_filter_mode(
@@ -176,7 +236,8 @@ impl AnalyzerWorkbench {
     }
 
     fn on_open_file(&mut self, _: &OpenFile, _w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| s.prompt_open_file(cx));
+        let ch = self.current_channel(cx);
+        self.store.update(cx, |s, cx| s.prompt_open_file(ch, cx));
     }
 
     fn on_export_slice(&mut self, _: &ExportSlice, _w: &mut Window, cx: &mut Context<Self>) {
@@ -209,58 +270,56 @@ impl AnalyzerWorkbench {
     }
 
     fn on_zoom_in(&mut self, _: &ZoomIn, _w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.active_tab_mut().adjust_zoom(1.25);
+        self.interaction.update(cx, |state, cx| {
+            state.adjust_zoom(1.25);
             cx.notify();
         });
     }
 
     fn on_zoom_out(&mut self, _: &ZoomOut, _w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.active_tab_mut().adjust_zoom(1.0 / 1.25);
+        self.interaction.update(cx, |state, cx| {
+            state.adjust_zoom(1.0 / 1.25);
             cx.notify();
         });
     }
 
     fn on_reset_zoom(&mut self, _: &ResetZoom, _w: &mut Window, cx: &mut Context<Self>) {
+        self.interaction.update(cx, |state, cx| {
+            state.set_zoom(1.0);
+            cx.notify();
+        });
+    }
+
+    fn set_channel(&mut self, ch: ChannelView, w: &mut Window, cx: &mut Context<Self>) {
+        self.interaction.update(cx, |state, cx| {
+            state.channel_view = ch;
+            cx.notify();
+        });
         self.store.update(cx, |s, cx| {
-            s.active_tab_mut().set_zoom(1.0);
+            s.active_tab_mut().refresh_gpu_image(ch, Some(w));
             cx.notify();
         });
     }
 
     fn on_chan_rgb(&mut self, _: &SelectChannelRgb, w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.active_tab_mut().set_channel_view(ChannelView::Rgb, w);
-            cx.notify();
-        });
+        self.set_channel(ChannelView::Rgb, w, cx);
     }
 
     fn on_chan_y(&mut self, _: &SelectChannelY, w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.active_tab_mut().set_channel_view(ChannelView::LumaY, w);
-            cx.notify();
-        });
+        self.set_channel(ChannelView::LumaY, w, cx);
     }
 
     fn on_chan_u(&mut self, _: &SelectChannelU, w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.active_tab_mut().set_channel_view(ChannelView::ChromaU, w);
-            cx.notify();
-        });
+        self.set_channel(ChannelView::ChromaU, w, cx);
     }
 
     fn on_chan_v(&mut self, _: &SelectChannelV, w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.active_tab_mut().set_channel_view(ChannelView::ChromaV, w);
-            cx.notify();
-        });
+        self.set_channel(ChannelView::ChromaV, w, cx);
     }
 
     fn on_toggle_hist(&mut self, _: &ToggleHistogram, _w: &mut Window, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            let tab = s.active_tab_mut();
-            tab.show_histogram = !tab.show_histogram;
+        self.interaction.update(cx, |state, cx| {
+            state.show_histogram = !state.show_histogram;
             cx.notify();
         });
     }
@@ -302,10 +361,7 @@ impl Focusable for AnalyzerWorkbench {
 
 impl Render for AnalyzerWorkbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mode, editing_input) = {
-            let s = self.store.read(cx);
-            (s.mode, s.editing_input)
-        };
+        let editing_input = self.store.read(cx).editing_input;
         let key_ctx = if editing_input {
             "AnalyzerWorkbench editing=true"
         } else {
@@ -313,34 +369,16 @@ impl Render for AnalyzerWorkbench {
         };
 
         let store_drop = self.store.clone();
-        let body = match mode {
-            WorkspaceMode::Workbench => h_resizable("workbench-split")
-                .child(
-                    resizable_panel()
-                        .size(px(360.))
-                        .size_range(px(220.)..px(640.))
-                        .flex_none()
-                        .child(self.frame_list.clone()),
-                )
-                .child(resizable_panel().child(self.canvas.clone()))
-                .child(
-                    resizable_panel()
-                        .size(px(500.))
-                        .size_range(px(320.)..px(860.))
-                        .flex_none()
-                        .child(self.inspector.clone()),
-                )
-                .into_any_element(),
-            WorkspaceMode::Review => self.canvas.clone().into_any_element(),
-        };
+        let inter_drop = self.interaction.clone();
 
         div()
             .key_context(key_ctx)
             .track_focus(&self.focus_handle)
             .on_drop(move |paths: &ExternalPaths, window, cx| {
                 if !paths.0.is_empty() {
+                    let ch = inter_drop.read(cx).channel_view;
                     store_drop.update(cx, |s, cx| {
-                        s.open_paths(paths.0.to_vec(), Some(window));
+                        s.open_paths(paths.0.to_vec(), ch, Some(window));
                         cx.notify();
                     });
                 }
@@ -378,6 +416,7 @@ impl Render for AnalyzerWorkbench {
             .flex_col()
             .overflow_hidden()
             .child(self.top_bar.clone())
+            .child(self.stream_overview.clone())
             .child(self.live_bar.clone())
             .child(self.filter_bar.clone())
             .child(self.timeline.clone())
@@ -387,7 +426,7 @@ impl Render for AnalyzerWorkbench {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(body),
+                    .child(self.dock_area.clone()),
             )
             .child(self.status_bar.clone())
     }

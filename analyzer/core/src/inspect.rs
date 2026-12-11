@@ -28,6 +28,7 @@ use wire_codec::{InspectReport, SyntaxTree, TextInspect, WireInspect, WireInspec
 use crate::{
     errors::AnalyzerResult,
     model::{AnalysisSession, InspectTarget, LineageLayer},
+    projection::{ByteBacking, LineageNode, PayloadKind},
 };
 
 /// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageLayer`].
@@ -35,10 +36,27 @@ use crate::{
 pub struct InspectView {
     pub target: InspectTarget,
     pub label: String,
+    pub backing: ByteBacking,
+    pub payload_kind: PayloadKind,
     /// Exact byte buffer matching `tree`'s [`wire_codec::BitSpan`] coordinates 1:1.
     pub raw_bytes: Bytes,
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
+}
+
+/// Inspect a specific [`LineageNode`] from a [`crate::projection::LineageStack`], preserving outer
+/// enclosing boundaries so continuous Hex viewers can render nested ranges simultaneously.
+pub fn inspect_lineage_node(
+    session: &AnalysisSession,
+    node: &LineageNode,
+) -> AnalyzerResult<InspectView> {
+    inspect_target_bytes(
+        session,
+        node.target,
+        &node.label,
+        node.byte_range.clone(),
+        node.backing.clone(),
+    )
 }
 
 /// Inspect a specific [`LineageLayer`] on demand, returning the exact byte slice, populated
@@ -47,13 +65,36 @@ pub fn inspect_layer(
     session: &AnalysisSession,
     layer: &LineageLayer,
 ) -> AnalyzerResult<InspectView> {
-    let slice = session.source.slice_bytes(layer.byte_range.clone())?;
-    let (raw_bytes, tree, error_message) = match layer.target {
+    let backing = ByteBacking::StreamSlice {
+        outer_range: layer.byte_range.clone(),
+        layer_range: layer.byte_range.clone(),
+    };
+    inspect_target_bytes(
+        session,
+        layer.target,
+        &layer.label,
+        layer.byte_range.clone(),
+        backing,
+    )
+}
+
+fn inspect_target_bytes(
+    session: &AnalysisSession,
+    target: InspectTarget,
+    label: &str,
+    range: std::ops::Range<usize>,
+    mut backing: ByteBacking,
+) -> AnalyzerResult<InspectView> {
+    let slice = session.source.slice_bytes(range)?;
+    let (raw_bytes, tree, error_message) = match target {
         InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
         InspectTarget::FlvTag => from_report(&slice, FLVTag::inspect_bytes(slice.clone())),
         InspectTarget::H264Nalu => from_report(&slice, NalUnit::inspect_bytes(slice.clone())),
         InspectTarget::H264Sps => {
             let body = if slice.len() > 1 {
+                if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
+                    layer_range.start = (layer_range.start + 1).min(layer_range.end);
+                }
                 slice.slice(1..)
             } else {
                 slice.clone()
@@ -62,6 +103,9 @@ pub fn inspect_layer(
         }
         InspectTarget::H264Pps => {
             let body = if slice.len() > 1 {
+                if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
+                    layer_range.start = (layer_range.start + 1).min(layer_range.end);
+                }
                 slice.slice(1..)
             } else {
                 slice.clone()
@@ -116,8 +160,10 @@ pub fn inspect_layer(
     };
 
     Ok(InspectView {
-        target: layer.target,
-        label: layer.label.clone(),
+        target,
+        label: label.to_owned(),
+        backing,
+        payload_kind: PayloadKind::for_target(target),
         raw_bytes,
         tree,
         error_message,

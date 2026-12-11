@@ -2,19 +2,29 @@ use gpui::{
     Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, px,
 };
 
-use crate::{state::WorkspaceState, theme::colors};
+use crate::{
+    state::{CanvasInteractionState, WorkspaceState},
+    theme::colors,
+};
 
 pub struct StatusBar {
     store: Entity<WorkspaceState>,
+    interaction: Entity<CanvasInteractionState>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl StatusBar {
-    pub fn new(store: Entity<WorkspaceState>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&store, |_, _, cx| cx.notify());
+    pub fn new(
+        store: Entity<WorkspaceState>,
+        interaction: Entity<CanvasInteractionState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let sub_store = cx.observe(&store, |_, _, cx| cx.notify());
+        let sub_inter = cx.observe(&interaction, |_, _, cx| cx.notify());
         Self {
             store,
-            _subscriptions: vec![sub],
+            interaction,
+            _subscriptions: vec![sub_store, sub_inter],
         }
     }
 }
@@ -24,7 +34,8 @@ impl Render for StatusBar {
         let store = self.store.read(cx);
         let tab = store.active_tab();
         let format_lbl = tab.session.format.short_label();
-        let zoom_pct = tab.canvas_zoom * 100.0;
+        let role_lbl = tab.preferred_role.label();
+        let zoom_pct = self.interaction.read(cx).canvas_zoom * 100.0;
         let issue_cnt = tab.session.diagnostics.len();
         let range_txt = match tab.normalized_mark_range() {
             Some((s, e)) => format!("Range [I:#{s}..O:#{e}]"),
@@ -50,6 +61,7 @@ impl Render for StatusBar {
                     .gap_3()
                     .text_color(colors::text_muted())
                     .child(format!("Format: {format_lbl}"))
+                    .child(format!("Inspect Depth: {role_lbl}"))
                     .child(format!("Issues: {issue_cnt}"))
                     .child(range_txt)
                     .child(format!("Zoom: {zoom_pct:.0}%")),
