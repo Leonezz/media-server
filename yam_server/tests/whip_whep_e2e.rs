@@ -118,7 +118,7 @@ async fn test_whip_whep_http_signaling_end_to_end() {
         service_bus,
     );
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
 
     // Wait briefly for WebRtcServer to register ServiceBus handlers
@@ -452,7 +452,7 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
         service_bus,
     );
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -579,7 +579,7 @@ async fn test_observability_endpoints_and_topology_e2e() {
     )
     .with_observability(hub);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -798,7 +798,7 @@ async fn test_whip_whep_phase1_conflict_link_headers_and_auth_middleware() {
     .with_auth(auth)
     .with_ice_servers(vec![IceServerConfig::stun("stun:stun.example.net:3478")]);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
 
     sleep(Duration::from_millis(80)).await;
@@ -1018,7 +1018,7 @@ async fn test_zero_downtime_ice_restart_during_live_media() {
     )
     .with_observability(hub);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -1237,7 +1237,7 @@ async fn test_whep_empty_post_server_offer_and_patch_sdp_answer_e2e() {
         service_bus,
     );
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -1386,7 +1386,7 @@ async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
     )
     .with_observability(hub);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -1599,7 +1599,7 @@ async fn test_full_ice_cascading_with_in_process_turn_server_e2e() {
     .with_observability(hub)
     .with_ice_servers(vec![turn_cfg]);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -1789,7 +1789,7 @@ async fn test_whip_whep_rfc4588_rtx_bidirectional_loss_recovery_e2e() {
     )
     .with_observability(hub);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -2251,7 +2251,7 @@ async fn test_whip_to_whep_rfc8830_msid_passthrough_and_observability_e2e() {
     )
     .with_observability(hub);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 
@@ -2473,7 +2473,7 @@ async fn test_whip_whep_simulcast_three_layers_and_seamless_layer_switch_e2e() {
     )
     .with_observability(hub);
     tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
+        let _ = http_server.with_listener(listener).run().await;
     });
     sleep(Duration::from_millis(50)).await;
 

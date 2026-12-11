@@ -33,7 +33,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time,
 };
-use tokio_util::{bytes::Bytes, codec::Framed};
+use tokio_util::{bytes::Bytes, codec::Framed, sync::CancellationToken};
 use uuid::Uuid;
 use webrtc_formats::{rfc4571::Rfc4571Framed, sdp_extension::rfc8830::Msid};
 
@@ -66,12 +66,21 @@ enum TcpMuxEvent {
     Closed(u64),
 }
 
+struct PreparedWebRtcListeners {
+    udp_sockets: BoundUdpSockets,
+    tcp_v4: Option<TcpListener>,
+    tcp_v6: Option<TcpListener>,
+    tcp_port: Option<u16>,
+}
+
 pub struct WebRtcServer {
     config: WebRtcServerConfig,
     cert: ServerCertificate,
     stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
     service_bus: ServiceBus,
     obs_hub: ObservabilityHub,
+    prepared_listeners: Option<PreparedWebRtcListeners>,
+    shutdown: CancellationToken,
     ufrag_routes: HashMap<String, SessionEntry>,
     addr_routes: HashMap<SocketAddr, SessionEntry>,
     tag_routes: HashMap<u32, SessionEntry>,
@@ -97,6 +106,8 @@ impl WebRtcServer {
             stream_center_tx,
             service_bus,
             obs_hub: ObservabilityHub::noop(),
+            prepared_listeners: None,
+            shutdown: CancellationToken::new(),
             ufrag_routes: HashMap::new(),
             addr_routes: HashMap::new(),
             tag_routes: HashMap::new(),
@@ -111,7 +122,12 @@ impl WebRtcServer {
         self
     }
 
-    pub async fn run(mut self) -> WebRtcServerResult<()> {
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    fn bind_listeners(&self) -> WebRtcServerResult<PreparedWebRtcListeners> {
         let udp_sockets = bind_dual_stack_udp(&self.config.address, self.config.port)?;
         let udp_port = udp_sockets.port;
 
@@ -128,6 +144,37 @@ impl WebRtcServer {
         } else {
             (None, None, None)
         };
+
+        Ok(PreparedWebRtcListeners {
+            udp_sockets,
+            tcp_v4,
+            tcp_v6,
+            tcp_port,
+        })
+    }
+
+    pub fn bind(&mut self) -> WebRtcServerResult<(u16, Option<u16>)> {
+        let listeners = match self.prepared_listeners.take() {
+            Some(existing) => existing,
+            None => self.bind_listeners()?,
+        };
+        let ports = (listeners.udp_sockets.port, listeners.tcp_port);
+        self.prepared_listeners = Some(listeners);
+        Ok(ports)
+    }
+
+    pub async fn run(mut self) -> WebRtcServerResult<()> {
+        let shutdown = self.shutdown.clone();
+        let PreparedWebRtcListeners {
+            udp_sockets,
+            tcp_v4,
+            tcp_v6,
+            tcp_port,
+        } = match self.prepared_listeners.take() {
+            Some(prepared) => prepared,
+            None => self.bind_listeners()?,
+        };
+        let udp_port = udp_sockets.port;
 
         let active_candidate_ips: Vec<IpAddr> = self
             .config
@@ -169,6 +216,10 @@ impl WebRtcServer {
 
         loop {
             tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("WebRtcServer shutting down gracefully");
+                    return Ok(());
+                }
                 recv4 = recv_udp_opt(udp_sockets.v4.as_deref(), &mut recv_buf_v4) => {
                     match recv4 {
                         Ok((n, src_addr)) => {

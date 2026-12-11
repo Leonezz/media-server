@@ -164,6 +164,28 @@ impl From<&HashMap<String, String>> for ParsedContext {
     }
 }
 
+/// Configurable buffer/retention limits for a [`StreamSource`].
+#[derive(Debug, Clone)]
+pub struct StreamSourceLimits {
+    pub gop_max_duration_ms: u64,
+    pub gop_max_frames: usize,
+    pub layer_gop_max_frames: usize,
+    pub mix_queue_max_frames: usize,
+    pub mix_queue_max_audio_only: usize,
+}
+
+impl Default for StreamSourceLimits {
+    fn default() -> Self {
+        Self {
+            gop_max_duration_ms: 60_000,
+            gop_max_frames: 8_000,
+            layer_gop_max_frames: 4_000,
+            mix_queue_max_frames: 600,
+            mix_queue_max_audio_only: 50,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SimulcastLayerCache {
     gop_cache: GopQueue,
@@ -172,9 +194,9 @@ struct SimulcastLayerCache {
 }
 
 impl SimulcastLayerCache {
-    fn new() -> Self {
+    fn new(gop_max_duration_ms: u64, layer_gop_max_frames: usize) -> Self {
         Self {
-            gop_cache: GopQueue::new(6_0000, 4000),
+            gop_cache: GopQueue::new(gop_max_duration_ms, layer_gop_max_frames.max(1) as u64),
             last_frame_at: None,
             pixel_area: 0,
         }
@@ -199,6 +221,7 @@ pub struct StreamSource {
     layer_caches: HashMap<String, SimulcastLayerCache>,
     gop_cache: GopQueue,
     mix_queue: MixQueue,
+    limits: StreamSourceLimits,
     obs: StreamSourceObs,
 }
 
@@ -215,17 +238,54 @@ impl StreamSource {
         stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
         obs: StreamSourceObs,
     ) -> Self {
+        Self::new_with_limits(
+            stream_name,
+            app,
+            data_receiver,
+            signal_receiver,
+            subscriber_control_receiver,
+            publisher_control_sender,
+            data_distributer,
+            stream_dynamic_info,
+            StreamSourceLimits::default(),
+            obs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_limits(
+        stream_name: &str,
+        app: &str,
+        data_receiver: mpsc::Receiver<MediaFrame>,
+        signal_receiver: mpsc::Receiver<StreamSignal>,
+        subscriber_control_receiver: mpsc::Receiver<StreamControl>,
+        publisher_control_sender: mpsc::Sender<StreamControl>,
+        data_distributer: Arc<RwLock<HashMap<Uuid, SubscribeHandler>>>,
+        stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
+        limits: StreamSourceLimits,
+        obs: StreamSourceObs,
+    ) -> Self {
         let identifier = StreamIdentifier {
             stream_name: stream_name.to_string(),
             app: app.to_string(),
         };
+        let gop_cache = GopQueue::new(
+            limits.gop_max_duration_ms,
+            limits.gop_max_frames.max(1) as u64,
+        );
+        let mix_queue = MixQueue::new(
+            limits.mix_queue_max_frames.max(1),
+            limits.mix_queue_max_audio_only.max(1),
+        )
+        .with_drain_timeout(Duration::from_millis(500))
+        .with_av_sync_tolerance(Duration::from_millis(80));
         Self {
             identifier,
             publish_start_time: SystemTime::now(),
             data_receiver,
             data_distributer,
             stream_dynamic_info,
-            gop_cache: GopQueue::new(6_0000, 8000),
+            gop_cache,
             status: StreamStatus::NotStarted,
             signal_receiver,
             subscriber_control_receiver,
@@ -234,18 +294,20 @@ impl StreamSource {
             last_layer_keyframe_request: HashMap::new(),
             declared_simulcast_rids: Vec::new(),
             layer_caches: HashMap::new(),
-            mix_queue: MixQueue::new(600, 50)
-                .with_drain_timeout(Duration::from_millis(500))
-                .with_av_sync_tolerance(Duration::from_millis(80)),
+            mix_queue,
+            limits,
             obs,
         }
     }
 
     pub fn with_simulcast_rids(mut self, rids: Vec<String>) -> Self {
         for rid in &rids {
-            self.layer_caches
-                .entry(rid.clone())
-                .or_insert_with(SimulcastLayerCache::new);
+            self.layer_caches.entry(rid.clone()).or_insert_with(|| {
+                SimulcastLayerCache::new(
+                    self.limits.gop_max_duration_ms,
+                    self.limits.layer_gop_max_frames,
+                )
+            });
         }
         self.declared_simulcast_rids = rids;
         self
@@ -467,10 +529,12 @@ impl StreamSource {
         let frame_layer = frame.video_layer().map(str::to_owned);
 
         let is_primary_or_non_layered = if let Some(ref rid) = frame_layer {
-            let entry = self
-                .layer_caches
-                .entry(rid.clone())
-                .or_insert_with(SimulcastLayerCache::new);
+            let entry = self.layer_caches.entry(rid.clone()).or_insert_with(|| {
+                SimulcastLayerCache::new(
+                    self.limits.gop_max_duration_ms,
+                    self.limits.layer_gop_max_frames,
+                )
+            });
             match &frame {
                 MediaFrame::VideoConfig { config, .. } => {
                     if let Some((w, h)) = config.dimensions() {
@@ -638,108 +702,146 @@ impl StreamSource {
 
         let mut invalid_ids = vec![];
         let mut pending_pli_layers: Vec<String> = Vec::new();
-        for (key, handler) in &mut self.data_distributer.write().await.iter_mut() {
-            if (!handler.stat.audio_sh_sent && !handler.parsed_context.video_only)
-                || (!handler.stat.video_sh_sent && !handler.parsed_context.audio_only)
-            {
-                if let Some(pli_rid) = self.on_new_consumer(key, handler, now, update_stat).await?
-                    && !pending_pli_layers.contains(&pli_rid)
+        let mut pending_new_consumers: Vec<(Uuid, SubscribeHandler)> = Vec::new();
+        {
+            let mut dist = self.data_distributer.write().await;
+            for (key, handler) in dist.iter_mut() {
+                if (!handler.stat.audio_sh_sent && !handler.parsed_context.video_only)
+                    || (!handler.stat.video_sh_sent && !handler.parsed_context.audio_only)
                 {
-                    pending_pli_layers.push(pli_rid);
-                }
-            } else {
-                if handler.parsed_context.audio_only && frame.is_video() {
-                    continue;
-                }
-                if handler.parsed_context.video_only && frame.is_audio() {
-                    continue;
-                }
-
-                if let Some(ref rid) = frame_layer {
-                    // 1. Stall fallback: if the subscriber's active layer stopped producing frames,
-                    // schedule a switch to `best_alive_rid`.
-                    if let Some(ref active_rid) = handler.layer_state.active_layer
-                        && handler.layer_state.pending_layer.is_none()
-                    {
-                        let active_stalled = self.layer_caches.get(active_rid).is_none_or(|c| {
-                            c.last_frame_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= LAYER_STALL_TIMEOUT
-                            })
-                        });
-                        if active_stalled
-                            && let Some(ref fallback) = best_alive_rid
-                            && fallback != active_rid
-                        {
-                            handler.layer_state.pending_layer = Some(fallback.clone());
-                            if !pending_pli_layers.contains(fallback) {
-                                pending_pli_layers.push(fallback.clone());
-                            }
-                        } else if handler.layer_state.preferred_layer.is_none()
-                            && best_alive_rid.as_deref() == Some(rid.as_str())
-                            && active_rid != rid
-                            && frame.is_video_key_frame()
-                        {
-                            // Auto mode: opportunistically upgrade to higher primary layer on keyframe!
-                            handler.layer_state.pending_layer = Some(rid.clone());
-                        }
-                    }
-
-                    // 2. Complete pending Simulcast layer switch cleanly on IDR keyframe boundary!
-                    if frame.is_video_key_frame()
-                        && handler.layer_state.pending_layer.as_deref() == Some(rid.as_str())
-                    {
-                        if let Some(layer_cfg) = self
-                            .layer_caches
-                            .get(rid)
-                            .and_then(|c| c.gop_cache.video_config.as_ref())
-                        {
-                            let cfg_frame = MediaFrame::VideoConfig {
-                                timestamp_nano: frame.get_presentation_timestamp_ns(),
-                                config: Box::new(layer_cfg.clone()),
-                                layer_id: Some(rid.clone()),
-                            };
-                            let cfg_res = handler.data_sender.try_send(cfg_frame.clone());
-                            update_stat(
-                                &mut handler.stat,
-                                &handler.endpoint,
-                                &handler.play_protocol,
-                                &cfg_frame,
-                                cfg_res.is_err(),
-                            );
-                        }
-                        if handler
-                            .layer_state
-                            .active_layer
-                            .as_deref()
-                            .is_some_and(|prev| prev != rid.as_str())
-                        {
-                            handler.layer_state.switch_count += 1;
-                        }
-                        handler.layer_state.active_layer = Some(rid.clone());
-                        handler.layer_state.pending_layer = None;
-                    }
-
-                    // 3. Only forward video frames belonging to this subscriber's active `rid`.
-                    if handler.layer_state.active_layer.as_deref() != Some(rid.as_str()) {
+                    pending_new_consumers.push((
+                        *key,
+                        SubscribeHandler {
+                            id: handler.id,
+                            endpoint: handler.endpoint.clone(),
+                            context: HashMap::new(),
+                            parsed_context: handler.parsed_context.clone(),
+                            data_sender: handler.data_sender.clone(),
+                            stat: handler.stat.clone(),
+                            play_protocol: handler.play_protocol.clone(),
+                            layer_state: handler.layer_state.clone(),
+                        },
+                    ));
+                } else {
+                    if handler.parsed_context.audio_only && frame.is_video() {
                         continue;
                     }
-                }
+                    if handler.parsed_context.video_only && frame.is_audio() {
+                        continue;
+                    }
 
-                let res = handler.data_sender.try_send(frame.clone());
-                if res.is_err() {
-                    tracing::error!("distribute frame data to {} failed: {:?}", key, res);
-                    invalid_ids.push(*key);
+                    if let Some(ref rid) = frame_layer {
+                        // 1. Stall fallback: if the subscriber's active layer stopped producing frames,
+                        // schedule a switch to `best_alive_rid`.
+                        if let Some(ref active_rid) = handler.layer_state.active_layer
+                            && handler.layer_state.pending_layer.is_none()
+                        {
+                            let active_stalled =
+                                self.layer_caches.get(active_rid).is_none_or(|c| {
+                                    c.last_frame_at.is_none_or(|t| {
+                                        now.saturating_duration_since(t) >= LAYER_STALL_TIMEOUT
+                                    })
+                                });
+                            if active_stalled
+                                && let Some(ref fallback) = best_alive_rid
+                                && fallback != active_rid
+                            {
+                                handler.layer_state.pending_layer = Some(fallback.clone());
+                                if !pending_pli_layers.contains(fallback) {
+                                    pending_pli_layers.push(fallback.clone());
+                                }
+                            } else if handler.layer_state.preferred_layer.is_none()
+                                && best_alive_rid.as_deref() == Some(rid.as_str())
+                                && active_rid != rid
+                                && frame.is_video_key_frame()
+                            {
+                                // Auto mode: opportunistically upgrade to higher primary layer on keyframe!
+                                handler.layer_state.pending_layer = Some(rid.clone());
+                            }
+                        }
+
+                        // 2. Complete pending Simulcast layer switch cleanly on IDR keyframe boundary!
+                        if frame.is_video_key_frame()
+                            && handler.layer_state.pending_layer.as_deref() == Some(rid.as_str())
+                        {
+                            if let Some(layer_cfg) = self
+                                .layer_caches
+                                .get(rid)
+                                .and_then(|c| c.gop_cache.video_config.as_ref())
+                            {
+                                let cfg_frame = MediaFrame::VideoConfig {
+                                    timestamp_nano: frame.get_presentation_timestamp_ns(),
+                                    config: Box::new(layer_cfg.clone()),
+                                    layer_id: Some(rid.clone()),
+                                };
+                                let cfg_res = handler.data_sender.try_send(cfg_frame.clone());
+                                update_stat(
+                                    &mut handler.stat,
+                                    &handler.endpoint,
+                                    &handler.play_protocol,
+                                    &cfg_frame,
+                                    cfg_res.is_err(),
+                                );
+                            }
+                            if handler
+                                .layer_state
+                                .active_layer
+                                .as_deref()
+                                .is_some_and(|prev| prev != rid.as_str())
+                            {
+                                handler.layer_state.switch_count += 1;
+                            }
+                            handler.layer_state.active_layer = Some(rid.clone());
+                            handler.layer_state.pending_layer = None;
+                        }
+
+                        // 3. Only forward video frames belonging to this subscriber's active `rid`.
+                        if handler.layer_state.active_layer.as_deref() != Some(rid.as_str()) {
+                            continue;
+                        }
+                    }
+
+                    let res = handler.data_sender.try_send(frame.clone());
+                    if res.is_err() {
+                        tracing::error!("distribute frame data to {} failed: {:?}", key, res);
+                        invalid_ids.push(*key);
+                    }
+                    if frame.is_video_key_frame() {
+                        handler.stat.first_key_frame_sent = true;
+                    }
+                    update_stat(
+                        &mut handler.stat,
+                        &handler.endpoint,
+                        &handler.play_protocol,
+                        &frame,
+                        res.is_err(),
+                    );
                 }
-                if frame.is_video_key_frame() {
-                    handler.stat.first_key_frame_sent = true;
+            }
+        }
+
+        // Replay GOP cache / initial sequence headers outside `data_distributer` write lock so
+        // concurrent subscribe/unsubscribe/describe operations are never blocked.
+        let mut replayed_updates: Vec<(Uuid, PlayStat, SubscriberLayerState)> =
+            Vec::with_capacity(pending_new_consumers.len());
+        for (key, mut handler) in pending_new_consumers {
+            if let Some(pli_rid) = self
+                .on_new_consumer(&key, &mut handler, now, update_stat)
+                .await?
+                && !pending_pli_layers.contains(&pli_rid)
+            {
+                pending_pli_layers.push(pli_rid);
+            }
+            replayed_updates.push((key, handler.stat, handler.layer_state));
+        }
+
+        if !replayed_updates.is_empty() {
+            let mut dist = self.data_distributer.write().await;
+            for (key, stat, layer_state) in replayed_updates {
+                if let Some(handler) = dist.get_mut(&key) {
+                    handler.stat = stat;
+                    handler.layer_state = layer_state;
                 }
-                update_stat(
-                    &mut handler.stat,
-                    &handler.endpoint,
-                    &handler.play_protocol,
-                    &frame,
-                    res.is_err(),
-                );
             }
         }
 
@@ -756,6 +858,20 @@ impl StreamSource {
                 dist.retain(|key, value| {
                     if invalid_ids.contains(key) {
                         tracing::info!("remove invalid subscriber: {}, {:?}", key, value);
+                        let node_id = value
+                            .endpoint
+                            .session_id
+                            .clone()
+                            .unwrap_or_else(|| key.to_string());
+                        observability::obs_event!(
+                            warn,
+                            node = %node_id,
+                            stream = %stream_key_str,
+                            domain = "media",
+                            kind = "subscriber.kicked",
+                            reason = "send_failed",
+                            protocol = %play_protocol_label(&value.play_protocol),
+                        );
                         return false;
                     }
                     true

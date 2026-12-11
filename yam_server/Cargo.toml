@@ -17,6 +17,7 @@ otlp = ["observability/otlp", "http-server/otlp"]
 
 [dependencies]
 tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true }
@@ -43,7 +44,6 @@ moq-formats = { workspace = true }
 rtp-formats = { workspace = true }
 serde_json = { workspace = true }
 stun-formats = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-server = { workspace = true }
 webrtc-client = { workspace = true }

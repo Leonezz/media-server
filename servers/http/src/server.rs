@@ -18,6 +18,7 @@ use server_utils::{
 };
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{DynamicCertHashesGetter, HttpServerConfig, ServerProtocolsInfo},
@@ -39,6 +40,8 @@ pub struct HttpServerContext {
 
 pub struct HttpServer {
     context: HttpServerContext,
+    listener: Option<tokio::net::TcpListener>,
+    shutdown: CancellationToken,
 }
 
 impl HttpServer {
@@ -59,7 +62,19 @@ impl HttpServer {
                 auth: noop_auth_middleware(),
                 ice_servers: Vec::new(),
             },
+            listener: None,
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    pub fn with_listener(mut self, listener: tokio::net::TcpListener) -> Self {
+        self.listener = Some(listener);
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     pub fn with_observability(mut self, observability: ObservabilityHub) -> Self {
@@ -190,33 +205,42 @@ impl HttpServer {
             .with_state(context)
     }
 
-    pub async fn run(&mut self) -> HttpServerResult<()> {
-        tracing::info!("http server is running, config: {:?}", self.context.config);
+    pub async fn bind(&mut self) -> HttpServerResult<std::net::SocketAddr> {
+        if let Some(ref listener) = self.listener {
+            return Ok(listener.local_addr()?);
+        }
         let listener =
             tokio::net::TcpListener::bind((self.context.config.address, self.context.config.port))
-                .await
-                .unwrap();
-        self.serve_with_listener(listener).await
+                .await?;
+        let addr = listener.local_addr()?;
+        self.listener = Some(listener);
+        Ok(addr)
     }
 
-    pub async fn serve_with_listener(
-        &self,
-        listener: tokio::net::TcpListener,
-    ) -> HttpServerResult<()> {
+    pub async fn run(mut self) -> HttpServerResult<()> {
+        tracing::info!("http server is running, config: {:?}", self.context.config);
+        let listener = match self.listener.take() {
+            Some(l) => l,
+            None => {
+                tokio::net::TcpListener::bind((
+                    self.context.config.address,
+                    self.context.config.port,
+                ))
+                .await?
+            }
+        };
         let app = Self::build_router(self.context.clone());
-        match axum::serve(listener, app).await {
-            Ok(res) => {
-                tracing::info!(
-                    "http server exit successfully, config: {:?}",
-                    self.context.config
-                );
-                tracing::debug!("http server exit res: {:?}", res);
-            }
-            Err(err) => {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(self.shutdown.cancelled_owned())
+            .await
+            .map_err(|err| {
                 tracing::error!("http server exit with err: {:?}", err);
-            }
-        }
-
+                HttpServerError::Io(err)
+            })?;
+        tracing::info!(
+            "http server exited gracefully, config: {:?}",
+            self.context.config
+        );
         Ok(())
     }
 }
@@ -338,7 +362,7 @@ mod tests {
         .with_auth(BearerTokenAuthMiddleware::shared(["top-secret".to_owned()]));
 
         let task = tokio::spawn(async move {
-            let _ = srv.serve_with_listener(listener).await;
+            let _ = srv.with_listener(listener).run().await;
         });
 
         for path in [

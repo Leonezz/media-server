@@ -68,5 +68,16 @@ async fn async_main() {
         otlp_layer,
     );
 
-    yam_server::app_run_with_observability(config, obs_hub).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_token = shutdown.clone();
+    tokio::spawn(async move {
+        yam_server::shutdown_signal().await;
+        signal_token.cancel();
+    });
+
+    if let Err(err) = yam_server::app_run_with_shutdown(config, obs_hub, shutdown).await {
+        tracing::error!("yam_server exited with error: {err}");
+        eprintln!("yam_server exited with error: {err}");
+        process::exit(1);
+    }
 }

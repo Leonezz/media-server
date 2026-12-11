@@ -17,6 +17,8 @@ pub enum HttpServerError {
     },
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("common http internal error: {0}")]
     InternalError(String),
     #[error("invalid request payload type: {0}")]
@@ -61,6 +63,10 @@ impl IntoResponse for HttpServerError {
             Self::Forbidden(body) => response_builder
                 .status(axum::http::StatusCode::FORBIDDEN)
                 .body(Body::from(body))
+                .unwrap(),
+            Self::Io(err) => response_builder
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from(err.to_string()))
                 .unwrap(),
             Self::InternalError(body) => response_builder
                 .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
