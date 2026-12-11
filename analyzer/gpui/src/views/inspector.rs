@@ -15,6 +15,7 @@ use crate::{
 
 pub fn render_inspector_zone(
     tab: &SessionTab,
+    width: f32,
     _window: &mut Window,
     cx: &mut Context<AnalyzerWorkbench>,
 ) -> impl IntoElement + use<> {
@@ -22,8 +23,8 @@ pub fn render_inspector_zone(
     let issue_count = tab.session.diagnostics.len();
 
     div()
-        .w(px(500.))
-        .min_w(px(380.))
+        .w(px(width))
+        .min_w(px(320.))
         .h_full()
         .bg(colors::bg_panel())
         .border_l_1()

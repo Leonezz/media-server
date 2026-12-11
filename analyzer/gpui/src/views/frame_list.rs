@@ -12,6 +12,7 @@ use crate::{
 
 pub fn render_list_zone(
     tab: &SessionTab,
+    width: f32,
     _window: &mut Window,
     cx: &mut Context<AnalyzerWorkbench>,
 ) -> impl IntoElement + use<> {
@@ -23,8 +24,8 @@ pub fn render_list_zone(
     };
 
     div()
-        .w(px(360.))
-        .min_w(px(280.))
+        .w(px(width))
+        .min_w(px(220.))
         .h_full()
         .bg(colors::bg_panel())
         .border_r_1()

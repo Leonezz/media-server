@@ -1,11 +1,11 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{cell::Cell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc};
 
 use analyzer_core::{
-    AnalysisSession, FilterExpr, FilterMode, FrameId, FrameKind, InspectView, LineageBreadcrumb,
-    PacketId, QuickFilter, SignalingId, SubUnitId, inspect_layer,
+    AnalysisSession, ExportRange, FilterExpr, FilterMode, FrameId, FrameKind, InspectView,
+    LineageBreadcrumb, PacketId, QuickFilter, SignalingId, SubUnitId, inspect_layer,
 };
 use analyzer_decode::{ChannelView, DecodeState, DiagnosticSoftwareDecoder, VideoDecoder};
-use gpui::{RenderImage, Window};
+use gpui::{Bounds, Pixels, Point, RenderImage, Window};
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
 use wire_codec::NodeId;
@@ -47,7 +47,7 @@ pub enum FilterPreset {
 impl FilterPreset {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::None => "All Frames",
+            Self::None => "",
             Self::Keyframes => "frame.type == \"key\"",
             Self::Errors => "frame.has_issue == true",
             Self::VideoOnly => "track.kind == \"video\"",
@@ -58,6 +58,7 @@ impl FilterPreset {
 
 pub struct SessionTab {
     pub title: String,
+    pub source_path: Option<PathBuf>,
     pub session: Arc<AnalysisSession>,
     pub decoder: DiagnosticSoftwareDecoder,
 
@@ -76,22 +77,30 @@ pub struct SessionTab {
     pub cached_render_image: Option<Arc<RenderImage>>,
     pub channel_view: ChannelView,
     pub probe_coord: (u32, u32),
+    pub probe_locked: bool,
+    pub canvas_zoom: f32,
+    pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub show_histogram: bool,
 
     pub filter_mode: FilterMode,
     pub quick_filter: QuickFilter,
     pub filter_preset: FilterPreset,
+    pub filter_input: String,
+    pub filter_error: Option<String>,
     pub compiled_expr: Option<FilterExpr>,
     pub list_tab: ListViewTab,
     pub inspector_tab: InspectorTab,
     pub timeline_axis: TimelineAxisMode,
+
+    pub mark_in: Option<usize>,
+    pub mark_out: Option<usize>,
 
     /// Filtered frame IDs (or all frame IDs in Highlight mode) for Zone 2 `uniform_list`.
     pub visible_frame_ids: Vec<(FrameId, bool)>,
 }
 
 impl SessionTab {
-    pub fn new(title: String, session: AnalysisSession) -> Self {
+    pub fn new(title: String, source_path: Option<PathBuf>, session: AnalysisSession) -> Self {
         let initial_frame = session
             .frames
             .iter()
@@ -101,6 +110,7 @@ impl SessionTab {
 
         let mut tab = Self {
             title,
+            source_path,
             session: Arc::new(session),
             decoder: DiagnosticSoftwareDecoder::new(),
             selected_frame: None,
@@ -121,14 +131,21 @@ impl SessionTab {
             cached_render_image: None,
             channel_view: ChannelView::Rgb,
             probe_coord: (96, 64),
+            probe_locked: false,
+            canvas_zoom: 1.0,
+            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             show_histogram: false,
             filter_mode: FilterMode::Highlight,
             quick_filter: QuickFilter::default(),
             filter_preset: FilterPreset::None,
+            filter_input: String::new(),
+            filter_error: None,
             compiled_expr: None,
             list_tab: ListViewTab::MediaFrames,
             inspector_tab: InspectorTab::SyntaxHex,
             timeline_axis: TimelineAxisMode::IndexUniform,
+            mark_in: None,
+            mark_out: None,
             visible_frame_ids: Vec::new(),
         };
 
@@ -157,11 +174,21 @@ impl SessionTab {
 
     pub fn set_filter_preset(&mut self, preset: FilterPreset) {
         self.filter_preset = preset;
-        self.compiled_expr = match preset {
-            FilterPreset::None => None,
-            _ => FilterExpr::parse(preset.label()).ok().flatten(),
-        };
-        self.recompute_visible_frames();
+        self.filter_input = preset.label().to_owned();
+        self.apply_filter_input();
+    }
+
+    pub fn apply_filter_input(&mut self) {
+        match FilterExpr::parse(&self.filter_input) {
+            Ok(expr) => {
+                self.compiled_expr = expr;
+                self.filter_error = None;
+                self.recompute_visible_frames();
+            }
+            Err(err) => {
+                self.filter_error = Some(err.to_string());
+            }
+        }
     }
 
     pub fn toggle_filter_mode(&mut self) {
@@ -170,6 +197,137 @@ impl SessionTab {
             FilterMode::Highlight => FilterMode::Filter,
         };
         self.recompute_visible_frames();
+    }
+
+    pub fn set_mark_in(&mut self) {
+        if let Some(fid) = self.selected_frame {
+            self.mark_in = Some(fid.0 as usize);
+        }
+    }
+
+    pub fn set_mark_out(&mut self) {
+        if let Some(fid) = self.selected_frame {
+            self.mark_out = Some(fid.0 as usize);
+        }
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.mark_in = None;
+        self.mark_out = None;
+    }
+
+    pub fn normalized_mark_range(&self) -> Option<(usize, usize)> {
+        if self.session.frames.is_empty() {
+            return None;
+        }
+        let max_idx = self.session.frames.len() - 1;
+        match (self.mark_in, self.mark_out) {
+            (Some(a), Some(b)) => Some((a.min(b).min(max_idx), a.max(b).min(max_idx))),
+            (Some(a), None) => Some((a.min(max_idx), max_idx)),
+            (None, Some(b)) => Some((0, b.min(max_idx))),
+            (None, None) => None,
+        }
+    }
+
+    pub fn effective_export_range(&self) -> Option<ExportRange> {
+        if let Some((start_frame, end_frame)) = self.normalized_mark_range() {
+            return Some(ExportRange {
+                start_frame,
+                end_frame,
+                snap_to_gop_idr: true,
+            });
+        }
+        let cur = self.selected_frame.map(|id| id.0 as usize).unwrap_or(0);
+        if cur < self.session.frames.len() {
+            Some(ExportRange {
+                start_frame: cur,
+                end_frame: cur,
+                snap_to_gop_idr: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.canvas_zoom = zoom.clamp(1.0, 8.0);
+    }
+
+    pub fn adjust_zoom(&mut self, factor: f32) {
+        self.set_zoom(self.canvas_zoom * factor);
+    }
+
+    pub fn decoded_dimensions(&self) -> Option<(u32, u32)> {
+        match &self.decode_state {
+            Some(DecodeState::Ready(f)) => Some((f.width, f.height)),
+            Some(DecodeState::CorruptedBestEffort { frame, .. }) => {
+                Some((frame.width, frame.height))
+            }
+            _ => None,
+        }
+    }
+
+    /// Map a window mouse position inside Zone 3's viewport onto exact decoded video pixel `(x, y)`,
+    /// accounting for `ObjectFit::Contain` letterbox/pillarbox margins and `canvas_zoom`.
+    pub fn map_window_pos_to_pixel(&self, pos: Point<Pixels>) -> Option<(u32, u32)> {
+        let (frame_w, frame_h) = self.decoded_dimensions()?;
+        if frame_w == 0 || frame_h == 0 {
+            return None;
+        }
+        let bounds = self.viewport_bounds.get();
+        let vw: f32 = bounds.size.width.into();
+        let vh: f32 = bounds.size.height.into();
+        if vw <= 1.0 || vh <= 1.0 {
+            return None;
+        }
+
+        let origin_x: f32 = bounds.origin.x.into();
+        let origin_y: f32 = bounds.origin.y.into();
+        let mx: f32 = pos.x.into();
+        let my: f32 = pos.y.into();
+
+        if mx < origin_x || mx > origin_x + vw || my < origin_y || my > origin_y + vh {
+            return None;
+        }
+
+        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
+        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
+        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
+        let img_left = origin_x + (vw - disp_w) * 0.5;
+        let img_top = origin_y + (vh - disp_h) * 0.5;
+
+        let rel_x = ((mx - img_left) / disp_w).clamp(0.0, 0.999_99);
+        let rel_y = ((my - img_top) / disp_h).clamp(0.0, 0.999_99);
+        Some((
+            (rel_x * frame_w as f32).floor() as u32,
+            (rel_y * frame_h as f32).floor() as u32,
+        ))
+    }
+
+    /// Convert `probe_coord` back into normalized `(u, v)` `[0.0..1.0]` inside the rendered viewport box.
+    pub fn probe_normalized_viewport_pos(&self) -> Option<(f32, f32)> {
+        let (frame_w, frame_h) = self.decoded_dimensions()?;
+        let bounds = self.viewport_bounds.get();
+        let vw: f32 = bounds.size.width.into();
+        let vh: f32 = bounds.size.height.into();
+        if vw <= 1.0 || vh <= 1.0 || frame_w == 0 || frame_h == 0 {
+            return None;
+        }
+        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
+        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
+        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
+        let img_left = (vw - disp_w) * 0.5;
+        let img_top = (vh - disp_h) * 0.5;
+
+        let px_x = (self.probe_coord.0.min(frame_w - 1) as f32 + 0.5) / frame_w as f32;
+        let px_y = (self.probe_coord.1.min(frame_h - 1) as f32 + 0.5) / frame_h as f32;
+        let vx = (img_left + px_x * disp_w) / vw;
+        let vy = (img_top + px_y * disp_h) / vh;
+        if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
+            Some((vx, vy))
+        } else {
+            None
+        }
     }
 
     /// Update selection across Timeline, List, Canvas decode, and Zone 4 Inspector.
@@ -381,5 +539,60 @@ impl SessionTab {
         if let Some(fid) = target {
             self.select_frame(fid, window);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use analyzer_core::demo;
+    use gpui::{point, px};
+
+    use super::*;
+
+    #[test]
+    fn test_pixel_mapping_filter_and_mark_range() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let mut tab = SessionTab::new("demo.flv".to_owned(), None, session);
+
+        // Decoded diagnostic frame is 320x180 (16:9). Place it in a 640x480 box -> 640x360 with 60px top/bottom letterbox.
+        tab.viewport_bounds.set(Bounds {
+            origin: point(px(100.0), px(50.0)),
+            size: gpui::size(px(640.0), px(480.0)),
+        });
+        // Center of box -> pixel (160, 90)
+        assert_eq!(
+            tab.map_window_pos_to_pixel(point(px(420.0), px(290.0))),
+            Some((160, 90))
+        );
+        // Outside box -> None
+        assert_eq!(
+            tab.map_window_pos_to_pixel(point(px(10.0), px(290.0))),
+            None
+        );
+
+        // Live filter input validation
+        tab.filter_input = "frame.type == \"key\"".to_owned();
+        tab.apply_filter_input();
+        assert!(tab.filter_error.is_none());
+        let key_matches = tab.visible_frame_ids.iter().filter(|(_, m)| *m).count();
+        assert_eq!(key_matches, tab.session.summary.keyframe_count);
+
+        tab.filter_input = "frame.type == \"unterminated".to_owned();
+        tab.apply_filter_input();
+        assert!(tab.filter_error.is_some());
+
+        // [mark_in..=mark_out] normalization
+        tab.mark_in = Some(6);
+        tab.mark_out = Some(2);
+        assert_eq!(tab.normalized_mark_range(), Some((2, 6)));
+        assert_eq!(
+            tab.effective_export_range(),
+            Some(ExportRange {
+                start_frame: 2,
+                end_frame: 6,
+                snap_to_gop_idr: true
+            })
+        );
     }
 }

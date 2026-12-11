@@ -23,7 +23,7 @@ fn main() {
         match AnalysisSession::open_file(&path) {
             Ok(session) => {
                 let title = session.name.clone();
-                sessions.push((title, session));
+                sessions.push((title, Some(path), session));
             }
             Err(err) => {
                 tracing::error!(?path, "failed to open stream: {err}");
@@ -36,7 +36,7 @@ fn main() {
         let demo_session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
                 .expect("built-in demo stream loads");
-        sessions.push(("demo.flv (built-in)".to_owned(), demo_session));
+        sessions.push(("demo.flv (built-in)".to_owned(), None, demo_session));
     }
 
     application().run(move |cx: &mut App| {

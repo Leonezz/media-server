@@ -1,7 +1,8 @@
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
-    Context, InteractiveElement, IntoElement, ObjectFit, ParentElement, StatefulInteractiveElement,
-    Styled, StyledImage, Window, div, img, prelude::FluentBuilder, px, rgb,
+    Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, ScrollDelta,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img,
+    prelude::FluentBuilder, px, rgb,
 };
 
 use crate::{state::SessionTab, theme::colors, views::workbench::AnalyzerWorkbench};
@@ -13,6 +14,7 @@ pub fn render_canvas_zone(
 ) -> impl IntoElement + use<> {
     let active_channel = tab.channel_view;
     let show_hist = tab.show_histogram;
+    let zoom = tab.canvas_zoom;
     let frame_info = tab
         .selected_frame
         .and_then(|id| tab.session.frame(id))
@@ -29,7 +31,7 @@ pub fn render_canvas_zone(
 
     div()
         .flex_1()
-        .min_w(px(280.))
+        .min_w(px(260.))
         .h_full()
         .bg(colors::bg_canvas())
         .flex()
@@ -81,6 +83,31 @@ pub fn render_canvas_zone(
                                     cx.notify();
                                 }))
                                 .child("Histogram"),
+                        )
+                        .child(
+                            div()
+                                .ml_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(zoom_btn("-", "zoom-out", 1.0 / 1.25, cx))
+                                .child(
+                                    div()
+                                        .id("zoom-reset")
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(colors::bg_surface())
+                                        .text_color(colors::text_secondary())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.active_tab_mut().set_zoom(1.0);
+                                            cx.notify();
+                                        }))
+                                        .child(format!("{:.0}%", zoom * 100.0)),
+                                )
+                                .child(zoom_btn("+", "zoom-in", 1.25, cx)),
                         ),
                 )
                 .child(
@@ -106,6 +133,28 @@ pub fn render_canvas_zone(
         )
         // Bottom Pixel Probe HUD + optional YUV Histogram
         .child(render_probe_and_histogram(tab, cx))
+}
+
+fn zoom_btn(
+    label: &'static str,
+    id: &'static str,
+    factor: f32,
+    cx: &mut Context<AnalyzerWorkbench>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py(px(2.))
+        .rounded_sm()
+        .text_xs()
+        .bg(colors::bg_elevated())
+        .text_color(colors::text_primary())
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _ev, _w, cx| {
+            this.active_tab_mut().adjust_zoom(factor);
+            cx.notify();
+        }))
+        .child(label)
 }
 
 fn channel_btn(
@@ -211,10 +260,10 @@ fn render_viewport_content(
                         .text_color(colors::warn_amber())
                         .child(format!("CORRUPTED BEST-EFFORT DECODE · {reason_txt}")),
                 )
-                .child(render_image_frame(tab))
+                .child(render_image_frame(tab, cx))
                 .into_any_element()
         }
-        Some(DecodeState::Ready(_)) => render_image_frame(tab).into_any_element(),
+        Some(DecodeState::Ready(_)) => render_image_frame(tab, cx).into_any_element(),
         None => div()
             .text_xs()
             .text_color(colors::text_muted())
@@ -223,8 +272,18 @@ fn render_viewport_content(
     }
 }
 
-fn render_image_frame(tab: &SessionTab) -> impl IntoElement {
+fn render_image_frame(tab: &SessionTab, cx: &mut Context<AnalyzerWorkbench>) -> impl IntoElement {
+    let bounds_cell = tab.viewport_bounds.clone();
+    let crosshair = tab.probe_normalized_viewport_pos();
+    let locked = tab.probe_locked;
+    let zoom = tab.canvas_zoom;
+    let bounds_now = tab.viewport_bounds.get();
+    let vw: f32 = bounds_now.size.width.into();
+    let vh: f32 = bounds_now.size.height.into();
+
     div()
+        .id("video-viewport")
+        .relative()
         .w_full()
         .flex_1()
         .min_h_0()
@@ -236,12 +295,86 @@ fn render_image_frame(tab: &SessionTab) -> impl IntoElement {
         .items_center()
         .justify_center()
         .overflow_hidden()
+        .cursor_crosshair()
+        .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _w, cx| {
+            let tab = this.active_tab_mut();
+            if !tab.probe_locked
+                && let Some(coord) = tab.map_window_pos_to_pixel(ev.position)
+            {
+                tab.probe_coord = coord;
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &gpui::MouseDownEvent, _w, cx| {
+                let tab = this.active_tab_mut();
+                if let Some(coord) = tab.map_window_pos_to_pixel(ev.position) {
+                    tab.probe_coord = coord;
+                    tab.probe_locked = !tab.probe_locked;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _w, cx| {
+            let dy: f32 = match ev.delta {
+                ScrollDelta::Pixels(p) => p.y.into(),
+                ScrollDelta::Lines(l) => l.y * 20.0,
+            };
+            if dy.abs() > 0.1 {
+                let factor = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                this.active_tab_mut().adjust_zoom(factor);
+                cx.notify();
+            }
+        }))
         .when_some(tab.cached_render_image.clone(), |el, render_img| {
-            el.child(
+            let scaled_el = if zoom > 1.01 && vw > 1.0 && vh > 1.0 {
+                img(render_img)
+                    .w(px(vw * zoom))
+                    .h(px(vh * zoom))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
                 img(render_img)
                     .w_full()
                     .h_full()
-                    .object_fit(ObjectFit::Contain),
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            };
+            el.child(scaled_el)
+        })
+        // Prepaint tracker for accurate mouse <-> pixel coordinate mapping
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    bounds_cell.set(bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        // Crosshair indicator overlay at currently probed pixel
+        .when_some(crosshair, |el, (nx, ny)| {
+            if vw <= 1.0 || vh <= 1.0 {
+                return el;
+            }
+            let cx_px = (nx * vw - 6.0).clamp(0.0, (vw - 12.0).max(0.0));
+            let cy_px = (ny * vh - 6.0).clamp(0.0, (vh - 12.0).max(0.0));
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(cx_px))
+                    .top(px(cy_px))
+                    .w(px(12.))
+                    .h(px(12.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if locked {
+                        colors::warn_amber()
+                    } else {
+                        colors::accent_blue()
+                    }),
             )
         })
 }
@@ -311,17 +444,42 @@ fn render_probe_and_histogram(
                     }
                     None => div()
                         .text_color(colors::text_muted())
-                        .child("Pixel Probe: inactive")
+                        .child("Pixel Probe: move cursor over video viewport")
                         .into_any_element(),
                 })
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(probe_preset_btn("TopLeft (24,24)", (24, 24), cx))
-                        .child(probe_preset_btn("Center (160,90)", (160, 90), cx))
-                        .child(probe_preset_btn("Lower (160,140)", (160, 140), cx)),
+                        .id("probe-lock-toggle")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(if tab.probe_locked {
+                            colors::warn_amber_dim()
+                        } else {
+                            colors::bg_elevated()
+                        })
+                        .border_1()
+                        .border_color(if tab.probe_locked {
+                            colors::warn_amber()
+                        } else {
+                            colors::border()
+                        })
+                        .text_color(if tab.probe_locked {
+                            colors::warn_amber()
+                        } else {
+                            colors::text_secondary()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            let tab = this.active_tab_mut();
+                            tab.probe_locked = !tab.probe_locked;
+                            cx.notify();
+                        }))
+                        .child(if tab.probe_locked {
+                            "Locked (Click to Unlock)"
+                        } else {
+                            "Hover Tracking (Click Image to Lock)"
+                        }),
                 ),
         )
         .when_some(hist, |el, h| {
@@ -345,24 +503,4 @@ fn render_probe_and_histogram(
                     })),
             )
         })
-}
-
-fn probe_preset_btn(
-    label: &'static str,
-    coord: (u32, u32),
-    cx: &mut Context<AnalyzerWorkbench>,
-) -> impl IntoElement {
-    div()
-        .id(("probe-pt", coord.0 as usize * 1000 + coord.1 as usize))
-        .px_2()
-        .py(px(2.))
-        .rounded_sm()
-        .bg(colors::bg_elevated())
-        .text_color(colors::text_secondary())
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.active_tab_mut().probe_coord = coord;
-            cx.notify();
-        }))
-        .child(label)
 }
