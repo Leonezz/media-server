@@ -11,8 +11,9 @@ use gpui_kit::component::{
 };
 
 use crate::{
-    components::{PanelHeader, StatusBadge},
+    components::StatusBadge,
     presenters::registry::{StagePresenter, StageRenderContext},
+    slots::{StageShell, StageSlotContribution},
     stores::AppServices,
     theme::colors,
 };
@@ -27,13 +28,14 @@ impl StagePresenter for VideoStagePresenter {
     fn render(
         &self,
         ctx: &StageRenderContext<'_>,
+        contributions: Vec<StageSlotContribution>,
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let StageDataKind::Video { meta, .. } = ctx.stage else {
             return div().into_any_element();
         };
-        render_video_stage(ctx.services, meta, cx).into_any_element()
+        render_video_stage(ctx.services, meta, contributions, cx).into_any_element()
     }
 }
 
@@ -80,6 +82,7 @@ fn zoom_btn(services: &AppServices, label: &'static str, id: &'static str, facto
 fn render_video_stage(
     services: &AppServices,
     meta: &VideoMetaSummary,
+    contributions: Vec<StageSlotContribution>,
     cx: &App,
 ) -> impl IntoElement {
     let vp = services.viewport.read(cx);
@@ -105,87 +108,81 @@ fn render_video_stage(
     let vp_hist = services.viewport.clone();
     let vp_reset = services.viewport.clone();
 
-    div()
-        .size_full()
+    let body = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p_3()
         .flex()
         .flex_col()
-        .child(
-            PanelHeader::new()
-                .left(channel_btn(
-                    services,
-                    "RGB",
-                    ChannelView::Rgb,
-                    active_channel,
-                ))
-                .left(channel_btn(
-                    services,
-                    "Y",
-                    ChannelView::LumaY,
-                    active_channel,
-                ))
-                .left(channel_btn(
-                    services,
-                    "U",
-                    ChannelView::ChromaU,
-                    active_channel,
-                ))
-                .left(channel_btn(
-                    services,
-                    "V",
-                    ChannelView::ChromaV,
-                    active_channel,
-                ))
-                .left({
-                    let btn = Button::new("hist-toggle")
-                        .label("Histogram")
-                        .xsmall()
-                        .on_click(move |_ev, _w, cx| {
-                            vp_hist.update(cx, |state, cx| {
-                                state.show_histogram = !state.show_histogram;
-                                cx.notify();
-                            });
-                        });
-                    if show_hist {
-                        btn.primary()
-                    } else {
-                        btn.outline()
-                    }
-                })
-                .left(zoom_btn(services, "-", "zoom-out", 1.0 / 1.25))
-                .left(
-                    Button::new("zoom-reset")
-                        .label(format!("{:.0}%", zoom * 100.0))
-                        .xsmall()
-                        .ghost()
-                        .on_click(move |_ev, _w, cx| {
-                            vp_reset.update(cx, |state, cx| {
-                                state.set_zoom(1.0);
-                                cx.notify();
-                            });
-                        }),
-                )
-                .left(zoom_btn(services, "+", "zoom-in", 1.25))
-                .right(
-                    div()
-                        .text_xs()
-                        .text_color(colors::text_secondary())
-                        .child(right_info),
-                ),
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(render_viewport_content(services, cx));
+
+    StageShell::new(body)
+        .header_left(channel_btn(
+            services,
+            "RGB",
+            ChannelView::Rgb,
+            active_channel,
+        ))
+        .header_left(channel_btn(
+            services,
+            "Y",
+            ChannelView::LumaY,
+            active_channel,
+        ))
+        .header_left(channel_btn(
+            services,
+            "U",
+            ChannelView::ChromaU,
+            active_channel,
+        ))
+        .header_left(channel_btn(
+            services,
+            "V",
+            ChannelView::ChromaV,
+            active_channel,
+        ))
+        .header_left({
+            let btn = Button::new("hist-toggle")
+                .label("Histogram")
+                .xsmall()
+                .on_click(move |_ev, _w, cx| {
+                    vp_hist.update(cx, |state, cx| {
+                        state.show_histogram = !state.show_histogram;
+                        cx.notify();
+                    });
+                });
+            if show_hist {
+                btn.primary()
+            } else {
+                btn.outline()
+            }
+        })
+        .header_left(zoom_btn(services, "-", "zoom-out", 1.0 / 1.25))
+        .header_left(
+            Button::new("zoom-reset")
+                .label(format!("{:.0}%", zoom * 100.0))
+                .xsmall()
+                .ghost()
+                .on_click(move |_ev, _w, cx| {
+                    vp_reset.update(cx, |state, cx| {
+                        state.set_zoom(1.0);
+                        cx.notify();
+                    });
+                }),
         )
-        .child(
+        .header_left(zoom_btn(services, "+", "zoom-in", 1.25))
+        .header_right(
             div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .p_3()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(render_viewport_content(services, cx)),
+                .text_xs()
+                .text_color(colors::text_secondary())
+                .child(right_info),
         )
-        .child(render_probe_and_histogram(services, cx))
+        .footer(render_probe_and_histogram(services, cx))
+        .with_contributions(contributions)
 }
 
 fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {

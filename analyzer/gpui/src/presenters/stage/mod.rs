@@ -1,11 +1,15 @@
 pub mod audio;
 pub mod config;
+pub mod flow;
 pub mod signaling;
+pub mod telemetry;
 pub mod video;
 
 pub use audio::AudioStagePresenter;
 pub use config::ConfigStagePresenter;
+pub use flow::FlowStagePresenter;
 pub use signaling::SignalingStagePresenter;
+pub use telemetry::TelemetryStagePresenter;
 pub use video::VideoStagePresenter;
 
 use analyzer_core::SummarySection;

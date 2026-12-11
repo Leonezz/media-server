@@ -2,7 +2,7 @@ use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, WorkspaceMode};
 use analyzer_core::{EntityAnchor, FrameKind};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
+    ParentElement, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription,
     UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_kit::component::{
@@ -13,6 +13,8 @@ use gpui_kit::component::{
 
 use crate::{
     components::{PanelHeader, StatusBadge},
+    presenters::{PresenterRegistry, StyleTarget},
+    slots::RowSlot,
     stores::AppServices,
     theme::colors,
 };
@@ -91,30 +93,28 @@ impl ListPanel {
         let sub_units = tab.session.sub_units_of(frame_id);
         let packets = tab.session.packets_of(frame_id);
 
+        let frame_tok = cx
+            .global::<PresenterRegistry>()
+            .style
+            .resolve(&StyleTarget::Frame {
+                kind: frame.kind,
+                is_corrupted: has_issue,
+                is_propagated: frame.is_error_propagated,
+            });
         let badge = if has_issue {
-            StatusBadge::new(frame.kind.short_badge()).danger()
+            StatusBadge::new(frame_tok.badge).danger()
         } else if frame.is_error_propagated {
-            StatusBadge::new(frame.kind.short_badge()).warn()
+            StatusBadge::new(frame_tok.badge).warn()
+        } else if frame.kind == FrameKind::Config {
+            StatusBadge::new(frame_tok.badge).config()
         } else {
-            match frame.kind {
-                FrameKind::VideoKey => StatusBadge::new(frame.kind.short_badge()).keyframe(),
-                FrameKind::VideoDelta => StatusBadge::new(frame.kind.short_badge()).muted(),
-                FrameKind::Audio => StatusBadge::new(frame.kind.short_badge()).audio(),
-                FrameKind::Config => StatusBadge::new(frame.kind.short_badge()).config(),
-                FrameKind::Script | FrameKind::Signaling => {
-                    StatusBadge::new(frame.kind.short_badge())
-                }
-            }
+            StatusBadge::custom(frame_tok.badge, frame_tok.accent, colors::text_primary())
         };
 
         let row_bg = if is_selected {
             colors::accent_blue_dim()
-        } else if has_issue {
-            colors::error_crimson_dim()
-        } else if frame.is_error_propagated {
-            colors::warn_amber_dim()
         } else {
-            colors::bg_panel()
+            frame_tok.surface
         };
 
         let frame_idx = frame.index;
@@ -123,10 +123,16 @@ impl ListPanel {
         let pts_ms = frame.pts_ms;
         let byte_len = frame.byte_range.len();
 
-        let su_items: Vec<_> = sub_units
-            .into_iter()
-            .map(|su| (su.id, su.label.clone(), su.byte_range.len()))
-            .collect();
+        let su_items: Vec<_> = {
+            let style = &cx.global::<PresenterRegistry>().style;
+            sub_units
+                .into_iter()
+                .map(|su| {
+                    let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
+                    (su.id, su.label.clone(), su.byte_range.len(), tok.accent)
+                })
+                .collect()
+        };
         let pkt_items: Vec<_> = packets
             .into_iter()
             .map(|p| {
@@ -142,189 +148,172 @@ impl ListPanel {
         let svc_sel = self.services.clone();
         let svc_exp = self.services.clone();
 
-        div()
-            .id(("frame-row", row_idx))
-            .w_full()
-            .mb(px(2.))
-            .px_2()
-            .py(px(5.))
-            .rounded_sm()
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(colors::text_muted())
+                    .child(format!("#{frame_idx:03}")),
+            )
+            .child(badge)
+            .child(div().text_color(colors::text_primary()).child(codec_name))
+            .when(total_drill > 0, |el| {
+                el.child(
+                    div()
+                        .id(("expand-su", row_idx))
+                        .px_1()
+                        .rounded_sm()
+                        .bg(colors::bg_elevated())
+                        .text_color(colors::text_secondary())
+                        .on_click(move |_ev, window, cx| {
+                            cx.stop_propagation();
+                            svc_exp.dispatch(
+                                AppCommand::ToggleExpandedFrame(frame_id),
+                                Some(window),
+                                cx,
+                            );
+                        })
+                        .child(if is_expanded {
+                            format!("▼ {total_drill}")
+                        } else {
+                            format!("▶ {total_drill}")
+                        }),
+                )
+            });
+
+        let right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_color(colors::text_secondary())
+            .child(format!("D:{dts_ms}"))
+            .child(format!("P:{pts_ms}ms"))
+            .child(format!("{byte_len}B"));
+
+        let mut row = RowSlot::new(("frame-row", row_idx), left, right)
             .bg(row_bg)
-            .border_1()
             .border_color(if is_selected {
                 colors::accent_blue()
             } else {
                 colors::border()
             })
             .opacity(if matched { 1.0 } else { 0.32 })
-            .flex()
-            .flex_col()
-            .gap_1()
-            .cursor_pointer()
             .on_click(move |_ev, window, cx| {
                 svc_sel.dispatch(
                     AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)),
                     Some(window),
                     cx,
                 );
-            })
-            .child(
+            });
+
+        if is_expanded && !su_items.is_empty() {
+            row = row.extra_row(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .text_xs()
+                    .flex_wrap()
+                    .gap_1()
+                    .pt_1()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_color(colors::text_muted())
-                                    .child(format!("#{frame_idx:03}")),
-                            )
-                            .child(badge)
-                            .child(div().text_color(colors::text_primary()).child(codec_name))
-                            .when(total_drill > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id(("expand-su", row_idx))
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(colors::bg_elevated())
-                                        .text_color(colors::text_secondary())
-                                        .on_click(move |_ev, window, cx| {
-                                            cx.stop_propagation();
-                                            svc_exp.dispatch(
-                                                AppCommand::ToggleExpandedFrame(frame_id),
-                                                Some(window),
-                                                cx,
-                                            );
-                                        })
-                                        .child(if is_expanded {
-                                            format!("▼ {total_drill}")
-                                        } else {
-                                            format!("▶ {total_drill}")
-                                        }),
-                                )
-                            }),
+                            .text_xs()
+                            .text_color(colors::text_muted())
+                            .child("Units:"),
                     )
+                    .children(su_items.into_iter().enumerate().map(
+                        |(su_i, (su_id, label, len, accent))| {
+                            let active = selected_sub == Some(su_id);
+                            let svc_su = self.services.clone();
+                            div()
+                                .id(("su-pill", su_i))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .bg(if active {
+                                    colors::accent_blue_dim()
+                                } else {
+                                    colors::bg_elevated()
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    colors::accent_blue()
+                                } else {
+                                    colors::border_bright()
+                                })
+                                .text_xs()
+                                .text_color(if active {
+                                    colors::text_primary()
+                                } else {
+                                    accent
+                                })
+                                .cursor_pointer()
+                                .on_click(move |_ev, window, cx| {
+                                    cx.stop_propagation();
+                                    svc_su.dispatch(
+                                        AppCommand::SelectAnchor(EntityAnchor::SubUnit(su_id)),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })
+                                .child(format!("{label} ({len}B)"))
+                        },
+                    )),
+            );
+        }
+
+        if is_expanded && !pkt_items.is_empty() {
+            row = row.extra_row(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_color(colors::text_secondary())
-                            .child(format!("D:{dts_ms}"))
-                            .child(format!("P:{pts_ms}ms"))
-                            .child(format!("{byte_len}B")),
-                    ),
-            )
-            .when(is_expanded && !su_items.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1()
-                        .pt_1()
-                        .child(
+                            .text_xs()
+                            .text_color(colors::text_muted())
+                            .child("Pkts:"),
+                    )
+                    .children(pkt_items.into_iter().enumerate().map(
+                        |(p_i, (pkt_id, label, len))| {
+                            let active = selected_pkt == Some(pkt_id);
+                            let svc_p = self.services.clone();
                             div()
+                                .id(("pkt-pill", p_i))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .bg(if active {
+                                    colors::accent_blue_dim()
+                                } else {
+                                    colors::bg_surface()
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    colors::accent_blue()
+                                } else {
+                                    colors::border()
+                                })
                                 .text_xs()
-                                .text_color(colors::text_muted())
-                                .child("Units:"),
-                        )
-                        .children(su_items.into_iter().enumerate().map(
-                            |(su_i, (su_id, label, len))| {
-                                let active = selected_sub == Some(su_id);
-                                let svc_su = self.services.clone();
-                                div()
-                                    .id(("su-pill", su_i))
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded_sm()
-                                    .bg(if active {
-                                        colors::accent_blue_dim()
-                                    } else {
-                                        colors::bg_elevated()
-                                    })
-                                    .border_1()
-                                    .border_color(if active {
-                                        colors::accent_blue()
-                                    } else {
-                                        colors::border_bright()
-                                    })
-                                    .text_xs()
-                                    .text_color(if active {
-                                        colors::text_primary()
-                                    } else {
-                                        colors::accent_blue()
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(move |_ev, window, cx| {
-                                        cx.stop_propagation();
-                                        svc_su.dispatch(
-                                            AppCommand::SelectAnchor(EntityAnchor::SubUnit(su_id)),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    })
-                                    .child(format!("{label} ({len}B)"))
-                            },
-                        )),
-                )
-            })
-            .when(is_expanded && !pkt_items.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors::text_muted())
-                                .child("Pkts:"),
-                        )
-                        .children(pkt_items.into_iter().enumerate().map(
-                            |(p_i, (pkt_id, label, len))| {
-                                let active = selected_pkt == Some(pkt_id);
-                                let svc_p = self.services.clone();
-                                div()
-                                    .id(("pkt-pill", p_i))
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded_sm()
-                                    .bg(if active {
-                                        colors::accent_blue_dim()
-                                    } else {
-                                        colors::bg_surface()
-                                    })
-                                    .border_1()
-                                    .border_color(if active {
-                                        colors::accent_blue()
-                                    } else {
-                                        colors::border()
-                                    })
-                                    .text_xs()
-                                    .text_color(colors::config_cyan())
-                                    .cursor_pointer()
-                                    .on_click(move |_ev, window, cx| {
-                                        cx.stop_propagation();
-                                        svc_p.dispatch(
-                                            AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    })
-                                    .child(format!("{label} {len}B"))
-                            },
-                        )),
-                )
-            })
-            .into_any_element()
+                                .text_color(colors::config_cyan())
+                                .cursor_pointer()
+                                .on_click(move |_ev, window, cx| {
+                                    cx.stop_propagation();
+                                    svc_p.dispatch(
+                                        AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })
+                                .child(format!("{label} {len}B"))
+                        },
+                    )),
+            );
+        }
+
+        row.into_any_element()
     }
 
     fn render_packet_row(&self, row_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -344,26 +333,32 @@ impl ListPanel {
         let pkt_len = pkt.byte_range.len();
         let svc_pkt = self.services.clone();
 
-        div()
-            .id(("pkt-row", row_idx))
-            .w_full()
-            .mb(px(2.))
-            .px_2()
-            .py(px(4.))
-            .rounded_sm()
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(colors::text_muted())
+                    .child(format!("PKT #{pkt_index}")),
+            )
+            .child(div().text_color(colors::text_primary()).child(pkt_summary));
+        let right = div()
+            .text_color(colors::text_secondary())
+            .child(format!("{pkt_len} B"));
+
+        RowSlot::new(("pkt-row", row_idx), left, right)
+            .pad_y(px(4.))
             .bg(if is_selected {
                 colors::accent_blue_dim()
             } else {
                 colors::bg_surface()
             })
-            .border_1()
             .border_color(if is_selected {
                 colors::accent_blue()
             } else {
                 colors::border()
             })
-            .text_xs()
-            .cursor_pointer()
             .on_click(move |_ev, window, cx| {
                 svc_pkt.dispatch(
                     AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
@@ -371,26 +366,6 @@ impl ListPanel {
                     cx,
                 );
             })
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_color(colors::text_muted())
-                            .child(format!("PKT #{pkt_index}")),
-                    )
-                    .child(div().text_color(colors::text_primary()).child(pkt_summary)),
-            )
-            .child(
-                div()
-                    .text_color(colors::text_secondary())
-                    .child(format!("{pkt_len} B")),
-            )
             .into_any_element()
     }
 
@@ -408,26 +383,28 @@ impl ListPanel {
         let ts_ms = sig.timestamp_us / 1000;
         let svc_sig = self.services.clone();
 
-        div()
-            .id(("sig-row", row_idx))
-            .w_full()
-            .mb(px(2.))
-            .px_2()
-            .py(px(5.))
-            .rounded_sm()
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(StatusBadge::new(direction).muted())
+            .child(div().text_color(colors::config_cyan()).child(protocol))
+            .child(div().text_color(colors::text_primary()).child(summary));
+        let right = div()
+            .text_color(colors::text_muted())
+            .child(format!("{ts_ms} ms"));
+
+        RowSlot::new(("sig-row", row_idx), left, right)
             .bg(if is_selected {
                 colors::accent_blue_dim()
             } else {
                 colors::bg_surface()
             })
-            .border_1()
             .border_color(if is_selected {
                 colors::accent_blue()
             } else {
                 colors::border()
             })
-            .text_xs()
-            .cursor_pointer()
             .on_click(move |_ev, window, cx| {
                 svc_sig.dispatch(
                     AppCommand::SelectAnchor(EntityAnchor::Signaling(sig_id)),
@@ -435,23 +412,6 @@ impl ListPanel {
                     cx,
                 );
             })
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(StatusBadge::new(direction).muted())
-                    .child(div().text_color(colors::config_cyan()).child(protocol))
-                    .child(div().text_color(colors::text_primary()).child(summary)),
-            )
-            .child(
-                div()
-                    .text_color(colors::text_muted())
-                    .child(format!("{ts_ms} ms")),
-            )
             .into_any_element()
     }
 }

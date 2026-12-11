@@ -332,6 +332,29 @@ impl SignalingDirection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryPoint {
+    pub label: String,
+    pub value: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySeries {
+    pub name: String,
+    pub unit: String,
+    pub points: Vec<TelemetryPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowStep {
+    pub index: usize,
+    pub timestamp_us: i64,
+    pub protocol: String,
+    pub from_state: Option<String>,
+    pub to_state: String,
+    pub detail: String,
+}
+
 /// Pure-data projection driving Zone 3 Stage presentation dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StageDataKind {
@@ -357,6 +380,17 @@ pub enum StageDataKind {
         headline: String,
         sections: Vec<SummarySection>,
         raw_preview: Option<String>,
+    },
+    Telemetry {
+        title: String,
+        subtitle: String,
+        sections: Vec<SummarySection>,
+        series: Vec<TelemetrySeries>,
+    },
+    Flow {
+        title: String,
+        subtitle: String,
+        steps: Vec<FlowStep>,
     },
     Empty {
         hint: &'static str,

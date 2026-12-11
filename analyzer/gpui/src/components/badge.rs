@@ -42,6 +42,7 @@ impl StatusBadge {
         self
     }
 
+    #[allow(dead_code)]
     pub fn keyframe(mut self) -> Self {
         self.bg = colors::keyframe_indigo();
         self.fg = colors::text_primary();

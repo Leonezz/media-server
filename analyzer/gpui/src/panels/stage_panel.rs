@@ -70,16 +70,22 @@ impl Render for StagePanel {
             .active_tab()
             .stage_data
             .clone();
-        let presenter = cx.global::<PresenterRegistry>().stage_for(&stage);
+        let (presenter, contributors) = {
+            let reg = cx.global::<PresenterRegistry>();
+            (reg.stage_for(&stage), reg.stage_contributors())
+        };
+
+        let ctx = StageRenderContext {
+            services: &self.services,
+            stage: &stage,
+        };
+        let mut contributions = Vec::new();
+        for contrib in contributors {
+            contributions.extend(contrib.contribute(&ctx, window, cx));
+        }
 
         let content = match presenter {
-            Some(p) => {
-                let ctx = StageRenderContext {
-                    services: &self.services,
-                    stage: &stage,
-                };
-                p.render(&ctx, window, cx)
-            }
+            Some(p) => p.render(&ctx, contributions, window, cx),
             None => {
                 let hint = match &stage {
                     StageDataKind::Empty { hint } => *hint,

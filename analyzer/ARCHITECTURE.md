@@ -47,10 +47,17 @@ To scale codecs, protocols, fields, stage views, and inspector lenses without `m
 1. **Data Field & Query Schema (`analyzer-core::schema::FieldRegistry`)**:
    - Static descriptors for built-in attributes (`frame.*`, `track.*`, `packet.*`, `signaling.*`) with types (`Int`, `Bool`, `Str`, `Enum`, `Timestamp`), category, human description, and autocomplete suggestions (`suggest(prefix)`).
    - Dynamic `syntax.<node_path>` fallback that resolves directly against the active `InspectView`'s `SyntaxTree::find_by_path(...)` values, enabling arbitrary protocol syntax filtering (`syntax.sps.pic_width_in_mbs_minus1 > 60`) with zero hardcoded UI logic.
-2. **UI Presenter Injection (`analyzer-gpui::presenters::PresenterRegistry`)**:
-   - Installed once at startup as a `gpui::Global` (`PresenterRegistry::install_defaults(cx)`).
-   - Maps `StageDataKind` discriminant keys (`"video"`, `"audio"`, `"config"`, `"signaling"`) -> `StagePresenter` implementations (`presenters/stage/*.rs`), and `InspectorDataMode` (`HexAscii`, `RawText`, `BitLens`) -> `InspectorPresenter` implementations (`presenters/inspector/*.rs`).
-   - Adding a new media lens or inspector tab only requires implementing the presenter trait and registering it; `StagePanel` and `InspectorPanel` never branch on media type or protocol specifics.
+2. **UI Composition Stack (`Layout -> Zone Slots -> Base Presenters -> Contributors / Style Rules`)**:
+   - **Zone Slot Contracts (`analyzer-gpui/src/slots/`)**:
+     - `LaneSlot` (Zone 1 Timeline lanes sharing the time/frame x-axis)
+     - `RowSlot` (Zone 2 List rows with uniform header + collapsible sub-rows)
+     - `StageShell` (Zone 3 Stage container with `HeaderLeft`, `HeaderRight`, layered `Overlay`, and `Footer` slots)
+   - **UI Presenter & Extension Registry (`analyzer-gpui::presenters::PresenterRegistry`)**:
+     - Installed once at startup as a `gpui::Global` (`PresenterRegistry::install_defaults(cx)`).
+     - Maps `StageDataKind` (`"video"`, `"audio"`, `"config"`, `"signaling"`, `"telemetry"`, `"flow"`) -> `StagePresenter`, `InspectorDataMode` (`HexAscii`, `RawText`, `BitLens`) -> `InspectorPresenter`, plus composable `TimelineLanePresenter`s (`video_bars`, `status_band`, `audio_pulses`, `event_pins`).
+     - Supports **composition over inheritance**:
+       - `VisualStyleRule` / `VisualStyleResolver`: cross-zone color & badge overrides by `FrameKind` / `SubUnitKind` / `InspectTarget` without editing panels.
+       - `StageContributor`: injects localized widgets into `StageShell` slots without subclassing base `StagePresenter`s.
 
 ## 4. Sans-I/O Command / Effect / Event Loop & Adapters
 

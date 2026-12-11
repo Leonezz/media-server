@@ -25,10 +25,11 @@ pub use model::{
 };
 pub use projection::{
     AudioEnvelopeBar, AudioEnvelopeWindow, AudioMetaSummary, AudioPulseItem, ByteBacking,
-    EntityAnchor, ErrorPropagationBand, EventPinItem, EventPinKind, LayerRole, LineageNode,
-    LineageSlot, LineageStack, PayloadKind, SemanticAction, SignalingDirection, StageDataKind,
-    SummaryRow, SummarySection, TimelineCurves, TimelineModel, VideoBarItem, VideoMetaSummary,
-    ViewTarget, actions_for_syntax_node, build_timeline_model, project_stage_data,
+    EntityAnchor, ErrorPropagationBand, EventPinItem, EventPinKind, FlowStep, LayerRole,
+    LineageNode, LineageSlot, LineageStack, PayloadKind, SemanticAction, SignalingDirection,
+    StageDataKind, SummaryRow, SummarySection, TelemetryPoint, TelemetrySeries, TimelineCurves,
+    TimelineModel, VideoBarItem, VideoMetaSummary, ViewTarget, actions_for_syntax_node,
+    build_timeline_model, project_stage_data,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,

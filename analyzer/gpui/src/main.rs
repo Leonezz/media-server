@@ -5,6 +5,7 @@ mod components;
 mod layout;
 mod panels;
 mod presenters;
+mod slots;
 mod stores;
 mod theme;
 
