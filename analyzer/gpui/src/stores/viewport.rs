@@ -73,22 +73,20 @@ impl ViewportStore {
         self.timeline_pan = 0.0;
     }
 
-    /// Compute local `[x0, x1]` pixel bounds inside a timeline canvas of width `canvas_w`
-    /// for item `idx` out of `items` under the active `axis`, zoom, and pan.
-    pub fn timeline_item_x_span(
+    /// Compute unscaled normalized `[v0, v1]` coordinates inside the zoomed/panned timeline
+    /// viewport (before multiplying by pixel width).
+    pub fn timeline_item_norm_span(
         &self,
         items: &[&TimelineItem],
         idx: usize,
         axis: TimelineAxisMode,
         span_us: &Range<i64>,
-        canvas_w: f32,
     ) -> (f32, f32) {
-        timeline_item_x_span_with_view(
+        timeline_item_norm_span_with_view(
             items,
             idx,
             axis,
             span_us,
-            canvas_w,
             self.timeline_zoom,
             self.timeline_pan,
         )
@@ -212,12 +210,11 @@ impl ViewportStore {
     }
 }
 
-pub fn timeline_item_x_span_with_view(
+pub fn timeline_item_norm_span_with_view(
     items: &[&TimelineItem],
     idx: usize,
     axis: TimelineAxisMode,
     span_us: &Range<i64>,
-    canvas_w: f32,
     zoom: f32,
     pan: f32,
 ) -> (f32, f32) {
@@ -234,8 +231,21 @@ pub fn timeline_item_x_span_with_view(
     };
     let z = zoom.max(1.0);
     let view_start = pan.clamp(0.0, 1.0) * (1.0 - 1.0 / z);
-    let x0 = (u0 - view_start) * z * canvas_w;
-    let x1 = ((u1 - view_start) * z * canvas_w).max(x0 + 2.0);
+    ((u0 - view_start) * z, (u1 - view_start) * z)
+}
+
+pub fn timeline_item_x_span_with_view(
+    items: &[&TimelineItem],
+    idx: usize,
+    axis: TimelineAxisMode,
+    span_us: &Range<i64>,
+    canvas_w: f32,
+    zoom: f32,
+    pan: f32,
+) -> (f32, f32) {
+    let (v0, v1) = timeline_item_norm_span_with_view(items, idx, axis, span_us, zoom, pan);
+    let x0 = v0 * canvas_w;
+    let x1 = (v1 * canvas_w).max(x0 + 2.0);
     (x0, x1)
 }
 
@@ -295,6 +305,10 @@ mod tests {
             origin: point(px(20.0), px(10.0)),
             size: size(px(400.0), px(64.0)),
         });
+
+        let (v0, v1) = vp.timeline_item_norm_span(&refs, 1, TimelineAxisMode::IndexUniform, &span);
+        assert!((v0 - 0.25).abs() < 1e-5);
+        assert!((v1 - 0.50).abs() < 1e-5);
 
         // 4 uniform items across 400px -> item #1 spans [100, 200], window x = 150 hits #1
         assert_eq!(

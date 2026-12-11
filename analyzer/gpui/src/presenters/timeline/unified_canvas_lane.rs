@@ -83,7 +83,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
             .iter()
             .enumerate()
             .map(|(i, item)| {
-                let (u0, u1) = vp.timeline_item_x_span(&items, i, axis, &span_us, 1.0);
+                let (u0, u1) = vp.timeline_item_norm_span(&items, i, axis, &span_us);
                 let frame_kind = match item.category {
                     TimelineItemCategory::Video if item.is_keyframe => FrameKind::VideoKey,
                     TimelineItemCategory::Video => FrameKind::VideoDelta,
@@ -370,13 +370,13 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                     let stem_top = oy + 14.0;
                                     window.paint_quad(fill(
                                         gpui::Bounds::new(
-                                            point(px(cx_px - 0.5), px(stem_top)),
-                                            size(px(1.0), px((base_y - stem_top).max(4.0))),
+                                            point(px(cx_px - 0.75), px(stem_top)),
+                                            size(px(1.5), px((base_y - stem_top).max(4.0))),
                                         ),
                                         d.accent,
                                     ));
                                     let cy_icon = stem_top;
-                                    let r = 4.5f32;
+                                    let r = 5.5f32;
                                     let mut pb = PathBuilder::fill();
                                     pb.move_to(point(px(cx_px), px(cy_icon - r)));
                                     pb.line_to(point(px(cx_px + r), px(cy_icon)));
@@ -392,17 +392,17 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                     let stem_top = oy + 14.0;
                                     window.paint_quad(fill(
                                         gpui::Bounds::new(
-                                            point(px(cx_px - 0.5), px(stem_top)),
-                                            size(px(1.0), px((base_y - stem_top).max(4.0))),
+                                            point(px(cx_px - 0.75), px(stem_top)),
+                                            size(px(1.5), px((base_y - stem_top).max(4.0))),
                                         ),
                                         d.accent,
                                     ));
                                     let cy_icon = stem_top;
-                                    let r = 4.5f32;
+                                    let r = 5.5f32;
                                     let mut pb = PathBuilder::fill();
                                     pb.move_to(point(px(cx_px), px(cy_icon - r)));
-                                    pb.line_to(point(px(cx_px + r), px(cy_icon + r * 0.8)));
-                                    pb.line_to(point(px(cx_px - r), px(cy_icon + r * 0.8)));
+                                    pb.line_to(point(px(cx_px + r), px(cy_icon + r * 0.85)));
+                                    pb.line_to(point(px(cx_px - r), px(cy_icon + r * 0.85)));
                                     pb.line_to(point(px(cx_px), px(cy_icon - r)));
                                     if let Ok(path) = pb.build() {
                                         window.paint_path(path, d.accent);
