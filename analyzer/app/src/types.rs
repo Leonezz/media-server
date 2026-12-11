@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use analyzer_core::{EntityAnchor, FrameId, LayerRole};
+use analyzer_core::{EntityAnchor, FrameId, LayerRole, TimelineItemCategory};
 use serde::{Deserialize, Serialize};
 use wire_codec::NodeId;
 
@@ -52,6 +52,85 @@ pub enum TimelineAxisMode {
     TimeProportional,
     #[default]
     IndexUniform,
+}
+
+/// Primary unit dimension displayed on Zone 1 Timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TimelineDimension {
+    #[default]
+    Frames,
+    Packets,
+}
+
+/// Category visibility filter for the unified single-row Zone 1 Timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TimelineTypeFilter {
+    pub video: bool,
+    pub audio: bool,
+    pub config: bool,
+    pub signaling: bool,
+}
+
+impl Default for TimelineTypeFilter {
+    fn default() -> Self {
+        Self {
+            video: true,
+            audio: true,
+            config: true,
+            signaling: true,
+        }
+    }
+}
+
+impl TimelineTypeFilter {
+    #[inline]
+    pub const fn matches(self, cat: TimelineItemCategory) -> bool {
+        match cat {
+            TimelineItemCategory::Video => self.video,
+            TimelineItemCategory::Audio => self.audio,
+            TimelineItemCategory::Config => self.config,
+            TimelineItemCategory::Signaling => self.signaling,
+        }
+    }
+
+    pub fn toggle(&mut self, cat: TimelineItemCategory) {
+        match cat {
+            TimelineItemCategory::Video => self.video = !self.video,
+            TimelineItemCategory::Audio => self.audio = !self.audio,
+            TimelineItemCategory::Config => self.config = !self.config,
+            TimelineItemCategory::Signaling => self.signaling = !self.signaling,
+        }
+    }
+}
+
+/// Optional numeric polyline overlaid on top of Zone 1 Timeline Canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TimelineCurveOverlay {
+    #[default]
+    None,
+    BitrateKbps,
+    DeltaPtsMs,
+    CtsMs,
+}
+
+impl TimelineCurveOverlay {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Curve: Off",
+            Self::BitrateKbps => "Curve: Bitrate",
+            Self::DeltaPtsMs => "Curve: ΔPTS",
+            Self::CtsMs => "Curve: CTS",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::BitrateKbps,
+            Self::BitrateKbps => Self::DeltaPtsMs,
+            Self::DeltaPtsMs => Self::CtsMs,
+            Self::CtsMs => Self::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

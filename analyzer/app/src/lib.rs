@@ -9,7 +9,8 @@ pub use session_state::SessionState;
 pub use types::{
     DecodeGen, DecodeSummary, FilterPreset, FrontendCapabilities, InspectorDataMode, InspectorTab,
     ListViewTab, NavEntry, NavHistory, OverlayState, ScrollRequest, ScrollTarget, SessionId,
-    SessionSlot, SyncLink, SyncMode, TaskId, TimelineAxisMode, WorkspaceMode,
+    SessionSlot, SyncLink, SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay,
+    TimelineDimension, TimelineTypeFilter, WorkspaceMode,
 };
 
 #[cfg(test)]
@@ -144,5 +145,23 @@ mod tests {
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(cfg_fid)));
         engine.reduce(AppCommand::StepFrame(1));
         assert!(!engine.active_tab().prev_watch_values.is_empty());
+
+        // Timeline dimension, category filter, and curve overlay commands
+        engine.reduce(AppCommand::SetTimelineDimension(TimelineDimension::Packets));
+        assert_eq!(
+            engine.active_tab().timeline_dimension,
+            TimelineDimension::Packets
+        );
+        engine.reduce(AppCommand::ToggleTimelineCategory(
+            analyzer_core::TimelineItemCategory::Audio,
+        ));
+        assert!(!engine.active_tab().timeline_type_filter.audio);
+        engine.reduce(AppCommand::SetTimelineCurve(
+            TimelineCurveOverlay::BitrateKbps,
+        ));
+        assert_eq!(
+            engine.active_tab().timeline_curve,
+            TimelineCurveOverlay::BitrateKbps
+        );
     }
 }

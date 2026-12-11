@@ -249,6 +249,35 @@ pub struct TimelineCurves {
     pub bitrate_kbps: Vec<(i64, f32)>,
 }
 
+/// Coarse visual/filter category for a unified chronological timeline item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TimelineItemCategory {
+    Video,
+    Audio,
+    Config,
+    Signaling,
+}
+
+/// Unified chronological timeline element supporting both Codec Frame and Transport Packet
+/// dimensions on a single shared axis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineItem {
+    pub anchor: EntityAnchor,
+    pub index: usize,
+    pub timestamp_us: i64,
+    pub duration_us: i64,
+    pub byte_len: usize,
+    pub category: TimelineItemCategory,
+    pub is_keyframe: bool,
+    pub is_dtx: bool,
+    pub is_corrupted: bool,
+    pub is_error_propagated: bool,
+    pub has_issue: bool,
+    pub label: String,
+    pub frame_id: Option<FrameId>,
+    pub packet_id: Option<PacketId>,
+}
+
 /// Complete multi-lane projection for Zone 1 Timeline.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimelineModel {
@@ -260,6 +289,12 @@ pub struct TimelineModel {
     pub event_markers: Vec<EventPinItem>,
     pub error_bands: Vec<ErrorPropagationBand>,
     pub overlay_series: TimelineCurves,
+    pub frame_items: Vec<TimelineItem>,
+    pub packet_items: Vec<TimelineItem>,
+    pub max_frame_bytes: usize,
+    pub max_packet_bytes: usize,
+    pub frame_span_us: Range<i64>,
+    pub packet_span_us: Range<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -850,7 +885,161 @@ pub fn build_timeline_model(session: &AnalysisSession) -> TimelineModel {
                 });
             }
         }
+
+        let category = match frame.kind {
+            FrameKind::VideoKey | FrameKind::VideoDelta => TimelineItemCategory::Video,
+            FrameKind::Audio => TimelineItemCategory::Audio,
+            FrameKind::Config => TimelineItemCategory::Config,
+            FrameKind::Script | FrameKind::Signaling => TimelineItemCategory::Signaling,
+        };
+        let is_dtx = frame.kind == FrameKind::Audio
+            && (byte_len <= 4 || (frame.codec == CodecKind::Opus && byte_len <= 8));
+        model.max_frame_bytes = model.max_frame_bytes.max(byte_len);
+        model.frame_items.push(TimelineItem {
+            anchor: EntityAnchor::Frame(frame.id),
+            index: frame.index,
+            timestamp_us: frame.dts_ms.saturating_mul(1000),
+            duration_us: inferred_dur.saturating_mul(1000),
+            byte_len,
+            category,
+            is_keyframe: frame.kind == FrameKind::VideoKey,
+            is_dtx,
+            is_corrupted: frame.is_corrupted,
+            is_error_propagated: frame.is_error_propagated,
+            has_issue,
+            label: format!(
+                "#{} {} {}",
+                frame.index,
+                frame.kind.short_badge(),
+                frame.codec.short_name()
+            ),
+            frame_id: Some(frame.id),
+            packet_id: frame.packet_ids.first().copied(),
+        });
     }
+
+    let min_frame_us = model
+        .frame_items
+        .iter()
+        .map(|i| i.timestamp_us)
+        .min()
+        .unwrap_or(0);
+    let max_frame_us = model
+        .frame_items
+        .iter()
+        .map(|i| i.timestamp_us + i.duration_us)
+        .max()
+        .unwrap_or(min_frame_us);
+    model.frame_span_us = min_frame_us..max_frame_us.max(min_frame_us + 1000);
+
+    for (pkt_idx, pkt) in session.packets.iter().enumerate() {
+        let next_ts = session
+            .packets
+            .get(pkt_idx + 1)
+            .map(|p| p.arrival_us)
+            .unwrap_or(pkt.arrival_us + 10_000);
+        let dur_us = (next_ts - pkt.arrival_us).max(1_000);
+        let byte_len = pkt.byte_range.len();
+        let linked_frame = pkt.frame_id.and_then(|fid| session.frame(fid));
+        let pkt_issues = session
+            .diagnostics
+            .iter()
+            .any(|d| d.packet_id == Some(pkt.id));
+        let (category, is_keyframe, is_dtx, is_corrupted, is_error_propagated, has_issue) =
+            if let Some(frame) = linked_frame {
+                let f_issues = !session.issues_for_frame(frame.id).is_empty();
+                let cat = match frame.kind {
+                    FrameKind::VideoKey | FrameKind::VideoDelta => TimelineItemCategory::Video,
+                    FrameKind::Audio => TimelineItemCategory::Audio,
+                    FrameKind::Config => TimelineItemCategory::Config,
+                    FrameKind::Script | FrameKind::Signaling => TimelineItemCategory::Signaling,
+                };
+                let dtx = frame.kind == FrameKind::Audio
+                    && (frame.byte_range.len() <= 4
+                        || (frame.codec == CodecKind::Opus && frame.byte_range.len() <= 8));
+                (
+                    cat,
+                    frame.kind == FrameKind::VideoKey,
+                    dtx,
+                    frame.is_corrupted,
+                    frame.is_error_propagated,
+                    pkt_issues || frame.is_corrupted || f_issues,
+                )
+            } else {
+                let cat = match pkt.inspect_target {
+                    InspectTarget::FlvHeader
+                    | InspectTarget::H264Sps
+                    | InspectTarget::H264Pps
+                    | InspectTarget::H264AvccConfig
+                    | InspectTarget::HevcHvccConfig
+                    | InspectTarget::Av1SequenceHeader
+                    | InspectTarget::AacAudioSpecificConfig => TimelineItemCategory::Config,
+                    InspectTarget::RtspRequest
+                    | InspectTarget::RtspResponse
+                    | InspectTarget::SdpSession
+                    | InspectTarget::StunMessage
+                    | InspectTarget::TurnChannelData
+                    | InspectTarget::RtcpCompound => TimelineItemCategory::Signaling,
+                    InspectTarget::H264Nalu
+                    | InspectTarget::HevcNalu
+                    | InspectTarget::Av1Obu
+                    | InspectTarget::Vp8Frame
+                    | InspectTarget::Vp9FrameHeader => TimelineItemCategory::Video,
+                    InspectTarget::FlvTag
+                    | InspectTarget::RtpPacket
+                    | InspectTarget::RtpH264Packet
+                    | InspectTarget::RtspInterleaved
+                    | InspectTarget::RawBytes => {
+                        let p_lc = pkt.protocol.to_ascii_lowercase();
+                        if p_lc.contains("audio") {
+                            TimelineItemCategory::Audio
+                        } else if p_lc.contains("script")
+                            || p_lc.contains("rtsp")
+                            || p_lc.contains("rtcp")
+                            || p_lc.contains("stun")
+                            || p_lc.contains("sdp")
+                        {
+                            TimelineItemCategory::Signaling
+                        } else {
+                            TimelineItemCategory::Video
+                        }
+                    }
+                };
+                (cat, false, false, pkt_issues, false, pkt_issues)
+            };
+
+        model.max_packet_bytes = model.max_packet_bytes.max(byte_len);
+        model.packet_items.push(TimelineItem {
+            anchor: EntityAnchor::Packet(pkt.id),
+            index: pkt.index,
+            timestamp_us: pkt.arrival_us,
+            duration_us: dur_us,
+            byte_len,
+            category,
+            is_keyframe,
+            is_dtx,
+            is_corrupted,
+            is_error_propagated,
+            has_issue,
+            label: format!("PKT #{} {} ({}B)", pkt.index, pkt.protocol, byte_len),
+            frame_id: pkt.frame_id,
+            packet_id: Some(pkt.id),
+        });
+    }
+
+    let min_pkt_us = model
+        .packet_items
+        .iter()
+        .map(|i| i.timestamp_us)
+        .min()
+        .unwrap_or(0);
+    let max_pkt_us = model
+        .packet_items
+        .iter()
+        .map(|i| i.timestamp_us + i.duration_us)
+        .max()
+        .unwrap_or(min_pkt_us);
+    model.packet_span_us = min_pkt_us..max_pkt_us.max(min_pkt_us + 1000);
 
     if let Some((start_idx, start_dts)) = band_start {
         let last_idx = session.frames.len().saturating_sub(1);
@@ -1519,6 +1708,20 @@ mod tests {
         assert!(!tl.audio_lane.is_empty());
         assert!(!tl.event_markers.is_empty());
         assert!(!tl.error_bands.is_empty());
+        assert_eq!(tl.frame_items.len(), session.frames.len());
+        assert_eq!(tl.packet_items.len(), session.packets.len());
+        assert!(
+            tl.frame_items
+                .iter()
+                .any(|i| i.category == TimelineItemCategory::Config)
+        );
+        assert!(
+            tl.frame_items
+                .iter()
+                .any(|i| i.category == TimelineItemCategory::Audio)
+        );
+        assert!(tl.frame_span_us.end > tl.frame_span_us.start);
+        assert!(tl.packet_span_us.end > tl.packet_span_us.start);
 
         // Container Header -> Config card
         let hdr_stage = project_stage_data(&session, EntityAnchor::ContainerHeader);

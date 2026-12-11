@@ -300,6 +300,15 @@ impl WorkspaceEngine {
             AppCommand::SetTimelineAxis(axis) => {
                 self.active_tab_mut().timeline_axis = axis;
             }
+            AppCommand::SetTimelineDimension(dim) => {
+                self.active_tab_mut().timeline_dimension = dim;
+            }
+            AppCommand::ToggleTimelineCategory(cat) => {
+                self.active_tab_mut().timeline_type_filter.toggle(cat);
+            }
+            AppCommand::SetTimelineCurve(curve) => {
+                self.active_tab_mut().timeline_curve = curve;
+            }
             AppCommand::SetInspectorDataMode(mode) => {
                 self.active_tab_mut().inspector_data_mode = mode;
             }

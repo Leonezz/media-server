@@ -1,24 +1,22 @@
-pub mod audio_lane;
-pub mod band_lane;
-pub mod event_lane;
-pub mod video_lane;
+pub mod unified_canvas_lane;
 
-pub use audio_lane::AudioPulsesLane;
-pub use band_lane::StatusBandLane;
-pub use event_lane::EventPinsLane;
-pub use video_lane::VideoBarsLane;
+pub use unified_canvas_lane::{UnifiedCanvasLane, filtered_timeline_items};
 
 use analyzer_app::SessionState;
 use gpui::{AnyElement, Window};
 
-use crate::{presenters::style::VisualStyleResolver, slots::LaneHeightSpec, stores::AppServices};
+use crate::{
+    presenters::style::VisualStyleResolver,
+    slots::LaneHeightSpec,
+    stores::{AppServices, ViewportStore},
+};
 
 /// Shared read-only context supplied to every registered Zone 1 [`TimelineLanePresenter`].
 pub struct TimelineLaneContext<'a> {
     pub services: &'a AppServices,
     pub tab: &'a SessionState,
+    pub viewport: &'a ViewportStore,
     pub style: &'a VisualStyleResolver,
-    pub avg_video_dur: f32,
     pub mark_range: Option<(usize, usize)>,
 }
 

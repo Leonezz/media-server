@@ -16,7 +16,8 @@ use crate::{
     command::AppEffect,
     types::{
         DecodeGen, DecodeSummary, FilterPreset, InspectorDataMode, InspectorTab, ListViewTab,
-        NavEntry, NavHistory, SessionId, TimelineAxisMode,
+        NavEntry, NavHistory, SessionId, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension,
+        TimelineTypeFilter,
     },
 };
 
@@ -63,6 +64,9 @@ pub struct SessionState {
     pub list_tab: ListViewTab,
     pub inspector_tab: InspectorTab,
     pub timeline_axis: TimelineAxisMode,
+    pub timeline_dimension: TimelineDimension,
+    pub timeline_type_filter: TimelineTypeFilter,
+    pub timeline_curve: TimelineCurveOverlay,
 
     pub mark_in: Option<usize>,
     pub mark_out: Option<usize>,
@@ -135,6 +139,9 @@ impl SessionState {
             list_tab: ListViewTab::MediaFrames,
             inspector_tab: InspectorTab::SyntaxHex,
             timeline_axis: TimelineAxisMode::IndexUniform,
+            timeline_dimension: TimelineDimension::Frames,
+            timeline_type_filter: TimelineTypeFilter::default(),
+            timeline_curve: TimelineCurveOverlay::None,
             mark_in: None,
             mark_out: None,
             visible_frame_ids: Vec::new(),

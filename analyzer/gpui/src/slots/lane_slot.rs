@@ -7,6 +7,7 @@ use crate::theme::colors;
 
 /// Vertical spatial contract for a single Zone 1 Timeline lane.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 pub enum LaneHeightSpec {
     Fixed(Pixels),
     Flex { min: Pixels },

@@ -1,11 +1,14 @@
 use std::path::PathBuf;
 
-use analyzer_core::{AnalysisSession, EntityAnchor, FrameId, InspectTarget, ViewTarget};
+use analyzer_core::{
+    AnalysisSession, EntityAnchor, FrameId, InspectTarget, TimelineItemCategory, ViewTarget,
+};
 use wire_codec::NodeId;
 
 use crate::types::{
     DecodeGen, DecodeSummary, FilterPreset, InspectorDataMode, InspectorTab, ListViewTab,
     OverlayState, ScrollRequest, SessionId, SyncLink, TaskId, TimelineAxisMode,
+    TimelineCurveOverlay, TimelineDimension,
 };
 
 /// Intent dispatched from any frontend (GPUI panel, keybinding, TUI input, CLI) into [`crate::WorkspaceEngine`].
@@ -27,6 +30,9 @@ pub enum AppCommand {
     SetListTab(ListViewTab),
     SetInspectorTab(InspectorTab),
     SetTimelineAxis(TimelineAxisMode),
+    SetTimelineDimension(TimelineDimension),
+    ToggleTimelineCategory(TimelineItemCategory),
+    SetTimelineCurve(TimelineCurveOverlay),
     SetInspectorDataMode(InspectorDataMode),
     SetSyncLink(SyncLink),
     SetSecondaryTab(Option<usize>),

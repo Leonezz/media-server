@@ -17,9 +17,7 @@ use crate::{
             TelemetryStagePresenter, VideoStagePresenter,
         },
         style::{VisualStyleResolver, VisualStyleRule},
-        timeline::{
-            AudioPulsesLane, EventPinsLane, StatusBandLane, TimelineLanePresenter, VideoBarsLane,
-        },
+        timeline::{TimelineLanePresenter, UnifiedCanvasLane},
     },
     slots::StageSlotContribution,
     stores::AppServices,
@@ -100,10 +98,7 @@ impl PresenterRegistry {
         reg.register_inspector(Arc::new(RawTextPresenter));
         reg.register_inspector(Arc::new(BitLensPresenter));
 
-        reg.register_timeline_lane(Arc::new(VideoBarsLane));
-        reg.register_timeline_lane(Arc::new(StatusBandLane));
-        reg.register_timeline_lane(Arc::new(AudioPulsesLane));
-        reg.register_timeline_lane(Arc::new(EventPinsLane));
+        reg.register_timeline_lane(Arc::new(UnifiedCanvasLane));
         reg
     }
 
@@ -241,7 +236,7 @@ mod tests {
     #[test]
     fn default_registry_covers_all_stages_lanes_and_extensions() {
         let mut reg = PresenterRegistry::with_defaults();
-        assert_eq!(reg.timeline_lanes().len(), 4);
+        assert_eq!(reg.timeline_lanes().len(), 1);
 
         let dummy_video = StageDataKind::Video {
             frame_id: analyzer_core::FrameId(0),
@@ -292,6 +287,6 @@ mod tests {
         reg.register_stage_contributor(Arc::new(StubContributor));
         reg.register_timeline_lane(Arc::new(StubLane));
         assert_eq!(reg.stage_contributors().len(), 1);
-        assert_eq!(reg.timeline_lanes().len(), 5);
+        assert_eq!(reg.timeline_lanes().len(), 2);
     }
 }
