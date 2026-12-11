@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
     model::{AnalysisSession, FrameKind, MediaFrame, TrackKind},
+    schema::{FieldRegistry, FieldValue},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -72,12 +73,7 @@ pub enum CmpOp {
     Le,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum FilterValue {
-    Int(i64),
-    Bool(bool),
-    Str(String),
-}
+pub type FilterValue = FieldValue;
 
 impl FilterExpr {
     pub fn parse(input: &str) -> AnalyzerResult<Option<Self>> {
@@ -117,36 +113,12 @@ fn eval_cmp(
     frame: &MediaFrame,
     session: &AnalysisSession,
 ) -> bool {
-    let lhs = match field {
-        "frame.type" => FilterValue::Str(frame.kind.filter_name().to_owned()),
-        "frame.codec" => FilterValue::Str(frame.codec.short_name().to_ascii_lowercase()),
-        "frame.pts" => FilterValue::Int(frame.pts_ms),
-        "frame.dts" => FilterValue::Int(frame.dts_ms),
-        "frame.cts" => FilterValue::Int(frame.cts_ms),
-        "frame.size" => FilterValue::Int(frame.byte_range.len() as i64),
-        "frame.gop" => FilterValue::Int(frame.gop_index as i64),
-        "frame.corrupted" => FilterValue::Bool(frame.is_corrupted),
-        "frame.propagated" => FilterValue::Bool(frame.is_error_propagated),
-        "frame.has_issue" => {
-            FilterValue::Bool(frame.is_corrupted || !session.issues_for_frame(frame.id).is_empty())
-        }
-        "track.kind" => {
-            let k = session
-                .track(frame.track_id)
-                .map(|t| match t.kind {
-                    TrackKind::Video => "video",
-                    TrackKind::Audio => "audio",
-                    TrackKind::Script => "script",
-                    TrackKind::Signaling => "signaling",
-                })
-                .unwrap_or("unknown");
-            FilterValue::Str(k.to_owned())
-        }
-        _ => return false,
+    let Some(lhs) = FieldRegistry::builtin().eval(field, frame, session) else {
+        return false;
     };
 
     match (lhs, rhs) {
-        (FilterValue::Int(l), FilterValue::Int(r)) => match op {
+        (FieldValue::Int(l), FieldValue::Int(r)) => match op {
             CmpOp::Eq => l == *r,
             CmpOp::Ne => l != *r,
             CmpOp::Gt => l > *r,
@@ -154,12 +126,12 @@ fn eval_cmp(
             CmpOp::Lt => l < *r,
             CmpOp::Le => l <= *r,
         },
-        (FilterValue::Bool(l), FilterValue::Bool(r)) => match op {
+        (FieldValue::Bool(l), FieldValue::Bool(r)) => match op {
             CmpOp::Eq => l == *r,
             CmpOp::Ne => l != *r,
             _ => false,
         },
-        (FilterValue::Str(l), FilterValue::Str(r)) => {
+        (FieldValue::Str(l), FieldValue::Str(r)) => {
             let l_lc = l.to_ascii_lowercase();
             let r_lc = r.to_ascii_lowercase();
             match op {

@@ -2,9 +2,11 @@ extern crate gpui_kit as gpui;
 
 mod actions;
 mod components;
-mod state;
+mod layout;
+mod panels;
+mod presenters;
+mod stores;
 mod theme;
-mod views;
 
 use std::path::PathBuf;
 
@@ -12,7 +14,7 @@ use analyzer_core::{AnalysisSession, demo};
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 
-use crate::views::AnalyzerWorkbench;
+use crate::{layout::AnalyzerWorkbench, presenters::PresenterRegistry};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -46,6 +48,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            PresenterRegistry::install_defaults(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             actions::register_keybindings(cx);
 

@@ -1380,6 +1380,66 @@ const fn super_sub_badge(kind: &SubUnitKind) -> &'static str {
     }
 }
 
+/// Logical navigation target emitted by contextual semantic actions on syntax or metadata nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewTarget {
+    SelectAnchor(EntityAnchor),
+    SelectLayer(LayerRole),
+    ApplyFilter(String),
+    InspectByteRange(Range<usize>),
+}
+
+/// Actionable affordance derived from inspecting a [`wire_codec::SyntaxNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticAction {
+    pub label: String,
+    pub target: ViewTarget,
+}
+
+/// Derive contextual cross-view navigation actions for an inspected [`wire_codec::SyntaxNode`].
+pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAction> {
+    let mut actions = Vec::new();
+    let name_lc = node.name().to_ascii_lowercase();
+
+    match &node.value {
+        wire_codec::SyntaxValue::UInt(v) => {
+            if name_lc.contains("sps") && name_lc.contains("id") {
+                actions.push(SemanticAction {
+                    label: format!("Filter SPS id {v}"),
+                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+                });
+            } else if name_lc.contains("pps") && name_lc.contains("id") {
+                actions.push(SemanticAction {
+                    label: format!("Filter PPS id {v}"),
+                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+                });
+            } else {
+                actions.push(SemanticAction {
+                    label: format!("Filter {} == {v}", node.name()),
+                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+                });
+            }
+        }
+        wire_codec::SyntaxValue::Bool(v) => {
+            actions.push(SemanticAction {
+                label: format!("Filter {} == {v}", node.name()),
+                target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+            });
+        }
+        wire_codec::SyntaxValue::BytesRange { start, len } if *len > 0 => {
+            let s = *start as usize;
+            let e = s + *len as usize;
+            actions.push(SemanticAction {
+                label: format!("Highlight bytes {s}..{e}"),
+                target: ViewTarget::InspectByteRange(s..e),
+            });
+        }
+        _ => {}
+    }
+
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1469,5 +1529,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_actions_for_syntax_node() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let avcc = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Config && f.codec == CodecKind::H264)
+            .unwrap();
+        let stack = session.resolve_lineage(EntityAnchor::Frame(avcc.id));
+        let codec_node = stack.active_node().expect("active node");
+        let view = crate::inspect::inspect_lineage_node(&session, codec_node).expect("inspect");
+        let prof_node = view
+            .tree
+            .find_by_path("AVCProfileIndication")
+            .expect("avcC profile syntax node");
+        let actions = actions_for_syntax_node(prof_node);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a.target, ViewTarget::ApplyFilter(ref q) if q.contains("syntax.AVCProfileIndication")))
+        );
     }
 }

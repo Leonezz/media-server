@@ -8,6 +8,7 @@ pub mod ingest;
 pub mod inspect;
 pub mod model;
 pub mod projection;
+pub mod schema;
 pub mod source;
 
 pub use detect::{InputFormat, detect_format};
@@ -17,16 +18,20 @@ pub use export::{ExportRange, export_doctor_json, export_doctor_markdown, export
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{InspectView, format_syntax_tree_text, inspect_layer, inspect_lineage_node};
 pub use model::{
-    AnalysisSession, CodecKind, DiagnosticId, FrameId, FrameKind, InspectTarget, LineageBreadcrumb,
-    LineageLayer, MediaFrame, MediaTrack, PacketId, PacketRecord, SessionSummary, SignalingEvent,
-    SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId, TrackKind,
+    AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, InspectTarget,
+    LineageBreadcrumb, LineageLayer, MediaFrame, MediaTrack, PacketId, PacketRecord,
+    ProtocolStateEvent, SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId,
+    SubUnitKind, TrackId, TrackKind,
 };
 pub use projection::{
     AudioEnvelopeBar, AudioEnvelopeWindow, AudioMetaSummary, AudioPulseItem, ByteBacking,
     EntityAnchor, ErrorPropagationBand, EventPinItem, EventPinKind, LayerRole, LineageNode,
-    LineageSlot, LineageStack, PayloadKind, SignalingDirection, StageDataKind, SummaryRow,
-    SummarySection, TimelineCurves, TimelineModel, VideoBarItem, VideoMetaSummary,
-    build_timeline_model, project_stage_data,
+    LineageSlot, LineageStack, PayloadKind, SemanticAction, SignalingDirection, StageDataKind,
+    SummaryRow, SummarySection, TimelineCurves, TimelineModel, VideoBarItem, VideoMetaSummary,
+    ViewTarget, actions_for_syntax_node, build_timeline_model, project_stage_data,
+};
+pub use schema::{
+    FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,
 };
 pub use source::ByteSource;
 

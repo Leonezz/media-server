@@ -1,8 +1,9 @@
+use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, WorkspaceMode};
 use analyzer_core::{EntityAnchor, FrameKind};
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px, uniform_list,
+    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -12,32 +13,32 @@ use gpui_kit::component::{
 
 use crate::{
     components::{PanelHeader, StatusBadge},
-    state::{CanvasInteractionState, ListViewTab, WorkspaceMode, WorkspaceState},
+    stores::AppServices,
     theme::colors,
 };
 
-pub struct FrameListPanel {
-    store: Entity<WorkspaceState>,
-    interaction: Entity<CanvasInteractionState>,
+pub struct ListPanel {
+    services: AppServices,
+    scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<PanelEvent> for FrameListPanel {}
+impl EventEmitter<PanelEvent> for ListPanel {}
 
-impl Focusable for FrameListPanel {
+impl Focusable for ListPanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl BasePanel for FrameListPanel {
+impl BasePanel for ListPanel {
     fn panel_name(&self) -> &'static str {
         "yams.frame_list"
     }
 
     fn visible(&self, cx: &App) -> bool {
-        self.store.read(cx).mode == WorkspaceMode::Workbench
+        self.services.engine.read(cx).engine.mode == WorkspaceMode::Workbench
     }
 
     fn closable(&self, _cx: &App) -> bool {
@@ -45,7 +46,7 @@ impl BasePanel for FrameListPanel {
     }
 }
 
-impl DockPanel for FrameListPanel {
+impl DockPanel for ListPanel {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         "ZONE 2 · MULTIVIEW LIST"
     }
@@ -59,24 +60,20 @@ impl DockPanel for FrameListPanel {
     }
 }
 
-impl FrameListPanel {
-    pub fn new(
-        store: Entity<WorkspaceState>,
-        interaction: Entity<CanvasInteractionState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let sub = cx.observe(&store, |_, _, cx| cx.notify());
+impl ListPanel {
+    pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
-            store,
-            interaction,
+            services,
+            scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
     }
 
     fn render_frame_row(&self, row_idx: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let store_ref = self.store.read(cx);
-        let tab = store_ref.active_tab();
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
         let Some(&(frame_id, matched)) = tab.visible_frame_ids.get(row_idx) else {
             return div().into_any_element();
         };
@@ -142,9 +139,8 @@ impl FrameListPanel {
             .collect();
         let total_drill = su_items.len() + pkt_items.len();
 
-        let store_sel = self.store.clone();
-        let inter_sel = self.interaction.clone();
-        let store_exp = self.store.clone();
+        let svc_sel = self.services.clone();
+        let svc_exp = self.services.clone();
 
         div()
             .id(("frame-row", row_idx))
@@ -166,15 +162,11 @@ impl FrameListPanel {
             .gap_1()
             .cursor_pointer()
             .on_click(move |_ev, window, cx| {
-                let ch = inter_sel.read(cx).channel_view;
-                store_sel.update(cx, |s, cx| {
-                    s.active_tab_mut().select_anchor(
-                        EntityAnchor::Frame(frame_id),
-                        ch,
-                        Some(window),
-                    );
-                    cx.notify();
-                });
+                svc_sel.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)),
+                    Some(window),
+                    cx,
+                );
             })
             .child(
                 div()
@@ -202,18 +194,13 @@ impl FrameListPanel {
                                         .rounded_sm()
                                         .bg(colors::bg_elevated())
                                         .text_color(colors::text_secondary())
-                                        .on_click(move |_ev, _window, cx| {
+                                        .on_click(move |_ev, window, cx| {
                                             cx.stop_propagation();
-                                            store_exp.update(cx, |s, cx| {
-                                                let tab = s.active_tab_mut();
-                                                tab.expanded_frame =
-                                                    if tab.expanded_frame == Some(frame_id) {
-                                                        None
-                                                    } else {
-                                                        Some(frame_id)
-                                                    };
-                                                cx.notify();
-                                            });
+                                            svc_exp.dispatch(
+                                                AppCommand::ToggleExpandedFrame(frame_id),
+                                                Some(window),
+                                                cx,
+                                            );
                                         })
                                         .child(if is_expanded {
                                             format!("▼ {total_drill}")
@@ -234,7 +221,6 @@ impl FrameListPanel {
                             .child(format!("{byte_len}B")),
                     ),
             )
-            // Inline Sub-Units pills
             .when(is_expanded && !su_items.is_empty(), |el| {
                 el.child(
                     div()
@@ -252,8 +238,7 @@ impl FrameListPanel {
                         .children(su_items.into_iter().enumerate().map(
                             |(su_i, (su_id, label, len))| {
                                 let active = selected_sub == Some(su_id);
-                                let store_su = self.store.clone();
-                                let inter_su = self.interaction.clone();
+                                let svc_su = self.services.clone();
                                 div()
                                     .id(("su-pill", su_i))
                                     .px_2()
@@ -279,22 +264,17 @@ impl FrameListPanel {
                                     .cursor_pointer()
                                     .on_click(move |_ev, window, cx| {
                                         cx.stop_propagation();
-                                        let ch = inter_su.read(cx).channel_view;
-                                        store_su.update(cx, |s, cx| {
-                                            s.active_tab_mut().select_anchor(
-                                                EntityAnchor::SubUnit(su_id),
-                                                ch,
-                                                Some(window),
-                                            );
-                                            cx.notify();
-                                        });
+                                        svc_su.dispatch(
+                                            AppCommand::SelectAnchor(EntityAnchor::SubUnit(su_id)),
+                                            Some(window),
+                                            cx,
+                                        );
                                     })
                                     .child(format!("{label} ({len}B)"))
                             },
                         )),
                 )
             })
-            // Inline constituent Transport Packets pills
             .when(is_expanded && !pkt_items.is_empty(), |el| {
                 el.child(
                     div()
@@ -311,8 +291,7 @@ impl FrameListPanel {
                         .children(pkt_items.into_iter().enumerate().map(
                             |(p_i, (pkt_id, label, len))| {
                                 let active = selected_pkt == Some(pkt_id);
-                                let store_p = self.store.clone();
-                                let inter_p = self.interaction.clone();
+                                let svc_p = self.services.clone();
                                 div()
                                     .id(("pkt-pill", p_i))
                                     .px_2()
@@ -334,15 +313,11 @@ impl FrameListPanel {
                                     .cursor_pointer()
                                     .on_click(move |_ev, window, cx| {
                                         cx.stop_propagation();
-                                        let ch = inter_p.read(cx).channel_view;
-                                        store_p.update(cx, |s, cx| {
-                                            s.active_tab_mut().select_anchor(
-                                                EntityAnchor::Packet(pkt_id),
-                                                ch,
-                                                Some(window),
-                                            );
-                                            cx.notify();
-                                        });
+                                        svc_p.dispatch(
+                                            AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
+                                            Some(window),
+                                            cx,
+                                        );
                                     })
                                     .child(format!("{label} {len}B"))
                             },
@@ -353,21 +328,21 @@ impl FrameListPanel {
     }
 
     fn render_packet_row(&self, row_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let store_ref = self.store.read(cx);
-        let tab = store_ref.active_tab();
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
         let Some(pkt) = tab.session.packets.get(row_idx) else {
             return div().into_any_element();
         };
         let pkt_id = pkt.id;
         let is_selected = tab.selected_packet == Some(pkt_id)
             || (tab.selected_packet.is_none()
-                && pkt.frame_id.is_some()
-                && pkt.frame_id == tab.selected_frame);
+                && pkt
+                    .all_frame_ids()
+                    .any(|fid| Some(fid) == tab.selected_frame));
         let pkt_index = pkt.index;
         let pkt_summary = pkt.summary.clone();
         let pkt_len = pkt.byte_range.len();
-        let store_pkt = self.store.clone();
-        let inter_pkt = self.interaction.clone();
+        let svc_pkt = self.services.clone();
 
         div()
             .id(("pkt-row", row_idx))
@@ -390,15 +365,11 @@ impl FrameListPanel {
             .text_xs()
             .cursor_pointer()
             .on_click(move |_ev, window, cx| {
-                let ch = inter_pkt.read(cx).channel_view;
-                store_pkt.update(cx, |s, cx| {
-                    s.active_tab_mut().select_anchor(
-                        EntityAnchor::Packet(pkt_id),
-                        ch,
-                        Some(window),
-                    );
-                    cx.notify();
-                });
+                svc_pkt.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
+                    Some(window),
+                    cx,
+                );
             })
             .flex()
             .items_center()
@@ -424,8 +395,8 @@ impl FrameListPanel {
     }
 
     fn render_signaling_row(&self, row_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let store_ref = self.store.read(cx);
-        let tab = store_ref.active_tab();
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
         let Some(sig) = tab.session.signaling.get(row_idx) else {
             return div().into_any_element();
         };
@@ -435,8 +406,7 @@ impl FrameListPanel {
         let direction = sig.direction.clone();
         let summary = sig.summary.clone();
         let ts_ms = sig.timestamp_us / 1000;
-        let store_sig = self.store.clone();
-        let inter_sig = self.interaction.clone();
+        let svc_sig = self.services.clone();
 
         div()
             .id(("sig-row", row_idx))
@@ -459,15 +429,11 @@ impl FrameListPanel {
             .text_xs()
             .cursor_pointer()
             .on_click(move |_ev, window, cx| {
-                let ch = inter_sig.read(cx).channel_view;
-                store_sig.update(cx, |s, cx| {
-                    s.active_tab_mut().select_anchor(
-                        EntityAnchor::Signaling(sig_id),
-                        ch,
-                        Some(window),
-                    );
-                    cx.notify();
-                });
+                svc_sig.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::Signaling(sig_id)),
+                    Some(window),
+                    cx,
+                );
             })
             .flex()
             .items_center()
@@ -490,10 +456,23 @@ impl FrameListPanel {
     }
 }
 
-impl Render for FrameListPanel {
+impl Render for ListPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store_ref = self.store.read(cx);
-        let tab = store_ref.active_tab();
+        if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
+            let consumed = self.services.viewport.read(cx).last_consumed_scroll_seq >= req.seq;
+            if !consumed {
+                self.services.viewport.update(cx, |vp, _| {
+                    vp.last_consumed_scroll_seq = req.seq;
+                });
+                if let ScrollTarget::ListRow(row) = req.target {
+                    self.scroll_handle
+                        .scroll_to_item(row, ScrollStrategy::Center);
+                }
+            }
+        }
+
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
         let active_tab = tab.list_tab;
         let selected_idx = match active_tab {
             ListViewTab::MediaFrames => 0,
@@ -509,7 +488,7 @@ impl Render for FrameListPanel {
             ListViewTab::Signaling => signaling_cnt,
         };
 
-        let store_tab = self.store.clone();
+        let svc_tab = self.services.clone();
 
         div()
             .size_full()
@@ -526,16 +505,13 @@ impl Render for FrameListPanel {
                         .child(Tab::new().label(format!("Frames ({frames_cnt})")))
                         .child(Tab::new().label(format!("Packets ({packets_cnt})")))
                         .child(Tab::new().label(format!("Signaling ({signaling_cnt})")))
-                        .on_click(move |idx, _w, cx| {
+                        .on_click(move |idx, window, cx| {
                             let target = match idx {
                                 0 => ListViewTab::MediaFrames,
                                 1 => ListViewTab::Packets,
                                 _ => ListViewTab::Signaling,
                             };
-                            store_tab.update(cx, |s, cx| {
-                                s.active_tab_mut().list_tab = target;
-                                cx.notify();
-                            });
+                            svc_tab.dispatch(AppCommand::SetListTab(target), Some(window), cx);
                         }),
                 ),
             )
@@ -545,7 +521,7 @@ impl Render for FrameListPanel {
                         "zone2-list",
                         visible_len,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let mode = this.store.read(cx).active_tab().list_tab;
+                            let mode = this.services.engine.read(cx).active_tab().list_tab;
                             match mode {
                                 ListViewTab::MediaFrames => range
                                     .map(|row_idx| {
@@ -565,6 +541,7 @@ impl Render for FrameListPanel {
                             }
                         }),
                     )
+                    .track_scroll(&self.scroll_handle)
                     .h_full(),
                 ),
             )

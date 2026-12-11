@@ -1,6 +1,7 @@
+use analyzer_app::AppCommand;
 use analyzer_core::{EntityAnchor, TrackKind};
 use gpui::{
-    Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
+    Context, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
     prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
@@ -8,28 +9,18 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
 };
 
-use crate::{
-    components::StatusBadge,
-    state::{CanvasInteractionState, WorkspaceState},
-    theme::colors,
-};
+use crate::{components::StatusBadge, stores::AppServices, theme::colors};
 
 pub struct StreamOverviewBar {
-    store: Entity<WorkspaceState>,
-    interaction: Entity<CanvasInteractionState>,
+    services: AppServices,
     _subscriptions: Vec<Subscription>,
 }
 
 impl StreamOverviewBar {
-    pub fn new(
-        store: Entity<WorkspaceState>,
-        interaction: Entity<CanvasInteractionState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let sub = cx.observe(&store, |_, _, cx| cx.notify());
+    pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
-            store,
-            interaction,
+            services,
             _subscriptions: vec![sub],
         }
     }
@@ -37,8 +28,7 @@ impl StreamOverviewBar {
 
 impl Render for StreamOverviewBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store_ref = self.store.read(cx);
-        let tab = store_ref.active_tab();
+        let tab = self.services.engine.read(cx).active_tab();
         let active_anchor = tab.anchor;
         let has_container_hdr = tab.session.container_header_range.is_some();
         let summary = &tab.session.summary;
@@ -73,8 +63,7 @@ impl Render for StreamOverviewBar {
             })
             .collect();
 
-        let store_hdr = self.store.clone();
-        let inter_hdr = self.interaction.clone();
+        let svc_hdr = self.services.clone();
 
         div()
             .h(px(28.))
@@ -100,23 +89,18 @@ impl Render for StreamOverviewBar {
                             .label("Container Header ↗")
                             .xsmall()
                             .on_click(move |_ev, window, cx| {
-                                let ch = inter_hdr.read(cx).channel_view;
-                                store_hdr.update(cx, |s, cx| {
-                                    s.active_tab_mut().select_anchor(
-                                        EntityAnchor::ContainerHeader,
-                                        ch,
-                                        Some(window),
-                                    );
-                                    cx.notify();
-                                });
+                                svc_hdr.dispatch(
+                                    AppCommand::SelectAnchor(EntityAnchor::ContainerHeader),
+                                    Some(window),
+                                    cx,
+                                );
                             });
                         el.child(if is_sel { btn.primary() } else { btn.outline() })
                     })
                     .children(track_specs.into_iter().map(|(tid, kind, label)| {
                         let anchor = EntityAnchor::TrackConfig(tid);
                         let is_sel = active_anchor == anchor;
-                        let store_t = self.store.clone();
-                        let inter_t = self.interaction.clone();
+                        let svc_t = self.services.clone();
                         let suffix = if matches!(kind, TrackKind::Video | TrackKind::Audio) {
                             format!("{label} ↗")
                         } else {
@@ -126,11 +110,7 @@ impl Render for StreamOverviewBar {
                             .label(suffix)
                             .xsmall()
                             .on_click(move |_ev, window, cx| {
-                                let ch = inter_t.read(cx).channel_view;
-                                store_t.update(cx, |s, cx| {
-                                    s.active_tab_mut().select_anchor(anchor, ch, Some(window));
-                                    cx.notify();
-                                });
+                                svc_t.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
                             });
                         if is_sel { btn.primary() } else { btn.ghost() }
                     })),

@@ -243,6 +243,7 @@ fn process_captured_packets(
                 seq: None,
                 byte_range: l7_range.clone(),
                 frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::StunMessage,
                 summary: summary.clone(),
             });
@@ -297,6 +298,7 @@ fn process_captured_packets(
                 seq: None,
                 byte_range: outer_range,
                 frame_id: None,
+                extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::TurnChannelData,
                 summary: format!("TURN ChannelData 0x{ch_num:04x} ({ch_len}B)"),
             });
@@ -370,6 +372,7 @@ fn classify_media_or_rtsp_payload(
             seq: None,
             byte_range: l7_range.clone(),
             frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
             inspect_target: InspectTarget::RtcpCompound,
             summary: summary.clone(),
         });
@@ -551,6 +554,7 @@ fn classify_media_or_rtsp_payload(
                 seq: Some(seq as u32),
                 byte_range: l7_range,
                 frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
                 inspect_target: pkt_inspect_target,
                 summary: pkt_summary,
             });
@@ -612,6 +616,7 @@ fn classify_media_or_rtsp_payload(
             seq: None,
             byte_range: l7_range.clone(),
             frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
             inspect_target: target,
             summary: first_line.clone(),
         });
@@ -659,6 +664,7 @@ fn classify_media_or_rtsp_payload(
         seq: None,
         byte_range: l7_range.clone(),
         frame_id: None,
+        extra_frame_ids: Vec::new(),
         inspect_target: InspectTarget::RawBytes,
         summary: format!("Opaque L7 payload ({}B)", l7_range.len()),
     });

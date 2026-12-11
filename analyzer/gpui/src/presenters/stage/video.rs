@@ -1,0 +1,500 @@
+use analyzer_app::AppCommand;
+use analyzer_core::{EntityAnchor, StageDataKind, VideoMetaSummary};
+use analyzer_decode::{ChannelView, DecodeState};
+use gpui::{
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
+    ScrollDelta, Styled, StyledImage, Window, canvas, div, img, prelude::FluentBuilder, px, rgb,
+};
+use gpui_kit::component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+
+use crate::{
+    components::{PanelHeader, StatusBadge},
+    presenters::registry::{StagePresenter, StageRenderContext},
+    stores::AppServices,
+    theme::colors,
+};
+
+pub struct VideoStagePresenter;
+
+impl StagePresenter for VideoStagePresenter {
+    fn key(&self) -> &'static str {
+        "video"
+    }
+
+    fn render(
+        &self,
+        ctx: &StageRenderContext<'_>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let StageDataKind::Video { meta, .. } = ctx.stage else {
+            return div().into_any_element();
+        };
+        render_video_stage(ctx.services, meta, cx).into_any_element()
+    }
+}
+
+fn channel_btn(
+    services: &AppServices,
+    label: &'static str,
+    target: ChannelView,
+    current: ChannelView,
+) -> Button {
+    let services = services.clone();
+    let btn = Button::new(("chan-btn", target as u8 as usize))
+        .label(label)
+        .xsmall()
+        .on_click(move |_ev, window, cx| {
+            services.viewport.update(cx, |state, cx| {
+                state.channel_view = target;
+                cx.notify();
+            });
+            services.engine.update(cx, |store, cx| {
+                store.refresh_channel_view(target, Some(window), cx);
+            });
+        });
+    if target == current {
+        btn.primary()
+    } else {
+        btn.outline()
+    }
+}
+
+fn zoom_btn(services: &AppServices, label: &'static str, id: &'static str, factor: f32) -> Button {
+    let viewport = services.viewport.clone();
+    Button::new(id)
+        .label(label)
+        .xsmall()
+        .outline()
+        .on_click(move |_ev, _w, cx| {
+            viewport.update(cx, |state, cx| {
+                state.adjust_zoom(factor);
+                cx.notify();
+            });
+        })
+}
+
+fn render_video_stage(
+    services: &AppServices,
+    meta: &VideoMetaSummary,
+    cx: &App,
+) -> impl IntoElement {
+    let vp = services.viewport.read(cx);
+    let active_channel = vp.channel_view;
+    let show_hist = vp.show_histogram;
+    let zoom = vp.canvas_zoom;
+
+    let dim_str = meta
+        .dimensions
+        .map(|(w, h)| format!("{w}×{h}"))
+        .unwrap_or_else(|| "—".to_owned());
+    let right_info = format!(
+        "{} · {} · {} · PTS {}ms · DTS {}ms · GOP #{} · {} B",
+        meta.kind_badge,
+        meta.codec,
+        dim_str,
+        meta.pts_ms,
+        meta.dts_ms,
+        meta.gop_index,
+        meta.byte_len
+    );
+
+    let vp_hist = services.viewport.clone();
+    let vp_reset = services.viewport.clone();
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+            PanelHeader::new()
+                .left(channel_btn(
+                    services,
+                    "RGB",
+                    ChannelView::Rgb,
+                    active_channel,
+                ))
+                .left(channel_btn(
+                    services,
+                    "Y",
+                    ChannelView::LumaY,
+                    active_channel,
+                ))
+                .left(channel_btn(
+                    services,
+                    "U",
+                    ChannelView::ChromaU,
+                    active_channel,
+                ))
+                .left(channel_btn(
+                    services,
+                    "V",
+                    ChannelView::ChromaV,
+                    active_channel,
+                ))
+                .left({
+                    let btn = Button::new("hist-toggle")
+                        .label("Histogram")
+                        .xsmall()
+                        .on_click(move |_ev, _w, cx| {
+                            vp_hist.update(cx, |state, cx| {
+                                state.show_histogram = !state.show_histogram;
+                                cx.notify();
+                            });
+                        });
+                    if show_hist {
+                        btn.primary()
+                    } else {
+                        btn.outline()
+                    }
+                })
+                .left(zoom_btn(services, "-", "zoom-out", 1.0 / 1.25))
+                .left(
+                    Button::new("zoom-reset")
+                        .label(format!("{:.0}%", zoom * 100.0))
+                        .xsmall()
+                        .ghost()
+                        .on_click(move |_ev, _w, cx| {
+                            vp_reset.update(cx, |state, cx| {
+                                state.set_zoom(1.0);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .left(zoom_btn(services, "+", "zoom-in", 1.25))
+                .right(
+                    div()
+                        .text_xs()
+                        .text_color(colors::text_secondary())
+                        .child(right_info),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_3()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(render_viewport_content(services, cx)),
+        )
+        .child(render_probe_and_histogram(services, cx))
+}
+
+fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
+    let store = services.engine.read(cx);
+    match store.active_decode_state() {
+        Some(DecodeState::Undecodable {
+            missing_prereq,
+            nearest_keyframe,
+        }) => {
+            let key_opt = *nearest_keyframe;
+            let msg = missing_prereq.clone();
+            let svc = services.clone();
+            div()
+                .max_w(px(420.))
+                .p_4()
+                .rounded_md()
+                .bg(colors::bg_panel())
+                .border_1()
+                .border_color(colors::error_crimson())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(colors::error_crimson())
+                        .child("UNDECODABLE VIDEO FRAME"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors::text_secondary())
+                        .child(msg),
+                )
+                .when_some(key_opt, |el, key_id| {
+                    el.child(
+                        Button::new("jump-nearest-idr")
+                            .label(format!("Jump to Previous Keyframe (#{})", key_id.0))
+                            .xsmall()
+                            .primary()
+                            .on_click(move |_ev, window, cx| {
+                                svc.dispatch(
+                                    AppCommand::SelectAnchor(EntityAnchor::Frame(key_id)),
+                                    Some(window),
+                                    cx,
+                                );
+                            }),
+                    )
+                })
+                .into_any_element()
+        }
+        Some(DecodeState::CorruptedBestEffort { reason, .. }) => {
+            let reason_txt = reason.clone();
+            div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    StatusBadge::new(format!("CORRUPTED BEST-EFFORT DECODE · {reason_txt}")).warn(),
+                )
+                .child(render_image_frame(services, cx))
+                .into_any_element()
+        }
+        Some(DecodeState::Ready(_)) => render_image_frame(services, cx).into_any_element(),
+        None => div()
+            .text_xs()
+            .text_color(colors::text_muted())
+            .child("Decoding video frame...")
+            .into_any_element(),
+    }
+}
+
+fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
+    let store = services.engine.read(cx);
+    let dims = store.active_tab().decoded_dimensions();
+    let cached_image = store.active_render_image();
+
+    let vp = services.viewport.read(cx);
+    let bounds_cell = vp.viewport_bounds.clone();
+    let crosshair = dims.and_then(|d| vp.probe_normalized_viewport_pos(d));
+    let locked = vp.probe_locked;
+    let zoom = vp.canvas_zoom;
+    let bounds_now = vp.viewport_bounds.get();
+    let vw: f32 = bounds_now.size.width.into();
+    let vh: f32 = bounds_now.size.height.into();
+
+    let svc_move = services.clone();
+    let svc_click = services.clone();
+    let vp_scroll = services.viewport.clone();
+
+    div()
+        .id("video-viewport")
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .rounded_md()
+        .bg(colors::bg_panel())
+        .border_1()
+        .border_color(colors::border())
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .cursor_crosshair()
+        .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _w, cx| {
+            let Some(dims) = svc_move.engine.read(cx).active_tab().decoded_dimensions() else {
+                return;
+            };
+            svc_move.viewport.update(cx, |state, cx| {
+                if !state.probe_locked
+                    && let Some(coord) = state.map_window_pos_to_pixel(dims, ev.position)
+                {
+                    state.probe_coord = coord;
+                    cx.notify();
+                }
+            });
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            move |ev: &gpui::MouseDownEvent, _w, cx| {
+                let Some(dims) = svc_click.engine.read(cx).active_tab().decoded_dimensions() else {
+                    return;
+                };
+                svc_click.viewport.update(cx, |state, cx| {
+                    if let Some(coord) = state.map_window_pos_to_pixel(dims, ev.position) {
+                        state.probe_coord = coord;
+                        state.probe_locked = !state.probe_locked;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .on_scroll(move |ev: &gpui::ScrollEvent, _w, cx| {
+            let dy: f32 = match ev.delta {
+                ScrollDelta::Pixels(p) => p.y.into(),
+                ScrollDelta::Lines(l) => l.y * 20.0,
+            };
+            if dy.abs() > 0.1 {
+                let factor = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                vp_scroll.update(cx, |state, cx| {
+                    state.adjust_zoom(factor);
+                    cx.notify();
+                });
+            }
+        })
+        .when_some(cached_image, |el, render_img| {
+            let scaled_el = if zoom > 1.01 && vw > 1.0 && vh > 1.0 {
+                img(render_img)
+                    .w(px(vw * zoom))
+                    .h(px(vh * zoom))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                img(render_img)
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            };
+            el.child(scaled_el)
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    bounds_cell.set(bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .when_some(crosshair, |el, (nx, ny)| {
+            if vw <= 1.0 || vh <= 1.0 {
+                return el;
+            }
+            let cx_px = (nx * vw - 6.0).clamp(0.0, (vw - 12.0).max(0.0));
+            let cy_px = (ny * vh - 6.0).clamp(0.0, (vh - 12.0).max(0.0));
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(cx_px))
+                    .top(px(cy_px))
+                    .w(px(12.))
+                    .h(px(12.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if locked {
+                        colors::warn_amber()
+                    } else {
+                        colors::accent_blue()
+                    }),
+            )
+        })
+}
+
+fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElement {
+    let store = services.engine.read(cx);
+    let decoded = match store.active_decode_state() {
+        Some(DecodeState::Ready(f)) => Some(f),
+        Some(DecodeState::CorruptedBestEffort { frame, .. }) => Some(frame),
+        _ => None,
+    };
+
+    let vp = services.viewport.read(cx);
+    let sample = decoded.and_then(|f| f.probe_pixel(vp.probe_coord.0, vp.probe_coord.1));
+    let hist = if vp.show_histogram {
+        decoded.map(|f| f.yuv_histogram())
+    } else {
+        None
+    };
+    let probe_locked = vp.probe_locked;
+    let vp_lock = services.viewport.clone();
+
+    div()
+        .w_full()
+        .bg(colors::bg_panel())
+        .border_t_1()
+        .border_color(colors::border())
+        .px_3()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .child(match sample {
+                    Some(px_s) => {
+                        let swatch =
+                            ((px_s.r as u32) << 16) | ((px_s.g as u32) << 8) | (px_s.b as u32);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(colors::border_bright())
+                                    .bg(rgb(swatch)),
+                            )
+                            .child(div().text_color(colors::text_primary()).child(format!(
+                                "Probe ({}, {}) · Y={} U={} V={} · RGB({}, {}, {})",
+                                px_s.x,
+                                px_s.y,
+                                px_s.luma_y,
+                                px_s.chroma_u,
+                                px_s.chroma_v,
+                                px_s.r,
+                                px_s.g,
+                                px_s.b
+                            )))
+                            .into_any_element()
+                    }
+                    None => div()
+                        .text_color(colors::text_muted())
+                        .child("Pixel Probe: move cursor over video viewport")
+                        .into_any_element(),
+                })
+                .child({
+                    let btn = Button::new("probe-lock-toggle")
+                        .label(if probe_locked {
+                            "Locked (Click to Unlock)"
+                        } else {
+                            "Hover Tracking (Click Image to Lock)"
+                        })
+                        .xsmall()
+                        .on_click(move |_ev, _w, cx| {
+                            vp_lock.update(cx, |state, cx| {
+                                state.probe_locked = !state.probe_locked;
+                                cx.notify();
+                            });
+                        });
+                    if probe_locked {
+                        btn.warning()
+                    } else {
+                        btn.outline()
+                    }
+                }),
+        )
+        .when_some(hist, |el, h| {
+            let max_y = h.y_bins.iter().copied().max().unwrap_or(1).max(1);
+            el.child(
+                div()
+                    .w_full()
+                    .h(px(46.))
+                    .bg(colors::bg_surface())
+                    .border_1()
+                    .border_color(colors::border())
+                    .rounded_sm()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_end()
+                    .gap(px(1.))
+                    .children(h.y_bins.iter().map(|&count| {
+                        let frac = (count as f32 / max_y as f32).clamp(0.05, 1.0);
+                        div().flex_1().h(px(frac * 32.0)).bg(colors::accent_blue())
+                    })),
+            )
+        })
+}

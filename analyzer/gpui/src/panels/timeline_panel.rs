@@ -1,6 +1,7 @@
+use analyzer_app::{AppCommand, TimelineAxisMode};
 use analyzer_core::{EntityAnchor, EventPinKind, FrameKind};
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    Context, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
@@ -8,28 +9,18 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
 };
 
-use crate::{
-    components::StatusBadge,
-    state::{CanvasInteractionState, TimelineAxisMode, WorkspaceState},
-    theme::colors,
-};
+use crate::{components::StatusBadge, stores::AppServices, theme::colors};
 
 pub struct TimelinePanel {
-    store: Entity<WorkspaceState>,
-    interaction: Entity<CanvasInteractionState>,
+    services: AppServices,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TimelinePanel {
-    pub fn new(
-        store: Entity<WorkspaceState>,
-        interaction: Entity<CanvasInteractionState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let sub = cx.observe(&store, |_, _, cx| cx.notify());
+    pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
-            store,
-            interaction,
+            services,
             _subscriptions: vec![sub],
         }
     }
@@ -46,14 +37,18 @@ fn legend_pill(label: &'static str, color: gpui::Hsla) -> impl IntoElement {
 
 impl Render for TimelinePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store_ref = self.store.read(cx);
-        let tab = store_ref.active_tab();
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
         let tl = &tab.timeline_model;
 
         let max_video = tl.max_video_bytes.max(1);
         let max_audio = tl.max_audio_bytes.max(1);
         let has_audio = !tl.audio_lane.is_empty();
 
+        let next_axis = match tab.timeline_axis {
+            TimelineAxisMode::TimeProportional => TimelineAxisMode::IndexUniform,
+            TimelineAxisMode::IndexUniform => TimelineAxisMode::TimeProportional,
+        };
         let axis_label = match tab.timeline_axis {
             TimelineAxisMode::TimeProportional => "Time-Scaled",
             TimelineAxisMode::IndexUniform => "Frame-Uniform",
@@ -176,12 +171,12 @@ impl Render for TimelinePanel {
             .map(|(idx, p)| (idx, p.anchor, p.label.clone(), p.kind))
             .collect();
 
-        let store_in = self.store.clone();
-        let store_out = self.store.clone();
-        let store_clr = self.store.clone();
-        let store_slice = self.store.clone();
-        let store_doc = self.store.clone();
-        let store_axis = self.store.clone();
+        let svc_in = self.services.clone();
+        let svc_out = self.services.clone();
+        let svc_clr = self.services.clone();
+        let svc_slice = self.services.clone();
+        let svc_doc = self.services.clone();
+        let svc_axis = self.services.clone();
 
         div()
             .w_full()
@@ -231,11 +226,8 @@ impl Render for TimelinePanel {
                                     .label("In (I)")
                                     .xsmall()
                                     .outline()
-                                    .on_click(move |_ev, _w, cx| {
-                                        store_in.update(cx, |s, cx| {
-                                            s.active_tab_mut().set_mark_in();
-                                            cx.notify();
-                                        });
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_in.dispatch(AppCommand::MarkIn, Some(window), cx);
                                     }),
                             )
                             .child(
@@ -243,11 +235,8 @@ impl Render for TimelinePanel {
                                     .label("Out (O)")
                                     .xsmall()
                                     .outline()
-                                    .on_click(move |_ev, _w, cx| {
-                                        store_out.update(cx, |s, cx| {
-                                            s.active_tab_mut().set_mark_out();
-                                            cx.notify();
-                                        });
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_out.dispatch(AppCommand::MarkOut, Some(window), cx);
                                     }),
                             )
                             .when(has_marks, |el| {
@@ -256,11 +245,12 @@ impl Render for TimelinePanel {
                                         .label("Clear")
                                         .xsmall()
                                         .ghost()
-                                        .on_click(move |_ev, _w, cx| {
-                                            store_clr.update(cx, |s, cx| {
-                                                s.active_tab_mut().clear_marks();
-                                                cx.notify();
-                                            });
+                                        .on_click(move |_ev, window, cx| {
+                                            svc_clr.dispatch(
+                                                AppCommand::ClearMarks,
+                                                Some(window),
+                                                cx,
+                                            );
                                         }),
                                 )
                             })
@@ -269,8 +259,12 @@ impl Render for TimelinePanel {
                                     .label("Export Slice")
                                     .xsmall()
                                     .outline()
-                                    .on_click(move |_ev, _w, cx| {
-                                        store_slice.update(cx, |s, cx| s.prompt_export_slice(cx));
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_slice.dispatch(
+                                            AppCommand::RequestExportSlice,
+                                            Some(window),
+                                            cx,
+                                        );
                                     }),
                             )
                             .child(
@@ -278,8 +272,12 @@ impl Render for TimelinePanel {
                                     .label("Doctor Report")
                                     .xsmall()
                                     .outline()
-                                    .on_click(move |_ev, _w, cx| {
-                                        store_doc.update(cx, |s, cx| s.prompt_export_report(cx));
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_doc.dispatch(
+                                            AppCommand::RequestExportReport,
+                                            Some(window),
+                                            cx,
+                                        );
                                     }),
                             )
                             .child(
@@ -287,19 +285,12 @@ impl Render for TimelinePanel {
                                     .label(format!("Axis: {axis_label}"))
                                     .xsmall()
                                     .outline()
-                                    .on_click(move |_ev, _w, cx| {
-                                        store_axis.update(cx, |s, cx| {
-                                            let tab = s.active_tab_mut();
-                                            tab.timeline_axis = match tab.timeline_axis {
-                                                TimelineAxisMode::IndexUniform => {
-                                                    TimelineAxisMode::TimeProportional
-                                                }
-                                                TimelineAxisMode::TimeProportional => {
-                                                    TimelineAxisMode::IndexUniform
-                                                }
-                                            };
-                                            cx.notify();
-                                        });
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_axis.dispatch(
+                                            AppCommand::SetTimelineAxis(next_axis),
+                                            Some(window),
+                                            cx,
+                                        );
                                     }),
                             ),
                     ),
@@ -318,7 +309,6 @@ impl Render for TimelinePanel {
                     .flex_col()
                     .justify_between()
                     .gap(px(3.))
-                    // Video lane (upper bars: height = frame size, color = IDR/Delta/Error/Propagation)
                     .child(
                         div()
                             .flex_1()
@@ -327,8 +317,7 @@ impl Render for TimelinePanel {
                             .items_end()
                             .gap(px(2.))
                             .children(video_bars.iter().map(|b| {
-                                let store_sel = self.store.clone();
-                                let inter_sel = self.interaction.clone();
+                                let svc_sel = self.services.clone();
                                 let fid = b.fid;
                                 div()
                                     .id(("tl-bar", b.idx))
@@ -350,15 +339,11 @@ impl Render for TimelinePanel {
                                         el
                                     })
                                     .on_click(move |_ev, window, cx| {
-                                        let ch = inter_sel.read(cx).channel_view;
-                                        store_sel.update(cx, |s, cx| {
-                                            s.active_tab_mut().select_anchor(
-                                                EntityAnchor::Frame(fid),
-                                                ch,
-                                                Some(window),
-                                            );
-                                            cx.notify();
-                                        });
+                                        svc_sel.dispatch(
+                                            AppCommand::SelectAnchor(EntityAnchor::Frame(fid)),
+                                            Some(window),
+                                            cx,
+                                        );
                                     })
                                     .child(
                                         div()
@@ -372,7 +357,6 @@ impl Render for TimelinePanel {
                                     )
                             })),
                     )
-                    // Error propagation + cursor band
                     .child(
                         div()
                             .h(px(8.))
@@ -395,7 +379,6 @@ impl Render for TimelinePanel {
                                     })
                             })),
                     )
-                    // Audio lane (lower emerald symmetric envelope pulses; DTX muted hairline)
                     .when(has_audio, |el| {
                         el.child(
                             div()
@@ -408,8 +391,7 @@ impl Render for TimelinePanel {
                                 .items_center()
                                 .gap(px(2.))
                                 .children(audio_bars.into_iter().map(|a| {
-                                    let store_a = self.store.clone();
-                                    let inter_a = self.interaction.clone();
+                                    let svc_a = self.services.clone();
                                     let fid = a.fid;
                                     let bar_col = if a.is_corrupted {
                                         colors::error_crimson()
@@ -428,15 +410,11 @@ impl Render for TimelinePanel {
                                         .justify_center()
                                         .cursor_pointer()
                                         .on_click(move |_ev, window, cx| {
-                                            let ch = inter_a.read(cx).channel_view;
-                                            store_a.update(cx, |s, cx| {
-                                                s.active_tab_mut().select_anchor(
-                                                    EntityAnchor::Frame(fid),
-                                                    ch,
-                                                    Some(window),
-                                                );
-                                                cx.notify();
-                                            });
+                                            svc_a.dispatch(
+                                                AppCommand::SelectAnchor(EntityAnchor::Frame(fid)),
+                                                Some(window),
+                                                cx,
+                                            );
                                         })
                                         .child(
                                             div()
@@ -452,7 +430,6 @@ impl Render for TimelinePanel {
                                 })),
                         )
                     })
-                    // Bottom Event / Config / Signaling quick pins
                     .when(!event_pins.is_empty(), |el| {
                         el.child(
                             div()
@@ -463,8 +440,7 @@ impl Render for TimelinePanel {
                                 .overflow_hidden()
                                 .children(event_pins.into_iter().map(
                                     |(idx, anchor, label, kind)| {
-                                        let store_p = self.store.clone();
-                                        let inter_p = self.interaction.clone();
+                                        let svc_p = self.services.clone();
                                         let badge = match kind {
                                             EventPinKind::Config => {
                                                 StatusBadge::new(format!("◆ {label}")).config()
@@ -483,15 +459,11 @@ impl Render for TimelinePanel {
                                             .id(("tl-pin", idx))
                                             .cursor_pointer()
                                             .on_click(move |_ev, window, cx| {
-                                                let ch = inter_p.read(cx).channel_view;
-                                                store_p.update(cx, |s, cx| {
-                                                    s.active_tab_mut().select_anchor(
-                                                        anchor,
-                                                        ch,
-                                                        Some(window),
-                                                    );
-                                                    cx.notify();
-                                                });
+                                                svc_p.dispatch(
+                                                    AppCommand::SelectAnchor(anchor),
+                                                    Some(window),
+                                                    cx,
+                                                );
                                             })
                                             .child(badge)
                                     },

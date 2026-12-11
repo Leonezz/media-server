@@ -100,6 +100,7 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
             seq: Some(draft.packets.len() as u32),
             byte_range: full_range.clone(),
             frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
             inspect_target: if is_hevc {
                 InspectTarget::HevcNalu
             } else {

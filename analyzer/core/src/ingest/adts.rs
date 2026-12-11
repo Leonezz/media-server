@@ -61,6 +61,7 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                 seq: Some(draft.packets.len() as u32),
                 byte_range: range.clone(),
                 frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::RawBytes,
                 summary: "ADTS sync lost".to_owned(),
             });
@@ -122,6 +123,7 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             seq: Some(draft.packets.len() as u32),
             byte_range: offset..end,
             frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
             inspect_target: InspectTarget::RawBytes,
             summary: summary.clone(),
         });

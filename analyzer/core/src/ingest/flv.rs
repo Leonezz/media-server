@@ -140,6 +140,7 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::FlvTag,
                 summary: format!(
                     "Truncated FLV {:?} tag ({} / {} bytes)",
@@ -239,6 +240,7 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                     seq: Some(draft.packets.len() as u32),
                     byte_range: tag_range.clone(),
                     frame_id: Some(frame_id),
+                    extra_frame_ids: Vec::new(),
                     inspect_target: InspectTarget::FlvTag,
                     summary: format!("Corrupted {:?} tag: {err}", tag_hdr.tag_type),
                 });
@@ -426,6 +428,7 @@ fn process_decoded_flv_tag(
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::FlvTag,
                 summary: summary.clone(),
             });
@@ -509,6 +512,7 @@ fn process_decoded_flv_tag(
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::FlvTag,
                 summary: summary.clone(),
             });
@@ -567,6 +571,7 @@ fn process_decoded_flv_tag(
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
                 frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::FlvTag,
                 summary: summary.clone(),
             });

@@ -236,6 +236,7 @@ pub fn ingest_rtsp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                     seq: None,
                     byte_range: range.clone(),
                     frame_id: Some(frame_id),
+                    extra_frame_ids: Vec::new(),
                     inspect_target: InspectTarget::RtspInterleaved,
                     summary: summary.clone(),
                 });
@@ -335,6 +336,7 @@ fn push_rtsp_text_event(
         seq: None,
         byte_range: range.clone(),
         frame_id: Some(frame_id),
+        extra_frame_ids: Vec::new(),
         inspect_target: target,
         summary: summary.clone(),
     });

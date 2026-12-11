@@ -1,20 +1,17 @@
+use analyzer_app::{AppCommand, WorkspaceMode};
 use analyzer_core::InputFormat;
 use analyzer_live::LiveStatus;
 use gpui::{
-    Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription,
-    Window, div, prelude::FluentBuilder, px,
+    Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Sizable as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     tab::{Tab, TabBar},
 };
 
-use crate::{
-    components::StatusBadge,
-    state::{CanvasInteractionState, WorkspaceMode, WorkspaceState},
-    theme::colors,
-};
+use crate::{components::StatusBadge, stores::AppServices, theme::colors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarEvent {
@@ -23,23 +20,17 @@ pub enum TopBarEvent {
 }
 
 pub struct TopBar {
-    store: Entity<WorkspaceState>,
-    interaction: Entity<CanvasInteractionState>,
+    services: AppServices,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<TopBarEvent> for TopBar {}
 
 impl TopBar {
-    pub fn new(
-        store: Entity<WorkspaceState>,
-        interaction: Entity<CanvasInteractionState>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let sub = cx.observe(&store, |_, _, cx| cx.notify());
+    pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
-            store,
-            interaction,
+            services,
             _subscriptions: vec![sub],
         }
     }
@@ -63,13 +54,16 @@ fn format_badge(format: InputFormat) -> &'static str {
 
 impl Render for TopBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store_ref = self.store.read(cx);
-        let active_idx = store_ref.active_tab;
-        let mode = store_ref.mode;
-        let live_bar_open = store_ref.live_bar_open;
-        let can_close = store_ref.tabs.len() > 1;
+        let store = self.services.engine.read(cx);
+        let engine = &store.engine;
+        let active_idx = engine.active_tab;
+        let mode = engine.mode;
+        let live_bar_open = engine.live_bar_open;
+        let can_close = engine.tabs.len() > 1;
+        let can_back = engine.active_tab().nav_history.can_back();
+        let can_forward = engine.active_tab().nav_history.can_forward();
 
-        let tab_specs: Vec<(String, &'static str, usize)> = store_ref
+        let tab_specs: Vec<(String, &'static str, usize)> = engine
             .tabs
             .iter()
             .map(|t| {
@@ -81,15 +75,9 @@ impl Render for TopBar {
             })
             .collect();
 
-        let active_live = store_ref
-            .tabs
-            .get(active_idx)
-            .and_then(|t| t.live_handle.as_ref());
-        let active_live_paused = store_ref
-            .tabs
-            .get(active_idx)
-            .is_some_and(|t| t.live_paused);
-        let live_status_pill = active_live.map(|h| match h.status() {
+        let active_live_paused = engine.active_tab().live_paused;
+        let live_status = store.active_live_status();
+        let live_status_pill = live_status.as_ref().map(|s| match s {
             LiveStatus::Connecting => ("CONNECTING".to_owned(), colors::warn_amber()),
             LiveStatus::Streaming { frames, .. } => {
                 (format!("LIVE · {frames}f"), colors::audio_emerald())
@@ -102,16 +90,14 @@ impl Render for TopBar {
             }
             LiveStatus::Failed(err) => (format!("ERR: {err}"), colors::error_crimson()),
         });
-        let live_is_running = active_live.is_some_and(|h| !h.status().is_terminal());
+        let live_is_running = live_status.is_some_and(|s| !s.is_terminal());
 
         let tabs = tab_specs
             .into_iter()
             .enumerate()
             .map(|(idx, (title, fmt_badge, err_count))| {
-                let store_select = self.store.clone();
-                let store_close = self.store.clone();
-                let inter_select = self.interaction.clone();
-                let inter_close = self.interaction.clone();
+                let svc_sel = self.services.clone();
+                let svc_close = self.services.clone();
                 Tab::new()
                     .prefix(StatusBadge::new(fmt_badge).config())
                     .label(title)
@@ -133,32 +119,29 @@ impl Render for TopBar {
                                             .compact()
                                             .on_click(move |_ev, window, cx| {
                                                 cx.stop_propagation();
-                                                let ch = inter_close.read(cx).channel_view;
-                                                store_close.update(cx, |s, cx| {
-                                                    s.close_tab(idx, ch, Some(window));
-                                                    cx.notify();
-                                                });
+                                                svc_close.dispatch(
+                                                    AppCommand::CloseTab(idx),
+                                                    Some(window),
+                                                    cx,
+                                                );
                                             }),
                                     )
                                 }),
                         )
                     })
                     .on_click(move |_ev, window, cx| {
-                        let ch = inter_select.read(cx).channel_view;
-                        store_select.update(cx, |s, cx| {
-                            s.switch_tab(idx, ch, Some(window));
-                            cx.notify();
-                        });
+                        svc_sel.dispatch(AppCommand::SwitchTab(idx), Some(window), cx);
                     })
             });
 
-        let store_open = self.store.clone();
-        let inter_open = self.interaction.clone();
-        let store_pause = self.store.clone();
-        let store_idr = self.store.clone();
-        let store_stop = self.store.clone();
-        let store_slice = self.store.clone();
-        let store_report = self.store.clone();
+        let svc_back = self.services.clone();
+        let svc_fwd = self.services.clone();
+        let svc_open = self.services.clone();
+        let svc_pause = self.services.clone();
+        let svc_idr = self.services.clone();
+        let svc_stop = self.services.clone();
+        let svc_slice = self.services.clone();
+        let svc_report = self.services.clone();
 
         div()
             .h(px(38.))
@@ -184,6 +167,28 @@ impl Render for TopBar {
                             .child("YAMS ANALYZER"),
                     )
                     .child(
+                        Button::new("nav-back-btn")
+                            .label("◀")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .disabled(!can_back)
+                            .on_click(move |_ev, window, cx| {
+                                svc_back.dispatch(AppCommand::NavigateBack, Some(window), cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("nav-fwd-btn")
+                            .label("▶")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .disabled(!can_forward)
+                            .on_click(move |_ev, window, cx| {
+                                svc_fwd.dispatch(AppCommand::NavigateForward, Some(window), cx);
+                            }),
+                    )
+                    .child(
                         TabBar::new("session-tabs")
                             .pill()
                             .xsmall()
@@ -195,9 +200,12 @@ impl Render for TopBar {
                             .label("+ Open (Cmd+O)")
                             .xsmall()
                             .outline()
-                            .on_click(move |_ev, _window, cx| {
-                                let ch = inter_open.read(cx).channel_view;
-                                store_open.update(cx, |s, cx| s.prompt_open_file(ch, cx));
+                            .on_click(move |_ev, window, cx| {
+                                svc_open.dispatch(
+                                    AppCommand::RequestOpenFileDialog,
+                                    Some(window),
+                                    cx,
+                                );
                             }),
                     )
                     .child({
@@ -236,11 +244,12 @@ impl Render for TopBar {
                                             })
                                             .xsmall()
                                             .outline()
-                                            .on_click(move |_ev, _w, cx| {
-                                                store_pause.update(cx, |s, cx| {
-                                                    s.toggle_live_pause();
-                                                    cx.notify();
-                                                });
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_pause.dispatch(
+                                                    AppCommand::ToggleLivePause,
+                                                    Some(window),
+                                                    cx,
+                                                );
                                             }),
                                     )
                                     .child(
@@ -249,9 +258,8 @@ impl Render for TopBar {
                                             .xsmall()
                                             .outline()
                                             .on_click(move |_ev, _w, cx| {
-                                                store_idr.update(cx, |s, cx| {
-                                                    s.request_live_idr();
-                                                    cx.notify();
+                                                svc_idr.engine.update(cx, |s, cx| {
+                                                    s.request_live_idr(cx);
                                                 });
                                             }),
                                     )
@@ -260,11 +268,12 @@ impl Render for TopBar {
                                             .label("Stop")
                                             .xsmall()
                                             .danger()
-                                            .on_click(move |_ev, _w, cx| {
-                                                store_stop.update(cx, |s, cx| {
-                                                    s.stop_live_capture();
-                                                    cx.notify();
-                                                });
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_stop.dispatch(
+                                                    AppCommand::StopLiveCapture,
+                                                    Some(window),
+                                                    cx,
+                                                );
                                             }),
                                     )
                                 }),
@@ -275,8 +284,12 @@ impl Render for TopBar {
                             .label("Export Slice")
                             .xsmall()
                             .ghost()
-                            .on_click(move |_ev, _w, cx| {
-                                store_slice.update(cx, |s, cx| s.prompt_export_slice(cx));
+                            .on_click(move |_ev, window, cx| {
+                                svc_slice.dispatch(
+                                    AppCommand::RequestExportSlice,
+                                    Some(window),
+                                    cx,
+                                );
                             }),
                     )
                     .child(
@@ -284,8 +297,12 @@ impl Render for TopBar {
                             .label("Report")
                             .xsmall()
                             .ghost()
-                            .on_click(move |_ev, _w, cx| {
-                                store_report.update(cx, |s, cx| s.prompt_export_report(cx));
+                            .on_click(move |_ev, window, cx| {
+                                svc_report.dispatch(
+                                    AppCommand::RequestExportReport,
+                                    Some(window),
+                                    cx,
+                                );
                             }),
                     )
                     .child(

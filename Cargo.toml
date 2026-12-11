@@ -114,6 +114,7 @@ image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
 
 analyzer-core = { path = "analyzer/core" }
+analyzer-app = { path = "analyzer/app" }
 analyzer-decode = { path = "analyzer/decode" }
 analyzer-live = { path = "analyzer/live" }
 

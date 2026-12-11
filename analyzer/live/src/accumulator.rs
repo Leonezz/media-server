@@ -180,6 +180,7 @@ impl LiveSessionAccumulator {
                     seq,
                     byte_range: range,
                     frame_id: None,
+                    extra_frame_ids: Vec::new(),
                     inspect_target,
                     summary,
                 });

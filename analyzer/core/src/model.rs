@@ -200,6 +200,27 @@ pub struct MediaFrame {
     pub summary: String,
 }
 
+/// Time-axis unit domain for aligning packets, frames, and signaling across capture layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClockDomain {
+    ArrivalMicros,
+    RtpClock { clock_rate: u32 },
+    MediaPts { timescale: u32 },
+    FrameIndex,
+}
+
+/// Protocol state machine transition recorded during ingest or live protocol handshakes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolStateEvent {
+    pub index: usize,
+    pub timestamp_us: i64,
+    pub protocol: String,
+    pub from_state: Option<String>,
+    pub to_state: String,
+    pub reason: String,
+    pub anchor: Option<crate::projection::EntityAnchor>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketRecord {
     pub id: PacketId,
@@ -209,8 +230,19 @@ pub struct PacketRecord {
     pub seq: Option<u32>,
     pub byte_range: Range<usize>,
     pub frame_id: Option<FrameId>,
+    #[serde(default)]
+    pub extra_frame_ids: Vec<FrameId>,
     pub inspect_target: InspectTarget,
     pub summary: String,
+}
+
+impl PacketRecord {
+    /// Iterate over all [`FrameId`]s mapped to this transport packet (1:N aggregation + N:1 fragmentation).
+    pub fn all_frame_ids(&self) -> impl Iterator<Item = FrameId> + '_ {
+        self.frame_id
+            .into_iter()
+            .chain(self.extra_frame_ids.iter().copied())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +299,7 @@ pub struct AnalysisSession {
     pub sub_units: Vec<SubUnit>,
     pub packets: Vec<PacketRecord>,
     pub signaling: Vec<SignalingEvent>,
+    pub state_events: Vec<ProtocolStateEvent>,
     pub diagnostics: Vec<DiagnosticIssue>,
     pub summary: SessionSummary,
 }
@@ -362,9 +395,16 @@ impl AnalysisSession {
             sub_units,
             packets,
             signaling,
+            state_events: Vec::new(),
             diagnostics,
             summary,
         }
+    }
+
+    /// Attach protocol state machine transition events assembled during live or PCAP ingestion.
+    pub fn with_state_events(mut self, events: Vec<ProtocolStateEvent>) -> Self {
+        self.state_events = events;
+        self
     }
 
     #[inline]

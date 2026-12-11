@@ -177,6 +177,7 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             seq: Some(draft.packets.len() as u32),
             byte_range: frame_range.clone(),
             frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
             inspect_target,
             summary: summary.clone(),
         });
@@ -264,6 +265,7 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                     seq: Some(draft.packets.len() as u32),
                     byte_range: range.clone(),
                     frame_id: Some(frame_id),
+                    extra_frame_ids: Vec::new(),
                     inspect_target: InspectTarget::Av1Obu,
                     summary: format!("Corrupted OBU: {err}"),
                 });
@@ -356,6 +358,7 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             seq: Some(draft.packets.len() as u32),
             byte_range: range.clone(),
             frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
             inspect_target: InspectTarget::Av1Obu,
             summary: summary.clone(),
         });

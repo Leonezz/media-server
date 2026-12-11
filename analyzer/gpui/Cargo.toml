@@ -22,6 +22,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 
 analyzer-core.workspace = true
+analyzer-app.workspace = true
 analyzer-decode.workspace = true
 analyzer-live.workspace = true
 wire-codec.workspace = true
