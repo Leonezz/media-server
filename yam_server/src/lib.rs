@@ -9,7 +9,10 @@ use http_server::{
 };
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
-use server_utils::{auth::noop_auth_middleware, service_bus::ServiceBus};
+use server_utils::{
+    auth::{BearerTokenAuthMiddleware, SharedAuthMiddleware, noop_auth_middleware},
+    service_bus::ServiceBus,
+};
 use stream_center::stream_center;
 use tokio::signal;
 use tracing::{self};
@@ -34,7 +37,7 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
     }
     let mut stream_center = stream_center::StreamCenter::with_observability(obs_hub.clone());
     let service_bus = ServiceBus::new();
-    let auth_middleware = noop_auth_middleware();
+    let auth_middleware = build_auth_middleware(&config);
 
     // Pre-initialize MoQ server so its bound port and ephemeral ECDSA P-256 SHA-256 cert hashes
     // can be exposed immediately via HttpServer's `/rest/v1/server-info` endpoint.
@@ -280,4 +283,24 @@ pub async fn app_run_with_observability(config: AppConfig, obs_hub: Observabilit
         println!("{}", msg);
     }
     let _ = signal::ctrl_c().await;
+}
+
+fn build_auth_middleware(config: &AppConfig) -> SharedAuthMiddleware {
+    match config.auth.mode.trim().to_ascii_lowercase().as_str() {
+        "bearer" => BearerTokenAuthMiddleware::shared(config.auth.tokens.clone()),
+        _ => {
+            let non_loopback_exposed = (config.rtmp_server.enable
+                && !config.rtmp_server.address.is_loopback())
+                || (config.http_server.enable && !config.http_server.address.is_loopback())
+                || (config.rtsp_server.enable && !config.rtsp_server.address.is_loopback())
+                || (config.webrtc_server.enable && !config.webrtc_server.address.is_loopback())
+                || (config.moq_server.enable && !config.moq_server.address.is_loopback());
+            if non_loopback_exposed {
+                tracing::warn!(
+                    "yam_server authentication is disabled (auth.mode = \"none\") while binding non-loopback listener(s); configure [auth] mode = \"bearer\" for production deployments"
+                );
+            }
+            noop_auth_middleware()
+        }
+    }
 }

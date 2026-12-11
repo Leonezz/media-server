@@ -24,7 +24,7 @@ use moq_formats::{
 };
 use moq_proto::{
     moqt_engine::MoqtEngineConfig,
-    tls::{MoqCertVerification, build_quic_client_config},
+    tls::{MoqCertVerification, build_quic_client_config, default_root_cert_store},
     underlay_engine::MoqUnderlayKind,
 };
 use stream_center::gop::MediaFrame;
@@ -108,7 +108,7 @@ impl Default for MoqClientConfig {
     fn default() -> Self {
         Self {
             underlay: MoqUnderlayPreference::AutoUrl,
-            cert_verification: MoqCertVerification::SkipVerification,
+            cert_verification: MoqCertVerification::RootStore(default_root_cert_store()),
             sni_server_name_override: None,
             bind_address: None,
             auth: None,
@@ -137,6 +137,12 @@ impl MoqClientConfig {
     /// Configure standard X.509 CA chain verification against `roots`.
     pub fn with_root_store(mut self, roots: Arc<rustls::RootCertStore>) -> Self {
         self.cert_verification = MoqCertVerification::RootStore(roots);
+        self
+    }
+
+    /// Explicitly opt into skipping X.509 certificate verification (for local dev/testing only).
+    pub fn with_skip_verification(mut self) -> Self {
+        self.cert_verification = MoqCertVerification::SkipVerification;
         self
     }
 }

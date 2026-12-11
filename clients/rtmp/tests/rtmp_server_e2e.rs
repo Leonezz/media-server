@@ -713,10 +713,14 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
     let pub_url = rtmps_url.clone();
     let pub_tap_clone = pub_tap.clone();
     let pub_task = tokio::spawn(async move {
-        RtmpClient::new(RtmpClientConfig::default())
-            .with_tap(pub_tap_clone)
-            .push(&pub_url, &mut pub_rx, Some(&mut pub_ctrl_rx))
-            .await
+        let tls_cfg = client_utils::tls::ClientTlsConfig::insecure();
+        RtmpClient::new(RtmpClientConfig {
+            tls: tls_cfg,
+            ..Default::default()
+        })
+        .with_tap(pub_tap_clone)
+        .push(&pub_url, &mut pub_rx, Some(&mut pub_ctrl_rx))
+        .await
     });
 
     let mut seq = build_enhanced_sequence(VideoCodecCommon::VP8);
@@ -730,9 +734,12 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
     let (play_ctrl_tx, mut play_ctrl_rx) = mpsc::channel(4);
     let play_url = rtmps_url.clone();
     let play_task = tokio::spawn(async move {
-        RtmpClient::default()
-            .pull(&play_url, &mut play_sink, Some(&mut play_ctrl_rx))
-            .await
+        RtmpClient::new(RtmpClientConfig {
+            tls: client_utils::tls::ClientTlsConfig::insecure(),
+            ..Default::default()
+        })
+        .pull(&play_url, &mut play_sink, Some(&mut play_ctrl_rx))
+        .await
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;

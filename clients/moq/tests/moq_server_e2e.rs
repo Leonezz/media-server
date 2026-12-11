@@ -879,3 +879,28 @@ async fn test_moq_standalone_fetch_and_bearer_token_auth() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn test_moq_default_tls_rejects_self_signed_server() {
+    let env = TestMoqEnv::start(None).await;
+    let wt_url = env.webtransport_url("live", "untrusted");
+    let (sink_tx, _sink_rx) = mpsc::channel(8);
+    let cfg = MoqClientConfig {
+        setup_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let client = MoqClient::new(cfg);
+
+    let err = timeout(Duration::from_secs(4), client.pull(&wt_url, sink_tx, None))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            MoqClientError::ConnectionClosed(reason)
+                if reason.contains("certificate") || reason.contains("UnknownIssuer")
+        ),
+        "expected certificate verification failure with default MoqClientConfig, got: {err:?}"
+    );
+}

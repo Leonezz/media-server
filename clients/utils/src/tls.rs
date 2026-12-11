@@ -6,7 +6,7 @@
 use std::{
     io::{self, Read as _, Write as _},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Instant,
 };
@@ -43,13 +43,21 @@ pub enum TlsCertVerification {
     InsecureSkipVerify,
 }
 
+/// Shared default Mozilla WebPKI root CA store for standard TLS verification.
+pub fn default_root_cert_store() -> Arc<RootCertStore> {
+    static STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(roots)
+        })
+        .clone()
+}
+
 impl Default for ClientTlsConfig {
     fn default() -> Self {
-        Self {
-            verification: TlsCertVerification::InsecureSkipVerify,
-            alpn_protocols: Vec::new(),
-            enable_env_keylog: false,
-        }
+        Self::with_roots(default_root_cert_store())
     }
 }
 
@@ -63,7 +71,11 @@ impl ClientTlsConfig {
     }
 
     pub fn insecure() -> Self {
-        Self::default()
+        Self {
+            verification: TlsCertVerification::InsecureSkipVerify,
+            alpn_protocols: Vec::new(),
+            enable_env_keylog: false,
+        }
     }
 
     pub fn with_alpn(mut self, alpn_protocols: Vec<Vec<u8>>) -> Self {

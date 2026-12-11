@@ -289,6 +289,27 @@ impl Default for ObservabilitySection {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthSection {
+    #[serde(default = "default_auth_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub tokens: Vec<String>,
+}
+
+fn default_auth_mode() -> String {
+    "none".to_owned()
+}
+
+impl Default for AuthSection {
+    fn default() -> Self {
+        Self {
+            mode: default_auth_mode(),
+            tokens: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[allow(unused)]
 pub struct AppConfig {
@@ -303,6 +324,8 @@ pub struct AppConfig {
     pub(crate) moq_server: MoqServer,
     #[serde(default)]
     pub observability: ObservabilitySection,
+    #[serde(default)]
+    pub auth: AuthSection,
 }
 
 impl AppConfig {
@@ -417,6 +440,22 @@ impl AppConfig {
             .ice_mode
             .parse::<IceMode>()
             .map_err(|msg| AppError::ConfigError(ConfigError::Message(msg)))?;
+        match self.auth.mode.trim().to_ascii_lowercase().as_str() {
+            "none" => {}
+            "bearer" => {
+                if self.auth.tokens.iter().all(|t| t.trim().is_empty()) {
+                    return Err(AppError::ConfigError(ConfigError::Message(
+                        "auth.mode = \"bearer\" requires at least one non-empty token in auth.tokens"
+                            .to_owned(),
+                    )));
+                }
+            }
+            other => {
+                return Err(AppError::ConfigError(ConfigError::Message(format!(
+                    "unsupported auth.mode '{other}' (expected \"none\" or \"bearer\")"
+                ))));
+            }
+        }
         Ok(())
     }
 }
@@ -452,6 +491,7 @@ mod tests {
             webrtc_server: WebRtcServer::default(),
             moq_server: MoqServer::default(),
             observability: ObservabilitySection::default(),
+            auth: AuthSection::default(),
         };
 
         let cli = AppCli::try_parse_from([
@@ -496,5 +536,47 @@ mod tests {
             "http://grafana.internal:3000"
         );
         assert_eq!(cfg.observability.jaeger_url, "http://jaeger.internal:16686");
+    }
+
+    #[test]
+    fn auth_section_validation_enforces_valid_modes_and_bearer_tokens() {
+        let base_cfg = || AppConfig {
+            logger: LoggerSection::default(),
+            rtmp_server: RtmpServer {
+                enable: false,
+                address: "127.0.0.1".parse().unwrap(),
+                port: 1935,
+                chunk_size: 4096,
+                write_timeout_ms: 5000,
+                read_timeout_ms: 5000,
+            },
+            http_server: HttpServer {
+                enable: false,
+                address: "127.0.0.1".parse().unwrap(),
+                port: 8000,
+                workers: 1,
+            },
+            rtsp_server: RtspServer {
+                enable: false,
+                address: "127.0.0.1".parse().unwrap(),
+                port: 8554,
+            },
+            webrtc_server: WebRtcServer::default(),
+            moq_server: MoqServer::default(),
+            observability: ObservabilitySection::default(),
+            auth: AuthSection::default(),
+        };
+
+        let ok_none = base_cfg();
+        assert!(ok_none.validate().is_ok());
+
+        let mut empty_bearer = base_cfg();
+        empty_bearer.auth.mode = "bearer".to_owned();
+        assert!(empty_bearer.validate().is_err());
+
+        let mut valid_bearer = base_cfg();
+        valid_bearer.auth.mode = "bearer".to_owned();
+        valid_bearer.auth.tokens = vec!["secret-token".to_owned()];
+        assert!(valid_bearer.validate().is_ok());
     }
 }

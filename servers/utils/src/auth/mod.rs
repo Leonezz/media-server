@@ -15,6 +15,7 @@ pub enum AuthProtocol {
     Moq,
     Stun,
     Turn,
+    HttpRest,
     Other(String),
 }
 
@@ -25,6 +26,7 @@ pub enum AuthAction {
     Play,
     Describe,
     Manage,
+    Inspect,
     Bind,
     Allocate,
 }
@@ -295,6 +297,48 @@ pub fn noop_auth_middleware() -> SharedAuthMiddleware {
     Arc::new(NoopAuthMiddleware)
 }
 
+/// Static Bearer/query-token authentication middleware validating incoming credentials against a
+/// configured set of non-empty tokens.
+#[derive(Debug, Clone)]
+pub struct BearerTokenAuthMiddleware {
+    tokens: Vec<String>,
+}
+
+impl BearerTokenAuthMiddleware {
+    pub fn new(tokens: impl IntoIterator<Item = String>) -> Self {
+        let tokens = tokens
+            .into_iter()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        Self { tokens }
+    }
+
+    pub fn shared(tokens: impl IntoIterator<Item = String>) -> SharedAuthMiddleware {
+        Arc::new(Self::new(tokens))
+    }
+
+    fn matches(&self, token: &str) -> bool {
+        self.tokens.iter().any(|expected| expected == token)
+    }
+}
+
+impl AuthMiddleware for BearerTokenAuthMiddleware {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest) -> AuthFuture<'a> {
+        let allowed = match &request.credential {
+            AuthCredential::Bearer(tok) | AuthCredential::QueryToken(tok) => self.matches(tok),
+            _ => false,
+        };
+        Box::pin(async move {
+            if allowed {
+                AuthDecision::Allow
+            } else {
+                AuthDecision::unauthorized("missing or invalid bearer token")
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +369,30 @@ mod tests {
         let req =
             AuthRequest::new(AuthProtocol::Whip, AuthAction::Publish).with_stream("live", "test");
         assert_eq!(auth.authenticate(&req).await, AuthDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn test_bearer_token_auth_middleware() {
+        let auth = BearerTokenAuthMiddleware::shared(["secret-1".to_owned()]);
+        let unauth = AuthRequest::new(AuthProtocol::HttpRest, AuthAction::Inspect);
+        assert!(matches!(
+            auth.authenticate(&unauth).await,
+            AuthDecision::Unauthorized { .. }
+        ));
+
+        let wrong = AuthRequest::new(AuthProtocol::HttpRest, AuthAction::Inspect)
+            .with_credential(AuthCredential::Bearer("wrong".to_owned()));
+        assert!(matches!(
+            auth.authenticate(&wrong).await,
+            AuthDecision::Unauthorized { .. }
+        ));
+
+        let ok_bearer = AuthRequest::new(AuthProtocol::HttpRest, AuthAction::Inspect)
+            .with_credential(AuthCredential::Bearer("secret-1".to_owned()));
+        assert_eq!(auth.authenticate(&ok_bearer).await, AuthDecision::Allow);
+
+        let ok_query = AuthRequest::new(AuthProtocol::HttpRest, AuthAction::Inspect)
+            .with_credential(AuthCredential::QueryToken("secret-1".to_owned()));
+        assert_eq!(auth.authenticate(&ok_query).await, AuthDecision::Allow);
     }
 }
