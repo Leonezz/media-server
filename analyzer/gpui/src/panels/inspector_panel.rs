@@ -1,14 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use analyzer_app::{AppCommand, InspectorDataMode, InspectorTab, SessionState};
 use analyzer_core::{
-    ByteBacking, DiagnosticSeverity, EntityAnchor, InspectView, PayloadKind,
+    ByteBacking, DiagnosticSeverity, EntityAnchor, InspectTarget, InspectView, PayloadKind,
     actions_for_syntax_node,
 };
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -28,6 +31,8 @@ use crate::{
 
 pub struct InspectorPanel {
     services: AppServices,
+    hex_scroll_handle: UniformListScrollHandle,
+    last_hex_scroll_key: Option<(InspectTarget, usize, usize)>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -69,13 +74,15 @@ impl InspectorPanel {
         let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
             services,
+            hex_scroll_handle: UniformListScrollHandle::new(),
+            last_hex_scroll_key: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
     }
 
     fn render_syntax_and_hex(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -311,7 +318,7 @@ impl InspectorPanel {
     }
 
     fn render_inspect_body(
-        &self,
+        &mut self,
         view: &InspectView,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -588,7 +595,7 @@ impl InspectorPanel {
 
     #[allow(clippy::too_many_arguments)]
     fn render_right_data_pane(
-        &self,
+        &mut self,
         view: &InspectView,
         data_mode: InspectorDataMode,
         selected_node: Option<&SyntaxNode>,
@@ -596,7 +603,7 @@ impl InspectorPanel {
         ebsp_set: &HashSet<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let is_text = view.payload_kind == PayloadKind::TextUtf8;
         let show_text = is_text && data_mode == InspectorDataMode::Auto;
 
@@ -604,6 +611,56 @@ impl InspectorPanel {
             ByteBacking::StreamSlice { layer_range, .. } => layer_range.start,
             ByteBacking::Reassembled { .. } => 0,
         };
+        let (display_bytes, display_base, layer_local_range) = match &view.backing {
+            ByteBacking::StreamSlice {
+                outer_range,
+                layer_range,
+            } => {
+                let slice_opt = self
+                    .services
+                    .engine
+                    .read(cx)
+                    .active_tab()
+                    .session
+                    .source
+                    .slice_bytes(outer_range.clone())
+                    .ok();
+                if let Some(slice) = slice_opt
+                    && outer_range.start <= layer_range.start
+                    && layer_range.end <= outer_range.end
+                    && (layer_range.end - outer_range.start) <= slice.len()
+                {
+                    let db = outer_range.start;
+                    let local = (layer_range.start - db)..(layer_range.end - db);
+                    (Arc::from(slice.as_ref()), db, local)
+                } else {
+                    (
+                        Arc::from(view.raw_bytes.as_ref()),
+                        layer_range.start,
+                        0..view.raw_bytes.len(),
+                    )
+                }
+            }
+            ByteBacking::Reassembled { .. } => (
+                Arc::from(view.raw_bytes.as_ref()),
+                0,
+                0..view.raw_bytes.len(),
+            ),
+        };
+
+        if let Some(node) = selected_node {
+            let byte_off = layer_local_range
+                .start
+                .saturating_add(node.span.byte_range().start);
+            let target_row = byte_off / 16;
+            let key = (view.target, display_base, target_row);
+            if self.last_hex_scroll_key != Some(key) {
+                self.last_hex_scroll_key = Some(key);
+                self.hex_scroll_handle
+                    .scroll_to_item(target_row, ScrollStrategy::Center);
+            }
+        }
+
         let backing_label = match &view.backing {
             ByteBacking::StreamSlice {
                 outer_range,
@@ -627,6 +684,10 @@ impl InspectorPanel {
                     services: &self.services,
                     view,
                     base_addr,
+                    display_bytes,
+                    display_base,
+                    layer_local_range,
+                    hex_scroll_handle: &self.hex_scroll_handle,
                     selected_node,
                     highlight_span,
                     ebsp_set,

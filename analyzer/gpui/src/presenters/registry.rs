@@ -1,11 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::Arc,
 };
 
 use analyzer_app::InspectorDataMode;
 use analyzer_core::{InspectView, PayloadKind, StageDataKind};
-use gpui::{AnyElement, App, Global, Window};
+use gpui::{AnyElement, App, Global, UniformListScrollHandle, Window};
 use wire_codec::{BitSpan, SyntaxNode};
 
 use crate::{
@@ -47,6 +48,10 @@ pub struct InspectorRenderContext<'a> {
     pub services: &'a AppServices,
     pub view: &'a InspectView,
     pub base_addr: usize,
+    pub display_bytes: Arc<[u8]>,
+    pub display_base: usize,
+    pub layer_local_range: Range<usize>,
+    pub hex_scroll_handle: &'a UniformListScrollHandle,
     pub selected_node: Option<&'a SyntaxNode>,
     pub highlight_span: Option<BitSpan>,
     pub ebsp_set: &'a HashSet<u32>,

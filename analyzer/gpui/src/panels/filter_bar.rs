@@ -1,8 +1,8 @@
 use analyzer_app::{AppCommand, FilterPreset};
 use analyzer_core::{FieldRegistry, FilterMode};
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
-    Window, div, prelude::FluentBuilder, px,
+    AppContext as _, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    Render, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -16,6 +16,7 @@ pub struct FilterBar {
     services: AppServices,
     filter_input: Entity<InputState>,
     last_sync_rev: u64,
+    selected_suggestion: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -40,6 +41,7 @@ impl FilterBar {
             services,
             filter_input,
             last_sync_rev,
+            selected_suggestion: 0,
             _subscriptions: vec![sub_store, sub_input],
         }
     }
@@ -48,6 +50,68 @@ impl FilterBar {
         self.filter_input.update(cx, |state, cx| {
             state.focus(window, cx);
         });
+    }
+
+    fn current_suggestions(target_text: &str) -> Vec<analyzer_core::FieldSuggestion> {
+        FieldRegistry::builtin()
+            .suggest(target_text)
+            .into_iter()
+            .take(5)
+            .collect()
+    }
+
+    fn accept_suggestion(
+        &mut self,
+        insert_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_suggestion = 0;
+        self.filter_input.update(cx, |input, cx| {
+            input.set_value(insert_text.clone(), window, cx);
+        });
+        self.services
+            .dispatch(AppCommand::SetFilterInput(insert_text), Some(window), cx);
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (editing, target_text) = {
+            let store = self.services.engine.read(cx);
+            (
+                store.engine.editing_input,
+                store.active_tab().filter_input.clone(),
+            )
+        };
+        if !editing {
+            return;
+        }
+        let suggestions = Self::current_suggestions(&target_text);
+        if suggestions.is_empty() {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "down" => {
+                self.selected_suggestion = (self.selected_suggestion + 1) % suggestions.len();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" => {
+                self.selected_suggestion = if self.selected_suggestion == 0 {
+                    suggestions.len() - 1
+                } else {
+                    self.selected_suggestion - 1
+                };
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "tab" => {
+                let idx = self.selected_suggestion.min(suggestions.len() - 1);
+                let text = suggestions[idx].insert_text.clone();
+                self.accept_suggestion(text, window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
     }
 
     fn on_input_event(
@@ -67,6 +131,7 @@ impl FilterBar {
                     .dispatch(AppCommand::SetEditingInput(false), Some(window), cx);
             }
             InputEvent::Change => {
+                self.selected_suggestion = 0;
                 let expr = state.read(cx).value().to_string();
                 self.services
                     .dispatch(AppCommand::SetFilterInput(expr), Some(window), cx);
@@ -126,17 +191,18 @@ impl Render for FilterBar {
             ("CTS != 0", FilterPreset::NonZeroCts),
         ];
 
-        // Query built-in FieldRegistry for inline completion suggestions when editing
+        // Query built-in FieldRegistry for inline field & enum value suggestions when editing
         let suggestions: Vec<_> = if editing_input || filter_error.is_some() {
-            let last_token = target_text.split_whitespace().last().unwrap_or("");
-            FieldRegistry::builtin()
-                .suggest(last_token)
-                .into_iter()
-                .take(4)
-                .collect()
+            Self::current_suggestions(&target_text)
         } else {
             Vec::new()
         };
+        let active_sug_idx = if suggestions.is_empty() {
+            0
+        } else {
+            self.selected_suggestion.min(suggestions.len() - 1)
+        };
+        self.selected_suggestion = active_sug_idx;
 
         let svc_prev_match = self.services.clone();
         let svc_next_match = self.services.clone();
@@ -149,6 +215,7 @@ impl Render for FilterBar {
 
         div()
             .w_full()
+            .capture_key_down(cx.listener(Self::on_key_down))
             .px_3()
             .py(px(5.))
             .bg(colors::bg_surface())
@@ -269,23 +336,28 @@ impl Render for FilterBar {
                         .child(
                             div()
                                 .text_color(colors::text_muted())
-                                .child("Fields (FieldRegistry):"),
+                                .child("Autocomplete (Tab · ↑↓):"),
                         )
                         .children(suggestions.into_iter().enumerate().map(|(i, sug)| {
-                            let example = sug.example.clone();
+                            let is_active = i == active_sug_idx;
+                            let insert_text = sug.insert_text.clone();
                             let svc = self.services.clone();
                             let input_ent = self.filter_input.clone();
-                            Button::new(("field-sug", i))
-                                .label(format!("{} · e.g. {}", sug.key, sug.example))
+                            let btn = Button::new(("field-sug", i))
+                                .label(format!("{} ({})", sug.key, sug.description))
                                 .xsmall()
-                                .ghost()
                                 .on_click(move |_ev, window, cx| {
-                                    let val = example.clone();
+                                    let val = insert_text.clone();
                                     input_ent.update(cx, |input, cx| {
                                         input.set_value(val.clone(), window, cx);
                                     });
                                     svc.dispatch(AppCommand::SetFilterInput(val), Some(window), cx);
-                                })
+                                });
+                            if is_active {
+                                btn.primary()
+                            } else {
+                                btn.ghost()
+                            }
                         })),
                 )
             })
