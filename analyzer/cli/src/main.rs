@@ -1,9 +1,10 @@
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, time::Duration};
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ExportRange, FrameId, demo, export_doctor_json,
     export_doctor_markdown, export_sample_bytes, format_syntax_tree_text, inspect_layer,
 };
+use analyzer_live::LiveCaptureHandle;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
@@ -50,6 +51,16 @@ enum Command {
         no_snap_idr: bool,
         #[arg(short, long)]
         output: PathBuf,
+    },
+    /// Pull and diagnose a live stream URL (http(s) FLV, rtmp(s), rtsp(s), moq(t)).
+    Capture {
+        #[arg(value_name = "URL")]
+        url: String,
+        /// Maximum capture duration in seconds before stopping cleanly.
+        #[arg(long, default_value_t = 5)]
+        duration: u64,
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
     },
 }
 
@@ -133,6 +144,29 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
                 output.display(),
                 !no_snap_idr
             );
+        }
+        Command::Capture {
+            url,
+            duration,
+            format,
+        } => {
+            let handle =
+                LiveCaptureHandle::start(&url).map_err(|e| AnalyzerError::ParseFailed {
+                    context: "live capture".to_owned(),
+                    detail: e.to_string(),
+                })?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(duration.max(1));
+            while std::time::Instant::now() < deadline {
+                if handle.status().is_terminal() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            handle.stop();
+            std::thread::sleep(Duration::from_millis(150));
+            let session = handle.snapshot();
+            let output = render_doctor_report(&session, format)?;
+            println!("{output}");
         }
     }
     Ok(())
@@ -256,5 +290,19 @@ mod tests {
         // Inspect sub-unit #1 (SPS) of frame #1 -> verify EBSP 0x03 escapes printed
         let sps_txt = render_inspect_report(&session, FrameId(1), Some(1), 1).unwrap();
         assert!(sps_txt.contains("EBSP 0x03 escapes at bytes"));
+
+        // Verify capture CLI parsing
+        let cap_cli = Cli::try_parse_from([
+            "yams-probe",
+            "capture",
+            "rtsp://127.0.0.1:8554/live",
+            "--duration",
+            "3",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cap_cli.command,
+            Command::Capture { duration: 3, .. }
+        ));
     }
 }

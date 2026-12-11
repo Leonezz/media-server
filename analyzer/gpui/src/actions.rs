@@ -12,6 +12,7 @@ gpui::actions!(
         ToggleReviewMode,
         ToggleFilterMode,
         FocusFilter,
+        ToggleLiveBar,
         OpenFile,
         ExportSlice,
         ExportReport,
@@ -38,6 +39,7 @@ pub fn register_keybindings(cx: &mut gpui::App) {
     cx.bind_keys([
         // Always-available Cmd shortcuts & Escape
         KeyBinding::new("cmd-o", OpenFile, global_ctx),
+        KeyBinding::new("cmd-l", ToggleLiveBar, global_ctx),
         KeyBinding::new("cmd-f", FocusFilter, global_ctx),
         KeyBinding::new("cmd-e", ExportSlice, global_ctx),
         KeyBinding::new("cmd-shift-e", ExportReport, global_ctx),

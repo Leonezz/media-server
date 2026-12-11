@@ -292,20 +292,43 @@ impl AnalysisSession {
     }
 
     pub fn from_source(source: ByteSource, format: InputFormat) -> AnalyzerResult<Self> {
-        let mut draft = ingest::ingest_source(&source, format)?;
-        let mut diagnostics =
-            StreamDoctor::analyze(&draft.tracks, &mut draft.frames, &DoctorConfig::default());
-        let pkt_issues = StreamDoctor::analyze_packets(&draft.packets);
+        let draft = ingest::ingest_source(&source, format)?;
+        Ok(Self::from_assembled(
+            source,
+            format,
+            draft.container_header_range,
+            draft.tracks,
+            draft.frames,
+            draft.sub_units,
+            draft.packets,
+            draft.signaling,
+        ))
+    }
+
+    /// Construct a complete [`AnalysisSession`] from pre-assembled tracks, frames, packets, and
+    /// signaling (used by both offline ingesters and [`analyzer_live`] incremental accumulators).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_assembled(
+        source: ByteSource,
+        format: InputFormat,
+        container_header_range: Option<Range<usize>>,
+        tracks: Vec<MediaTrack>,
+        mut frames: Vec<MediaFrame>,
+        sub_units: Vec<SubUnit>,
+        packets: Vec<PacketRecord>,
+        signaling: Vec<SignalingEvent>,
+    ) -> Self {
+        let mut diagnostics = StreamDoctor::analyze(&tracks, &mut frames, &DoctorConfig::default());
+        let pkt_issues = StreamDoctor::analyze_packets(&packets);
         let base_id = diagnostics.len() as u32;
         for (i, mut issue) in pkt_issues.into_iter().enumerate() {
             issue.id = DiagnosticId(base_id + i as u32);
             diagnostics.push(issue);
         }
 
-        let min_dts = draft.frames.iter().map(|f| f.dts_ms).min().unwrap_or(0);
-        let max_dts = draft.frames.iter().map(|f| f.dts_ms).max().unwrap_or(0);
-        let keyframe_count = draft
-            .frames
+        let min_dts = frames.iter().map(|f| f.dts_ms).min().unwrap_or(0);
+        let max_dts = frames.iter().map(|f| f.dts_ms).max().unwrap_or(0);
+        let keyframe_count = frames
             .iter()
             .filter(|f| f.kind == FrameKind::VideoKey)
             .count();
@@ -322,26 +345,26 @@ impl AnalysisSession {
             format,
             total_bytes: source.len(),
             duration_ms: (max_dts - min_dts).max(0),
-            frame_count: draft.frames.len(),
+            frame_count: frames.len(),
             keyframe_count,
-            packet_count: draft.packets.len(),
+            packet_count: packets.len(),
             error_count,
             warning_count,
         };
 
-        Ok(Self {
+        Self {
             name: source.display_name().to_owned(),
             source,
             format,
-            container_header_range: draft.container_header_range,
-            tracks: draft.tracks,
-            frames: draft.frames,
-            sub_units: draft.sub_units,
-            packets: draft.packets,
-            signaling: draft.signaling,
+            container_header_range,
+            tracks,
+            frames,
+            sub_units,
+            packets,
+            signaling,
             diagnostics,
             summary,
-        })
+        }
     }
 
     #[inline]

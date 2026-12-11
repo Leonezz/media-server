@@ -4,7 +4,8 @@ use analyzer_core::{
     AnalysisSession, ExportRange, FilterExpr, FilterMode, FrameId, FrameKind, InspectView,
     LineageBreadcrumb, PacketId, QuickFilter, SignalingId, SubUnitId, inspect_layer,
 };
-use analyzer_decode::{ChannelView, DecodeState, DiagnosticSoftwareDecoder, VideoDecoder};
+use analyzer_decode::{ChannelView, DecodeState, HybridVideoDecoder, VideoDecoder};
+use analyzer_live::LiveCaptureHandle;
 use gpui::{Bounds, Pixels, Point, RenderImage, Window};
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
@@ -59,8 +60,10 @@ impl FilterPreset {
 pub struct SessionTab {
     pub title: String,
     pub source_path: Option<PathBuf>,
+    pub live_handle: Option<Arc<LiveCaptureHandle>>,
+    pub live_paused: bool,
     pub session: Arc<AnalysisSession>,
-    pub decoder: DiagnosticSoftwareDecoder,
+    pub decoder: HybridVideoDecoder,
 
     pub selected_frame: Option<FrameId>,
     pub expanded_frame: Option<FrameId>,
@@ -111,8 +114,10 @@ impl SessionTab {
         let mut tab = Self {
             title,
             source_path,
+            live_handle: None,
+            live_paused: false,
             session: Arc::new(session),
-            decoder: DiagnosticSoftwareDecoder::new(),
+            decoder: HybridVideoDecoder::new(),
             selected_frame: None,
             expanded_frame: None,
             breadcrumb: LineageBreadcrumb::default(),
@@ -154,6 +159,35 @@ impl SessionTab {
             tab.select_frame_without_window(fid);
         }
         tab
+    }
+
+    pub fn apply_live_snapshot(&mut self, session: AnalysisSession) {
+        let prev_count = self.session.frames.len();
+        let was_at_tail = self
+            .selected_frame
+            .is_none_or(|fid| (fid.0 as usize) + 1 >= prev_count);
+        let new_count = session.frames.len();
+        self.session = Arc::new(session);
+        self.recompute_visible_frames();
+
+        if new_count > 0 {
+            let target_fid = if was_at_tail {
+                self.session
+                    .frames
+                    .iter()
+                    .rev()
+                    .find(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+                    .or_else(|| self.session.frames.last())
+                    .map(|f| f.id)
+            } else {
+                self.selected_frame
+                    .filter(|fid| (fid.0 as usize) < new_count)
+                    .or(Some(FrameId(0)))
+            };
+            if let Some(fid) = target_fid {
+                self.select_frame_without_window(fid);
+            }
+        }
     }
 
     pub fn recompute_visible_frames(&mut self) {

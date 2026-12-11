@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use analyzer_core::{
     AnalysisSession, FilterMode, InputFormat, export_doctor_json, export_doctor_markdown,
     export_sample_bytes,
 };
 use analyzer_decode::ChannelView;
+use analyzer_live::{LiveCaptureHandle, LiveStatus};
 use gpui::{
     Context, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render,
@@ -16,7 +17,7 @@ use crate::{
         ClearMarks, ClearSelection, ExportReport, ExportSlice, FocusFilter, MarkIn, MarkOut,
         NextFrame, NextKeyframe, NextProblem, OpenFile, PrevFrame, PrevKeyframe, PrevProblem, Quit,
         ResetZoom, SelectChannelRgb, SelectChannelU, SelectChannelV, SelectChannelY,
-        ToggleFilterMode, ToggleHistogram, ToggleReviewMode, ZoomIn, ZoomOut,
+        ToggleFilterMode, ToggleHistogram, ToggleLiveBar, ToggleReviewMode, ZoomIn, ZoomOut,
     },
     state::{FilterPreset, SessionTab, WorkspaceMode},
     theme::colors,
@@ -32,6 +33,13 @@ pub enum ActiveDivider {
     RightInspector,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveEditTarget {
+    None,
+    FilterExpr,
+    LiveUrl,
+}
+
 pub struct AnalyzerWorkbench {
     pub tabs: Vec<SessionTab>,
     pub active_tab: usize,
@@ -42,7 +50,10 @@ pub struct AnalyzerWorkbench {
     pub inspector_width: f32,
     pub resizing_divider: Option<(ActiveDivider, f32, f32)>,
 
-    pub filter_editing: bool,
+    pub edit_target: ActiveEditTarget,
+    pub live_bar_open: bool,
+    pub live_url_input: String,
+    pub live_poller_running: bool,
     pub status_message: Option<(String, bool)>,
 }
 
@@ -63,7 +74,10 @@ impl AnalyzerWorkbench {
             list_width: 360.0,
             inspector_width: 500.0,
             resizing_divider: None,
-            filter_editing: false,
+            edit_target: ActiveEditTarget::None,
+            live_bar_open: false,
+            live_url_input: "rtmp://127.0.0.1:1935/live/stream".to_owned(),
+            live_poller_running: false,
             status_message: None,
         }
     }
@@ -116,6 +130,9 @@ impl AnalyzerWorkbench {
             return;
         }
         let mut removed = self.tabs.remove(idx);
+        if let Some(handle) = removed.live_handle.take() {
+            handle.stop();
+        }
         if let Some(img) = removed.cached_render_image.take() {
             let _ = window.drop_image(img);
         }
@@ -123,6 +140,72 @@ impl AnalyzerWorkbench {
             self.active_tab = self.tabs.len() - 1;
         }
         self.active_tab_mut().refresh_gpu_image(Some(window));
+    }
+
+    pub fn start_live_capture(&mut self, raw_url: &str, cx: &mut Context<Self>) {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            self.set_status(
+                "Enter a valid stream URL (http://, rtmp://, rtsp://, moq://)",
+                true,
+            );
+            return;
+        }
+        match LiveCaptureHandle::start(trimmed) {
+            Ok(handle) => {
+                let initial = handle.snapshot();
+                let mut tab = SessionTab::new(format!("LIVE: {trimmed}"), None, initial);
+                tab.live_handle = Some(handle);
+                self.tabs.push(tab);
+                self.active_tab = self.tabs.len() - 1;
+                self.live_bar_open = false;
+                self.edit_target = ActiveEditTarget::None;
+                self.set_status(format!("Connected live capture: {trimmed}"), false);
+                self.ensure_live_poller(cx);
+            }
+            Err(err) => {
+                self.set_status(format!("Live pull error: {err}"), true);
+            }
+        }
+    }
+
+    fn ensure_live_poller(&mut self, cx: &mut Context<Self>) {
+        if self.live_poller_running {
+            return;
+        }
+        self.live_poller_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_going = this
+                    .update(cx, |workbench, cx| {
+                        let mut any_active = false;
+                        for tab in &mut workbench.tabs {
+                            if let Some(handle) = tab.live_handle.clone() {
+                                let status = handle.status();
+                                if !status.is_terminal() {
+                                    any_active = true;
+                                }
+                                if !tab.live_paused {
+                                    tab.apply_live_snapshot(handle.snapshot());
+                                }
+                            }
+                        }
+                        if !any_active {
+                            workbench.live_poller_running = false;
+                        }
+                        cx.notify();
+                        any_active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
@@ -293,7 +376,17 @@ impl AnalyzerWorkbench {
     }
 
     fn on_focus_filter(&mut self, _: &FocusFilter, _w: &mut Window, cx: &mut Context<Self>) {
-        self.filter_editing = true;
+        self.edit_target = ActiveEditTarget::FilterExpr;
+        cx.notify();
+    }
+
+    fn on_toggle_live_bar(&mut self, _: &ToggleLiveBar, _w: &mut Window, cx: &mut Context<Self>) {
+        self.live_bar_open = !self.live_bar_open;
+        self.edit_target = if self.live_bar_open {
+            ActiveEditTarget::LiveUrl
+        } else {
+            ActiveEditTarget::None
+        };
         cx.notify();
     }
 
@@ -369,8 +462,10 @@ impl AnalyzerWorkbench {
     }
 
     fn on_clear(&mut self, _: &ClearSelection, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.filter_editing {
-            self.filter_editing = false;
+        if self.edit_target != ActiveEditTarget::None {
+            self.edit_target = ActiveEditTarget::None;
+        } else if self.live_bar_open {
+            self.live_bar_open = false;
         } else {
             let tab = self.active_tab_mut();
             tab.set_filter_preset(FilterPreset::None);
@@ -385,21 +480,43 @@ impl AnalyzerWorkbench {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if !self.filter_editing {
+        if self.edit_target == ActiveEditTarget::None {
             return;
         }
         let ks = &ev.keystroke;
-        if ks.key == "enter" || ks.key == "escape" {
-            self.active_tab_mut().apply_filter_input();
-            self.filter_editing = false;
+        if ks.key == "enter" {
+            match self.edit_target {
+                ActiveEditTarget::FilterExpr => {
+                    self.active_tab_mut().apply_filter_input();
+                    self.edit_target = ActiveEditTarget::None;
+                }
+                ActiveEditTarget::LiveUrl => {
+                    let url = self.live_url_input.clone();
+                    self.start_live_capture(&url, cx);
+                }
+                ActiveEditTarget::None => {}
+            }
+            cx.notify();
+            return;
+        }
+        if ks.key == "escape" {
+            self.edit_target = ActiveEditTarget::None;
             cx.notify();
             return;
         }
         if ks.key == "backspace" {
-            let tab = self.active_tab_mut();
-            tab.filter_input.pop();
-            tab.filter_preset = FilterPreset::None;
-            tab.apply_filter_input();
+            match self.edit_target {
+                ActiveEditTarget::FilterExpr => {
+                    let tab = self.active_tab_mut();
+                    tab.filter_input.pop();
+                    tab.filter_preset = FilterPreset::None;
+                    tab.apply_filter_input();
+                }
+                ActiveEditTarget::LiveUrl => {
+                    self.live_url_input.pop();
+                }
+                ActiveEditTarget::None => {}
+            }
             cx.notify();
             return;
         }
@@ -407,10 +524,18 @@ impl AnalyzerWorkbench {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
-                let tab = self.active_tab_mut();
-                tab.filter_input.push_str(&text);
-                tab.filter_preset = FilterPreset::None;
-                tab.apply_filter_input();
+                match self.edit_target {
+                    ActiveEditTarget::FilterExpr => {
+                        let tab = self.active_tab_mut();
+                        tab.filter_input.push_str(&text);
+                        tab.filter_preset = FilterPreset::None;
+                        tab.apply_filter_input();
+                    }
+                    ActiveEditTarget::LiveUrl => {
+                        self.live_url_input.push_str(text.trim());
+                    }
+                    ActiveEditTarget::None => {}
+                }
                 cx.notify();
             }
             return;
@@ -420,10 +545,18 @@ impl AnalyzerWorkbench {
             && let Some(ch) = &ks.key_char
             && !ch.chars().any(char::is_control)
         {
-            let tab = self.active_tab_mut();
-            tab.filter_input.push_str(ch);
-            tab.filter_preset = FilterPreset::None;
-            tab.apply_filter_input();
+            match self.edit_target {
+                ActiveEditTarget::FilterExpr => {
+                    let tab = self.active_tab_mut();
+                    tab.filter_input.push_str(ch);
+                    tab.filter_preset = FilterPreset::None;
+                    tab.apply_filter_input();
+                }
+                ActiveEditTarget::LiveUrl => {
+                    self.live_url_input.push_str(ch);
+                }
+                ActiveEditTarget::None => {}
+            }
             cx.notify();
         }
     }
@@ -439,15 +572,28 @@ impl Render for AnalyzerWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode;
         let active_idx = self.active_tab;
-        let filter_editing = self.filter_editing;
-        let key_ctx = if filter_editing {
+        let edit_target = self.edit_target;
+        let key_ctx = if edit_target != ActiveEditTarget::None {
             "AnalyzerWorkbench editing=true"
         } else {
             "AnalyzerWorkbench editing=false"
         };
 
-        let tabs_bar = render_top_tab_bar(&self.tabs, active_idx, mode, cx);
-        let filter_bar = render_filter_bar(self.active_tab(), filter_editing, cx);
+        let tabs_bar = render_top_tab_bar(&self.tabs, active_idx, mode, self.live_bar_open, cx);
+        let live_bar = if self.live_bar_open {
+            Some(render_live_bar(
+                &self.live_url_input,
+                edit_target == ActiveEditTarget::LiveUrl,
+                cx,
+            ))
+        } else {
+            None
+        };
+        let filter_bar = render_filter_bar(
+            self.active_tab(),
+            edit_target == ActiveEditTarget::FilterExpr,
+            cx,
+        );
         let timeline = render_timeline_zone(self.active_tab(), window, cx);
         let list = if mode == WorkspaceMode::Workbench {
             Some(render_list_zone(
@@ -514,6 +660,7 @@ impl Render for AnalyzerWorkbench {
             .on_action(cx.listener(Self::on_toggle_review))
             .on_action(cx.listener(Self::on_toggle_filter_mode))
             .on_action(cx.listener(Self::on_focus_filter))
+            .on_action(cx.listener(Self::on_toggle_live_bar))
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_export_slice))
             .on_action(cx.listener(Self::on_export_report))
@@ -537,6 +684,7 @@ impl Render for AnalyzerWorkbench {
             .flex_col()
             .overflow_hidden()
             .child(tabs_bar)
+            .children(live_bar)
             .child(filter_bar)
             .child(timeline)
             .child(
@@ -598,9 +746,24 @@ fn render_top_tab_bar(
     tabs: &[SessionTab],
     active_idx: usize,
     mode: WorkspaceMode,
+    live_bar_open: bool,
     cx: &mut Context<AnalyzerWorkbench>,
 ) -> impl IntoElement + use<> {
     let can_close = tabs.len() > 1;
+    let active_live = tabs.get(active_idx).and_then(|t| t.live_handle.as_ref());
+    let active_live_paused = tabs.get(active_idx).is_some_and(|t| t.live_paused);
+    let live_status_pill = active_live.map(|h| match h.status() {
+        LiveStatus::Connecting => ("CONNECTING".to_owned(), colors::warn_amber()),
+        LiveStatus::Streaming { frames, .. } => {
+            (format!("LIVE · {frames}f"), colors::audio_emerald())
+        }
+        LiveStatus::Paused { frames, .. } => (format!("PAUSED · {frames}f"), colors::warn_amber()),
+        LiveStatus::Stopped { frames, .. } => {
+            (format!("STOPPED · {frames}f"), colors::text_muted())
+        }
+        LiveStatus::Failed(err) => (format!("ERR: {err}"), colors::error_crimson()),
+    });
+    let live_is_running = active_live.is_some_and(|h| !h.status().is_terminal());
     div()
         .h(px(38.))
         .w_full()
@@ -711,6 +874,37 @@ fn render_top_tab_bar(
                             this.prompt_open_file(cx);
                         }))
                         .child("+ Open (Cmd+O)"),
+                )
+                .child(
+                    div()
+                        .id("live-pull-btn")
+                        .px_2()
+                        .py(px(4.))
+                        .rounded_sm()
+                        .text_xs()
+                        .bg(if live_bar_open {
+                            colors::accent_blue_dim()
+                        } else {
+                            colors::bg_elevated()
+                        })
+                        .border_1()
+                        .border_color(if live_bar_open {
+                            colors::accent_blue()
+                        } else {
+                            colors::border_bright()
+                        })
+                        .text_color(colors::text_primary())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.live_bar_open = !this.live_bar_open;
+                            this.edit_target = if this.live_bar_open {
+                                ActiveEditTarget::LiveUrl
+                            } else {
+                                ActiveEditTarget::None
+                            };
+                            cx.notify();
+                        }))
+                        .child("Live Pull (Cmd+L)"),
                 ),
         )
         .child(
@@ -718,6 +912,90 @@ fn render_top_tab_bar(
                 .flex()
                 .items_center()
                 .gap_2()
+                .when_some(live_status_pill, |el, (pill_txt, pill_color)| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .bg(colors::bg_surface())
+                                    .border_1()
+                                    .border_color(pill_color)
+                                    .text_xs()
+                                    .text_color(pill_color)
+                                    .child(pill_txt),
+                            )
+                            .when(live_is_running, |el| {
+                                el.child(
+                                    div()
+                                        .id("live-pause-btn")
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(colors::bg_elevated())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            let tab = this.active_tab_mut();
+                                            tab.live_paused = !tab.live_paused;
+                                            if let Some(h) = &tab.live_handle {
+                                                h.set_paused(tab.live_paused);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if active_live_paused {
+                                            "Resume"
+                                        } else {
+                                            "Pause"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("live-idr-btn")
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(colors::bg_elevated())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            if let Some(h) = &this.active_tab().live_handle {
+                                                h.request_keyframe();
+                                                this.set_status("Sent RequestKeyFrame", false);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("Req IDR"),
+                                )
+                                .child(
+                                    div()
+                                        .id("live-stop-btn")
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(colors::error_crimson_dim())
+                                        .border_1()
+                                        .border_color(colors::error_crimson())
+                                        .text_color(colors::error_crimson())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            if let Some(h) = &this.active_tab().live_handle {
+                                                h.stop();
+                                                this.set_status("Stopping live capture", false);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("Stop"),
+                                )
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
@@ -747,6 +1025,84 @@ fn render_top_tab_bar(
                             WorkspaceMode::Review => "Mode: Review (Tab)",
                         }),
                 ),
+        )
+}
+
+fn render_live_bar(
+    url_input: &str,
+    is_editing: bool,
+    cx: &mut Context<AnalyzerWorkbench>,
+) -> impl IntoElement + use<> {
+    let url_display = if is_editing {
+        format!("{url_input}|")
+    } else {
+        url_input.to_owned()
+    };
+    div()
+        .h(px(36.))
+        .w_full()
+        .px_3()
+        .bg(colors::bg_panel())
+        .border_b_1()
+        .border_color(colors::border())
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .child(div().text_color(colors::config_cyan()).child("Stream URL:"))
+        .child(
+            div()
+                .id("live-url-input")
+                .flex_1()
+                .px_2()
+                .py(px(3.))
+                .rounded_sm()
+                .bg(colors::bg_canvas())
+                .border_1()
+                .border_color(if is_editing {
+                    colors::accent_blue()
+                } else {
+                    colors::border()
+                })
+                .text_color(colors::text_primary())
+                .cursor_text()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.edit_target = ActiveEditTarget::LiveUrl;
+                    cx.notify();
+                }))
+                .child(url_display),
+        )
+        .child(
+            div()
+                .id("live-connect-btn")
+                .px_3()
+                .py(px(3.))
+                .rounded_sm()
+                .bg(colors::accent_blue())
+                .text_color(colors::text_primary())
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    let url = this.live_url_input.clone();
+                    this.start_live_capture(&url, cx);
+                    cx.notify();
+                }))
+                .child("Connect & Pull (Enter)"),
+        )
+        .child(
+            div()
+                .id("live-cancel-btn")
+                .px_2()
+                .py(px(3.))
+                .rounded_sm()
+                .bg(colors::bg_elevated())
+                .text_color(colors::text_secondary())
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.live_bar_open = false;
+                    this.edit_target = ActiveEditTarget::None;
+                    cx.notify();
+                }))
+                .child("Cancel"),
         )
 }
 
@@ -815,7 +1171,7 @@ fn render_filter_bar(
                         })
                         .cursor_text()
                         .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.filter_editing = true;
+                            this.edit_target = ActiveEditTarget::FilterExpr;
                             cx.notify();
                         }))
                         .child(expr_display),
@@ -848,7 +1204,7 @@ fn render_filter_bar(
                                     colors::border()
                                 })
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.filter_editing = false;
+                                    this.edit_target = ActiveEditTarget::None;
                                     this.active_tab_mut().set_filter_preset(preset);
                                     cx.notify();
                                 }))

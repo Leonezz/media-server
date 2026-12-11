@@ -9,4 +9,8 @@ repository.workspace = true
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
+tokio-util.workspace = true
+openh264.workspace = true
 analyzer-core.workspace = true
+wire-codec.workspace = true
+codec-h264.workspace = true

@@ -1,6 +1,7 @@
 pub mod diagnostic;
 pub mod errors;
 pub mod frame;
+pub mod openh264_backend;
 pub mod traits;
 
 pub use diagnostic::DiagnosticSoftwareDecoder;
@@ -8,11 +9,14 @@ pub use errors::{DecodeError, DecodeResult};
 pub use frame::{
     ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample, YuvHistogram, yuv_bt709_to_rgb,
 };
+pub use openh264_backend::HybridVideoDecoder;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 
 #[cfg(test)]
 mod tests {
     use analyzer_core::{AnalysisSession, FrameKind, demo};
+    use openh264::{encoder::Encoder, formats::YUVSlices};
+    use tokio_util::bytes::Bytes;
 
     use super::*;
 
@@ -39,7 +43,6 @@ mod tests {
         assert_eq!(rgba.len(), (frame.width * frame.height * 4) as usize);
         assert_eq!(bgra.len(), rgba.len());
 
-        // Channel swaps R<->B properly between RGBA and BGRA
         let rgba_rgb = frame.to_rgba(ChannelView::ChromaV);
         let bgra_v = frame.to_bgra(ChannelView::ChromaV);
         assert_eq!(rgba_rgb[0], bgra_v[2]);
@@ -84,5 +87,68 @@ mod tests {
 
         let chunk = decoder.decode_audio(&session, audio_frame.id).unwrap();
         assert_eq!(chunk.peak_envelope(16).len(), 16);
+    }
+
+    #[test]
+    fn test_real_openh264_encode_ingest_and_hybrid_decode() {
+        const W: usize = 160;
+        const H: usize = 96;
+        let mut encoder = Encoder::new().expect("openh264 encoder creates");
+        let mut annexb = Vec::new();
+
+        for idx in 0..3u8 {
+            let y_val = 60u8 + idx * 50;
+            let u_val = 96u8;
+            let v_val = 160u8;
+            let y = vec![y_val; W * H];
+            let u = vec![u_val; (W / 2) * (H / 2)];
+            let v = vec![v_val; (W / 2) * (H / 2)];
+            let slices = YUVSlices::new((&y, &u, &v), (W, H), (W, W / 2, W / 2));
+            let bs = encoder.encode(&slices).expect("openh264 encode succeeds");
+            bs.write_vec(&mut annexb);
+        }
+
+        let session = AnalysisSession::from_bytes(
+            "real.h264",
+            Bytes::from(annexb),
+            Some(std::path::Path::new("real.h264")),
+        )
+        .unwrap();
+        let mut hybrid = HybridVideoDecoder::new();
+
+        // Decode IDR and trailing P-frame via incremental GOP decode
+        let video_frames: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .collect();
+        assert!(video_frames.len() >= 2);
+
+        let DecodeState::Ready(first_decoded) = hybrid.decode_frame(&session, video_frames[0].id)
+        else {
+            panic!("expected Ready real H.264 IDR decode");
+        };
+        assert_eq!(
+            (first_decoded.width, first_decoded.height),
+            (W as u32, H as u32)
+        );
+        let p0 = first_decoded.probe_pixel(80, 48).unwrap();
+        assert!(
+            p0.luma_y.abs_diff(60) < 20,
+            "decoded IDR luma {} should match encoded 60",
+            p0.luma_y
+        );
+
+        let last_f = video_frames.last().unwrap();
+        let DecodeState::Ready(last_decoded) = hybrid.decode_frame(&session, last_f.id) else {
+            panic!("expected Ready real H.264 P-frame decode");
+        };
+        assert!(last_decoded.label.contains("OpenH264"));
+        let p_last = last_decoded.probe_pixel(80, 48).unwrap();
+        assert!(
+            p_last.luma_y.abs_diff(160) < 25,
+            "decoded P-frame luma {} should match encoded 160",
+            p_last.luma_y
+        );
     }
 }
