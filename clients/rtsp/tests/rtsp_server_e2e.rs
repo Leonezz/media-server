@@ -97,8 +97,7 @@ impl TestRtspEnv {
                 address: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: addr.port(),
             },
-        )
-        .with_dialog_file_dump(false);
+        );
         if let Some(auth_mw) = auth {
             srv = srv.with_auth(auth_mw);
         }

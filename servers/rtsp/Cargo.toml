@@ -20,7 +20,6 @@ url = { workspace = true }
 chrono = { workspace = true }
 
 codec-common = { workspace = true }
-debug-tools = { workspace = true }
 iana-formats = { workspace = true }
 observability = { workspace = true }
 rtp-adapter = { workspace = true }

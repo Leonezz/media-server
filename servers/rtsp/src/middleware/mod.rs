@@ -1,6 +1,5 @@
 use crate::errors::RtspServerResult;
 use rtsp_formats::{request::RtspRequest, response::RtspResponse};
-pub mod file_dumpper;
 pub mod response_header_appender;
 
 pub trait RtspMiddleware {
