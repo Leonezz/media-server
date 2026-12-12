@@ -64,6 +64,11 @@ impl SelectionState {
             selected_frame,
             selected_packet: match anchor {
                 EntityAnchor::Packet(id) => Some(id),
+                EntityAnchor::SubUnit(_)
+                    if session.format == analyzer_core::InputFormat::AnnexBH264 =>
+                {
+                    active.and_then(|n| n.packet_id)
+                }
                 _ => issue.and_then(|d| d.packet_id),
             },
             selected_sub_unit: match anchor {
@@ -88,7 +93,7 @@ impl SelectionState {
         let Some(active) = previous.lineage_stack.active_node() else {
             return;
         };
-        for (idx, slot) in self.lineage_stack.slots.iter_mut().enumerate() {
+        for (idx, slot) in self.lineage_stack.slots.iter().enumerate() {
             if slot.role == active.role
                 && let Some(sibling) = slot.siblings.iter().position(|node| {
                     node.packet_id == active.packet_id
@@ -97,13 +102,15 @@ impl SelectionState {
                         && node.backing == active.backing
                 })
             {
-                slot.active_idx = sibling;
-                self.lineage_stack.active_slot = idx;
+                // Use the same navigation as the inspector so a restored
+                // Annex B NAL also selects its enclosing packet (and vice versa).
+                let delta = sibling as isize - slot.active_idx as isize;
+                self.lineage_stack.step_sibling(idx, delta);
                 self.preferred_role = previous.preferred_role;
                 if active.packet_id.is_some() {
                     self.selected_packet = previous.selected_packet;
                 }
-                if active.sub_unit_id.is_some() {
+                if active.sub_unit_id.is_some() || active.target == InspectTarget::AnnexB {
                     self.selected_sub_unit = previous.selected_sub_unit;
                 }
                 break;
@@ -608,6 +615,48 @@ mod tests {
     use analyzer_core::{
         HttpPartKind, HttpRecord, SignalingEvent, TransportEvent, TransportId, demo,
     };
+
+    #[test]
+    fn annex_b_nal_and_packet_selection_stay_paired_after_restoring_a_sibling() {
+        // One AU with separate AUD, SEI and IDR packets.
+        let session = AnalysisSession::from_bytes(
+            "paired.h264",
+            vec![
+                0, 0, 1, 9, 0x10, 0, 0, 1, 6, 6, 1, 0xc4, 0x80, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+            ]
+            .into(),
+            Some(std::path::Path::new("paired.h264")),
+        )
+        .unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(1), "paired".into(), None, false, session);
+        tab.select_anchor(EntityAnchor::SubUnit(SubUnitId(1)), true);
+        assert_eq!(tab.selection.selected_packet, Some(PacketId(1)));
+        assert_eq!(
+            tab.inspect_view.as_ref().unwrap().target,
+            InspectTarget::AnnexB
+        );
+        assert_eq!(
+            tab.inspect_view.as_ref().unwrap().raw_bytes.as_ref(),
+            &[0, 0, 1, 6, 6, 1, 0xc4, 0x80]
+        );
+
+        // The anchor remains the original SEI during sibling navigation.
+        for (slot, expected, unit) in [(1, 2, Some(SubUnitId(2))), (0, 0, None)] {
+            tab.step_lineage_sibling(slot, 1);
+            let mut restored = SelectionState::resolve(
+                &tab.session,
+                tab.selection.anchor,
+                tab.selection.preferred_role,
+            );
+            restored.restore_layer(&tab.selection);
+            assert_eq!(restored.selected_packet, Some(PacketId(expected)));
+            assert_eq!(restored.selected_sub_unit, unit);
+            assert_eq!(restored.lineage_stack, tab.selection.lineage_stack);
+            let root = restored.inspect_root().unwrap();
+            assert_eq!(root.target, InspectTarget::AnnexB);
+            assert_eq!(root.packet_id, Some(PacketId(expected)));
+        }
+    }
 
     #[test]
     fn local_http_fields_and_delimiters_are_independent_of_the_flv_stream() {

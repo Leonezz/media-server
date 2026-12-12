@@ -102,6 +102,38 @@ mod tests {
     }
 
     #[test]
+    fn picture_summary_tracks_sibling_nals_and_does_not_label_sei_as_a_slice() {
+        use analyzer_core::{FrameId, PacketId};
+        // Two IDR slices preceded by SEI, then a trailing orphan AUD.
+        let bytes = vec![
+            0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x25, 0xb0, 0x11, 0, 0, 3, 0, 1, 0, 0, 3, 0,
+            0x3c, 0x0f, 0x12, 0x26, 0xa0, 0, 0, 1, 0x68, 0xce, 0x0f, 0xc8, 0, 0, 1, 6, 6, 1, 0xc4,
+            0x80, 0, 0, 1, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0, 0, 1, 0x65, 0x62, 0x21, 0x0e,
+            0x89, 0x8a, 0, 0, 1, 9, 0x10,
+        ];
+        let session = AnalysisSession::from_bytes(
+            "slices.h264",
+            bytes.into(),
+            Some(std::path::Path::new("slices.h264")),
+        )
+        .unwrap();
+        let mut stack = session.resolve_lineage(EntityAnchor::Packet(PacketId(2)));
+        let read = |stack: &_| project_video_references(&session, FrameId(2), stack).unwrap();
+        assert_eq!(read(&stack), "POC 0 · frame_num 0 · reference");
+        stack.step_sibling(0, 1);
+        assert!(read(&stack).ends_with("Slice 1/2 · I"));
+        stack.step_sibling(1, 1);
+        assert!(read(&stack).ends_with("Slice 2/2 · I"));
+        assert!(matches!(
+            project_stage_data(&session, EntityAnchor::Frame(FrameId(3))),
+            StageDataKind::Metadata {
+                label: "Codec Meta",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn test_timeline_model_and_stage_projection() {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();

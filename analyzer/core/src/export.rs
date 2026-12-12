@@ -120,8 +120,25 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
                     out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
                 }
             }
-            for frame in session.frames.range(snapped_start..=range.end_frame) {
-                out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
+            if session.format == InputFormat::AnnexBH264 {
+                // The selected access units occupy one contiguous source
+                // span. Preserve empty start codes between pictures and at
+                // the file edges, even though they have no media frame.
+                let start = if snapped_start == 0 {
+                    0
+                } else {
+                    session.frames[snapped_start].byte_range.start
+                };
+                let end = if range.end_frame + 1 == session.frames.len() {
+                    session.source.len()
+                } else {
+                    session.frames[range.end_frame].byte_range.end
+                };
+                out.extend_from_slice(session.source.slice(start..end)?);
+            } else {
+                for frame in session.frames.range(snapped_start..=range.end_frame) {
+                    out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
+                }
             }
         }
         InputFormat::Ivf => {

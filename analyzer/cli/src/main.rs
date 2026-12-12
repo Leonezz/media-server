@@ -296,6 +296,18 @@ fn render_inspect_report(
     if let Some(err) = &view.error_message {
         out.push_str(&format!("Parse status: ERROR ({err})\n"));
     }
+    if let Some(picture) = session.picture_references(frame_id) {
+        out.push_str(&format!("H.264 picture: {picture}\n"));
+        for (index, slice) in picture.slices.iter().enumerate() {
+            out.push_str(&format!(
+                "  Slice {}/{} (candidate frames): {slice}\n",
+                index + 1,
+                picture.slices.len()
+            ));
+        }
+    } else if let Some(reason) = session.reference_error(frame_id) {
+        out.push_str(&format!("H.264 references unavailable: {reason}\n"));
+    }
     out.push_str(&format_syntax_tree_text(&view.tree));
     Ok(out)
 }

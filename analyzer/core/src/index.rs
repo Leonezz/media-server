@@ -1,4 +1,5 @@
 pub(crate) mod parameters;
+pub(crate) mod references;
 
 use std::{ops::Range, sync::LazyLock};
 
@@ -49,6 +50,7 @@ struct Region {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SessionIndex {
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
+    references: references::ReferenceIndex,
     frame_issues: HashMap<FrameId, Vec<DiagnosticId>>,
     packet_issues: HashMap<PacketId, Vec<DiagnosticId>>,
     configs: HashMap<TrackId, SnapshotVec<FrameId>>,
@@ -135,6 +137,16 @@ impl SessionIndex {
                         }
                     }
                 }
+            }
+            if frame.codec == crate::CodecKind::H264
+                && !matches!(format, InputFormat::Pcap | InputFormat::PcapNg)
+            {
+                index.references.observe(
+                    frame,
+                    &draft.sub_units,
+                    source,
+                    index.parameters.get(&frame.track_id),
+                );
             }
             if !fragmented(format, frame) {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));

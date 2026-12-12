@@ -1,6 +1,7 @@
 pub mod builder;
 mod index;
 pub use builder::{SessionBuilder, SessionOrigin, SourceId};
+pub use index::references::{PictureReferences, SliceReferences};
 pub use index::{FrameTime, SourceSpan};
 pub mod demo;
 pub mod detect;
@@ -547,6 +548,20 @@ mod tests {
         let http = push_flv_chunk(&mut draft, source.as_slice(), 13..source.len());
         let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv)
             .snapshot(source, &mut draft);
+        // All tags have the same timestamp. Late avcC records cannot
+        // repair a missing PPS, and conflicting slices cannot seed the DPB.
+        assert!(session.reference_error(FrameId(0)).unwrap().contains("PPS"));
+        assert!(
+            session
+                .reference_error(FrameId(3))
+                .unwrap()
+                .contains("inconsistent")
+        );
+        for i in [2, 4, 6] {
+            let picture = session.picture_references(FrameId(i)).unwrap();
+            assert!(picture.is_reference);
+            assert_eq!((picture.frame_num, picture.poc), (0, 0));
+        }
         let stack = session.resolve_lineage(EntityAnchor::Transport(TransportId(0)));
         let mut chunk = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
         for (i, expected) in [

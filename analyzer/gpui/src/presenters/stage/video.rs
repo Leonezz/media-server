@@ -1,5 +1,5 @@
 use analyzer_app::AppCommand;
-use analyzer_app::{StageDataKind, VideoMetaSummary};
+use analyzer_app::{StageDataKind, VideoMetaSummary, project_video_references};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
@@ -129,7 +129,7 @@ fn render_video_stage(
     else {
         return div().into_any_element();
     };
-    let (track_id, nalu_chips) = {
+    let (track_id, nalu_chips, references) = {
         let store = services.engine.read(cx);
         let tab = store.active_tab();
         let track_id = tab.session.frame(frame_id).map(|f| f.track_id);
@@ -140,7 +140,9 @@ fn render_video_stage(
             .take(6)
             .map(|su| (su.id, su.label.clone()))
             .collect();
-        (track_id, chips)
+        let references =
+            project_video_references(&tab.session, frame_id, &tab.selection.lineage_stack);
+        (track_id, chips, references)
     };
     let diag_card = render_entity_diagnostics(services, cx);
     let has_nalu_strip = !nalu_chips.is_empty() || track_id.is_some();
@@ -198,6 +200,22 @@ fn render_video_stage(
                             }),
                     )
                 }),
+        );
+    }
+    if let Some(label) = references {
+        let detail = format!(
+            "{label}\nL0 and L1 show candidate frame IDs by reference index. ? means unavailable. Block usage is not decoded."
+        );
+        body = body.child(
+            div()
+                .id("video-reference-lists")
+                .w_full()
+                .flex_none()
+                .truncate()
+                .text_xs()
+                .text_color(colors::text_secondary())
+                .child(label)
+                .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx)),
         );
     }
     if let Some(diag) = diag_card {

@@ -123,7 +123,8 @@ fn index_nalu(
         let frame_kind = match ty {
             NALUType::SPS | NALUType::PPS | NALUType::SPSExtension => FrameKind::Config,
             NALUType::IDRSlice => FrameKind::VideoKey,
-            _ => FrameKind::VideoDelta,
+            _ if ty.is_vcl() => FrameKind::VideoDelta,
+            _ => FrameKind::Script,
         };
         (
             SubUnitKind::H264Nalu { nal_type },

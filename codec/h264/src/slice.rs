@@ -7,7 +7,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     BitCursor, BitEncode, BitRead, BitWrite, FieldSpec, InspectLabel, InspectReport, MsbBitWriter,
-    SyntaxValue, WireDecode, WireInspectWith, WireSchema, inspect::OwnedRbspBitReader,
+    SyntaxValue, WireDecode, WireInspectWith, WireSchema,
+    inspect::{OwnedRbspBitReader, TracedBitSource},
     inspect_rbsp,
 };
 
@@ -97,6 +98,11 @@ fn invalid_escape(body: &[u8]) -> Option<usize> {
     None
 }
 
+fn invalid_header_escape(body: &[u8], end: usize) -> Option<usize> {
+    // One byte of lookahead validates an EPB at the end of the prefix.
+    invalid_escape(&body[..body.len().min(end + 1)]).filter(|&at| at < end)
+}
+
 impl ParameterSets {
     pub(crate) fn sequences(&self) -> impl Iterator<Item = &Sps> {
         self.sequences.values().map(|(_, sps)| sps.as_ref())
@@ -130,6 +136,22 @@ impl ParameterSets {
     pub fn inspect_pps(&self, body: Bytes) -> InspectReport<Pps, H264CodecError> {
         let chroma = self.pps_chroma(&body);
         Pps::inspect_bytes_with(body, chroma)
+    }
+
+    /// Parse the header of one complete type 1 or 5 NAL (no framing) and
+    /// borrow its SPS from this snapshot. Never trace or scan the slice data.
+    pub fn parse_slice(&self, nal: &[u8]) -> H264CodecResult<(SliceHeader, &Sps)> {
+        let (&byte, body) = nal
+            .split_first()
+            .ok_or_else(|| invalid("empty slice NAL"))?;
+        let header = NaluHeader::try_from(byte)?;
+        let mut c = OwnedRbspBitReader::new(body);
+        let parsed = SliceHeader::read(&mut c, header, Some(self));
+        let end = c.wire_pos(0).to_wire_bits().div_ceil(8) as usize;
+        if let Some(at) = invalid_header_escape(body, end) {
+            return Err(invalid(format!("invalid H.264 EBSP escape at byte {at}")));
+        }
+        parsed
     }
 
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
@@ -220,12 +242,38 @@ pub enum SliceType {
     SI,
 }
 
-#[derive(Debug, WireSchema)]
+/// Reference list modifications in bitstream order. Differences include
+/// the implicit +1, while the syntax tree retains the coded minus-one value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefModification {
+    Subtract(u64),
+    Add(u64),
+    LongTerm(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefMarking {
+    None,
+    Idr { long_term: bool },
+    Sliding,
+    Adaptive(Vec<Mmco>),
+}
+
+/// Memory management control operations. Omit the terminating operation 0.
+/// Short-term differences include the implicit +1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mmco {
+    ForgetShort(u64),
+    ForgetLong(u64),
+    AssignLong { difference: u64, index: u64 },
+    SetMaxLongPlusOne(u64),
+    Reset,
+    MarkLong(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "slice_header")]
 #[wire_transient(colour_plane_id)]
-#[wire_transient(bottom_field_flag)]
-#[wire_transient(delta_pic_order_cnt_bottom)]
-#[wire_transient(delta_pic_order_cnt)]
 #[wire_scope(poc)]
 #[wire_transient(redundant_pic_cnt)]
 #[wire_transient(direct_spatial_mv_pred_flag)]
@@ -271,17 +319,62 @@ pub enum SliceType {
 #[wire_transient(slice_qs_delta)]
 #[wire_transient(slice_group_change_cycle)]
 pub struct SliceHeader {
+    #[wire(skip)]
+    pub nal_ref_idc: u8,
     pub first_mb_in_slice: u64,
     pub slice_type: SliceType,
     pub pic_parameter_set_id: u8,
     pub frame_num: u16,
     pub field_pic_flag: Option<bool>,
+    pub bottom_field_flag: Option<bool>,
     pub idr_pic_id: Option<u16>,
     pub pic_order_cnt_lsb: Option<u16>,
+    pub delta_pic_order_cnt_bottom: i64,
+    pub delta_pic_order_cnt: [i64; 2],
+    /// Actual L0 / L1 counts, including PPS defaults. Unused lists are empty.
+    #[wire(skip)]
+    pub active_refs: [u8; 2],
+    #[wire(skip)]
+    pub modifications: [Vec<RefModification>; 2],
+    #[wire(skip)]
+    pub marking: RefMarking,
     pub slice_qp_delta: i64,
     pub disable_deblocking_filter_idc: Option<u8>,
     pub slice_alpha_c0_offset_div2: Option<i64>,
     pub slice_beta_offset_div2: Option<i64>,
+}
+
+/// Syntax bounds. Resolving the signalled indices against live pictures and
+/// MaxLongTermFrameIdx requires the DPB at this point in decoding order.
+struct RefLimits {
+    max_pic_num: u64,
+    long_term_frames: u64,
+    long_term_pics: u64,
+}
+
+impl RefLimits {
+    fn new(sps: &Sps, field: bool) -> Self {
+        let per_frame = if field { 2 } else { 1 };
+        let long_term_frames = sps.max_num_ref_frames.min(16);
+        Self {
+            max_pic_num: per_frame << (sps.log2_max_frame_num_minus4 + 4),
+            long_term_frames,
+            long_term_pics: long_term_frames * per_frame,
+        }
+    }
+}
+
+fn index(c: &mut impl BitCursor, field: FieldSpec, count: u64) -> H264CodecResult<u64> {
+    c.try_map_ue(field, |v| {
+        if v < count {
+            Ok(v)
+        } else {
+            Err(invalid(format!(
+                "{} outside 0..{count}",
+                field.descriptor().name
+            )))
+        }
+    })
 }
 
 fn ue(c: &mut impl BitCursor, field: FieldSpec, max: u64) -> H264CodecResult<u64> {
@@ -311,18 +404,35 @@ fn se(c: &mut impl BitCursor, field: FieldSpec, min: i64, max: i64) -> H264Codec
 }
 
 impl SliceHeader {
+    /// H.264 §7.4.1.2.4. Compare consecutive primary VCL units using the
+    /// signalled frame number before MMCO 5. Slice order and type may vary.
+    pub fn same_picture(&self, other: &Self) -> bool {
+        self.frame_num == other.frame_num
+            && self.pic_parameter_set_id == other.pic_parameter_set_id
+            && self.field_pic_flag.unwrap_or(false) == other.field_pic_flag.unwrap_or(false)
+            && self.bottom_field_flag == other.bottom_field_flag
+            && (self.nal_ref_idc == 0) == (other.nal_ref_idc == 0)
+            && self.pic_order_cnt_lsb == other.pic_order_cnt_lsb
+            && self.delta_pic_order_cnt_bottom == other.delta_pic_order_cnt_bottom
+            && self.delta_pic_order_cnt == other.delta_pic_order_cnt
+            && self.idr_pic_id == other.idr_pic_id
+    }
+
     pub fn inspect_ebsp(
         header: NaluHeader,
         body: &[u8],
         sets: Option<&ParameterSets>,
     ) -> InspectReport<Self, H264CodecError> {
-        let parse =
-            |data: &[u8]| inspect_rbsp(Self::SCHEMA.root, data, |c| Self::read(c, header, sets));
+        let parse = |data: &[u8]| {
+            inspect_rbsp(Self::SCHEMA.root, data, |c| {
+                Self::read(c, header, sets).map(|(slice, _)| slice)
+            })
+        };
         let report = parse(body);
         let end = report.tree.root().map_or(0, |n| n.span.byte_range().end);
         // The RBSP cursor accepts any 00 00 03 prefix. If the escape is
         // malformed, keep only the fields preceding it, not shifted values.
-        if let Some(at) = invalid_escape(&body[..body.len().min(end + 1)]).filter(|&at| at < end) {
+        if let Some(at) = invalid_header_escape(body, end) {
             let mut partial = parse(&body[..at]);
             let error = invalid(format!("invalid H.264 EBSP escape at byte {at}"));
             if let Some(diag) = partial.tree.diagnostics.last_mut() {
@@ -334,11 +444,11 @@ impl SliceHeader {
         report
     }
 
-    fn read(
+    fn read<'a>(
         c: &mut impl BitCursor,
         header: NaluHeader,
-        sets: Option<&ParameterSets>,
-    ) -> H264CodecResult<Self> {
+        sets: Option<&'a ParameterSets>,
+    ) -> H264CodecResult<(Self, &'a Sps)> {
         use SliceType::*;
         let idr = match header.nal_unit_type {
             NALUType::IDRSlice => true,
@@ -388,9 +498,7 @@ impl SliceHeader {
             .then(|| c.bit(f.field_pic_flag))
             .transpose()?;
         let field = field_pic_flag == Some(true);
-        if field {
-            c.bit(f.bottom_field_flag)?;
-        }
+        let bottom_field_flag = field.then(|| c.bit(f.bottom_field_flag)).transpose()?;
         let idr_pic_id = if idr {
             Some(ue(c, f.idr_pic_id, 65535)? as u16)
         } else {
@@ -398,18 +506,26 @@ impl SliceHeader {
         };
         let bottom = p.bottom_field_pic_order_in_frame_present_flag && !field;
         let mut pic_order_cnt_lsb = None;
-        if let Some(width) = s.log2_max_pic_order_cnt_lsb_minus4 {
+        let mut delta_pic_order_cnt_bottom = 0;
+        let mut delta_pic_order_cnt = [0; 2];
+        const POC_LIMIT: i64 = i32::MAX as i64;
+        if s.pic_order_cnt_type == 0
+            && let Some(width) = s.log2_max_pic_order_cnt_lsb_minus4
+        {
             pic_order_cnt_lsb = Some(c.u16_bits(f.pic_order_cnt_lsb, width as u32 + 4)?);
             if bottom {
-                c.se(f.delta_pic_order_cnt_bottom)?;
+                delta_pic_order_cnt_bottom =
+                    se(c, f.delta_pic_order_cnt_bottom, -POC_LIMIT, POC_LIMIT)?;
             }
-        } else if s
-            .pic_order_cnt_type_1
-            .as_ref()
-            .is_some_and(|p| !p.delta_pic_order_always_zero_flag)
+        } else if s.pic_order_cnt_type == 1
+            && s.pic_order_cnt_type_1
+                .as_ref()
+                .is_some_and(|p| !p.delta_pic_order_always_zero_flag)
         {
             for i in 0..=u32::from(bottom) {
-                c.scope_indexed(f.poc, i, |c| c.se(f.delta_pic_order_cnt))?;
+                delta_pic_order_cnt[i as usize] = c.scope_indexed(f.poc, i, |c| {
+                    se(c, f.delta_pic_order_cnt, -POC_LIMIT, POC_LIMIT)
+                })?;
             }
         }
         if p.redundant_pic_cnt_present_flag {
@@ -418,20 +534,34 @@ impl SliceHeader {
         if slice_type == B {
             c.bit(f.direct_spatial_mv_pred_flag)?;
         }
+        let limits = RefLimits::new(s, field);
+        let mut active_refs = [0; 2];
+        let mut modifications = [Vec::new(), Vec::new()];
         if matches!(slice_type, P | SP | B) {
-            let mut refs = [
-                p.num_ref_idx_10_default_active_minus1 + 1,
-                p.num_ref_idx_11_default_active_minus1 + 1,
+            let lists = &mut active_refs[..if slice_type == B { 2 } else { 1 }];
+            let override_counts = c.bit(f.num_ref_idx_active_override_flag)?;
+            let max = if field { 31 } else { 15 };
+            let defaults = [
+                (
+                    f.num_ref_idx_l0_active_minus1,
+                    p.num_ref_idx_10_default_active_minus1,
+                ),
+                (
+                    f.num_ref_idx_l1_active_minus1,
+                    p.num_ref_idx_11_default_active_minus1,
+                ),
             ];
-            if c.bit(f.num_ref_idx_active_override_flag)? {
-                refs[0] = ue(c, f.num_ref_idx_l0_active_minus1, 31)? as u8 + 1;
-                if slice_type == B {
-                    refs[1] = ue(c, f.num_ref_idx_l1_active_minus1, 31)? as u8 + 1;
-                }
+            for (count, (name, default)) in lists.iter_mut().zip(defaults) {
+                *count = if override_counts {
+                    ue(c, name, max)? as u8 + 1
+                } else if u64::from(default) <= max {
+                    default + 1
+                } else {
+                    return Err(invalid("invalid default reference count for frame slice"));
+                };
             }
-            let lists = &refs[..if slice_type == B { 2 } else { 1 }];
-            c.scope(f.ref_pic_list_modification, |c| {
-                Self::modifications(c, lists)
+            modifications = c.scope(f.ref_pic_list_modification, |c| {
+                Self::modifications(c, lists, &limits)
             })?;
             if (p.weighted_pred_flag && matches!(slice_type, P | SP))
                 || (p.weighted_bipred_idc == 1 && slice_type == B)
@@ -441,8 +571,17 @@ impl SliceHeader {
                 c.scope(f.pred_weight_table, |c| Self::weights(c, lists, chroma))?;
             }
         }
-        if header.nal_ref_idc != 0 {
-            c.scope(f.dec_ref_pic_marking, |c| Self::marking(c, idr))?;
+        let marking = if header.nal_ref_idc != 0 {
+            c.scope(f.dec_ref_pic_marking, |c| Self::marking(c, idr, &limits))?
+        } else {
+            RefMarking::None
+        };
+        if let Some(width) = s.log2_max_pic_order_cnt_lsb_minus4
+            && s.pic_order_cnt_type == 0
+            && matches!(&marking, RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
+            && delta_pic_order_cnt_bottom < 1 - (1i64 << (width + 4))
+        {
+            return Err(invalid("delta_pic_order_cnt_bottom too small for MMCO 5"));
         }
         if p.entropy_coding_mode_flag && !matches!(slice_type, I | SI) {
             ue(c, f.cabac_init_idc, 2)?;
@@ -491,23 +630,36 @@ impl SliceHeader {
                 },
             )?;
         }
-        Ok(Self {
+        let slice = Self {
+            nal_ref_idc: header.nal_ref_idc,
             first_mb_in_slice,
             slice_type,
             pic_parameter_set_id,
             frame_num,
             field_pic_flag,
+            bottom_field_flag,
             idr_pic_id,
             pic_order_cnt_lsb,
+            delta_pic_order_cnt_bottom,
+            delta_pic_order_cnt,
+            active_refs,
+            modifications,
+            marking,
             slice_qp_delta,
             disable_deblocking_filter_idc,
             slice_alpha_c0_offset_div2,
             slice_beta_offset_div2,
-        })
+        };
+        Ok((slice, s))
     }
 
-    fn modifications(c: &mut impl BitCursor, refs: &[u8]) -> H264CodecResult<()> {
+    fn modifications(
+        c: &mut impl BitCursor,
+        refs: &[u8],
+        limits: &RefLimits,
+    ) -> H264CodecResult<[Vec<RefModification>; 2]> {
         let f = &Self::F;
+        let mut changes = [Vec::new(), Vec::new()];
         for (list, &count) in refs.iter().enumerate() {
             let (flag, entry) = if list == 0 {
                 (f.ref_pic_list_modification_flag_l0, f.list0)
@@ -518,23 +670,34 @@ impl SliceHeader {
                 continue;
             }
             for i in 0..=count {
-                let done = c.scope_indexed(entry, i.into(), |c| -> H264CodecResult<bool> {
-                    match ue(c, f.modification_of_pic_nums_idc, 3)? {
-                        3 => return Ok(true),
-                        2 => c.ue(f.long_term_pic_num)?,
-                        _ => c.ue(f.abs_diff_pic_num_minus1)?,
-                    };
-                    Ok(false)
+                let change = c.scope_indexed(entry, i.into(), |c| -> H264CodecResult<_> {
+                    let op = ue(c, f.modification_of_pic_nums_idc, 3)?;
+                    if op == 3 {
+                        return Ok(None);
+                    }
+                    if i == count {
+                        return Err(invalid("too many reference list modifications"));
+                    }
+                    Ok(Some(if op == 2 {
+                        RefModification::LongTerm(index(
+                            c,
+                            f.long_term_pic_num,
+                            limits.long_term_pics,
+                        )?)
+                    } else {
+                        let diff = index(c, f.abs_diff_pic_num_minus1, limits.max_pic_num)? + 1;
+                        if op == 0 {
+                            RefModification::Subtract(diff)
+                        } else {
+                            RefModification::Add(diff)
+                        }
+                    }))
                 })?;
-                if done {
-                    break;
-                }
-                if i == count {
-                    return Err(invalid("too many reference list modifications"));
-                }
+                let Some(change) = change else { break };
+                changes[list].push(change);
             }
         }
-        Ok(())
+        Ok(changes)
     }
 
     fn weights(c: &mut impl BitCursor, refs: &[u8], chroma: bool) -> H264CodecResult<()> {
@@ -587,37 +750,57 @@ impl SliceHeader {
         Ok(())
     }
 
-    fn marking(c: &mut impl BitCursor, idr: bool) -> H264CodecResult<()> {
+    fn marking(
+        c: &mut impl BitCursor,
+        idr: bool,
+        limits: &RefLimits,
+    ) -> H264CodecResult<RefMarking> {
         let f = &Self::F;
         if idr {
             c.bit(f.no_output_of_prior_pics_flag)?;
-            c.bit(f.long_term_reference_flag)?;
-        } else if c.bit(f.adaptive_ref_pic_marking_mode_flag)? {
-            // Bound malformed unterminated operation lists independently of NAL size.
-            for i in 0..64 {
-                let done = c.scope_indexed(f.operation, i, |c| -> H264CodecResult<bool> {
-                    let op = ue(c, f.memory_management_control_operation, 6)?;
-                    if matches!(op, 1 | 3) {
-                        c.ue(f.difference_of_pic_nums_minus1)?;
-                    }
-                    if op == 2 {
-                        c.ue(f.long_term_pic_num)?;
-                    }
-                    if matches!(op, 3 | 6) {
-                        c.ue(f.long_term_frame_idx)?;
-                    }
-                    if op == 4 {
-                        c.ue(f.max_long_term_frame_idx_plus1)?;
-                    }
-                    Ok(op == 0)
-                })?;
-                if done {
-                    return Ok(());
-                }
-            }
-            return Err(invalid("unterminated H.264 memory management operations"));
+            return Ok(RefMarking::Idr {
+                long_term: c.bit(f.long_term_reference_flag)?,
+            });
         }
-        Ok(())
+        if !c.bit(f.adaptive_ref_pic_marking_mode_flag)? {
+            return Ok(RefMarking::Sliding);
+        }
+        let mut operations = Vec::new();
+        // Bound malformed unterminated operation lists independently of NAL size.
+        for i in 0..64 {
+            let operation = c.scope_indexed(f.operation, i, |c| -> H264CodecResult<_> {
+                let op = ue(c, f.memory_management_control_operation, 6)?;
+                Ok(Some(match op {
+                    0 => return Ok(None),
+                    // Unlike a list modification, an MMCO must point to a
+                    // preceding short-term PicNum strictly within one wrap.
+                    1 => Mmco::ForgetShort(
+                        index(c, f.difference_of_pic_nums_minus1, limits.max_pic_num - 1)? + 1,
+                    ),
+                    2 => Mmco::ForgetLong(index(c, f.long_term_pic_num, limits.long_term_pics)?),
+                    3 => Mmco::AssignLong {
+                        difference: index(
+                            c,
+                            f.difference_of_pic_nums_minus1,
+                            limits.max_pic_num - 1,
+                        )? + 1,
+                        index: index(c, f.long_term_frame_idx, limits.long_term_frames)?,
+                    },
+                    4 => Mmco::SetMaxLongPlusOne(ue(
+                        c,
+                        f.max_long_term_frame_idx_plus1,
+                        limits.long_term_frames,
+                    )?),
+                    5 => Mmco::Reset,
+                    _ => Mmco::MarkLong(index(c, f.long_term_frame_idx, limits.long_term_frames)?),
+                }))
+            })?;
+            let Some(operation) = operation else {
+                return Ok(RefMarking::Adaptive(operations));
+            };
+            operations.push(operation);
+        }
+        Err(invalid("unterminated H.264 memory management operations"))
     }
 }
 
@@ -717,9 +900,23 @@ mod tests {
 
     #[test]
     fn idr_p_b_and_non_idr_i_stop_before_slice_data() {
+        let sets = sets();
         for kind in [7, 0, 1, 2] {
             let (raw, bits) = coded(kind);
-            let report = NalUnit::inspect_bytes_with(raw, &sets());
+            let (slice, sps) = sets.parse_slice(&raw).unwrap();
+            assert!(std::ptr::eq(sps, sets.sequences().next().unwrap()));
+            let traced = SliceHeader::inspect_ebsp(
+                NaluHeader::try_from(raw[0]).unwrap(),
+                &raw[1..],
+                Some(&sets),
+            );
+            assert_eq!(traced.parsed.unwrap(), slice);
+            assert_eq!(slice.nal_ref_idc, raw[0] >> 5);
+            assert_eq!(slice.active_refs, [u8::from(kind < 2), u8::from(kind == 1)]);
+            assert_eq!(slice.delta_pic_order_cnt_bottom, 0);
+            assert_eq!(slice.delta_pic_order_cnt, [0; 2]);
+            assert_eq!(slice.bottom_field_flag, None);
+            let report = NalUnit::inspect_bytes_with(raw, &sets);
             assert!(
                 report.tree.diagnostics.is_empty(),
                 "{kind}: {:?}",
@@ -736,12 +933,185 @@ mod tests {
                 BitHit::Node(field.id)
             );
             match kind {
-                7 => assert_eq!(node("idr_pic_id").value, SyntaxValue::UInt(3)),
-                0 => assert_eq!(node("long_term_frame_idx").value, SyntaxValue::UInt(2)),
+                7 => {
+                    assert_eq!(node("idr_pic_id").value, SyntaxValue::UInt(3));
+                    assert_eq!(slice.marking, RefMarking::Idr { long_term: false });
+                }
+                0 => {
+                    assert_eq!(node("long_term_frame_idx").value, SyntaxValue::UInt(2));
+                    assert_eq!(node("abs_diff_pic_num_minus1").value, SyntaxValue::UInt(1));
+                    assert_eq!(slice.modifications[0], [RefModification::Subtract(2)]);
+                    assert_eq!(
+                        slice.marking,
+                        RefMarking::Adaptive(vec![Mmco::AssignLong {
+                            difference: 1,
+                            index: 2,
+                        }])
+                    );
+                }
                 1 => assert_eq!(node("luma_offset_l1").value, SyntaxValue::Int(-1)),
                 _ => assert!(report.tree.find_by_path("idr_pic_id").is_none()),
             }
         }
+    }
+
+    #[test]
+    fn b_slice_retains_ordered_overrides_both_lists_and_mmco_operands() {
+        let (mut s, mut p) = params();
+        s.max_num_ref_frames = 4;
+        p.weighted_bipred_idc = 0;
+        p.bottom_field_pic_order_in_frame_present_flag = true;
+        let sets = ParameterSets::from_avcc(&AvcDecoderConfigurationRecord::from((&s, &p)));
+        let build = |difference: u64, operations: Option<&[u64]>| {
+            let mut w = MsbBitWriter::new();
+            for value in [0, 1, 0] {
+                w.write_ue(value).unwrap();
+            }
+            w.write_bits(8, 0x65).unwrap(); // frame 6, POC LSB 5
+            w.write_se(-2).unwrap();
+            w.write_bit(true); // direct prediction
+            w.write_bit(true); // override counts
+            w.write_ue(1).unwrap();
+            w.write_ue(0).unwrap();
+            w.write_bit(true);
+            for value in [1, difference, 2, 1, 3] {
+                w.write_ue(value).unwrap();
+            }
+            w.write_bit(true);
+            for value in [0, 2, 3] {
+                w.write_ue(value).unwrap();
+            }
+            w.write_bit(operations.is_some());
+            for &op in operations.unwrap_or_default() {
+                w.write_ue(op).unwrap();
+            }
+            w.write_ue(1).unwrap(); // CABAC
+            w.write_se(0).unwrap();
+            w.write_ue(1).unwrap(); // no deblocking
+            w.write_rbsp_trailing_bits();
+            [&[0x41][..], &w.into_ebsp_bytes()].concat()
+        };
+        let nal = build(15, Some(&[4, 3, 1, 0, 2, 1, 3, 1, 1, 6, 2, 0]));
+        let (slice, _) = sets.parse_slice(&nal).unwrap();
+        assert_eq!(slice.active_refs, [2, 1]);
+        assert_eq!(slice.delta_pic_order_cnt_bottom, -2);
+        assert_eq!(
+            slice.modifications[0],
+            [RefModification::Add(16), RefModification::LongTerm(1)]
+        );
+        assert_eq!(slice.modifications[1], [RefModification::Subtract(3)]);
+        assert_eq!(
+            slice.marking,
+            RefMarking::Adaptive(vec![
+                Mmco::SetMaxLongPlusOne(3),
+                Mmco::ForgetShort(1),
+                Mmco::ForgetLong(1),
+                Mmco::AssignLong {
+                    difference: 2,
+                    index: 1
+                },
+                Mmco::MarkLong(2),
+            ])
+        );
+        assert_eq!(
+            sets.parse_slice(&build(0, None)).unwrap().0.marking,
+            RefMarking::Sliding
+        );
+        assert_eq!(
+            sets.parse_slice(&build(0, Some(&[5, 0])))
+                .unwrap()
+                .0
+                .marking,
+            RefMarking::Adaptive(vec![Mmco::Reset])
+        );
+        assert!(sets.parse_slice(&build(16, None)).is_err());
+        for ops in [
+            [1, u64::MAX - 1, 0],
+            [1, 15, 0],
+            [2, 4, 0],
+            [4, 5, 0],
+            [6, 4, 0],
+        ] {
+            assert!(sets.parse_slice(&build(0, Some(&ops))).is_err());
+        }
+    }
+
+    #[test]
+    fn first_vcl_test_compares_picture_identity_not_macroblock_or_reference_priority() {
+        let (mut s, mut p) = params();
+        s.pic_order_cnt_type = 1;
+        s.log2_max_pic_order_cnt_lsb_minus4 = None;
+        s.pic_order_cnt_type_1 = Some(
+            crate::sps::PicOrderCntType1::decode_bits_cursor(&mut OwnedRbspBitReader::new([0x70]))
+                .unwrap(),
+        );
+        p.bottom_field_pic_order_in_frame_present_flag = true;
+        let sets = ParameterSets::from_avcc(&AvcDecoderConfigurationRecord::from((&s, &p)));
+        let mut w = MsbBitWriter::new();
+        for value in [0, 2, 0] {
+            w.write_ue(value).unwrap();
+        }
+        w.write_bits(4, 5).unwrap();
+        w.write_se(-5).unwrap();
+        w.write_se(4).unwrap();
+        w.write_bit(false);
+        w.write_se(0).unwrap();
+        w.write_ue(1).unwrap();
+        w.write_rbsp_trailing_bits();
+        let nal = [&[0x41][..], &w.into_ebsp_bytes()].concat();
+        let (slice, _) = sets.parse_slice(&nal).unwrap();
+        assert_eq!(slice.delta_pic_order_cnt, [-5, 4]);
+        let mut next = slice.clone();
+        next.first_mb_in_slice = 7;
+        next.nal_ref_idc = 1;
+        next.slice_type = SliceType::P;
+        assert!(slice.same_picture(&next));
+        let changes: &[fn(&mut SliceHeader)] = &[
+            |s| s.nal_ref_idc = 0,
+            |s| s.frame_num += 1,
+            |s| s.pic_parameter_set_id += 1,
+            |s| s.field_pic_flag = Some(true),
+            |s| s.delta_pic_order_cnt[0] += 1,
+            |s| s.delta_pic_order_cnt[1] += 1,
+            |s| s.idr_pic_id = Some(0),
+        ];
+        for change in changes {
+            let mut changed = next.clone();
+            change(&mut changed);
+            assert!(!slice.same_picture(&changed));
+        }
+        let sets = self::sets();
+        let (idr, _) = sets.parse_slice(&coded(7).0).unwrap();
+        let mut changed = idr.clone();
+        changed.idr_pic_id = Some(4);
+        assert!(!idr.same_picture(&changed));
+        changed = idr.clone();
+        changed.pic_order_cnt_lsb = Some(6);
+        assert!(!idr.same_picture(&changed));
+        changed = idr.clone();
+        changed.delta_pic_order_cnt_bottom = 1;
+        assert!(!idr.same_picture(&changed));
+        changed.field_pic_flag = Some(true);
+        changed.bottom_field_flag = Some(true);
+        let mut top = changed.clone();
+        top.bottom_field_flag = Some(false);
+        assert!(!top.same_picture(&changed));
+    }
+
+    #[test]
+    fn fast_parser_rejects_invalid_prefixes_but_does_not_scan_slice_data() {
+        let sets = sets();
+        for bytes in [&[][..], SPS, PPS, &[0x81], &[0x65, 0x80], &[0x05, 0xff]] {
+            assert!(sets.parse_slice(bytes).is_err());
+        }
+        let error = sets.parse_slice(&[0x41, 0, 0, 3, 8, 0xff]).unwrap_err();
+        assert!(error.to_string().contains("EBSP"));
+        let (nal, _) = coded(0);
+        let with_tail = [nal.as_ref(), &[0, 0, 3, 8]].concat();
+        assert_eq!(
+            sets.parse_slice(&nal).unwrap().0,
+            sets.parse_slice(&with_tail).unwrap().0
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod errors;
 pub mod nalu;
 pub mod nalu_header;
 pub mod nalu_type;
+pub mod picture;
 pub mod pps;
 pub mod reader;
 pub mod scaling_list;

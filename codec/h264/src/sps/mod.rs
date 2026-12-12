@@ -28,7 +28,7 @@ pub struct ProfileIdcRelated {
     // }
 }
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 pub struct PicOrderCntType1 {
     pub delta_pic_order_always_zero_flag: bool, // u(1)
     pub offset_for_non_ref_pic: i64,            // se(v)

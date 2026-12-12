@@ -201,6 +201,24 @@ impl LineageStack {
         if let Some(slot) = self.slots.get_mut(slot_idx) {
             slot.step_sibling(delta);
             self.active_slot = slot_idx;
+            self.align_annexb();
+        }
+    }
+
+    /// An Annex B packet is exactly one framed NAL. Keep the two views
+    /// paired so changing layers preserves the selected bytes within an AU.
+    fn align_annexb(&mut self) {
+        if let [packets, nalus] = self.slots.as_mut_slice()
+            && packets.siblings.len() == nalus.siblings.len()
+            && packets
+                .active_node()
+                .is_some_and(|n| n.target == InspectTarget::AnnexB)
+        {
+            if self.active_slot == 0 {
+                nalus.active_idx = packets.active_idx;
+            } else {
+                packets.active_idx = nalus.active_idx;
+            }
         }
     }
 
@@ -285,6 +303,7 @@ impl AnalysisSession {
                         break;
                     }
                 }
+                stack.align_annexb();
                 stack
             }
             EntityAnchor::Packet(pkt_id) => {
@@ -301,6 +320,7 @@ impl AnalysisSession {
                         {
                             slot.active_idx = sib_idx;
                             stack.active_slot = slot_idx;
+                            stack.align_annexb();
                             return stack;
                         }
                     }
@@ -518,9 +538,38 @@ impl AnalysisSession {
 
         let outer = frame.byte_range.clone();
         let mut slots = Vec::new();
+        let grouped_avc = self.format == InputFormat::AnnexBH264 && frame.packet_ids.len() > 1;
 
         // Slot 0: outer Container Frame or 1:N Transport Packets
         match self.format {
+            InputFormat::AnnexBH264 if grouped_avc => {
+                // The Annex B reader consumes one start code and one NAL.
+                // Passing the whole AU would make all later NALs slice data.
+                let siblings = self
+                    .packets_of(frame_id)
+                    .into_iter()
+                    .map(|p| {
+                        let mut node = make_packet_node(p, outer.clone());
+                        node.role = LayerRole::Frame;
+                        node
+                    })
+                    .collect();
+                // Start on the slice or parameter set, not a leading AUD/SEI.
+                let active_idx = frame
+                    .sub_units
+                    .iter()
+                    .position(|id| {
+                        self.sub_unit(*id).is_some_and(|unit| {
+                            !matches!(unit.kind, SubUnitKind::H264Nalu { nal_type: 6 | 9 })
+                        })
+                    })
+                    .unwrap_or(0);
+                slots.push(LineageSlot {
+                    role: LayerRole::Frame,
+                    active_idx,
+                    siblings,
+                });
+            }
             InputFormat::Flv if self.origin != crate::SessionOrigin::LiveTransport => {
                 slots.push(LineageSlot {
                     role: LayerRole::Frame,
@@ -637,12 +686,14 @@ impl AnalysisSession {
         } else if !inner_subs.is_empty() {
             let role = match frame.kind {
                 FrameKind::Config => LayerRole::CodecConfig,
+                FrameKind::Script if self.format == InputFormat::AnnexBH264 => LayerRole::CodecUnit,
                 FrameKind::Signaling | FrameKind::Script => LayerRole::Signaling,
                 _ => LayerRole::CodecUnit,
             };
             let siblings = inner_subs
                 .into_iter()
-                .map(|sub| LineageNode {
+                .enumerate()
+                .map(|(i, sub)| LineageNode {
                     label: sub.label.clone(),
                     badge: sub_unit_badge(&sub.kind).to_owned(),
                     role,
@@ -654,13 +705,17 @@ impl AnalysisSession {
                     target: sub.inspect_target,
                     payload_kind: PayloadKind::for_target(sub.inspect_target),
                     frame_id: Some(frame_id),
-                    packet_id: None,
+                    packet_id: if grouped_avc {
+                        frame.packet_ids.get(i).copied()
+                    } else {
+                        None
+                    },
                     sub_unit_id: Some(sub.id),
                 })
                 .collect();
             slots.push(LineageSlot {
                 role,
-                active_idx: 0,
+                active_idx: if grouped_avc { slots[0].active_idx } else { 0 },
                 siblings,
             });
         }

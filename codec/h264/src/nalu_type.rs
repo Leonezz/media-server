@@ -67,6 +67,22 @@ impl TryFrom<u8> for NALUType {
 }
 
 impl NALUType {
+    /// VCL also includes partitions and extensions that the primary slice
+    /// parser may reject. They must not be silently treated as metadata.
+    pub const fn is_vcl(self) -> bool {
+        matches!(
+            self,
+            Self::NonIDRSlice
+                | Self::IDRSlice
+                | Self::DataPartitionASlice
+                | Self::DataPartitionBSlice
+                | Self::DataPartitionCSlice
+                | Self::SliceWithoutPartitioning
+                | Self::SliceExtension
+                | Self::SliceExtensionForDepthViewOr3DAVCTextureView
+        )
+    }
+
     /// Extract the type without requiring the rest of the NAL to be valid.
     pub const fn from_header_byte(value: u8) -> Self {
         match value & H264_NALU_TYPE_U8_MASK {

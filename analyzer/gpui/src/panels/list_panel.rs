@@ -2,8 +2,8 @@ use analyzer_app::{
     AppCommand, ListViewTab, ScrollTarget, SessionState, TransportView, WorkspaceMode,
 };
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, MediaFrame, PacketId, SessionOrigin, SignalingId,
-    SubUnit, SubUnitId, SubUnitKind, TransportId,
+    AnalysisSession, EntityAnchor, FrameId, InputFormat, MediaFrame, PacketId, SessionOrigin,
+    SignalingId, SubUnit, SubUnitId, SubUnitKind, TransportId,
 };
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -418,6 +418,21 @@ impl<'a> FrameChildren<'a> {
     }
 }
 
+fn packet_unit_ids(format: InputFormat, frame: &MediaFrame, packet: PacketId) -> &[SubUnitId] {
+    if format != InputFormat::AnnexBH264 || frame.packet_ids.len() <= 1 {
+        return &frame.sub_units;
+    }
+    // Annex B appends one packet and one NAL in lockstep within an AU.
+    // A bare start code can make the global packet and NAL IDs differ.
+    frame
+        .packet_ids
+        .binary_search(&packet)
+        .ok()
+        .and_then(|index| frame.sub_units.get(index))
+        .map(std::slice::from_ref)
+        .unwrap_or_default()
+}
+
 fn signaling_lines(raw: Option<&str>) -> impl Iterator<Item = &str> {
     raw.unwrap_or_default()
         .lines()
@@ -464,30 +479,30 @@ fn build_children(
             let Some(pkt) = tab.session.packet(id) else {
                 return rows;
             };
-            let frame_ids: Vec<FrameId> = pkt.all_frame_ids().collect();
-            let mut sub_units = Vec::new();
-            for &fid in &frame_ids {
-                for su in tab.session.sub_units_of(fid) {
-                    sub_units.push(su);
-                }
-            }
-            let total_children = frame_ids.len() + sub_units.len();
+            let frames: Vec<_> = pkt
+                .all_frame_ids()
+                .filter_map(|fid| tab.session.frame(fid))
+                .collect();
+            let sub_units: Vec<_> = frames
+                .iter()
+                .flat_map(|frame| packet_unit_ids(tab.session.format, frame, id))
+                .filter_map(|&unit| tab.session.sub_unit(unit))
+                .collect();
+            let total_children = frames.len() + sub_units.len();
             let mut emitted = 0usize;
-            for fid in frame_ids {
-                if let Some(frame) = tab.session.frame(fid) {
-                    emitted += 1;
-                    rows.push(ListDisplayRow::FrameChild {
-                        frame_id: fid,
-                        label: format!(
-                            "#{} {} {}",
-                            frame.index,
-                            frame.kind.short_badge(),
-                            frame.codec.short_name()
-                        ),
-                        byte_len: tab.session.frame_byte_len(frame.id),
-                        is_last: emitted == total_children,
-                    });
-                }
+            for frame in frames {
+                emitted += 1;
+                rows.push(ListDisplayRow::FrameChild {
+                    frame_id: frame.id,
+                    label: format!(
+                        "#{} {} {}",
+                        frame.index,
+                        frame.kind.short_badge(),
+                        frame.codec.short_name()
+                    ),
+                    byte_len: tab.session.frame_byte_len(frame.id),
+                    is_last: emitted == total_children,
+                });
             }
             for su in sub_units {
                 emitted += 1;
@@ -1249,7 +1264,7 @@ impl ListPanel {
         let child_cnt: usize = pkt
             .all_frame_ids()
             .filter_map(|fid| tab.session.frame(fid))
-            .map(|frame| 1 + frame.sub_units.len())
+            .map(|frame| 1 + packet_unit_ids(tab.session.format, frame, pkt_id).len())
             .sum();
         let pkt_index = pkt.index;
         let proto = pkt.protocol.clone();
@@ -1659,6 +1674,32 @@ mod tests {
                 },
             ]
         ));
+    }
+
+    #[test]
+    fn annex_b_packet_disclosure_only_shows_its_own_nal() {
+        // A bare start code followed by an AUD and IDR in one access unit.
+        let session = AnalysisSession::from_bytes(
+            "paired.h264",
+            vec![0, 0, 1, 0, 0, 1, 9, 0x10, 0, 0, 1, 0x65, 0x88, 0x84, 0x21].into(),
+            Some(std::path::Path::new("paired.h264")),
+        )
+        .unwrap();
+        let (tab, _) = SessionState::new(SessionId(1), "paired".into(), None, false, session);
+        let style = VisualStyleResolver::default();
+        let frame = &tab.session.frames[0];
+        assert_eq!(frame.packet_ids, [PacketId(1), PacketId(2)]);
+        for (packet, unit) in [(PacketId(1), SubUnitId(0)), (PacketId(2), SubUnitId(1))] {
+            let rows = build_children(&tab, EntityAnchor::Packet(packet), &style);
+            assert_eq!(
+                rows.len(),
+                1 + packet_unit_ids(tab.session.format, frame, packet).len()
+            );
+            assert!(matches!(rows.as_slice(), [
+                ListDisplayRow::FrameChild { frame_id: FrameId(0), is_last: false, .. },
+                ListDisplayRow::SubUnitChild { sub_unit_id, is_last: true, .. },
+            ] if *sub_unit_id == unit));
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
-    SubUnitId, TrackId, TransportId,
+    AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InputFormat,
+    InspectTarget, LineageStack, SubUnitId, TrackId, TransportId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -452,6 +452,40 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
     }
 }
 
+/// Resolve the current slice each time the user steps between sibling NALs.
+/// The paired codec slot follows Annex B packet selection as well.
+pub fn project_video_references(
+    session: &AnalysisSession,
+    frame_id: FrameId,
+    stack: &LineageStack,
+) -> Option<String> {
+    if let Some(reason) = session.reference_error(frame_id) {
+        return Some(format!("References unavailable · {reason}"));
+    }
+    let picture = session.picture_references(frame_id)?;
+    let selected = stack
+        .slots
+        .iter()
+        .filter_map(|s| s.active_node())
+        .find_map(|n| n.sub_unit_id);
+    let index = picture
+        .slices
+        .iter()
+        .position(|s| Some(s.sub_unit_id) == selected);
+    // A selected SEI or delimiter has no slice list of its own.
+    let Some(index) = index.or_else(|| {
+        (stack.active_slot == 0 && session.format != InputFormat::AnnexBH264).then_some(0)
+    }) else {
+        return Some(picture.to_string());
+    };
+    let slice = picture.slices.get(index)?;
+    Some(format!(
+        "{picture} · Slice {}/{} · {slice}",
+        index + 1,
+        picture.slices.len()
+    ))
+}
+
 fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDataKind {
     let Some(frame) = session.frame(frame_id) else {
         return StageDataKind::Empty {
@@ -559,10 +593,13 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
         }
         FrameKind::Script | FrameKind::Signaling => {
             let script = frame.kind == FrameKind::Script;
+            let codec_meta = script && session.format == InputFormat::AnnexBH264;
             let protocol = frame.codec.short_name().to_owned();
             let headline = frame.summary.clone();
             let sections = vec![SummarySection {
-                title: if script {
+                title: if codec_meta {
+                    "Non-VCL NAL units"
+                } else if script {
                     "Script Metadata"
                 } else {
                     "Control Frame"
@@ -590,7 +627,11 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             }];
             if script {
                 StageDataKind::Metadata {
-                    label: "Container Meta",
+                    label: if codec_meta {
+                        "Codec Meta"
+                    } else {
+                        "Container Meta"
+                    },
                     protocol,
                     headline,
                     sections,

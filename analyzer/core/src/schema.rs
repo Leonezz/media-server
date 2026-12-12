@@ -170,6 +170,34 @@ impl FieldRegistry {
                 },
                 BuiltinFieldEntry {
                     descriptor: FieldDescriptor {
+                        key: "frame.poc",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Int,
+                        description: "H.264 picture order count within the coded sequence",
+                        example: "frame.poc == 2",
+                        enum_values: &[],
+                    },
+                    eval: |frame, session| {
+                        Some(FieldValue::Int(session.picture_references(frame.id)?.poc))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
+                        key: "frame.reference",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Bool,
+                        description: "H.264 picture marked for reference",
+                        example: "frame.reference == true",
+                        enum_values: &["true", "false"],
+                    },
+                    eval: |frame, session| {
+                        Some(FieldValue::Bool(
+                            session.picture_references(frame.id)?.is_reference,
+                        ))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
                         key: "frame.keyframe",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Bool,
