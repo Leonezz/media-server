@@ -2,9 +2,9 @@ use analyzer_app::AppCommand;
 use analyzer_core::{EntityAnchor, StageDataKind, VideoMetaSummary};
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    PinchEvent, ScrollDelta, Styled, StyledImage, Window, assets::IconName, canvas, div, img,
-    prelude::FluentBuilder, px, rgb,
+    AnyElement, App, Bounds, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    PinchEvent, ScrollDelta, Styled, Window, assets::IconName, canvas, div, point,
+    prelude::FluentBuilder, px, rgb, size,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
@@ -52,9 +52,10 @@ fn channel_btn(
     current: ChannelView,
 ) -> Button {
     let services = services.clone();
-    Button::new(("chan-btn", target as u8 as usize))
+    let is_sel = target == current;
+    let btn = Button::new(("chan-btn", target as u8 as usize))
         .label(label)
-        .selected(target == current)
+        .selected(is_sel)
         .on_click(move |_ev, window, cx| {
             services.viewport.update(cx, |state, cx| {
                 state.channel_view = target;
@@ -63,7 +64,8 @@ fn channel_btn(
             services.engine.update(cx, |store, cx| {
                 store.refresh_channel_view(target, Some(window), cx);
             });
-        })
+        });
+    if is_sel { btn.primary() } else { btn.outline() }
 }
 
 fn zoom_btn(
@@ -204,7 +206,6 @@ fn render_video_stage(
         .header_left(
             ButtonGroup::new("video-channel-group")
                 .xsmall()
-                .outline()
                 .child(channel_btn(
                     services,
                     "RGB",
@@ -376,7 +377,8 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let cached_image = store.active_render_image();
 
     let vp = services.viewport.read(cx);
-    let bounds_cell = vp.viewport_bounds.clone();
+    let bounds_cell_prepaint = vp.viewport_bounds.clone();
+    let bounds_cell_paint = vp.viewport_bounds.clone();
     let crosshair = dims.and_then(|d| vp.probe_normalized_viewport_pos(d));
     let locked = vp.probe_locked;
     let zoom = vp.canvas_zoom;
@@ -452,28 +454,48 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                 });
             }
         })
-        .when_some(cached_image, |el, render_img| {
-            let scaled_el = if zoom > 1.01 && vw > 1.0 && vh > 1.0 {
-                img(render_img)
-                    .w(px(vw * zoom))
-                    .h(px(vh * zoom))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element()
-            } else {
-                img(render_img)
-                    .w_full()
-                    .h_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element()
-            };
-            el.child(scaled_el)
-        })
         .child(
             canvas(
                 move |bounds, _, _| {
-                    bounds_cell.set(bounds);
+                    bounds_cell_prepaint.set(bounds);
                 },
-                |_, _, _, _| {},
+                move |bounds, _, window, _cx| {
+                    bounds_cell_paint.set(bounds);
+                    let Some(render_img) = cached_image.clone() else {
+                        return;
+                    };
+                    let vw_px: f32 = bounds.size.width.into();
+                    let vh_px: f32 = bounds.size.height.into();
+                    if vw_px <= 1.0 || vh_px <= 1.0 {
+                        return;
+                    }
+                    let (fw, fh) = dims
+                        .map(|(w, h)| (w.max(1) as f32, h.max(1) as f32))
+                        .unwrap_or_else(|| {
+                            let s = render_img.size(0);
+                            ((s.width.0).max(1) as f32, (s.height.0).max(1) as f32)
+                        });
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+                    let base_scale = (vw_px / fw).min(vh_px / fh);
+                    let disp_w = fw * base_scale * zoom;
+                    let disp_h = fh * base_scale * zoom;
+                    let img_bounds = Bounds::new(
+                        point(
+                            px(ox + (vw_px - disp_w) * 0.5),
+                            px(oy + (vh_px - disp_h) * 0.5),
+                        ),
+                        size(px(disp_w), px(disp_h)),
+                    );
+                    let _ = window.paint_image(
+                        bounds,
+                        img_bounds,
+                        Corners::all(px(4.0)),
+                        render_img,
+                        0,
+                        false,
+                    );
+                },
             )
             .absolute()
             .size_full(),

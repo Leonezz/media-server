@@ -321,6 +321,7 @@ impl ListPanel {
             .flex()
             .items_center()
             .gap_2()
+            .child(div().w(px(34.)).flex_none())
             .child(
                 div()
                     .w(px(38.))
@@ -329,8 +330,7 @@ impl ListPanel {
                     .text_color(colors::text_muted())
                     .child("#HDR"),
             )
-            .child(StatusBadge::new("HDR").config().fixed_w(px(40.)))
-            .child(div().w(px(34.)).flex_none())
+            .child(StatusBadge::new("HDR").config().fixed_w(px(78.)))
             .child(
                 div()
                     .text_color(colors::text_primary())
@@ -428,59 +428,60 @@ impl ListPanel {
         let svc_export = self.services.clone();
         let svc_clr = self.services.clone();
 
-        let left = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(38.))
-                    .flex_none()
-                    .font_family(mono_font.clone())
-                    .text_color(colors::text_muted())
-                    .child(format!("#{frame_idx:03}")),
-            )
-            .child(div().flex_none().child(badge))
-            .child(
-                div()
-                    .w(px(48.))
-                    .flex_none()
-                    .font_family(mono_font.clone())
-                    .text_color(colors::text_primary())
-                    .child(codec_name),
-            )
-            .child(div().w(px(34.)).flex_none().flex().items_center().when(
-                total_drill > 0,
-                |el| {
-                    el.child(
-                        div()
-                            .id(("expand-su", row_idx))
-                            .w_full()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(colors::bg_elevated())
-                            .font_family(mono_font.clone())
-                            .text_center()
-                            .text_color(colors::text_secondary())
-                            .cursor_pointer()
-                            .on_click(move |_ev, window, cx| {
-                                cx.stop_propagation();
-                                svc_exp.dispatch(
-                                    AppCommand::ToggleExpandedFrame(frame_id),
-                                    Some(window),
-                                    cx,
-                                );
-                            })
-                            .child(if is_expanded {
-                                format!("▼{total_drill}")
-                            } else {
-                                format!("▶{total_drill}")
-                            }),
-                    )
-                },
-            ));
+        let left =
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(34.)).flex_none().flex().items_center().when(
+                    total_drill > 0,
+                    |el| {
+                        el.child(
+                            div()
+                                .id(("expand-su", row_idx))
+                                .w_full()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(colors::bg_elevated())
+                                .font_family(mono_font.clone())
+                                .text_center()
+                                .text_color(colors::text_secondary())
+                                .cursor_pointer()
+                                .on_click(move |_ev, window, cx| {
+                                    cx.stop_propagation();
+                                    svc_exp.dispatch(
+                                        AppCommand::ToggleExpandedFrame(frame_id),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })
+                                .child(if is_expanded {
+                                    format!("▼{total_drill}")
+                                } else {
+                                    format!("▶{total_drill}")
+                                }),
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .w(px(38.))
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_color(colors::text_muted())
+                        .child(format!("#{frame_idx:03}")),
+                )
+                .child(div().flex_none().child(badge))
+                .child(
+                    div()
+                        .w(px(48.))
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_color(colors::text_primary())
+                        .child(codec_name),
+                );
 
         let right = div()
             .flex_none()
@@ -561,16 +562,34 @@ impl ListPanel {
     ) -> gpui::AnyElement {
         let active =
             self.services.engine.read(cx).active_tab().selected_sub_unit == Some(sub_unit_id);
+        let mono_font = cx.theme().mono_font_family.clone();
         let branch = if is_last { "└─" } else { "├─" };
         let svc = self.services.clone();
 
         let left = div()
-            .pl_3()
+            .pl(px(38.))
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_1()
-            .child(div().text_color(colors::text_muted()).child(branch))
-            .child(StatusBadge::custom("UNIT", colors::bg_elevated(), accent))
+            .child(
+                div()
+                    .h(px(18.))
+                    .pl(px(6.))
+                    .border_l_2()
+                    .border_color(if active {
+                        colors::accent_blue()
+                    } else {
+                        colors::border_bright()
+                    })
+                    .flex()
+                    .items_center()
+                    .font_family(mono_font.clone())
+                    .text_color(colors::text_muted())
+                    .child(branch),
+            )
+            .child(StatusBadge::custom("UNIT", colors::bg_elevated(), accent).fixed_w(px(42.)))
             .child(
                 div()
                     .text_color(if active {
@@ -578,9 +597,14 @@ impl ListPanel {
                     } else {
                         accent
                     })
+                    .truncate()
                     .child(label.to_owned()),
             );
         let right = div()
+            .w(px(58.))
+            .flex_none()
+            .font_family(mono_font)
+            .text_right()
             .text_color(colors::text_muted())
             .child(format!("{byte_len}B"));
 
@@ -615,16 +639,34 @@ impl ListPanel {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let active = self.services.engine.read(cx).active_tab().selected_packet == Some(packet_id);
+        let mono_font = cx.theme().mono_font_family.clone();
         let branch = if is_last { "└─" } else { "├─" };
         let svc = self.services.clone();
 
         let left = div()
-            .pl_3()
+            .pl(px(38.))
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_1()
-            .child(div().text_color(colors::text_muted()).child(branch))
-            .child(StatusBadge::new("PKT").config())
+            .child(
+                div()
+                    .h(px(18.))
+                    .pl(px(6.))
+                    .border_l_2()
+                    .border_color(if active {
+                        colors::accent_blue()
+                    } else {
+                        colors::border_bright()
+                    })
+                    .flex()
+                    .items_center()
+                    .font_family(mono_font.clone())
+                    .text_color(colors::text_muted())
+                    .child(branch),
+            )
+            .child(StatusBadge::new("PKT").config().fixed_w(px(42.)))
             .child(
                 div()
                     .text_color(if active {
@@ -632,9 +674,14 @@ impl ListPanel {
                     } else {
                         colors::config_cyan()
                     })
+                    .truncate()
                     .child(label.to_owned()),
             );
         let right = div()
+            .w(px(58.))
+            .flex_none()
+            .font_family(mono_font)
+            .text_right()
             .text_color(colors::text_muted())
             .child(format!("{byte_len}B"));
 
@@ -675,7 +722,7 @@ impl ListPanel {
         let svc = self.services.clone();
 
         let left = div()
-            .pl_3()
+            .pl(px(38.))
             .flex_1()
             .min_w_0()
             .flex()
@@ -683,11 +730,21 @@ impl ListPanel {
             .gap_1()
             .child(
                 div()
+                    .h(px(18.))
+                    .pl(px(6.))
+                    .border_l_2()
+                    .border_color(if active {
+                        colors::accent_blue()
+                    } else {
+                        colors::border_bright()
+                    })
+                    .flex()
+                    .items_center()
                     .font_family(mono_font.clone())
                     .text_color(colors::text_muted())
                     .child(branch),
             )
-            .child(StatusBadge::new("FRM").accent().fixed_w(px(40.)))
+            .child(StatusBadge::new("FRM").accent().fixed_w(px(42.)))
             .child(
                 div()
                     .text_color(if active {
@@ -738,7 +795,7 @@ impl ListPanel {
         let mono_font = cx.theme().mono_font_family.clone();
         let branch = if is_last { "└─" } else { "├─" };
         let left = div()
-            .pl_3()
+            .pl(px(38.))
             .flex_1()
             .min_w_0()
             .flex()
@@ -746,11 +803,17 @@ impl ListPanel {
             .gap_1()
             .child(
                 div()
+                    .h(px(18.))
+                    .pl(px(6.))
+                    .border_l_2()
+                    .border_color(colors::border_bright())
+                    .flex()
+                    .items_center()
                     .font_family(mono_font.clone())
                     .text_color(colors::text_muted())
                     .child(branch),
             )
-            .child(StatusBadge::new(label.to_owned()).muted().fixed_w(px(40.)))
+            .child(StatusBadge::new(label.to_owned()).muted().fixed_w(px(42.)))
             .child(
                 div()
                     .font_family(mono_font)
@@ -803,19 +866,6 @@ impl ListPanel {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .w(px(38.))
-                        .flex_none()
-                        .font_family(mono_font.clone())
-                        .text_color(colors::text_muted())
-                        .child(format!("#{pkt_index:03}")),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .child(StatusBadge::new(proto).config().fixed_w(px(48.))),
-                )
                 .child(div().w(px(34.)).flex_none().flex().items_center().when(
                     child_cnt > 0,
                     |el| {
@@ -846,6 +896,19 @@ impl ListPanel {
                         )
                     },
                 ))
+                .child(
+                    div()
+                        .w(px(38.))
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_color(colors::text_muted())
+                        .child(format!("#{pkt_index:03}")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .child(StatusBadge::new(proto).config().fixed_w(px(78.))),
+                )
                 .child(
                     div()
                         .text_color(colors::text_primary())
@@ -915,20 +978,6 @@ impl ListPanel {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .flex_none()
-                        .child(StatusBadge::new(direction).muted().fixed_w(px(48.))),
-                )
-                .child(
-                    div()
-                        .w(px(48.))
-                        .flex_none()
-                        .font_family(mono_font.clone())
-                        .text_color(colors::config_cyan())
-                        .truncate()
-                        .child(protocol),
-                )
                 .child(div().w(px(34.)).flex_none().flex().items_center().when(
                     child_cnt > 0,
                     |el| {
@@ -959,6 +1008,20 @@ impl ListPanel {
                         )
                     },
                 ))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(StatusBadge::new(direction).muted().fixed_w(px(64.))),
+                )
+                .child(
+                    div()
+                        .w(px(58.))
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_color(colors::config_cyan())
+                        .truncate()
+                        .child(protocol),
+                )
                 .child(
                     div()
                         .text_color(colors::text_primary())

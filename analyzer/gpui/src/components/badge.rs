@@ -106,7 +106,12 @@ impl RenderOnce for StatusBadge {
             .text_xs()
             .text_color(self.fg)
             .when_some(self.fixed_w, |el, width| {
-                el.w(width).flex().items_center().justify_center()
+                el.w(width)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .justify_center()
             })
             .when(self.outlined, |el| {
                 el.px_2()

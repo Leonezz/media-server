@@ -3,12 +3,11 @@ use analyzer_core::{EntityAnchor, StageDataKind, SummaryRow, SummarySection};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, assets::IconName, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
-    theme::ActiveTheme as _,
 };
 
 use crate::{
@@ -39,7 +38,7 @@ impl StagePresenter for AudioStagePresenter {
             frame_id,
             params,
             av_offset_ms,
-            envelope_window,
+            envelope_window: _,
         } = ctx.stage
         else {
             return div().into_any_element();
@@ -91,6 +90,10 @@ impl StagePresenter for AudioStagePresenter {
                         value: format!("{} / {} ms", params.dts_ms, params.pts_ms),
                     },
                     SummaryRow {
+                        key: "A/V Offset".to_owned(),
+                        value: av_txt.clone(),
+                    },
+                    SummaryRow {
                         key: "Approx Bitrate".to_owned(),
                         value: params
                             .approx_kbps
@@ -128,125 +131,7 @@ impl StagePresenter for AudioStagePresenter {
             body = body.child(diag);
         }
 
-        let mono_font = cx.theme().mono_font_family.clone();
-
-        body = body
-            .child(
-                div()
-                    .w_full()
-                    .p_3()
-                    .rounded_md()
-                    .bg(colors::bg_panel())
-                    .border_1()
-                    .border_color(colors::border())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::text_secondary())
-                                    .child("Neighboring Audio Frames (click card to step)"),
-                            )
-                            .child(div().text_color(colors::audio_emerald()).child(av_txt)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .py_1()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(envelope_window.bars.iter().enumerate().map(|(i, bar)| {
-                                let is_cur = i == envelope_window.current_pos;
-                                let bar_h = px(if bar.is_dtx {
-                                    3.0
-                                } else {
-                                    6.0 + bar.energy * 32.0
-                                });
-                                let fid = bar.frame_id;
-                                let svc = ctx.services.clone();
-                                div()
-                                    .id(("aud-env-bar", i))
-                                    .w(px(64.))
-                                    .p_1()
-                                    .rounded_sm()
-                                    .bg(if is_cur {
-                                        colors::accent_blue_dim()
-                                    } else {
-                                        colors::bg_canvas()
-                                    })
-                                    .border_1()
-                                    .border_color(if is_cur {
-                                        colors::accent_blue()
-                                    } else {
-                                        colors::border()
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .cursor_pointer()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc.dispatch(
-                                            AppCommand::SelectAnchor(EntityAnchor::Frame(fid)),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    })
-                                    .child(
-                                        div()
-                                            .font_family(mono_font.clone())
-                                            .text_size(px(10.))
-                                            .text_color(if is_cur {
-                                                colors::text_primary()
-                                            } else {
-                                                colors::text_muted()
-                                            })
-                                            .child(format!("#{}", fid.0)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(18.))
-                                            .h(px(40.))
-                                            .rounded_sm()
-                                            .bg(colors::bg_surface())
-                                            .flex()
-                                            .items_end()
-                                            .justify_center()
-                                            .pb(px(2.))
-                                            .child(div().w(px(10.)).h(bar_h).rounded_sm().bg(
-                                                if bar.is_dtx {
-                                                    colors::text_muted()
-                                                } else if is_cur {
-                                                    colors::accent_blue()
-                                                } else {
-                                                    colors::audio_emerald()
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono_font.clone())
-                                            .text_size(px(9.5))
-                                            .text_color(colors::text_secondary())
-                                            .child(if bar.is_dtx {
-                                                "DTX".to_owned()
-                                            } else {
-                                                format!("{}ms", bar.dts_ms)
-                                            }),
-                                    )
-                            })),
-                    ),
-            )
-            .child(render_summary_section(&spec_section, cx));
+        body = body.child(render_summary_section(&spec_section, cx));
 
         if let Some(highlights) = render_syntax_highlights(ctx.services, cx) {
             body = body.child(highlights);
@@ -263,6 +148,12 @@ impl StagePresenter for AudioStagePresenter {
             .when(params.is_dtx, |s| {
                 s.header_right(StatusBadge::new("DTX / SILENCE").muted())
             })
+            .header_right(
+                div()
+                    .text_xs()
+                    .text_color(colors::audio_emerald())
+                    .child(av_txt),
+            )
             .header_right(
                 div()
                     .text_xs()

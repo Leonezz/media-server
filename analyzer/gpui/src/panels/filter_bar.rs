@@ -452,11 +452,11 @@ impl Render for FilterBar {
                             .child(
                                 ButtonGroup::new("filter-mode-group")
                                     .xsmall()
-                                    .outline()
-                                    .child(
-                                        Button::new("fm-filter")
+                                    .child({
+                                        let is_sel = filter_mode == FilterMode::Filter;
+                                        let btn = Button::new("fm-filter")
                                             .label("Filter")
-                                            .selected(filter_mode == FilterMode::Filter)
+                                            .selected(is_sel)
                                             .tooltip_with_action(
                                                 "Hide non-matching rows",
                                                 &ToggleFilterMode,
@@ -470,12 +470,14 @@ impl Render for FilterBar {
                                                         cx,
                                                     );
                                                 }
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("fm-highlight")
+                                            });
+                                        if is_sel { btn.primary() } else { btn.outline() }
+                                    })
+                                    .child({
+                                        let is_sel = filter_mode == FilterMode::Highlight;
+                                        let btn = Button::new("fm-highlight")
                                             .label("Highlight")
-                                            .selected(filter_mode == FilterMode::Highlight)
+                                            .selected(is_sel)
                                             .tooltip_with_action(
                                                 "Dim non-matching rows",
                                                 &ToggleFilterMode,
@@ -489,8 +491,9 @@ impl Render for FilterBar {
                                                         cx,
                                                     );
                                                 }
-                                            }),
-                                    ),
+                                            });
+                                        if is_sel { btn.primary() } else { btn.outline() }
+                                    }),
                             )
                             .child(
                                 div()

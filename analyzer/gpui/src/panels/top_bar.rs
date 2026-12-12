@@ -2,15 +2,15 @@ use analyzer_app::{AppCommand, WorkspaceMode};
 use analyzer_core::InputFormat;
 use analyzer_live::LiveStatus;
 use gpui::{
-    Anchor, Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription,
-    Window, assets::IconName, div, prelude::FluentBuilder, px,
+    Anchor, Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     separator::Separator,
-    tab::{Tab, TabBar},
 };
 
 use crate::{
@@ -104,42 +104,66 @@ impl Render for TopBar {
             .into_iter()
             .enumerate()
             .map(|(idx, (title, fmt_badge, err_count))| {
+                let is_active = idx == active_idx;
                 let svc_sel = self.services.clone();
                 let svc_close = self.services.clone();
-                Tab::new()
-                    .prefix(StatusBadge::new(fmt_badge).config())
-                    .label(title)
-                    .when(err_count > 0 || can_close, |tab| {
-                        tab.suffix(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .when(err_count > 0, |el| {
-                                    el.child(StatusBadge::new(format!("{err_count} err")).danger())
-                                })
-                                .when(can_close, |el| {
-                                    el.child(
-                                        Button::new(("close-tab", idx))
-                                            .icon(IconName::X)
-                                            .xsmall()
-                                            .ghost()
-                                            .compact()
-                                            .tooltip("Close tab")
-                                            .on_click(move |_ev, window, cx| {
-                                                cx.stop_propagation();
-                                                svc_close.dispatch(
-                                                    AppCommand::CloseTab(idx),
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    )
-                                }),
-                        )
+                div()
+                    .id(("session-tab", idx))
+                    .h(px(26.))
+                    .px_2()
+                    .rounded_md()
+                    .bg(if is_active {
+                        crate::theme::c(0x1e3a5f)
+                    } else {
+                        colors::bg_surface()
                     })
+                    .border_1()
+                    .border_color(if is_active {
+                        colors::accent_blue()
+                    } else {
+                        colors::border()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .cursor_pointer()
                     .on_click(move |_ev, window, cx| {
                         svc_sel.dispatch(AppCommand::SwitchTab(idx), Some(window), cx);
+                    })
+                    .child(StatusBadge::new(fmt_badge).config())
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .font_weight(if is_active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                colors::text_primary()
+                            } else {
+                                colors::text_secondary()
+                            })
+                            .truncate()
+                            .child(title),
+                    )
+                    .when(err_count > 0, |el| {
+                        el.child(StatusBadge::new(format!("{err_count} err")).danger())
+                    })
+                    .when(can_close, |el| {
+                        el.child(
+                            Button::new(("close-tab", idx))
+                                .icon(IconName::X)
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .tooltip("Close tab")
+                                .on_click(move |_ev, window, cx| {
+                                    cx.stop_propagation();
+                                    svc_close.dispatch(AppCommand::CloseTab(idx), Some(window), cx);
+                                }),
+                        )
                     })
             });
 
@@ -208,13 +232,7 @@ impl Render for TopBar {
                                     }),
                             ),
                     )
-                    .child(
-                        TabBar::new("session-tabs")
-                            .pill()
-                            .xsmall()
-                            .selected_index(active_idx)
-                            .children(tabs),
-                    )
+                    .child(div().flex().items_center().gap_1().children(tabs))
                     .child(
                         Button::new("open-file-btn")
                             .icon(IconName::FolderOpen)
@@ -367,9 +385,8 @@ impl Render for TopBar {
                     .child(
                         ButtonGroup::new("mode-group")
                             .xsmall()
-                            .outline()
-                            .child(
-                                Button::new("mode-workbench")
+                            .child({
+                                let btn = Button::new("mode-workbench")
                                     .label("Workbench")
                                     .selected(mode == WorkspaceMode::Workbench)
                                     .tooltip_with_action(
@@ -381,10 +398,15 @@ impl Render for TopBar {
                                         if mode != WorkspaceMode::Workbench {
                                             cx.emit(TopBarEvent::ToggleMode);
                                         }
-                                    })),
-                            )
-                            .child(
-                                Button::new("mode-review")
+                                    }));
+                                if mode == WorkspaceMode::Workbench {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                }
+                            })
+                            .child({
+                                let btn = Button::new("mode-review")
                                     .label("Review")
                                     .selected(mode == WorkspaceMode::Review)
                                     .tooltip_with_action(
@@ -396,8 +418,13 @@ impl Render for TopBar {
                                         if mode != WorkspaceMode::Review {
                                             cx.emit(TopBarEvent::ToggleMode);
                                         }
-                                    })),
-                            ),
+                                    }));
+                                if mode == WorkspaceMode::Review {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                }
+                            }),
                     ),
             )
     }

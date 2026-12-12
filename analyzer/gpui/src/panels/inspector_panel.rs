@@ -14,7 +14,7 @@ use gpui::{
 use gpui_kit::component::{
     Icon, Selectable as _, Sizable as _,
     breadcrumb::{Breadcrumb, BreadcrumbItem},
-    button::{Button, ButtonGroup},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
     menu::{ContextMenuExt as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
@@ -912,9 +912,8 @@ impl InspectorPanel {
                                 el.child(
                                     ButtonGroup::new("inspector-data-mode")
                                         .xsmall()
-                                        .outline()
-                                        .child(
-                                            Button::new("mode-text-btn")
+                                        .child({
+                                            let btn = Button::new("mode-text-btn")
                                                 .label("Text")
                                                 .selected(show_text)
                                                 .on_click(move |_ev, window, cx| {
@@ -925,12 +924,18 @@ impl InspectorPanel {
                                                         Some(window),
                                                         cx,
                                                     );
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("mode-hex-btn")
+                                                });
+                                            if show_text {
+                                                btn.primary()
+                                            } else {
+                                                btn.outline()
+                                            }
+                                        })
+                                        .child({
+                                            let is_hex = data_mode == InspectorDataMode::ForceHex;
+                                            let btn = Button::new("mode-hex-btn")
                                                 .label("Hex")
-                                                .selected(data_mode == InspectorDataMode::ForceHex)
+                                                .selected(is_hex)
                                                 .on_click(move |_ev, window, cx| {
                                                     svc_hex.dispatch(
                                                         AppCommand::SetInspectorDataMode(
@@ -939,8 +944,9 @@ impl InspectorPanel {
                                                         Some(window),
                                                         cx,
                                                     );
-                                                }),
-                                        ),
+                                                });
+                                            if is_hex { btn.primary() } else { btn.outline() }
+                                        }),
                                 )
                             }),
                     ),

@@ -192,9 +192,8 @@ impl Render for TimelinePanel {
                             .child(
                                 ButtonGroup::new("tl-dim-group")
                                     .xsmall()
-                                    .outline()
-                                    .child(
-                                        Button::new("tl-dim-frames")
+                                    .child({
+                                        let btn = Button::new("tl-dim-frames")
                                             .label("Frames")
                                             .selected(dimension == TimelineDimension::Frames)
                                             .on_click(move |_ev, window, cx| {
@@ -205,10 +204,15 @@ impl Render for TimelinePanel {
                                                     Some(window),
                                                     cx,
                                                 );
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("tl-dim-pkts")
+                                            });
+                                        if dimension == TimelineDimension::Frames {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        }
+                                    })
+                                    .child({
+                                        let btn = Button::new("tl-dim-pkts")
                                             .label("Packets")
                                             .selected(dimension == TimelineDimension::Packets)
                                             .on_click(move |_ev, window, cx| {
@@ -219,8 +223,13 @@ impl Render for TimelinePanel {
                                                     Some(window),
                                                     cx,
                                                 );
-                                            }),
-                                    ),
+                                            });
+                                        if dimension == TimelineDimension::Packets {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        }
+                                    }),
                             )
                             .child(
                                 Popover::new("tl-view-popover")
@@ -276,11 +285,7 @@ impl Render for TimelinePanel {
                                                 "Bitrate",
                                                 TimelineCurveOverlay::BitrateKbps,
                                             ),
-                                            (
-                                                "tl-c-dpts",
-                                                "ΔPTS",
-                                                TimelineCurveOverlay::DeltaPtsMs,
-                                            ),
+                                            ("tl-c-dpts", "ΔPTS", TimelineCurveOverlay::DeltaPtsMs),
                                             ("tl-c-cts", "CTS", TimelineCurveOverlay::CtsMs),
                                         ];
 
@@ -296,26 +301,24 @@ impl Render for TimelinePanel {
                                                     .text_color(colors::text_muted())
                                                     .child("Track Visibility"),
                                             )
-                                            .child(
-                                                div().flex().flex_col().gap_1().children(
-                                                    cats.into_iter().map(
-                                                        |(id, lbl, cat, checked)| {
-                                                            let svc = svc_view_pop.clone();
-                                                            Checkbox::new(id)
-                                                                .xsmall()
-                                                                .label(lbl)
-                                                                .checked(checked)
-                                                                .on_click(move |_checked, w, cx| {
-                                                                    svc.dispatch(
-                                                                        AppCommand::ToggleTimelineCategory(cat),
-                                                                        Some(w),
-                                                                        cx,
-                                                                    );
-                                                                })
-                                                        },
-                                                    ),
-                                                ),
-                                            )
+                                            .child(div().flex().flex_col().gap_1().children(
+                                                cats.into_iter().map(|(id, lbl, cat, checked)| {
+                                                    let svc = svc_view_pop.clone();
+                                                    Checkbox::new(id)
+                                                        .xsmall()
+                                                        .label(lbl)
+                                                        .checked(checked)
+                                                        .on_click(move |_checked, w, cx| {
+                                                            svc.dispatch(
+                                                                AppCommand::ToggleTimelineCategory(
+                                                                    cat,
+                                                                ),
+                                                                Some(w),
+                                                                cx,
+                                                            );
+                                                        })
+                                                }),
+                                            ))
                                             .child(Separator::horizontal())
                                             .child(
                                                 div()
@@ -326,20 +329,27 @@ impl Render for TimelinePanel {
                                             .child(
                                                 ButtonGroup::new("tl-curve-group")
                                                     .xsmall()
-                                                    .outline()
                                                     .children(curves.into_iter().map(
                                                         |(id, lbl, variant)| {
                                                             let svc = svc_view_pop.clone();
-                                                            Button::new(id)
+                                                            let is_sel = cur_curve == variant;
+                                                            let btn = Button::new(id)
                                                                 .label(lbl)
-                                                                .selected(cur_curve == variant)
+                                                                .selected(is_sel)
                                                                 .on_click(move |_, w, cx| {
                                                                     svc.dispatch(
-                                                                        AppCommand::SetTimelineCurve(variant),
-                                                                        Some(w),
-                                                                        cx,
-                                                                    );
-                                                                })
+                                                                    AppCommand::SetTimelineCurve(
+                                                                        variant,
+                                                                    ),
+                                                                    Some(w),
+                                                                    cx,
+                                                                );
+                                                                });
+                                                            if is_sel {
+                                                                btn.primary()
+                                                            } else {
+                                                                btn.outline()
+                                                            }
                                                         },
                                                     )),
                                             )
