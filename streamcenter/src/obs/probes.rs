@@ -25,13 +25,11 @@ use super::{
 
 const OBS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Domain probe owned by `StreamCenter` for a published stream's lifecycle and subscriber topology.
+/// Domain probe owned by `StreamCenter` for a published stream's lifecycle.
 #[derive(Debug)]
 pub struct StreamCenterObs {
     stream_key: String,
     publish_protocol: PublishProtocol,
-    publisher_endpoint: EndpointInfo,
-    node: Arc<StreamNode>,
     guard: NodeGuard<StreamNode>,
 }
 
@@ -73,61 +71,14 @@ impl StreamCenterObs {
             session_id = ?endpoint.session_id,
         );
 
-        let source_obs = StreamSourceObs::new(
-            Arc::clone(&node),
-            stream_key.clone(),
-            protocol.clone(),
-            endpoint.clone(),
-        );
+        let source_obs =
+            StreamSourceObs::new(node, stream_key.clone(), protocol.clone(), endpoint.clone());
         let center_obs = Self {
             stream_key,
             publish_protocol: protocol.clone(),
-            publisher_endpoint: endpoint.clone(),
-            node,
             guard,
         };
         (center_obs, source_obs)
-    }
-
-    pub fn on_subscriber_joined(
-        &self,
-        uuid: Uuid,
-        protocol: &PlayProtocol,
-        endpoint: &EndpointInfo,
-        subs: &HashMap<Uuid, SubscribeHandler>,
-    ) {
-        self.node.topology.set(StreamTopologySnapshot::build(
-            &self.publish_protocol,
-            &self.publisher_endpoint,
-            subs,
-        ));
-        let sub_proto_label = play_protocol_label(protocol);
-        observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_joined",
-            subscribe_id = %uuid,
-            protocol = %sub_proto_label,
-            session_id = ?endpoint.session_id,
-        );
-    }
-
-    pub fn on_subscriber_left(&self, uuid: Uuid, subs: &HashMap<Uuid, SubscribeHandler>) {
-        self.node.topology.set(StreamTopologySnapshot::build(
-            &self.publish_protocol,
-            &self.publisher_endpoint,
-            subs,
-        ));
-        observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_left",
-            subscribe_id = %uuid,
-        );
     }
 
     pub fn close(self, reason: &str) {
@@ -162,7 +113,7 @@ pub struct StreamSourceObs {
     audio_config_updates: u64,
     last_keyframe_at: Option<Instant>,
     stall_threshold_ms: u64,
-    prev_non_kf_drops: u64,
+    non_keyframe_drops: u64,
     prev_sync_adj_total: u64,
     kf_requests_forwarded: u64,
     kf_requests_throttled: u64,
@@ -172,6 +123,39 @@ pub struct StreamSourceObs {
 }
 
 impl StreamSourceObs {
+    pub fn on_subscriber_joined(
+        &self,
+        uuid: Uuid,
+        protocol: &PlayProtocol,
+        endpoint: &EndpointInfo,
+        subs: &HashMap<Uuid, SubscribeHandler>,
+    ) {
+        self.refresh_topology(subs);
+        let sub_proto_label = play_protocol_label(protocol);
+        observability::obs_event!(
+            info,
+            node = %self.stream_key,
+            stream = %self.stream_key,
+            domain = "streamcenter",
+            kind = "stream.subscriber_joined",
+            subscribe_id = %uuid,
+            protocol = %sub_proto_label,
+            session_id = ?endpoint.session_id,
+        );
+    }
+
+    pub fn on_subscriber_left(&self, uuid: Uuid, subs: &HashMap<Uuid, SubscribeHandler>) {
+        self.refresh_topology(subs);
+        observability::obs_event!(
+            info,
+            node = %self.stream_key,
+            stream = %self.stream_key,
+            domain = "streamcenter",
+            kind = "stream.subscriber_left",
+            subscribe_id = %uuid,
+        );
+    }
+
     pub fn new(
         node: Arc<StreamNode>,
         stream_key: String,
@@ -192,7 +176,7 @@ impl StreamSourceObs {
             audio_config_updates: 0,
             last_keyframe_at: None,
             stall_threshold_ms: 200,
-            prev_non_kf_drops: 0,
+            non_keyframe_drops: 0,
             prev_sync_adj_total: 0,
             kf_requests_forwarded: 0,
             kf_requests_throttled: 0,
@@ -208,11 +192,7 @@ impl StreamSourceObs {
         if total > self.prev_sync_adj_total {
             let delta = total - self.prev_sync_adj_total;
             self.prev_sync_adj_total = total;
-            observability::counter!(
-                "yams.streamcenter.frames_dropped_total",
-                "reason" => "av_sync"
-            )
-            .increment(delta);
+            observability::counter!("yams.streamcenter.av_sync_releases_total").increment(delta);
             observability::obs_event!(
                 warn,
                 node = %self.stream_key,
@@ -369,6 +349,25 @@ impl StreamSourceObs {
         }
     }
 
+    /// Count frames rejected by the live timeline across all RIDs. Cache eviction
+    /// alone does not interrupt decoding and must not count as packet loss.
+    pub(crate) fn on_non_keyframe_dropped(&mut self) {
+        self.non_keyframe_drops += 1;
+        observability::counter!(
+            "yams.streamcenter.frames_dropped_total",
+            "reason" => "not_keyframe"
+        )
+        .increment(1);
+        observability::obs_event!(
+            warn,
+            node = %self.stream_key,
+            stream = %self.stream_key,
+            domain = "streamcenter",
+            kind = "stream.non_keyframe_dropped",
+            dropped_total = self.non_keyframe_drops,
+        );
+    }
+
     pub fn on_gop_cache_updated(
         &mut self,
         gop_cache: &GopQueue,
@@ -385,25 +384,6 @@ impl StreamSourceObs {
         if cur_mix_len > self.mix_queue_peak {
             self.mix_queue_peak = cur_mix_len;
         }
-        let cur_non_kf_drops = gop_cache.get_non_keyframe_drops_cnt();
-        if cur_non_kf_drops > self.prev_non_kf_drops {
-            let delta = cur_non_kf_drops - self.prev_non_kf_drops;
-            self.prev_non_kf_drops = cur_non_kf_drops;
-            observability::counter!(
-                "yams.streamcenter.frames_dropped_total",
-                "reason" => "not_keyframe"
-            )
-            .increment(delta);
-            observability::obs_event!(
-                warn,
-                node = %self.stream_key,
-                stream = %self.stream_key,
-                domain = "streamcenter",
-                kind = "stream.non_keyframe_dropped",
-                dropped_total = cur_non_kf_drops,
-            );
-        }
-
         let last_kf = self.last_keyframe_at;
         let kf_fwd = self.kf_requests_forwarded;
         let kf_thr = self.kf_requests_throttled;
@@ -416,7 +396,7 @@ impl StreamSourceObs {
                 GopSyncSnapshot {
                     cached_gops: gop_cache.get_gops_cnt(),
                     buffered_video_frames: gop_cache.get_video_frame_cnt(),
-                    buffered_audio_frames: gop_cache.get_audio_frame_cut(),
+                    buffered_audio_frames: gop_cache.get_audio_frame_cnt(),
                     current_gop_duration_ms: gop_cache.current_gop_duration_ms(),
                     last_keyframe_ms_ago: last_kf
                         .map(|t| now.saturating_duration_since(t).as_millis() as u64),
@@ -429,7 +409,7 @@ impl StreamSourceObs {
                     subscriber_queue_max_backlog: sub_max_backlog,
                     av_sync_adjustments_video: adj_v,
                     av_sync_adjustments_audio: adj_a,
-                    non_keyframe_drops: gop_cache.get_non_keyframe_drops_cnt(),
+                    non_keyframe_drops: self.non_keyframe_drops,
                     keyframe_requests_forwarded: kf_fwd,
                     keyframe_requests_throttled: kf_thr,
                 }

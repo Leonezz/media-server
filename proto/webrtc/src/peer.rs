@@ -1,0 +1,519 @@
+//! Shared Sans-I/O transport for a single ICE / DTLS-SRTP association.
+//! The caller owns signaling, RTP sessions, media timers and socket I/O.
+
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+    time::Instant,
+};
+
+use dimpl::SrtpProfile;
+use iana_formats::rtp_parameters::is_rfc5761_rtcp_packet_type;
+use tokio_util::bytes::Bytes;
+use webrtc_formats::sdp_extension::rfc8445::Candidate;
+
+use crate::{
+    demux::{DemuxKind, demux_packet},
+    dtls::{DtlsPollResult, DtlsSession},
+    errors::{WebRtcProtoError, WebRtcProtoResult},
+    ice::{IceAgent, IceCredentials, IceEvent, IcePoll},
+    srtp::SrtpContextPair,
+    transport::TransportId,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// A physical socket write. TURN encapsulation has already been applied.
+#[derive(Debug, Clone)]
+pub struct Transmit {
+    pub transport_id: TransportId,
+    pub dst: SocketAddr,
+    pub is_media: bool,
+    pub bytes: Bytes,
+}
+
+/// The original route is retained for tracing, including the logical relay ID.
+pub struct ReceivedMedia {
+    pub transport_id: TransportId,
+    pub src_addr: SocketAddr,
+    pub raw_len: usize,
+    pub is_rtcp: bool,
+    pub plaintext: WebRtcProtoResult<Vec<u8>>,
+}
+
+pub enum TransportInput<'a> {
+    Start(&'a [Candidate]),
+    Candidates(&'a [Candidate]),
+    RemoteIce {
+        ufrag: String,
+        pwd: String,
+        candidates: &'a [Candidate],
+    },
+    TcpConnected {
+        conn_id: u64,
+        local: SocketAddr,
+        remote: SocketAddr,
+    },
+    Timeout,
+    Packet {
+        transport_id: TransportId,
+        src_addr: SocketAddr,
+        data: &'a [u8],
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    IceTimeout,
+    ConsentExpired,
+    CloseNotify,
+    FingerprintMissing,
+    FingerprintMismatch,
+    FingerprintUnverified,
+}
+
+impl CloseReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IceTimeout => "ice_establish_timeout",
+            Self::ConsentExpired => "ice_consent_expired",
+            Self::CloseNotify => "dtls_close_notify",
+            Self::FingerprintMissing => "dtls_fingerprint_missing",
+            Self::FingerprintMismatch => "dtls_fingerprint_mismatch",
+            Self::FingerprintUnverified => "dtls_fingerprint_unverified",
+        }
+    }
+}
+
+/// Synchronous observations. Key material is borrowed only while the caller
+/// handles the handshake and is never stored in a pending event queue.
+pub enum TransportEvent<'a> {
+    IceReceived {
+        ice: &'a IceAgent,
+        src_addr: SocketAddr,
+        data: &'a [u8],
+        from_turn: bool,
+    },
+    IcePoll {
+        ice: &'a IceAgent,
+        poll: &'a IcePoll,
+    },
+    TurnData {
+        peer_addr: SocketAddr,
+        data: &'a [u8],
+    },
+    DtlsReceived,
+    Established {
+        profile: SrtpProfile,
+        peer_fingerprint: &'a str,
+        keying_material: &'a [u8],
+    },
+    Closed(CloseReason),
+}
+
+type Route = (TransportId, SocketAddr);
+
+pub struct TransportEngine {
+    ice: IceAgent,
+    dtls: DtlsSession,
+    expected_fingerprint: Option<String>,
+    srtp: Option<SrtpContextPair>,
+    closed: bool,
+    regather: bool,
+    transmits: VecDeque<Transmit>,
+    received: VecDeque<ReceivedMedia>,
+}
+
+impl TransportEngine {
+    pub fn new(ice: IceAgent, dtls: DtlsSession, expected_fingerprint: Option<String>) -> Self {
+        Self {
+            ice,
+            dtls,
+            expected_fingerprint,
+            srtp: None,
+            closed: false,
+            regather: false,
+            transmits: VecDeque::new(),
+            received: VecDeque::new(),
+        }
+    }
+
+    pub fn ice(&self) -> &IceAgent {
+        &self.ice
+    }
+
+    pub fn is_dtls_server(&self) -> bool {
+        self.dtls.is_server()
+    }
+
+    pub fn is_srtp_ready(&self) -> bool {
+        self.srtp.is_some() && !self.closed
+    }
+
+    /// A key may be available before ICE nomination or while a relay is being
+    /// replaced. Do not advance outbound packetizers until there is a route.
+    pub fn can_send_media(&self) -> bool {
+        self.is_srtp_ready() && self.ice.selected_pair().is_some()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.srtp = None;
+        self.received.clear();
+    }
+
+    pub fn pop_transmit(&mut self) -> Option<Transmit> {
+        self.transmits.pop_front()
+    }
+
+    pub fn pop_received(&mut self) -> Option<ReceivedMedia> {
+        self.received.pop_front()
+    }
+
+    /// WHEP server-offer mode learns the expected certificate and DTLS role
+    /// only when the answer arrives. An ICE restart never replaces these.
+    pub fn set_answer(
+        &mut self,
+        expected_fingerprint: Option<String>,
+        replacement: Option<DtlsSession>,
+    ) -> WebRtcProtoResult<()> {
+        if self.closed || self.srtp.is_some() || self.dtls.peer_fingerprint().is_some() {
+            return Err(WebRtcProtoError::Dtls(
+                "cannot replace an active DTLS association".into(),
+            ));
+        }
+        if let Some(dtls) = replacement {
+            self.dtls = dtls;
+        }
+        self.expected_fingerprint = expected_fingerprint;
+        Ok(())
+    }
+
+    pub fn begin_restart(
+        &mut self,
+        now: Instant,
+        rebind: Option<(&[IpAddr], u16)>,
+    ) -> IceCredentials {
+        if let Some((ips, port)) = rebind {
+            self.ice.replace_local_udp_host_candidates(ips, port);
+            self.regather = true;
+        }
+        self.ice.begin_ice_restart(now)
+    }
+
+    fn dtls_deadline(&self) -> Option<Instant> {
+        self.ice.selected_pair()?;
+        self.dtls.next_timeout()
+    }
+
+    pub fn next_timeout(&self) -> Option<Instant> {
+        if self.closed {
+            return None;
+        }
+        self.ice
+            .next_timeout()
+            .into_iter()
+            .chain(self.dtls_deadline())
+            .min()
+    }
+
+    pub fn drive(
+        &mut self,
+        now: Instant,
+        input: TransportInput<'_>,
+        mut observe: impl FnMut(TransportEvent<'_>),
+    ) -> WebRtcProtoResult<()> {
+        if self.closed {
+            return Ok(());
+        }
+        let poll = match input {
+            TransportInput::Start(candidates) => {
+                let gather = self.ice.start_gathering(now);
+                self.apply_ice(now, gather, &mut observe)?;
+                if self.closed || candidates.is_empty() {
+                    return Ok(());
+                }
+                self.ice.add_remote_candidates(now, candidates)
+            }
+            TransportInput::Candidates(candidates) => {
+                self.ice.add_remote_candidates(now, candidates)
+            }
+            TransportInput::RemoteIce {
+                ufrag,
+                pwd,
+                candidates,
+            } => {
+                if std::mem::take(&mut self.regather) {
+                    let gather = self.ice.start_gathering(now);
+                    self.apply_ice(now, gather, &mut observe)?;
+                }
+                self.ice.complete_ice_restart(now, ufrag, pwd, candidates)
+            }
+            TransportInput::TcpConnected {
+                conn_id,
+                local,
+                remote,
+            } => self
+                .ice
+                .register_tcp_active_connection(now, conn_id, local, remote),
+            TransportInput::Timeout => {
+                if self
+                    .ice
+                    .next_timeout()
+                    .is_some_and(|deadline| now >= deadline)
+                {
+                    self.ice.handle_timeout(now)
+                } else {
+                    return self.advance_dtls(now, false, &mut observe);
+                }
+            }
+            TransportInput::Packet {
+                transport_id,
+                src_addr,
+                data,
+            } => {
+                if data.is_empty() {
+                    return Ok(());
+                }
+                let from_turn = self.ice.is_turn_server(src_addr);
+                // A direct early DTLS packet must not open a reply path that
+                // bypasses a relay-only association.
+                if !from_turn && self.ice.is_relay_only() {
+                    return Ok(());
+                }
+                if !from_turn && demux_packet(data) != DemuxKind::Stun {
+                    return self.receive(now, (transport_id, src_addr), data, &mut observe);
+                }
+                let out = self.ice.handle_packet(now, transport_id, src_addr, data);
+                observe(TransportEvent::IceReceived {
+                    ice: &self.ice,
+                    src_addr,
+                    data,
+                    from_turn,
+                });
+                self.apply_ice(now, out.poll, &mut observe)?;
+                for (idx, peer_addr, inner) in out.unwrapped_turn_packets {
+                    if self.closed {
+                        break;
+                    }
+                    observe(TransportEvent::TurnData {
+                        peer_addr,
+                        data: &inner,
+                    });
+                    self.receive(
+                        now,
+                        (TransportId::TurnRelay(idx), peer_addr),
+                        &inner,
+                        &mut observe,
+                    )?;
+                }
+                return Ok(());
+            }
+        };
+        self.apply_ice(now, poll, &mut observe)
+    }
+
+    fn apply_ice(
+        &mut self,
+        now: Instant,
+        poll: IcePoll,
+        observe: &mut impl FnMut(TransportEvent<'_>),
+    ) -> WebRtcProtoResult<()> {
+        observe(TransportEvent::IcePoll {
+            ice: &self.ice,
+            poll: &poll,
+        });
+        self.transmits
+            .extend(poll.transmits.into_iter().map(|tx| Transmit {
+                transport_id: tx.transport_id,
+                dst: tx.dst,
+                bytes: tx.bytes,
+                is_media: false,
+            }));
+        let mut first_pair = false;
+        for event in poll.events {
+            match event {
+                IceEvent::SelectedPairUpdated { prev: None, .. } => first_pair = true,
+                IceEvent::EstablishTimedOut => self.terminate(CloseReason::IceTimeout, observe),
+                IceEvent::ConsentExpired => self.terminate(CloseReason::ConsentExpired, observe),
+                _ => {}
+            }
+        }
+        self.advance_dtls(now, first_pair, observe)
+    }
+
+    fn advance_dtls(
+        &mut self,
+        now: Instant,
+        first_pair: bool,
+        observe: &mut impl FnMut(TransportEvent<'_>),
+    ) -> WebRtcProtoResult<()> {
+        // Pair selection itself starts the active side. Its packet timestamp can
+        // precede the engine's clock anchor when the driver has queued input.
+        let initiate = first_pair && !self.dtls.is_server() && !self.dtls.is_connected();
+        if !self.closed
+            && (initiate || self.dtls_deadline().is_some_and(|deadline| now >= deadline))
+        {
+            let poll = self.dtls.handle_timeout(now)?;
+            self.apply_dtls(now, poll, None, observe)?;
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        now: Instant,
+        route: Route,
+        data: &[u8],
+        observe: &mut impl FnMut(TransportEvent<'_>),
+    ) -> WebRtcProtoResult<()> {
+        match demux_packet(data) {
+            DemuxKind::Dtls => {
+                observe(TransportEvent::DtlsReceived);
+                let poll = self.dtls.handle_packet(now, data)?;
+                self.apply_dtls(now, poll, Some(route), observe)?;
+            }
+            DemuxKind::RtpOrRtcp => {
+                let Some(srtp) = self.srtp.as_mut() else {
+                    return Ok(());
+                };
+                let is_rtcp = data
+                    .get(1)
+                    .is_some_and(|&pt| is_rfc5761_rtcp_packet_type(pt));
+                let plaintext = if is_rtcp {
+                    srtp.inbound.unprotect_rtcp(data)
+                } else {
+                    srtp.inbound.unprotect_rtp(data)
+                };
+                self.received.push_back(ReceivedMedia {
+                    transport_id: route.0,
+                    src_addr: route.1,
+                    raw_len: data.len(),
+                    is_rtcp,
+                    plaintext,
+                });
+            }
+            DemuxKind::Stun | DemuxKind::Unknown => {}
+        }
+        Ok(())
+    }
+
+    fn apply_dtls(
+        &mut self,
+        now: Instant,
+        poll: DtlsPollResult,
+        fallback: Option<Route>,
+        observe: &mut impl FnMut(TransportEvent<'_>),
+    ) -> WebRtcProtoResult<()> {
+        if let Some(actual) = poll.peer_fingerprint.as_deref() {
+            let Some(expected) = self.expected_fingerprint.as_deref() else {
+                self.terminate(CloseReason::FingerprintMissing, observe);
+                return Err(WebRtcProtoError::Dtls(
+                    "missing expected remote DTLS fingerprint in SDP".into(),
+                ));
+            };
+            if !expected.eq_ignore_ascii_case(actual) {
+                let error =
+                    format!("DTLS peer fingerprint mismatch: expected {expected}, got {actual}");
+                self.terminate(CloseReason::FingerprintMismatch, observe);
+                return Err(WebRtcProtoError::Dtls(error));
+            }
+        }
+        for packet in poll.outgoing_packets {
+            self.queue(now, Bytes::from(packet), false, fallback);
+        }
+        if poll.closed {
+            self.terminate(CloseReason::CloseNotify, observe);
+        } else if let Some((material, profile)) = poll.srtp_keys {
+            // PeerCert may have arrived in a previous flight. Check the certificate
+            // on this DTLS session again when the keys become available.
+            let Some(peer_fingerprint) = self.dtls.peer_fingerprint().filter(|actual| {
+                self.expected_fingerprint
+                    .as_deref()
+                    .is_some_and(|expected| expected.eq_ignore_ascii_case(actual))
+            }) else {
+                self.terminate(CloseReason::FingerprintUnverified, observe);
+                return Err(WebRtcProtoError::Dtls(
+                    "peer certificate fingerprint not verified".into(),
+                ));
+            };
+            self.srtp = Some(SrtpContextPair::from_dtls_keying_material(
+                &material,
+                profile,
+                self.dtls.is_server(),
+            )?);
+            observe(TransportEvent::Established {
+                profile,
+                peer_fingerprint,
+                keying_material: &material,
+            });
+        }
+        Ok(())
+    }
+
+    fn terminate(&mut self, reason: CloseReason, observe: &mut impl FnMut(TransportEvent<'_>)) {
+        if !self.closed {
+            self.close();
+            observe(TransportEvent::Closed(reason));
+        }
+    }
+
+    pub fn send_rtp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<Option<usize>> {
+        let Some(srtp) = &mut self.srtp else {
+            return Ok(None);
+        };
+        if self.ice.selected_pair().is_none() {
+            return Ok(None);
+        }
+        let protected = srtp.outbound.protect_rtp(raw)?;
+        let size = protected.len();
+        self.queue(now, Bytes::from(protected), true, None);
+        Ok(Some(size))
+    }
+
+    pub fn send_rtcp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<()> {
+        if let Some(srtp) = &mut self.srtp
+            && self.ice.selected_pair().is_some()
+        {
+            let protected = srtp.outbound.protect_rtcp(raw)?;
+            self.queue(now, Bytes::from(protected), false, None);
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self, now: Instant, bytes: Bytes, is_media: bool, fallback: Option<Route>) {
+        let route = self
+            .ice
+            .selected_pair()
+            .map(|p| (p.transport_id, p.peer_addr))
+            .or(fallback);
+        let Some((transport_id, dst)) = route else {
+            return;
+        };
+        if let TransportId::TurnRelay(index) = transport_id {
+            if let Some((base, server, packets)) =
+                self.ice.wrap_turn_payload(now, index, dst, &bytes)
+            {
+                self.transmits
+                    .extend(packets.into_iter().map(|bytes| Transmit {
+                        transport_id: base,
+                        dst: server,
+                        is_media,
+                        bytes,
+                    }));
+            }
+        } else {
+            self.transmits.push_back(Transmit {
+                transport_id,
+                dst,
+                is_media,
+                bytes,
+            });
+        }
+    }
+}

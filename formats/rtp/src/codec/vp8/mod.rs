@@ -5,10 +5,7 @@ pub mod parameters;
 
 use codec_vp8::frame::{Vp8FrameHeader, Vp8KeyFrameHeader};
 use tokio_util::bytes::{Bytes, BytesMut};
-use utils::{
-    random::{random_u16, random_u32},
-    traits::buffer::GenericSequencer,
-};
+use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{

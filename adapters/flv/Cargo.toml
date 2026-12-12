@@ -1,6 +1,6 @@
 [package]
 name = "flv-adapter"
-description = "adapter converting between stream-center MediaFrame and FLV tags"
+description = "adapter converting between MediaFrame and FLV tags"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -26,5 +26,5 @@ codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
 codec-av1 = { workspace = true }
 flv-formats = { workspace = true }
-stream-center = { workspace = true }
+media-core = { workspace = true }
 wire-codec = { workspace = true }

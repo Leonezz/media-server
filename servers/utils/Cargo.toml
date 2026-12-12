@@ -9,14 +9,19 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing"]
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 url = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
-uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
+tokio = { workspace = true, features = ["sync"] }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
-codec-common = { workspace = true }
-stream-center = { workspace = true }
+ice-formats = { workspace = true }
 utils = { workspace = true }
-webrtc-proto = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

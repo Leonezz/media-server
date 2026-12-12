@@ -16,7 +16,8 @@ cpu-profiling = ["cpu-stats", "observability/cpu-profiling", "http-server/cpu-pr
 otlp = ["observability/otlp", "http-server/otlp"]
 
 [dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "signal", "sync", "time", "macros"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true }
@@ -34,13 +35,16 @@ stream-center = { workspace = true }
 
 [dev-dependencies]
 client-utils = { workspace = true }
+codec-aac = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 futures = { workspace = true }
+httpflv-client = { workspace = true }
 iana-formats = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 rtp-formats = { workspace = true }
+rtsp-client = { workspace = true }
 serde_json = { workspace = true }
 stun-formats = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }

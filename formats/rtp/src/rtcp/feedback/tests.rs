@@ -1,0 +1,206 @@
+use wire_codec::WireDecode;
+
+use super::*;
+use crate::rtcp::RtcpPacket;
+
+#[test]
+fn unknown_application_feedback_keeps_the_complete_fci() {
+    // PSFB format 15 also carries application feedback unrelated to REMB.
+    for fci in [b"REMB".as_slice(), b"TESTdata"] {
+        let mut raw = vec![
+            0x8f,
+            206,
+            0,
+            2 + (fci.len() / 4) as u8,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            2,
+        ];
+        raw.extend_from_slice(fci);
+        let packet = RtcpPacket::decode_from_slice(&raw).unwrap();
+        assert!(matches!(
+            &packet,
+            RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Unknown {
+                sender_ssrc: 1, media_ssrc: 2, fci: bytes, ..
+            }) if bytes.as_ref() == fci
+        ));
+        assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), raw);
+    }
+}
+
+#[test]
+fn incomplete_fci_entries_retain_format_specific_errors() {
+    for (payload_type, count, name, width) in [
+        (
+            RtcpPayloadType::TransportLayerFeedback,
+            RTPFB_FMT_NACK,
+            "nack",
+            4,
+        ),
+        (
+            RtcpPayloadType::PayloadSpecificFeedback,
+            PSFB_FMT_FIR,
+            "fir",
+            8,
+        ),
+    ] {
+        let header = RtcpCommonHeader {
+            payload_type,
+            count,
+            ..Default::default()
+        };
+        let mut reader = ByteReader::from_slice(&[0; 11]);
+        let err = RtcpFeedbackPacket::decode_with(&mut reader, header).unwrap_err();
+        assert!(matches!(
+            err,
+            RtpError::InvalidRtcpFeedback(message)
+                if message == format!("{name} fci length must be a multiple of {width}, got 3")
+        ));
+    }
+}
+
+#[test]
+fn twcc_header_and_padding_follow_the_current_status_list() {
+    let mut packet = RtcpTwccPacket::new(1, 2, 3, 4, 5, Vec::new());
+    assert_eq!(packet.header.length, 4);
+    assert!(!packet.header.padding);
+    packet
+        .statuses
+        .push(TwccPacketStatus::ReceivedSmallDelta(9));
+    let wire = packet.encode_to_bytes().unwrap();
+    assert_eq!(wire.len(), 24);
+    assert_eq!(&wire[..4], &[0xaf, 205, 0, 5]);
+    assert_eq!(&wire[20..], &[0xa0, 0, 9, 1]);
+    assert_eq!(
+        RtcpCommonHeader::decode_from_slice(&wire).unwrap(),
+        packet.get_header()
+    );
+}
+
+#[test]
+fn test_nack_entry_pack_and_expand() {
+    let lost = vec![100, 101, 103, 116, 120, 121];
+    let entries = NackEntry::from_sequence_numbers(&lost);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].pid, 100);
+    assert_eq!(entries[1].pid, 120);
+
+    let expanded: Vec<u16> = entries
+        .iter()
+        .flat_map(|e| e.lost_sequence_numbers())
+        .collect();
+    assert_eq!(expanded, lost);
+}
+
+#[test]
+fn test_nack_pli_fir_roundtrip() {
+    let nack = RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(RtcpNackPacket::new(
+        0x1111_2222,
+        0x3333_4444,
+        NackEntry::from_sequence_numbers(&[500, 502, 505]),
+    )));
+    let buf = nack.encode_to_bytes().unwrap();
+    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    match decoded {
+        RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(p)) => {
+            assert_eq!(p.sender_ssrc, 0x1111_2222);
+            assert_eq!(p.media_ssrc, 0x3333_4444);
+            assert_eq!(p.lost_sequence_numbers(), vec![500, 502, 505]);
+        }
+        other => panic!("expected NACK, got {:?}", other),
+    }
+
+    let pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(
+        0xAAAA_BBBB,
+        0xCCCC_DDDD,
+    )));
+    let buf = pli.encode_to_bytes().unwrap();
+    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    match decoded {
+        RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(p)) => {
+            assert_eq!(p.sender_ssrc, 0xAAAA_BBBB);
+            assert_eq!(p.media_ssrc, 0xCCCC_DDDD);
+        }
+        other => panic!("expected PLI, got {:?}", other),
+    }
+
+    let fir = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Fir(RtcpFirPacket::new(
+        0x0102_0304,
+        0x0506_0708,
+        vec![FirEntry {
+            ssrc: 0x0506_0708,
+            seq_nr: 7,
+        }],
+    )));
+    let buf = fir.encode_to_bytes().unwrap();
+    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    match decoded {
+        RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Fir(p)) => {
+            assert_eq!(p.entries.len(), 1);
+            assert_eq!(p.entries[0].seq_nr, 7);
+        }
+        other => panic!("expected FIR, got {:?}", other),
+    }
+
+    let remb = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(RtcpRembPacket::new(
+        0x1234_5678,
+        4_000_000,
+        vec![0xABCD_EF01],
+    )));
+    let buf = remb.encode_to_bytes().unwrap();
+    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    match decoded {
+        RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(p)) => {
+            assert_eq!(p.sender_ssrc, 0x1234_5678);
+            assert_eq!(p.ssrcs, vec![0xABCD_EF01]);
+            // Bitrate mantissa/exp rounding is within 1% of 4_000_000
+            assert!((3_960_000..=4_040_000).contains(&p.bitrate_bps));
+        }
+        other => panic!("expected REMB, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_twcc_feedback_roundtrip_all_chunk_types_and_padding() {
+    let mut statuses = Vec::new();
+    for i in 0..16u8 {
+        statuses.push(TwccPacketStatus::ReceivedSmallDelta(i * 2));
+    }
+    statuses.push(TwccPacketStatus::NotReceived);
+    statuses.push(TwccPacketStatus::ReceivedSmallDelta(4));
+    statuses.push(TwccPacketStatus::NotReceived);
+    statuses.push(TwccPacketStatus::ReceivedSmallDelta(8));
+    statuses.push(TwccPacketStatus::ReceivedLargeOrNegativeDelta(-40));
+    statuses.push(TwccPacketStatus::ReceivedLargeOrNegativeDelta(400));
+    statuses.push(TwccPacketStatus::NotReceived);
+    statuses.push(TwccPacketStatus::ReceivedSmallDelta(12));
+
+    let twcc_pkt =
+        RtcpTwccPacket::new(0x1111_2222, 0x3333_4444, 65530, -12345, 7, statuses.clone());
+    let rtcp = RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc_pkt));
+    let buf = rtcp.encode_to_bytes().unwrap();
+    assert_eq!(buf.len() % 4, 0, "RTCP packet must be 32-bit aligned");
+
+    let mut reader = ByteReader::from_bytes(buf);
+    let hdr = RtcpCommonHeader::decode(&mut reader).unwrap();
+    assert_eq!(hdr.payload_type, RtcpPayloadType::TransportLayerFeedback);
+    assert_eq!(hdr.count, RTPFB_FMT_TWCC);
+
+    let decoded = RtcpPacket::decode_with(&mut reader, hdr).unwrap();
+    match decoded {
+        RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(p)) => {
+            assert_eq!(p.sender_ssrc, 0x1111_2222);
+            assert_eq!(p.media_ssrc, 0x3333_4444);
+            assert_eq!(p.base_sequence_number, 65530);
+            assert_eq!(p.reference_time, -12345);
+            assert_eq!(p.feedback_packet_count, 7);
+            assert_eq!(p.statuses, statuses);
+        }
+        other => panic!("expected TWCC, got {:?}", other),
+    }
+}

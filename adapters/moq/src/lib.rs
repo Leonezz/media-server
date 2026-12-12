@@ -22,6 +22,7 @@ mod tests {
         pps::Pps,
         sps::{Sps, chroma_format_idc::ChromaFormatIdc},
     };
+    use media_core::MediaFrame;
     use moq_formats::{
         codec_id::WebCodecsCodec,
         loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
@@ -31,7 +32,6 @@ mod tests {
         },
         primitives::{GroupId, Location, ObjectId},
     };
-    use stream_center::gop::MediaFrame;
     use tokio_util::bytes::Bytes;
     use wire_codec::WireDecode;
 

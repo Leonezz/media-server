@@ -1,0 +1,313 @@
+use quinn_proto::{Dir, Side};
+
+use moq_adapter::egress::PackagedMoqObject;
+use moq_formats::transport::{messages::FetchMode, params::MessageParameter};
+
+use super::*;
+
+fn track() -> FullTrackName {
+    FullTrackName::new(TrackNamespace::from_yams_stream("live", "camera"), "video")
+}
+
+fn pair() -> (MoqtSessionEngine, MoqtSessionEngine) {
+    let now = Instant::now();
+    let mut client = MoqtSessionEngine::new_client(
+        now,
+        MoqUnderlayKind::RawQuic,
+        MoqtVersion::V1,
+        None,
+        Some("/live/camera".into()),
+        None,
+        true,
+        Default::default(),
+    );
+    let mut server = MoqtSessionEngine::new(now, MoqtVersion::V1, None, Default::default());
+    let ctrl = StreamId::new(Side::Client, Dir::Bi, 0);
+    let MoqtTransportAction::OpenControlBiStream { initial_bytes } =
+        client.poll().actions.pop().unwrap()
+    else {
+        panic!("missing SETUP")
+    };
+    client.register_opened_control_stream(ctrl);
+    server.handle_bi_stream_data(ctrl, &initial_bytes, false);
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing SETUP response")
+    };
+    client.handle_bi_stream_data(ctrl, &bytes, fin);
+    assert!(client.is_setup_completed() && server.is_setup_completed());
+    client.poll();
+    client.drain_wire_traces();
+    (client, server)
+}
+
+fn deliver_request(
+    client: &mut MoqtSessionEngine,
+    server: &mut MoqtSessionEngine,
+    id: RequestId,
+    fin: bool,
+) -> StreamId {
+    let sid = StreamId::new(Side::Client, Dir::Bi, 1 + id.0 / 2);
+    let MoqtTransportAction::OpenBiRequestStream {
+        request_id,
+        initial_bytes,
+    } = client.poll().actions.pop().unwrap()
+    else {
+        panic!("missing request")
+    };
+    assert_eq!(request_id, id);
+    client.register_opened_bi_stream(id, sid);
+    server.handle_bi_stream_data(sid, &initial_bytes, fin);
+    sid
+}
+
+fn open(client: &mut MoqtSessionEngine, server: &mut MoqtSessionEngine, id: RequestId) -> StreamId {
+    let sid = deliver_request(client, server, id, false);
+    let req = server.poll();
+    assert_eq!(req.events.len(), 1, "{req:?}");
+    sid
+}
+
+#[test]
+fn peer_fin_before_poll_suppresses_requests_and_late_publish_side_effects() {
+    let (mut client, mut server) = pair();
+    let mut cancel = |client: &mut MoqtSessionEngine, id| {
+        let sid = deliver_request(client, &mut server, id, true);
+        let poll = server.poll();
+        assert!(matches!(poll.events.as_slice(), [
+            MoqtSessionEvent::RequestCancelled { request_id }
+        ] if *request_id == id));
+        assert!(matches!(poll.actions.as_slice(), [
+            MoqtTransportAction::WriteStream { stream_id, bytes, fin: true }
+        ] if *stream_id == sid && bytes.is_empty()));
+    };
+    let namespace = client
+        .send_publish_namespace(track().namespace, vec![])
+        .unwrap();
+    cancel(&mut client, namespace);
+    let mode = FetchMode::Standalone {
+        track: track(),
+        start: Location::ZERO,
+        end: Location::ZERO,
+    };
+    let fetch = client
+        .send_fetch(mode, Default::default(), GroupOrder::Ascending, vec![])
+        .unwrap();
+    cancel(&mut client, fetch);
+    let alias = TrackAlias(9);
+    let publish = client
+        .send_publish(track(), alias, GroupOrder::Ascending, None, true, vec![])
+        .unwrap();
+    cancel(&mut client, publish);
+    server.accept_publish(publish, track(), alias);
+    assert!(!server.inbound_alias_to_track.contains_key(&alias));
+    assert!(server.poll().actions.is_empty());
+}
+
+#[test]
+fn split_fin_before_event_delivery_preserves_other_subscriptions() {
+    let (mut client, mut server) = pair();
+    let id = client
+        .send_subscribe(
+            track(),
+            Default::default(),
+            GroupOrder::Ascending,
+            SubscriptionFilter::LatestObject,
+            vec![MessageParameter::NewGroupRequest(1)],
+        )
+        .unwrap();
+    let sid = deliver_request(&mut client, &mut server, id, false);
+    // The driver pumps transport actions between QUIC chunks in the same drive.
+    assert!(server.drain_actions().is_empty());
+    let live = client
+        .send_server_subscribe(track(), Default::default())
+        .unwrap();
+    deliver_request(&mut client, &mut server, live, false);
+    server.handle_bi_stream_data(sid, &[], true);
+    assert!(matches!(server.drain_events().as_slice(), [
+        MoqtSessionEvent::SubscribeRequested { request, .. },
+        MoqtSessionEvent::RequestCancelled { request_id }
+    ] if request.request_id == live && *request_id == id));
+}
+
+#[test]
+fn rejected_request_cannot_be_updated_or_revived_by_a_late_fin() {
+    for split_fin in [false, true] {
+        let (mut client, mut server) = pair();
+        let id = client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        let sid = open(&mut client, &mut server, id);
+        server.reject_request(id, RequestErrorCode::TrackDoesNotExist, "missing");
+        let MoqtTransportAction::WriteStream { bytes, fin, .. } =
+            server.poll().actions.pop().unwrap()
+        else {
+            panic!("missing rejection")
+        };
+        assert!(fin);
+        client.handle_bi_stream_data(sid, &bytes[..1], false);
+        assert!(client.poll().events.is_empty());
+        client.handle_bi_stream_data(sid, &bytes[1..], !split_fin);
+        let poll = client.poll();
+        assert!(
+            matches!(poll.events.as_slice(), [MoqtSessionEvent::RequestRejected{request_id, ..}] if *request_id == id)
+        );
+        assert!(!client.send_request_update(id, vec![]));
+        if split_fin {
+            client.handle_bi_stream_data(sid, &[], true);
+        }
+        client.cancel_request(id);
+        let poll = client.poll();
+        assert!(poll.actions.is_empty() && poll.events.is_empty());
+    }
+}
+
+#[test]
+fn accepted_subscription_supports_updates_until_fin() {
+    let (mut client, mut server) = pair();
+    let id = client
+        .send_server_subscribe(track(), Default::default())
+        .unwrap();
+    let sid = open(&mut client, &mut server, id);
+    server.accept_subscribe(id, &track(), Default::default());
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing response")
+    };
+    client.handle_bi_stream_data(sid, &bytes, fin);
+    assert!(matches!(
+        client.poll().events.as_slice(),
+        [MoqtSessionEvent::ServerSubscribeAccepted { .. }]
+    ));
+    assert!(client.send_request_update(id, vec![MessageParameter::NewGroupRequest(1)]));
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = client.poll().actions.pop().unwrap()
+    else {
+        panic!("missing update")
+    };
+    server.handle_bi_stream_data(sid, &bytes, fin);
+    assert!(
+        matches!(server.poll().events.as_slice(), [MoqtSessionEvent::SubscriberRequestedNewGroup{request_id}] if *request_id == id)
+    );
+    client.handle_bi_stream_data(sid, &[], true);
+    assert!(!client.send_request_update(id, vec![]));
+}
+
+#[test]
+fn cancel_before_stream_credit_drops_pending_opens_and_traces() {
+    let (mut client, _) = pair();
+    let id = client
+        .send_publish_namespace(track().namespace, vec![])
+        .unwrap();
+    client.cancel_request(id);
+    assert!(client.poll().actions.is_empty());
+    let id = client
+        .send_publish(
+            track(),
+            TrackAlias(9),
+            GroupOrder::Ascending,
+            None,
+            true,
+            vec![],
+        )
+        .unwrap();
+    let _queued_by_driver = client.poll();
+    client.cancel_request(id);
+    client.register_opened_bi_stream(id, StreamId::new(Side::Client, Dir::Bi, 1));
+    assert!(!client.send_request_update(id, vec![]));
+    assert!(client.drain_wire_traces().is_empty());
+}
+
+#[test]
+fn fetch_data_and_request_fin_can_arrive_in_either_order() {
+    for data_first in [false, true] {
+        let (mut client, mut server) = pair();
+        let mode = FetchMode::Standalone {
+            track: track(),
+            start: Location::ZERO,
+            end: Location::ZERO,
+        };
+        let id = client
+            .send_fetch(mode, Default::default(), GroupOrder::Ascending, vec![])
+            .unwrap();
+        let sid = open(&mut client, &mut server, id);
+        let object = PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: Default::default(),
+            properties: vec![],
+            payload: Bytes::from_static(b"sample"),
+            is_keyframe: true,
+        };
+        server.fulfill_fetch(id, GroupOrder::Ascending, Location::ZERO, &[object]);
+        let mut actions = server.poll().actions;
+        assert_eq!(actions.len(), 2);
+        if data_first {
+            actions.reverse();
+        }
+        for action in actions {
+            match action {
+                MoqtTransportAction::WriteStream { bytes, fin, .. } => {
+                    assert!(fin);
+                    client.handle_bi_stream_data(sid, &bytes, true);
+                    assert!(
+                        matches!(client.poll().events.as_slice(), [MoqtSessionEvent::FetchAccepted { request_id, .. }] if *request_id == id)
+                    );
+                    assert!(!client.send_request_update(id, vec![]));
+                }
+                MoqtTransportAction::OpenUniDataStream {
+                    initial_bytes, fin, ..
+                } => {
+                    let uni = StreamId::new(Side::Server, Dir::Uni, 0);
+                    client.handle_uni_stream_data(uni, &initial_bytes, fin);
+                    assert!(matches!(client.poll().events.as_slice(), [
+                        MoqtSessionEvent::InboundFetchObject {track: Some(name), payload, ..},
+                        MoqtSessionEvent::FetchStreamFinished {request_id},
+                    ] if name == &track() && payload == b"sample".as_slice() && *request_id == id));
+                }
+                _ => panic!("unexpected FETCH action"),
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
+    let (mut client, mut server) = pair();
+    let id = client
+        .send_publish(
+            track(),
+            TrackAlias(9),
+            GroupOrder::Ascending,
+            None,
+            true,
+            vec![],
+        )
+        .unwrap();
+    let sid = open(&mut client, &mut server, id);
+    server.accept_publish(id, track(), TrackAlias(9));
+    let MoqtTransportAction::WriteStream { bytes: reply, .. } =
+        server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing PUBLISH_OK")
+    };
+
+    client.cancel_request(id);
+    client.cancel_request(id);
+    let poll = client.poll();
+    assert!(matches!(poll.actions.as_slice(), [
+        MoqtTransportAction::WriteStream { stream_id, bytes, fin: true }
+    ] if *stream_id == sid && bytes.is_empty()));
+    server.handle_bi_stream_data(sid, &[], true);
+    assert!(matches!(server.poll().events.as_slice(), [
+        MoqtSessionEvent::RequestCancelled { request_id }
+    ] if *request_id == id));
+    // A delayed callback cannot turn this retired request into a duplicate alias error.
+    server.accept_publish(id, track(), TrackAlias(9));
+    assert!(server.poll().actions.is_empty());
+    client.handle_bi_stream_data(sid, &reply, true);
+    let late = client.poll();
+    assert!(late.actions.is_empty() && late.events.is_empty());
+    assert!(!client.egress_track_aliases.contains_key(&track()));
+    assert!(!client.send_request_update(id, vec![]));
+}

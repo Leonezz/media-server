@@ -5,8 +5,6 @@ use std::time::{Duration, Instant};
 
 use observability::RateWindow;
 use rtp_formats::{
-    codec::rtx::wrap_rtx_packet,
-    header::RtpHeader,
     packet::RtpTrivialPacket,
     rtcp::{
         RtcpPacket,
@@ -14,19 +12,21 @@ use rtp_formats::{
         feedback::{RtcpFeedbackPacket, RtcpNackPacket, RtcpPliPacket},
     },
 };
-use wire_codec::{WireDecode, WireFrame};
+use wire_codec::WireDecode;
 
 use crate::{
     clock::ClockAnchor,
     errors::RtpSessionResult,
     loss_detector::LossDetector,
-    mux::{MuxedPacketOutput, RtpFeedbackEvent, is_rtcp_packet},
+    mux::{MuxedPacketOutput, RtpFeedbackEvent},
     packet_history::PacketHistory,
     rtcp_context::RtcpContext,
-    rtcp_observer::RtcpObserver,
     rtp_observer::RtpObserver,
     snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot},
 };
+
+mod inbound;
+pub(crate) use inbound::Tracks;
 
 const DEFAULT_NACK_COOLDOWN: Duration = Duration::from_millis(60);
 const MIN_NACK_COOLDOWN: Duration = Duration::from_millis(40);
@@ -41,8 +41,24 @@ struct OutboundRtxConfig {
     bytes_tx: u64,
 }
 
+impl OutboundRtxConfig {
+    fn record(&mut self, bytes: u64) {
+        self.packets_tx = self.packets_tx.saturating_add(1);
+        self.bytes_tx = self.bytes_tx.saturating_add(bytes);
+    }
+}
+
+#[derive(Debug, Default)]
+struct InboundRtxState {
+    rtx_payload_type: u8,
+    remote_rtx_ssrc: Option<u32>,
+    packets_rx: u64,
+    bytes_rx: u64,
+    repaired_pkts: u64,
+    padding_pkts: u64,
+}
+
 pub struct RtpTrackEngine {
-    local_ssrc: u32,
     rtcp_context: RtcpContext,
     history: PacketHistory,
     loss_detector: LossDetector,
@@ -58,6 +74,7 @@ pub struct RtpTrackEngine {
     pli_rx_count: u64,
     fir_rx_count: u64,
     outbound_rtx: Option<OutboundRtxConfig>,
+    inbound_rtx: Option<InboundRtxState>,
 }
 
 impl RtpTrackEngine {
@@ -90,7 +107,6 @@ impl RtpTrackEngine {
         initial_jitter_factor: f64,
     ) -> Self {
         Self {
-            local_ssrc,
             rtcp_context: RtcpContext::new_with_anchor(
                 session_bandwidth,
                 clock_rate,
@@ -113,6 +129,7 @@ impl RtpTrackEngine {
             pli_rx_count: 0,
             fir_rx_count: 0,
             outbound_rtx: None,
+            inbound_rtx: None,
         }
     }
 
@@ -136,9 +153,72 @@ impl RtpTrackEngine {
         });
     }
 
+    pub(crate) fn clear_outbound_rtx(&mut self) -> Option<u32> {
+        self.outbound_rtx.take().map(|state| state.rtx_ssrc)
+    }
+
+    pub(crate) fn record_retransmitted(&mut self, count: u64) {
+        self.retransmitted_pkts = self.retransmitted_pkts.saturating_add(count);
+    }
+
+    pub(crate) fn record_sent_packet(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        self.rtcp_context.on_rtp_packet_sent(packet, now);
+        self.tx_bytes.add_at(packet.encoded_len() as u64, now);
+    }
+
+    pub(crate) fn record_outbound_rtx(&mut self, bytes: u64, now: Instant) {
+        self.tx_bytes.add_at(bytes, now);
+        if let Some(rtx) = &mut self.outbound_rtx {
+            rtx.record(bytes);
+        }
+    }
+
+    pub(crate) fn configure_inbound_rtx(
+        &mut self,
+        rtx_payload_type: u8,
+        remote_rtx_ssrc: Option<u32>,
+    ) {
+        self.inbound_rtx = Some(InboundRtxState {
+            rtx_payload_type,
+            remote_rtx_ssrc,
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn repair_loss(&mut self, seq: u16) -> bool {
+        self.loss_detector.on_rtx_repaired(seq)
+    }
+
+    pub(crate) fn record_inbound_rtx(
+        &mut self,
+        packet: &RtpTrivialPacket,
+        now: Instant,
+        outcome: &crate::mux::InboundRtxResult,
+    ) {
+        use crate::mux::InboundRtxResult;
+        let bytes = packet.encoded_len() as u64;
+        self.rx_bytes.add_at(bytes, now);
+        let state = self.inbound_rtx.get_or_insert_with(|| InboundRtxState {
+            rtx_payload_type: packet.header.payload_type,
+            ..Default::default()
+        });
+        state.remote_rtx_ssrc = Some(packet.header.ssrc);
+        state.packets_rx = state.packets_rx.saturating_add(1);
+        state.bytes_rx = state.bytes_rx.saturating_add(bytes);
+        match outcome {
+            InboundRtxResult::PaddingProbe => {
+                state.padding_pkts = state.padding_pkts.saturating_add(1)
+            }
+            InboundRtxResult::Recovered {
+                repaired_gap: true, ..
+            } => state.repaired_pkts = state.repaired_pkts.saturating_add(1),
+            _ => {}
+        }
+    }
+
     #[inline]
     pub fn local_ssrc(&self) -> u32 {
-        self.local_ssrc
+        self.rtcp_context.ssrc()
     }
 
     #[inline]
@@ -182,11 +262,7 @@ impl RtpTrackEngine {
 
     /// Record an already-decoded inbound RTP packet into the RTCP receiver context and loss detector.
     pub fn on_inbound_rtp_packet(&mut self, now: Instant, packet: &RtpTrivialPacket) {
-        self.rtcp_context.on_rtp_packet_received(packet, now);
-        let _ = self
-            .loss_detector
-            .on_packet_received(packet.header.sequence_number);
-        self.rx_bytes.add(packet.encoded_len() as u64);
+        self.receive_primary(now, packet, packet.encoded_len());
     }
 
     /// Decode and process an inbound RTCP compound packet on a dedicated RTCP channel.
@@ -206,76 +282,7 @@ impl RtpTrackEngine {
         now: Instant,
         compound: &RtcpCompoundPacket,
     ) -> Vec<RtpFeedbackEvent> {
-        let mut feedback_events = Vec::new();
-        for pkt in compound.packets() {
-            match pkt {
-                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)) => {
-                    let lost_seqs = nack.lost_sequence_numbers();
-                    let (retransmit_packets, is_rtx) = if nack.media_ssrc == self.local_ssrc {
-                        self.nack_rx_count = self.nack_rx_count.saturating_add(1);
-                        let orig_pkts = self.history.get_many(&lost_seqs);
-                        let count = orig_pkts.len() as u64;
-                        self.retransmitted_pkts = self.retransmitted_pkts.saturating_add(count);
-                        if let Some(ref mut rtx) = self.outbound_rtx {
-                            let wrapped: Vec<RtpTrivialPacket> = orig_pkts
-                                .iter()
-                                .map(|orig| {
-                                    let seq = rtx.next_seq;
-                                    rtx.next_seq = seq.wrapping_add(1);
-                                    let pkt = wrap_rtx_packet(
-                                        orig,
-                                        rtx.rtx_payload_type,
-                                        rtx.rtx_ssrc,
-                                        seq,
-                                    );
-                                    rtx.packets_tx = rtx.packets_tx.saturating_add(1);
-                                    rtx.bytes_tx =
-                                        rtx.bytes_tx.saturating_add(pkt.encoded_len() as u64);
-                                    pkt
-                                })
-                                .collect();
-                            (wrapped, true)
-                        } else {
-                            (orig_pkts, false)
-                        }
-                    } else {
-                        (Vec::new(), false)
-                    };
-                    feedback_events.push(RtpFeedbackEvent::Nack {
-                        sender_ssrc: nack.sender_ssrc,
-                        media_ssrc: nack.media_ssrc,
-                        lost_seqs,
-                        retransmit_packets,
-                        is_rtx,
-                    });
-                }
-                RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)) => {
-                    if pli.media_ssrc == self.local_ssrc {
-                        self.pli_rx_count = self.pli_rx_count.saturating_add(1);
-                    }
-                    feedback_events.push(RtpFeedbackEvent::Pli {
-                        sender_ssrc: pli.sender_ssrc,
-                        media_ssrc: pli.media_ssrc,
-                    });
-                }
-                RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Fir(fir)) => {
-                    for entry in &fir.entries {
-                        if entry.ssrc == self.local_ssrc {
-                            self.fir_rx_count = self.fir_rx_count.saturating_add(1);
-                        }
-                        feedback_events.push(RtpFeedbackEvent::Fir {
-                            sender_ssrc: fir.sender_ssrc,
-                            media_ssrc: entry.ssrc,
-                            seq_nr: entry.seq_nr,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.rtcp_context
-            .on_rtcp_compound_packet_received(compound, now);
-        feedback_events
+        Tracks::Single(self).receive_rtcp(now, compound)
     }
 
     /// Demultiplex and process an RFC 5761 `rtcp-mux` datagram.
@@ -284,36 +291,13 @@ impl RtpTrackEngine {
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<MuxedPacketOutput> {
-        if is_rtcp_packet(data) {
-            let Some(frame_len) = RtcpCompoundPacket::peek_frame_len(data)? else {
-                return Ok(MuxedPacketOutput::Incomplete);
-            };
-            if data.len() < frame_len {
-                return Ok(MuxedPacketOutput::Incomplete);
-            }
-            let (compound, feedback_events) =
-                self.on_inbound_rtcp_bytes(now, &data[..frame_len])?;
-            Ok(MuxedPacketOutput::Rtcp {
-                compound,
-                feedback_events,
-            })
-        } else {
-            let Some(hdr_len) = RtpHeader::peek_header_len(data) else {
-                return Ok(MuxedPacketOutput::Incomplete);
-            };
-            if data.len() < hdr_len {
-                return Ok(MuxedPacketOutput::Incomplete);
-            }
-            let pkt = self.on_inbound_rtp_bytes(now, data)?;
-            Ok(MuxedPacketOutput::Rtp(pkt))
-        }
+        Tracks::Single(self).receive(now, data)
     }
 
     /// Record an outgoing primary RTP packet into the RTCP sender context and NACK history.
     pub fn on_outbound_rtp(&mut self, now: Instant, packet: &RtpTrivialPacket) {
-        self.rtcp_context.on_rtp_packet_sent(packet, now);
+        self.record_sent_packet(packet, now);
         self.history.record(packet.clone());
-        self.tx_bytes.add(packet.encoded_len() as u64);
     }
 
     /// Poll due RFC 4585 NACK entries and any newly abandoned sequence numbers on this track.
@@ -322,21 +306,14 @@ impl RtpTrackEngine {
         remote_media_ssrc: u32,
         now: Instant,
     ) -> (Option<RtcpNackPacket>, Vec<u16>) {
-        let cooldown = self
-            .rtcp_context
-            .last_rtt_ms
-            .map_or(DEFAULT_NACK_COOLDOWN, |ms| {
-                Duration::from_secs_f64((ms / 1000.0).max(0.0))
-                    .clamp(MIN_NACK_COOLDOWN, MAX_NACK_COOLDOWN)
-            });
-        let outcome = self.loss_detector.poll_nacks_with_abandoned(now, cooldown);
+        let outcome = self.poll_loss(now, None);
         if outcome.nacks.is_empty() {
             return (None, outcome.abandoned);
         }
-        self.nack_tx_count = self.nack_tx_count.saturating_add(1);
+        self.record_nack();
         (
             Some(RtcpNackPacket::new(
-                self.local_ssrc,
+                self.local_ssrc(),
                 remote_media_ssrc,
                 outcome.nacks,
             )),
@@ -344,9 +321,50 @@ impl RtpTrackEngine {
         )
     }
 
-    pub fn build_pli(&mut self, remote_media_ssrc: u32) -> RtcpPliPacket {
+    pub(crate) fn last_rtt_ms(&self) -> Option<f64> {
+        self.rtcp_context.last_rtt_ms
+    }
+
+    pub(crate) fn poll_loss(
+        &mut self,
+        now: Instant,
+        sender_rtt: Option<f64>,
+    ) -> crate::loss_detector::NackPollOutcome {
+        let cooldown =
+            sender_rtt
+                .or_else(|| self.last_rtt_ms())
+                .map_or(DEFAULT_NACK_COOLDOWN, |ms| {
+                    Duration::from_secs_f64((ms / 1000.0).max(0.0))
+                        .clamp(MIN_NACK_COOLDOWN, MAX_NACK_COOLDOWN)
+                });
+        self.loss_detector.poll_nacks_with_abandoned(now, cooldown)
+    }
+
+    pub(crate) fn record_nack(&mut self) {
+        self.nack_tx_count = self.nack_tx_count.saturating_add(1);
+    }
+
+    pub(crate) fn record_pli(&mut self) {
         self.pli_tx_count = self.pli_tx_count.saturating_add(1);
-        RtcpPliPacket::new(self.local_ssrc, remote_media_ssrc)
+    }
+
+    pub(crate) fn record_remb(&mut self, bps: u64) {
+        self.remb_tx_bps = Some(bps);
+    }
+
+    pub(crate) fn has_sent_rtp(&self) -> bool {
+        self.rtcp_context
+            .self_participant()
+            .is_some_and(|p| p.rtp_packets_sent() > 0)
+    }
+
+    pub(crate) fn has_pending_loss(&self) -> bool {
+        self.loss_detector.missing_count() > 0
+    }
+
+    pub fn build_pli(&mut self, remote_media_ssrc: u32) -> RtcpPliPacket {
+        self.record_pli();
+        RtcpPliPacket::new(self.local_ssrc(), remote_media_ssrc)
     }
 
     pub fn build_rtcp_report(
@@ -357,7 +375,7 @@ impl RtpTrackEngine {
     ) -> RtpSessionResult<RtcpCompoundPacket> {
         for pkt in &extra_packets {
             if let RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(remb)) = pkt {
-                self.remb_tx_bps = Some(remb.bitrate_bps);
+                self.record_remb(remb.bitrate_bps);
             }
         }
         let compound =
@@ -388,9 +406,10 @@ impl RtpTrackEngine {
     ) -> RtpInboundTrackSnapshot {
         let remote = self.rtcp_context.remote_participant(remote_ssrc);
         let rate = self.rx_bytes.snapshot(now);
+        let rtx = self.inbound_rtx.as_ref();
 
         RtpInboundTrackSnapshot {
-            ssrc: remote.map_or(remote_ssrc.unwrap_or(self.local_ssrc), |p| p.ssrc()),
+            ssrc: remote.map_or(remote_ssrc.unwrap_or(self.local_ssrc()), |p| p.ssrc()),
             payload_type: self.payload_type,
             codec: self.codec.clone(),
             clock_rate: self.rtcp_context.clockrate(),
@@ -406,7 +425,12 @@ impl RtpTrackEngine {
             nack_tx_count: self.nack_tx_count,
             pli_tx_count: self.pli_tx_count,
             remb_tx_bps: self.remb_tx_bps,
-            ..Default::default()
+            rtx_ssrc: rtx.and_then(|r| r.remote_rtx_ssrc),
+            rtx_payload_type: rtx.map(|r| r.rtx_payload_type),
+            rtx_packets_rx: rtx.map_or(0, |r| r.packets_rx),
+            rtx_bytes_rx: rtx.map_or(0, |r| r.bytes_rx),
+            rtx_repaired_pkts: rtx.map_or(0, |r| r.repaired_pkts),
+            rtx_padding_pkts: rtx.map_or(0, |r| r.padding_pkts),
         }
     }
 
@@ -416,7 +440,7 @@ impl RtpTrackEngine {
         let rtx = self.outbound_rtx.as_ref();
 
         RtpOutboundTrackSnapshot {
-            ssrc: self.local_ssrc,
+            ssrc: self.local_ssrc(),
             payload_type: self.payload_type,
             codec: self.codec.clone(),
             clock_rate: self.rtcp_context.clockrate(),
@@ -442,164 +466,4 @@ impl RtpTrackEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use rtp_formats::{
-        header::RtpHeaderBuilder,
-        rtcp::{
-            receiver_report::RtcpReceiverReport, report_block::ReportBlock,
-            sdes::RtcpSourceDescriptionPacket, simple_ntp::SimpleShortNtp,
-        },
-    };
-    use tokio_util::bytes::Bytes;
-    use wire_codec::WireEncode;
-
-    use super::*;
-
-    #[test]
-    fn receiver_track_emits_periodic_rtcp_rr_even_when_publisher_sends_zero_rtcp() {
-        let t0 = Instant::now();
-        let wall0 = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
-        let anchor = ClockAnchor::new(t0, wall0);
-
-        let mut track = RtpTrackEngine::new_with_jitter(
-            0xAAAA_0001,
-            90_000,
-            16, // Low SDP b=AS:16 kbps audio/video must never panic on rtcp_bw=0!
-            Some("yams-rtsp".into()),
-            0,
-            anchor,
-            1.0,
-        )
-        .with_codec(96, "H264");
-
-        // Feed 10 RTP packets (drop seq=5 to verify loss accounting in Receiver Report!)
-        for seq in [1u16, 2, 3, 4, 6, 7, 8, 9, 10] {
-            let hdr = RtpHeaderBuilder::new()
-                .payload_type(96)
-                .sequence_number(seq)
-                .timestamp(u32::from(seq) * 3000)
-                .ssrc(0xBBBB_0002)
-                .build();
-            let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[0x65, 0x88, 0x84]));
-            track.on_inbound_rtp_packet(t0 + Duration::from_millis(u64::from(seq) * 33), &pkt);
-        }
-
-        // Before initial RTCP deadline (2500ms at jitter=1.0), poll_rtcp returns None
-        let first_deadline = track.poll_timeout();
-        assert_eq!(first_deadline, t0 + Duration::from_millis(2500));
-        assert!(
-            track
-                .poll_rtcp(t0 + Duration::from_millis(2499), 1.0)
-                .unwrap()
-                .is_none()
-        );
-
-        // At deadline, periodic RR fires deterministically without any inbound RTCP!
-        let compound = track
-            .poll_rtcp(first_deadline, 1.0)
-            .unwrap()
-            .expect("periodic RR must fire");
-        let rr = compound
-            .packets()
-            .iter()
-            .find_map(|p| match p {
-                RtcpPacket::ReceiverReport(rr) => Some(rr),
-                _ => None,
-            })
-            .expect("compound must contain ReceiverReport");
-        assert_eq!(rr.sender_ssrc, 0xAAAA_0001);
-        assert_eq!(rr.report_blocks.len(), 1);
-        assert_eq!(rr.report_blocks[0].ssrc, 0xBBBB_0002);
-        assert_eq!(rr.report_blocks[0].cumulative_packet_lost, 1);
-
-        // Subsequent non-initial RTCP deadline advances by 5000ms (at jitter=1.0)
-        assert!(track.poll_timeout() >= first_deadline + Duration::from_millis(5000));
-        let snap = track.inspect_inbound(None, first_deadline);
-        assert_eq!(snap.rr_tx_count, 1);
-        assert_eq!(snap.cumulative_lost, 1);
-    }
-
-    #[test]
-    fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
-        let t0 = Instant::now();
-        let wall0 = SystemTime::now();
-        let anchor = ClockAnchor::new(t0, wall0);
-
-        let mut track = RtpTrackEngine::new_with_jitter(
-            0x1111_2222,
-            90_000,
-            2_000_000,
-            Some("yams-sender".into()),
-            64,
-            anchor,
-            1.0,
-        )
-        .with_codec(96, "VP9");
-
-        for seq in 1..=5u16 {
-            let hdr = RtpHeaderBuilder::new()
-                .payload_type(96)
-                .sequence_number(seq)
-                .timestamp(u32::from(seq) * 3000)
-                .ssrc(0x1111_2222)
-                .build();
-            let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[1, 2, 3, 4]));
-            track.on_outbound_rtp(t0 + Duration::from_millis(u64::from(seq) * 33), &pkt);
-        }
-
-        let sr_time = t0 + Duration::from_millis(2500);
-        let sr_compound = track
-            .poll_rtcp(sr_time, 1.0)
-            .unwrap()
-            .expect("SR must fire");
-        assert!(
-            sr_compound
-                .packets()
-                .iter()
-                .any(|p| matches!(p, RtcpPacket::SenderReport(_)))
-        );
-
-        let lsr = SimpleShortNtp::from(anchor.wall_at(sr_time));
-        let dlsr = 6554; // ~100ms in 1/65536s units
-        let rr_time = sr_time + Duration::from_millis(145); // ~45ms RTT
-
-        let rb = ReportBlock::builder()
-            .ssrc(0x1111_2222)
-            .fraction_lost(0.0)
-            .cumulative_packet_lost(0)
-            .highest_sequence_number_received(5)
-            .last_sr(lsr)
-            .delay_since_last_sr(dlsr)
-            .build();
-        let mut rr = RtcpReceiverReport::builder()
-            .report_blocks(vec![rb])
-            .build()
-            .unwrap();
-        rr.sender_ssrc = 0x3333_4444;
-        let sdes = RtcpSourceDescriptionPacket::builder()
-            .cname(0x3333_4444, "viewer".to_owned())
-            .unwrap()
-            .build()
-            .unwrap();
-        let peer_compound = RtcpCompoundPacket::builder()
-            .packet(RtcpPacket::ReceiverReport(rr))
-            .packet(RtcpPacket::SourceDescription(sdes))
-            .build()
-            .unwrap();
-        let raw_rtcp = peer_compound.encode_to_bytes().unwrap();
-
-        let (_, events) = track.on_inbound_rtcp_bytes(rr_time, &raw_rtcp).unwrap();
-        assert!(events.is_empty());
-
-        let snap = track.inspect_outbound(rr_time);
-        assert_eq!(snap.sr_tx_count, 1);
-        assert_eq!(snap.rr_rx_count, 1);
-        let rtt = snap.rtt_ms.expect("RTT computed");
-        assert!(
-            (35.0..55.0).contains(&rtt),
-            "expected ~45ms RTT, got {rtt}ms"
-        );
-    }
-}
+mod tests;

@@ -12,8 +12,8 @@ use client_utils::{
     tap::{NoopTap, TapEvent, TapHandshakeEvent, WireTap},
     tls::{ClientTlsConfig, RustlsClientStream},
 };
+use media_core::MediaFrame;
 use rand::RngCore;
-use stream_center::gop::MediaFrame;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,

@@ -147,7 +147,7 @@ impl TestMoqEnv {
                 })
                 .unwrap();
             if let Ok(Ok(desc)) = rx.await
-                && (desc.video_config.is_some() || desc.audio_conifg.is_some())
+                && (desc.video_config.is_some() || desc.audio_config.is_some())
             {
                 return;
             }
@@ -245,7 +245,8 @@ fn build_video_generator(
             let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
             let obus = encode_av1_obus(&[
                 seq.to_obu().unwrap(),
-                Av1Obu::new(Av1ObuType::Frame, Bytes::from(vec![0x33; 256])),
+                // show_existing_frame = 0, frame_type = KEY_FRAME.
+                Av1Obu::new(Av1ObuType::Frame, Bytes::from(vec![0x13; 256])),
             ]);
             (
                 cfg,

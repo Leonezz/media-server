@@ -7,12 +7,13 @@ use codec_common::{
 };
 use codec_vp8::frame::Vp8FrameHeader;
 use codec_vp9::config::inspect_vp9_sample;
+use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument},
-    primitives::{FullTrackName, GroupId, Location, ObjectId, PublisherPriority},
+    primitives::{FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId},
+    transport::messages::FetchMode,
 };
-use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::Bytes;
 use wire_codec::{NaluPackaging, WireEncodeWith};
 
@@ -163,6 +164,49 @@ impl MoqEgressEngine {
                 })
             }),
         }
+    }
+
+    /// Resolve a joining FETCH against this packager's latest object. The caller
+    /// owns the request table and decides which subscriptions are eligible.
+    pub fn joining_range(
+        &self,
+        mode: &FetchMode,
+        subscribed_track: impl FnOnce(RequestId) -> Option<MoqStandardTrackKind>,
+    ) -> Option<(MoqStandardTrackKind, Location, Location)> {
+        let (kind, start, end) = match *mode {
+            FetchMode::Standalone { .. } => return None,
+            FetchMode::RelativeJoining {
+                joining_request_id,
+                joining_start_offset,
+            } => {
+                let kind = subscribed_track(joining_request_id)?;
+                let end = self.largest_location(kind).unwrap_or(Location::ZERO);
+                (
+                    kind,
+                    GroupId(end.group.0.saturating_sub(joining_start_offset)),
+                    end,
+                )
+            }
+            FetchMode::AbsoluteJoining {
+                joining_request_id,
+                joining_start_group,
+            } => {
+                let kind = subscribed_track(joining_request_id)?;
+                (
+                    kind,
+                    joining_start_group,
+                    self.largest_location(kind).unwrap_or(Location::ZERO),
+                )
+            }
+        };
+        Some((
+            kind,
+            Location {
+                group: start,
+                object: ObjectId(0),
+            },
+            end,
+        ))
     }
 
     /// Retrieve cached objects in `[start, end]` inclusive for MOQT `FETCH` servicing.
@@ -549,4 +593,52 @@ fn collect_cached_range(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joining_fetch_uses_the_active_subscription_and_latest_group() {
+        let mut egress = MoqEgressEngine::default();
+        let kind = MoqStandardTrackKind::Video;
+        let id = RequestId(2);
+        let end = Location {
+            group: GroupId(5),
+            object: ObjectId(3),
+        };
+        let video = |request| (request == id).then_some(kind);
+        let relative = |offset| FetchMode::RelativeJoining {
+            joining_request_id: id,
+            joining_start_offset: offset,
+        };
+        assert!(egress.joining_range(&relative(1), |_| None).is_none());
+        assert_eq!(
+            egress.joining_range(&relative(1), video),
+            Some((kind, Location::ZERO, Location::ZERO))
+        );
+
+        let object = PackagedMoqObject {
+            track: kind,
+            group_id: end.group,
+            object_id: end.object,
+            publisher_priority: kind.default_publisher_priority(),
+            properties: vec![],
+            payload: Bytes::new(),
+            is_keyframe: false,
+        };
+        push_to_group_cache(&mut egress.video_cache, 1, &object);
+        let absolute = FetchMode::AbsoluteJoining {
+            joining_request_id: id,
+            joining_start_group: GroupId(4),
+        };
+        for (mode, group) in [(relative(2), 3), (relative(9), 0), (absolute, 4)] {
+            let start = Location {
+                group: GroupId(group),
+                object: ObjectId(0),
+            };
+            assert_eq!(egress.joining_range(&mode, video), Some((kind, start, end)));
+        }
+    }
 }

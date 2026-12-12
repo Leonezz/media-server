@@ -19,15 +19,16 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 
-client-utils = { workspace = true, default-features = false }
+client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
 codec-common = { workspace = true }
 moq-adapter = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }
-stream-center = { workspace = true }
+media-core = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+stream-center = { workspace = true }
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }
 codec-h264 = { workspace = true }

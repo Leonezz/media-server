@@ -38,6 +38,7 @@ members = [
     "wire/macros",
     "observability",
     "streamcenter",
+    "media-core",
     "debug_tools",
     "yam_server",
     "stun_client",
@@ -53,6 +54,7 @@ authors = ["zhuwenq <zhuwenqa@outlook.com>"]
 repository = "https://github.com/leonezz/media-server"
 
 [workspace.dependencies]
+bytes = "1"
 tokio = "1.54.1"
 tokio-util = "0.7.20"
 tracing = "0.1.44"
@@ -140,9 +142,10 @@ codec-av1 = { path = "codec/av1" }
 amf-formats = { path = "formats/amf" }
 flv-formats = { path = "formats/flv" }
 iana-formats = { path = "formats/iana" }
+ice-formats = { path = "formats/ice" }
 moq-formats = { path = "formats/moq" }
 rtmp-formats = { path = "formats/rtmp" }
-rtp-formats = { path = "formats/rtp" }
+rtp-formats = { path = "formats/rtp", default-features = false }
 rtsp-formats = { path = "formats/rtsp" }
 sdp-formats = { path = "formats/sdp" }
 stun-formats = { path = "formats/stun" }
@@ -176,6 +179,7 @@ utils = { path = "utils" }
 wire-codec = { path = "wire" }
 wire-macros = { path = "wire/macros" }
 
+media-core = { path = "media-core" }
 stream-center = { path = "streamcenter" }
 flv-adapter = { path = "adapters/flv" }
 moq-adapter = { path = "adapters/moq" }

@@ -24,7 +24,7 @@ uuid = { workspace = true, features = ["v4"] }
 codec-common = { workspace = true }
 observability = { workspace = true }
 rtp-adapter = { workspace = true }
-rtp-formats = { workspace = true }
+rtp-formats = { workspace = true, features = ["codecs"] }
 rtp-session = { workspace = true }
 sdp-formats = { workspace = true }
 server-utils = { workspace = true }
@@ -35,3 +35,6 @@ utils = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+codec-aac = { workspace = true }

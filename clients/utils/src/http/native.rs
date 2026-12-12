@@ -13,7 +13,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, MaybeTlsStream,
+        HttpResponseHead, transport::MaybeTlsStream,
     },
     tap::{
         HttpBodyKind, MAX_HTTP_HEAD_BYTES, NoopTap, TapDir, TapEvent, TapSignalingEvent, WireTap,
@@ -524,8 +524,7 @@ impl HttpClientBackend for NativeHttp1Backend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Connection<T>> {
-        let (stream, _local, _peer) =
-            MaybeTlsStream::dial(endpoint, tls_cfg, connect_timeout, &tap).await?;
+        let stream = MaybeTlsStream::dial(endpoint, tls_cfg, connect_timeout, &tap).await?;
         Ok(NativeHttp1Connection {
             stream,
             codec: Http1ClientCodec::new(),

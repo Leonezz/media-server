@@ -1,0 +1,619 @@
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+};
+use flv_formats::tag::flv_tag_header::{FLVTagHeader, FLVTagType};
+use rtmp_formats::{
+    chunk::{ChunkMessageCommonHeader, reader::Reader, writer::Writer},
+    commands::{
+        ConnectCommandRequest, CreateStreamCommandRequest, DeleteStreamCommand, PauseCommand,
+        PlayCommand, PublishCommand, ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands,
+        SeekCommand,
+    },
+    handshake::{C0S0Packet, C1S1Packet, Version, consts::RTMP_HANDSHAKE_SIZE},
+    protocol_control::{ProtocolControlMessage, SetChunkSize},
+};
+use stream_center::gop::MediaFrame;
+use tokio_util::bytes::Bytes;
+use wire_codec::{ByteWriter, WireEncode};
+
+use super::*;
+use crate::errors::RtmpServerError;
+
+fn test_config() -> RtmpSessionConfig {
+    RtmpSessionConfig {
+        chunk_size: 4096,
+        write_timeout_ms: 5_000,
+        read_timeout_ms: 10_000,
+    }
+}
+
+fn sample_vp8_keyframe(ts_ms: u64) -> MediaFrame {
+    MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(&[
+                0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00,
+            ]),
+        },
+    }
+}
+
+fn drive_simple_handshake(engine: &mut RtmpSessionEngine, now: Instant) -> BytesMut {
+    let mut client_hs = BytesMut::new();
+    C0S0Packet {
+        version: Version::V3,
+    }
+    .encode(&mut ByteWriter::new(&mut client_hs))
+    .unwrap();
+    C1S1Packet {
+        timestamp: Duration::from_millis(100),
+        zeros: 0,
+        random_bytes: [0x11; 1528],
+    }
+    .encode(&mut ByteWriter::new(&mut client_hs))
+    .unwrap();
+    client_hs.extend_from_slice(&[0x22; RTMP_HANDSHAKE_SIZE]);
+
+    engine.feed_inbound(now, &client_hs);
+    let ev = engine
+        .step(now, 200, &[0x33; 1528], &[0x44; 1528])
+        .unwrap()
+        .expect("expected HandshakeCompleted");
+    assert!(matches!(
+        ev,
+        RtmpEngineEvent::HandshakeCompleted {
+            mode: RtmpHandshakeMode::Simple
+        }
+    ));
+    let mut out = engine.take_outbound(now);
+    // Strip S0+S1+S2 (3073 bytes), leaving post-handshake SetChunkSize chunk!
+    out.advance(1 + 2 * RTMP_HANDSHAKE_SIZE);
+    out
+}
+
+fn decode_all_s2c(reader: &mut Reader, mut bytes: BytesMut) -> Vec<ChunkMessage> {
+    let mut msgs = Vec::new();
+    while !bytes.is_empty() {
+        match reader.read(&mut bytes, false) {
+            Ok(Some(msg)) => {
+                if let RtmpChunkMessageBody::ProtocolControl(
+                    ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
+                ) = &msg.chunk_message_body
+                {
+                    reader.set_chunk_size(*chunk_size as usize);
+                }
+                msgs.push(msg);
+            }
+            Ok(None) => break,
+            Err(ChunkMessageError::IncompleteChunk) => continue,
+            Err(e) => panic!("unexpected s2c decode error: {e:?}"),
+        }
+    }
+    msgs
+}
+
+fn sample_connect_request(app: &str, tc_url: &str) -> ConnectCommandRequest {
+    ConnectCommandRequest::new(ConnectCommandRequestObject {
+        app: app.to_owned(),
+        flash_version: "FMLE/3.0".to_owned(),
+        tc_url: tc_url.to_owned(),
+        four_cc_list: Some(vec!["hvc1".to_owned(), "av01".to_owned()]),
+        ..Default::default()
+    })
+}
+
+fn test_media_header(timestamp: u32) -> ChunkMessageCommonHeader {
+    ChunkMessageCommonHeader {
+        basic_header: chunk::ChunkBasicHeader::new(0, 6).unwrap(),
+        timestamp,
+        message_length: 0,
+        message_type_id: rtmp_formats::message::RtmpMessageType::Audio.into(),
+        message_stream_id: 1,
+        extended_timestamp_enabled: false,
+    }
+}
+
+#[test]
+fn enhanced_aac_uses_asc_across_ordinary_and_aggregate_tags_and_resets_on_republish() {
+    let now = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    let reply = RtmpPublishReply::PublishCommand {
+        publishing_type: "live".into(),
+    };
+    engine.accept_publish(now, &reply).unwrap();
+    let audio = |body| RtmpUserMessageBody::Audio {
+        payload: Bytes::from_static(body),
+    };
+    // 44.1 kHz mono ASC, then Enhanced AAC with a 500,000 ns ModEx offset.
+    let config = b"\x90mp4a\x12\x08";
+    let sample = b"\x97\x02\x07\xa1\x20\x01mp4a\x01\x02\x03";
+    let cfg = engine
+        .demux_rtmp_media(&test_media_header(0), audio(config))
+        .unwrap();
+    let [MediaFrame::AudioConfig { audio_format, .. }] = cfg.as_slice() else {
+        panic!("expected config")
+    };
+    assert_eq!(audio_format.sample_rate.as_hz(), 44_100);
+    assert_eq!(audio_format.channels.count(), 1);
+    let ordinary = engine
+        .demux_rtmp_media(&test_media_header(20), audio(sample))
+        .unwrap();
+    // Aggregate carries offsets relative to the first sub-tag. The empty
+    // sequence end is a control marker and emits no media frame.
+    let mut aggregate = BytesMut::new();
+    for (timestamp, bytes) in [(500, sample.as_slice()), (520, sample), (530, b"\x92mp4a")] {
+        let hdr = FLVTagHeader {
+            tag_type: FLVTagType::Audio,
+            data_size: bytes.len() as u32,
+            timestamp,
+            filter_enabled: false,
+        };
+        hdr.encode(&mut ByteWriter::new(&mut aggregate)).unwrap();
+        aggregate.extend_from_slice(bytes);
+        ByteWriter::new(&mut aggregate).write_u32_be(11 + bytes.len() as u32);
+    }
+    let batched = engine
+        .demux_rtmp_media(
+            &test_media_header(40),
+            RtmpUserMessageBody::Aggregate {
+                payload: aggregate.freeze(),
+            },
+        )
+        .unwrap();
+    assert_eq!(ordinary.len(), 1);
+    assert_eq!(batched.len(), 2);
+    for (frame, ms) in ordinary.iter().chain(&batched).zip([20, 40, 60]) {
+        let MediaFrame::Audio {
+            frame_info,
+            payload,
+        } = frame
+        else {
+            panic!("expected AAC")
+        };
+        assert_eq!(frame_info.format, *audio_format);
+        assert_eq!(payload.as_ref(), &[1, 2, 3]);
+        assert_eq!(frame_info.timestamp_nano, ms * 1_000_000 + 500_000);
+    }
+    engine
+        .handle_delete_stream(DeleteStreamCommand::new(1.0))
+        .unwrap();
+    engine.accept_publish(now, &reply).unwrap();
+    // The new stream may use another track ID on the same connection.
+    let next = engine
+        .demux_rtmp_media(&test_media_header(0), audio(b"\x95\x00mp4a\x07\x11\x90"))
+        .unwrap();
+    assert!(
+        matches!(&next[0], MediaFrame::AudioConfig {audio_format, ..}
+        if audio_format.sample_rate.as_hz() == 48_000 && audio_format.channels.count() == 2)
+    );
+}
+
+#[test]
+fn legacy_aac_sequence_header_overrides_placeholder_stereo_flags() {
+    let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+    let mut decode = |body| {
+        engine
+            .demux_rtmp_media(
+                &test_media_header(0),
+                RtmpUserMessageBody::Audio {
+                    payload: Bytes::from_static(body),
+                },
+            )
+            .unwrap()
+    };
+    decode(b"\xaf\x00\x12\x08");
+    let frames = decode(b"\xaf\x01\x01\x02");
+    assert!(matches!(&frames[0], MediaFrame::Audio { frame_info, .. }
+        if frame_info.format.channels.count() == 1));
+}
+
+#[test]
+fn playback_encodes_the_viewed_streams_nalu_length_independently_of_ingress() {
+    let now = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    // Ingest AVC with a one-byte length prefix, then play an AVC source with two.
+    let video = |body| RtmpUserMessageBody::Video {
+        payload: Bytes::from_static(body),
+    };
+    engine
+        .demux_rtmp_media(
+            &test_media_header(0),
+            video(b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xfc\xe0\x00"),
+        )
+        .unwrap();
+    let frames = engine
+        .demux_rtmp_media(
+            &test_media_header(10),
+            video(b"\x17\x01\x00\x00\x00\x04\x65\x01\x02\x03"),
+        )
+        .unwrap();
+    let config = FlvDemuxState::default()
+        .demux_body(
+            FLVTagType::Video,
+            0,
+            Bytes::from_static(b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xfd\xe0\x00"),
+        )
+        .unwrap();
+    engine.accept_play(now).unwrap();
+    engine.push_egress_frame(now, &config[0]).unwrap();
+    engine.push_egress_frame(now, &frames[0]).unwrap();
+    assert_eq!(engine.ingress_demux.video_nalu_length_for(0), 1);
+    let messages = decode_all_s2c(&mut Reader::new(), engine.take_outbound(now));
+    assert!(messages.iter().any(|m| matches!(&m.chunk_message_body,
+        RtmpChunkMessageBody::RtmpUserMessage(body)
+            if matches!(body.as_ref(), RtmpUserMessageBody::Video { payload }
+                if payload.as_ref() == b"\x17\x01\x00\x00\x00\x00\x04\x65\x01\x02\x03")
+    )));
+}
+
+#[test]
+fn publish_rejects_distinct_tracks_in_one_tag_or_across_tags() {
+    use flv_adapter::errors::FlvAdapterError;
+
+    let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+    let video = |bytes| RtmpUserMessageBody::Video {
+        payload: Bytes::from_static(bytes),
+    };
+    let audio = |bytes| RtmpUserMessageBody::Audio {
+        payload: Bytes::from_static(bytes),
+    };
+    let mut decode = |body| engine.demux_rtmp_media(&test_media_header(0), body);
+    // ManyTracks, one pair containing ID 0 and another with no ID 0.
+    for msg in [
+        video(b"\x96\x11vp08\x00\x00\x00\x01\x11\x07\x00\x00\x01\x11"),
+        audio(b"\x95\x10mp4a\x05\x00\x00\x02\x12\x08\x07\x00\x00\x02\x11\x90"),
+    ] {
+        assert!(matches!(
+            decode(msg),
+            Err(RtmpServerError::FlvAdapterError(
+                FlvAdapterError::MultipleTracks(_)
+            ))
+        ));
+    }
+    let frames = decode(video(b"\x96\x01vp08\x07\x11\x00\x01")).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].video_layer(), None);
+    assert!(decode(video(b"\x96\x01vp08\x06\x11\x00\x01")).is_err());
+    decode(audio(b"\x95\x00mp4a\x07\x11\x90")).unwrap();
+    assert!(decode(audio(b"\x95\x00mp4a\x06\x12\x08")).is_err());
+}
+
+#[test]
+fn sans_io_publish_pipeline_and_aggregate_over_4_3_seconds_no_panic() {
+    let t0 = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), t0);
+    let mut s2c_reader = Reader::new();
+
+    let post_hs = drive_simple_handshake(&mut engine, t0);
+    let hs_msgs = decode_all_s2c(&mut s2c_reader, post_hs);
+    assert_eq!(hs_msgs.len(), 1);
+
+    // Client pipelines Connect + CreateStream + Publish("cam1?token=xyz") + Aggregate at t=10_000ms (> 4.295s!)
+    let mut c2s = Writer::new();
+    c2s.write_set_chunk_size(4096).unwrap();
+    c2s.write_connect_request(sample_connect_request("live", "rtmp://127.0.0.1/live"))
+        .unwrap();
+    c2s.write_create_stream_request(CreateStreamCommandRequest::new(2.0))
+        .unwrap();
+    c2s.write_publish_request(PublishCommand::new("cam1?token=secret123", "live"))
+        .unwrap();
+
+    // Build an Aggregate message at timestamp 10_000ms (> u32::MAX / 1_000_000 = 4294ms!)
+    // containing an Enhanced-FLV VP8 keyframe sub-tag at sub-timestamp 500ms and another at 533ms.
+    let vp8_frame = sample_vp8_keyframe(0);
+    let flv_tag = flv_adapter::media_frame_to_flv_tag(&vp8_frame, 4).unwrap();
+    let sub_body = flv_tag.body_with_filter.encode_to_bytes().unwrap();
+
+    let mut agg_payload = BytesMut::new();
+    for sub_ts in [500u32, 533u32] {
+        let hdr = FLVTagHeader {
+            tag_type: FLVTagType::Video,
+            data_size: sub_body.len() as u32,
+            timestamp: sub_ts,
+            filter_enabled: false,
+        };
+        let prev_size = 11 + sub_body.len() as u32;
+        hdr.encode(&mut ByteWriter::new(&mut agg_payload)).unwrap();
+        agg_payload.extend_from_slice(&sub_body);
+        ByteWriter::new(&mut agg_payload).write_u32_be(prev_size);
+    }
+
+    c2s.write(
+        ChunkMessage {
+            header: ChunkMessageCommonHeader {
+                basic_header: rtmp_formats::chunk::ChunkBasicHeader::new(0, 6).unwrap(),
+                timestamp: 10_000,
+                message_length: agg_payload.len() as u32,
+                message_type_id: rtmp_formats::message::RtmpMessageType::Aggregate.into(),
+                message_stream_id: 1,
+                extended_timestamp_enabled: false,
+            },
+            chunk_message_body: RtmpChunkMessageBody::RtmpUserMessage(Box::new(
+                RtmpUserMessageBody::Aggregate {
+                    payload: agg_payload.freeze(),
+                },
+            )),
+        },
+        amf_formats::Version::Amf0,
+    )
+    .unwrap();
+
+    // Feed the entire pipelined stream at once!
+    engine.feed_inbound(t0, &c2s.take_bytes());
+
+    // 1. Connected event
+    let ev1 = engine
+        .step(t0, 200, &[0; 1528], &[0; 1528])
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev1, RtmpEngineEvent::Connected(_)));
+
+    // 2. PublishRequested event (with parsed query param `token=secret123`!)
+    // Notice Aggregate behind `publish` is preserved in `in_buf` while `PendingPublish`!
+    let ev2 = engine
+        .step(t0, 200, &[0; 1528], &[0; 1528])
+        .unwrap()
+        .unwrap();
+    let reply = match ev2 {
+        RtmpEngineEvent::PublishRequested {
+            app,
+            stream_name,
+            stream_context,
+            reply,
+        } => {
+            assert_eq!(app, "live");
+            assert_eq!(stream_name, "cam1");
+            assert_eq!(
+                stream_context.get("token").map(String::as_str),
+                Some("secret123")
+            );
+            reply
+        }
+        other => panic!("expected PublishRequested, got {other:?}"),
+    };
+    assert!(
+        engine
+            .step(t0, 200, &[0; 1528], &[0; 1528])
+            .unwrap()
+            .is_none()
+    );
+
+    // Host approves publish
+    engine.accept_publish(t0, &reply).unwrap();
+
+    // 3. Pipelined Aggregate message now demuxes cleanly into 2 VP8 frames at 10_000ms and 10_033ms!
+    let ev3 = engine
+        .step(t0, 200, &[0; 1528], &[0; 1528])
+        .unwrap()
+        .unwrap();
+    match ev3 {
+        RtmpEngineEvent::IngressMediaFrames(frames) => {
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].get_presentation_timestamp_ns(), 10_000_000_000);
+            assert_eq!(frames[1].get_presentation_timestamp_ns(), 10_033_000_000);
+        }
+        other => panic!("expected IngressMediaFrames, got {other:?}"),
+    }
+}
+
+#[test]
+fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
+    let t0 = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), t0);
+    let mut s2c_reader = Reader::new();
+    let _ = decode_all_s2c(&mut s2c_reader, drive_simple_handshake(&mut engine, t0));
+
+    let mut c2s = Writer::new();
+    c2s.write_window_ack_size_message(32).unwrap();
+    c2s.write_connect_request(sample_connect_request("live", "rtmp://127.0.0.1/live"))
+        .unwrap();
+    c2s.write_create_stream_request(CreateStreamCommandRequest::new(2.0))
+        .unwrap();
+    c2s.write_play_request(PlayCommand::new("room42", -2, -1, true))
+        .unwrap();
+
+    engine.feed_inbound(t0, &c2s.take_bytes());
+    assert!(matches!(
+        engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap(),
+        Some(RtmpEngineEvent::Connected(_))
+    ));
+    assert!(matches!(
+        engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap(),
+        Some(RtmpEngineEvent::PlayRequested {
+            stream_name,
+            reset: true,
+            ..
+        }) if stream_name == "room42"
+    ));
+
+    engine.accept_play(t0).unwrap();
+    let _ = decode_all_s2c(&mut s2c_reader, engine.take_outbound(t0));
+    assert!(engine.is_playing());
+
+    // Push a VP8 video frame -> delivered (`Ok(true)`)
+    let video_frame = sample_vp8_keyframe(33);
+    assert!(engine.push_egress_frame(t0, &video_frame).unwrap());
+    let _ = decode_all_s2c(&mut s2c_reader, engine.take_outbound(t0));
+
+    // While actively playing, viewer sends `Ack(4096)`, `PingRequest(7777)`, and `ReceiveVideo(false)`!
+    c2s.write_acknowledgement_message(4096).unwrap();
+    c2s.write_ping_request(7777).unwrap();
+    c2s.write_receive_video_request(ReceiveVideoCommand::new(false))
+        .unwrap();
+
+    engine.feed_inbound(t0, &c2s.take_bytes());
+    assert!(
+        engine
+            .step(t0, 0, &[0; 1528], &[0; 1528])
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.peer_acked_sequence(), Some(4096));
+    assert!(!engine.play_state().unwrap().receive_video);
+
+    // Verify server emitted PingResponse(7777) (and Acknowledgement due to WindowAckSize=64)!
+    let s2c_msgs = decode_all_s2c(&mut s2c_reader, engine.take_outbound(t0));
+    assert!(s2c_msgs.iter().any(|m| matches!(
+        m.chunk_message_body,
+        RtmpChunkMessageBody::UserControl(UserControlEvent::PingResponse { timestamp: 7777 })
+    )));
+    assert!(s2c_msgs.iter().any(|m| matches!(
+        m.chunk_message_body,
+        RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::Ack(_))
+    )));
+
+    // Coded video frame is now filtered out (`Ok(false)`), without blocking or panicking!
+    assert!(!engine.push_egress_frame(t0, &video_frame).unwrap());
+
+    // Viewer sends Pause(true) -> Pause.Notify, then Pause(false) + ReceiveVideo(true) -> video resumes!
+    c2s.write_pause_request(PauseCommand::new(true, 0)).unwrap();
+    engine.feed_inbound(t0, &c2s.take_bytes());
+    let _ = engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap();
+    assert!(engine.play_state().unwrap().paused);
+    let pause_msgs = decode_all_s2c(&mut s2c_reader, engine.take_outbound(t0));
+    assert!(pause_msgs.iter().any(|m| matches!(
+        &m.chunk_message_body,
+        RtmpChunkMessageBody::RtmpUserMessage(body)
+            if matches!(**body, RtmpUserMessageBody::S2Command(RtmpS2CCommands::OnStatus(_)))
+    )));
+
+    c2s.write_receive_video_request(ReceiveVideoCommand::new(true))
+        .unwrap();
+    c2s.write_pause_request(PauseCommand::new(false, 0))
+        .unwrap();
+    engine.feed_inbound(t0, &c2s.take_bytes());
+    let _ = engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap();
+    let _ = engine.take_outbound(t0);
+    assert!(engine.push_egress_frame(t0, &video_frame).unwrap());
+}
+
+#[test]
+fn repeated_publish_is_idempotent_only_for_the_active_target() {
+    let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+    engine
+        .handle_c2s_command(
+            RtmpC2SCommands::Connect(sample_connect_request("live?region=eu", "rtmp://host/live")),
+            &test_media_header(0),
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::Connected(_))
+    ));
+    let publish = |name: &str| RtmpC2SCommands::Publish(PublishCommand::new(name, "live"));
+    engine
+        .handle_c2s_command(publish("one?token=first"), &test_media_header(0))
+        .unwrap();
+    let Some(RtmpEngineEvent::PublishRequested { reply, .. }) = engine.events.pop_front() else {
+        panic!("expected first publish request");
+    };
+    engine.accept_publish(Instant::now(), &reply).unwrap();
+    engine
+        .handle_c2s_command(publish("one?token=first"), &test_media_header(0))
+        .unwrap();
+    assert!(engine.is_publishing());
+    assert!(engine.events.is_empty());
+
+    engine
+        .handle_c2s_command(publish("two"), &test_media_header(0))
+        .unwrap();
+    assert_eq!(engine.phase(), &RtmpEnginePhase::PendingPublish);
+    let Some(RtmpEngineEvent::PublishRequested {
+        stream_name,
+        stream_context,
+        ..
+    }) = engine.events.pop_front()
+    else {
+        panic!("the host must authorize a different target");
+    };
+    assert_eq!(stream_name, "two");
+    assert_eq!(stream_context.get("region").map(String::as_str), Some("eu"));
+    assert!(!stream_context.contains_key("token"));
+}
+
+#[test]
+fn pre_publish_media_and_seek_do_not_panic_and_timeouts_are_deterministic() {
+    let t0 = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), t0);
+    let _ = drive_simple_handshake(&mut engine, t0);
+
+    let mut c2s = Writer::new();
+    c2s.write_connect_request(sample_connect_request("live", "rtmp://127.0.0.1/live"))
+        .unwrap();
+    // Send unexpected Video before `publish` + `Seek` (previously `unreachable!()` and `todo!()`)!
+    c2s.write_video(Bytes::from_static(&[0x17, 0x00, 0x00, 0x00, 0x00]), 0)
+        .unwrap();
+    c2s.write_seek_request(SeekCommand::new(1000)).unwrap();
+
+    engine.feed_inbound(t0, &c2s.take_bytes());
+    let _ = engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap();
+    assert!(
+        engine
+            .step(t0, 0, &[0; 1528], &[0; 1528])
+            .unwrap()
+            .is_none()
+    );
+
+    // `out_buf` is non-empty (Connect response + Seek error response), so write_timeout (5s)
+    // fires before read_timeout (10s)!
+    assert_eq!(engine.poll_timeout(), Some(t0 + Duration::from_secs(5)));
+    assert_eq!(
+        engine.handle_timeout(t0 + Duration::from_secs(5)),
+        Some(RtmpTimeoutKind::WriteStall)
+    );
+    assert_eq!(engine.phase(), &RtmpEnginePhase::Closed);
+
+    // Verify ReadIdle when `out_buf` is drained:
+    let mut idle_engine = RtmpSessionEngine::new(test_config(), t0);
+    assert_eq!(
+        idle_engine.poll_timeout(),
+        Some(t0 + Duration::from_secs(10))
+    );
+    assert_eq!(
+        idle_engine.handle_timeout(t0 + Duration::from_secs(9)),
+        None
+    );
+    assert_eq!(
+        idle_engine.handle_timeout(t0 + Duration::from_secs(10)),
+        Some(RtmpTimeoutKind::ReadIdle)
+    );
+}
+
+#[test]
+fn peer_bandwidth_acknowledges_only_changes_to_the_effective_window() {
+    use rtmp_formats::protocol_control::SetPeerBandWidthLimitType::{Dynamic, Hard, Soft};
+
+    let now = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    let mut reader = Reader::new();
+    let _ = decode_all_s2c(&mut reader, drive_simple_handshake(&mut engine, now));
+    let mut writer = Writer::new();
+    for (size, kind, expected, reply) in [
+        (500, Hard, 500, true),
+        (600, Dynamic, 600, true),
+        (700, Soft, 600, false),
+        (800, Dynamic, 600, false),
+        (400, Soft, 400, true),
+    ] {
+        writer.write_set_peer_bandwidth(size, kind).unwrap();
+        engine.feed_inbound(now, &writer.take_bytes());
+        assert!(
+            engine
+                .step(now, 0, &[0; 1528], &[0; 1528])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(engine.stats().peer_bandwidth, Some(expected));
+        let messages = decode_all_s2c(&mut reader, engine.take_outbound(now));
+        assert_eq!(messages.len(), usize::from(reply));
+        if reply {
+            assert!(matches!(&messages[0].chunk_message_body,
+                RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::WindowAckSize(ack)) if ack.size == expected));
+        }
+    }
+}

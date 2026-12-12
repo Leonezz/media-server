@@ -9,10 +9,7 @@ use codec_hevc::nalu::{
     HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType, HevcTemporalIdPlus1,
 };
 use tokio_util::bytes::{Bytes, BytesMut};
-use utils::{
-    random::{random_u16, random_u32},
-    traits::buffer::GenericSequencer,
-};
+use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{

@@ -1,7 +1,7 @@
 use std::{collections::HashMap, net::SocketAddr, time::SystemTime};
 
 use codec_common::{
-    audio::AudioConfig,
+    audio::{AudioCodecCommon, AudioConfig},
     video::{VideoCodecCommon, VideoConfig},
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,11 @@ pub struct StreamTrackIds {
     /// Video codec negotiated at signaling time (e.g. WHIP SDP Offer) before the first RTP keyframe arrives.
     #[serde(skip)]
     pub announced_video_codec: Option<VideoCodecCommon>,
+    #[serde(skip)]
+    pub announced_audio_codec: Option<AudioCodecCommon>,
+    /// True when signaling supplies an exhaustive track list, including absent tracks.
+    #[serde(skip)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +86,11 @@ pub enum StreamCenterEvent {
         context: HashMap<String, String>,
         result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
     },
+    /// Internal completion. Ignore this notification if a new publication owns the name.
+    SourceEnded {
+        stream_id: StreamIdentifier,
+        publication_id: Uuid,
+    },
     Unpublish {
         stream_id: StreamIdentifier,
         result_sender: oneshot::Sender<StreamCenterResult<()>>,
@@ -95,7 +105,7 @@ pub enum StreamCenterEvent {
     Unsubscribe {
         stream_id: StreamIdentifier,
         uuid: Uuid,
-        result_sender: oneshot::Sender<StreamCenterResult<()>>,
+        result_sender: Option<oneshot::Sender<StreamCenterResult<()>>>,
     },
     Describe {
         stream_id: StreamIdentifier,
@@ -140,13 +150,14 @@ impl From<&SubscribeHandler> for SubscriberInfo {
 
 #[derive(Debug)]
 pub struct StreamDescription {
+    pub snapshot: TrackSnapshot,
     pub publish_protocol: PublishProtocol,
     pub publisher_endpoint: EndpointInfo,
     pub track_ids: StreamTrackIds,
     pub stream_id: StreamIdentifier,
     pub video_config: Option<VideoConfig>,
     pub has_video: bool,
-    pub audio_conifg: Option<AudioConfig>,
+    pub audio_config: Option<AudioConfig>,
     pub has_audio: bool,
     pub publish_start_time: SystemTime,
     pub subscribers: HashMap<Uuid, SubscriberInfo>,
@@ -154,11 +165,127 @@ pub struct StreamDescription {
 
 #[derive(Debug)]
 pub struct SubscribeResponse {
+    pub snapshot: TrackSnapshot,
     pub subscribe_id: Uuid,
     pub has_video: bool,
     pub has_audio: bool,
     pub available_layers: Vec<String>,
     pub selected_layer: Option<String>,
-    pub media_receiver: mpsc::Receiver<MediaFrame>,
+    pub media_receiver: MediaReceiver,
     pub control_sender: mpsc::Sender<StreamControl>,
+}
+
+/// Unknown is distinct from an explicitly absent track (e.g. a video-only offer).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrackState<C> {
+    #[default]
+    Unknown,
+    Absent,
+    Present {
+        codec: C,
+        revision: u64,
+    },
+}
+
+impl<C: Copy> TrackState<C> {
+    pub fn codec(&self) -> Option<C> {
+        match self {
+            Self::Present { codec, .. } => Some(*codec),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, codec: C, changed: bool) {
+        let revision = match self {
+            Self::Present { revision, .. } => *revision,
+            _ => 0,
+        };
+        *self = Self::Present {
+            codec,
+            revision: revision + u64::from(changed),
+        };
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackSnapshot {
+    pub publication_id: Uuid,
+    pub audio: TrackState<AudioCodecCommon>,
+    pub video: TrackState<VideoCodecCommon>,
+    pub layers: HashMap<String, TrackState<VideoCodecCommon>>,
+}
+
+impl TrackSnapshot {
+    pub fn for_layer(&self, rid: Option<&str>) -> TrackState<VideoCodecCommon> {
+        rid.and_then(|v| self.layers.get(v))
+            .copied()
+            .unwrap_or(self.video)
+    }
+
+    pub(crate) fn published(ids: &StreamTrackIds) -> Self {
+        fn initial<C>(codec: Option<C>, complete: bool) -> TrackState<C> {
+            match codec {
+                Some(codec) => TrackState::Present { codec, revision: 0 },
+                None if complete => TrackState::Absent,
+                None => TrackState::Unknown,
+            }
+        }
+        let video = initial(ids.announced_video_codec, ids.complete);
+        Self {
+            publication_id: Uuid::now_v7(),
+            audio: initial(ids.announced_audio_codec, ids.complete),
+            video,
+            layers: ids
+                .simulcast_rids
+                .iter()
+                .map(|rid| (rid.clone(), video))
+                .collect(),
+        }
+    }
+}
+
+/// The receiver owns the registration even while the subscribe reply is in flight.
+/// Moving it into a protocol session transfers cleanup, including cancellation paths.
+#[derive(Debug)]
+pub struct MediaReceiver {
+    pub(crate) inner: mpsc::Receiver<MediaFrame>,
+    pub(crate) center: mpsc::WeakUnboundedSender<StreamCenterEvent>,
+    pub(crate) stream_id: StreamIdentifier,
+    pub(crate) id: Uuid,
+}
+
+impl MediaReceiver {
+    pub async fn recv(&mut self) -> Option<MediaFrame> {
+        self.inner.recv().await
+    }
+    pub async fn recv_many(&mut self, dst: &mut Vec<MediaFrame>, limit: usize) -> usize {
+        self.inner.recv_many(dst, limit).await
+    }
+    pub fn try_recv(&mut self) -> Result<MediaFrame, mpsc::error::TryRecvError> {
+        self.inner.try_recv()
+    }
+    pub fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<MediaFrame>> {
+        self.inner.poll_recv(cx)
+    }
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
+
+impl Drop for MediaReceiver {
+    fn drop(&mut self) {
+        if let Some(center) = self.center.upgrade() {
+            let _ = center.send(StreamCenterEvent::Unsubscribe {
+                stream_id: self.stream_id.clone(),
+                uuid: self.id,
+                result_sender: None,
+            });
+        }
+    }
 }

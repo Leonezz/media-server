@@ -15,6 +15,11 @@ use tokio::{
 };
 use tokio_util::bytes::Bytes;
 
+mod outbound;
+mod resolver;
+pub use outbound::{WriteError, WriteQueue};
+pub use resolver::resolve_ice_servers;
+
 /// Identifier distinguishing local transport endpoints inside `IceAgent` and WebRTC sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportId {
@@ -282,7 +287,6 @@ const WEBRTC_UDP_SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
 
 fn bind_udp_v4(addr: SocketAddr) -> io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(true)?;
     let _ = sock.set_recv_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
     let _ = sock.set_send_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
     sock.set_nonblocking(true)?;
@@ -293,7 +297,6 @@ fn bind_udp_v4(addr: SocketAddr) -> io::Result<UdpSocket> {
 fn bind_udp_v6_only(addr: SocketAddr) -> io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_only_v6(true)?;
-    sock.set_reuse_address(true)?;
     let _ = sock.set_recv_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
     let _ = sock.set_send_buffer_size(WEBRTC_UDP_SOCKET_BUF_SIZE);
     sock.set_nonblocking(true)?;
@@ -358,4 +361,26 @@ fn bind_tcp_v6_only(addr: SocketAddr) -> io::Result<TcpListener> {
     sock.bind(&addr.into())?;
     sock.listen(512)?;
     TcpListener::from_std(sock.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dual_stack_udp_port_belongs_to_one_dispatcher() {
+        let bound = bind_dual_stack_udp("0.0.0.0", 0).unwrap();
+        let port = bound.port;
+        for address in ["0.0.0.0", "::"] {
+            if address == "::" && bound.v6.is_none() {
+                continue;
+            }
+            assert!(matches!(
+                bind_dual_stack_udp(address, port),
+                Err(err) if err.kind() == io::ErrorKind::AddrInUse
+            ));
+        }
+        drop(bound);
+        assert_eq!(bind_dual_stack_udp("0.0.0.0", port).unwrap().port, port);
+    }
 }

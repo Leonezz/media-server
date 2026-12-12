@@ -16,13 +16,13 @@ use codec_common::{
 };
 use codec_vp8::frame::Vp8FrameHeader;
 use codec_vp9::config::inspect_vp9_sample;
+use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LOC_MICROSECOND_TIMESCALE, LocHeaderView, LocProperty},
     msf::{MsfCatalog, MsfCatalogDocument, MsfTrack, MsfTrackRole},
     primitives::{FullTrackName, GroupId, ObjectId},
 };
-use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::Bytes;
 
 use crate::{

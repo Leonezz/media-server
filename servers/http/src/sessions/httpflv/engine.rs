@@ -101,6 +101,7 @@ impl FlvStreamMuxEngine {
                 return Ok(None);
             }
             MediaFrame::AudioConfig { config, .. } => {
+                self.audio_suppressed_by_legacy = false;
                 if !self.config.has_audio {
                     self.has_audio_sequence_header = true;
                     return Ok(None);
@@ -127,12 +128,20 @@ impl FlvStreamMuxEngine {
                     metadata.width = None;
                     metadata.height = None;
                     metadata.frame_rate = None;
+                    metadata.video_data_rate = None;
                 }
-                if !self.config.has_audio || self.audio_suppressed_by_legacy {
+                if !self.config.has_audio
+                    || self.audio_suppressed_by_legacy
+                    || (self.config.legacy_compat
+                        && metadata
+                            .audio_codec
+                            .is_some_and(|id| id != AudioCodecCommon::AAC))
+                {
                     metadata.audio_codec = None;
                     metadata.audio_sample_rate = None;
                     metadata.audio_sample_size = None;
                     metadata.audio_channels = None;
+                    metadata.audio_data_rate = None;
                 }
             }
             _ => {}

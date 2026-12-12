@@ -8,10 +8,7 @@ use codec_vp9::{
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
 use tokio_util::bytes::{Bytes, BytesMut};
-use utils::{
-    random::{random_u16, random_u32},
-    traits::buffer::GenericSequencer,
-};
+use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
