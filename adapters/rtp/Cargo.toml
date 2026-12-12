@@ -22,8 +22,7 @@ codec-hevc = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
 iana-formats = { workspace = true }
-rtp-formats = { workspace = true }
+rtp-formats = { workspace = true, features = ["codecs"] }
 sdp-formats = { workspace = true }
 media-core = { workspace = true }
-utils = { workspace = true }
 wire-codec = { workspace = true }

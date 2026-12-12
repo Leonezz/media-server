@@ -141,7 +141,7 @@ iana-formats = { path = "formats/iana" }
 ice-formats = { path = "formats/ice" }
 moq-formats = { path = "formats/moq" }
 rtmp-formats = { path = "formats/rtmp" }
-rtp-formats = { path = "formats/rtp" }
+rtp-formats = { path = "formats/rtp", default-features = false }
 rtsp-formats = { path = "formats/rtsp" }
 sdp-formats = { path = "formats/sdp" }
 stun-formats = { path = "formats/stun" }

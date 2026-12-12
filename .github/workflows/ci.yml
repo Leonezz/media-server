@@ -27,12 +27,16 @@ jobs:
           set -euo pipefail
           check_deps() {
             local graph
-            graph=$(cargo tree -p "$1" --edges normal --prefix none --format '{p}')
+            graph=$(cargo tree -p "$1" "${@:3}" --edges normal --prefix none --format '{p}')
             if [[ "$graph" =~ (^|[[:space:]])($2)[[:space:]]v ]]; then
               echo "Unexpected dependency in $1: ${BASH_REMATCH[2]}"
               exit 1
             fi
           }
+          check_deps rtp-formats 'codec-[a-z0-9-]+|utils|sdp-formats|media-core' --no-default-features
+          cargo test -p rtp-formats --no-default-features
+          cargo check -p rtp-session
+          cargo check -p webrtc-proto
           check_deps stun-server 'webrtc-proto|turn-client|stream-center|codec-common'
           for package in stun-client turn-client; do
             check_deps "$package" 'media-core|stream-center|codec-common'

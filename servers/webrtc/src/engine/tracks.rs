@@ -19,7 +19,6 @@ use rtp_formats::{
     payload_types::RtpVideoCodec,
 };
 use rtp_session::{loss_detector::SequencerGapWatchdog, mux::RtpMuxedEngine};
-use utils::traits::buffer::GenericSequencer;
 
 use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
 

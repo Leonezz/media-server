@@ -27,7 +27,7 @@ client-utils = { workspace = true, default-features = false, features = ["media-
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
 rtp-adapter = { workspace = true }
-rtp-formats = { workspace = true }
+rtp-formats = { workspace = true, features = ["codecs"] }
 rtp-session = { workspace = true }
 sdp-formats = { workspace = true }
 media-core = { workspace = true }

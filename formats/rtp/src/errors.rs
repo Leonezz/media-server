@@ -2,6 +2,7 @@ use std::{io, string};
 
 use thiserror::Error;
 
+#[cfg(feature = "media-types")]
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use wire_codec::WireCodecError;
 
@@ -88,8 +89,10 @@ pub enum RtpError {
     Av1FmtpError(String),
     #[error("unsupported rtp encoding name: {0}")]
     UnsupportedEncodingName(String),
+    #[cfg(feature = "media-types")]
     #[error("unsupported video codec for rtp: {0:?}")]
     UnsupportedVideoCodec(VideoCodecCommon),
+    #[cfg(feature = "media-types")]
     #[error("unsupported audio codec for rtp: {0:?}")]
     UnsupportedAudioCodec(AudioCodecCommon),
 }
