@@ -1,0 +1,534 @@
+//! Bind each byte cursor operation to its wire encoding and trace value.
+use std::{borrow::Cow, fmt};
+
+use tokio_util::bytes::Bytes;
+
+use crate::{
+    errors::{WireCodecError, WireCodecResult},
+    inspect::{
+        bit_cursor::{InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader, OwnedRbspBitReader},
+        tree::{
+            BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldSpec, InspectLabel,
+            NodeStatus, ScopeTarget, SyntaxTree, SyntaxValue,
+        },
+    },
+};
+
+use super::{ByteCursor, InspectByteReader};
+
+impl ByteCursor for InspectByteReader {
+    const TRACING: bool = true;
+
+    type Sub = InspectByteReader;
+    type MsbArray<const N: usize> = InspectBitReader<OwnedMsbBitReader<[u8; N]>>;
+    type LsbArray<const N: usize> = InspectBitReader<OwnedLsbBitReader<[u8; N]>>;
+    type MsbSlice = InspectBitReader<OwnedMsbBitReader<Bytes>>;
+    type RbspSlice = InspectBitReader<OwnedRbspBitReader<Bytes>>;
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn peek_up_to(&self, dst: &mut [u8]) -> usize {
+        let n = self.remaining().min(dst.len());
+        dst[..n].copy_from_slice(&self.root[self.pos..self.pos + n]);
+        n
+    }
+
+    #[inline]
+    fn peek_tail(&self, dst: &mut [u8]) -> usize {
+        let n = self.remaining().min(dst.len());
+        dst[..n].copy_from_slice(&self.root[self.limit - n..self.limit]);
+        n
+    }
+
+    fn u8(&mut self, field: FieldSpec) -> WireCodecResult<u8> {
+        self.read_fixed(
+            field,
+            None,
+            1,
+            BitCoding::BytesBe(1),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| s[0],
+        )
+    }
+
+    fn u8_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u8> {
+        self.read_fixed(
+            field,
+            Some(index),
+            1,
+            BitCoding::BytesBe(1),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| s[0],
+        )
+    }
+
+    fn i8(&mut self, field: FieldSpec) -> WireCodecResult<i8> {
+        self.read_fixed(
+            field,
+            None,
+            1,
+            BitCoding::SignedBits(8),
+            |v| SyntaxValue::Int(i64::from(v)),
+            |s| s[0] as i8,
+        )
+    }
+
+    fn u16_be(&mut self, field: FieldSpec) -> WireCodecResult<u16> {
+        self.read_fixed(
+            field,
+            None,
+            2,
+            BitCoding::BytesBe(2),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u16::from_be_bytes([s[0], s[1]]),
+        )
+    }
+
+    fn u16_le(&mut self, field: FieldSpec) -> WireCodecResult<u16> {
+        self.read_fixed(
+            field,
+            None,
+            2,
+            BitCoding::BytesLe(2),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u16::from_le_bytes([s[0], s[1]]),
+        )
+    }
+
+    fn u16_le_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u16> {
+        self.read_fixed(
+            field,
+            Some(index),
+            2,
+            BitCoding::BytesLe(2),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u16::from_le_bytes([s[0], s[1]]),
+        )
+    }
+
+    fn i16_be(&mut self, field: FieldSpec) -> WireCodecResult<i16> {
+        self.read_fixed(
+            field,
+            None,
+            2,
+            BitCoding::SignedBits(16),
+            |v| SyntaxValue::Int(i64::from(v)),
+            |s| i16::from_be_bytes([s[0], s[1]]),
+        )
+    }
+
+    fn i16_le(&mut self, field: FieldSpec) -> WireCodecResult<i16> {
+        self.read_fixed(
+            field,
+            None,
+            2,
+            BitCoding::SignedBits(16),
+            |v| SyntaxValue::Int(i64::from(v)),
+            |s| i16::from_le_bytes([s[0], s[1]]),
+        )
+    }
+
+    fn u24_be(&mut self, field: FieldSpec) -> WireCodecResult<u32> {
+        self.read_fixed(
+            field,
+            None,
+            3,
+            BitCoding::BytesBe(3),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32),
+        )
+    }
+
+    fn u24_le(&mut self, field: FieldSpec) -> WireCodecResult<u32> {
+        self.read_fixed(
+            field,
+            None,
+            3,
+            BitCoding::BytesLe(3),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| (s[0] as u32) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16),
+        )
+    }
+
+    fn u24_le_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u32> {
+        self.read_fixed(
+            field,
+            Some(index),
+            3,
+            BitCoding::BytesLe(3),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| (s[0] as u32) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16),
+        )
+    }
+
+    fn i24_be(&mut self, field: FieldSpec) -> WireCodecResult<i32> {
+        self.read_fixed(
+            field,
+            None,
+            3,
+            BitCoding::SignedBits(24),
+            |v| SyntaxValue::Int(i64::from(v)),
+            |s| {
+                let raw = ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32);
+                ((raw << 8) as i32) >> 8
+            },
+        )
+    }
+
+    fn u32_be(&mut self, field: FieldSpec) -> WireCodecResult<u32> {
+        self.read_fixed(
+            field,
+            None,
+            4,
+            BitCoding::BytesBe(4),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+        )
+    }
+
+    fn u32_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u32> {
+        self.read_fixed(
+            field,
+            Some(index),
+            4,
+            BitCoding::BytesBe(4),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+        )
+    }
+
+    fn u32_le(&mut self, field: FieldSpec) -> WireCodecResult<u32> {
+        self.read_fixed(
+            field,
+            None,
+            4,
+            BitCoding::BytesLe(4),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+        )
+    }
+
+    fn u32_le_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u32> {
+        self.read_fixed(
+            field,
+            Some(index),
+            4,
+            BitCoding::BytesLe(4),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+        )
+    }
+
+    fn u64_be(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+        self.read_fixed(
+            field,
+            None,
+            8,
+            BitCoding::BytesBe(8),
+            SyntaxValue::UInt,
+            |s| u64::from_be_bytes(s.try_into().unwrap()),
+        )
+    }
+
+    fn u64_le(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+        self.read_fixed(
+            field,
+            None,
+            8,
+            BitCoding::BytesLe(8),
+            SyntaxValue::UInt,
+            |s| u64::from_le_bytes(s.try_into().unwrap()),
+        )
+    }
+
+    fn uleb128(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+        self.read_uleb128(field)
+    }
+
+    fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+        self.read_quic_varint(field)
+    }
+
+    fn array<const N: usize>(&mut self, field: FieldSpec) -> WireCodecResult<[u8; N]> {
+        let range = self.read_blob(field, None, N, None)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(&self.root[range]);
+        Ok(out)
+    }
+
+    fn bytes(&mut self, field: FieldSpec, len: usize) -> WireCodecResult<Bytes> {
+        let range = self.read_blob(field, None, len, None)?;
+        Ok(self.root.slice(range))
+    }
+
+    fn bytes_indexed(
+        &mut self,
+        field: FieldSpec,
+        index: u32,
+        len: usize,
+    ) -> WireCodecResult<Bytes> {
+        let range = self.read_blob(field, Some(index), len, None)?;
+        Ok(self.root.slice(range))
+    }
+
+    fn remaining_bytes(&mut self, field: FieldSpec) -> Bytes {
+        let start = self.pos;
+        self.pos = self.limit;
+        self.record_blob(field, None, start, None);
+        self.root.slice(start..self.pos)
+    }
+
+    fn advance(&mut self, field: FieldSpec, len: usize) -> WireCodecResult<()> {
+        self.read_blob(field, None, len, Some(Cow::Borrowed("padding/skipped")))?;
+        Ok(())
+    }
+
+    fn try_map_u8<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u8) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::BytesBe(1), |bytes, _| {
+            let raw = u8::from_be_bytes(bytes);
+            (SyntaxValue::UInt(u64::from(raw)), f(raw))
+        })
+    }
+
+    fn try_map_u16_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u16) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::BytesBe(2), |bytes, _| {
+            let raw = u16::from_be_bytes(bytes);
+            (SyntaxValue::UInt(u64::from(raw)), f(raw))
+        })
+    }
+
+    fn try_map_i16_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(i16) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::SignedBits(16), |bytes, _| {
+            let raw = i16::from_be_bytes(bytes);
+            (SyntaxValue::Int(i64::from(raw)), f(raw))
+        })
+    }
+
+    fn try_map_i16_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(i16) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::SignedBits(16), |bytes, _| {
+            let raw = i16::from_le_bytes(bytes);
+            (SyntaxValue::Int(i64::from(raw)), f(raw))
+        })
+    }
+
+    fn try_map_u32_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::BytesBe(4), |bytes, _| {
+            let raw = u32::from_be_bytes(bytes);
+            (SyntaxValue::UInt(u64::from(raw)), f(raw))
+        })
+    }
+
+    fn try_map_u32_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u32) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::BytesLe(4), |bytes, _| {
+            let raw = u32::from_le_bytes(bytes);
+            (SyntaxValue::UInt(u64::from(raw)), f(raw))
+        })
+    }
+
+    fn try_map_array<const N: usize, T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce([u8; N]) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::Blob, |bytes, start| {
+            let raw = SyntaxValue::BytesRange {
+                start: start as u32,
+                len: N as u32,
+            };
+            (raw, f(bytes))
+        })
+    }
+
+    fn scope<Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        self.run_scope(scope.scope_descriptor(), None, f)
+    }
+
+    fn scope_indexed<Sc, T, E, F>(&mut self, scope: Sc, index: u32, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        self.run_scope(scope.scope_descriptor(), Some(index), f)
+    }
+
+    fn sub_bytes<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut InspectByteReader) -> Result<T, E>,
+    {
+        let desc = scope.scope_descriptor();
+        let start_byte = match self.slice_raw(desc, None, BitCoding::Group, byte_len) {
+            Ok(s) => s,
+            Err(e) => return Err(E::from(e)),
+        };
+        let end_byte = start_byte + byte_len;
+        let scope_id =
+            self.builder
+                .enter_scope(desc, None, BitPos::from_byte(start_byte), BitOrder::Msb0);
+
+        let mut child = InspectByteReader {
+            root: self.root.clone(),
+            pos: start_byte,
+            limit: end_byte,
+            logical_bits: 0,
+            builder: std::mem::take(&mut self.builder),
+        };
+        let res = f(&mut child);
+        self.builder = child.builder;
+        let eff = if res.is_ok() {
+            (byte_len * 8) as u32
+        } else {
+            child.logical_bits
+        };
+        self.logical_bits += eff;
+        let scope_end = if res.is_ok() {
+            BitPos::from_byte(end_byte)
+        } else {
+            BitPos::from_byte(child.pos)
+        };
+        let failed = if res.is_err() {
+            Some(self.builder.latest_child_failure_since(scope_id))
+        } else {
+            None
+        };
+        self.builder.exit_scope(scope_id, scope_end, eff, failed);
+        res
+    }
+
+    fn msb_fields<const N: usize, Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut InspectBitReader<OwnedMsbBitReader<[u8; N]>>) -> Result<T, E>,
+    {
+        self.run_bit_subscope(
+            scope.scope_descriptor(),
+            N,
+            |this, start| {
+                let mut arr = [0u8; N];
+                arr.copy_from_slice(&this.root[start..start + N]);
+                OwnedMsbBitReader::new(arr)
+            },
+            f,
+        )
+    }
+
+    fn lsb_fields<const N: usize, Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut InspectBitReader<OwnedLsbBitReader<[u8; N]>>) -> Result<T, E>,
+    {
+        self.run_bit_subscope(
+            scope.scope_descriptor(),
+            N,
+            |this, start| {
+                let mut arr = [0u8; N];
+                arr.copy_from_slice(&this.root[start..start + N]);
+                OwnedLsbBitReader::new(arr)
+            },
+            f,
+        )
+    }
+
+    fn msb_bits<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut InspectBitReader<OwnedMsbBitReader<Bytes>>) -> Result<T, E>,
+    {
+        self.run_bit_subscope(
+            scope.scope_descriptor(),
+            byte_len,
+            |this, start| OwnedMsbBitReader::new(this.root.slice(start..start + byte_len)),
+            f,
+        )
+    }
+
+    fn rbsp_bits<Sc, T, E, F>(&mut self, scope: Sc, byte_len: usize, f: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut InspectBitReader<OwnedRbspBitReader<Bytes>>) -> Result<T, E>,
+    {
+        self.run_bit_subscope(
+            scope.scope_descriptor(),
+            byte_len,
+            |this, start| OwnedRbspBitReader::new_traced(this.root.slice(start..start + byte_len)),
+            f,
+        )
+    }
+
+    #[inline]
+    fn current_byte_offset(&self) -> usize {
+        self.pos
+    }
+
+    fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
+        self.builder
+            .mount_at_current_scope(base_byte_offset, subtree);
+    }
+
+    fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {
+        self.builder.attach_to_last_node(label, bytes, tree);
+    }
+
+    fn computed<F>(&mut self, spec: ComputedSpec, f: F)
+    where
+        F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
+    {
+        let pos = BitPos::from_byte(self.pos);
+        let (value, meaning) = f();
+        self.builder.push_node(
+            spec.descriptor(),
+            None,
+            BitSpan::empty(pos, BitOrder::Msb0),
+            BitCoding::Computed,
+            value,
+            meaning,
+            NodeStatus::Ok,
+        );
+    }
+}
