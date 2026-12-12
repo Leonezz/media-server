@@ -311,7 +311,7 @@ impl Render for FilterBar {
                                         };
                                         div()
                                             .id(("track-chip-ctx", tid.0 as usize))
-                                            .when(!is_visible, |d| d.opacity(0.45))
+                                            .when(!is_visible, |d| d.opacity(0.38))
                                             .child(styled_btn)
                                             .context_menu(move |menu, _w, _cx| {
                                                 let s1 = svc_ctx.clone();

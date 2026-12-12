@@ -1,4 +1,4 @@
-use analyzer_app::{AppCommand, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension};
+use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension};
 use analyzer_core::TimelineItemCategory;
 use gpui::{
     Anchor, Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
@@ -10,7 +10,6 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     popover::Popover,
     separator::Separator,
-    switch::Switch,
 };
 
 use crate::{
@@ -18,7 +17,7 @@ use crate::{
     components::StatusBadge,
     presenters::{PresenterRegistry, TimelineLaneContext, timeline::filtered_timeline_items},
     slots::LaneSlot,
-    stores::AppServices,
+    stores::{AppServices, compute_timeline_layout},
     theme::colors,
 };
 
@@ -40,16 +39,39 @@ impl TimelinePanel {
 
 impl Render for TimelinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            dimension,
-            type_filter,
-            curve,
-            axis_mode,
-            mark_range,
-            summary_txt,
-            hover_readout,
-            zoom,
-        ) = {
+        // Auto-scroll fixed-width timeline to keep newly selected frame visible.
+        if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
+            let consumed = self
+                .services
+                .viewport
+                .read(cx)
+                .last_consumed_timeline_scroll_seq
+                >= req.seq;
+            if !consumed {
+                self.services.viewport.update(cx, |vp, _| {
+                    vp.last_consumed_timeline_scroll_seq = req.seq;
+                });
+                if let ScrollTarget::TimelineFrame(target_fid) = req.target {
+                    let target_span = {
+                        let store = self.services.engine.read(cx);
+                        let tab = store.active_tab();
+                        let (items, _, _) = filtered_timeline_items(tab);
+                        let (spans, total_w) = compute_timeline_layout(&items);
+                        items
+                            .iter()
+                            .position(|it| it.frame_id == Some(target_fid))
+                            .map(|idx| (spans[idx], total_w))
+                    };
+                    if let Some(((x0, x1), total_w)) = target_span {
+                        self.services.viewport.update(cx, |vp, _| {
+                            vp.ensure_timeline_item_visible(x0, x1, total_w);
+                        });
+                    }
+                }
+            }
+        }
+
+        let (dimension, type_filter, curve, mark_range, summary_txt, hover_readout) = {
             let store = self.services.engine.read(cx);
             let vp = self.services.viewport.read(cx);
             let tab = store.active_tab();
@@ -77,21 +99,17 @@ impl Render for TimelinePanel {
                 .and_then(|idx| filtered_items.get(idx))
                 .map(|item| {
                     format!(
-                        "{} · {:.1}ms · {} B",
-                        item.label,
-                        item.timestamp_us as f64 / 1000.0,
-                        item.byte_len
+                        "{} · D:{}ms P:{}ms · {} B",
+                        item.label, item.dts_ms, item.pts_ms, item.byte_len
                     )
                 });
             (
                 tab.timeline_dimension,
                 tab.timeline_type_filter,
                 tab.timeline_curve,
-                tab.timeline_axis,
                 mark_range,
                 summary_txt,
                 hover_readout,
-                vp.timeline_zoom,
             )
         };
 
@@ -112,7 +130,7 @@ impl Render for TimelinePanel {
                 .into_iter()
                 .filter(|lane| lane.is_visible(&ctx))
                 .map(|lane| {
-                    LaneSlot::new(lane.height(), lane.render(&ctx, window))
+                    LaneSlot::new(lane.height(), lane.render(&ctx, window, cx))
                         .top_divider(lane.top_divider())
                 })
                 .collect()
@@ -128,9 +146,7 @@ impl Render for TimelinePanel {
             TimelineCurveOverlay::DeltaPtsMs => "ΔPTS",
             TimelineCurveOverlay::CtsMs => "CTS",
         };
-        let view_customized = enabled_cats < 4
-            || curve != TimelineCurveOverlay::None
-            || axis_mode == TimelineAxisMode::TimeProportional;
+        let view_customized = enabled_cats < 4 || curve != TimelineCurveOverlay::None;
         let view_label = if enabled_cats < 4 {
             format!("View ({enabled_cats}/4)")
         } else if curve != TimelineCurveOverlay::None {
@@ -142,13 +158,12 @@ impl Render for TimelinePanel {
         let svc_dim_f = self.services.clone();
         let svc_dim_p = self.services.clone();
         let svc_view_pop = self.services.clone();
-        let vp_reset = self.services.viewport.clone();
         let svc_export = self.services.clone();
         let svc_clr = self.services.clone();
 
         div()
             .w_full()
-            .h(px(138.))
+            .h(px(144.))
             .bg(colors::bg_panel())
             .border_b_1()
             .border_color(colors::border())
@@ -216,7 +231,7 @@ impl Render for TimelinePanel {
                                             .label(view_label)
                                             .dropdown_caret(true)
                                             .xsmall()
-                                            .tooltip("Track filters, overlay curve, and time axis");
+                                            .tooltip("Track filters & overlay curve");
                                         if view_customized {
                                             btn.primary()
                                         } else {
@@ -224,27 +239,50 @@ impl Render for TimelinePanel {
                                         }
                                     })
                                     .content(move |_state, _window, cx| {
-                                        let (cur_filter, cur_curve, cur_axis) = {
+                                        let (cur_filter, cur_curve) = {
                                             let tab = svc_view_pop.engine.read(cx).active_tab();
-                                            (
-                                                tab.timeline_type_filter,
-                                                tab.timeline_curve,
-                                                tab.timeline_axis,
-                                            )
+                                            (tab.timeline_type_filter, tab.timeline_curve)
                                         };
                                         let cats = [
-                                            ("tl-chk-video", "Video", TimelineItemCategory::Video, cur_filter.video),
-                                            ("tl-chk-audio", "Audio", TimelineItemCategory::Audio, cur_filter.audio),
-                                            ("tl-chk-config", "Config", TimelineItemCategory::Config, cur_filter.config),
-                                            ("tl-chk-sig", "Signaling", TimelineItemCategory::Signaling, cur_filter.signaling),
+                                            (
+                                                "tl-chk-video",
+                                                "Video",
+                                                TimelineItemCategory::Video,
+                                                cur_filter.video,
+                                            ),
+                                            (
+                                                "tl-chk-audio",
+                                                "Audio",
+                                                TimelineItemCategory::Audio,
+                                                cur_filter.audio,
+                                            ),
+                                            (
+                                                "tl-chk-config",
+                                                "Config",
+                                                TimelineItemCategory::Config,
+                                                cur_filter.config,
+                                            ),
+                                            (
+                                                "tl-chk-sig",
+                                                "Signaling",
+                                                TimelineItemCategory::Signaling,
+                                                cur_filter.signaling,
+                                            ),
                                         ];
                                         let curves = [
                                             ("tl-c-off", "Off", TimelineCurveOverlay::None),
-                                            ("tl-c-br", "Bitrate", TimelineCurveOverlay::BitrateKbps),
-                                            ("tl-c-dpts", "ΔPTS", TimelineCurveOverlay::DeltaPtsMs),
+                                            (
+                                                "tl-c-br",
+                                                "Bitrate",
+                                                TimelineCurveOverlay::BitrateKbps,
+                                            ),
+                                            (
+                                                "tl-c-dpts",
+                                                "ΔPTS",
+                                                TimelineCurveOverlay::DeltaPtsMs,
+                                            ),
                                             ("tl-c-cts", "CTS", TimelineCurveOverlay::CtsMs),
                                         ];
-                                        let svc_axis = svc_view_pop.clone();
 
                                         div()
                                             .w(px(236.))
@@ -305,27 +343,6 @@ impl Render for TimelinePanel {
                                                         },
                                                     )),
                                             )
-                                            .child(Separator::horizontal())
-                                            .child(
-                                                Switch::new("tl-axis-switch")
-                                                    .xsmall()
-                                                    .label("Time-Scaled Axis")
-                                                    .checked(
-                                                        cur_axis == TimelineAxisMode::TimeProportional,
-                                                    )
-                                                    .on_change(move |checked, w, cx| {
-                                                        let next = if *checked {
-                                                            TimelineAxisMode::TimeProportional
-                                                        } else {
-                                                            TimelineAxisMode::IndexUniform
-                                                        };
-                                                        svc_axis.dispatch(
-                                                            AppCommand::SetTimelineAxis(next),
-                                                            Some(w),
-                                                            cx,
-                                                        );
-                                                    }),
-                                            )
                                     }),
                             )
                             .child(div().text_color(colors::text_muted()).child(summary_txt))
@@ -338,21 +355,6 @@ impl Render for TimelinePanel {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .when(zoom > 1.01, |el| {
-                                el.child(
-                                    Button::new("tl-zoom-reset")
-                                        .label(format!("{zoom:.1}×"))
-                                        .xsmall()
-                                        .ghost()
-                                        .tooltip("Reset timeline zoom")
-                                        .on_click(move |_ev, _w, cx| {
-                                            vp_reset.update(cx, |state, cx| {
-                                                state.reset_timeline_view();
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                            })
                             .when_some(mark_range, |el, (s, e)| {
                                 el.child(
                                     StatusBadge::new(format!("Range #{s}..#{e} ({}f)", e - s + 1))
@@ -397,7 +399,7 @@ impl Render for TimelinePanel {
                                 el.child(
                                     div()
                                         .text_color(colors::text_muted())
-                                        .child("Shift+Drag to mark range"),
+                                        .child("Scroll to pan · Shift+Drag to mark range"),
                                 )
                             }),
                     ),

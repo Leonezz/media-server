@@ -274,6 +274,8 @@ pub struct TimelineItem {
     pub is_error_propagated: bool,
     pub has_issue: bool,
     pub label: String,
+    pub dts_ms: i64,
+    pub pts_ms: i64,
     pub track_id: Option<TrackId>,
     pub frame_id: Option<FrameId>,
     pub packet_id: Option<PacketId>,
@@ -914,6 +916,8 @@ pub fn build_timeline_model(session: &AnalysisSession) -> TimelineModel {
                 frame.kind.short_badge(),
                 frame.codec.short_name()
             ),
+            dts_ms: frame.dts_ms,
+            pts_ms: frame.pts_ms,
             track_id: Some(frame.track_id),
             frame_id: Some(frame.id),
             packet_id: frame.packet_ids.first().copied(),
@@ -1024,6 +1028,12 @@ pub fn build_timeline_model(session: &AnalysisSession) -> TimelineModel {
             is_error_propagated,
             has_issue,
             label: format!("PKT #{} {} ({}B)", pkt.index, pkt.protocol, byte_len),
+            dts_ms: linked_frame
+                .map(|f| f.dts_ms)
+                .unwrap_or(pkt.arrival_us / 1000),
+            pts_ms: linked_frame
+                .map(|f| f.pts_ms)
+                .unwrap_or(pkt.arrival_us / 1000),
             track_id: linked_frame.map(|f| f.track_id),
             frame_id: pkt.frame_id,
             packet_id: Some(pkt.id),

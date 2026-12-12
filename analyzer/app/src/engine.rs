@@ -397,6 +397,12 @@ impl WorkspaceEngine {
                     self.push_scroll(ScrollTarget::SyntaxNode(node_id), &mut effects);
                 }
             }
+            AppCommand::SelectStreamByteOffset(abs_offset) => {
+                let eff = self.active_tab_mut().select_stream_byte_offset(abs_offset);
+                effects.extend(eff);
+                self.sync_secondary_if_linked(&mut effects);
+                self.emit_frame_scroll_if_selected(&mut effects);
+            }
             AppCommand::TogglePathCollapsed { target, path } => {
                 self.active_tab_mut().toggle_path_collapsed(target, path);
             }
@@ -409,6 +415,22 @@ impl WorkspaceEngine {
                     None
                 } else {
                     Some(fid)
+                };
+            }
+            AppCommand::ToggleExpandedPacket(pid) => {
+                let tab = self.active_tab_mut();
+                tab.expanded_packet = if tab.expanded_packet == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+            }
+            AppCommand::ToggleExpandedSignaling(sid) => {
+                let tab = self.active_tab_mut();
+                tab.expanded_signaling = if tab.expanded_signaling == Some(sid) {
+                    None
+                } else {
+                    Some(sid)
                 };
             }
             AppCommand::ExecuteSemanticAction(target) => match target {

@@ -5,8 +5,8 @@ use std::{
 };
 
 use analyzer_core::{
-    AnalysisSession, DiagnosticId, EntityAnchor, ExportRange, FilterExpr, FilterMode, FrameId,
-    FrameKind, InspectTarget, InspectView, LayerRole, LineageStack, PacketId, QuickFilter,
+    AnalysisSession, ByteBacking, DiagnosticId, EntityAnchor, ExportRange, FilterExpr, FilterMode,
+    FrameId, FrameKind, InspectTarget, InspectView, LayerRole, LineageStack, PacketId, QuickFilter,
     SignalingId, StageDataKind, SubUnitId, TimelineModel, TrackId, build_timeline_model,
     inspect_lineage_node, project_stage_data,
 };
@@ -37,6 +37,8 @@ pub struct SessionState {
     pub selected_signaling: Option<SignalingId>,
     pub selected_issue: Option<DiagnosticId>,
     pub expanded_frame: Option<FrameId>,
+    pub expanded_packet: Option<PacketId>,
+    pub expanded_signaling: Option<SignalingId>,
 
     pub lineage_stack: LineageStack,
     pub preferred_role: LayerRole,
@@ -110,6 +112,8 @@ impl SessionState {
             selected_signaling: None,
             selected_issue: None,
             expanded_frame: None,
+            expanded_packet: None,
+            expanded_signaling: None,
             lineage_stack: LineageStack::default(),
             preferred_role: LayerRole::CodecUnit,
             timeline_model,
@@ -481,20 +485,87 @@ impl SessionState {
         let Some(view) = &self.inspect_view else {
             return;
         };
-        if let Some(hit_id) = match view
+        let hit = match view
             .tree
             .node_at_bit(wire_codec::BitPos::from_byte(byte_idx))
         {
             wire_codec::BitHit::Node(id) => Some(id),
             wire_codec::BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
-            wire_codec::BitHit::None => None,
-        } {
+            wire_codec::BitHit::None => view
+                .tree
+                .nodes
+                .iter()
+                .filter(|n| n.span.byte_range().contains(&byte_idx))
+                .max_by_key(|n| (n.depth, n.id.0))
+                .or_else(|| view.tree.root())
+                .map(|n| n.id),
+        };
+        if let Some(hit_id) = hit {
             for anc_id in view.tree.ancestors_and_self(hit_id) {
                 let path = view.tree.node_path(anc_id);
                 self.collapsed_paths.remove(&(view.target, path));
             }
             self.selected_node_id = Some(hit_id);
         }
+    }
+
+    /// Resolve a stream-absolute byte offset across the active `InspectView` or surrounding
+    /// container header / frame / packet, jumping selection if needed and selecting the node
+    /// covering that byte.
+    pub fn select_stream_byte_offset(&mut self, abs_offset: usize) -> Vec<AppEffect> {
+        if let Some(view) = &self.inspect_view
+            && let ByteBacking::StreamSlice { layer_range, .. } = &view.backing
+            && layer_range.contains(&abs_offset)
+        {
+            self.select_byte_offset(abs_offset - layer_range.start);
+            return Vec::new();
+        }
+
+        let target_anchor = if self
+            .session
+            .container_header_range
+            .as_ref()
+            .is_some_and(|r| r.contains(&abs_offset))
+        {
+            Some(EntityAnchor::ContainerHeader)
+        } else if let Some(pkt) = self
+            .session
+            .packets
+            .iter()
+            .find(|p| p.byte_range.contains(&abs_offset))
+        {
+            if let Some(fid) = pkt.frame_id {
+                Some(EntityAnchor::Frame(fid))
+            } else {
+                Some(EntityAnchor::Packet(pkt.id))
+            }
+        } else if let Some(frame) = self
+            .session
+            .frames
+            .iter()
+            .find(|f| f.byte_range.contains(&abs_offset))
+        {
+            Some(EntityAnchor::Frame(frame.id))
+        } else {
+            self.session
+                .signaling
+                .iter()
+                .find(|s| s.byte_range.contains(&abs_offset))
+                .map(|s| EntityAnchor::Signaling(s.id))
+        };
+
+        let Some(anchor) = target_anchor else {
+            return Vec::new();
+        };
+
+        let effects = self.select_anchor(anchor, true);
+        if let Some(view) = &self.inspect_view
+            && let ByteBacking::StreamSlice { layer_range, .. } = &view.backing
+            && layer_range.contains(&abs_offset)
+        {
+            self.select_byte_offset(abs_offset - layer_range.start);
+        }
+        effects
     }
 
     pub fn toggle_watch_path(&mut self, path: String) {

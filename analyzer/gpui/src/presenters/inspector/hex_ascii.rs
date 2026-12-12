@@ -207,6 +207,7 @@ fn render_hex_row(
                         (colors::bg_canvas(), colors::text_muted())
                     };
 
+                    let abs_off = display_base + b_idx;
                     let svc = services.clone();
                     div()
                         .id(("hex-b", b_idx))
@@ -216,10 +217,13 @@ fn render_hex_row(
                         .rounded_sm()
                         .bg(bg)
                         .text_color(fg)
-                        .when_some(layer_off, |el, lo| {
-                            el.cursor_pointer().on_click(move |_ev, window, cx| {
-                                svc.dispatch(AppCommand::SelectByteOffset(lo), Some(window), cx);
-                            })
+                        .cursor_pointer()
+                        .on_click(move |_ev, window, cx| {
+                            let cmd = match layer_off {
+                                Some(lo) => AppCommand::SelectByteOffset(lo),
+                                None => AppCommand::SelectStreamByteOffset(abs_off),
+                            };
+                            svc.dispatch(cmd, Some(window), cx);
                         })
                         .child(format!("{byte:02x}"))
                         .into_any_element()
@@ -260,6 +264,7 @@ fn render_hex_row(
                         (colors::bg_canvas(), colors::text_muted())
                     };
 
+                    let abs_off = display_base + b_idx;
                     let svc = services.clone();
                     div()
                         .id(("asc-b", b_idx))
@@ -267,10 +272,13 @@ fn render_hex_row(
                         .text_center()
                         .bg(bg)
                         .text_color(fg)
-                        .when_some(layer_off, |el, lo| {
-                            el.cursor_pointer().on_click(move |_ev, window, cx| {
-                                svc.dispatch(AppCommand::SelectByteOffset(lo), Some(window), cx);
-                            })
+                        .cursor_pointer()
+                        .on_click(move |_ev, window, cx| {
+                            let cmd = match layer_off {
+                                Some(lo) => AppCommand::SelectByteOffset(lo),
+                                None => AppCommand::SelectStreamByteOffset(abs_off),
+                            };
+                            svc.dispatch(cmd, Some(window), cx);
                         })
                         .child(ch)
                         .into_any_element()

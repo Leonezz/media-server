@@ -1,5 +1,5 @@
 use gpui::{
-    App, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div,
+    App, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, SharedString, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 
@@ -13,6 +13,7 @@ pub struct StatusBadge {
     fg: Hsla,
     border: Option<Hsla>,
     outlined: bool,
+    fixed_w: Option<Pixels>,
 }
 
 impl StatusBadge {
@@ -23,6 +24,7 @@ impl StatusBadge {
             fg: colors::text_primary(),
             border: None,
             outlined: false,
+            fixed_w: None,
         }
     }
 
@@ -33,7 +35,13 @@ impl StatusBadge {
             fg,
             border: None,
             outlined: false,
+            fixed_w: None,
         }
+    }
+
+    pub fn fixed_w(mut self, width: Pixels) -> Self {
+        self.fixed_w = Some(width);
+        self
     }
 
     pub fn accent(mut self) -> Self {
@@ -97,6 +105,9 @@ impl RenderOnce for StatusBadge {
             .bg(self.bg)
             .text_xs()
             .text_color(self.fg)
+            .when_some(self.fixed_w, |el, width| {
+                el.w(width).flex().items_center().justify_center()
+            })
             .when(self.outlined, |el| {
                 el.px_2()
                     .py(px(2.))

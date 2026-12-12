@@ -231,6 +231,7 @@ mod tests {
             &self,
             _ctx: &crate::presenters::TimelineLaneContext<'_>,
             _window: &mut Window,
+            _cx: &App,
         ) -> AnyElement {
             gpui::IntoElement::into_any_element(div())
         }

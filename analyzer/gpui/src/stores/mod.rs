@@ -5,7 +5,7 @@ use analyzer_app::AppCommand;
 use gpui::{App, Entity, Window};
 
 pub use engine_store::EngineStore;
-pub use viewport::ViewportStore;
+pub use viewport::{ViewportStore, compute_timeline_layout};
 
 /// Shared command dispatcher bundle injected into GPUI panels and presenters.
 #[derive(Clone)]

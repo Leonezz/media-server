@@ -52,6 +52,7 @@ fn main() {
             gpui_kit::init(cx);
             PresenterRegistry::install_defaults(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            theme::apply_yams_theme(cx);
             actions::register_keybindings(cx);
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

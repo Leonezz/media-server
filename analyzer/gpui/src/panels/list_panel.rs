@@ -10,6 +10,7 @@ use gpui_kit::component::{
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
     menu::{ContextMenuExt as _, PopupMenuItem},
     tab::{Tab, TabBar},
+    theme::ActiveTheme as _,
 };
 
 use crate::{
@@ -83,6 +84,17 @@ enum ListDisplayRow {
         byte_len: usize,
         is_last: bool,
     },
+    FrameChild {
+        frame_id: FrameId,
+        label: String,
+        byte_len: usize,
+        is_last: bool,
+    },
+    DetailChild {
+        label: String,
+        value: String,
+        is_last: bool,
+    },
     Packet {
         packet_id: PacketId,
     },
@@ -135,6 +147,44 @@ fn build_display_rows(
             }
             for pkt in &tab.session.packets {
                 rows.push(ListDisplayRow::Packet { packet_id: pkt.id });
+                if tab.expanded_packet == Some(pkt.id) {
+                    let frame_ids: Vec<FrameId> = pkt.all_frame_ids().collect();
+                    let mut sub_units = Vec::new();
+                    for &fid in &frame_ids {
+                        for su in tab.session.sub_units_of(fid) {
+                            sub_units.push(su);
+                        }
+                    }
+                    let total_children = frame_ids.len() + sub_units.len();
+                    let mut emitted = 0usize;
+                    for fid in frame_ids {
+                        if let Some(frame) = tab.session.frame(fid) {
+                            emitted += 1;
+                            rows.push(ListDisplayRow::FrameChild {
+                                frame_id: fid,
+                                label: format!(
+                                    "#{} {} {}",
+                                    frame.index,
+                                    frame.kind.short_badge(),
+                                    frame.codec.short_name()
+                                ),
+                                byte_len: frame.byte_range.len(),
+                                is_last: emitted == total_children,
+                            });
+                        }
+                    }
+                    for su in sub_units {
+                        emitted += 1;
+                        let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
+                        rows.push(ListDisplayRow::SubUnitChild {
+                            sub_unit_id: su.id,
+                            label: su.label.clone(),
+                            byte_len: su.byte_range.len(),
+                            accent: tok.accent,
+                            is_last: emitted == total_children,
+                        });
+                    }
+                }
             }
         }
         ListViewTab::Signaling => {
@@ -142,6 +192,47 @@ fn build_display_rows(
                 rows.push(ListDisplayRow::Signaling {
                     signaling_id: sig.id,
                 });
+                if tab.expanded_signaling == Some(sig.id) {
+                    let mut details: Vec<(String, String)> = Vec::new();
+                    if let Some(ref raw) = sig.raw_text {
+                        for line in raw.lines().take(4) {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                details.push(("TEXT".to_owned(), trimmed.to_owned()));
+                            }
+                        }
+                    }
+                    if details.is_empty() {
+                        details.push((
+                            "SPAN".to_owned(),
+                            format!(
+                                "0x{:x}..0x{:x} ({} B)",
+                                sig.byte_range.start,
+                                sig.byte_range.end,
+                                sig.byte_range.len()
+                            ),
+                        ));
+                    }
+                    let has_frame = sig.frame_id.is_some();
+                    let d_len = details.len();
+                    for (idx, (label, value)) in details.into_iter().enumerate() {
+                        rows.push(ListDisplayRow::DetailChild {
+                            label,
+                            value,
+                            is_last: !has_frame && idx + 1 == d_len,
+                        });
+                    }
+                    if let Some(fid) = sig.frame_id
+                        && let Some(frame) = tab.session.frame(fid)
+                    {
+                        rows.push(ListDisplayRow::FrameChild {
+                            frame_id: fid,
+                            label: format!("#{} {}", frame.index, frame.summary),
+                            byte_len: frame.byte_range.len(),
+                            is_last: true,
+                        });
+                    }
+                }
             }
         }
     }
@@ -191,6 +282,17 @@ impl ListPanel {
                 byte_len,
                 is_last,
             } => self.render_packet_child_row(row_idx, *packet_id, label, *byte_len, *is_last, cx),
+            ListDisplayRow::FrameChild {
+                frame_id,
+                label,
+                byte_len,
+                is_last,
+            } => self.render_frame_child_row(row_idx, *frame_id, label, *byte_len, *is_last, cx),
+            ListDisplayRow::DetailChild {
+                label,
+                value,
+                is_last,
+            } => self.render_detail_child_row(row_idx, label, value, *is_last, cx),
             ListDisplayRow::Packet { packet_id } => self.render_packet_row(row_idx, *packet_id, cx),
             ListDisplayRow::Signaling { signaling_id } => {
                 self.render_signaling_row(row_idx, *signaling_id, cx)
@@ -212,18 +314,34 @@ impl ListPanel {
         let fmt_label = tab.session.format.short_label();
         let svc = self.services.clone();
 
+        let mono_font = cx.theme().mono_font_family.clone();
         let left = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_2()
-            .child(div().text_color(colors::text_muted()).child("HDR"))
-            .child(StatusBadge::new("HDR").config())
+            .child(
+                div()
+                    .w(px(38.))
+                    .flex_none()
+                    .font_family(mono_font.clone())
+                    .text_color(colors::text_muted())
+                    .child("#HDR"),
+            )
+            .child(StatusBadge::new("HDR").config().fixed_w(px(40.)))
+            .child(div().w(px(34.)).flex_none())
             .child(
                 div()
                     .text_color(colors::text_primary())
+                    .truncate()
                     .child(format!("{fmt_label} Container Header")),
             );
         let right = div()
+            .w(px(58.))
+            .flex_none()
+            .font_family(mono_font)
+            .text_right()
             .text_color(colors::text_secondary())
             .child(format!("{} B", range.len()));
 
@@ -287,7 +405,8 @@ impl ListPanel {
             StatusBadge::new(frame_tok.badge).config()
         } else {
             StatusBadge::custom(frame_tok.badge, frame_tok.accent, colors::text_primary())
-        };
+        }
+        .fixed_w(px(40.));
 
         let row_bg = if is_selected {
             colors::accent_blue_dim()
@@ -300,6 +419,7 @@ impl ListPanel {
         let dts_ms = frame.dts_ms;
         let pts_ms = frame.pts_ms;
         let byte_len = frame.byte_range.len();
+        let mono_font = cx.theme().mono_font_family.clone();
 
         let svc_sel = self.services.clone();
         let svc_exp = self.services.clone();
@@ -309,49 +429,69 @@ impl ListPanel {
         let svc_clr = self.services.clone();
 
         let left = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_2()
             .child(
                 div()
+                    .w(px(38.))
+                    .flex_none()
+                    .font_family(mono_font.clone())
                     .text_color(colors::text_muted())
                     .child(format!("#{frame_idx:03}")),
             )
-            .child(badge)
-            .child(div().text_color(colors::text_primary()).child(codec_name))
-            .when(total_drill > 0, |el| {
-                el.child(
-                    div()
-                        .id(("expand-su", row_idx))
-                        .px_1()
-                        .rounded_sm()
-                        .bg(colors::bg_elevated())
-                        .text_color(colors::text_secondary())
-                        .cursor_pointer()
-                        .on_click(move |_ev, window, cx| {
-                            cx.stop_propagation();
-                            svc_exp.dispatch(
-                                AppCommand::ToggleExpandedFrame(frame_id),
-                                Some(window),
-                                cx,
-                            );
-                        })
-                        .child(if is_expanded {
-                            format!("▼ {total_drill}")
-                        } else {
-                            format!("▶ {total_drill}")
-                        }),
-                )
-            });
+            .child(div().flex_none().child(badge))
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_none()
+                    .font_family(mono_font.clone())
+                    .text_color(colors::text_primary())
+                    .child(codec_name),
+            )
+            .child(div().w(px(34.)).flex_none().flex().items_center().when(
+                total_drill > 0,
+                |el| {
+                    el.child(
+                        div()
+                            .id(("expand-su", row_idx))
+                            .w_full()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(colors::bg_elevated())
+                            .font_family(mono_font.clone())
+                            .text_center()
+                            .text_color(colors::text_secondary())
+                            .cursor_pointer()
+                            .on_click(move |_ev, window, cx| {
+                                cx.stop_propagation();
+                                svc_exp.dispatch(
+                                    AppCommand::ToggleExpandedFrame(frame_id),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                            .child(if is_expanded {
+                                format!("▼{total_drill}")
+                            } else {
+                                format!("▶{total_drill}")
+                            }),
+                    )
+                },
+            ));
 
         let right = div()
+            .flex_none()
             .flex()
             .items_center()
             .gap_2()
+            .font_family(mono_font)
             .text_color(colors::text_secondary())
-            .child(format!("D:{dts_ms}"))
-            .child(format!("P:{pts_ms}ms"))
-            .child(format!("{byte_len}B"));
+            .child(div().w(px(56.)).text_right().child(format!("D:{dts_ms}")))
+            .child(div().w(px(70.)).text_right().child(format!("P:{pts_ms}ms")))
+            .child(div().w(px(54.)).text_right().child(format!("{byte_len}B")));
 
         let row = RowSlot::new(("frame-row", row_idx), left, right)
             .bg(row_bg)
@@ -519,6 +659,113 @@ impl ListPanel {
             .into_any_element()
     }
 
+    fn render_frame_child_row(
+        &self,
+        row_idx: usize,
+        frame_id: FrameId,
+        label: &str,
+        byte_len: usize,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let active = self.services.engine.read(cx).active_tab().selected_frame == Some(frame_id)
+            && self.services.engine.read(cx).active_tab().anchor == EntityAnchor::Frame(frame_id);
+        let mono_font = cx.theme().mono_font_family.clone();
+        let branch = if is_last { "└─" } else { "├─" };
+        let svc = self.services.clone();
+
+        let left = div()
+            .pl_3()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(mono_font.clone())
+                    .text_color(colors::text_muted())
+                    .child(branch),
+            )
+            .child(StatusBadge::new("FRM").accent().fixed_w(px(40.)))
+            .child(
+                div()
+                    .text_color(if active {
+                        colors::text_primary()
+                    } else {
+                        colors::accent_blue()
+                    })
+                    .truncate()
+                    .child(label.to_owned()),
+            );
+        let right = div()
+            .w(px(58.))
+            .flex_none()
+            .font_family(mono_font)
+            .text_right()
+            .text_color(colors::text_muted())
+            .child(format!("{byte_len}B"));
+
+        RowSlot::new(("frm-child-row", row_idx), left, right)
+            .bg(if active {
+                colors::accent_blue_dim()
+            } else {
+                colors::bg_canvas()
+            })
+            .border_color(if active {
+                colors::accent_blue()
+            } else {
+                colors::border()
+            })
+            .on_click(move |_ev, window, cx| {
+                svc.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)),
+                    Some(window),
+                    cx,
+                );
+            })
+            .into_any_element()
+    }
+
+    fn render_detail_child_row(
+        &self,
+        row_idx: usize,
+        label: &str,
+        value: &str,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let branch = if is_last { "└─" } else { "├─" };
+        let left = div()
+            .pl_3()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(mono_font.clone())
+                    .text_color(colors::text_muted())
+                    .child(branch),
+            )
+            .child(StatusBadge::new(label.to_owned()).muted().fixed_w(px(40.)))
+            .child(
+                div()
+                    .font_family(mono_font)
+                    .text_color(colors::text_secondary())
+                    .truncate()
+                    .child(value.to_owned()),
+            );
+        let right = div();
+
+        RowSlot::new(("detail-child-row", row_idx), left, right)
+            .bg(colors::bg_canvas())
+            .border_color(colors::border())
+            .into_any_element()
+    }
+
     fn render_packet_row(
         &self,
         row_idx: usize,
@@ -536,22 +783,80 @@ impl ListPanel {
                 && pkt
                     .all_frame_ids()
                     .any(|fid| Some(fid) == tab.selected_frame));
+        let is_expanded = tab.expanded_packet == Some(pkt_id);
+        let child_cnt: usize = pkt
+            .all_frame_ids()
+            .map(|fid| 1 + tab.session.sub_units_of(fid).len())
+            .sum();
         let pkt_index = pkt.index;
+        let proto = pkt.protocol.clone();
         let pkt_summary = pkt.summary.clone();
         let pkt_len = pkt.byte_range.len();
+        let mono_font = cx.theme().mono_font_family.clone();
         let svc_pkt = self.services.clone();
+        let svc_exp = self.services.clone();
 
-        let left = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_color(colors::text_muted())
-                    .child(format!("PKT #{pkt_index}")),
-            )
-            .child(div().text_color(colors::text_primary()).child(pkt_summary));
+        let left =
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(38.))
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_color(colors::text_muted())
+                        .child(format!("#{pkt_index:03}")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .child(StatusBadge::new(proto).config().fixed_w(px(48.))),
+                )
+                .child(div().w(px(34.)).flex_none().flex().items_center().when(
+                    child_cnt > 0,
+                    |el| {
+                        el.child(
+                            div()
+                                .id(("expand-pkt", row_idx))
+                                .w_full()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(colors::bg_elevated())
+                                .font_family(mono_font.clone())
+                                .text_center()
+                                .text_color(colors::text_secondary())
+                                .cursor_pointer()
+                                .on_click(move |_ev, window, cx| {
+                                    cx.stop_propagation();
+                                    svc_exp.dispatch(
+                                        AppCommand::ToggleExpandedPacket(pkt_id),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })
+                                .child(if is_expanded {
+                                    format!("▼{child_cnt}")
+                                } else {
+                                    format!("▶{child_cnt}")
+                                }),
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .text_color(colors::text_primary())
+                        .truncate()
+                        .child(pkt_summary),
+                );
         let right = div()
+            .w(px(58.))
+            .flex_none()
+            .font_family(mono_font)
+            .text_right()
             .text_color(colors::text_secondary())
             .child(format!("{pkt_len} B"));
 
@@ -588,20 +893,83 @@ impl ListPanel {
             return div().into_any_element();
         };
         let is_selected = tab.selected_signaling == Some(sig_id);
+        let is_expanded = tab.expanded_signaling == Some(sig_id);
+        let raw_line_cnt = sig
+            .raw_text
+            .as_ref()
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).take(4).count())
+            .unwrap_or(1);
+        let child_cnt = raw_line_cnt + usize::from(sig.frame_id.is_some());
         let protocol = sig.protocol.clone();
         let direction = sig.direction.clone();
         let summary = sig.summary.clone();
         let ts_ms = sig.timestamp_us / 1000;
+        let mono_font = cx.theme().mono_font_family.clone();
         let svc_sig = self.services.clone();
+        let svc_exp = self.services.clone();
 
-        let left = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(StatusBadge::new(direction).muted())
-            .child(div().text_color(colors::config_cyan()).child(protocol))
-            .child(div().text_color(colors::text_primary()).child(summary));
+        let left =
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .child(StatusBadge::new(direction).muted().fixed_w(px(48.))),
+                )
+                .child(
+                    div()
+                        .w(px(48.))
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_color(colors::config_cyan())
+                        .truncate()
+                        .child(protocol),
+                )
+                .child(div().w(px(34.)).flex_none().flex().items_center().when(
+                    child_cnt > 0,
+                    |el| {
+                        el.child(
+                            div()
+                                .id(("expand-sig", row_idx))
+                                .w_full()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(colors::bg_elevated())
+                                .font_family(mono_font.clone())
+                                .text_center()
+                                .text_color(colors::text_secondary())
+                                .cursor_pointer()
+                                .on_click(move |_ev, window, cx| {
+                                    cx.stop_propagation();
+                                    svc_exp.dispatch(
+                                        AppCommand::ToggleExpandedSignaling(sig_id),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })
+                                .child(if is_expanded {
+                                    format!("▼{child_cnt}")
+                                } else {
+                                    format!("▶{child_cnt}")
+                                }),
+                        )
+                    },
+                ))
+                .child(
+                    div()
+                        .text_color(colors::text_primary())
+                        .truncate()
+                        .child(summary),
+                );
         let right = div()
+            .w(px(62.))
+            .flex_none()
+            .font_family(mono_font)
+            .text_right()
             .text_color(colors::text_muted())
             .child(format!("{ts_ms} ms"));
 

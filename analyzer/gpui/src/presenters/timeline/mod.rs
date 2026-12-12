@@ -3,7 +3,7 @@ pub mod unified_canvas_lane;
 pub use unified_canvas_lane::{UnifiedCanvasLane, filtered_timeline_items};
 
 use analyzer_app::SessionState;
-use gpui::{AnyElement, Window};
+use gpui::{AnyElement, App, Window};
 
 use crate::{
     presenters::style::VisualStyleResolver,
@@ -30,5 +30,5 @@ pub trait TimelineLanePresenter: Send + Sync {
         false
     }
     fn is_visible(&self, ctx: &TimelineLaneContext<'_>) -> bool;
-    fn render(&self, ctx: &TimelineLaneContext<'_>, window: &mut Window) -> AnyElement;
+    fn render(&self, ctx: &TimelineLaneContext<'_>, window: &mut Window, cx: &App) -> AnyElement;
 }

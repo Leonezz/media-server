@@ -8,6 +8,7 @@ use gpui::{
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
+    theme::ActiveTheme as _,
 };
 
 use crate::{
@@ -127,6 +128,8 @@ impl StagePresenter for AudioStagePresenter {
             body = body.child(diag);
         }
 
+        let mono_font = cx.theme().mono_font_family.clone();
+
         body = body
             .child(
                 div()
@@ -147,40 +150,49 @@ impl StagePresenter for AudioStagePresenter {
                             .text_xs()
                             .child(
                                 div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(colors::text_secondary())
-                                    .child("Local Audio Frame Energy Window (click bar to step)"),
+                                    .child("Neighboring Audio Frames (click card to step)"),
                             )
                             .child(div().text_color(colors::audio_emerald()).child(av_txt)),
                     )
                     .child(
                         div()
-                            .h(px(108.))
                             .w_full()
-                            .bg(colors::bg_canvas())
-                            .border_1()
-                            .border_color(colors::border())
-                            .rounded_sm()
-                            .px_2()
-                            .py_2()
+                            .py_1()
                             .flex()
                             .items_center()
-                            .gap(px(3.))
+                            .flex_wrap()
+                            .gap_2()
                             .children(envelope_window.bars.iter().enumerate().map(|(i, bar)| {
                                 let is_cur = i == envelope_window.current_pos;
-                                let h = px(if bar.is_dtx {
+                                let bar_h = px(if bar.is_dtx {
                                     3.0
                                 } else {
-                                    10.0 + bar.energy * 76.0
+                                    6.0 + bar.energy * 32.0
                                 });
                                 let fid = bar.frame_id;
                                 let svc = ctx.services.clone();
                                 div()
                                     .id(("aud-env-bar", i))
-                                    .flex_1()
-                                    .h_full()
+                                    .w(px(64.))
+                                    .p_1()
+                                    .rounded_sm()
+                                    .bg(if is_cur {
+                                        colors::accent_blue_dim()
+                                    } else {
+                                        colors::bg_canvas()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_cur {
+                                        colors::accent_blue()
+                                    } else {
+                                        colors::border()
+                                    })
                                     .flex()
+                                    .flex_col()
                                     .items_center()
-                                    .justify_center()
+                                    .gap(px(3.))
                                     .cursor_pointer()
                                     .on_click(move |_ev, window, cx| {
                                         svc.dispatch(
@@ -191,18 +203,44 @@ impl StagePresenter for AudioStagePresenter {
                                     })
                                     .child(
                                         div()
-                                            .w_full()
-                                            .h(h)
-                                            .rounded_sm()
-                                            .bg(if bar.is_dtx {
-                                                colors::text_muted()
-                                            } else if is_cur {
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(10.))
+                                            .text_color(if is_cur {
                                                 colors::text_primary()
                                             } else {
-                                                colors::audio_emerald()
+                                                colors::text_muted()
                                             })
-                                            .when(is_cur, |el| {
-                                                el.border_1().border_color(colors::audio_emerald())
+                                            .child(format!("#{}", fid.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(18.))
+                                            .h(px(40.))
+                                            .rounded_sm()
+                                            .bg(colors::bg_surface())
+                                            .flex()
+                                            .items_end()
+                                            .justify_center()
+                                            .pb(px(2.))
+                                            .child(div().w(px(10.)).h(bar_h).rounded_sm().bg(
+                                                if bar.is_dtx {
+                                                    colors::text_muted()
+                                                } else if is_cur {
+                                                    colors::accent_blue()
+                                                } else {
+                                                    colors::audio_emerald()
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(9.5))
+                                            .text_color(colors::text_secondary())
+                                            .child(if bar.is_dtx {
+                                                "DTX".to_owned()
+                                            } else {
+                                                format!("{}ms", bar.dts_ms)
                                             }),
                                     )
                             })),

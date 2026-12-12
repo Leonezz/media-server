@@ -1,14 +1,43 @@
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::TimelineAxisMode;
-use analyzer_core::TimelineItem;
+use analyzer_core::{TimelineItem, TimelineItemCategory};
 use analyzer_decode::ChannelView;
 use gpui::{Bounds, Pixels, Point};
 
+pub const TIMELINE_ITEM_GAP: f32 = 4.0;
+pub const TIMELINE_PAD_X: f32 = 4.0;
+
+#[inline]
+pub fn timeline_item_width(category: TimelineItemCategory) -> f32 {
+    match category {
+        TimelineItemCategory::Video => 116.0,
+        TimelineItemCategory::Audio => 62.0,
+        TimelineItemCategory::Config | TimelineItemCategory::Signaling => 74.0,
+    }
+}
+
+/// Compute content-space `[x0, x1]` bounds for each timeline item using fixed per-category
+/// card widths, returning `(spans, total_content_width)`.
+pub fn compute_timeline_layout(items: &[&TimelineItem]) -> (Vec<(f32, f32)>, f32) {
+    let mut spans = Vec::with_capacity(items.len());
+    let mut cursor = TIMELINE_PAD_X;
+    for item in items {
+        let w = timeline_item_width(item.category);
+        spans.push((cursor, cursor + w));
+        cursor += w + TIMELINE_ITEM_GAP;
+    }
+    let total_w = if items.is_empty() {
+        0.0
+    } else {
+        cursor - TIMELINE_ITEM_GAP + TIMELINE_PAD_X
+    };
+    (spans, total_w)
+}
+
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
 ///
-/// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and zoom
-/// changes only repaint the active stage panel and never leak UI ephemera into headless state.
+/// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and horizontal
+/// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
     pub channel_view: ChannelView,
     pub probe_coord: (u32, u32),
@@ -17,8 +46,8 @@ pub struct ViewportStore {
     pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub show_histogram: bool,
     pub last_consumed_scroll_seq: u64,
-    pub timeline_zoom: f32,
-    pub timeline_pan: f32,
+    pub last_consumed_timeline_scroll_seq: u64,
+    pub timeline_scroll_x: f32,
     pub timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub timeline_hover_idx: Option<usize>,
     pub timeline_drag_start_frame: Option<usize>,
@@ -34,8 +63,8 @@ impl Default for ViewportStore {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             show_histogram: false,
             last_consumed_scroll_seq: 0,
-            timeline_zoom: 1.0,
-            timeline_pan: 0.0,
+            last_consumed_timeline_scroll_seq: 0,
+            timeline_scroll_x: 0.0,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             timeline_hover_idx: None,
             timeline_drag_start_frame: None,
@@ -52,76 +81,35 @@ impl ViewportStore {
         self.set_zoom(self.canvas_zoom * factor);
     }
 
-    pub fn pan_timeline(&mut self, delta_fraction: f32) {
-        if self.timeline_zoom <= 1.001 {
-            self.timeline_pan = 0.0;
+    #[inline]
+    pub fn max_timeline_scroll(&self, total_width: f32) -> f32 {
+        let vw: f32 = self.timeline_bounds.get().size.width.into();
+        (total_width - vw.max(0.0)).max(0.0)
+    }
+
+    pub fn scroll_timeline_by(&mut self, delta_px: f32, total_width: f32) {
+        let max_scroll = self.max_timeline_scroll(total_width);
+        self.timeline_scroll_x = (self.timeline_scroll_x + delta_px).clamp(0.0, max_scroll);
+    }
+
+    pub fn ensure_timeline_item_visible(&mut self, x0: f32, x1: f32, total_width: f32) {
+        let vw: f32 = self.timeline_bounds.get().size.width.into();
+        if vw <= 1.0 {
             return;
         }
-        self.timeline_pan = (self.timeline_pan + delta_fraction).clamp(0.0, 1.0);
-    }
-
-    /// Zoom the timeline around a window horizontal coordinate (`window_x`), keeping the
-    /// underlying timeline point beneath the pointer anchored in place.
-    pub fn zoom_timeline_at(&mut self, factor: f32, window_x: Pixels) {
-        let bounds = self.timeline_bounds.get();
-        let ox: f32 = bounds.origin.x.into();
-        let vw: f32 = bounds.size.width.into();
-        let anchor_v = if vw > 1.0 {
-            ((f32::from(window_x) - ox) / vw).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-
-        let old_z = self.timeline_zoom.max(1.0);
-        let old_view_start = self.timeline_pan.clamp(0.0, 1.0) * (1.0 - 1.0 / old_z);
-        let u_anchor = old_view_start + anchor_v / old_z;
-
-        let new_z = (old_z * factor).clamp(1.0, 32.0);
-        if new_z <= 1.001 {
-            self.timeline_zoom = 1.0;
-            self.timeline_pan = 0.0;
-            return;
+        let max_scroll = self.max_timeline_scroll(total_width);
+        let pad = 24.0f32;
+        if x0 < self.timeline_scroll_x + pad {
+            self.timeline_scroll_x = (x0 - pad).clamp(0.0, max_scroll);
+        } else if x1 > self.timeline_scroll_x + vw - pad {
+            self.timeline_scroll_x = (x1 - vw + pad).clamp(0.0, max_scroll);
         }
-        let max_start = 1.0 - 1.0 / new_z;
-        let new_view_start = (u_anchor - anchor_v / new_z).clamp(0.0, max_start);
-        self.timeline_zoom = new_z;
-        self.timeline_pan = if max_start > 1e-6 {
-            (new_view_start / max_start).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
     }
 
-    pub fn reset_timeline_view(&mut self) {
-        self.timeline_zoom = 1.0;
-        self.timeline_pan = 0.0;
-    }
-
-    /// Compute unscaled normalized `[v0, v1]` coordinates inside the zoomed/panned timeline
-    /// viewport (before multiplying by pixel width).
-    pub fn timeline_item_norm_span(
-        &self,
-        items: &[&TimelineItem],
-        idx: usize,
-        axis: TimelineAxisMode,
-        span_us: &Range<i64>,
-    ) -> (f32, f32) {
-        timeline_item_norm_span_with_view(
-            items,
-            idx,
-            axis,
-            span_us,
-            self.timeline_zoom,
-            self.timeline_pan,
-        )
-    }
-
-    /// Hit-test a window pointer coordinate against rendered timeline items.
+    /// Hit-test a window pointer coordinate against fixed-width scrollable timeline items.
     pub fn hit_test_timeline_items(
         &self,
         items: &[&TimelineItem],
-        axis: TimelineAxisMode,
-        span_us: &Range<i64>,
         pos: Point<Pixels>,
     ) -> Option<usize> {
         if items.is_empty() {
@@ -140,25 +128,18 @@ impl ViewportStore {
         if mx < ox || mx > ox + vw || my < oy || my > oy + vh {
             return None;
         }
-        let rel_x = mx - ox;
+
+        let (spans, total_width) = compute_timeline_layout(items);
+        let scroll_x = self
+            .timeline_scroll_x
+            .clamp(0.0, (total_width - vw).max(0.0));
+        let content_x = (mx - ox) + scroll_x;
 
         let mut best: Option<(usize, f32)> = None;
-        for i in 0..items.len() {
-            let (x0, x1) = timeline_item_x_span_with_view(
-                items,
-                i,
-                axis,
-                span_us,
-                vw,
-                self.timeline_zoom,
-                self.timeline_pan,
-            );
-            if x1 < 0.0 || x0 > vw {
-                continue;
-            }
-            if rel_x >= x0 - 2.0 && rel_x <= x1 + 2.0 {
-                let dist = (rel_x - (x0 + x1) * 0.5).abs();
-                if best.is_none_or(|(_, d)| dist < d) {
+        for (i, &(x0, x1)) in spans.iter().enumerate() {
+            if content_x >= x0 - 2.0 && content_x <= x1 + 2.0 {
+                let dist = (content_x - (x0 + x1) * 0.5).abs();
+                if best.map(|(_, d)| dist < d).unwrap_or(true) {
                     best = Some((i, dist));
                 }
             }
@@ -234,45 +215,6 @@ impl ViewportStore {
     }
 }
 
-pub fn timeline_item_norm_span_with_view(
-    items: &[&TimelineItem],
-    idx: usize,
-    axis: TimelineAxisMode,
-    span_us: &Range<i64>,
-    zoom: f32,
-    pan: f32,
-) -> (f32, f32) {
-    let len = items.len().max(1);
-    let item = items[idx];
-    let (u0, u1) = match axis {
-        TimelineAxisMode::IndexUniform => (idx as f32 / len as f32, (idx + 1) as f32 / len as f32),
-        TimelineAxisMode::TimeProportional => {
-            let total = (span_us.end - span_us.start).max(1) as f64;
-            let a = ((item.timestamp_us - span_us.start) as f64 / total) as f32;
-            let b = ((item.timestamp_us + item.duration_us - span_us.start) as f64 / total) as f32;
-            (a.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
-        }
-    };
-    let z = zoom.max(1.0);
-    let view_start = pan.clamp(0.0, 1.0) * (1.0 - 1.0 / z);
-    ((u0 - view_start) * z, (u1 - view_start) * z)
-}
-
-pub fn timeline_item_x_span_with_view(
-    items: &[&TimelineItem],
-    idx: usize,
-    axis: TimelineAxisMode,
-    span_us: &Range<i64>,
-    canvas_w: f32,
-    zoom: f32,
-    pan: f32,
-) -> (f32, f32) {
-    let (v0, v1) = timeline_item_norm_span_with_view(items, idx, axis, span_us, zoom, pan);
-    let x0 = v0 * canvas_w;
-    let x1 = (v1 * canvas_w).max(x0 + 2.0);
-    (x0, x1)
-}
-
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, point, px, size};
@@ -287,12 +229,10 @@ mod tests {
             size: size(px(640.0), px(480.0)),
         });
         let dims = (320, 180);
-        // Center of 640x480 box -> center pixel (160, 90)
         assert_eq!(
             viewport.map_window_pos_to_pixel(dims, point(px(420.0), px(290.0))),
             Some((160, 90))
         );
-        // Outside viewport -> None
         assert_eq!(
             viewport.map_window_pos_to_pixel(dims, point(px(10.0), px(290.0))),
             None
@@ -300,18 +240,28 @@ mod tests {
     }
 
     #[test]
-    fn timeline_projection_and_hit_testing_work_across_axes_and_zoom() {
-        use analyzer_core::{EntityAnchor, FrameId, TimelineItemCategory};
+    fn timeline_fixed_width_layout_scroll_and_hit_testing() {
+        use analyzer_core::{EntityAnchor, FrameId};
 
-        let items_owned: Vec<TimelineItem> = (0..4)
-            .map(|i| TimelineItem {
+        let categories = [
+            TimelineItemCategory::Config,
+            TimelineItemCategory::Video,
+            TimelineItemCategory::Audio,
+            TimelineItemCategory::Video,
+        ];
+        let items_owned: Vec<TimelineItem> = categories
+            .into_iter()
+            .enumerate()
+            .map(|(i, category)| TimelineItem {
                 anchor: EntityAnchor::Frame(FrameId(i as u32)),
                 index: i,
-                timestamp_us: (i as i64) * 25_000,
-                duration_us: 25_000,
+                timestamp_us: (i as i64) * 33_000,
+                dts_ms: (i as i64) * 33,
+                pts_ms: (i as i64) * 33,
+                duration_us: 33_000,
                 byte_len: 1000 * (i + 1),
-                category: TimelineItemCategory::Video,
-                is_keyframe: i == 0,
+                category,
+                is_keyframe: i == 1,
                 is_dtx: false,
                 is_corrupted: false,
                 is_error_propagated: false,
@@ -323,70 +273,33 @@ mod tests {
             })
             .collect();
         let refs: Vec<&TimelineItem> = items_owned.iter().collect();
-        let span = 0..100_000;
+
+        let (spans, total_w) = compute_timeline_layout(&refs);
+        // Config (74) + Video (116) + Audio (62) + Video (116) + 3*4 gaps + 2*4 pads = 388px
+        assert_eq!(spans.len(), 4);
+        assert!((spans[0].1 - spans[0].0 - 74.0).abs() < 1e-4);
+        assert!((spans[1].1 - spans[1].0 - 116.0).abs() < 1e-4);
+        assert!((spans[2].1 - spans[2].0 - 62.0).abs() < 1e-4);
+        assert!((total_w - 388.0).abs() < 1e-4);
 
         let mut vp = ViewportStore::default();
         vp.timeline_bounds.set(Bounds {
             origin: point(px(20.0), px(10.0)),
-            size: size(px(400.0), px(64.0)),
+            size: size(px(200.0), px(90.0)),
         });
 
-        let (v0, v1) = vp.timeline_item_norm_span(&refs, 1, TimelineAxisMode::IndexUniform, &span);
-        assert!((v0 - 0.25).abs() < 1e-5);
-        assert!((v1 - 0.50).abs() < 1e-5);
-
-        // 4 uniform items across 400px -> item #1 spans [100, 200], window x = 150 hits #1
+        // Window x = 20 + 95 -> rel_x = 95 -> inside Video #1 (spans[1] = 82..198)
         assert_eq!(
-            vp.hit_test_timeline_items(
-                &refs,
-                TimelineAxisMode::IndexUniform,
-                &span,
-                point(px(170.0), px(30.0))
-            ),
+            vp.hit_test_timeline_items(&refs, point(px(115.0), px(40.0))),
             Some(1)
         );
-        // Time-proportional produces same result for equal 25ms steps
+
+        // Scroll right by 180px (clamped to total_w - 200 = 188) -> rel_x = 95 maps to content_x = 275 -> Video #3 (268..384)
+        vp.scroll_timeline_by(180.0, total_w);
+        assert!((vp.timeline_scroll_x - 180.0).abs() < 1e-4);
         assert_eq!(
-            vp.hit_test_timeline_items(
-                &refs,
-                TimelineAxisMode::TimeProportional,
-                &span,
-                point(px(370.0), px(30.0))
-            ),
+            vp.hit_test_timeline_items(&refs, point(px(115.0), px(40.0))),
             Some(3)
-        );
-        // Zoom 2x & pan 1.0 shifts viewport to second half [200..400px -> 0..400px] -> hits #2/#3
-        vp.zoom_timeline_at(2.0, px(20.0));
-        vp.pan_timeline(1.0);
-        assert_eq!(
-            vp.hit_test_timeline_items(
-                &refs,
-                TimelineAxisMode::IndexUniform,
-                &span,
-                point(px(370.0), px(30.0))
-            ),
-            Some(3)
-        );
-    }
-
-    #[test]
-    fn viewport_cursor_anchored_timeline_zoom_preserves_anchor() {
-        let mut vp = ViewportStore::default();
-        vp.timeline_bounds.set(Bounds {
-            origin: point(px(100.0), px(0.0)),
-            size: size(px(400.0), px(80.0)),
-        });
-
-        // Anchor at 75% across the timeline (window x = 100 + 300 = 400).
-        let anchor_x = px(400.0);
-        vp.zoom_timeline_at(2.0, anchor_x);
-        assert!((vp.timeline_zoom - 2.0).abs() < 1e-5);
-
-        let view_start = vp.timeline_pan * (1.0 - 1.0 / vp.timeline_zoom);
-        let u_at_anchor = view_start + 0.75 / vp.timeline_zoom;
-        assert!(
-            (u_at_anchor - 0.75).abs() < 1e-5,
-            "anchored timeline coordinate u={u_at_anchor} should remain 0.75"
         );
     }
 }

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, InspectTarget, TimelineItemCategory, TrackId,
-    ViewTarget,
+    AnalysisSession, EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId,
+    TimelineItemCategory, TrackId, ViewTarget,
 };
 use wire_codec::NodeId;
 
@@ -55,9 +55,12 @@ pub enum AppCommand {
     StepLineageSibling { slot_idx: usize, delta: isize },
     SelectSyntaxNode(NodeId),
     SelectByteOffset(usize),
+    SelectStreamByteOffset(usize),
     TogglePathCollapsed { target: InspectTarget, path: String },
     ToggleWatchPath(String),
     ToggleExpandedFrame(FrameId),
+    ToggleExpandedPacket(PacketId),
+    ToggleExpandedSignaling(SignalingId),
     ExecuteSemanticAction(ViewTarget),
 
     // Filtering

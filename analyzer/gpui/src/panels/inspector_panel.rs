@@ -8,18 +8,20 @@ use analyzer_core::{
 use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
+    Subscription, UniformListScrollHandle, Window, assets::IconName, div, prelude::FluentBuilder,
+    px,
 };
 use gpui_kit::component::{
-    Selectable as _, Sizable as _,
+    Icon, Selectable as _, Sizable as _,
     breadcrumb::{Breadcrumb, BreadcrumbItem},
     button::{Button, ButtonGroup},
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
     menu::{ContextMenuExt as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     tab::{Tab, TabBar},
+    theme::ActiveTheme as _,
 };
-use wire_codec::{BitSpan, FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxTree};
+use wire_codec::{BitSpan, FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxTree, SyntaxValue};
 
 use crate::{
     components::{KeyValueRow, PanelHeader, StatusBadge},
@@ -271,6 +273,7 @@ impl InspectorPanel {
             nid: NodeId,
             depth: u16,
             is_selected: bool,
+            is_scope: bool,
             has_children: bool,
             is_collapsed: bool,
             full_path: String,
@@ -279,12 +282,18 @@ impl InspectorPanel {
             status_border: gpui::Hsla,
             name: String,
             raw_value: String,
-            value_str: String,
-            span_str: String,
+            meaning: Option<String>,
+            span_offset_str: String,
+            bits_str: String,
+            span_start_frac: f32,
+            span_width_frac: f32,
             actions: Vec<SemanticAction>,
         }
 
-        let (selected_node_id, data_mode, node_rows, highlight_span) = {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let total_bits = view.raw_bytes.len().saturating_mul(8).max(1) as f32;
+
+        let (selected_node_id, data_mode, node_rows, highlight_span, bit_layout_blocks) = {
             let store = self.services.engine.read(cx);
             let tab = store.active_tab();
             let visible_nodes = compute_visible_nodes(tab, view);
@@ -295,10 +304,45 @@ impl InspectorPanel {
             let highlight_span = selected_node.map(|n| n.span);
             let children_map = count_children_map(&view.tree);
 
+            // Build RFC-style bit-layout bar for active scope (direct children of selected node or its parent)
+            let scope_id = selected_node.and_then(|n| {
+                if children_map.get(&n.id).copied().unwrap_or(0) > 0 {
+                    Some(n.id)
+                } else {
+                    n.parent.or(Some(n.id))
+                }
+            });
+            let bit_layout_blocks: Vec<_> = scope_id
+                .map(|sid| {
+                    view.tree
+                        .nodes
+                        .iter()
+                        .filter(|n| n.parent == Some(sid) && n.span.effective_bits > 0)
+                        .take(10)
+                        .map(|n| {
+                            let color = match n.role() {
+                                FieldRole::Transient => colors::text_muted(),
+                                FieldRole::Computed => colors::config_cyan(),
+                                FieldRole::Scope => colors::keyframe_indigo(),
+                                FieldRole::Stored => colors::accent_blue(),
+                            };
+                            (
+                                n.id,
+                                n.display_name().into_owned(),
+                                n.span.effective_bits,
+                                tab.selected_node_id == Some(n.id),
+                                color,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let node_rows: Vec<NodeRowSpec> = visible_nodes
                 .into_iter()
                 .map(|node| {
                     let is_selected = tab.selected_node_id == Some(node.id);
+                    let is_scope = matches!(node.value, SyntaxValue::Group);
                     let has_children = children_map.get(&node.id).copied().unwrap_or(0) > 0;
                     let full_path = view.tree.node_path(node.id);
                     let is_collapsed = tab.is_path_collapsed(view.target, &full_path);
@@ -321,20 +365,21 @@ impl InspectorPanel {
                         NodeStatus::Truncated | NodeStatus::Invalid => colors::error_crimson(),
                     };
                     let raw_value = node.formatted_value();
-                    let meaning_str = node
-                        .meaning
-                        .as_ref()
-                        .map(|m| format!(" ({m})"))
-                        .unwrap_or_default();
-                    let span_str = format!(
-                        "@{}:{} ({}b)",
-                        node.span.start.byte, node.span.start.bit, node.span.effective_bits
-                    );
+                    let span_offset_str =
+                        format!("@{}:{}", node.span.start.byte, node.span.start.bit);
+                    let bits_str = format!("{}b", node.span.effective_bits);
+                    let start_bit =
+                        (node.span.start.byte as f32) * 8.0 + (node.span.start.bit as f32);
+                    let end_bit = (node.span.end.byte as f32) * 8.0 + (node.span.end.bit as f32);
+                    let span_start_frac = (start_bit / total_bits).clamp(0.0, 0.96);
+                    let span_width_frac =
+                        (((end_bit - start_bit).max(1.0)) / total_bits).clamp(0.04, 1.0);
                     let actions = actions_for_syntax_node(node);
                     NodeRowSpec {
                         nid: node.id,
                         depth: node.depth,
                         is_selected,
+                        is_scope,
                         has_children,
                         is_collapsed,
                         full_path,
@@ -342,9 +387,12 @@ impl InspectorPanel {
                         role_color,
                         status_border,
                         name: node.display_name().into_owned(),
-                        value_str: format!(": {raw_value}{meaning_str}"),
                         raw_value,
-                        span_str,
+                        meaning: node.meaning.as_deref().map(str::to_owned),
+                        span_offset_str,
+                        bits_str,
+                        span_start_frac,
+                        span_width_frac,
                         actions,
                     }
                 })
@@ -355,161 +403,342 @@ impl InspectorPanel {
                 tab.inspector_data_mode,
                 node_rows,
                 highlight_span,
+                bit_layout_blocks,
             )
         };
 
         let target = view.target;
+        let has_layout_blocks = !bit_layout_blocks.is_empty();
         let tree_pane = div()
-            .id("syntax-tree-scroll")
             .size_full()
-            .overflow_y_scroll()
-            .bg(colors::bg_panel())
-            .p_2()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .children(node_rows.into_iter().map(|spec| {
-                let indent = px((spec.depth as f32) * 12.0);
-                let nid = spec.nid;
-                let svc_sel = self.services.clone();
-                let svc_tog = self.services.clone();
-                let svc_pin = self.services.clone();
-                let svc_ctx = self.services.clone();
-                let tog_path = spec.full_path.clone();
-                let pin_path = spec.full_path.clone();
-                let ctx_path = spec.full_path;
-                let ctx_val = spec.raw_value;
-                let ctx_pinned = spec.is_pinned;
-                let ctx_actions = spec.actions;
-
-                div()
-                    .id(("syn-node", nid.index()))
-                    .w_full()
-                    .pl(indent + px(4.))
-                    .pr_2()
-                    .py(px(3.))
-                    .rounded_sm()
-                    .bg(if spec.is_selected {
-                        colors::accent_blue_dim()
-                    } else {
-                        colors::bg_panel()
-                    })
-                    .border_1()
-                    .border_color(spec.status_border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(move |_ev, window, cx| {
-                        svc_sel.dispatch(AppCommand::SelectSyntaxNode(nid), Some(window), cx);
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(spec.has_children, |el| {
-                                el.child(
-                                    div()
-                                        .id(("syn-toggle", nid.index()))
-                                        .px_1()
-                                        .text_color(colors::text_muted())
-                                        .on_click(move |_ev, window, cx| {
-                                            cx.stop_propagation();
-                                            svc_tog.dispatch(
-                                                AppCommand::TogglePathCollapsed {
-                                                    target,
-                                                    path: tog_path.clone(),
-                                                },
-                                                Some(window),
-                                                cx,
-                                            );
-                                        })
-                                        .child(if spec.is_collapsed { "▶" } else { "▼" }),
-                                )
-                            })
-                            .child(div().text_color(spec.role_color).child(spec.name))
-                            .child(
+            .bg(colors::bg_panel())
+            .when(has_layout_blocks, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .bg(colors::bg_surface())
+                        .border_b_1()
+                        .border_color(colors::border())
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .overflow_hidden()
+                        .children(bit_layout_blocks.into_iter().map(
+                            |(nid, label, bits, is_sel, col)| {
+                                let svc = self.services.clone();
+                                let weight = (bits as f32).clamp(2.0, 64.0);
                                 div()
-                                    .text_color(colors::accent_blue())
-                                    .child(spec.value_str),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_color(colors::text_muted()).child(spec.span_str))
-                            .child(
-                                div()
-                                    .id(("pin-node", nid.index()))
-                                    .px_1()
+                                    .id(("bit-block", nid.index()))
+                                    .flex_grow(weight)
+                                    .flex_basis(px(weight * 2.5))
+                                    .min_w(px(40.))
+                                    .h(px(22.))
+                                    .px(px(5.))
                                     .rounded_sm()
-                                    .text_color(if spec.is_pinned {
-                                        colors::warn_amber()
+                                    .bg(if is_sel {
+                                        colors::accent_blue_dim()
                                     } else {
-                                        colors::text_muted()
+                                        colors::bg_panel()
                                     })
+                                    .border_1()
+                                    .border_color(if is_sel { colors::accent_blue() } else { col })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .cursor_pointer()
                                     .on_click(move |_ev, window, cx| {
-                                        cx.stop_propagation();
-                                        svc_pin.dispatch(
-                                            AppCommand::ToggleWatchPath(pin_path.clone()),
+                                        svc.dispatch(
+                                            AppCommand::SelectSyntaxNode(nid),
                                             Some(window),
                                             cx,
                                         );
                                     })
-                                    .child(if spec.is_pinned { "★" } else { "☆" }),
-                            ),
-                    )
-                    .context_menu(move |mut menu, _window, _cx| {
-                        if !ctx_actions.is_empty() {
-                            for act in &ctx_actions {
-                                let svc = svc_ctx.clone();
-                                let action_target = act.target.clone();
-                                menu = menu.item(PopupMenuItem::new(act.label.clone()).on_click(
-                                    move |_, w, cx| {
-                                        svc.dispatch(
-                                            AppCommand::ExecuteSemanticAction(
-                                                action_target.clone(),
-                                            ),
-                                            Some(w),
-                                            cx,
-                                        );
-                                    },
-                                ));
-                            }
-                            menu = menu.separator();
-                        }
-                        let svc_w = svc_ctx.clone();
-                        let watch_path = ctx_path.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(if ctx_pinned {
-                                "Unpin from Watch"
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(10.))
+                                            .text_color(colors::text_primary())
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(9.))
+                                            .text_color(colors::text_muted())
+                                            .child(format!("{bits}b")),
+                                    )
+                            },
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .id("syntax-tree-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(node_rows.into_iter().map(|spec| {
+                        let depth_count = spec.depth as usize;
+                        let nid = spec.nid;
+                        let svc_sel = self.services.clone();
+                        let svc_tog = self.services.clone();
+                        let svc_pin = self.services.clone();
+                        let svc_ctx = self.services.clone();
+                        let tog_path = spec.full_path.clone();
+                        let pin_path = spec.full_path.clone();
+                        let ctx_path = spec.full_path;
+                        let ctx_val = spec.raw_value.clone();
+                        let ctx_pinned = spec.is_pinned;
+                        let ctx_actions = spec.actions;
+
+                        let bar_w = 44.0f32;
+                        let seg_x = (spec.span_start_frac * bar_w).min(bar_w - 3.0);
+                        let seg_w = (spec.span_width_frac * bar_w).clamp(3.0, bar_w - seg_x);
+
+                        div()
+                            .id(("syn-node", nid.index()))
+                            .w_full()
+                            .h(px(24.))
+                            .px_2()
+                            .rounded_sm()
+                            .bg(if spec.is_selected {
+                                colors::accent_blue_dim()
+                            } else if spec.is_scope {
+                                colors::bg_surface()
                             } else {
-                                "Pin to Watch"
+                                colors::bg_panel()
                             })
-                            .on_click(move |_, w, cx| {
-                                svc_w.dispatch(
-                                    AppCommand::ToggleWatchPath(watch_path.clone()),
-                                    Some(w),
+                            .border_1()
+                            .border_color(spec.status_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(move |_ev, window, cx| {
+                                svc_sel.dispatch(
+                                    AppCommand::SelectSyntaxNode(nid),
+                                    Some(window),
                                     cx,
                                 );
-                            }),
-                        );
-                        let copy_path = ctx_path.clone();
-                        let copy_val = ctx_val.clone();
-                        menu.item(PopupMenuItem::new("Copy Field Path").on_click(
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
-                            },
-                        ))
-                        .item(PopupMenuItem::new("Copy Value").on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-                        }))
-                    })
-            }));
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children((0..depth_count).map(|_| {
+                                        div()
+                                            .w(px(12.))
+                                            .h(px(18.))
+                                            .flex_none()
+                                            .border_l_1()
+                                            .border_color(colors::border_bright())
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(16.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(spec.has_children, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(("syn-toggle", nid.index()))
+                                                        .p(px(1.))
+                                                        .rounded_sm()
+                                                        .text_color(colors::text_secondary())
+                                                        .on_click(move |_ev, window, cx| {
+                                                            cx.stop_propagation();
+                                                            svc_tog.dispatch(
+                                                                AppCommand::TogglePathCollapsed {
+                                                                    target,
+                                                                    path: tog_path.clone(),
+                                                                },
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .child(
+                                                            Icon::new(if spec.is_collapsed {
+                                                                IconName::ChevronRight
+                                                            } else {
+                                                                IconName::ChevronDown
+                                                            })
+                                                            .xsmall(),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .flex_none()
+                                            .bg(spec.role_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .font_weight(if spec.is_scope {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(spec.role_color)
+                                            .child(spec.name),
+                                    )
+                                    .when(!spec.is_scope, |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(mono_font.clone())
+                                                .text_color(colors::accent_blue())
+                                                .truncate()
+                                                .child(spec.raw_value),
+                                        )
+                                    })
+                                    .when_some(spec.meaning, |el, meaning| {
+                                        el.child(StatusBadge::custom(
+                                            meaning,
+                                            colors::bg_elevated(),
+                                            colors::config_cyan(),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(bar_w))
+                                            .h(px(5.))
+                                            .rounded_sm()
+                                            .bg(colors::bg_canvas())
+                                            .border_1()
+                                            .border_color(colors::border())
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(seg_x))
+                                                    .top(px(0.))
+                                                    .w(px(seg_w))
+                                                    .h(px(3.))
+                                                    .bg(if spec.is_selected {
+                                                        colors::accent_blue()
+                                                    } else {
+                                                        spec.role_color
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(50.))
+                                            .font_family(mono_font.clone())
+                                            .text_right()
+                                            .text_color(colors::text_muted())
+                                            .child(spec.span_offset_str),
+                                    )
+                                    .child(StatusBadge::new(spec.bits_str).fixed_w(px(36.)))
+                                    .child(
+                                        div()
+                                            .id(("pin-node", nid.index()))
+                                            .p(px(2.))
+                                            .rounded_sm()
+                                            .text_color(if spec.is_pinned {
+                                                colors::warn_amber()
+                                            } else {
+                                                colors::text_muted()
+                                            })
+                                            .on_click(move |_ev, window, cx| {
+                                                cx.stop_propagation();
+                                                svc_pin.dispatch(
+                                                    AppCommand::ToggleWatchPath(pin_path.clone()),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            })
+                                            .child(Icon::new(IconName::Star).xsmall()),
+                                    ),
+                            )
+                            .context_menu(move |mut menu, _window, _cx| {
+                                if !ctx_actions.is_empty() {
+                                    for act in &ctx_actions {
+                                        let svc = svc_ctx.clone();
+                                        let action_target = act.target.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(act.label.clone()).on_click(
+                                                move |_, w, cx| {
+                                                    svc.dispatch(
+                                                        AppCommand::ExecuteSemanticAction(
+                                                            action_target.clone(),
+                                                        ),
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu = menu.separator();
+                                }
+                                let svc_w = svc_ctx.clone();
+                                let watch_path = ctx_path.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(if ctx_pinned {
+                                        "Unpin from Watch"
+                                    } else {
+                                        "Pin to Watch"
+                                    })
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            svc_w.dispatch(
+                                                AppCommand::ToggleWatchPath(watch_path.clone()),
+                                                Some(w),
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                );
+                                let copy_path = ctx_path.clone();
+                                let copy_val = ctx_val.clone();
+                                menu.item(PopupMenuItem::new("Copy Field Path").on_click(
+                                    move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_path.clone(),
+                                        ));
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new("Copy Value").on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_val.clone(),
+                                        ));
+                                    }),
+                                )
+                            })
+                    })),
+            );
 
         let ebsp_set: HashSet<u32> = view.tree.ebsp_escapes.iter().copied().collect();
         let selected_node = selected_node_id

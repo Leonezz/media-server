@@ -206,4 +206,27 @@ mod tests {
         engine.reduce(AppCommand::SetMarkRange(None));
         assert_eq!(engine.active_tab().normalized_mark_range(), None);
     }
+
+    #[test]
+    fn engine_select_stream_byte_offset_jumps_across_entities() {
+        let mut engine = make_demo_engine();
+
+        // Clicking byte 0 inside FLV header switches anchor to ContainerHeader and selects node
+        engine.reduce(AppCommand::SelectStreamByteOffset(0));
+        assert_eq!(engine.active_tab().anchor, EntityAnchor::ContainerHeader);
+        assert!(engine.active_tab().selected_node_id.is_some());
+
+        // Clicking inside a later packet/frame jumps to that entity
+        let later_pkt = engine.active_tab().session.packets.last().unwrap().clone();
+        let target_byte = later_pkt.byte_range.start;
+        engine.reduce(AppCommand::SelectStreamByteOffset(target_byte));
+        assert_eq!(engine.active_tab().selected_frame, later_pkt.frame_id);
+        assert!(engine.active_tab().selected_node_id.is_some());
+
+        // Packet / Signaling expand toggles
+        engine.reduce(AppCommand::ToggleExpandedPacket(later_pkt.id));
+        assert_eq!(engine.active_tab().expanded_packet, Some(later_pkt.id));
+        engine.reduce(AppCommand::ToggleExpandedPacket(later_pkt.id));
+        assert_eq!(engine.active_tab().expanded_packet, None);
+    }
 }

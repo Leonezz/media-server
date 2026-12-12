@@ -80,3 +80,22 @@ pub mod colors {
         ca(0xa855f738)
     }
 }
+
+/// Apply crisp dark-workbench contrast tokens to `gpui-component` so selected tabs, active
+/// buttons in `ButtonGroup`s, and primary actions stand out cleanly on dark panels.
+pub fn apply_yams_theme(cx: &mut gpui::App) {
+    gpui_kit::component::theme::Theme::update(cx, |theme| {
+        theme.colors.primary = colors::accent_blue();
+        theme.colors.primary_hover = c(0x2563eb);
+        theme.colors.primary_active = c(0x1d4ed8);
+        theme.colors.primary_foreground = colors::text_primary();
+        theme.colors.secondary = colors::bg_surface();
+        theme.colors.secondary_hover = colors::bg_elevated();
+        theme.colors.secondary_active = c(0x1e3a5f);
+        theme.colors.secondary_foreground = colors::text_primary();
+        theme.colors.tab_active = c(0x1e3a5f);
+        theme.colors.tab_active_foreground = colors::text_primary();
+        theme.colors.tab_foreground = colors::text_secondary();
+        theme.colors.ring = colors::accent_blue();
+    });
+}
