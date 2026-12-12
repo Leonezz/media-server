@@ -1,6 +1,10 @@
 use observability::ObservabilityHub;
-use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
+use server_utils::{
+    auth::{SharedAuthMiddleware, noop_auth_middleware},
+    tcp::serve_tcp,
+};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::RtspServerConfig, errors::RtspServerResult, middleware, obs::RtspSessionObs,
@@ -49,8 +53,15 @@ impl RtspServer {
         &self,
         listener: tokio::net::TcpListener,
     ) -> RtspServerResult<()> {
-        loop {
-            let (tcp_stream, addr) = listener.accept().await?;
+        self.serve_until(listener, CancellationToken::new()).await
+    }
+
+    pub async fn serve_until(
+        &self,
+        listener: tokio::net::TcpListener,
+        shutdown: CancellationToken,
+    ) -> RtspServerResult<()> {
+        serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
             let _ = tcp_stream.set_nodelay(true);
             tracing::info!("got new rtsp connection, peer addr: {}", addr);
 
@@ -66,19 +77,27 @@ impl RtspServer {
             .with_middleware(Box::new(
                 middleware::response_header_appender::ResponseHeaderAppender {},
             ));
-            tokio::task::spawn(async move {
-                let reason = match session.run().await {
-                    Ok(()) => {
-                        tracing::info!("rtsp session gracefully closed, peer addr: {}", addr);
-                        "graceful"
+            async move {
+                let reason = tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        session.cleanup_stream_role().await;
+                        "server_shutdown"
                     }
-                    Err(err) => {
-                        tracing::error!("rtsp session exit with error: {}", err);
-                        "closed_or_eof"
+                    result = session.run() => match result {
+                        Ok(()) => {
+                            tracing::info!("rtsp session gracefully closed, peer addr: {}", addr);
+                            "graceful"
+                        }
+                        Err(err) => {
+                            tracing::error!("rtsp session exit with error: {}", err);
+                            "closed_or_eof"
+                        }
                     }
                 };
                 session.finish_observability(reason);
-            });
-        }
+            }
+        })
+        .await?;
+        Ok(())
     }
 }
