@@ -14,6 +14,7 @@ openh264.workspace = true
 symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
 opus.workspace = true
+codec-aac.workspace = true
 codec-opus.workspace = true
 analyzer-core.workspace = true
 wire-codec.workspace = true

@@ -122,6 +122,8 @@ impl SelectionState {
                     matches!(
                         outer.target,
                         InspectTarget::FlvTag
+                            | InspectTarget::AnnexB
+                            | InspectTarget::IvfFrame
                             | InspectTarget::H264AvccConfig
                             | InspectTarget::H264Nalu
                     ) && outer.byte_range.start <= active.byte_range.start
@@ -553,6 +555,9 @@ impl SessionState {
         };
         let names: &[&str] = match view.target {
             InspectTarget::FlvTag => &["tag_type", "effective_timestamp_ms"],
+            InspectTarget::AacAdtsFrame => &["sampling_frequency_index", "aac_frame_length"],
+            InspectTarget::OpusHead => &["output_channel_count", "pre_skip"],
+            InspectTarget::OpusPacket => &["config", "c"],
             InspectTarget::H264Nalu | InspectTarget::HevcNalu => &["nal_unit_type"],
             InspectTarget::H264AvccConfig => &["AVCProfileIndication"],
             InspectTarget::AacAudioSpecificConfig => {

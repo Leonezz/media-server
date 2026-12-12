@@ -16,6 +16,7 @@ pub mod signaling;
 
 #[derive(Debug, Clone, Default)]
 pub struct IngestDraft {
+    pub flv_configs: flv::FlvConfigs,
     pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
     pub tracks: Vec<MediaTrack>,

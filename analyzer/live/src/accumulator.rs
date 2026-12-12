@@ -995,6 +995,7 @@ impl LiveSessionAccumulator {
                 }
                 let mut sub_units = Vec::new();
                 let frame_start = self.wire_buf.len();
+                let mut is_corrupted = false;
 
                 match &payload {
                     VideoFrameUnit::H264 { nal_units } => {
@@ -1035,16 +1036,15 @@ impl LiveSessionAccumulator {
                     }
                     VideoFrameUnit::Av1 { frame } => {
                         let r = self.wire_buf.append(frame);
-                        let su_id = SubUnitId(self.draft.sub_units.len() as u32);
-                        self.draft.sub_units.push(SubUnit {
-                            id: su_id,
-                            frame_id,
-                            kind: SubUnitKind::Av1Obu { obu_type: 6 },
-                            label: format!("AV1 Frame ({}B)", frame.len()),
-                            byte_range: r,
-                            inspect_target: InspectTarget::Av1Obu,
-                        });
-                        sub_units.push(su_id);
+                        let (_, malformed) = analyzer_core::ingest::av1::Av1Index::default()
+                            .collect_payload(
+                                frame.clone(),
+                                r.start,
+                                frame_id,
+                                &mut self.draft.sub_units,
+                                &mut sub_units,
+                            );
+                        is_corrupted = malformed;
                     }
                     VideoFrameUnit::Vp8 { frame } => {
                         let r = self.wire_buf.append(frame);
@@ -1094,7 +1094,7 @@ impl LiveSessionAccumulator {
                     gop_index: self.gop_index,
                     sub_units,
                     packet_ids: Vec::new(),
-                    is_corrupted: false,
+                    is_corrupted,
                     is_error_propagated: false,
                     summary: if is_key {
                         format!("Live {} Keyframe", codec.short_name())
@@ -1192,6 +1192,19 @@ impl LiveSessionAccumulator {
                     }
                 }
                 let range = self.wire_buf.append(&payload);
+                let mut sub_units = Vec::new();
+                if codec == CodecKind::Opus && kind == FrameKind::Audio && !range.is_empty() {
+                    let id = SubUnitId(self.draft.sub_units.len() as u32);
+                    self.draft.sub_units.push(SubUnit {
+                        id,
+                        frame_id,
+                        kind: SubUnitKind::OpusPacket,
+                        label: "Opus Packet".into(),
+                        byte_range: range.clone(),
+                        inspect_target: InspectTarget::OpusPacket,
+                    });
+                    sub_units.push(id);
+                }
                 self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
@@ -1205,7 +1218,7 @@ impl LiveSessionAccumulator {
                     byte_range: range.clone(),
                     payload_range: range,
                     gop_index: self.gop_index,
-                    sub_units: Vec::new(),
+                    sub_units,
                     packet_ids: Vec::new(),
                     is_corrupted,
                     is_error_propagated: false,
@@ -1337,6 +1350,11 @@ mod tests {
         );
         assert_eq!(session.frame_time(first.id).unwrap().micros(), 12_500);
         assert_eq!(first.duration_ms, Some(20));
+        assert!(session.frames[0].sub_units.is_empty());
+        assert!(session.frames[3].sub_units.is_empty());
+        let unit = session.sub_unit(first.sub_units[0]).unwrap();
+        assert_eq!(unit.inspect_target, InspectTarget::OpusPacket);
+        assert_eq!(unit.byte_range, first.payload_range);
         assert!(matches!(session.frames[3].codec, CodecKind::Unknown(_)));
         let last = &session.frames[5];
         assert_eq!(last.codec, CodecKind::Opus);

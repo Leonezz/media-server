@@ -56,6 +56,8 @@ pub(super) fn inspect(kind: HttpPartKind, bytes: &Bytes) -> (Bytes, SyntaxTree, 
 #[derive(Clone, Debug)]
 pub(super) struct Payload {
     source: SourceId,
+    // Same configuration transitions as the stream, in this HTTP part's coordinates.
+    configs: crate::ingest::flv::FlvConfigs,
     node: NodeId,
     indexed_end: usize,
     expanded: HashSet<NodeId>,
@@ -82,6 +84,7 @@ impl Payload {
             .find(|n| n.parent == Some(root) && n.desc == field.descriptor())?;
         Some(Self {
             source: session.source_id,
+            configs: Default::default(),
             node: data.id,
             indexed_end: 0,
             expanded: HashSet::new(),
@@ -141,6 +144,9 @@ impl InspectView {
             // A full packet is a lazily expandable group. A cross-chunk fragment
             // is a normal byte leaf, not a malformed or truncated FLV tag.
             let (coding, value, meaning) = if local.len() == packet.byte_range.len() {
+                payload
+                    .configs
+                    .record(local.start, session.flv_configs.at(packet.byte_range.start));
                 // Common tag types need no per-packet heap allocation.
                 let protocol = match packet.protocol.as_str() {
                     "FLV-Audio" => Cow::Borrowed("FLV-Audio"),
@@ -208,7 +214,9 @@ impl InspectView {
             return false;
         }
         let span = self.tree.nodes[node.index()].span;
-        let (_, tag, _) = super::inspect_flv_tag_tree(&self.raw_bytes.slice(span.byte_range()));
+        let config = payload.configs.at(span.start.byte as usize);
+        let (_, tag, _) =
+            super::inspect_flv_tag_tree(&self.raw_bytes.slice(span.byte_range()), config);
         if self
             .tree
             .mount_subtree(node, span.start.byte, tag)

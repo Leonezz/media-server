@@ -432,8 +432,14 @@ impl TimelineModel {
                     | InspectTarget::H264Pps
                     | InspectTarget::H264AvccConfig
                     | InspectTarget::HevcHvccConfig
+                    | InspectTarget::Av1Config
                     | InspectTarget::Av1SequenceHeader
+                    | InspectTarget::IvfHeader
+                    | InspectTarget::OpusHead
                     | InspectTarget::AacAudioSpecificConfig => TimelineItemCategory::Config,
+                    InspectTarget::AacAdtsFrame | InspectTarget::OpusPacket => {
+                        TimelineItemCategory::Audio
+                    }
                     InspectTarget::RtspRequest
                     | InspectTarget::RtspResponse
                     | InspectTarget::SdpSession
@@ -441,6 +447,8 @@ impl TimelineModel {
                     | InspectTarget::TurnChannelData
                     | InspectTarget::RtcpCompound => TimelineItemCategory::Signaling,
                     InspectTarget::H264Nalu
+                    | InspectTarget::AnnexB
+                    | InspectTarget::IvfFrame
                     | InspectTarget::HevcNalu
                     | InspectTarget::Av1Obu
                     | InspectTarget::Vp8Frame

@@ -619,7 +619,10 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
         | InspectTarget::H264Pps
         | InspectTarget::H264AvccConfig
         | InspectTarget::HevcHvccConfig
+        | InspectTarget::Av1Config
         | InspectTarget::Av1SequenceHeader
+        | InspectTarget::OpusHead
+        | InspectTarget::IvfHeader
         | InspectTarget::AacAudioSpecificConfig => StageDataKind::Config {
             title: sub.label.clone(),
             subtitle: format!(
