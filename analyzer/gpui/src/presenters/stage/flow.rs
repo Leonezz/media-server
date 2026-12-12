@@ -1,4 +1,4 @@
-use analyzer_core::StageDataKind;
+use analyzer_app::StageDataKind;
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div,

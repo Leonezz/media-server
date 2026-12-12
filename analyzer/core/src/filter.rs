@@ -33,8 +33,7 @@ impl QuickFilter {
         if self.only_keyframes && frame.kind != FrameKind::VideoKey {
             return false;
         }
-        if self.only_errors && !frame.is_corrupted && session.issues_for_frame(frame.id).is_empty()
-        {
+        if self.only_errors && !frame.is_corrupted && !session.has_frame_issue(frame.id) {
             return false;
         }
         let kind = session

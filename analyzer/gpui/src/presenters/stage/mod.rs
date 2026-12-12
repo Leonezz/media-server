@@ -13,7 +13,8 @@ pub use telemetry::TelemetryStagePresenter;
 pub use video::VideoStagePresenter;
 
 use analyzer_app::AppCommand;
-use analyzer_core::{DiagnosticSeverity, EntityAnchor, SummaryRow, SummarySection};
+use analyzer_app::{SummaryRow, SummarySection};
+use analyzer_core::{DiagnosticSeverity, EntityAnchor};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder, px,
@@ -157,23 +158,18 @@ pub(super) fn render_syntax_highlights(services: &AppServices, cx: &App) -> Opti
 /// Render Stream Doctor issues scoped to the active frame/packet (or top issues for Header).
 pub(super) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Option<AnyElement> {
     let tab = services.engine.read(cx).active_tab();
-    let matched: Vec<_> = match tab.anchor {
-        EntityAnchor::Frame(_) | EntityAnchor::SubUnit(_) if tab.selected_frame.is_some() => {
-            let target_fid = tab.selected_frame?;
+    let matched: Vec<_> = match tab.selection.anchor {
+        EntityAnchor::Frame(_) | EntityAnchor::SubUnit(_)
+            if tab.selection.selected_frame.is_some() =>
+        {
+            let target_fid = tab.selection.selected_frame?;
             tab.session
-                .diagnostics
-                .iter()
-                .filter(|d| d.frame_id == Some(target_fid))
+                .issues_for_frame(target_fid)
+                .into_iter()
                 .cloned()
                 .collect()
         }
-        EntityAnchor::Packet(pid) => tab
-            .session
-            .diagnostics
-            .iter()
-            .filter(|d| d.packet_id == Some(pid))
-            .cloned()
-            .collect(),
+        EntityAnchor::Packet(pid) => tab.session.issues_for_packet(pid).cloned().collect(),
         EntityAnchor::ContainerHeader => tab.session.diagnostics.iter().take(4).cloned().collect(),
         _ => Vec::new(),
     };

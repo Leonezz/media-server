@@ -1,9 +1,11 @@
 use std::{collections::HashMap, ops::Range};
 
-use rtp_formats::header::RtpHeader;
+use rtp_formats::{codec::h264::fragmented::FUHeader, header::RtpHeader};
+use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
 
 use crate::{
+    AnalysisSession, ByteBacking, InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
     ingest::{IngestDraft, signaling::find_body_start_in_slice},
     model::{
@@ -24,10 +26,123 @@ struct CapturedFrame {
 #[derive(Debug, Default)]
 struct RtpStreamState {
     track_id: TrackId,
-    first_timestamp: Option<u32>,
+    last_timestamp: u32,
+    elapsed_ticks: i128,
     clock_hz: u32,
     gop_index: u32,
     last_au: Option<(u32, FrameId)>,
+}
+
+/// Recover NALs only from the RTP packets attributed to this access unit. Its
+/// enclosing byte range may contain packet headers and unrelated interleaved traffic.
+pub fn h264_units(session: &AnalysisSession, frame_id: FrameId) -> Option<Vec<ByteBacking>> {
+    let frame = session.frame(frame_id)?;
+    if !matches!(session.format, InputFormat::Pcap | InputFormat::PcapNg)
+        || frame.codec != CodecKind::H264
+    {
+        return None;
+    }
+    let mut au = RtpH264AccessUnit::default();
+    for &id in &frame.packet_ids {
+        let range = session.packet(id)?.byte_range.clone();
+        let raw = session.source.slice_bytes(range.clone()).ok()?;
+        au.push(range, raw)?;
+    }
+    au.finish()
+}
+
+#[derive(Default)]
+struct RtpH264AccessUnit {
+    units: Vec<ByteBacking>,
+    next: Option<(u32, u32, u8, u16)>,
+    fragment: BytesMut,
+    source_ranges: Vec<Range<usize>>,
+}
+
+impl RtpH264AccessUnit {
+    fn finish(self) -> Option<Vec<ByteBacking>> {
+        (self.fragment.is_empty() && !self.units.is_empty()).then_some(self.units)
+    }
+
+    fn push(&mut self, packet: Range<usize>, raw: Bytes) -> Option<()> {
+        let header = RtpHeader::decode_from_bytes(raw.clone()).ok()?;
+        let identity = (
+            header.ssrc,
+            header.timestamp,
+            header.payload_type,
+            header.sequence_number,
+        );
+        if header.version != 2 || self.next.is_some_and(|expected| expected != identity) {
+            return None;
+        }
+        self.next = Some((
+            header.ssrc,
+            header.timestamp,
+            header.payload_type,
+            header.sequence_number.wrapping_add(1),
+        ));
+        let pad = if header.padding {
+            usize::from(*raw.last().filter(|n| **n != 0)?)
+        } else {
+            0
+        };
+        let start = header.encoded_len();
+        let data = raw.get(start..raw.len().checked_sub(pad)?)?;
+        let offset = packet.start + start;
+        let indicator = *data.first()?;
+        let kind = indicator & 0x1f;
+        if indicator & 0x80 != 0 || (!self.fragment.is_empty() && kind != 28) {
+            return None;
+        }
+        match kind {
+            1..=23 => self.units.push(ByteBacking::StreamSlice {
+                outer_range: packet,
+                layer_range: offset..offset + data.len(),
+            }),
+            24 if data.len() > 1 => {
+                // STAP-A lengths and each individual NAL must fit this packet.
+                let mut pos = 1;
+                while pos < data.len() {
+                    let len = u16::from_be_bytes(data.get(pos..pos + 2)?.try_into().ok()?) as usize;
+                    pos += 2;
+                    let nal = data.get(pos..pos + len)?;
+                    if !matches!(nal.first()? & 0x9f, 1..=23) {
+                        return None;
+                    }
+                    self.units.push(ByteBacking::StreamSlice {
+                        outer_range: packet.clone(),
+                        layer_range: offset + pos..offset + pos + len,
+                    });
+                    pos += len;
+                }
+            }
+            28 => {
+                let fu = FUHeader::from(*data.get(1)?);
+                let nal = (indicator & 0xe0) | fu.nalu_type;
+                if fu.reserved_bit
+                    || (fu.start_bit && fu.end_bit)
+                    || !(1..=23).contains(&fu.nalu_type)
+                    || fu.start_bit != self.fragment.is_empty()
+                    || self.fragment.first().is_some_and(|first| *first != nal)
+                {
+                    return None;
+                }
+                if fu.start_bit {
+                    self.fragment.extend_from_slice(&[nal]);
+                }
+                self.fragment.extend_from_slice(&data[2..]);
+                self.source_ranges.push(offset..offset + data.len());
+                if fu.end_bit {
+                    self.units.push(ByteBacking::Reassembled {
+                        bytes: self.fragment.split().freeze(),
+                        source_ranges: std::mem::take(&mut self.source_ranges),
+                    });
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
 }
 
 /// Ingest Classic PCAP (`µs` / `ns`, LE/BE) captures, extracting L7 media frames, packets, and signaling.
@@ -457,16 +572,27 @@ fn classify_media_or_rtsp_payload(
                 });
                 RtpStreamState {
                     track_id: tid,
-                    first_timestamp: Some(ts),
+                    last_timestamp: ts,
+                    elapsed_ticks: 0,
                     clock_hz,
                     gop_index: 0,
                     last_au: None,
                 }
             });
 
-            let base_ts = *state.first_timestamp.get_or_insert(ts);
-            let rtp_pts_ms =
-                ((ts.wrapping_sub(base_ts) as u64 * 1000) / state.clock_hz as u64) as i64;
+            // Signed differences also keep late timestamps near the clock origin.
+            state.elapsed_ticks += i128::from(ts.wrapping_sub(state.last_timestamp) as i32);
+            state.last_timestamp = ts;
+            let time = crate::FrameTime {
+                domain: crate::ClockDomain::RtpClock {
+                    clock_rate: state.clock_hz,
+                },
+                ticks: ts.into(),
+                elapsed_ticks: state.elapsed_ticks,
+                numerator: 1,
+                denominator: state.clock_hz,
+            };
+            let rtp_pts_ms = time.micros() / 1000;
 
             let pkt_id = PacketId(draft.packets.len() as u32);
             let pkt_summary = format!(
@@ -541,6 +667,7 @@ fn classify_media_or_rtsp_payload(
                         is_error_propagated: false,
                         summary: format!("RTP seq={seq} PT={pt}"),
                     });
+                    draft.frame_times.insert(fid, time);
                     state.last_au = Some((ts, fid));
                     fid
                 }
@@ -874,5 +1001,80 @@ fn read_u32(b: &[u8], little_endian: bool) -> u32 {
         u32::from_le_bytes([b[0], b[1], b[2], b[3]])
     } else {
         u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(seq: u16, data: &[u8]) -> Bytes {
+        // One CSRC, four extension bytes, two padding bytes.
+        let mut raw = vec![0xb1, 96];
+        raw.extend_from_slice(&seq.to_be_bytes());
+        raw.extend_from_slice(&[0; 12]);
+        raw.extend_from_slice(&[0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0]);
+        raw.extend_from_slice(data);
+        raw.extend_from_slice(&[0, 2]);
+        raw.into()
+    }
+
+    #[test]
+    fn h264_mixed_packetization_preserves_source_spans_and_wraparound() {
+        let mut au = RtpH264AccessUnit::default();
+        for (i, raw) in [
+            packet(65534, &[0x67, 1]),
+            packet(65535, &[0x78, 0, 2, 0x68, 2, 0, 2, 0x06, 3]),
+            packet(0, &[0x7c, 0x85, 4]),
+            packet(1, &[0x7c, 0x45, 5]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = 100 * i;
+            au.push(start..start + raw.len(), raw).unwrap();
+        }
+        let units = au.finish().unwrap();
+        assert_eq!(units.len(), 4);
+        for (unit, range) in units.iter().zip([24..26, 127..129, 131..133]) {
+            assert!(
+                matches!(unit, ByteBacking::StreamSlice { layer_range, .. } if *layer_range == range)
+            );
+        }
+        let ByteBacking::Reassembled {
+            bytes,
+            source_ranges,
+        } = &units[3]
+        else {
+            panic!()
+        };
+        assert_eq!(bytes.as_ref(), &[0x65, 4, 5]);
+        assert_eq!(source_ranges, &[224..227, 324..327]);
+    }
+
+    #[test]
+    fn h264_rejects_incomplete_fragments_gaps_and_malformed_aggregation() {
+        let start = packet(10, &[0x7c, 0x85, 4]);
+        let end = packet(11, &[0x7c, 0x45, 5]);
+        let mut incomplete = RtpH264AccessUnit::default();
+        incomplete.push(0..start.len(), start.clone()).unwrap();
+        assert!(incomplete.finish().is_none());
+        for bad in [
+            end,
+            packet(10, &[0x78, 0, 4, 0x67]),
+            packet(10, &[0x78, 0, 0]),
+            packet(10, &[0x7c, 0xc5, 4]),
+        ] {
+            assert!(
+                RtpH264AccessUnit::default()
+                    .push(0..bad.len(), bad)
+                    .is_none()
+            );
+        }
+        for bad in [packet(12, &[0x7c, 0x45, 5]), packet(11, &[0x7c, 0x41, 5])] {
+            let mut au = RtpH264AccessUnit::default();
+            au.push(0..start.len(), start.clone()).unwrap();
+            assert!(au.push(100..100 + bad.len(), bad).is_none());
+        }
     }
 }

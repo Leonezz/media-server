@@ -1,5 +1,6 @@
 use analyzer_app::AppCommand;
-use analyzer_core::{EntityAnchor, StageDataKind, TrackKind};
+use analyzer_app::StageDataKind;
+use analyzer_core::{EntityAnchor, TrackKind};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px,
@@ -43,7 +44,9 @@ impl StagePresenter for ConfigStagePresenter {
         let tracks_overview = {
             let store = ctx.services.engine.read(cx);
             let tab = store.active_tab();
-            if tab.anchor == EntityAnchor::ContainerHeader && !tab.session.tracks.is_empty() {
+            if tab.selection.anchor == EntityAnchor::ContainerHeader
+                && !tab.session.tracks.is_empty()
+            {
                 tab.session
                     .tracks
                     .iter()

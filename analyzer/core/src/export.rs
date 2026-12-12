@@ -4,10 +4,32 @@ use serde::Serialize;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 
 use crate::{
+    SessionOrigin,
     detect::InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
     model::{AnalysisSession, FrameKind},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportCapability {
+    Original,
+    ReconstructedFlv,
+    Unavailable,
+}
+
+impl AnalysisSession {
+    pub fn export_capability(&self) -> ExportCapability {
+        use ExportCapability::*;
+        use InputFormat::*;
+        match (self.origin, self.format) {
+            (SessionOrigin::Recording, Flv | AnnexBH264 | AnnexBHevc | Av1Obu | Ivf | AacAdts) => {
+                Original
+            }
+            (SessionOrigin::ReconstructedFlv, Flv) => ReconstructedFlv,
+            _ => Unavailable,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportRange {
@@ -21,6 +43,13 @@ pub struct ExportRange {
 /// When `snap_to_gop_idr` is enabled, rewinds `start_frame` to the nearest preceding clean
 /// [`FrameKind::VideoKey`] and automatically prepends required [`FrameKind::Config`] headers.
 pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> AnalyzerResult<Bytes> {
+    if session.export_capability() == ExportCapability::Unavailable {
+        return Err(AnalyzerError::UnsupportedFormat(format!(
+            "no exportable container for {:?} ({})",
+            session.origin,
+            session.format.short_label()
+        )));
+    }
     if session.frames.is_empty() {
         return Err(AnalyzerError::InvalidRange(
             "session contains no frames".to_owned(),
@@ -44,57 +73,77 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
         range.start_frame
     };
 
-    let raw = session.source.as_slice();
     let mut out = BytesMut::new();
 
     match session.format {
         InputFormat::Flv => {
-            if raw.len() < 13 {
-                return Err(AnalyzerError::InvalidRange(
-                    "FLV source missing header".to_owned(),
-                ));
-            }
-            // FLV header + PreviousTagSize0
-            out.extend_from_slice(&raw[..13]);
-
-            // Include antecedent Config frames that fall before snapped_start so decoders can initialize.
-            for frame in &session.frames[..snapped_start] {
-                if frame.kind == FrameKind::Config {
-                    append_flv_tag_with_prev_size(&mut out, raw, frame.byte_range.clone());
-                }
+            let raw = session.source.slice_bytes(0..9)?;
+            let header = session
+                .container_header_range
+                .as_ref()
+                .filter(|r| {
+                    r.start == 0 && r.end >= 9 && r.end <= session.source.len().saturating_sub(4)
+                })
+                .filter(|r| {
+                    raw.starts_with(b"FLV")
+                        && u32::from_be_bytes(raw[5..9].try_into().unwrap()) as usize == r.end
+                })
+                .ok_or_else(|| {
+                    AnalyzerError::InvalidRange("invalid FLV header or data offset".to_owned())
+                })?;
+            out.extend_from_slice(&session.source.slice_bytes(header.clone())?);
+            out.put_u32(0);
+            // Only the latest applicable sequence header for each track is needed.
+            let mut configs: Vec<_> = session
+                .tracks
+                .iter()
+                .filter_map(|track| {
+                    let ids = session.track_configs(track.id);
+                    let at = ids.partition_point(|id| (id.0 as usize) < snapped_start);
+                    session.frame(*ids.get(at.checked_sub(1)?)?)
+                })
+                .collect();
+            configs.sort_by_key(|f| f.index);
+            for frame in configs {
+                append_flv_tag_with_prev_size(
+                    &mut out,
+                    &session.source.slice_bytes(frame.byte_range.clone())?,
+                )?;
             }
             for frame in &session.frames[snapped_start..=range.end_frame] {
-                append_flv_tag_with_prev_size(&mut out, raw, frame.byte_range.clone());
+                append_flv_tag_with_prev_size(
+                    &mut out,
+                    &session.source.slice_bytes(frame.byte_range.clone())?,
+                )?;
             }
         }
         InputFormat::AnnexBH264 | InputFormat::AnnexBHevc | InputFormat::Av1Obu => {
             for frame in &session.frames[..snapped_start] {
                 if frame.kind == FrameKind::Config {
-                    out.extend_from_slice(&raw[frame.byte_range.clone()]);
+                    out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
                 }
             }
             for frame in &session.frames[snapped_start..=range.end_frame] {
-                out.extend_from_slice(&raw[frame.byte_range.clone()]);
+                out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
             }
         }
         InputFormat::Ivf => {
+            let raw = session.source.as_slice();
             if raw.len() < 32 {
                 return Err(AnalyzerError::InvalidRange(
                     "IVF source missing 32-byte header".to_owned(),
                 ));
             }
             out.extend_from_slice(&raw[..32]);
+            let count = (range.end_frame - snapped_start + 1) as u32;
+            out[24..28].copy_from_slice(&count.to_le_bytes());
             for frame in &session.frames[snapped_start..=range.end_frame] {
-                if frame.byte_range.end <= raw.len() {
-                    out.extend_from_slice(&raw[frame.byte_range.clone()]);
-                }
+                out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
             }
         }
         InputFormat::AacAdts => {
             for frame in &session.frames[range.start_frame..=range.end_frame] {
-                if frame.byte_range.end <= raw.len() {
-                    out.extend_from_slice(&raw[frame.byte_range.clone()]);
-                }
+                out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
             }
         }
         other => {
@@ -108,12 +157,16 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
     Ok(out.freeze())
 }
 
-fn append_flv_tag_with_prev_size(out: &mut BytesMut, raw: &[u8], range: std::ops::Range<usize>) {
-    if range.end <= raw.len() {
-        let tag_slice = &raw[range];
-        out.extend_from_slice(tag_slice);
-        out.put_u32(tag_slice.len() as u32);
+fn append_flv_tag_with_prev_size(out: &mut BytesMut, tag: &[u8]) -> AnalyzerResult<()> {
+    if tag.len() < 11 || tag.len() != 11 + u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as usize
+    {
+        return Err(AnalyzerError::InvalidRange(
+            "truncated or invalid FLV tag".to_owned(),
+        ));
     }
+    out.extend_from_slice(tag);
+    out.put_u32(tag.len() as u32);
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -185,4 +238,34 @@ pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
         }
     }
     out
+}
+
+/// Never truncate a memory-mapped input (including through a hard link or symlink).
+/// Replacing a temporary file also avoids partial writes if export fails.
+pub fn write_export(
+    path: &std::path::Path,
+    data: &[u8],
+    inputs: &[std::path::PathBuf],
+) -> AnalyzerResult<()> {
+    use std::io::{self, Write};
+
+    if path.try_exists()? {
+        for input in inputs {
+            if input.try_exists()? && same_file::is_same_file(path, input)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a destination other than an open recording",
+                )
+                .into());
+            }
+        }
+    }
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut output = tempfile::NamedTempFile::new_in(dir)?;
+    output.write_all(data)?;
+    output.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }

@@ -12,6 +12,7 @@ use gpui_kit::component::{
     tab::{Tab, TabBar},
     theme::ActiveTheme as _,
 };
+use std::rc::Rc;
 
 use crate::{
     components::{PanelHeader, StatusBadge},
@@ -24,6 +25,7 @@ use crate::{
 pub struct ListPanel {
     services: AppServices,
     scroll_handle: UniformListScrollHandle,
+    rows: Option<Rc<ListRows>>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -103,6 +105,91 @@ enum ListDisplayRow {
     },
 }
 
+#[derive(PartialEq, Eq)]
+struct RowsKey {
+    session: analyzer_app::SessionId,
+    revision: u64,
+    filter_revision: u64,
+    list: ListViewTab,
+    frame: Option<FrameId>,
+    packet: Option<PacketId>,
+    signaling: Option<SignalingId>,
+}
+
+struct ListRows {
+    key: RowsKey,
+    rows: Vec<ListDisplayRow>,
+    /// Ordered primary entity IDs and their positions, including any preceding children.
+    positions: Vec<(u32, usize)>,
+}
+
+impl ListRows {
+    fn cached(
+        cache: &mut Option<Rc<Self>>,
+        tab: &SessionState,
+        style: &crate::presenters::style::VisualStyleResolver,
+    ) -> Rc<Self> {
+        let key = RowsKey {
+            session: tab.id,
+            revision: tab.session.revision,
+            filter_revision: tab.filter.revision,
+            list: tab.list_tab,
+            frame: tab.expanded_frame,
+            packet: tab.expanded_packet,
+            signaling: tab.expanded_signaling,
+        };
+        if let Some(existing) = cache
+            && existing.key == key
+        {
+            return existing.clone();
+        }
+        let rows = build_display_rows(tab, style);
+        let positions = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, item)| {
+                let id = match item {
+                    ListDisplayRow::Frame { frame_id, .. } => frame_id.0,
+                    ListDisplayRow::Packet { packet_id } => packet_id.0,
+                    ListDisplayRow::Signaling { signaling_id } => signaling_id.0,
+                    _ => return None,
+                };
+                Some((id, row))
+            })
+            .collect();
+        let result = Rc::new(Self {
+            key,
+            rows,
+            positions,
+        });
+        *cache = Some(result.clone());
+        result
+    }
+
+    fn reveal(&self, tab: &SessionState, target: ScrollTarget) -> Option<usize> {
+        let id = match (tab.list_tab, target) {
+            (_, ScrollTarget::ListRow(row)) => return (row < self.rows.len()).then_some(row),
+            (ListViewTab::MediaFrames, ScrollTarget::TimelineFrame(fid)) => fid.0,
+            (ListViewTab::Packets, ScrollTarget::TimelinePacket(pid)) => pid.0,
+            (ListViewTab::Packets, ScrollTarget::TimelineFrame(fid)) => {
+                tab.selection
+                    .selected_packet
+                    .or_else(|| tab.session.frame(fid)?.packet_ids.first().copied())?
+                    .0
+            }
+            (ListViewTab::Signaling, ScrollTarget::TimelineFrame(_)) => {
+                tab.selection.selected_signaling?.0
+            }
+            _ => return None,
+        };
+        let at = self
+            .positions
+            .binary_search_by_key(&id, |&(entity, _)| entity)
+            .ok()?;
+        Some(self.positions[at].1)
+    }
+}
+
 fn build_display_rows(
     tab: &SessionState,
     style: &crate::presenters::style::VisualStyleResolver,
@@ -110,12 +197,19 @@ fn build_display_rows(
     let mut rows = Vec::new();
     match tab.list_tab {
         ListViewTab::MediaFrames => {
-            for &(frame_id, matched) in &tab.visible_frame_ids {
+            for &(frame_id, matched) in &tab.filter.visible_frame_ids {
                 rows.push(ListDisplayRow::Frame { frame_id, matched });
                 if tab.expanded_frame == Some(frame_id) {
-                    let sub_units = tab.session.sub_units_of(frame_id);
+                    let mut sub_units = tab.session.sub_units_of(frame_id);
                     let packets = tab.session.packets_of(frame_id);
-                    let show_pkts = packets.len() > 1;
+                    let show_pkts = packets.len() > 1
+                        || (tab.session.origin == analyzer_core::SessionOrigin::LiveTransport
+                            && !packets.is_empty());
+                    if show_pkts {
+                        sub_units.retain(|su| {
+                            !matches!(su.kind, analyzer_core::SubUnitKind::RtpPacket { .. })
+                        });
+                    }
                     let su_len = sub_units.len();
                     let pkt_len = if show_pkts { packets.len() } else { 0 };
                     for (idx, su) in sub_units.into_iter().enumerate() {
@@ -146,6 +240,9 @@ fn build_display_rows(
                 rows.push(ListDisplayRow::ContainerHeader);
             }
             for pkt in &tab.session.packets {
+                if pkt.frame_id.is_some() && !pkt.all_frame_ids().any(|id| tab.frame_visible(id)) {
+                    continue;
+                }
                 rows.push(ListDisplayRow::Packet { packet_id: pkt.id });
                 if tab.expanded_packet == Some(pkt.id) {
                     let frame_ids: Vec<FrameId> = pkt.all_frame_ids().collect();
@@ -168,7 +265,7 @@ fn build_display_rows(
                                     frame.kind.short_badge(),
                                     frame.codec.short_name()
                                 ),
-                                byte_len: frame.byte_range.len(),
+                                byte_len: tab.session.frame_byte_len(frame.id),
                                 is_last: emitted == total_children,
                             });
                         }
@@ -228,7 +325,7 @@ fn build_display_rows(
                         rows.push(ListDisplayRow::FrameChild {
                             frame_id: fid,
                             label: format!("#{} {}", frame.index, frame.summary),
-                            byte_len: frame.byte_range.len(),
+                            byte_len: tab.session.frame_byte_len(frame.id),
                             is_last: true,
                         });
                     }
@@ -245,6 +342,7 @@ impl ListPanel {
         Self {
             services,
             scroll_handle: UniformListScrollHandle::new(),
+            rows: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
@@ -310,7 +408,7 @@ impl ListPanel {
         let Some(range) = tab.session.container_header_range.clone() else {
             return div().into_any_element();
         };
-        let is_selected = tab.anchor == EntityAnchor::ContainerHeader;
+        let is_selected = tab.selection.anchor == EntityAnchor::ContainerHeader;
         let fmt_label = tab.session.format.short_label();
         let svc = self.services.clone();
 
@@ -379,9 +477,9 @@ impl ListPanel {
             return div().into_any_element();
         };
 
-        let is_selected = tab.selected_frame == Some(frame_id);
+        let is_selected = tab.selection.selected_frame == Some(frame_id);
         let is_expanded = tab.expanded_frame == Some(frame_id);
-        let has_marks = tab.mark_in.is_some() || tab.mark_out.is_some();
+        let has_marks = tab.navigation.mark_in.is_some() || tab.navigation.mark_out.is_some();
 
         let issues = tab.session.issues_for_frame(frame_id);
         let has_issue = frame.is_corrupted || !issues.is_empty();
@@ -418,7 +516,7 @@ impl ListPanel {
         let codec_name = frame.codec.short_name().to_owned();
         let dts_ms = frame.dts_ms;
         let pts_ms = frame.pts_ms;
-        let byte_len = frame.byte_range.len();
+        let byte_len = tab.session.frame_byte_len(frame.id);
         let mono_font = cx.theme().mono_font_family.clone();
 
         let svc_sel = self.services.clone();
@@ -560,8 +658,14 @@ impl ListPanel {
         is_last: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let active =
-            self.services.engine.read(cx).active_tab().selected_sub_unit == Some(sub_unit_id);
+        let active = self
+            .services
+            .engine
+            .read(cx)
+            .active_tab()
+            .selection
+            .selected_sub_unit
+            == Some(sub_unit_id);
         let mono_font = cx.theme().mono_font_family.clone();
         let branch = if is_last { "└─" } else { "├─" };
         let svc = self.services.clone();
@@ -638,7 +742,14 @@ impl ListPanel {
         is_last: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let active = self.services.engine.read(cx).active_tab().selected_packet == Some(packet_id);
+        let active = self
+            .services
+            .engine
+            .read(cx)
+            .active_tab()
+            .selection
+            .selected_packet
+            == Some(packet_id);
         let mono_font = cx.theme().mono_font_family.clone();
         let branch = if is_last { "└─" } else { "├─" };
         let svc = self.services.clone();
@@ -715,8 +826,16 @@ impl ListPanel {
         is_last: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let active = self.services.engine.read(cx).active_tab().selected_frame == Some(frame_id)
-            && self.services.engine.read(cx).active_tab().anchor == EntityAnchor::Frame(frame_id);
+        let active = self
+            .services
+            .engine
+            .read(cx)
+            .active_tab()
+            .selection
+            .selected_frame
+            == Some(frame_id)
+            && self.services.engine.read(cx).active_tab().selection.anchor
+                == EntityAnchor::Frame(frame_id);
         let mono_font = cx.theme().mono_font_family.clone();
         let branch = if is_last { "└─" } else { "├─" };
         let svc = self.services.clone();
@@ -840,12 +959,12 @@ impl ListPanel {
         let Some(pkt) = tab.session.packet(pkt_id) else {
             return div().into_any_element();
         };
-        let is_selected = tab.selected_packet == Some(pkt_id)
-            || (tab.selected_packet.is_none()
-                && tab.anchor != EntityAnchor::ContainerHeader
+        let is_selected = tab.selection.selected_packet == Some(pkt_id)
+            || (tab.selection.selected_packet.is_none()
+                && tab.selection.anchor != EntityAnchor::ContainerHeader
                 && pkt
                     .all_frame_ids()
-                    .any(|fid| Some(fid) == tab.selected_frame));
+                    .any(|fid| Some(fid) == tab.selection.selected_frame));
         let is_expanded = tab.expanded_packet == Some(pkt_id);
         let child_cnt: usize = pkt
             .all_frame_ids()
@@ -955,7 +1074,7 @@ impl ListPanel {
         let Some(sig) = tab.session.signaling_event(sig_id) else {
             return div().into_any_element();
         };
-        let is_selected = tab.selected_signaling == Some(sig_id);
+        let is_selected = tab.selection.selected_signaling == Some(sig_id);
         let is_expanded = tab.expanded_signaling == Some(sig_id);
         let raw_line_cnt = sig
             .raw_text
@@ -1063,41 +1182,20 @@ impl Render for ListPanel {
         let display_rows = {
             let store = self.services.engine.read(cx);
             let style = &cx.global::<PresenterRegistry>().style;
-            build_display_rows(store.active_tab(), style)
+            ListRows::cached(&mut self.rows, store.active_tab(), style)
         };
 
         if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
             let consumed = self.services.viewport.read(cx).last_consumed_scroll_seq >= req.seq;
-            if !consumed {
+            if !consumed && req.session_id == self.services.engine.read(cx).active_tab().id {
                 self.services.viewport.update(cx, |vp, _| {
                     vp.last_consumed_scroll_seq = req.seq;
                 });
-                if let ScrollTarget::ListRow(raw_row) = req.target {
-                    let target_row = {
-                        let tab = self.services.engine.read(cx).active_tab();
-                        match tab.list_tab {
-                            ListViewTab::MediaFrames => tab
-                                .selected_frame
-                                .and_then(|sel_fid| {
-                                    display_rows.iter().position(|r| {
-                                        matches!(
-                                            r,
-                                            ListDisplayRow::Frame { frame_id, .. }
-                                                if *frame_id == sel_fid
-                                        )
-                                    })
-                                })
-                                .unwrap_or(raw_row),
-                            ListViewTab::Packets => {
-                                let hdr_shift =
-                                    usize::from(tab.session.container_header_range.is_some());
-                                raw_row + hdr_shift
-                            }
-                            ListViewTab::Signaling => raw_row,
-                        }
-                    };
+                let tab = self.services.engine.read(cx).active_tab();
+                let target = display_rows.reveal(tab, req.target);
+                if let Some(row) = target {
                     self.scroll_handle
-                        .scroll_to_item(target_row, ScrollStrategy::Center);
+                        .scroll_to_item(row, ScrollStrategy::Center);
                 }
             }
         }
@@ -1110,11 +1208,11 @@ impl Render for ListPanel {
             ListViewTab::Packets => 1,
             ListViewTab::Signaling => 2,
         };
-        let frames_cnt = tab.session.frames.len();
+        let frames_cnt = tab.filter.visible_frame_ids.len();
         let packets_cnt =
             tab.session.packets.len() + usize::from(tab.session.container_header_range.is_some());
         let signaling_cnt = tab.session.signaling.len();
-        let visible_len = display_rows.len();
+        let visible_len = display_rows.rows.len();
 
         let svc_tab = self.services.clone();
 
@@ -1151,7 +1249,7 @@ impl Render for ListPanel {
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                             range
                                 .filter_map(|row_idx| {
-                                    display_rows.get(row_idx).map(|item| {
+                                    display_rows.rows.get(row_idx).map(|item| {
                                         this.render_display_row(row_idx, item, cx)
                                             .into_any_element()
                                     })

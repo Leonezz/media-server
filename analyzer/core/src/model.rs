@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 
 use crate::{
+    FrameTime, SessionBuilder, SessionOrigin, SourceId,
     detect::{InputFormat, detect_format},
-    doctor::{DiagnosticIssue, DiagnosticSeverity, DoctorConfig, StreamDoctor},
+    doctor::DiagnosticIssue,
     errors::AnalyzerResult,
+    index::SessionIndex,
     ingest,
     source::ByteSource,
 };
@@ -95,7 +97,7 @@ impl FrameKind {
     #[inline]
     pub const fn short_badge(self) -> &'static str {
         match self {
-            Self::VideoKey => "IDR",
+            Self::VideoKey => "KEY",
             Self::VideoDelta => "P/B",
             Self::Audio => "AUD",
             Self::Config => "CFG",
@@ -218,7 +220,7 @@ pub struct ProtocolStateEvent {
     pub from_state: Option<String>,
     pub to_state: String,
     pub reason: String,
-    pub anchor: Option<crate::projection::EntityAnchor>,
+    pub anchor: Option<crate::lineage::EntityAnchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +292,11 @@ pub struct SessionSummary {
 /// multi-layer timelines, lineage links, and Stream Doctor diagnostics.
 #[derive(Debug, Clone)]
 pub struct AnalysisSession {
+    pub source_id: SourceId,
+    pub revision: u64,
+    pub origin: SessionOrigin,
+    pub(crate) index: SessionIndex,
+    pub(crate) frame_times: std::collections::HashMap<FrameId, FrameTime>,
     pub source: ByteSource,
     pub name: String,
     pub format: InputFormat,
@@ -326,16 +333,7 @@ impl AnalysisSession {
 
     pub fn from_source(source: ByteSource, format: InputFormat) -> AnalyzerResult<Self> {
         let draft = ingest::ingest_source(&source, format)?;
-        Ok(Self::from_assembled(
-            source,
-            format,
-            draft.container_header_range,
-            draft.tracks,
-            draft.frames,
-            draft.sub_units,
-            draft.packets,
-            draft.signaling,
-        ))
+        Ok(SessionBuilder::new(format, SessionOrigin::Recording).finish(source, draft))
     }
 
     /// Construct a complete [`AnalysisSession`] from pre-assembled tracks, frames, packets, and
@@ -346,59 +344,28 @@ impl AnalysisSession {
         format: InputFormat,
         container_header_range: Option<Range<usize>>,
         tracks: Vec<MediaTrack>,
-        mut frames: Vec<MediaFrame>,
+        frames: Vec<MediaFrame>,
         sub_units: Vec<SubUnit>,
         packets: Vec<PacketRecord>,
         signaling: Vec<SignalingEvent>,
     ) -> Self {
-        let mut diagnostics = StreamDoctor::analyze(&tracks, &mut frames, &DoctorConfig::default());
-        let pkt_issues = StreamDoctor::analyze_packets(&packets);
-        let base_id = diagnostics.len() as u32;
-        for (i, mut issue) in pkt_issues.into_iter().enumerate() {
-            issue.id = DiagnosticId(base_id + i as u32);
-            diagnostics.push(issue);
-        }
-
-        let min_dts = frames.iter().map(|f| f.dts_ms).min().unwrap_or(0);
-        let max_dts = frames.iter().map(|f| f.dts_ms).max().unwrap_or(0);
-        let keyframe_count = frames
-            .iter()
-            .filter(|f| f.kind == FrameKind::VideoKey)
-            .count();
-        let error_count = diagnostics
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Error)
-            .count();
-        let warning_count = diagnostics
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Warning)
-            .count();
-
-        let summary = SessionSummary {
-            format,
-            total_bytes: source.len(),
-            duration_ms: (max_dts - min_dts).max(0),
-            frame_count: frames.len(),
-            keyframe_count,
-            packet_count: packets.len(),
-            error_count,
-            warning_count,
-        };
-
-        Self {
-            name: source.display_name().to_owned(),
+        SessionBuilder::new(format, SessionOrigin::LiveTransport).finish(
             source,
-            format,
-            container_header_range,
-            tracks,
-            frames,
-            sub_units,
-            packets,
-            signaling,
-            state_events: Vec::new(),
-            diagnostics,
-            summary,
-        }
+            ingest::IngestDraft {
+                container_header_range,
+                tracks,
+                frames,
+                sub_units,
+                packets,
+                signaling,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_origin(mut self, origin: SessionOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// Attach protocol state machine transition events assembled during live or PCAP ingestion.
@@ -454,168 +421,47 @@ impl AnalysisSession {
             .collect()
     }
 
-    pub fn issues_for_frame(&self, frame_id: FrameId) -> Vec<&DiagnosticIssue> {
-        self.diagnostics
-            .iter()
-            .filter(|d| d.frame_id == Some(frame_id))
-            .collect()
-    }
-
-    pub fn nearest_keyframe_before(&self, frame_id: FrameId) -> Option<FrameId> {
-        let idx = (frame_id.0 as usize).min(self.frames.len().saturating_sub(1));
-        self.frames[..=idx]
-            .iter()
-            .rev()
-            .find(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
-            .map(|f| f.id)
-    }
-
-    /// Build the default Zone 4 Lineage Breadcrumb for `frame_id`.
-    pub fn lineage_for_frame(&self, frame_id: FrameId) -> LineageBreadcrumb {
-        let Some(frame) = self.frame(frame_id) else {
-            return LineageBreadcrumb::default();
-        };
-
-        let mut layers = Vec::new();
-        match self.format {
-            InputFormat::Flv => {
-                layers.push(LineageLayer {
-                    label: format!("FLV Tag #{}", frame.index),
-                    badge: "FLV".to_owned(),
-                    byte_range: frame.byte_range.clone(),
-                    target: InspectTarget::FlvTag,
-                });
-            }
-            InputFormat::Pcap | InputFormat::PcapNg => {
-                for pkt in self.packets_of(frame_id).into_iter().take(1) {
-                    layers.push(LineageLayer {
-                        label: format!("{} #{}", pkt.protocol, pkt.index),
-                        badge: pkt.protocol.clone(),
-                        byte_range: pkt.byte_range.clone(),
-                        target: pkt.inspect_target,
-                    });
-                }
-            }
-            _ => {
-                layers.push(LineageLayer {
-                    label: format!("Frame #{}", frame.index),
-                    badge: frame.codec.short_name().to_owned(),
-                    byte_range: frame.byte_range.clone(),
-                    target: InspectTarget::RawBytes,
-                });
-            }
-        }
-
-        if let Some(first_sub) = self
-            .sub_units_of(frame_id)
+    // Compatibility adapters for consumers of the original flat breadcrumb API.
+    // Reassembled layers have no equivalent contiguous file range.
+    fn breadcrumb(&self, anchor: crate::EntityAnchor) -> LineageBreadcrumb {
+        let stack = self.resolve_lineage(anchor);
+        let layers = stack
+            .slots
             .into_iter()
-            .find(|s| s.inspect_target != InspectTarget::FlvTag)
-        {
-            layers.push(LineageLayer {
-                label: first_sub.label.clone(),
-                badge: sub_unit_badge(&first_sub.kind).to_owned(),
-                byte_range: first_sub.byte_range.clone(),
-                target: first_sub.inspect_target,
-            });
-        }
-
+            .filter_map(|slot| {
+                let node = slot.active_node()?;
+                let crate::ByteBacking::StreamSlice { layer_range, .. } = &node.backing else {
+                    return None;
+                };
+                Some(LineageLayer {
+                    label: node.label.clone(),
+                    badge: node.badge.clone(),
+                    byte_range: layer_range.clone(),
+                    target: node.target,
+                })
+            })
+            .collect();
         LineageBreadcrumb { layers }
     }
 
-    /// Build a Lineage Breadcrumb focused on a specific [`SubUnitId`].
-    pub fn lineage_for_sub_unit(&self, sub_unit_id: SubUnitId) -> LineageBreadcrumb {
-        let Some(sub) = self.sub_unit(sub_unit_id) else {
-            return LineageBreadcrumb::default();
-        };
-        let Some(frame) = self.frame(sub.frame_id) else {
-            return LineageBreadcrumb::default();
-        };
-
-        let mut layers = Vec::new();
-        match self.format {
-            InputFormat::Flv => {
-                layers.push(LineageLayer {
-                    label: format!("FLV Tag #{}", frame.index),
-                    badge: "FLV".to_owned(),
-                    byte_range: frame.byte_range.clone(),
-                    target: InspectTarget::FlvTag,
-                });
-            }
-            InputFormat::Pcap | InputFormat::PcapNg => {
-                if let Some(pkt) = self.packets_of(frame.id).into_iter().next() {
-                    layers.push(LineageLayer {
-                        label: format!("{} #{}", pkt.protocol, pkt.index),
-                        badge: pkt.protocol.clone(),
-                        byte_range: pkt.byte_range.clone(),
-                        target: pkt.inspect_target,
-                    });
-                }
-            }
-            _ => {}
-        }
-        layers.push(LineageLayer {
-            label: sub.label.clone(),
-            badge: sub_unit_badge(&sub.kind).to_owned(),
-            byte_range: sub.byte_range.clone(),
-            target: sub.inspect_target,
-        });
-        LineageBreadcrumb { layers }
+    pub fn lineage_for_frame(&self, id: FrameId) -> LineageBreadcrumb {
+        self.breadcrumb(crate::EntityAnchor::Frame(id))
     }
 
-    /// Build a Lineage Breadcrumb focused directly on a [`PacketId`] (useful for standalone STUN/RTCP/TURN/RTSP packets).
-    pub fn lineage_for_packet(&self, packet_id: PacketId) -> LineageBreadcrumb {
-        let Some(pkt) = self.packet(packet_id) else {
-            return LineageBreadcrumb::default();
-        };
-        let mut layers = vec![LineageLayer {
-            label: format!("{} #{}", pkt.protocol, pkt.index),
-            badge: pkt.protocol.clone(),
-            byte_range: pkt.byte_range.clone(),
-            target: pkt.inspect_target,
-        }];
-        if let Some(fid) = pkt.frame_id {
-            for sub in self.sub_units_of(fid).into_iter().take(1) {
-                if sub.byte_range != pkt.byte_range {
-                    layers.push(LineageLayer {
-                        label: sub.label.clone(),
-                        badge: sub_unit_badge(&sub.kind).to_owned(),
-                        byte_range: sub.byte_range.clone(),
-                        target: sub.inspect_target,
-                    });
-                }
-            }
-        }
-        LineageBreadcrumb { layers }
+    pub fn lineage_for_sub_unit(&self, id: SubUnitId) -> LineageBreadcrumb {
+        self.breadcrumb(crate::EntityAnchor::SubUnit(id))
     }
 
-    /// Build a Lineage Breadcrumb focused on a [`SignalingEvent`] (e.g. RTSP + nested SDP).
-    pub fn lineage_for_signaling(&self, sig_id: SignalingId) -> LineageBreadcrumb {
-        let Some(sig) = self.signaling_event(sig_id) else {
-            return LineageBreadcrumb::default();
-        };
-        let mut layers = vec![LineageLayer {
-            label: sig.summary.clone(),
-            badge: sig.protocol.clone(),
-            byte_range: sig.byte_range.clone(),
-            target: sig.inspect_target,
-        }];
-        if let Some(fid) = sig.frame_id {
-            for sub in self.sub_units_of(fid) {
-                if sub.byte_range != sig.byte_range {
-                    layers.push(LineageLayer {
-                        label: sub.label.clone(),
-                        badge: sub_unit_badge(&sub.kind).to_owned(),
-                        byte_range: sub.byte_range.clone(),
-                        target: sub.inspect_target,
-                    });
-                }
-            }
-        }
-        LineageBreadcrumb { layers }
+    pub fn lineage_for_packet(&self, id: PacketId) -> LineageBreadcrumb {
+        self.breadcrumb(crate::EntityAnchor::Packet(id))
+    }
+
+    pub fn lineage_for_signaling(&self, id: SignalingId) -> LineageBreadcrumb {
+        self.breadcrumb(crate::EntityAnchor::Signaling(id))
     }
 }
 
-const fn sub_unit_badge(kind: &SubUnitKind) -> &'static str {
+pub const fn sub_unit_badge(kind: &SubUnitKind) -> &'static str {
     match kind {
         SubUnitKind::FlvHeader => "HDR",
         SubUnitKind::FlvTag => "FLV",

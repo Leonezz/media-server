@@ -2,8 +2,11 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum LiveCaptureError {
-    #[error("invalid URL `{0}`: {1}")]
-    InvalidUrl(String, String),
+    #[error("invalid stream URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("timed out waiting for capture to stop")]
+    StopTimeout,
 
     #[error(
         "unsupported protocol scheme `{0}` (supported: http/https FLV, rtmp/rtmps, rtsp/rtsps, moq/moqt)"

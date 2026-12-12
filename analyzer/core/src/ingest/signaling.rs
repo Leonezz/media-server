@@ -40,6 +40,7 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let range = 0..bytes.len();
 
     Ok(IngestDraft {
+        frame_times: Default::default(),
         container_header_range: None,
         tracks: vec![MediaTrack {
             id: track_id,

@@ -23,14 +23,21 @@ impl Render for StatusBar {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
         let format_lbl = tab.session.format.short_label();
-        let role_lbl = tab.preferred_role.label();
+        let role_lbl = tab
+            .selection
+            .lineage_stack
+            .active_node()
+            .map_or("—", |node| node.role.label());
         let zoom_pct = self.services.viewport.read(cx).canvas_zoom * 100.0;
         let issue_cnt = tab.session.diagnostics.len();
         let range_txt = match tab.normalized_mark_range() {
             Some((s, e)) => format!("Range [I:#{s}..O:#{e}]"),
             None => "Range: current frame".to_owned(),
         };
-        let match_txt = match (tab.filter_match_cursor, tab.filter_matches.len()) {
+        let match_txt = match (
+            tab.filter.filter_match_cursor,
+            tab.filter.filter_matches.len(),
+        ) {
             (Some(c), n) if n > 0 => format!("Filter: {}/{n}", c + 1),
             (_, n) => format!("Matches: {n}"),
         };

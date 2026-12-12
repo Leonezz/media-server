@@ -14,8 +14,9 @@ pub mod flv;
 pub mod pcap;
 pub mod signaling;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct IngestDraft {
+    pub frame_times: std::collections::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
     pub tracks: Vec<MediaTrack>,
     pub frames: Vec<MediaFrame>,

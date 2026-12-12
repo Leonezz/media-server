@@ -3,8 +3,8 @@ use wire_codec::SyntaxValue;
 
 use crate::{
     inspect::inspect_lineage_node,
+    lineage::EntityAnchor,
     model::{AnalysisSession, MediaFrame, TrackKind},
-    projection::EntityAnchor,
 };
 
 /// Logical category of an inspectable/queryable stream field.
@@ -153,7 +153,9 @@ impl FieldRegistry {
                         example: "frame.size > 8192",
                         enum_values: &[],
                     },
-                    eval: |frame, _| Some(FieldValue::Int(frame.byte_range.len() as i64)),
+                    eval: |frame, session| {
+                        Some(FieldValue::Int(session.frame_byte_len(frame.id) as i64))
+                    },
                 },
                 BuiltinFieldEntry {
                     descriptor: FieldDescriptor {
@@ -214,7 +216,7 @@ impl FieldRegistry {
                     },
                     eval: |frame, session| {
                         Some(FieldValue::Bool(
-                            frame.is_corrupted || !session.issues_for_frame(frame.id).is_empty(),
+                            frame.is_corrupted || session.has_frame_issue(frame.id),
                         ))
                     },
                 },

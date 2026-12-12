@@ -1,5 +1,6 @@
 use analyzer_app::AppCommand;
-use analyzer_core::{EntityAnchor, StageDataKind, VideoMetaSummary};
+use analyzer_app::{StageDataKind, VideoMetaSummary};
+use analyzer_core::EntityAnchor;
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
     AnyElement, App, Bounds, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -55,12 +56,14 @@ fn channel_btn(
     let is_sel = target == current;
     let btn = Button::new(("chan-btn", target as u8 as usize))
         .label(label)
+        .tooltip(match target {
+            ChannelView::Rgb => "RGB preview assuming BT.709 limited range",
+            ChannelView::LumaY => "Luma (Y)",
+            ChannelView::ChromaU => "Blue-difference chroma (Cb), false color",
+            ChannelView::ChromaV => "Red-difference chroma (Cr), false color",
+        })
         .selected(is_sel)
         .on_click(move |_ev, window, cx| {
-            services.viewport.update(cx, |state, cx| {
-                state.channel_view = target;
-                cx.notify();
-            });
             services.engine.update(cx, |store, cx| {
                 store.refresh_channel_view(target, Some(window), cx);
             });
@@ -95,23 +98,23 @@ fn render_video_stage(
     cx: &App,
 ) -> AnyElement {
     let vp = services.viewport.read(cx);
-    let active_channel = vp.channel_view;
+    let active_channel = services.engine.read(cx).active_channel_view();
     let show_hist = vp.show_histogram;
     let zoom = vp.canvas_zoom;
 
-    let dim_str = meta
-        .dimensions
+    let decoded = services
+        .engine
+        .read(cx)
+        .active_decode_state()
+        .and_then(DecodeState::frame);
+    let dim_str = decoded
+        .map(|f| (f.width, f.height))
+        .or(meta.dimensions)
         .map(|(w, h)| format!("{w}×{h}"))
         .unwrap_or_else(|| "—".to_owned());
     let right_info = format!(
-        "{} · {} · {} · PTS {}ms · DTS {}ms · GOP #{} · {} B",
-        meta.kind_badge,
-        meta.codec,
-        dim_str,
-        meta.pts_ms,
-        meta.dts_ms,
-        meta.gop_index,
-        meta.byte_len
+        "{} · {} · {} · GOP #{}",
+        meta.kind_badge, meta.codec, dim_str, meta.gop_index
     );
 
     let vp_hist = services.viewport.clone();
@@ -130,7 +133,7 @@ fn render_video_stage(
             .sub_units_of(frame_id)
             .into_iter()
             .take(6)
-            .map(|su| (su.id, su.label.clone(), su.byte_range.len()))
+            .map(|su| (su.id, su.label.clone()))
             .collect();
         (track_id, chips)
     };
@@ -158,27 +161,22 @@ fn render_video_stage(
                 .justify_between()
                 .flex_wrap()
                 .gap_1()
-                .child(
-                    div().flex().items_center().flex_wrap().gap_1().children(
-                        nalu_chips
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (su_id, lbl, len))| {
-                                let svc_su = services.clone();
-                                Button::new(("vid-nalu-chip", i))
-                                    .label(format!("{lbl} ({len}B)"))
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_su.dispatch(
-                                            AppCommand::SelectAnchor(EntityAnchor::SubUnit(su_id)),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    })
-                            }),
-                    ),
-                )
+                .child(div().flex().items_center().flex_wrap().gap_1().children(
+                    nalu_chips.into_iter().enumerate().map(|(i, (su_id, lbl))| {
+                        let svc_su = services.clone();
+                        Button::new(("vid-nalu-chip", i))
+                            .label(lbl)
+                            .xsmall()
+                            .outline()
+                            .on_click(move |_ev, window, cx| {
+                                svc_su.dispatch(
+                                    AppCommand::SelectAnchor(EntityAnchor::SubUnit(su_id)),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                    }),
+                ))
                 .when_some(track_id, |el, tid| {
                     el.child(
                         Button::new("vid-track-cfg")
@@ -202,7 +200,7 @@ fn render_video_stage(
     }
     let body = body.child(render_viewport_content(services, cx));
 
-    StageShell::new(body)
+    let shell = StageShell::new(body)
         .header_left(
             ButtonGroup::new("video-channel-group")
                 .xsmall()
@@ -292,9 +290,13 @@ fn render_video_stage(
                 .text_color(colors::text_secondary())
                 .child(right_info),
         )
-        .footer(render_probe_and_histogram(services, cx))
-        .with_contributions(contributions)
-        .into_any_element()
+        .with_contributions(contributions);
+    if decoded.is_some() {
+        shell.footer(render_probe_and_histogram(services, cx))
+    } else {
+        shell
+    }
+    .into_any_element()
 }
 
 fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
@@ -322,7 +324,7 @@ fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::error_crimson())
-                        .child("UNDECODABLE VIDEO FRAME"),
+                        .child("Picture unavailable"),
                 )
                 .child(
                     div()
@@ -356,9 +358,7 @@ fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(
-                    StatusBadge::new(format!("CORRUPTED BEST-EFFORT DECODE · {reason_txt}")).warn(),
-                )
+                .child(StatusBadge::new(reason_txt).warn())
                 .child(render_image_frame(services, cx))
                 .into_any_element()
         }
@@ -420,6 +420,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
             svc_move.viewport.update(cx, |state, cx| {
                 if !state.probe_locked
                     && let Some(coord) = state.map_window_pos_to_pixel(dims, ev.position)
+                    && state.probe_coord != coord
                 {
                     state.probe_coord = coord;
                     cx.notify();
@@ -526,16 +527,12 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
 
 fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElement {
     let store = services.engine.read(cx);
-    let decoded = match store.active_decode_state() {
-        Some(DecodeState::Ready(f)) => Some(f),
-        Some(DecodeState::CorruptedBestEffort { frame, .. }) => Some(frame),
-        _ => None,
-    };
+    let decoded = store.active_decode_state().and_then(DecodeState::frame);
 
     let vp = services.viewport.read(cx);
     let sample = decoded.and_then(|f| f.probe_pixel(vp.probe_coord.0, vp.probe_coord.1));
     let hist = if vp.show_histogram {
-        decoded.map(|f| f.yuv_histogram())
+        store.active_histogram()
     } else {
         None
     };
@@ -576,7 +573,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                                     .bg(rgb(swatch)),
                             )
                             .child(div().text_color(colors::text_primary()).child(format!(
-                                "Probe ({}, {}) · Y={} U={} V={} · RGB({}, {}, {})",
+                                "Probe ({}, {}) · Y={} U={} V={} · RGB ≈ ({}, {}, {})",
                                 px_s.x,
                                 px_s.y,
                                 px_s.luma_y,
@@ -596,9 +593,9 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                 .child({
                     let btn = Button::new("probe-lock-toggle")
                         .label(if probe_locked {
-                            "Locked (Click to Unlock)"
+                            "Unlock probe"
                         } else {
-                            "Hover Tracking (Click Image to Lock)"
+                            "Lock probe"
                         })
                         .xsmall()
                         .on_click(move |_ev, _w, cx| {
@@ -615,7 +612,12 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                 }),
         )
         .when_some(hist, |el, h| {
-            let max_y = h.y_bins.iter().copied().max().unwrap_or(1).max(1);
+            let (label, bins) = match store.active_channel_view() {
+                ChannelView::Rgb | ChannelView::LumaY => ("Y", &h.y_bins),
+                ChannelView::ChromaU => ("U", &h.u_bins),
+                ChannelView::ChromaV => ("V", &h.v_bins),
+            };
+            let peak = bins.iter().copied().max().unwrap_or(1).max(1);
             el.child(
                 div()
                     .w_full()
@@ -629,8 +631,15 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                     .flex()
                     .items_end()
                     .gap(px(1.))
-                    .children(h.y_bins.iter().map(|&count| {
-                        let frac = (count as f32 / max_y as f32).clamp(0.05, 1.0);
+                    .child(
+                        div()
+                            .text_xs()
+                            .mr_1()
+                            .text_color(colors::text_secondary())
+                            .child(label),
+                    )
+                    .children(bins.iter().map(|&count| {
+                        let frac = count as f32 / peak as f32;
                         div().flex_1().h(px(frac * 32.0)).bg(colors::accent_blue())
                     })),
             )

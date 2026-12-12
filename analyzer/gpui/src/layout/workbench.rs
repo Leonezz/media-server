@@ -1,7 +1,7 @@
 use std::{cell::Cell, path::PathBuf, sync::Arc};
 
+use analyzer_app::PreparedSession;
 use analyzer_app::{AppCommand, WorkspaceMode};
-use analyzer_core::AnalysisSession;
 use analyzer_decode::ChannelView;
 use gpui::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
@@ -43,14 +43,13 @@ pub struct AnalyzerWorkbench {
 
 impl AnalyzerWorkbench {
     pub fn new(
-        initial_sessions: Vec<(String, Option<PathBuf>, AnalysisSession)>,
+        initial_sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let viewport = cx.new(|_| ViewportStore::default());
-        let initial_channel = viewport.read(cx).channel_view;
-        let engine = cx.new(|_| EngineStore::new(initial_sessions, initial_channel));
-        engine.update(cx, |store, cx| store.ensure_thumbnails_for_active(cx));
+        let engine = cx.new(|_| EngineStore::new(initial_sessions));
+        engine.update(cx, |store, cx| store.start_background_tasks(cx));
         let services = AppServices { engine, viewport };
 
         let top_bar = cx.new(|cx| TopBar::new(services.clone(), cx));
@@ -481,10 +480,6 @@ impl AnalyzerWorkbench {
     }
 
     fn set_channel(&mut self, ch: ChannelView, w: &mut Window, cx: &mut Context<Self>) {
-        self.services.viewport.update(cx, |state, cx| {
-            state.channel_view = ch;
-            cx.notify();
-        });
         self.services.engine.update(cx, |store, cx| {
             store.refresh_channel_view(ch, Some(w), cx);
         });

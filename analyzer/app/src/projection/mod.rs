@@ -1,0 +1,216 @@
+use analyzer_core::{EntityAnchor, LayerRole};
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+mod stage;
+mod timeline;
+pub use stage::*;
+pub use timeline::*;
+
+/// Logical navigation target emitted by contextual semantic actions on syntax or metadata nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewTarget {
+    SelectAnchor(EntityAnchor),
+    SelectLayer(LayerRole),
+    ApplyFilter(String),
+    InspectByteRange(Range<usize>),
+}
+
+/// Actionable affordance derived from inspecting a [`wire_codec::SyntaxNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticAction {
+    pub label: String,
+    pub target: ViewTarget,
+}
+
+/// Derive contextual cross-view navigation actions for an inspected [`wire_codec::SyntaxNode`].
+pub fn actions_for_syntax_node(node: &wire_codec::SyntaxNode) -> Vec<SemanticAction> {
+    let mut actions = Vec::new();
+    let name_lc = node.name().to_ascii_lowercase();
+
+    match &node.value {
+        wire_codec::SyntaxValue::UInt(v) => {
+            if name_lc.contains("sps") && name_lc.contains("id") {
+                actions.push(SemanticAction {
+                    label: format!("Filter SPS id {v}"),
+                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+                });
+            } else if name_lc.contains("pps") && name_lc.contains("id") {
+                actions.push(SemanticAction {
+                    label: format!("Filter PPS id {v}"),
+                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+                });
+            } else {
+                actions.push(SemanticAction {
+                    label: format!("Filter {} == {v}", node.name()),
+                    target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+                });
+            }
+        }
+        wire_codec::SyntaxValue::Bool(v) => {
+            actions.push(SemanticAction {
+                label: format!("Filter {} == {v}", node.name()),
+                target: ViewTarget::ApplyFilter(format!("syntax.{} == {v}", node.name())),
+            });
+        }
+        wire_codec::SyntaxValue::BytesRange { start, len } if *len > 0 => {
+            let s = *start as usize;
+            let e = s + *len as usize;
+            actions.push(SemanticAction {
+                label: format!("Highlight bytes {s}..{e}"),
+                target: ViewTarget::InspectByteRange(s..e),
+            });
+        }
+        _ => {}
+    }
+
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_core::{AnalysisSession, CodecKind, FrameKind, demo};
+
+    #[test]
+    fn test_lineage_role_memory_and_siblings() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+
+        let avcc = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Config && f.codec == CodecKind::H264)
+            .unwrap();
+        let mut stack = session.resolve_lineage(EntityAnchor::Frame(avcc.id));
+        assert_eq!(stack.slots.len(), 2);
+        assert_eq!(stack.slots[0].role, LayerRole::Frame);
+        assert_eq!(stack.slots[1].role, LayerRole::CodecConfig);
+
+        // Selecting preferred role remembers user depth choice
+        stack.select_preferred_role(LayerRole::Frame);
+        assert_eq!(stack.active_slot, 0);
+        assert_eq!(stack.active_node().unwrap().role, LayerRole::Frame);
+
+        let key = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let mut key_stack = session.resolve_lineage(EntityAnchor::Frame(key.id));
+        key_stack.select_preferred_role(LayerRole::CodecUnit);
+        assert_eq!(key_stack.active_node().unwrap().role, LayerRole::CodecUnit);
+    }
+
+    #[test]
+    fn test_timeline_model_and_stage_projection() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+
+        let tl = build_timeline_model(&session);
+        assert!(!tl.video_lane.is_empty());
+        assert!(!tl.audio_lane.is_empty());
+        assert!(!tl.event_markers.is_empty());
+        assert!(!tl.error_bands.is_empty());
+        assert_eq!(tl.frame_items.len(), session.frames.len());
+        assert_eq!(tl.packet_items.len(), session.packets.len());
+        let mut previous = std::collections::HashMap::new();
+        for (frame, item) in session.frames.iter().zip(&tl.frame_items) {
+            if matches!(
+                frame.kind,
+                FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+            ) {
+                let expected = previous
+                    .insert(frame.track_id, frame.pts_ms)
+                    .map(|prev| frame.pts_ms - prev);
+                assert_eq!(item.delta_pts_ms, expected);
+            }
+            for pid in &frame.packet_ids {
+                assert_eq!(
+                    tl.packet_items[pid.0 as usize].delta_pts_ms,
+                    item.delta_pts_ms
+                );
+            }
+        }
+        assert!(
+            tl.frame_items
+                .iter()
+                .any(|i| i.category == TimelineItemCategory::Config)
+        );
+        assert!(
+            tl.frame_items
+                .iter()
+                .any(|i| i.category == TimelineItemCategory::Audio)
+        );
+        assert!(tl.frame_span_us.end > tl.frame_span_us.start);
+        assert!(tl.packet_span_us.end > tl.packet_span_us.start);
+
+        // Container Header -> Config card
+        let hdr_stage = project_stage_data(&session, EntityAnchor::ContainerHeader);
+        assert!(matches!(hdr_stage, StageDataKind::Config { .. }));
+
+        // Video Keyframe -> Video stage
+        let vkey = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        assert!(matches!(
+            project_stage_data(&session, EntityAnchor::Frame(vkey.id)),
+            StageDataKind::Video { .. }
+        ));
+
+        // Audio Frame -> Audio stage with envelope window
+        let aud = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap();
+        match project_stage_data(&session, EntityAnchor::Frame(aud.id)) {
+            StageDataKind::Audio {
+                envelope_window, ..
+            } => {
+                assert!(!envelope_window.bars.is_empty());
+            }
+            other => panic!("expected Audio stage, got {other:?}"),
+        }
+
+        // Script / Metadata -> Signaling stage
+        let script = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Script)
+            .unwrap();
+        assert!(matches!(
+            project_stage_data(&session, EntityAnchor::Frame(script.id)),
+            StageDataKind::Signaling {
+                direction: SignalingDirection::LocalMeta,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_actions_for_syntax_node() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let avcc = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Config && f.codec == CodecKind::H264)
+            .unwrap();
+        let stack = session.resolve_lineage(EntityAnchor::Frame(avcc.id));
+        let codec_node = stack.active_node().expect("active node");
+        let view =
+            analyzer_core::inspect::inspect_lineage_node(&session, codec_node).expect("inspect");
+        let prof_node = view
+            .tree
+            .find_by_path("AVCProfileIndication")
+            .expect("avcC profile syntax node");
+        let actions = actions_for_syntax_node(prof_node);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a.target, ViewTarget::ApplyFilter(ref q) if q.contains("syntax.AVCProfileIndication")))
+        );
+    }
+}
