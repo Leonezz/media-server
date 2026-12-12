@@ -35,3 +35,6 @@ utils = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+codec-aac = { workspace = true }

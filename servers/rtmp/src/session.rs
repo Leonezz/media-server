@@ -42,10 +42,8 @@ enum ActiveStreamRole {
         frame_sender: mpsc::Sender<MediaFrame>,
     },
     Playing {
-        app: String,
-        stream_name: String,
         play_id: Uuid,
-        frame_receiver: mpsc::Receiver<MediaFrame>,
+        frame_receiver: stream_center::events::MediaReceiver,
     },
 }
 
@@ -437,8 +435,6 @@ impl RtmpSession {
                 let stream_key = format!("{app}/{stream_name}");
                 self.obs.on_play_started(&stream_key, response.subscribe_id);
                 self.role = ActiveStreamRole::Playing {
-                    app,
-                    stream_name,
                     play_id: response.subscribe_id,
                     frame_receiver: response.media_receiver,
                 };
@@ -472,20 +468,7 @@ impl RtmpSession {
                 .await?;
                 Ok(())
             }
-            ActiveStreamRole::Playing {
-                app,
-                stream_name,
-                play_id,
-                ..
-            } => {
-                StreamCenter::unsubscribe(
-                    &self.stream_center_event_sender,
-                    play_id,
-                    &StreamIdentifier { stream_name, app },
-                )
-                .await?;
-                Ok(())
-            }
+            ActiveStreamRole::Playing { .. } => Ok(()),
         }
     }
 

@@ -39,5 +39,6 @@ server-utils = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+codec-aac = { workspace = true }
 codec-vp8 = { workspace = true }
 tracing-subscriber = { workspace = true }

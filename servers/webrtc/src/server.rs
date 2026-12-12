@@ -24,7 +24,7 @@ use server_utils::{
 };
 use stream_center::{
     errors::StreamCenterError,
-    events::{EndpointInfo, StreamCenterEvent, StreamTrackIds},
+    events::{EndpointInfo, StreamCenterEvent, StreamTrackIds, TrackState},
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
 use stun_proto::tx_pool::extract_transaction_tag;
@@ -57,6 +57,18 @@ use crate::{
 
 const TCP_FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_OUTBOUND_QUEUE_CAP: usize = 256;
+
+/// WHIP signals the codec before the first decoder config reaches the source.
+/// That first header confirms the advertised codec. Later replacements invalidate it.
+fn track_matches_offer<C: PartialEq>(offered: TrackState<C>, current: TrackState<C>) -> bool {
+    matches!(
+        (offered, current),
+        (
+            TrackState::Present { codec, revision },
+            TrackState::Present { codec: actual, revision: latest }
+        ) if codec == actual && (revision == latest || (revision == 0 && latest == 1))
+    )
+}
 
 #[derive(Clone)]
 struct SessionEntry {
@@ -523,6 +535,11 @@ impl WebRtcServer {
 
         let session_id = Uuid::new_v4().to_string();
         let track_ids = StreamTrackIds {
+            complete: true,
+            announced_audio_codec: negotiated
+                .audio
+                .as_ref()
+                .map(|_| codec_common::audio::AudioCodecCommon::OPUS),
             video_msids: negotiated
                 .video
                 .as_ref()
@@ -645,29 +662,26 @@ impl WebRtcServer {
 
         let session_id = Uuid::new_v4().to_string();
 
-        let (sub_tx, sub_rx) = oneshot::channel();
-        self.stream_center_tx
-            .send(StreamCenterEvent::Subscribe {
-                stream_id: stream_id.clone(),
-                protocol: PlayProtocol::WebRTC,
-                endpoint: EndpointInfo::new(Some(session_id.clone()), None),
-                context: req.query_params,
-                result_sender: sub_tx,
-            })
-            .map_err(|_| WebRtcServerError::Ice("stream center channel closed".into()))?;
-        let sub_resp = sub_rx
-            .await
-            .map_err(|_| WebRtcServerError::Ice("stream center subscribe dropped".into()))??;
-
         let mut ice =
             self.new_session_ice(req.offer_sdp.as_deref(), candidate_ips, udp_port, tcp_port);
         let session_tag = ice.session_tag();
 
-        let (has_video, has_audio) = if !desc.has_video && !desc.has_audio {
-            (true, true)
-        } else {
-            (desc.has_video, desc.has_audio)
-        };
+        let options = stream_center::stream_source::ParsedContext::from(&req.query_params);
+        let video = desc.snapshot.for_layer(options.preferred_layer.as_deref());
+        let audio = desc.snapshot.audio;
+        // WHEP cannot change the advertised codecs after the offer. Restrict the
+        // plan to observed or signaled tracks and let an early caller retry.
+        let has_video = !options.audio_only
+            && video.codec().is_some_and(|codec| {
+                rtp_formats::payload_types::RtpVideoCodec::try_from(codec).is_ok()
+            });
+        let has_audio = !options.video_only
+            && audio.codec() == Some(codec_common::audio::AudioCodecCommon::OPUS);
+        if !has_video && !has_audio {
+            return Err(WebRtcServerError::Negotiation(
+                "no compatible source tracks available".into(),
+            ));
+        }
 
         let whep_msid = WhepMsidConfig {
             default_stream_id: Some(format!("{}-{}", stream_id.app, stream_id.stream_name)),
@@ -683,11 +697,7 @@ impl WebRtcServer {
                 .into_iter()
                 .map(|(id, appdata)| Msid::new(id, appdata))
                 .collect(),
-            preferred_video_codec: desc
-                .video_config
-                .as_ref()
-                .map(codec_common::video::VideoCodecCommon::from)
-                .or(desc.track_ids.announced_video_codec),
+            preferred_video_codec: video.codec(),
         };
 
         let negotiated = match req.offer_sdp.as_deref() {
@@ -718,6 +728,43 @@ impl WebRtcServer {
                 whep_msid,
             })?,
         };
+
+        // Do not allocate a subscriber until negotiation succeeds. A change of
+        // publication or decoder during negotiation invalidates the advertised SDP.
+        let mut context = req.query_params;
+        if negotiated.audio.is_none() {
+            context.insert("videoOnly".into(), String::new());
+        }
+        if negotiated.video.is_none() {
+            context.insert("audioOnly".into(), String::new());
+        }
+        let (sub_tx, sub_rx) = oneshot::channel();
+        self.stream_center_tx
+            .send(StreamCenterEvent::Subscribe {
+                stream_id: stream_id.clone(),
+                protocol: PlayProtocol::WebRTC,
+                endpoint: EndpointInfo::new(Some(session_id.clone()), None),
+                context,
+                result_sender: sub_tx,
+            })
+            .map_err(|_| WebRtcServerError::Ice("stream center channel closed".into()))?;
+        let sub_resp = sub_rx
+            .await
+            .map_err(|_| WebRtcServerError::Ice("stream center subscribe dropped".into()))??;
+
+        let selected = sub_resp.selected_layer.as_deref();
+        let latest_video = sub_resp.snapshot.for_layer(selected);
+        let described_video = desc.snapshot.for_layer(selected);
+        if sub_resp.snapshot.publication_id != desc.snapshot.publication_id
+            || (negotiated.video.is_some()
+                && (!track_matches_offer(described_video, latest_video)
+                    || video.codec() != latest_video.codec()))
+            || (negotiated.audio.is_some() && !track_matches_offer(audio, sub_resp.snapshot.audio))
+        {
+            return Err(WebRtcServerError::Negotiation(
+                "stream changed during negotiation, retry playback".into(),
+            ));
+        }
 
         ice.set_remote_credentials(
             negotiated.remote_ufrag.clone(),
@@ -751,7 +798,7 @@ impl WebRtcServer {
             self.stream_center_tx.clone(),
             notify_tx,
             cmd_rx,
-            StreamHandle::Subscribe(sub_resp),
+            StreamHandle::Subscribe(Box::new(sub_resp)),
             session_obs,
         )?;
 

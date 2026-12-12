@@ -270,6 +270,7 @@ mod tests {
 
     fn audio_source(config: AudioConfig) -> StreamDescription {
         StreamDescription {
+            snapshot: Default::default(),
             publish_protocol: PublishProtocol::RTSP,
             publisher_endpoint: Default::default(),
             track_ids: Default::default(),
@@ -279,7 +280,7 @@ mod tests {
             },
             video_config: None,
             has_video: false,
-            audio_conifg: Some(config),
+            audio_config: Some(config),
             has_audio: true,
             publish_start_time: SystemTime::now(),
             subscribers: Default::default(),

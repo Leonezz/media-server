@@ -27,7 +27,6 @@ use tokio::{
     time,
 };
 use tokio_util::bytes::Bytes;
-use uuid::Uuid;
 
 use crate::{
     engine::{PeerTransmit, WebRtcPeerEngine, WebRtcPeerEvent},
@@ -88,7 +87,7 @@ pub enum SessionNotify {
 
 pub enum StreamHandle {
     Publish(PublishResponse),
-    Subscribe(SubscribeResponse),
+    Subscribe(Box<SubscribeResponse>),
 }
 
 pub struct WebRtcSession {
@@ -437,15 +436,7 @@ impl WebRtcSession {
                     result_sender: tx,
                 });
             }
-            StreamHandle::Subscribe(sub) => {
-                let uuid: Uuid = sub.subscribe_id;
-                let (tx, _rx) = oneshot::channel();
-                let _ = self.stream_center_tx.send(StreamCenterEvent::Unsubscribe {
-                    stream_id: self.stream_id.clone(),
-                    uuid,
-                    result_sender: tx,
-                });
-            }
+            StreamHandle::Subscribe(_) => {}
         }
         let _ = self.notify_tx.send(SessionNotify::Closed {
             session_id: self.session_id.clone(),

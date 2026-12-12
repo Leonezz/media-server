@@ -407,6 +407,27 @@ fn build_codec_opus_sequence(video_codec: VideoCodecCommon) -> Vec<MediaFrame> {
     ]
 }
 
+// Replay can deliver a keyframe before the audio packet arrives. Only stop the
+// clients after the receiver has observed both negotiated tracks.
+async fn wait_for_video_and_opus(
+    rx: &mut futures::channel::mpsc::Receiver<SequencedMediaFrame>,
+    codec: VideoCodecCommon,
+) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (mut video, mut opus) = (false, false);
+        while let Some(item) = rx.next().await {
+            video |= item.frame.is_video_key_frame() && item.frame.video_codec_id() == Some(codec);
+            opus |= item.frame.audio_codec_id() == Some(AudioCodecCommon::OPUS);
+            if video && opus {
+                return;
+            }
+        }
+        panic!("RTSP session ended before receiving both {codec:?} and Opus");
+    })
+    .await
+    .expect("timed out waiting for RTSP playback");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_rtsp_tcp_interleaved_fua_lineage_and_udp_unicast_multicodec_e2e() {
     let env = TestRtspEnv::start().await;
@@ -831,11 +852,7 @@ async fn test_rtsp_digest_auth_401_challenge_pli_and_teardown_e2e() {
         pub_tx.send(f).await.unwrap();
     }
 
-    while let Some(item) = play_rx.next().await {
-        if item.frame.is_video_key_frame() {
-            break;
-        }
-    }
+    wait_for_video_and_opus(&mut play_rx, VideoCodecCommon::VP8).await;
 
     // Request an immediate keyframe (emits RTCP PLI) and then gracefully Stop (emits RTCP BYE + TEARDOWN)
     play_ctrl_tx
@@ -1039,16 +1056,7 @@ async fn test_rtsps_tls13_push_and_pull_e2e() {
         pub_tx.send(f).await.unwrap();
     }
 
-    let mut saw_av1_kf = false;
-    while let Some(item) = play_rx.next().await {
-        if item.frame.video_codec_id() == Some(VideoCodecCommon::AV1)
-            && item.frame.is_video_key_frame()
-        {
-            saw_av1_kf = true;
-            break;
-        }
-    }
-    assert!(saw_av1_kf);
+    wait_for_video_and_opus(&mut play_rx, VideoCodecCommon::AV1).await;
 
     play_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();

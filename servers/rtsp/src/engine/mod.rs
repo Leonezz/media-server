@@ -1024,7 +1024,7 @@ pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerRe
         .time_info(0, 0, vec![]);
 
     if media_description.has_audio
-        && let Some(ref audio_config) = media_description.audio_conifg
+        && let Some(ref audio_config) = media_description.audio_config
     {
         let audio = RtpMediaParameters::from_audio_config(audio_config)?
             .into_rtp_avp_media()

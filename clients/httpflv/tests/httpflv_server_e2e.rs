@@ -447,7 +447,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             report.response_head.header("content-type"),
             Some("video/x-flv")
         );
-        // MixQueue holds back the final single-track frame until opposite track arrives -> 7 frames flushed
+        // Unpublish flushes the last queued frame even without a subsequent A/V pair.
         assert!(
             report.tags_received >= 6,
             "expected >= 6 tags, got {}",

@@ -69,9 +69,7 @@ enum ActiveRtspRole {
         control_receiver: mpsc::Receiver<StreamControl>,
     },
     Playing {
-        stream_id: StreamIdentifier,
-        play_id: Uuid,
-        frame_receiver: mpsc::Receiver<MediaFrame>,
+        frame_receiver: stream_center::events::MediaReceiver,
         control_sender: mpsc::Sender<StreamControl>,
     },
 }
@@ -504,8 +502,6 @@ where
         .await?;
         self.obs.on_stream_bound(&stream_id);
         self.role = ActiveRtspRole::Playing {
-            stream_id,
-            play_id: sub.subscribe_id,
             frame_receiver: sub.media_receiver,
             control_sender: sub.control_sender,
         };
@@ -521,7 +517,7 @@ where
         Ok(rtsp_server_simple_response(RtspStatus::OK))
     }
 
-    async fn cleanup_stream_role(&mut self) {
+    pub(crate) async fn cleanup_stream_role(&mut self) {
         let prev_role = std::mem::replace(&mut self.role, ActiveRtspRole::Idle);
         match prev_role {
             ActiveRtspRole::Idle => {}
@@ -532,16 +528,7 @@ where
                     tracing::debug!("rtsp unpublish cleanup notice: {}", err);
                 }
             }
-            ActiveRtspRole::Playing {
-                stream_id, play_id, ..
-            } => {
-                if let Err(err) =
-                    StreamCenter::unsubscribe(&self.stream_center_event_sender, play_id, &stream_id)
-                        .await
-                {
-                    tracing::debug!("rtsp unsubscribe cleanup notice: {}", err);
-                }
-            }
+            ActiveRtspRole::Playing { .. } => {}
         }
     }
 

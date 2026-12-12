@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use utils::traits::buffer::GenericSequencer;
-
 use crate::errors::StreamCenterError;
 use crate::gop::MediaFrame;
 
@@ -14,9 +12,9 @@ pub struct MixQueue {
     pure_av_max_frame_count: usize,
     capacity: usize,
     seq_counter: u64,
-    last_enqueue: Instant,
+    arrivals: BTreeMap<u64, Instant>,
     drain_timeout: Option<Duration>,
-    av_sync_tolerance_ns: u64, // Max allowed A/V skew before dropping/delaying
+    av_sync_tolerance_ns: u64, // Threshold for observing early releases
     sync_adjustments_video: u64,
     sync_adjustments_audio: u64,
     last_video_dts_ns: Option<u64>,
@@ -34,7 +32,7 @@ impl MixQueue {
             video_cnt: 0,
             audio_cnt: 0,
             seq_counter: 0,
-            last_enqueue: Instant::now(),
+            arrivals: BTreeMap::new(),
             drain_timeout: None,
             av_sync_tolerance_ns: 50_000_000, // 50ms by default
             sync_adjustments_video: 0,
@@ -68,7 +66,7 @@ impl MixQueue {
     pub fn current_av_skew_ms(&self) -> Option<f64> {
         self.current_av_skew()
             .or_else(|| match (self.last_audio_dts_ns, self.last_video_dts_ns) {
-                (Some(a), Some(v)) => Some(a as i64 - v as i64),
+                (Some(a), Some(v)) => Some(a as i128 - v as i128),
                 _ => None,
             })
             .map(|ns| (ns as f64) / 1_000_000.0)
@@ -79,135 +77,110 @@ impl MixQueue {
         (self.sync_adjustments_video, self.sync_adjustments_audio)
     }
 
-    fn current_av_skew(&self) -> Option<i64> {
+    fn current_av_skew(&self) -> Option<i128> {
         let first_audio = self.media_frames.iter().find(|(_, f)| f.is_audio());
         let first_video = self.media_frames.iter().find(|(_, f)| f.is_video());
 
         match (first_audio, first_video) {
             (Some((a_key, _)), Some((v_key, _))) => {
-                let skew = a_key.0 as i64 - v_key.0 as i64;
+                let skew = a_key.0 as i128 - v_key.0 as i128;
                 Some(skew)
             }
             _ => None,
         }
     }
 
-    fn try_dump_one(&mut self) -> Option<MediaFrame> {
-        if self.audio_cnt == 0 && self.video_cnt == 0 {
-            return None;
-        }
-
-        let pure_av = self.video_cnt == 0 || self.audio_cnt == 0;
-        let too_few_frames = self.video_cnt + self.audio_cnt < self.pure_av_max_frame_count;
-
-        if pure_av && too_few_frames {
-            let timeout = self.drain_timeout?;
-            if self.last_enqueue.elapsed() < timeout {
-                return None;
-            }
-            // timeout expired -> flush anyway
-        }
-
-        // --- A/V SYNC CONTROL ---
-        if let Some(skew) = self.current_av_skew()
-            && skew.abs() > self.av_sync_tolerance_ns as i64
-        {
-            // One track is way ahead -> drop the earlier frames to catch up
-            if skew > 0 {
-                // Audio ahead of video -> drop audio until we catch up
-                if let Some(key) = self
-                    .media_frames
-                    .iter()
-                    .find(|(_, f)| f.is_video())
-                    .map(|(k, _)| *k)
-                {
-                    let dropped = self.media_frames.remove(&key).unwrap();
-                    self.video_cnt = self.video_cnt.saturating_sub(1);
-                    self.sync_adjustments_video += 1;
-                    tracing::warn!("Dropping early video frame for A/V sync (skew={}ns)", skew);
-                    return Some(dropped);
-                }
-            } else {
-                // Video ahead of audio -> drop video until we catch up
-                if let Some(key) = self
-                    .media_frames
-                    .iter()
-                    .find(|(_, f)| f.is_audio())
-                    .map(|(k, _)| *k)
-                {
-                    let dropped = self.media_frames.remove(&key).unwrap();
-                    self.audio_cnt = self.audio_cnt.saturating_sub(1);
-                    self.sync_adjustments_audio += 1;
-                    tracing::warn!("Dropping early audio frame for A/V sync (skew={}ns)", skew);
-                    return Some(dropped);
-                }
-            }
-        }
-
-        // --- Normal frame popping ---
-        if let Some((_, frame)) = self.media_frames.pop_first() {
-            if frame.is_video() {
-                self.video_cnt -= 1;
-            } else {
-                self.audio_cnt -= 1;
-            }
-            return Some(frame);
-        }
-
-        None
+    /// Arrival order determines latency. DTS and the sequence number determine delivery order.
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        self.arrivals
+            .first_key_value()?
+            .1
+            .checked_add(self.drain_timeout?)
     }
-}
 
-impl GenericSequencer for MixQueue {
-    type Error = StreamCenterError;
-    type In = MediaFrame;
-    type Out = MediaFrame;
-
-    fn enqueue(&mut self, packet: Self::In) -> Result<(), Self::Error> {
-        assert!(
-            !packet.is_sequence_header(),
-            "MixQueue does not support sequence header packets"
-        );
-
-        if self.media_frames.len() >= self.capacity {
+    pub fn push(&mut self, frame: MediaFrame, now: Instant) -> Result<(), StreamCenterError> {
+        debug_assert!(!frame.is_sequence_header() && (frame.is_audio() || frame.is_video()));
+        if self.len() >= self.capacity {
             return Err(StreamCenterError::MixQueueFull(
-                packet.get_codec_name().to_string(),
+                frame.get_codec_name().to_owned(),
                 self.capacity,
             ));
         }
-
-        let key = (packet.get_decode_timestamp_ns(), self.seq_counter);
-        self.seq_counter = self.seq_counter.wrapping_add(1);
-
-        if let Some(old) = self.media_frames.insert(key, packet) {
-            if old.is_video() {
-                self.video_cnt = self.video_cnt.saturating_sub(1);
-            } else if old.is_audio() {
-                self.audio_cnt = self.audio_cnt.saturating_sub(1);
-            }
-            debug_assert!(false);
-        }
-
-        let inserted = self.media_frames.get(&key).unwrap();
-        if inserted.is_video() {
+        let dts = frame.get_decode_timestamp_ns();
+        if frame.is_video() {
             self.video_cnt += 1;
-            self.last_video_dts_ns = Some(key.0);
-        } else if inserted.is_audio() {
-            self.audio_cnt += 1;
-            self.last_audio_dts_ns = Some(key.0);
+            self.last_video_dts_ns = Some(dts);
         } else {
-            unreachable!("MixQueue only supports audio and video packets");
+            self.audio_cnt += 1;
+            self.last_audio_dts_ns = Some(dts);
         }
-
-        self.last_enqueue = Instant::now();
+        self.media_frames.insert((dts, self.seq_counter), frame);
+        self.arrivals.insert(self.seq_counter, now);
+        self.seq_counter = self.seq_counter.wrapping_add(1);
         Ok(())
     }
 
-    fn try_dump(&mut self) -> Vec<Self::Out> {
-        let mut result = Vec::new();
-        while let Some(frame) = self.try_dump_one() {
-            result.push(frame);
+    fn pop_first(&mut self) -> Option<MediaFrame> {
+        let ((_, seq), frame) = self.media_frames.pop_first()?;
+        self.arrivals.remove(&seq);
+        if frame.is_video() {
+            self.video_cnt -= 1;
+        } else {
+            self.audio_cnt -= 1;
         }
-        result
+        Some(frame)
+    }
+
+    /// A skewed pair is released in DTS order. Count early releases separately from drops.
+    /// Discarding a keyframe here would leave all following interframes undecodable.
+    pub fn drain_ready(&mut self, now: Instant) -> Vec<MediaFrame> {
+        let mut ready = Vec::new();
+        while !self.is_empty() {
+            if self.video_cnt == 0 || self.audio_cnt == 0 {
+                if self.len() < self.pure_av_max_frame_count
+                    && self.poll_timeout().is_none_or(|deadline| now < deadline)
+                {
+                    break;
+                }
+            } else if let Some(skew) = self.current_av_skew()
+                && skew.abs() > i128::from(self.av_sync_tolerance_ns)
+            {
+                if skew > 0 {
+                    self.sync_adjustments_video += 1;
+                } else {
+                    self.sync_adjustments_audio += 1;
+                }
+            }
+            ready.push(self.pop_first().expect("non-empty queue"));
+        }
+        ready
+    }
+
+    /// Drain the shortest DTS prefix containing all frames of the old configuration.
+    /// Later frames of unrelated tracks keep their original deadlines.
+    pub(crate) fn flush_before_config(&mut self, config: &MediaFrame) -> Vec<MediaFrame> {
+        let Some((&end, _)) = self.media_frames.iter().rev().find(|(_, frame)| {
+            frame.is_audio() == config.is_audio() && frame.video_layer() == config.video_layer()
+        }) else {
+            return Vec::new();
+        };
+        let mut frames = Vec::new();
+        while self
+            .media_frames
+            .first_key_value()
+            .is_some_and(|(key, _)| *key <= end)
+        {
+            frames.push(self.pop_first().expect("non-empty queue"));
+        }
+        frames
+    }
+
+    /// Complete all accepted input before EOS.
+    pub fn flush(&mut self) -> Vec<MediaFrame> {
+        let mut frames = Vec::with_capacity(self.len());
+        while let Some(frame) = self.pop_first() {
+            frames.push(frame);
+        }
+        frames
     }
 }

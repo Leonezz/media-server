@@ -863,30 +863,35 @@ impl WebRtcPeerEngine {
 
     /// Packetize, header-extend, SRTP-encrypt, and queue an outbound `MediaFrame` on WHEP egress.
     pub fn push_egress_frame(&mut self, now: Instant, frame: MediaFrame) -> WebRtcServerResult<()> {
-        if let Some(rid) = frame.video_layer() {
-            self.update_whep_active_layer(rid);
-        }
-        if matches!(frame, MediaFrame::VideoConfig { .. }) {
-            if let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(frame)
-                && let Some(ref mut pkt) = self.video_packetizer
-            {
-                let _ = pkt.packetize(item);
+        // A new layer or sequence header cannot change the codec negotiated in SDP.
+        if frame.is_video() {
+            let Some(track) = &self.negotiated.video else {
+                return Ok(());
+            };
+            let expected = VideoCodecCommon::from(track.codec);
+            if let MediaFrame::VideoConfig { config, .. } = &frame {
+                if VideoCodecCommon::from(config.as_ref()) == expected
+                    && let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(frame)
+                    && let Some(ref mut pkt) = self.video_packetizer
+                {
+                    let _ = pkt.packetize(item);
+                }
+                return Ok(());
             }
+            if frame.video_codec_id() != Some(expected) {
+                return Ok(());
+            }
+            if frame.is_video_key_frame()
+                && let Some(rid) = frame.video_layer()
+            {
+                self.update_whep_active_layer(rid);
+            }
+        } else if self.negotiated.audio.is_none()
+            || frame.audio_codec_id() != Some(codec_common::audio::AudioCodecCommon::OPUS)
+        {
             return Ok(());
         }
         if self.srtp.is_none() {
-            return Ok(());
-        }
-
-        if let MediaFrame::Audio { frame_info, .. } = &frame
-            && frame_info.codec_id != codec_common::audio::AudioCodecCommon::OPUS
-        {
-            return Ok(());
-        }
-        if let MediaFrame::Video { frame_info, .. } = &frame
-            && let Some(ref v) = self.negotiated.video
-            && frame_info.codec_id != VideoCodecCommon::from(v.codec)
-        {
             return Ok(());
         }
 
@@ -897,7 +902,6 @@ impl WebRtcPeerEngine {
         let mut ts_ms = match &frame {
             MediaFrame::Video { frame_info, .. } => frame_info.timestamp.pts_ms(),
             MediaFrame::Audio { frame_info, .. } => frame_info.timestamp_nano / 1_000_000,
-            MediaFrame::VideoConfig { timestamp_nano, .. } => timestamp_nano / 1_000_000,
             _ => return Ok(()),
         };
         if is_video {
