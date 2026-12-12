@@ -1,10 +1,12 @@
 use std::{cell::Cell, rc::Rc};
 
 use analyzer_app::TimelineItemCategory;
-use gpui::{Bounds, Pixels, Point};
+use gpui::{Bounds, Pixels, Point, point, px, size};
 
 pub const TIMELINE_ITEM_GAP: f32 = 4.0;
 pub const TIMELINE_PAD_X: f32 = 4.0;
+pub const TIMELINE_ZOOM_MIN: f32 = 0.25;
+pub const TIMELINE_ZOOM_MAX: f32 = 2.5;
 
 #[inline]
 pub fn timeline_item_width(category: TimelineItemCategory) -> f32 {
@@ -30,69 +32,112 @@ pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemC
 /// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and horizontal
 /// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
-    pub probe_coord: (u32, u32),
-    pub probe_locked: bool,
-    pub canvas_zoom: f32,
-    pub viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub video: VideoViewport,
     pub show_histogram: bool,
+    pub show_audio_spectrum: bool,
     pub last_consumed_scroll_seq: u64,
     pub last_consumed_timeline_scroll_seq: u64,
+    /// Spans and total widths stay at 100% in the layout cache. Only scroll
+    /// offsets, pointer positions and painted coordinates are in screen pixels.
+    pub timeline_zoom: f32,
     pub timeline_scroll_x: f32,
     pub timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub timeline_hover_idx: Option<usize>,
+    /// Window coordinates survive a scroll or layout rebuild. A row index does not.
+    pub timeline_pointer: Option<Point<Pixels>>,
     pub timeline_drag_start_frame: Option<usize>,
 }
 
 impl Default for ViewportStore {
     fn default() -> Self {
         Self {
-            probe_coord: (96, 64),
-            probe_locked: false,
-            canvas_zoom: 1.0,
-            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            video: VideoViewport::default(),
             show_histogram: false,
+            show_audio_spectrum: false,
             last_consumed_scroll_seq: 0,
             last_consumed_timeline_scroll_seq: 0,
+            timeline_zoom: 1.0,
             timeline_scroll_x: 0.0,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
-            timeline_hover_idx: None,
+            timeline_pointer: None,
             timeline_drag_start_frame: None,
         }
     }
 }
 
 impl ViewportStore {
-    pub fn set_zoom(&mut self, zoom: f32) {
-        self.canvas_zoom = zoom.clamp(1.0, 8.0);
-    }
-
     pub fn adjust_zoom(&mut self, factor: f32) {
-        self.set_zoom(self.canvas_zoom * factor);
+        self.video.zoom_by(factor, None);
     }
 
-    #[inline]
-    pub fn max_timeline_scroll(&self, total_width: f32) -> f32 {
-        let vw: f32 = self.timeline_bounds.get().size.width.into();
-        (total_width - vw.max(0.0)).max(0.0)
+    fn max_timeline_scroll(&self, total_width: f32) -> f32 {
+        let vw = f32::from(self.timeline_bounds.get().size.width);
+        (total_width * self.timeline_zoom - vw).max(0.)
+    }
+
+    pub fn timeline_scroll(&self, total_width: f32) -> f32 {
+        self.timeline_scroll_x
+            .clamp(0., self.max_timeline_scroll(total_width))
     }
 
     pub fn scroll_timeline_by(&mut self, delta_px: f32, total_width: f32) {
-        let max_scroll = self.max_timeline_scroll(total_width);
-        self.timeline_scroll_x = (self.timeline_scroll_x + delta_px).clamp(0.0, max_scroll);
+        self.timeline_scroll_x = (self.timeline_scroll(total_width) + delta_px)
+            .clamp(0., self.max_timeline_scroll(total_width));
+    }
+
+    /// Keep a point in the lane fixed under the pointer, except at the content edges.
+    pub fn zoom_timeline_at(&mut self, zoom: f32, anchor_x: f32, total_width: f32) {
+        let width = f32::from(self.timeline_bounds.get().size.width);
+        if width <= 1. || total_width <= 0. || !zoom.is_finite() {
+            return;
+        }
+        let anchor_x = anchor_x.clamp(0., width);
+        let logical_x = (self.timeline_scroll(total_width) + anchor_x) / self.timeline_zoom;
+        self.timeline_zoom = zoom.clamp(TIMELINE_ZOOM_MIN, TIMELINE_ZOOM_MAX);
+        self.timeline_scroll_x = (logical_x * self.timeline_zoom - anchor_x)
+            .clamp(0., self.max_timeline_scroll(total_width));
+    }
+
+    /// Toolbar zoom follows a visible selection. After a manual pan, zoom the
+    /// part the user is exploring instead of jumping back to an offscreen item.
+    pub fn zoom_timeline(&mut self, zoom: f32, selection: Option<(f32, f32)>, total_width: f32) {
+        let width = f32::from(self.timeline_bounds.get().size.width);
+        let anchor_x = selection
+            .map(|(start, end)| {
+                (start + end) * 0.5 * self.timeline_zoom - self.timeline_scroll(total_width)
+            })
+            .filter(|x| (0.0..=width).contains(x))
+            .unwrap_or(width * 0.5);
+        self.zoom_timeline_at(zoom, anchor_x, total_width);
+    }
+
+    pub fn center_timeline_item(&mut self, (start, end): (f32, f32), total_width: f32) {
+        let width = f32::from(self.timeline_bounds.get().size.width);
+        if width > 1. {
+            self.timeline_scroll_x = ((start + end) * 0.5 * self.timeline_zoom - width * 0.5)
+                .clamp(0., self.max_timeline_scroll(total_width));
+        }
     }
 
     pub fn ensure_timeline_item_visible(&mut self, x0: f32, x1: f32, total_width: f32) {
-        let vw: f32 = self.timeline_bounds.get().size.width.into();
+        let vw = f32::from(self.timeline_bounds.get().size.width);
         if vw <= 1.0 {
             return;
         }
-        let max_scroll = self.max_timeline_scroll(total_width);
-        let pad = 24.0f32;
-        if x0 < self.timeline_scroll_x + pad {
-            self.timeline_scroll_x = (x0 - pad).clamp(0.0, max_scroll);
-        } else if x1 > self.timeline_scroll_x + vw - pad {
-            self.timeline_scroll_x = (x1 - vw + pad).clamp(0.0, max_scroll);
+        let (left, right) = (x0 * self.timeline_zoom, x1 * self.timeline_zoom);
+        let min_scroll = right + 24. - vw;
+        let max_scroll = left - 24.;
+        if min_scroll >= max_scroll {
+            self.center_timeline_item((x0, x1), total_width);
+        } else {
+            self.timeline_scroll_x = self
+                .timeline_scroll(total_width)
+                .clamp(min_scroll, max_scroll)
+                .clamp(0., self.max_timeline_scroll(total_width));
         }
+    }
+
+    pub fn hovered_timeline_item(&self, spans: &[(f32, f32)], total_width: f32) -> Option<usize> {
+        self.hit_test_timeline_items(spans, total_width, self.timeline_pointer?)
     }
 
     /// Hit-test a window pointer coordinate against fixed-width scrollable timeline items.
@@ -119,107 +164,411 @@ impl ViewportStore {
             return None;
         }
 
-        let scroll_x = self
-            .timeline_scroll_x
-            .clamp(0.0, (total_width - vw).max(0.0));
-        let content_x = (mx - ox) + scroll_x;
+        let content_x = (mx - ox + self.timeline_scroll(total_width)) / self.timeline_zoom;
 
         let index = spans.partition_point(|&(_, right)| right + 2. < content_x);
         spans
             .get(index)
             .and_then(|&(left, _)| (left - 2. <= content_x).then_some(index))
     }
+}
 
-    /// Map a window mouse position inside the video viewport onto exact decoded pixel `(x, y)`,
-    /// accounting for `ObjectFit::Contain` letterbox/pillarbox margins and `canvas_zoom`.
-    pub fn map_window_pos_to_pixel(
-        &self,
-        dims: (u32, u32),
-        pos: Point<Pixels>,
-    ) -> Option<(u32, u32)> {
-        let (frame_w, frame_h) = dims;
-        if frame_w == 0 || frame_h == 0 {
-            return None;
+/// Zoom is expressed in device pixels per source pixel. None continuously fits
+/// the image, including after docking or moving a window between displays.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct VideoViewport {
+    viewport: Bounds<Pixels>,
+    dims: (u32, u32),
+    device_scale: f32,
+    pub zoom: Option<f32>,
+    pan: Point<Pixels>,
+    pointer: Option<Point<Pixels>>,
+    pub locked: Option<(u32, u32)>,
+    drag: Option<VideoDrag>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VideoDrag {
+    start: Point<Pixels>,
+    pan: Point<Pixels>,
+    moved: bool,
+}
+
+impl VideoViewport {
+    pub fn layout(&mut self, viewport: Bounds<Pixels>, dims: (u32, u32), device_scale: f32) {
+        if (self.viewport, self.dims, self.device_scale) == (viewport, dims, device_scale) {
+            return;
         }
-        let bounds = self.viewport_bounds.get();
-        let vw: f32 = bounds.size.width.into();
-        let vh: f32 = bounds.size.height.into();
-        if vw <= 1.0 || vh <= 1.0 {
-            return None;
+        if self.dims != dims {
+            self.locked = None;
+            self.pan = Point::default();
         }
-
-        let origin_x: f32 = bounds.origin.x.into();
-        let origin_y: f32 = bounds.origin.y.into();
-        let mx: f32 = pos.x.into();
-        let my: f32 = pos.y.into();
-
-        if mx < origin_x || mx > origin_x + vw || my < origin_y || my > origin_y + vh {
-            return None;
-        }
-
-        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
-        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
-        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
-        let img_left = origin_x + (vw - disp_w) * 0.5;
-        let img_top = origin_y + (vh - disp_h) * 0.5;
-
-        let rel_x = ((mx - img_left) / disp_w).clamp(0.0, 0.999_99);
-        let rel_y = ((my - img_top) / disp_h).clamp(0.0, 0.999_99);
-        Some((
-            (rel_x * frame_w as f32).floor() as u32,
-            (rel_y * frame_h as f32).floor() as u32,
-        ))
+        self.viewport = viewport;
+        self.dims = dims;
+        self.device_scale = device_scale;
+        self.drag = None;
+        self.clamp_pan();
     }
 
-    /// Convert `probe_coord` back into normalized `(u, v)` `[0.0..1.0]` inside the viewport box.
-    pub fn probe_normalized_viewport_pos(&self, dims: (u32, u32)) -> Option<(f32, f32)> {
-        let (frame_w, frame_h) = dims;
-        let bounds = self.viewport_bounds.get();
-        let vw: f32 = bounds.size.width.into();
-        let vh: f32 = bounds.size.height.into();
-        if vw <= 1.0 || vh <= 1.0 || frame_w == 0 || frame_h == 0 {
+    fn fit_scale(&self) -> Option<f32> {
+        let (w, h) = self.dims;
+        if w == 0 || h == 0 || self.viewport.is_empty() || self.device_scale <= 0. {
             return None;
         }
-        let base_scale = (vw / frame_w as f32).min(vh / frame_h as f32);
-        let disp_w = frame_w as f32 * base_scale * self.canvas_zoom;
-        let disp_h = frame_h as f32 * base_scale * self.canvas_zoom;
-        let img_left = (vw - disp_w) * 0.5;
-        let img_top = (vh - disp_h) * 0.5;
+        Some(
+            (f32::from(self.viewport.size.width) / w as f32)
+                .min(f32::from(self.viewport.size.height) / h as f32),
+        )
+    }
 
-        let px_x = (self.probe_coord.0.min(frame_w - 1) as f32 + 0.5) / frame_w as f32;
-        let px_y = (self.probe_coord.1.min(frame_h - 1) as f32 + 0.5) / frame_h as f32;
-        let vx = (img_left + px_x * disp_w) / vw;
-        let vy = (img_top + px_y * disp_h) / vh;
-        if (0.0..=1.0).contains(&vx) && (0.0..=1.0).contains(&vy) {
-            Some((vx, vy))
-        } else {
-            None
+    /// The single transform used by image paint, hit testing and the probe ring.
+    pub fn geometry(&self) -> Option<VideoGeometry> {
+        let fit = self.fit_scale()?;
+        let scale = self.zoom.map_or(fit, |z| z / self.device_scale);
+        let (w, h) = self.dims;
+        let mut bounds = Bounds::centered_at(
+            self.viewport.center() + self.pan,
+            size(px(w as f32 * scale), px(h as f32 * scale)),
+        );
+        // Match the GPU's device-pixel alignment at native resolution.
+        if self.zoom == Some(1.) {
+            let snap =
+                |p: Pixels| px((f32::from(p) * self.device_scale).round() / self.device_scale);
+            bounds.origin = point(snap(bounds.origin.x), snap(bounds.origin.y));
         }
+        Some(VideoGeometry {
+            bounds,
+            scale,
+            dims: self.dims,
+        })
+    }
+
+    fn clamp_pan(&mut self) {
+        if let Some(image) = self.geometry() {
+            let limit = |excess: Pixels| (excess / 2.).max(px(0.));
+            let dx = limit(image.bounds.size.width - self.viewport.size.width);
+            let dy = limit(image.bounds.size.height - self.viewport.size.height);
+            self.pan = point(self.pan.x.clamp(-dx, dx), self.pan.y.clamp(-dy, dy));
+        }
+    }
+
+    pub fn fit(&mut self) {
+        self.zoom = None;
+        self.pan = Point::default();
+        self.drag = None;
+    }
+
+    pub fn actual_size(&mut self) {
+        self.zoom_to(1., None);
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, pointer: Option<Point<Pixels>>) {
+        let Some(fit) = self.fit_scale().map(|s| s * self.device_scale) else {
+            return;
+        };
+        if !factor.is_finite() || factor <= 0. {
+            return;
+        }
+        // Both Fit and 1:1 must be reachable, even for a tiny preview of a 4K stream.
+        let zoom = (self.zoom.unwrap_or(fit) * factor).clamp(fit.min(1.), fit.max(1.) * 8.);
+        if (zoom - fit).abs() < f32::EPSILON {
+            self.fit();
+        } else {
+            self.zoom_to(zoom, pointer);
+        }
+    }
+
+    fn zoom_to(&mut self, zoom: f32, pointer: Option<Point<Pixels>>) {
+        let Some(image) = self.geometry() else { return };
+        let center = self.viewport.center();
+        let anchor = pointer.filter(|p| image.bounds.contains(p));
+        let source = anchor
+            .or_else(|| self.locked.and_then(|p| image.pixel_center(p)))
+            .unwrap_or(center);
+        let ratio = zoom / self.device_scale / image.scale;
+        self.pan = anchor.unwrap_or(center) - center - (source - image.bounds.center()) * ratio;
+        self.zoom = Some(zoom);
+        self.drag = None;
+        self.clamp_pan();
+    }
+
+    fn pixel_at(&self, position: Point<Pixels>) -> Option<(u32, u32)> {
+        let image = self.geometry()?;
+        if !self.viewport.contains(&position) || !image.bounds.contains(&position) {
+            return None;
+        }
+        let local = position - image.bounds.origin;
+        let index = |p: Pixels, max: u32| ((f32::from(p) / image.scale) as u32).min(max - 1);
+        Some((index(local.x, self.dims.0), index(local.y, self.dims.1)))
+    }
+
+    pub fn probe(&self) -> Option<(u32, u32)> {
+        self.locked
+            .or_else(|| self.pointer.and_then(|p| self.pixel_at(p)))
+    }
+
+    pub fn can_pan(&self) -> bool {
+        self.zoom.is_some()
+            && self.geometry().is_some_and(|image| {
+                image.bounds.size.width > self.viewport.size.width
+                    || image.bounds.size.height > self.viewport.size.height
+            })
+    }
+
+    pub fn panning(&self) -> bool {
+        self.drag.is_some_and(|d| d.moved) && self.can_pan()
+    }
+
+    pub fn press(&mut self, pos: Point<Pixels>) {
+        self.drag = self.pixel_at(pos).map(|_| VideoDrag {
+            start: pos,
+            pan: self.pan,
+            moved: false,
+        });
+    }
+
+    /// A hover transition can arrive between mouse-down and mouse-up. Only
+    /// release (including outside the viewport) should finish that gesture.
+    pub fn hover(&mut self, pos: Option<Point<Pixels>>) {
+        self.pointer = pos;
+    }
+
+    pub fn drag_to(&mut self, pos: Point<Pixels>) {
+        self.pointer = Some(pos);
+        if let Some(drag) = &mut self.drag {
+            let delta = pos - drag.start;
+            drag.moved |= delta.x.abs().max(delta.y.abs()) >= px(3.);
+            if drag.moved {
+                self.pan = drag.pan + delta;
+                self.clamp_pan();
+            }
+        }
+    }
+
+    pub fn release(&mut self, pos: Option<Point<Pixels>>) {
+        if let Some(pos) = pos {
+            self.drag_to(pos);
+        } else {
+            self.pointer = None;
+        }
+        if let Some(drag) = self.drag.take()
+            && !drag.moved
+            && let Some(pixel) = pos.and_then(|p| self.pixel_at(p))
+        {
+            self.locked = self.locked.is_none().then_some(pixel);
+        }
+    }
+}
+
+pub(crate) struct VideoGeometry {
+    pub bounds: Bounds<Pixels>,
+    scale: f32,
+    dims: (u32, u32),
+}
+
+impl VideoGeometry {
+    pub fn pixel_center(&self, (x, y): (u32, u32)) -> Option<Point<Pixels>> {
+        if x >= self.dims.0 || y >= self.dims.1 {
+            return None;
+        }
+        let offset = |n| px((n as f32 + 0.5) * self.scale);
+        Some(self.bounds.origin + point(offset(x), offset(y)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Bounds, point, px, size};
-
     use super::*;
+
+    fn preview(dims: (u32, u32), dpr: f32) -> VideoViewport {
+        let mut view = VideoViewport::default();
+        view.layout(
+            Bounds::new(point(px(100.), px(50.)), size(px(640.), px(480.))),
+            dims,
+            dpr,
+        );
+        view
+    }
+
+    #[test]
+    fn probe_tracks_the_painted_pixel_across_resizes_and_zoom() {
+        let mut view = preview((320, 192), 1.);
+        let sample = (96, 64);
+        for (width, zoom) in [(860., 1.), (1100., 1.), (480., 2.)] {
+            let bounds = Bounds::new(point(px(50.), px(100.)), size(px(width), px(360.)));
+            view.layout(bounds, (320, 192), 1.);
+            view.zoom_by(zoom, None);
+            let image = view.geometry().unwrap();
+            let pos = image.pixel_center(sample).unwrap();
+            assert_eq!(view.pixel_at(pos), Some(sample));
+            assert!(image.pixel_center((320, 0)).is_none());
+            if zoom == 1. {
+                assert_eq!(view.pixel_at(point(px(51.), px(280.))), None);
+            }
+        }
+    }
 
     #[test]
     fn viewport_maps_window_pos_to_pixel_coordinates() {
-        let viewport = ViewportStore::default();
-        viewport.viewport_bounds.set(Bounds {
-            origin: point(px(100.0), px(50.0)),
-            size: size(px(640.0), px(480.0)),
-        });
-        let dims = (320, 180);
+        let mut view = preview((320, 180), 1.);
+        assert_eq!(view.probe(), None);
+        assert_eq!(view.pixel_at(point(px(420.), px(290.))), Some((160, 90)));
+        assert_eq!(view.pixel_at(point(px(10.), px(290.))), None);
+        view.press(point(px(420.), px(51.)));
+        view.release(Some(point(px(420.), px(51.))));
+        assert!(view.locked.is_none());
+        view.hover(Some(point(px(420.), px(290.))));
+        assert_eq!(view.probe(), Some((160, 90)));
+        view.hover(None);
+        assert_eq!(view.probe(), None);
+    }
+
+    #[test]
+    fn native_scale_is_one_device_pixel_and_survives_resize() {
+        let mut view = preview((320, 180), 2.);
+        view.actual_size();
+        let image = view.geometry().unwrap();
+        assert_eq!(image.bounds.size, size(px(160.), px(90.)));
         assert_eq!(
-            viewport.map_window_pos_to_pixel(dims, point(px(420.0), px(290.0))),
-            Some((160, 90))
+            view.pixel_at(image.pixel_center((319, 179)).unwrap()),
+            Some((319, 179))
         );
+        let bounds = Bounds::new(point(px(34.), px(42.)), size(px(81.), px(71.)));
+        view.layout(bounds, (320, 180), 1.);
         assert_eq!(
-            viewport.map_window_pos_to_pixel(dims, point(px(10.0), px(290.0))),
-            None
+            view.geometry().unwrap().bounds.size,
+            size(px(320.), px(180.))
         );
+        view.fit();
+        assert_eq!(
+            view.geometry().unwrap().bounds.size.width,
+            bounds.size.width
+        );
+    }
+
+    #[test]
+    fn deferred_hover_cannot_cancel_a_click_or_pan() {
+        let mut view = preview((640, 480), 1.);
+        let pos = view.viewport.center();
+        view.press(pos);
+        view.hover(Some(pos));
+        view.release(Some(pos));
+        assert_eq!(view.locked, Some((320, 240)));
+
+        view.zoom_by(2., None);
+        view.press(pos);
+        view.hover(None);
+        view.drag_to(pos + point(px(30.), px(10.)));
+        assert!(view.panning());
+        view.release(None);
+        assert_eq!(view.locked, Some((320, 240)));
+        assert!(!view.panning());
+    }
+
+    #[test]
+    fn pointer_zoom_and_bounded_pan_do_not_toggle_a_locked_probe() {
+        let mut view = preview((640, 480), 1.);
+        let anchor = point(px(540.5), px(240.5));
+        view.press(anchor);
+        view.release(Some(anchor));
+        let sample = (440, 190);
+        assert_eq!(view.locked, Some(sample));
+        view.zoom_by(2., Some(anchor));
+        assert_eq!(view.pixel_at(anchor), Some(sample));
+        let end = point(px(101.), px(51.));
+        view.press(anchor);
+        view.drag_to(end);
+        view.release(Some(end));
+        let image = view.geometry().unwrap();
+        assert_eq!(image.bounds.right(), view.viewport.right());
+        assert!(image.bounds.bottom() >= view.viewport.bottom());
+        assert_eq!(view.probe(), Some(sample));
+        assert_eq!(view.locked, Some(sample));
+        assert!(view.can_pan());
+        view.zoom_by(1., None);
+        assert_eq!(view.pixel_at(view.viewport.center()), Some(sample));
+        view.fit();
+        assert!(!view.can_pan());
+        assert_eq!(view.geometry().unwrap().bounds, view.viewport);
+        view.press(anchor);
+        view.release(None);
+        assert!(!view.panning());
+        assert_eq!(view.locked, Some(sample));
+        view.press(anchor);
+        view.release(Some(anchor));
+        assert!(view.locked.is_none());
+    }
+
+    #[test]
+    fn drag_and_resolution_changes_cannot_create_stale_locks() {
+        let mut view = preview((3840, 2160), 2.);
+        let pos = view.viewport.center();
+        view.actual_size();
+        view.press(pos);
+        view.drag_to(pos + point(px(20.), px(12.)));
+        assert!(view.panning());
+        view.release(Some(pos));
+        assert_eq!(view.locked, None);
+        view.press(pos);
+        view.release(Some(pos));
+        assert!(view.locked.is_some());
+        view.layout(view.viewport, (1920, 1080), 2.);
+        assert_eq!(view.locked, None);
+        assert_eq!(view.pixel_at(pos), Some((960, 540)));
+    }
+
+    #[test]
+    fn timeline_zoom_keeps_pointer_and_selection_anchors_until_an_edge() {
+        let mut vp = ViewportStore::default();
+        vp.timeline_bounds.set(Bounds::new(
+            point(px(40.), px(20.)),
+            size(px(400.), px(80.)),
+        ));
+        let mut spans = Vec::new();
+        let mut total = 0.;
+        for _ in 0..40 {
+            total = append_timeline_item(&mut spans, TimelineItemCategory::Video);
+        }
+        vp.scroll_timeline_by(1150., total);
+        vp.timeline_pointer = Some(point(px(285.), px(45.)));
+        let pointer_x = 245.;
+        let under_pointer = vp.hovered_timeline_item(&spans, total);
+        assert_eq!(under_pointer, Some(11));
+        for zoom in [2.5, 0.5, 0.25, 1.] {
+            vp.zoom_timeline_at(zoom, pointer_x, total);
+            assert_eq!(vp.hovered_timeline_item(&spans, total), under_pointer);
+            assert_eq!((vp.timeline_scroll(total) + pointer_x) / zoom, 1395.);
+        }
+
+        // A visible selection stays at its previous x, including on reset.
+        vp.zoom_timeline(2., Some(spans[10]), total);
+        assert_eq!(1262. * vp.timeline_zoom - vp.timeline_scroll(total), 112.);
+        vp.zoom_timeline(1., Some(spans[10]), total);
+        assert_eq!(vp.timeline_scroll(total), 1150.);
+        // An offscreen selection leaves the viewport center fixed.
+        vp.zoom_timeline(1.5, Some(spans[39]), total);
+        assert_eq!((vp.timeline_scroll(total) + 200.) / vp.timeline_zoom, 1350.);
+        vp.center_timeline_item(spans[39], total);
+        assert_eq!(vp.timeline_scroll(total), total * 1.5 - 400.);
+        vp.center_timeline_item(spans[0], total);
+        assert_eq!(vp.timeline_scroll(total), 0.);
+    }
+
+    #[test]
+    fn timeline_reveal_clamps_zoom_and_centers_oversized_cards() {
+        let mut vp = ViewportStore::default();
+        vp.timeline_bounds
+            .set(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(64.))));
+        vp.zoom_timeline_at(20., 0., 1200.);
+        assert_eq!(vp.timeline_zoom, TIMELINE_ZOOM_MAX);
+        vp.ensure_timeline_item_visible(300., 416., 1200.);
+        assert_eq!(vp.timeline_scroll(1200.), 358. * TIMELINE_ZOOM_MAX - 100.);
+        vp.zoom_timeline_at(0., 100., 1200.);
+        assert_eq!(vp.timeline_zoom, TIMELINE_ZOOM_MIN);
+        vp.ensure_timeline_item_visible(1080., 1196., 1200.);
+        assert_eq!(vp.timeline_scroll(1200.), 100.);
+        vp.ensure_timeline_item_visible(4., 120., 1200.);
+        assert_eq!(vp.timeline_scroll(1200.), 0.);
     }
 
     #[test]
@@ -254,12 +603,20 @@ mod tests {
             Some(1)
         );
 
+        vp.timeline_pointer = Some(point(px(115.), px(40.)));
+        assert_eq!(vp.hovered_timeline_item(&spans, total_w), Some(1));
+
         // Scroll right by 180px (clamped to total_w - 200 = 188) -> rel_x = 95 maps to content_x = 275 -> Video #3 (268..384)
         vp.scroll_timeline_by(180.0, total_w);
         assert!((vp.timeline_scroll_x - 180.0).abs() < 1e-4);
-        assert_eq!(
-            vp.hit_test_timeline_items(&spans, total_w, point(px(115.0), px(40.0))),
-            Some(3)
-        );
+        assert_eq!(vp.hovered_timeline_item(&spans, total_w), Some(3));
+
+        // The same pointer after a filter or session change must follow the new geometry.
+        let mut filtered = Vec::new();
+        let filtered_w = append_timeline_item(&mut filtered, TimelineItemCategory::Video);
+        assert_eq!(vp.hovered_timeline_item(&filtered, filtered_w), Some(0));
+        assert_eq!(vp.hovered_timeline_item(&[], 0.), None);
+        vp.timeline_pointer = None;
+        assert_eq!(vp.hovered_timeline_item(&spans, total_w), None);
     }
 }

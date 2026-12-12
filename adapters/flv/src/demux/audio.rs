@@ -25,6 +25,11 @@ impl FlvDemuxState {
     ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
         let (track_id, info, payload) = match header {
             AudioTagHeader::Legacy(legacy) => {
+                // FFmpeg can emit AF 00 before the ADTS filter supplies the ASC.
+                // Keep the raw tag on the tap without replacing the current config.
+                if legacy.is_aac() && legacy.is_aac_sequence_header() && body.is_empty() {
+                    return Ok(SmallVec::new());
+                }
                 (0, AudioTagHeaderWithoutMultiTrack::from(&legacy), body)
             }
             AudioTagHeader::Enhanced(ex) => {

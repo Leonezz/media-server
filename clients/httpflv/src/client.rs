@@ -146,7 +146,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     match maybe_ctrl {
                         Some(ClientControl::Stop) => {
-                            tracing::debug!(target: "httpflv_client", url = %final_url, "stopping HTTP-FLV pull on ClientControl::Stop");
+                            tracing::debug!(target: "httpflv_client", "stopping HTTP-FLV pull on ClientControl::Stop");
                             break;
                         }
                         Some(other) => {

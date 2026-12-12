@@ -2,7 +2,9 @@ pub mod accumulator;
 pub mod capture;
 pub mod errors;
 
-pub use capture::{CaptureLimits, LiveCaptureHandle, LiveProtocol, LiveStatus, redact_url};
+pub use capture::{
+    CaptureLimits, CaptureOptions, LiveCaptureHandle, LiveProtocol, LiveStatus, redact_url,
+};
 pub use errors::{LiveCaptureError, LiveCaptureResult};
 
 #[cfg(test)]
@@ -13,12 +15,16 @@ mod tests {
     };
 
     use analyzer_core::{
-        AnalysisSession, ExportCapability, ExportRange, FrameId, InputFormat, PacketId,
-        SessionOrigin, demo, export_doctor_json, export_doctor_markdown, export_sample_bytes,
+        AnalysisSession, ByteBacking, EntityAnchor, ExportCapability, ExportRange, FrameId,
+        HttpPartKind, InputFormat, PacketId, PayloadKind, SessionOrigin, demo, export_doctor_json,
+        export_doctor_markdown, export_sample_bytes, inspect_lineage_node,
     };
     use client_utils::{
         sink::SequencedMediaFrame,
-        tap::{TapDir, TapEvent, TapQosEvent, TapSignalingEvent, TapTransportKind, TapUnitId},
+        tap::{
+            HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
+            TapTransportKind, TapUnitId,
+        },
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_util::bytes::Bytes;
@@ -41,6 +47,14 @@ mod tests {
     }
 
     fn serve_flv(flv_bytes: Bytes) -> String {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            flv_bytes.len()
+        );
+        serve_http([header.as_bytes(), &flv_bytes].concat().into())
+    }
+
+    fn serve_http(response: Bytes) -> String {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = std_listener.local_addr().unwrap().port();
         std_listener.set_nonblocking(true).unwrap();
@@ -56,12 +70,7 @@ mod tests {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut req_buf = [0u8; 512];
                     let _ = sock.read(&mut req_buf).await;
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        flv_bytes.len()
-                    );
-                    let _ = sock.write_all(header.as_bytes()).await;
-                    let _ = sock.write_all(&flv_bytes).await;
+                    let _ = sock.write_all(&response).await;
                     let _ = sock.shutdown().await;
                 }
             });
@@ -83,7 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn live_httpflv_export_round_trips_and_redacts_credentials() {
+    fn live_httpflv_keeps_headers_and_body_separate_from_reports_and_export() {
         let bytes = sample_flv();
         let handle = LiveCaptureHandle::start(serve_flv(bytes.clone())).unwrap();
         wait_for_eof(&handle);
@@ -103,10 +112,26 @@ mod tests {
         );
         assert_eq!(session.source.as_slice(), bytes.as_ref());
         assert_eq!(session.name, handle.display_name());
+        assert!(session.signaling.is_empty());
+        let mut http = session.transport.iter().filter_map(|sig| sig.http.as_ref());
+        let request = http.next().unwrap();
+        assert_eq!(request.kind, HttpPartKind::Request);
+        assert!(
+            request
+                .bytes
+                .starts_with(b"GET /secret-stream.flv?key=signed-secret HTTP/1.1\r\n")
+        );
+        assert_eq!(http.next().unwrap().kind, HttpPartKind::Response);
+        let mut body = Vec::new();
+        for record in http {
+            assert_eq!(record.kind, HttpPartKind::Body);
+            body.extend_from_slice(&record.bytes);
+        }
+        assert_eq!(body, bytes.as_ref());
         for public in [
             export_doctor_json(&session).unwrap(),
             export_doctor_markdown(&session),
-            format!("{:?}", session.signaling),
+            format!("{:?}", session.transport),
         ] {
             assert!(!public.contains("secret-stream"));
             assert!(!public.contains("signed-secret"));
@@ -132,19 +157,19 @@ mod tests {
         }
         assert!(
             session.summary.frame_count >= 5,
-            "expected live capture frames >= 5, got {} (status={:?}, packets={}, signaling={})",
+            "expected live capture frames >= 5, got {} (status={:?}, packets={}, transport={})",
             session.summary.frame_count,
             status,
             session.packets.len(),
-            session.signaling.len(),
+            session.transport.len(),
         );
         assert!(
             !session.packets.is_empty(),
             "expected WireTap FLV tag packets captured"
         );
         assert!(
-            !session.signaling.is_empty(),
-            "expected HTTP/TCP signaling events captured"
+            !session.transport.is_empty(),
+            "expected HTTP/TCP transport events captured"
         );
         assert!(
             matches!(status, LiveStatus::Stopped { .. }),
@@ -257,6 +282,544 @@ mod tests {
     }
 
     #[test]
+    fn http_heads_keep_exact_bytes_only_in_the_local_inspector() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("stream", InputFormat::Flv);
+        let now = Instant::now();
+        let heads = [
+            (
+                TapDir::Tx,
+                None,
+                HttpPartKind::Request,
+                "GET /stream?sig=secret HTTP/1.1\r\nCookie: secret\r\nAuthorization: Bearer secret\r\n\r\n",
+            ),
+            (
+                TapDir::Rx,
+                Some(200),
+                HttpPartKind::Response,
+                "HTTP/1.1 200 secret\r\nSet-Cookie: secret\r\nX-Custom:   secret  \r\nContent-Type: video/x-flv; boundary=secret\r\nContent-Length: 17\r\n\r\n",
+            ),
+        ];
+        for (direction, status_code, _, head) in heads {
+            acc.push_tap_event(
+                now,
+                TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                    direction,
+                    status_code,
+                    raw_head: Bytes::from_static(head.as_bytes()),
+                }),
+            );
+        }
+        let session = acc.snapshot();
+        assert_eq!(session.source.len(), 13);
+        assert!(session.transport[0].summary.contains("GET"));
+        assert!(session.transport[1].summary.contains("200"));
+        assert!(!format!("{:?}", session.transport).contains("secret"));
+        for (event, (_, _, kind, expected)) in session.transport.iter().zip(heads) {
+            assert!(event.http.as_ref().unwrap().media_range.is_none());
+            assert!(event.no_bytes_reason().is_none());
+            assert!(event.byte_range.is_empty());
+            assert!(session.transport_packets(event.id).next().is_none());
+            let stack = session.resolve_lineage(EntityAnchor::Transport(event.id));
+            let node = stack.active_node().unwrap();
+            assert_eq!(node.byte_range, 0..expected.len());
+            assert!(!format!("{:?}", node.backing).contains("secret"));
+            let view = inspect_lineage_node(&session, node).unwrap();
+            assert!(
+                matches!(view.backing, ByteBacking::Http { kind: actual, .. } if actual == kind)
+            );
+            assert_eq!(view.payload_kind, PayloadKind::TextUtf8);
+            assert_eq!(view.raw_bytes.as_ref(), expected.as_bytes());
+            assert_eq!(
+                view.tree.root().unwrap().span.byte_range(),
+                0..expected.len()
+            );
+        }
+    }
+
+    fn chunked_response(flv: &[u8]) -> Vec<u8> {
+        let header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: video/x-flv\r\nSet-Cookie: secret\r\n\r\n";
+        let mut wire = header.to_vec();
+        // Split four bytes into the first tag, after the 13-byte FLV preamble.
+        wire.extend_from_slice(b"11;part=first\r\n");
+        wire.extend_from_slice(&flv[..17]);
+        wire.extend_from_slice(format!("\r\n{:X}\r\n", flv.len() - 17).as_bytes());
+        wire.extend_from_slice(&flv[17..]);
+        wire.extend_from_slice(b"\r\n0;done=true\r\nX-Trailer: secret\r\n\r\n");
+        wire
+    }
+
+    #[test]
+    fn strip_transport_spends_the_budget_only_on_complete_flv_tags() {
+        let flv = sample_flv();
+        let parsed = AnalysisSession::from_bytes("sample.flv", flv.clone(), None).unwrap();
+        let exact = CaptureLimits {
+            max_bytes: flv.len(),
+            max_records: parsed.packets.len(),
+        };
+        for chunked in [false, true] {
+            let serve = || {
+                if chunked {
+                    serve_http(chunked_response(&flv).into())
+                } else {
+                    serve_flv(flv.clone())
+                }
+            };
+            let full = LiveCaptureHandle::start(serve()).unwrap();
+            wait_for_eof(&full);
+            assert!(matches!(full.status(), LiveStatus::Stopped { .. }));
+            let full = full.snapshot();
+            assert!(!full.transport.is_empty());
+
+            let stripped = LiveCaptureHandle::start_with_options(
+                serve(),
+                CaptureOptions {
+                    limits: exact,
+                    strip_transport: true,
+                },
+            )
+            .unwrap();
+            wait_for_eof(&stripped);
+            assert!(
+                matches!(stripped.status(), LiveStatus::Stopped { bytes, packets, .. }
+                if bytes == flv.len() && packets == parsed.packets.len())
+            );
+            let stripped = stripped.snapshot();
+            assert!(stripped.transport.is_empty());
+            assert!(stripped.signaling.is_empty());
+            assert_eq!(stripped.source.as_slice(), flv.as_ref());
+            assert_eq!(stripped.source.as_slice(), full.source.as_slice());
+            assert_eq!(stripped.frames, full.frames);
+            assert_eq!(stripped.sub_units, full.sub_units);
+            assert_eq!(stripped.packets.len(), full.packets.len());
+            for (packet, original) in stripped.packets.iter().zip(full.packets.iter()) {
+                let mut expected = original.clone();
+                // Two separate connections have independent capture clocks.
+                expected.arrival_us = packet.arrival_us;
+                assert_eq!(packet, &expected);
+            }
+
+            let bounded = LiveCaptureHandle::start_with_limits(serve(), exact).unwrap();
+            wait_for_eof(&bounded);
+            assert!(
+                matches!(bounded.status(), LiveStatus::Failed(e) if e.contains("Capture limit"))
+            );
+            assert!(bounded.snapshot().source.len() < flv.len());
+
+            let short = LiveCaptureHandle::start_with_options(
+                serve(),
+                CaptureOptions {
+                    limits: CaptureLimits {
+                        max_bytes: flv.len() - 1,
+                        ..exact
+                    },
+                    strip_transport: true,
+                },
+            )
+            .unwrap();
+            wait_for_eof(&short);
+            assert!(matches!(short.status(), LiveStatus::Failed(e) if e.contains("Capture limit")));
+            let prefix = short.snapshot();
+            assert_eq!(prefix.packets.len() + 1, parsed.packets.len());
+            assert_eq!(
+                prefix.source.len(),
+                prefix.packets.last().unwrap().byte_range.end + 4
+            );
+            assert_eq!(prefix.source.as_slice(), &flv[..prefix.source.len()]);
+        }
+    }
+
+    #[test]
+    fn http_flv_keeps_empty_aac_tag_and_uses_the_following_config() {
+        // FFmpeg remuxing ADTS can send a placeholder before the real ASC.
+        let mut flv = sample_flv().to_vec();
+        let empty_tag = [8, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0xaf, 0, 0, 0, 0, 13];
+        flv.splice(13..13, empty_tag);
+        let handle = LiveCaptureHandle::start(serve_http(chunked_response(&flv).into())).unwrap();
+        wait_for_eof(&handle);
+        handle.stop_and_wait(Duration::from_secs(1)).unwrap();
+        let live = handle.snapshot();
+        assert_eq!(live.source.as_slice(), flv);
+        let placeholder = &live.frames[0];
+        assert_eq!(placeholder.kind, analyzer_core::FrameKind::Config);
+        assert_eq!(placeholder.payload_range, 26..26);
+        let track = placeholder.track_id;
+        let configs = live.track_configs(track);
+        assert_eq!(configs.len(), 1);
+        let asc = live.frame(configs[0]).unwrap();
+        assert_eq!(&flv[asc.payload_range.clone()], &[0x11, 0x90]);
+        assert_eq!(live.track(track).unwrap().sample_rate, Some(48_000));
+        assert!(live.frames.iter().any(|f| {
+            f.track_id == track && f.kind == analyzer_core::FrameKind::Audio && f.id > asc.id
+        }));
+    }
+
+    #[test]
+    fn chunked_http_is_lossless_in_wire_order_even_across_flv_tag_boundaries() {
+        let flv = sample_flv();
+        let wire = chunked_response(&flv);
+        let handle = LiveCaptureHandle::start(serve_http(wire.clone().into())).unwrap();
+        wait_for_eof(&handle);
+        handle.stop_and_wait(Duration::from_secs(1)).unwrap();
+        let session = handle.snapshot();
+        assert_eq!(session.source.as_slice(), flv.as_ref());
+        let mut captured = Vec::new();
+        let mut chunks = Vec::new();
+        for event in &session.transport {
+            let Some(http) = &event.http else {
+                continue;
+            };
+            if http.kind != HttpPartKind::Request {
+                captured.extend_from_slice(&http.bytes);
+            }
+            if http.kind == HttpPartKind::Chunk {
+                chunks.push((event.id, http));
+            }
+        }
+        assert_eq!(captured, wire);
+        assert_eq!(chunks.len(), 3);
+        let (first, http) = chunks[0];
+        assert_eq!(&http.bytes[http.data_range.clone()], &flv[..17]);
+        assert_eq!(http.media_range, Some(13..17));
+        assert_eq!(session.transport_packet_range(first), 0..1);
+        let packet = session.transport_packets(first).next().unwrap();
+        let first_part = http.packet_overlap(packet).unwrap();
+        assert_eq!(http.media_offset(first_part.start), Some(13));
+        assert_eq!(http.media_offset(first_part.end), None);
+        let (second, http2) = chunks[1];
+        assert_eq!(
+            session.transport_packet_range(second),
+            0..session.packets.len()
+        );
+        let second_part = http2.packet_overlap(packet).unwrap();
+        assert_eq!(http2.media_offset(second_part.start), Some(17));
+        assert_eq!(
+            [&http.bytes[first_part], &http2.bytes[second_part]].concat(),
+            &flv[packet.byte_range.clone()]
+        );
+        assert_eq!(
+            chunks[2].1.bytes.as_ref(),
+            b"0;done=true\r\nX-Trailer: secret\r\n\r\n"
+        );
+        assert!(chunks[2].1.data_range.is_empty());
+        assert!(chunks[2].1.media_range.is_none());
+        assert!(!format!("{:?}", session.transport).contains("secret"));
+    }
+
+    #[test]
+    fn chunk_fragments_are_published_once_after_the_delimiter() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("stream", InputFormat::Flv);
+        let now = Instant::now();
+        acc.push_http_body(
+            now,
+            HttpBodyKind::ChunkSize { size: 5 },
+            Bytes::from_static(b"5\r\n"),
+        );
+        acc.push_http_body(now, HttpBodyKind::ChunkData, Bytes::from_static(b"ab"));
+        let prefix = acc.snapshot();
+        acc.push_http_body(now, HttpBodyKind::ChunkData, Bytes::from_static(b"cde"));
+        assert!(acc.snapshot().transport.is_empty());
+        acc.push_http_body(
+            now,
+            HttpBodyKind::ChunkDelimiter,
+            Bytes::from_static(b"\r\n"),
+        );
+        let complete = acc.snapshot();
+        acc.push_http_body(
+            now,
+            HttpBodyKind::ChunkSize { size: 0 },
+            Bytes::from_static(b"0\r\n"),
+        );
+        acc.push_http_body(now, HttpBodyKind::Trailers, Bytes::from_static(b"\r\n"));
+        let session = acc.snapshot();
+        assert!(prefix.transport.is_empty());
+        assert_eq!(complete.transport.len(), 1);
+        assert_eq!(session.transport.len(), 2);
+        assert_eq!(session.transport[0], complete.transport[0]);
+        assert_eq!(session.transport[0].summary, "Chunk #1 · 5 B");
+        assert_eq!(session.transport[1].summary, "Last chunk #2 · 0 B");
+        let event = &session.transport[0];
+        let lineage = session.resolve_lineage(EntityAnchor::Transport(event.id));
+        let view = inspect_lineage_node(&session, lineage.active_node().unwrap()).unwrap();
+        assert_eq!(view.payload_kind, PayloadKind::Binary);
+        assert_eq!(view.raw_bytes.as_ref(), b"5\r\nabcde\r\n");
+        assert_eq!(
+            view.tree
+                .find_by_path("chunk_data")
+                .unwrap()
+                .span
+                .byte_range(),
+            3..8
+        );
+        assert_eq!(
+            view.tree
+                .find_by_path("chunk_delimiter")
+                .unwrap()
+                .span
+                .byte_range(),
+            8..10
+        );
+    }
+
+    #[test]
+    fn extended_preamble_split_across_chunks_maps_only_the_final_response() {
+        let flv = sample_flv();
+        let mut acc = accumulator::LiveSessionAccumulator::new("stream", InputFormat::Flv);
+        let now = Instant::now();
+        let response = |status| {
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: TapDir::Rx,
+                status_code: Some(status),
+                raw_head: Bytes::from(format!("HTTP/1.1 {status} Response\r\n\r\n")),
+            })
+        };
+        acc.push_tap_event(now, response(302));
+        acc.push_http_body(now, HttpBodyKind::Body, flv.clone());
+        acc.push_tap_event(now, response(200));
+        let mut wire = flv[..5].to_vec();
+        wire.extend_from_slice(&14u32.to_be_bytes());
+        wire.extend_from_slice(b"extra");
+        wire.extend_from_slice(&flv[9..]);
+        for slice in [&wire[..7], &wire[7..20], &wire[20..]] {
+            acc.push_http_body(
+                now,
+                HttpBodyKind::ChunkSize { size: slice.len() },
+                Bytes::from(format!("{:x}\r\n", slice.len())),
+            );
+            acc.push_http_body(now, HttpBodyKind::ChunkData, Bytes::copy_from_slice(slice));
+            acc.push_http_body(
+                now,
+                HttpBodyKind::ChunkDelimiter,
+                Bytes::from_static(b"\r\n"),
+            );
+        }
+        let before = acc.snapshot();
+        let crossing = &before.transport[4];
+        let http = crossing.http.as_ref().unwrap();
+        assert!(
+            before.transport[1]
+                .http
+                .as_ref()
+                .unwrap()
+                .media_range
+                .is_none()
+        );
+        assert!(
+            before.transport[3]
+                .http
+                .as_ref()
+                .unwrap()
+                .media_range
+                .is_none()
+        );
+        assert_eq!(http.media_range, Some(13..15));
+        assert_eq!(http.media_offset(http.data_range.end - 3), None);
+        assert_eq!(http.media_offset(http.data_range.end - 2), Some(13));
+        assert_eq!(
+            before.transport[5].http.as_ref().unwrap().media_range,
+            Some(15..flv.len())
+        );
+        assert!(before.transport_packets(crossing.id).next().is_none());
+        let parsed = AnalysisSession::from_bytes("demo.flv", flv.clone(), None).unwrap();
+        let tag = flv.slice(parsed.packets[0].byte_range.clone());
+        acc.push_tap_event(
+            now,
+            TapEvent::TransportUnit {
+                id: TapUnitId(0),
+                direction: TapDir::Rx,
+                kind: TapTransportKind::FlvTag {
+                    tag_type: tag[0],
+                    timestamp_ms: 0,
+                    stream_id: 0,
+                },
+                payload: tag,
+            },
+        );
+        let after = acc.snapshot();
+        assert!(before.transport_packets(crossing.id).next().is_none());
+        assert_eq!(
+            after.transport_packets(crossing.id).next().unwrap().id,
+            PacketId(0)
+        );
+        assert_eq!(
+            after
+                .transport_packets(before.transport[5].id)
+                .next()
+                .unwrap()
+                .id,
+            PacketId(0)
+        );
+        assert!(
+            after
+                .transport_packets(before.transport[1].id)
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_http_response_heads_keep_only_received_headers_in_full_capture() {
+        const INTERIM: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"HTTP/1.1 200 OK\r\nSet-Cookie: secret\r", b""),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: secret\r\n\r\n",
+                b"BODY",
+            ),
+            (b"HTTP/1.1 200 OK\nX: secret\n\n", b"BODY"),
+            (b"HTTP/1.1 200 OK\r\nsecret\r\n\r\n", b"BODY"),
+            (b"", b""),
+        ];
+        for &(failed, extra) in cases {
+            let response = Bytes::from([INTERIM, failed, extra].concat());
+            for strip_transport in [false, true] {
+                let handle = LiveCaptureHandle::start_with_options(
+                    serve_http(response.clone()),
+                    CaptureOptions {
+                        strip_transport,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                wait_for_eof(&handle);
+                assert!(matches!(handle.status(), LiveStatus::Failed(e) if !e.contains("secret")));
+                let session = handle.snapshot();
+                assert!(session.packets.is_empty());
+                if strip_transport {
+                    assert!(session.transport.is_empty());
+                    continue;
+                }
+                let mut records = session
+                    .transport
+                    .iter()
+                    .filter_map(|event| event.http.as_ref());
+                assert_eq!(records.next().unwrap().kind, HttpPartKind::Request);
+                assert_eq!(records.next().unwrap().bytes.as_ref(), INTERIM);
+                if !failed.is_empty() {
+                    let record = records.next().unwrap();
+                    assert_eq!(record.kind, HttpPartKind::Response);
+                    assert_eq!(record.bytes.as_ref(), failed);
+                    assert!(record.media_range.is_none());
+                }
+                assert!(records.next().is_none());
+                assert!(!format!("{:?}", session.transport).contains("secret"));
+                assert!(!export_doctor_json(&session).unwrap().contains("secret"));
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_chunk_retains_only_observed_bytes_and_reports_truncation() {
+        for partial in ["4;ext", "4\r\nFL", "4\r\nFLV\x01\r", "0\r\nX-Key: value\r"] {
+            let response =
+                format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{partial}");
+            let handle = LiveCaptureHandle::start(serve_http(response.into())).unwrap();
+            wait_for_eof(&handle);
+            assert!(matches!(handle.status(), LiveStatus::Failed(_)));
+            let session = handle.snapshot();
+            let event = session.transport.last().unwrap();
+            let http = event.http.as_ref().unwrap();
+            assert_eq!(http.kind, HttpPartKind::Chunk);
+            assert_eq!(http.bytes.as_ref(), partial.as_bytes());
+            assert!(event.summary.contains("truncated") || event.summary.contains("incomplete"));
+            let lineage = session.resolve_lineage(EntityAnchor::Transport(event.id));
+            let view = inspect_lineage_node(&session, lineage.active_node().unwrap()).unwrap();
+            assert!(view.error_message.is_some());
+            assert!(handle.snapshot_if_changed(session.revision).is_none());
+        }
+
+        let mut acc = accumulator::LiveSessionAccumulator::new("stream", InputFormat::Flv);
+        let now = Instant::now();
+        let size_line = format!("{:X}\r\n", usize::MAX);
+        acc.push_http_body(
+            now,
+            HttpBodyKind::ChunkSize { size: usize::MAX },
+            Bytes::from(size_line.clone()),
+        );
+        acc.push_http_body(now, HttpBodyKind::ChunkData, Bytes::from_static(b"ab"));
+        assert!(acc.snapshot().transport.is_empty());
+        assert!(acc.finish_http());
+        assert!(!acc.finish_http());
+        let session = acc.snapshot();
+        let record = session.transport[0].http.as_ref().unwrap();
+        assert_eq!(record.data_range, size_line.len()..size_line.len() + 2);
+        assert_eq!(&record.bytes[record.data_range.clone()], b"ab");
+    }
+
+    #[test]
+    fn connection_state_is_transport_but_rtmp_and_stun_messages_are_signaling() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("stream", InputFormat::Unknown);
+        let now = Instant::now();
+        acc.push_tap_event(
+            now,
+            TapEvent::Handshake(TapHandshakeEvent::TcpConnected {
+                local_addr: "127.0.0.1:1234".parse().unwrap(),
+                peer_addr: "127.0.0.1:1935".parse().unwrap(),
+                duration: Duration::from_millis(1),
+            }),
+        );
+        let raw = Bytes::from_static(b"\x03");
+        acc.push_tap_event(
+            now,
+            TapEvent::Handshake(TapHandshakeEvent::RtmpHandshake {
+                step: "S0",
+                direction: TapDir::Rx,
+                raw: raw.clone(),
+            }),
+        );
+        acc.push_tap_event(
+            now,
+            TapEvent::Handshake(TapHandshakeEvent::TlsEstablished {
+                protocol_version: "1.3",
+                cipher_suite: "TLS_AES_128_GCM_SHA256",
+                alpn: None,
+                peer_certs_der: Vec::new(),
+            }),
+        );
+        let stun = Bytes::from_static(b"\x00\x01\x00\x00\x21\x12\xa4\x42abcdefghijkl");
+        acc.push_tap_event(
+            now,
+            TapEvent::Handshake(TapHandshakeEvent::StunTransaction {
+                tx_id: *b"abcdefghijkl",
+                direction: TapDir::Tx,
+                peer_addr: "127.0.0.1:3478".parse().unwrap(),
+                is_retransmit: false,
+                rtt: None,
+                raw: stun.clone(),
+            }),
+        );
+        let session = acc.snapshot();
+        assert_eq!(session.transport.len(), 2);
+        assert_eq!(session.signaling.len(), 2);
+        for (event, protocol) in session.transport.iter().zip(["TCP", "TLS"]) {
+            assert_eq!(event.protocol, protocol);
+            assert!(
+                event
+                    .no_bytes_reason()
+                    .unwrap()
+                    .contains("Connection metadata")
+            );
+            assert!(
+                session
+                    .resolve_lineage(EntityAnchor::Transport(event.id))
+                    .active_node()
+                    .is_none()
+            );
+        }
+        for (event, (protocol, bytes)) in session
+            .signaling
+            .iter()
+            .zip([("RTMP", raw), ("STUN", stun)])
+        {
+            assert_eq!(event.protocol, protocol);
+            assert!(event.no_bytes_reason().is_none());
+            let stack = session.resolve_lineage(EntityAnchor::Signaling(event.id));
+            let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            assert!(matches!(view.backing, ByteBacking::StreamSlice { .. }));
+            assert_eq!(view.raw_bytes, bytes);
+        }
+    }
+
+    #[test]
     fn control_requests_do_not_retain_stream_keys_or_authorization() {
         let mut acc = accumulator::LiveSessionAccumulator::new(
             "rtsp://viewer:secret@example.com/signed-secret",
@@ -295,6 +858,11 @@ mod tests {
         );
         let session = acc.snapshot();
         assert_eq!(session.signaling[0].summary, "DESCRIBE (CSeq=28)");
+        assert_eq!(
+            session.signaling[0].redacted_transcript(),
+            Some("DESCRIBE [redacted] RTSP/1.0\nCSeq: 28")
+        );
+        assert!(session.signaling[1].no_bytes_reason().is_some());
         assert!(!format!("{:?}", session.signaling).contains("secret"));
         assert_eq!(session.source.as_slice(), &[0xc6]);
         assert_eq!(session.name, "rtsp://example.com");

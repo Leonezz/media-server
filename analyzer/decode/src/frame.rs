@@ -182,19 +182,77 @@ pub fn yuv_bt709_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
 pub struct DecodedAudioChunk {
     pub sample_rate: u32,
     pub channels: u16,
+    /// Interleaved PCM, with 1.0 representing full scale.
     pub samples: Vec<f32>,
 }
 
+/// Measurements for a single access unit. The UI never needs to scan the PCM.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioAnalysis {
+    pub sample_rate: u32,
+    pub samples_per_channel: usize,
+    pub channels: Vec<ChannelAnalysis>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelAnalysis {
+    /// Absolute sample peak and RMS, both linear relative to full scale.
+    pub peak: f32,
+    pub rms: f32,
+    /// Signed min/max pairs over consecutive sample intervals.
+    pub waveform: Vec<(f32, f32)>,
+    pub spectrum: crate::Spectrum,
+}
+
 impl DecodedAudioChunk {
+    pub fn analysis(&self) -> AudioAnalysis {
+        let stride = usize::from(self.channels);
+        let frames = self.samples.len().checked_div(stride).unwrap_or(0);
+        let bins = frames.min(512);
+        let mut fft = crate::spectrum::SpectrumAnalyzer::new(frames);
+        let channels = (0..stride)
+            .map(|channel| {
+                let mut peak = 0.0_f32;
+                let mut power = 0.0_f64;
+                let waveform = (0..bins)
+                    .map(|i| {
+                        let mut min = f32::INFINITY;
+                        let mut max = f32::NEG_INFINITY;
+                        // Fractional boundaries keep the last samples of uneven windows.
+                        for n in i * frames / bins..(i + 1) * frames / bins {
+                            let sample = self.samples[n * stride + channel];
+                            peak = peak.max(sample.abs());
+                            power += f64::from(sample).powi(2);
+                            min = min.min(sample);
+                            max = max.max(sample);
+                        }
+                        (min, max)
+                    })
+                    .collect();
+                let rms = (power / frames.max(1) as f64).sqrt() as f32;
+                ChannelAnalysis {
+                    peak,
+                    rms,
+                    waveform,
+                    spectrum: fft.measure(self, channel),
+                }
+            })
+            .collect();
+        AudioAnalysis {
+            sample_rate: self.sample_rate,
+            samples_per_channel: frames,
+            channels,
+        }
+    }
+
     pub fn peak_envelope(&self, buckets: usize) -> Vec<f32> {
         if buckets == 0 || self.samples.is_empty() {
             return vec![0.0; buckets];
         }
-        let step = (self.samples.len() / buckets).max(1);
         (0..buckets)
             .map(|i| {
-                let start = (i * step).min(self.samples.len());
-                let end = ((i + 1) * step).min(self.samples.len());
+                let start = i * self.samples.len() / buckets;
+                let end = (i + 1) * self.samples.len() / buckets;
                 self.samples[start..end]
                     .iter()
                     .fold(0.0f32, |acc, s| acc.max(s.abs()))

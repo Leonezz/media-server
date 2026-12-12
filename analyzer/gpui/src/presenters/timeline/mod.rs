@@ -28,6 +28,8 @@ pub struct TimelineLaneContext<'a> {
     pub engine_store: &'a EngineStore,
     pub tab: &'a SessionState,
     pub viewport: &'a ViewportStore,
+    pub selected_idx: Option<usize>,
+    pub hover_idx: Option<usize>,
     pub style: &'a VisualStyleResolver,
     pub mark_range: Option<(usize, usize)>,
 }
@@ -110,8 +112,7 @@ impl TimelineLayout {
         let raw = raw_items(tab);
         if let Some(layout) = cache
             && layout.key.revision.can_append_to(tab)
-            && layout.key.dimension == key.dimension
-            && layout.key.categories == key.categories
+            && !layout.mode_changed(tab)
             && layout.scanned <= raw.len()
         {
             // Mouse/paint callbacks only retain weak references. The previous
@@ -181,6 +182,22 @@ impl TimelineLayout {
         raw_items(tab).get(*self.rows.get(row)?)
     }
 
+    pub fn mode_changed(&self, tab: &SessionState) -> bool {
+        self.key.dimension != tab.timeline_dimension
+            || self.key.categories != tab.timeline_type_filter
+    }
+
+    /// Explicit packet selections can be standalone or one fragment of a frame.
+    /// A hidden packet must not silently jump to a different fragment.
+    pub fn selected_position(&self, tab: &SessionState) -> Option<usize> {
+        if self.key.dimension == TimelineDimension::Packets
+            && let Some(id) = tab.selection.selected_packet
+        {
+            return self.rows.binary_search(&(id.0 as usize)).ok();
+        }
+        self.frame_position(tab, tab.selection.selected_frame?)
+    }
+
     pub fn frame_position(&self, tab: &SessionState, fid: FrameId) -> Option<usize> {
         let locate = |idx| self.rows.binary_search(&idx).ok();
         match self.key.dimension {
@@ -207,23 +224,29 @@ impl TimelineLayout {
         start..end
     }
 
+    /// Invert the viewport transform for both the overview and the canvas.
+    /// Scaling a recording never rewrites its cached card spans.
+    pub fn viewport_rows(&self, vp: &ViewportStore) -> std::ops::Range<usize> {
+        let width = f32::from(vp.timeline_bounds.get().size.width);
+        self.visible(
+            vp.timeline_scroll(self.total_width) / vp.timeline_zoom,
+            width / vp.timeline_zoom,
+        )
+    }
+
     /// Index overview. Each bin preserves errors and keyframes regardless of zoom.
     pub fn overview(
         self: &Rc<Self>,
         services: &AppServices,
         vp: &ViewportStore,
+        selected: Option<usize>,
     ) -> impl IntoElement + use<> {
         let layout = Rc::downgrade(self);
         let click_layout = layout.clone();
         let services = services.clone();
         let bounds = Rc::new(Cell::new(Bounds::<gpui::Pixels>::default()));
         let click_bounds = bounds.clone();
-        let vw = f32::from(vp.timeline_bounds.get().size.width);
-        let window_rows = self.visible(
-            vp.timeline_scroll_x
-                .clamp(0., (self.total_width - vw).max(0.)),
-            vw,
-        );
+        let window_rows = self.viewport_rows(vp);
         div()
             .w_full()
             .h(px(15.))
@@ -247,6 +270,10 @@ impl TimelineLayout {
                     return;
                 }
                 if let Some(anchor) = click_layout.item(tab, row).map(|item| item.anchor) {
+                    services.viewport.update(cx, |vp, cx| {
+                        vp.center_timeline_item(click_layout.spans[row], click_layout.total_width);
+                        cx.notify();
+                    });
                     services.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
                 }
             })
@@ -296,6 +323,17 @@ impl TimelineLayout {
                             ),
                             colors::accent_blue(),
                         ));
+                        if let Some(row) = selected {
+                            let x =
+                                ((row as f32 + 0.5) * unit - 1.).clamp(0., (width - 2.).max(0.));
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(area.origin.x + px(x), area.origin.y),
+                                    size(px(2.), px(height)),
+                                ),
+                                colors::text_primary(),
+                            ));
+                        }
                     },
                 )
                 .size_full(),
@@ -349,6 +387,58 @@ mod tests {
             &packets,
             &TimelineLayout::cached(&mut cache, &tab)
         ));
+    }
+
+    #[test]
+    fn locating_frames_and_packets_respects_filters_and_reuses_geometry_across_zoom() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        let mut cache = None;
+        let layout = TimelineLayout::cached(&mut cache, &tab);
+        let frame = &tab.session.frames[tab.session.frames.len() / 2];
+        let packet = frame.packet_ids[0];
+        tab.selection.selected_frame = Some(frame.id);
+        tab.selection.selected_packet = None;
+        let selected = layout.selected_position(&tab).unwrap();
+        let mut vp = ViewportStore::default();
+        vp.timeline_bounds.set(Bounds::new(
+            point(px(30.), px(15.)),
+            size(px(220.), px(60.)),
+        ));
+        vp.center_timeline_item(layout.spans[selected], layout.total_width);
+        for zoom in [0.5, 1., 2.5] {
+            vp.zoom_timeline(zoom, Some(layout.spans[selected]), layout.total_width);
+            assert!(Rc::ptr_eq(
+                &layout,
+                &TimelineLayout::cached(&mut cache, &tab)
+            ));
+            assert!(layout.viewport_rows(&vp).contains(&selected));
+            assert_eq!(
+                vp.hit_test_timeline_items(
+                    &layout.spans,
+                    layout.total_width,
+                    point(px(140.), px(40.))
+                ),
+                Some(selected)
+            );
+        }
+        let frames = layout.viewport_rows(&vp);
+        assert!(frames.len() < layout.rows.len());
+
+        tab.timeline_dimension = TimelineDimension::Packets;
+        assert!(layout.mode_changed(&tab));
+        let packets = TimelineLayout::cached(&mut cache, &tab);
+        let row = packets.selected_position(&tab).unwrap();
+        assert_eq!(packets.item(&tab, row).unwrap().packet_id, Some(packet));
+        tab.selection.selected_frame = None;
+        tab.selection.selected_packet = Some(packet);
+        assert_eq!(packets.selected_position(&tab), Some(row));
+        let category = packets.item(&tab, row).unwrap().category;
+        tab.timeline_type_filter.toggle(category);
+        assert!(packets.mode_changed(&tab));
+        let filtered = TimelineLayout::cached(&mut cache, &tab);
+        assert_eq!(filtered.selected_position(&tab), None);
     }
 
     #[test]
@@ -416,9 +506,10 @@ mod tests {
                 vec![("demo".into(), None, recording)],
                 FrontendCapabilities::gpui(),
             );
-            let effects = engine.reduce(AppCommand::StartLiveCapture(
-                "http://localhost/live.flv".into(),
-            ));
+            let effects = engine.reduce(AppCommand::StartLiveCapture {
+                url: "http://localhost/live.flv".into(),
+                strip_transport: false,
+            });
             let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
                 panic!()
             };

@@ -158,6 +158,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 InspectTarget::RtspRequest | InspectTarget::RtspResponse => "RTSP",
                 InspectTarget::RtspInterleaved => "RTSP-$",
                 InspectTarget::SdpSession => "SDP",
+                InspectTarget::Http(_) => "HTTP",
                 InspectTarget::RawBytes => "RAW",
             };
             VisualToken {

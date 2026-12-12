@@ -1,6 +1,6 @@
 use analyzer_core::{
-    AnalysisSession, CodecKind, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind,
-    InspectTarget, MediaFrame, PacketId, PacketRecord, TrackId,
+    AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind, InspectTarget,
+    MediaFrame, PacketId, PacketRecord, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,7 +33,6 @@ pub struct AudioPulseItem {
     pub pts_ms: i64,
     pub duration_ms: i64,
     pub byte_len: usize,
-    pub is_dtx: bool,
     pub is_corrupted: bool,
 }
 
@@ -89,7 +88,6 @@ pub struct TimelineItem {
     pub byte_len: usize,
     pub category: TimelineItemCategory,
     pub is_keyframe: bool,
-    pub is_dtx: bool,
     pub is_corrupted: bool,
     pub is_error_propagated: bool,
     pub has_issue: bool,
@@ -325,7 +323,6 @@ impl TimelineModel {
             }
             FrameKind::Audio => {
                 self.max_audio_bytes = self.max_audio_bytes.max(byte_len);
-                let is_dtx = byte_len <= 4 || (frame.codec == CodecKind::Opus && byte_len <= 8);
                 self.audio_lane.push(AudioPulseItem {
                     frame_id: frame.id,
                     index: frame.index,
@@ -333,7 +330,6 @@ impl TimelineModel {
                     pts_ms: frame.pts_ms,
                     duration_ms: inferred_dur,
                     byte_len,
-                    is_dtx,
                     is_corrupted: frame.is_corrupted,
                 });
                 Lane::Audio(self.audio_lane.len() - 1)
@@ -359,8 +355,6 @@ impl TimelineModel {
             FrameKind::Config => TimelineItemCategory::Config,
             FrameKind::Script | FrameKind::Signaling => TimelineItemCategory::Signaling,
         };
-        let is_dtx = frame.kind == FrameKind::Audio
-            && (byte_len <= 4 || (frame.codec == CodecKind::Opus && byte_len <= 8));
         self.max_frame_bytes = self.max_frame_bytes.max(byte_len);
         self.frame_items.push(TimelineItem {
             anchor: EntityAnchor::Frame(frame.id),
@@ -376,7 +370,6 @@ impl TimelineModel {
             byte_len,
             category,
             is_keyframe: frame.kind == FrameKind::VideoKey,
-            is_dtx,
             is_corrupted: frame.is_corrupted,
             is_error_propagated: frame.is_error_propagated,
             has_issue,
@@ -422,13 +415,12 @@ impl TimelineModel {
         let byte_len = pkt.byte_range.len();
         let linked_frame = pkt.frame_id.and_then(|fid| session.frame(fid));
         let pkt_issues = session.has_packet_issue(pkt.id);
-        let (category, is_keyframe, is_dtx, is_corrupted, is_error_propagated, has_issue) =
+        let (category, is_keyframe, is_corrupted, is_error_propagated, has_issue) =
             if let Some(frame) = linked_frame {
                 let item = &self.frame_items[frame.id.0 as usize];
                 (
                     item.category,
                     item.is_keyframe,
-                    item.is_dtx,
                     item.is_corrupted,
                     item.is_error_propagated,
                     pkt_issues || item.has_issue,
@@ -457,6 +449,7 @@ impl TimelineModel {
                     | InspectTarget::RtpPacket
                     | InspectTarget::RtpH264Packet
                     | InspectTarget::RtspInterleaved
+                    | InspectTarget::Http(_)
                     | InspectTarget::RawBytes => {
                         let p_lc = pkt.protocol.to_ascii_lowercase();
                         if p_lc.contains("audio") {
@@ -473,7 +466,7 @@ impl TimelineModel {
                         }
                     }
                 };
-                (cat, false, false, pkt_issues, false, pkt_issues)
+                (cat, false, pkt_issues, false, pkt_issues)
             };
 
         self.max_packet_bytes = self.max_packet_bytes.max(byte_len);
@@ -485,7 +478,6 @@ impl TimelineModel {
             byte_len,
             category,
             is_keyframe,
-            is_dtx,
             is_corrupted,
             is_error_propagated,
             has_issue,

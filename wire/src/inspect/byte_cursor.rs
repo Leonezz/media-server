@@ -168,10 +168,66 @@ pub trait ByteCursor {
     #[inline(always)]
     fn attach_decoded_to_last(&mut self, _label: &'static str, _bytes: Bytes, _tree: SyntaxTree) {}
 
+    /// Give a successfully read field its decoded value without changing its wire span.
+    /// The closure only runs in inspection mode, for the last leaf of the current scope.
+    #[inline(always)]
+    fn annotate_field<F>(&mut self, _field: FieldSpec, _f: F)
+    where
+        F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
+    {
+    }
+
+    /// Display a runtime label alongside a scope's stable schema name and index.
+    #[inline(always)]
+    fn label_scope<F>(&mut self, _label: F)
+    where
+        F: FnOnce() -> Cow<'static, str>,
+    {
+    }
+
     #[inline(always)]
     fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ByteReader;
+
+    #[derive(crate::WireSchema)]
+    #[wire_transient(byte)]
+    #[wire_transient(other)]
+    #[wire_scope(group)]
+    struct Packet;
+
+    #[test]
+    fn annotations_are_lazy_and_scoped_to_a_successful_read() {
+        let f = Packet::F;
+        let mut plain = ByteReader::from_slice(&[1]);
+        plain.u8(f.byte).unwrap();
+        plain.annotate_field(f.byte, || panic!("untraced value"));
+        plain.label_scope(|| panic!("untraced label"));
+
+        let mut cursor = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[1]));
+        cursor.u8(f.byte).unwrap();
+        cursor.annotate_field(f.other, || panic!("wrong field"));
+        cursor
+            .scope(f.group, |child| {
+                child.annotate_field(f.byte, || panic!("previous scope"));
+                child.label_scope(|| "empty".into());
+                Ok::<_, WireCodecError>(())
+            })
+            .unwrap();
+        cursor.annotate_field(f.byte, || panic!("empty scope"));
+        assert!(cursor.u8(f.byte).is_err());
+        cursor.annotate_field(f.byte, || panic!("truncated field"));
+        let report = cursor.finish(Ok::<_, WireCodecError>(()));
+        assert_eq!(report.tree.nodes[1].value, SyntaxValue::UInt(1));
+        assert_eq!(report.tree.nodes[2].meaning.as_deref(), Some("empty"));
+        assert_eq!(report.tree.nodes[3].value, SyntaxValue::Incomplete);
     }
 }

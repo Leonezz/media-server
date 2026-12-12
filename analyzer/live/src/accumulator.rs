@@ -2,24 +2,26 @@ use std::{collections::HashMap, ops::Range, time::Instant};
 
 use analyzer_core::{
     AnalysisSession, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind, FrameTime,
-    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, SessionBuilder,
-    SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
-    TrackKind,
+    HttpPartKind, HttpRecord, InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId,
+    PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId,
+    SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
     ingest::{IngestDraft, flv::FlvTagIndexer},
     source::ByteSourceBuilder,
 };
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent, TapTransportKind,
-        TapUnitId,
+        HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
+        TapTransportKind, TapUnitId,
     },
 };
 use codec_common::{
     FrameType,
-    audio::AudioCodecCommon,
+    audio::{AudioCodecCommon, AudioConfig},
     video::{VideoCodecCommon, VideoConfig, VideoFrameUnit},
 };
+use codec_opus::packet::OpusPacketSummary;
+use httpflv_client::engine::FlvStreamDemuxConfig;
 use stream_center::gop::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::WireEncode;
@@ -72,6 +74,128 @@ impl CaptureBytes {
     }
 }
 
+/// RTSP transcripts omit the stream URL and credentials, retaining only the
+/// request method or response status, protocol version and transaction number.
+fn redacted_rtsp_message(raw: &[u8]) -> Option<(String, String)> {
+    let mut lines = raw.split(|&b| b == b'\n');
+    let mut parts = std::str::from_utf8(lines.next()?)
+        .ok()?
+        .split_ascii_whitespace();
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let is_version = |version: &str| matches!(version, "RTSP/1.0" | "RTSP/2.0");
+    let (mut summary, mut transcript) = if is_version(first) {
+        if second.len() != 3 || !second.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (format!("RTSP {second}"), format!("{first} {second}"))
+    } else {
+        let version = parts.next()?;
+        if !is_version(version)
+            || parts.next().is_some()
+            || !matches!(
+                first,
+                "DESCRIBE"
+                    | "ANNOUNCE"
+                    | "OPTIONS"
+                    | "SETUP"
+                    | "PLAY"
+                    | "PAUSE"
+                    | "RECORD"
+                    | "TEARDOWN"
+                    | "GET_PARAMETER"
+                    | "SET_PARAMETER"
+                    | "REDIRECT"
+                    | "PLAY_NOTIFY"
+            )
+        {
+            return None;
+        }
+        (first.to_owned(), format!("{first} [redacted] {version}"))
+    };
+    for raw_line in lines {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if raw_line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = std::str::from_utf8(raw_line)
+            .ok()
+            .and_then(|line| line.split_once(':'))
+            && name.eq_ignore_ascii_case("CSeq")
+            && let Ok(cseq) = value.trim().parse::<u32>()
+        {
+            summary.push_str(&format!(" (CSeq={cseq})"));
+            transcript.push_str(&format!("\nCSeq: {cseq}"));
+            break;
+        }
+    }
+    Some((summary, transcript))
+}
+
+/// Keep references to the observed fragments until the boundary arrives. A
+/// declared size is untrusted and must never determine allocation capacity.
+struct PendingChunk {
+    timestamp_us: i64,
+    declared: usize,
+    line: Bytes,
+    data: Vec<Bytes>,
+    data_len: usize,
+}
+
+impl PendingChunk {
+    fn join(self, suffix: Bytes) -> (Bytes, Range<usize>) {
+        let data_range = self.line.len()..self.line.len() + self.data_len;
+        if self.data.is_empty() && suffix.is_empty() {
+            return (self.line, data_range);
+        }
+        let mut bytes = BytesMut::with_capacity(data_range.end + suffix.len());
+        bytes.extend_from_slice(&self.line);
+        for part in self.data {
+            bytes.extend_from_slice(&part);
+        }
+        bytes.extend_from_slice(&suffix);
+        (bytes.freeze(), data_range)
+    }
+}
+
+#[derive(Default)]
+struct HttpProgress {
+    chunk: usize,
+    pending: Option<PendingChunk>,
+    body_offset: usize,
+    /// Only a successful HTTP-FLV response is demuxed. Its header can straddle
+    /// several HTTP records and carry an extended data_offset.
+    flv_header: Option<[u8; 9]>,
+}
+
+impl HttpProgress {
+    fn map_payload(&mut self, data: &[u8]) -> Option<Range<usize>> {
+        let start = self.body_offset;
+        self.body_offset += data.len();
+        let header = self.flv_header.as_mut()?;
+        if data.is_empty() {
+            return None;
+        }
+        if start < header.len() {
+            let n = data.len().min(header.len() - start);
+            header[start..start + n].copy_from_slice(&data[..n]);
+        }
+        if self.body_offset < header.len() || &header[..3] != b"FLV" {
+            return None;
+        }
+        let data_offset = u32::from_be_bytes(header[5..9].try_into().ok()?);
+        if !(9..=FlvStreamDemuxConfig::default().max_header_data_offset).contains(&data_offset) {
+            return None;
+        }
+        // The demuxer drops data_offset bytes plus PreviousTagSize0. The
+        // reconstructed source always starts with 9 + 4 bytes. Map the suffix
+        // only, preserving offsets for packets completed in a later snapshot.
+        let preamble = data_offset as usize + 4;
+        (self.body_offset > preamble)
+            .then(|| 13 + start.saturating_sub(preamble)..13 + (self.body_offset - preamble))
+    }
+}
+
 /// Incrementally index a single capture. The client supplies actual FLV tags for
 /// HTTP-FLV. Other transports retain packets and reconstructed media separately.
 pub struct LiveSessionAccumulator {
@@ -82,9 +206,11 @@ pub struct LiveSessionAccumulator {
     draft: IngestDraft,
     builder: SessionBuilder,
     flv: FlvTagIndexer,
+    http: HttpProgress,
     lineage: Lineage,
     video_track_idx: Option<usize>,
     audio_track_idx: Option<usize>,
+    opus_multistream: bool,
     sig_track_idx: Option<usize>,
     gop_index: u32,
     published_frames: usize,
@@ -118,9 +244,11 @@ impl LiveSessionAccumulator {
             draft,
             builder: SessionBuilder::new(format, origin),
             flv: FlvTagIndexer::default(),
+            http: HttpProgress::default(),
             lineage: Lineage::default(),
             video_track_idx: None,
             audio_track_idx: None,
+            opus_multistream: false,
             sig_track_idx: None,
             gop_index: 0,
             published_frames: 0,
@@ -215,7 +343,9 @@ impl LiveSessionAccumulator {
             TrackKind::Audio => &mut self.audio_track_idx,
             TrackKind::Script | TrackKind::Signaling => &mut self.sig_track_idx,
         };
-        if let Some(idx) = *slot {
+        if let Some(idx) = *slot
+            && (slot_kind != TrackKind::Audio || self.draft.tracks[idx].codec == codec)
+        {
             return self.draft.tracks[idx].id;
         }
         let idx = self.draft.tracks.len();
@@ -379,7 +509,7 @@ impl LiveSessionAccumulator {
     }
 
     fn handle_handshake(&mut self, ts_us: i64, hs: TapHandshakeEvent) {
-        let (protocol, direction, summary, range, target) = match hs {
+        let (protocol, direction, summary, control) = match hs {
             TapHandshakeEvent::TcpConnected {
                 local_addr,
                 peer_addr,
@@ -391,8 +521,7 @@ impl LiveSessionAccumulator {
                     "TCP connected {local_addr} -> {peer_addr} ({:.1}ms)",
                     duration.as_secs_f64() * 1000.0
                 ),
-                0..0,
-                InspectTarget::RawBytes,
+                None,
             ),
             TapHandshakeEvent::TlsEstablished {
                 protocol_version,
@@ -402,38 +531,29 @@ impl LiveSessionAccumulator {
                 "TLS".to_owned(),
                 "HANDSHAKE".to_owned(),
                 format!("TLS {protocol_version} ({cipher_suite})"),
-                0..0,
-                InspectTarget::RawBytes,
+                None,
             ),
             TapHandshakeEvent::StunTransaction {
                 direction,
                 peer_addr,
                 raw,
                 ..
-            } => {
-                let r = self.wire_buf.append(&raw);
-                (
-                    "STUN".to_owned(),
-                    format!("{direction:?}"),
-                    format!("STUN peer={peer_addr} ({}B)", raw.len()),
-                    r,
-                    InspectTarget::StunMessage,
-                )
-            }
+            } => (
+                "STUN".to_owned(),
+                format!("{direction:?}"),
+                format!("STUN peer={peer_addr} ({}B)", raw.len()),
+                Some((raw, InspectTarget::StunMessage)),
+            ),
             TapHandshakeEvent::RtmpHandshake {
                 step,
                 direction,
                 raw,
-            } => {
-                let r = self.wire_buf.append(&raw);
-                (
-                    "RTMP".to_owned(),
-                    format!("{direction:?}"),
-                    format!("RTMP Handshake {step} ({}B)", raw.len()),
-                    r,
-                    InspectTarget::RawBytes,
-                )
-            }
+            } => (
+                "RTMP".to_owned(),
+                format!("{direction:?}"),
+                format!("RTMP Handshake {step} ({}B)", raw.len()),
+                Some((raw, InspectTarget::RawBytes)),
+            ),
             TapHandshakeEvent::IcePairCheck {
                 local_cand,
                 remote_cand,
@@ -443,15 +563,13 @@ impl LiveSessionAccumulator {
                 "ICE".to_owned(),
                 format!("{direction:?}"),
                 format!("ICE check {local_cand} <-> {remote_cand}"),
-                0..0,
-                InspectTarget::RawBytes,
+                None,
             ),
             TapHandshakeEvent::DtlsEstablished { srtp_profile, .. } => (
                 "DTLS".to_owned(),
                 "HANDSHAKE".to_owned(),
                 format!("DTLS-SRTP ({srtp_profile})"),
-                0..0,
-                InspectTarget::RawBytes,
+                None,
             ),
             TapHandshakeEvent::QuicEstablished {
                 underlay,
@@ -462,8 +580,7 @@ impl LiveSessionAccumulator {
                 "QUIC".to_owned(),
                 "HANDSHAKE".to_owned(),
                 format!("QUIC/{underlay} ALPN={alpn} -> {remote_addr}"),
-                0..0,
-                InspectTarget::RawBytes,
+                None,
             ),
             TapHandshakeEvent::TurnLifecycle {
                 stage,
@@ -474,22 +591,167 @@ impl LiveSessionAccumulator {
                 "TURN".to_owned(),
                 "HANDSHAKE".to_owned(),
                 format!("TURN {stage} {server_addr}: {detail}"),
-                0..0,
-                InspectTarget::RawBytes,
+                None,
             ),
         };
-        let sig_id = SignalingId(self.draft.signaling.len() as u32);
-        self.draft.signaling.push(SignalingEvent {
-            id: sig_id,
-            index: self.draft.signaling.len(),
+        // STUN transactions and RTMP C/S messages are inspectable protocol
+        // controls. Connection state changes have no protocol message bytes.
+        if let Some((raw, inspect_target)) = control {
+            let index = self.draft.signaling.len();
+            self.draft.signaling.push(SignalingEvent {
+                id: SignalingId(index as u32),
+                index,
+                timestamp_us: ts_us,
+                direction,
+                protocol,
+                summary,
+                byte_range: self.wire_buf.append(&raw),
+                frame_id: None,
+                inspect_target,
+                raw_text: None,
+            });
+            return;
+        }
+        let index = self.draft.transport.len();
+        self.draft.transport.push(TransportEvent {
+            id: TransportId(index as u32),
+            index,
             timestamp_us: ts_us,
             direction,
             protocol,
             summary,
-            byte_range: range,
-            frame_id: None,
-            inspect_target: target,
-            raw_text: None,
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            http: None,
+        });
+    }
+
+    /// A partial chunk stays private across snapshots. Return whether a whole
+    /// transport event became visible, so a fragment alone need not publish.
+    pub(crate) fn push_http_body(
+        &mut self,
+        now: Instant,
+        kind: HttpBodyKind,
+        bytes: Bytes,
+    ) -> bool {
+        let ts_us = now
+            .saturating_duration_since(self.start_instant)
+            .as_micros() as i64;
+        match kind {
+            HttpBodyKind::Body => {
+                let summary = format!("Body +{} · {} B", self.http.body_offset, bytes.len());
+                self.record_http(ts_us, HttpPartKind::Body, summary, 0..bytes.len(), bytes);
+                true
+            }
+            HttpBodyKind::ChunkSize { size } => {
+                self.http.chunk += 1;
+                self.http.pending = Some(PendingChunk {
+                    timestamp_us: ts_us,
+                    declared: size,
+                    line: bytes,
+                    data: Vec::new(),
+                    data_len: 0,
+                });
+                false
+            }
+            HttpBodyKind::ChunkData => {
+                if let Some(chunk) = &mut self.http.pending {
+                    chunk.data_len += bytes.len();
+                    chunk.data.push(bytes);
+                }
+                false
+            }
+            HttpBodyKind::ChunkDelimiter | HttpBodyKind::Trailers => {
+                self.finish_chunk(bytes, false)
+            }
+            HttpBodyKind::IncompleteChunk => {
+                if self.http.pending.is_some() {
+                    return self.finish_chunk(bytes, true);
+                }
+                // The size line itself failed. No parsed size or payload exists.
+                self.http.chunk += 1;
+                let issue = if bytes.ends_with(b"\r\n") {
+                    "invalid"
+                } else {
+                    "incomplete"
+                };
+                let summary = format!("Chunk #{} · {issue} size line", self.http.chunk);
+                self.record_http(ts_us, HttpPartKind::Chunk, summary, 0..0, bytes);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn finish_http(&mut self) -> bool {
+        self.finish_chunk(Bytes::new(), true)
+    }
+
+    fn finish_chunk(&mut self, suffix: Bytes, truncated: bool) -> bool {
+        let Some(chunk) = self.http.pending.take() else {
+            return false;
+        };
+        let number = self.http.chunk;
+        let summary = if truncated && chunk.declared == 0 {
+            format!("Last chunk #{number} · truncated trailers")
+        } else if truncated && chunk.data_len == chunk.declared {
+            let issue = if suffix.len() == 2 {
+                "invalid"
+            } else {
+                "truncated"
+            };
+            format!("Chunk #{number} · {issue} delimiter")
+        } else if truncated || chunk.data_len != chunk.declared {
+            format!(
+                "Chunk #{number} · truncated · {} of {} B",
+                chunk.data_len, chunk.declared
+            )
+        } else if chunk.declared == 0 {
+            if suffix.len() > 2 {
+                format!("Last chunk #{number} · trailers")
+            } else {
+                format!("Last chunk #{number} · 0 B")
+            }
+        } else {
+            format!("Chunk #{number} · {} B", chunk.data_len)
+        };
+        let ts_us = chunk.timestamp_us;
+        let (bytes, data_range) = chunk.join(suffix);
+        self.record_http(ts_us, HttpPartKind::Chunk, summary, data_range, bytes);
+        true
+    }
+
+    // HTTP bytes are independent of wire_buf, whose offsets belong exclusively
+    // to the reconstructed FLV. Only data bytes advance the body cursor.
+    fn record_http(
+        &mut self,
+        timestamp_us: i64,
+        kind: HttpPartKind,
+        summary: String,
+        data_range: Range<usize>,
+        bytes: Bytes,
+    ) {
+        let media_range = self.http.map_payload(&bytes[data_range.clone()]);
+        let index = self.draft.transport.len();
+        self.draft.transport.push(TransportEvent {
+            id: TransportId(index as u32),
+            index,
+            timestamp_us,
+            direction: if kind == HttpPartKind::Request {
+                "Tx"
+            } else {
+                "Rx"
+            }
+            .to_owned(),
+            protocol: "HTTP".to_owned(),
+            summary,
+            byte_range: 0..0,
+            inspect_target: InspectTarget::Http(kind),
+            http: Some(HttpRecord {
+                kind,
+                bytes,
+                data_range,
+                media_range,
+            }),
         });
     }
 
@@ -500,31 +762,49 @@ impl LiveSessionAccumulator {
                 status_code,
                 raw_head,
             } => {
-                // Never store request paths, query tokens, cookies or credentials in
-                // the public session. The HTTP transcript is not FLV container data.
-                let first = match status_code {
-                    Some(status) => format!("HTTP {status}"),
-                    None => "HTTP request".to_owned(),
+                self.finish_http();
+                self.http = HttpProgress {
+                    flv_header: (self.format == InputFormat::Flv
+                        && direction == TapDir::Rx
+                        && status_code == Some(200))
+                    .then_some([0; 9]),
+                    ..HttpProgress::default()
                 };
-                let mut txt = first.clone();
-                for line in String::from_utf8_lossy(&raw_head).lines().skip(1) {
-                    if let Some((name, _)) = line.split_once(':')
-                        && ["content-type", "content-length", "transfer-encoding"]
-                            .iter()
-                            .any(|key| key.eq_ignore_ascii_case(name))
-                    {
-                        txt.push('\n');
-                        txt.push_str(line);
-                    }
-                }
-                (
-                    "HTTP".to_owned(),
-                    format!("{direction:?}"),
-                    first,
-                    None,
-                    InspectTarget::RawBytes,
-                    Some(txt),
-                )
+                let (kind, summary) = if direction == TapDir::Tx {
+                    let method = raw_head
+                        .split(|&b| b == b' ')
+                        .next()
+                        .and_then(|token| std::str::from_utf8(token).ok())
+                        .filter(|method| {
+                            matches!(
+                                *method,
+                                "GET"
+                                    | "POST"
+                                    | "HEAD"
+                                    | "OPTIONS"
+                                    | "PUT"
+                                    | "PATCH"
+                                    | "DELETE"
+                                    | "CONNECT"
+                            )
+                        });
+                    (
+                        HttpPartKind::Request,
+                        method.map_or_else(
+                            || "Request".to_owned(),
+                            |method| format!("{method} request"),
+                        ),
+                    )
+                } else {
+                    (
+                        HttpPartKind::Response,
+                        status_code.map_or_else(
+                            || "Invalid or incomplete response".to_owned(),
+                            |status| format!("{status} response"),
+                        ),
+                    )
+                };
+                return self.record_http(ts_us, kind, summary, 0..0, raw_head);
             }
             TapSignalingEvent::Sdp {
                 kind,
@@ -546,39 +826,16 @@ impl LiveSessionAccumulator {
                 raw_bytes,
                 ..
             } => {
-                // Both the request line and response headers (e.g. Content-Base)
-                // can carry the full stream URL. Keep only transaction metadata.
-                let text = String::from_utf8_lossy(&raw_bytes);
-                let mut lines = text.lines();
-                let mut parts = lines.next().unwrap_or_default().split_ascii_whitespace();
-                let method = parts.next().unwrap_or_default();
-                let mut summary = if method.starts_with("RTSP/") {
-                    let status = parts.next().and_then(|s| s.parse::<u16>().ok());
-                    status.map_or_else(|| "RTSP response".into(), |code| format!("RTSP {code}"))
-                } else if !method.is_empty()
-                    && method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
-                {
-                    method.to_owned()
-                } else {
-                    "RTSP request".to_owned()
-                };
-                if let Some(cseq) = lines.take_while(|line| !line.is_empty()).find_map(|line| {
-                    let (key, value) = line.split_once(':')?;
-                    if key.eq_ignore_ascii_case("CSeq") {
-                        value.trim().parse::<u32>().ok()
-                    } else {
-                        None
-                    }
-                }) {
-                    summary.push_str(&format!(" (CSeq={cseq})"));
-                }
+                let (summary, transcript) = redacted_rtsp_message(&raw_bytes)
+                    .map(|(summary, text)| (summary, Some(text)))
+                    .unwrap_or_else(|| ("RTSP control".to_owned(), None));
                 (
                     "RTSP".to_owned(),
                     format!("{direction:?}"),
                     summary,
                     None,
                     InspectTarget::RawBytes,
-                    None,
+                    transcript,
                 )
             }
             TapSignalingEvent::RtmpAmfCommand {
@@ -851,11 +1108,20 @@ impl LiveSessionAccumulator {
                 config,
                 ..
             } => {
-                let codec = map_audio_codec((&*config).into());
+                // A negotiated format (e.g. RTSP SDP) is not an on-wire OpusHead.
+                // Preserve the metadata without fabricating a configuration byte range.
+                self.opus_multistream = matches!(&*config, AudioConfig::Opus(opus)
+                    if opus.channels.count() > 2
+                        || audio_format.channels.count() > 2
+                        || opus.channel_mapping.as_ref().is_some_and(|m| m.family() != 0));
+                let codec = map_audio_codec((&*config).into(), self.opus_multistream);
                 let tid = self.ensure_track(TrackKind::Audio, codec.clone(), "Live Audio");
                 {
                     let trk = &mut self.draft.tracks[tid.0 as usize];
-                    trk.sample_rate = Some(audio_format.sample_rate.as_hz());
+                    trk.sample_rate = Some(match &*config {
+                        AudioConfig::Opus(_) => 48_000,
+                        _ => audio_format.sample_rate.as_hz(),
+                    });
                     trk.channels = Some(audio_format.channels.count() as u16);
                 }
                 self.draft.frames.push(MediaFrame {
@@ -882,31 +1148,68 @@ impl LiveSessionAccumulator {
                 frame_info,
                 payload,
             } => {
-                let codec = map_audio_codec(frame_info.codec_id);
+                let codec = map_audio_codec(
+                    frame_info.codec_id,
+                    self.opus_multistream || frame_info.format.channels.count() > 2,
+                );
                 let tid = self.ensure_track(
                     TrackKind::Audio,
                     codec.clone(),
                     &format!("Live Audio ({})", codec.short_name()),
                 );
+                let mut kind = FrameKind::Audio;
+                let mut duration_ms = None;
+                let mut is_corrupted = false;
+                let mut summary = format!("Live {} Audio ({}B)", codec.short_name(), payload.len());
+                if frame_info.codec_id == AudioCodecCommon::OPUS {
+                    let track = &mut self.draft.tracks[tid.0 as usize];
+                    track.sample_rate = Some(48_000);
+                    if frame_info.frame_type != FrameType::CodedFrames {
+                        kind = FrameKind::Signaling;
+                        summary = format!("Live Opus {:?}", frame_info.frame_type);
+                    } else if self.opus_multistream || frame_info.format.channels.count() > 2 {
+                        track
+                            .channels
+                            .get_or_insert(u16::from(frame_info.format.channels.count()));
+                    } else {
+                        match OpusPacketSummary::inspect(&payload) {
+                            Ok(packet) => {
+                                // RTP format defaults to stereo even for mono packets.
+                                let channels = u16::from(packet.toc.channels().get());
+                                track.channels = Some(channels);
+                                let samples = packet.total_samples_48k();
+                                duration_ms = samples
+                                    .is_multiple_of(48)
+                                    .then_some(i64::from(samples / 48));
+                                summary = format!(
+                                    "Live Opus Audio ({}B · {channels} ch · {:?})",
+                                    payload.len(),
+                                    packet.duration()
+                                );
+                            }
+                            Err(_) => is_corrupted = true,
+                        }
+                    }
+                }
                 let range = self.wire_buf.append(&payload);
                 self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
                     index: self.draft.frames.len(),
-                    kind: FrameKind::Audio,
-                    codec: codec.clone(),
+                    kind,
+                    codec,
                     dts_ms,
                     pts_ms,
                     cts_ms: 0,
-                    duration_ms: None,
+                    duration_ms,
                     byte_range: range.clone(),
                     payload_range: range,
                     gop_index: self.gop_index,
                     sub_units: Vec::new(),
                     packet_ids: Vec::new(),
-                    is_corrupted: false,
+                    is_corrupted,
                     is_error_propagated: false,
-                    summary: format!("Live {} Audio ({}B)", codec.short_name(), payload.len()),
+                    summary,
                 });
             }
             StreamMediaFrame::Metadata { .. } => {
@@ -959,10 +1262,89 @@ fn map_video_codec(c: VideoCodecCommon) -> CodecKind {
     }
 }
 
-fn map_audio_codec(c: AudioCodecCommon) -> CodecKind {
+fn map_audio_codec(c: AudioCodecCommon, multistream: bool) -> CodecKind {
     match c {
         AudioCodecCommon::AAC => CodecKind::Aac,
+        AudioCodecCommon::OPUS if multistream => CodecKind::Unknown("Opus multistream".into()),
         AudioCodecCommon::OPUS => CodecKind::Opus,
         other => CodecKind::Unknown(other.get_codec_name().to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec_common::audio::{
+        AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
+    };
+
+    #[test]
+    fn live_opus_indexes_demuxed_payloads_and_rejects_multistream_layouts() {
+        let mut live = LiveSessionAccumulator::new("audio", InputFormat::Rtsp);
+        let config = |channels| {
+            let config = AudioConfig::Opus(OpusConfig {
+                channels,
+                ..Default::default()
+            });
+            StreamMediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: config.audio_format().unwrap(),
+                config: Box::new(config),
+            }
+        };
+        let packet = |payload: &'static [u8]| StreamMediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo, // Transport defaults are not packet channel counts.
+                12_500_000,
+            ),
+            payload: Bytes::from_static(payload),
+        };
+        let mono = b"\xf8\xff\xfe";
+        for (i, frame) in [
+            config(ChannelLayout::Stereo),
+            packet(mono),
+            config(ChannelLayout::Channels(6)),
+            packet(mono),
+            config(ChannelLayout::Stereo),
+            packet(b"\xfc\xff\xfe"),
+            packet(b"\xff"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.push_media_frame(SequencedMediaFrame {
+                frame_seq: i as u64,
+                received_at: Instant::now(),
+                frame,
+            });
+        }
+        let session = live.snapshot();
+        assert!(session.frames[0].payload_range.is_empty());
+        let first = &session.frames[1];
+        assert_eq!(first.codec, CodecKind::Opus);
+        assert_eq!(session.track(first.track_id).unwrap().channels, Some(1));
+        assert_eq!(
+            session
+                .source
+                .slice_bytes(first.payload_range.clone())
+                .unwrap()
+                .as_ref(),
+            mono
+        );
+        assert_eq!(session.frame_time(first.id).unwrap().micros(), 12_500);
+        assert_eq!(first.duration_ms, Some(20));
+        assert!(matches!(session.frames[3].codec, CodecKind::Unknown(_)));
+        let last = &session.frames[5];
+        assert_eq!(last.codec, CodecKind::Opus);
+        assert_eq!(session.track(last.track_id).unwrap().channels, Some(2));
+        assert_eq!(
+            session.track(last.track_id).unwrap().sample_rate,
+            Some(48_000)
+        );
+        assert!(session.frames[6].is_corrupted);
     }
 }

@@ -15,7 +15,7 @@ pub use types::{
     DecodeGen, DecodeSummary, FilterPreset, FrontendCapabilities, InspectorDataMode, InspectorTab,
     ListViewTab, NavEntry, NavHistory, OverlayState, ScrollRequest, ScrollTarget, SessionId,
     SessionSlot, SyncLink, SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay,
-    TimelineDimension, TimelineTypeFilter, WorkspaceMode,
+    TimelineDimension, TimelineTypeFilter, TransportView, WorkspaceMode,
 };
 
 #[cfg(test)]
@@ -80,6 +80,352 @@ mod tests {
         assert!(engine.active_tab().filter.filter_match_cursor.is_some());
         engine.reduce(AppCommand::StepFilterMatch { forward: false });
         assert!(engine.active_tab().filter.filter_match_cursor.is_some());
+    }
+
+    #[test]
+    fn syntax_navigation_follows_visible_rows_and_reveals_watched_fields() {
+        let mut engine = make_demo_engine();
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        let field = view.tree.find_by_path("tag_type").unwrap();
+        let parent = field.parent.unwrap();
+        let fold = AppCommand::TogglePathCollapsed {
+            target: view.target,
+            path: view.tree.node_path(parent),
+        };
+        engine.reduce(AppCommand::SelectSyntaxNode(field.id));
+        engine.reduce(fold.clone());
+        let tab = engine.active_tab();
+        assert_eq!(tab.selection.selected_node_id, Some(parent));
+        let visible = tab.visible_syntax_nodes();
+        assert!(!visible.contains(&field.id));
+        let i = visible.iter().position(|&id| id == parent).unwrap();
+        engine.reduce(AppCommand::StepSyntaxNode { forward: true });
+        assert_eq!(
+            engine.active_tab().selection.selected_node_id,
+            Some(visible[i + 1])
+        );
+        engine.reduce(AppCommand::StepSyntaxNode { forward: false });
+        assert_eq!(engine.active_tab().selection.selected_node_id, Some(parent));
+        assert!(
+            !engine
+                .active_tab()
+                .visible_syntax_nodes()
+                .contains(&field.id)
+        );
+        for _ in 0..2 {
+            let effects = engine.reduce(AppCommand::SelectSyntaxNode(field.id));
+            assert!(
+                matches!(effects.as_slice(), [AppEffect::Scroll(ScrollRequest {
+                target: ScrollTarget::SyntaxNode(id), ..
+            })] if *id == field.id)
+            );
+            assert!(
+                engine
+                    .active_tab()
+                    .visible_syntax_nodes()
+                    .contains(&field.id)
+            );
+        }
+    }
+
+    #[test]
+    fn script_frames_and_packets_reveal_the_same_amf_field_and_bytes() {
+        let mut engine = make_demo_engine();
+        let session = &engine.active_tab().session;
+        assert!(session.signaling.is_empty());
+        let script = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Script)
+            .unwrap();
+        for anchor in [
+            EntityAnchor::Frame(script.id),
+            EntityAnchor::Packet(script.packet_ids[0]),
+        ] {
+            engine.reduce(AppCommand::SelectAnchor(anchor));
+            let view = engine.active_tab().inspect_view.clone().unwrap();
+            let text = view
+                .tree
+                .find_by_path("script_data.value[0].string")
+                .unwrap();
+            let range = text.span.byte_range();
+            assert_eq!(&view.raw_bytes[range.clone()], b"onMetaData");
+            let script = view.tree.find_by_path("script_data").unwrap();
+            engine.reduce(AppCommand::TogglePathCollapsed {
+                target: view.target,
+                path: view.tree.node_path(script.id),
+            });
+            assert!(
+                !engine
+                    .active_tab()
+                    .visible_syntax_nodes()
+                    .contains(&text.id)
+            );
+            engine.reduce(AppCommand::SelectByteOffset(range.start));
+            let tab = engine.active_tab();
+            assert_eq!(tab.selection.selected_node_id, Some(text.id));
+            assert!(tab.visible_syntax_nodes().contains(&text.id));
+        }
+    }
+
+    #[test]
+    fn inspect_range_keeps_the_whole_scope_instead_of_its_first_bit() {
+        let mut engine = make_demo_engine();
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        let range = view.tree.root().unwrap().span.byte_range();
+        let inspect =
+            |range| AppCommand::ExecuteSemanticAction(ViewTarget::InspectByteRange(range));
+        assert!(engine.reduce(inspect(0..0)).is_empty());
+        assert!(
+            engine
+                .reduce(inspect(0..view.raw_bytes.len() + 1))
+                .is_empty()
+        );
+        assert_eq!(
+            engine.active_tab().inspector_data_mode,
+            InspectorDataMode::Auto
+        );
+        let effects = engine.reduce(inspect(range.clone()));
+        let tab = engine.active_tab();
+        assert_eq!(tab.inspector_data_mode, InspectorDataMode::ForceHex);
+        let node = view
+            .tree
+            .get(tab.selection.selected_node_id.unwrap())
+            .unwrap();
+        assert_eq!(node.span.byte_range(), range);
+        assert!(
+            matches!(effects.as_slice(), [AppEffect::Scroll(ScrollRequest {
+            target: ScrollTarget::HexByte(first), ..
+        })] if *first == range.start)
+        );
+    }
+
+    #[test]
+    fn bit_click_selects_a_field_within_a_shared_byte_and_clears_on_navigation() {
+        let mut engine = make_demo_engine();
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        let field = view.tree.find_by_path("tag_type").unwrap();
+        let position = field.span.start;
+        let offset = position.byte as usize;
+        assert_ne!(position.bit, 0);
+        engine.reduce(AppCommand::SelectByteOffset(offset));
+        assert_ne!(
+            engine.active_tab().selection.selected_node_id,
+            Some(field.id)
+        );
+        engine.reduce(AppCommand::SelectBit(position));
+        let selection = &engine.active_tab().selection;
+        assert_eq!(selection.selected_node_id, Some(field.id));
+        assert_eq!(selection.selected_byte_offset, Some(offset));
+        for command in [
+            AppCommand::SelectBit(wire_codec::BitPos::new(position.byte, 8)),
+            AppCommand::SelectByteOffset(view.raw_bytes.len()),
+            AppCommand::SelectSyntaxNode(wire_codec::NodeId(u32::MAX)),
+        ] {
+            assert!(engine.reduce(command).is_empty());
+            assert_eq!(
+                engine.active_tab().selection.selected_node_id,
+                Some(field.id)
+            );
+        }
+        engine.reduce(AppCommand::ClearSelection);
+        assert!(engine.active_tab().selection.selected_node_id.is_none());
+        assert!(engine.active_tab().selection.selected_byte_offset.is_none());
+        engine.reduce(AppCommand::SelectBit(position));
+        engine.reduce(AppCommand::StepFrame(1));
+        assert!(engine.active_tab().selection.selected_byte_offset.is_none());
+    }
+
+    #[test]
+    fn inspector_follows_explicit_drill_downs_and_stays_put_on_frame_steps() {
+        let mut engine = make_demo_engine();
+        let subunit = engine.active_tab().session.sub_units.first().unwrap().id;
+        engine.reduce(AppCommand::StepProblem { forward: true });
+        assert!(engine.active_tab().selection.selected_issue.is_some());
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::Problems);
+        engine.reduce(AppCommand::StepFrame(1));
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::Problems);
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(subunit)));
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::SyntaxHex);
+    }
+
+    #[test]
+    fn problem_navigation_visits_siblings_and_packet_only_issues_in_both_directions() {
+        use analyzer_core::{DiagnosticId, DiagnosticIssue, DiagnosticSeverity, PacketId};
+
+        let mut engine = make_demo_engine();
+        let tab = engine.active_tab_mut();
+        let frame = tab.selection.selected_frame.unwrap();
+        let video = tab.session.frame(frame).unwrap().track_id;
+        let session = std::sync::Arc::make_mut(&mut tab.session);
+        session.diagnostics = Default::default();
+        for (index, frame_id) in [Some(frame), Some(frame), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            session.diagnostics.push(DiagnosticIssue {
+                id: DiagnosticId(index as u32),
+                code: format!("test-{index}"),
+                severity: DiagnosticSeverity::Warning,
+                title: String::new(),
+                detail: String::new(),
+                frame_id,
+                packet_id: Some(PacketId(index as u32)),
+                timestamp_ms: None,
+            });
+        }
+
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Issue(DiagnosticId(
+            0,
+        ))));
+        for (forward, expected) in [
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (true, 0),
+            (false, 3),
+            (false, 2),
+        ] {
+            engine.reduce(AppCommand::StepProblem { forward });
+            assert_eq!(
+                engine.active_tab().selection.selected_issue,
+                Some(DiagnosticId(expected))
+            );
+        }
+        engine.reduce(AppCommand::ToggleTrackFilter(video));
+        engine.reduce(AppCommand::StepProblem { forward: false });
+        assert_eq!(
+            engine.active_tab().selection.selected_issue,
+            Some(DiagnosticId(3))
+        );
+    }
+
+    #[test]
+    fn comparison_uses_media_clocks_and_retains_the_matching_packet_on_swap() {
+        let mut engine = make_demo_engine();
+        let first = engine.active_tab;
+        let second = engine.tabs[1].id;
+        let key = engine
+            .active_tab()
+            .session
+            .frames
+            .iter()
+            .find(|frame| frame.kind == FrameKind::VideoKey)
+            .unwrap();
+        let fid = key.id;
+        let pid = key.packet_ids[0];
+        assert_eq!(key.dts_ms, 0);
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(fid)));
+        engine.reduce(AppCommand::SetSecondaryTab(Some(second)));
+        for mode in [
+            SyncMode::Pts,
+            SyncMode::Dts,
+            SyncMode::FrameIndex,
+            SyncMode::ArrivalUs,
+        ] {
+            engine.reduce(AppCommand::SetSyncLink(SyncLink { mode, locked: true }));
+            let matched = engine.comparison_match().unwrap();
+            assert_eq!(matched.delta, 0);
+            let b = &engine.secondary_tab().unwrap().selection;
+            assert_eq!(b.selected_frame, Some(fid), "{mode:?}");
+            assert_eq!(b.anchor, matched.anchor);
+        }
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.selected_packet,
+            Some(pid)
+        );
+        engine.reduce(AppCommand::SwitchTab(second));
+        assert_eq!(engine.secondary_tab, Some(first));
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.anchor,
+            EntityAnchor::Packet(pid)
+        );
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::ContainerHeader));
+        assert_eq!(engine.comparison_match(), None);
+    }
+
+    #[test]
+    fn arrival_sync_uses_the_closest_fragment_for_both_delta_and_reverse_lookup() {
+        use analyzer_core::{
+            ByteSource, InputFormat, PacketId, SessionBuilder, SessionOrigin, ingest,
+        };
+
+        let source = ByteSource::from_bytes("b.flv", demo::build_demo_flv_bytes());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        let frame = draft
+            .frames
+            .iter_mut()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap();
+        let first = frame.packet_ids[0];
+        let mut last = draft.packets[first.0 as usize].clone();
+        // A's matching packet is at 33 ms. The first fragment in B arrives
+        // closer to A's previous video frame and the second just after 33 ms.
+        draft.packets[first.0 as usize].arrival_us = 10_000;
+        last.index = draft.packets.len();
+        last.id = PacketId(last.index as u32);
+        last.arrival_us += 50;
+        let fragment = last.id;
+        frame.packet_ids.push(fragment);
+        draft.packets.push(last);
+        let b = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
+            .snapshot(source, &mut draft);
+        let a = AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(
+            vec![("a".into(), None, a), ("b".into(), None, b)],
+            FrontendCapabilities::gpui(),
+        );
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(first)));
+        engine.reduce(AppCommand::SetSyncLink(SyncLink {
+            mode: SyncMode::ArrivalUs,
+            locked: true,
+        }));
+        assert_eq!(engine.comparison_match().unwrap().delta, 50);
+        let b = engine.secondary_tab().unwrap();
+        assert_eq!(b.selection.selected_packet, Some(fragment));
+        engine.reduce(AppCommand::SwitchTab(b.id));
+        assert_eq!(engine.comparison_match().unwrap().delta, -50);
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.selected_packet,
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn clock_matching_rejects_config_tags_and_exit_clears_both_roles() {
+        for close_primary in [true, false] {
+            let mut engine = make_demo_engine();
+            let config = engine
+                .active_tab()
+                .session
+                .frames
+                .iter()
+                .find(|frame| frame.kind == FrameKind::Config)
+                .unwrap()
+                .id;
+            engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(config)));
+            let lock = SyncLink {
+                mode: SyncMode::Dts,
+                locked: true,
+            };
+            engine.reduce(AppCommand::SetSyncLink(lock));
+            assert_eq!(engine.comparison_match(), None);
+            engine.reduce(AppCommand::SetSecondaryTab(None));
+            assert_eq!(engine.sync_link, SyncLink::default());
+            engine.reduce(AppCommand::SetSyncLink(SyncLink::default()));
+            assert_eq!(engine.secondary_tab, None);
+            engine.reduce(AppCommand::SetSyncLink(lock));
+            let close = if close_primary {
+                engine.active_tab
+            } else {
+                engine.secondary_tab.unwrap()
+            };
+            engine.reduce(AppCommand::CloseTab(close));
+            assert_eq!(engine.secondary_tab, None);
+            assert_eq!(engine.sync_link, SyncLink::default());
+            engine.reduce(AppCommand::SetSyncLink(lock));
+            assert_eq!(engine.sync_link, SyncLink::default());
+        }
     }
 
     #[test]
@@ -354,15 +700,58 @@ mod tests {
     }
 
     #[test]
+    fn strip_transport_is_scoped_to_the_requested_capture_and_survives_stop() {
+        let mut engine = make_demo_engine();
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/stream.flv".into(),
+            strip_transport: true,
+        });
+        let AppEffect::StartLiveCapture {
+            task_id,
+            strip_transport: true,
+            ..
+        } = effects[0]
+        else {
+            panic!("missing strip option")
+        };
+        let session = engine
+            .active_tab()
+            .session
+            .as_ref()
+            .clone()
+            .with_origin(analyzer_core::SessionOrigin::ReconstructedFlv);
+        engine.apply_event(AppEvent::LiveSessionStarted {
+            task_id,
+            title: "media".into(),
+            session: PreparedSession::new(session.clone()),
+        });
+        let sid = engine.active_tab;
+        engine.apply_event(AppEvent::LiveEnded {
+            session_id: sid,
+            session: PreparedSession::new(session),
+        });
+        engine.reduce(AppCommand::SetStripTransport(false));
+        engine.reduce(AppCommand::SetListTab(ListViewTab::Transport));
+        assert_eq!(
+            engine.active_tab().transport_view,
+            TransportView::NotCaptured
+        );
+        assert_eq!(engine.active_tab().list_tab, ListViewTab::MediaFrames);
+        assert_eq!(engine.tabs[0].transport_view, TransportView::Full);
+    }
+
+    #[test]
     fn live_start_keeps_its_destination_after_a_switch_and_rejects_foreign_snapshots() {
         let mut engine = make_demo_engine();
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "https://example.test/live".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/live".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };
         let sid = engine.pending_live_session(task_id).unwrap();
+        assert!(engine.live_start_pending());
         let target = engine.tabs[1].id;
         engine.reduce(AppCommand::SwitchTab(target));
         let source = engine.tabs[0].session.clone();
@@ -373,6 +762,7 @@ mod tests {
             session: PreparedSession::from_arc(source.clone()),
         };
         engine.apply_event(started.clone());
+        assert!(!engine.live_start_pending());
         assert_eq!(engine.active_tab, target);
         assert_eq!(engine.pending_live_session(task_id), None);
         assert!(engine.apply_event(started).is_empty());
@@ -391,9 +781,10 @@ mod tests {
         let mut engine = make_demo_engine();
         let primary = engine.active_tab;
         let target = engine.active_tab().selection.selected_frame;
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "https://example.test/live".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/live".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };
@@ -424,6 +815,10 @@ mod tests {
         );
         assert!(engine.secondary_tab().unwrap().live.following);
         engine.reduce(AppCommand::SetSyncLink(SyncLink::default()));
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.selected_frame,
+            tail
+        );
         snapshot.revision += 1;
         engine.apply_event(AppEvent::LiveSnapshot {
             session_id: live,
@@ -463,6 +858,65 @@ mod tests {
         engine.apply_event(AppEvent::FrameDecoded(summary));
         assert_eq!(engine.status_message, Some(("new tab".into(), false)));
         assert!(engine.active_tab().decode_summary.is_none());
+    }
+
+    #[test]
+    fn audio_and_video_share_one_selection_generation_but_not_results() {
+        let mut engine = make_demo_engine();
+        let tab = engine.active_tab();
+        let session_id = tab.id;
+        let video = tab.selection.selected_frame.unwrap();
+        let audio = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .id;
+        let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(id));
+        let effects = engine.reduce(select(audio));
+        let decode_gen = engine.active_tab().decode_gen;
+        assert!(effects.contains(&AppEffect::DecodeFrame {
+            session_id,
+            frame_id: audio,
+            decode_gen
+        }));
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(audio));
+        // Even a matching ID and generation cannot attach a video error to audio.
+        engine.apply_event(AppEvent::FrameDecoded(DecodeSummary {
+            session_id,
+            frame_id: audio,
+            decode_gen,
+            width: 0,
+            height: 0,
+            corrupted: true,
+            error: Some("wrong decoder".into()),
+        }));
+        assert!(engine.active_tab().decode_summary.is_none());
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(audio));
+
+        let ready = |decode_gen| AppEvent::AudioDecoded {
+            session_id,
+            frame_id: audio,
+            decode_gen,
+        };
+        engine.reduce(select(video));
+        engine.apply_event(ready(decode_gen));
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(video));
+        engine.reduce(select(audio));
+        engine.apply_event(ready(decode_gen));
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(audio));
+        let current = engine.active_tab().decode_gen;
+        engine.apply_event(ready(current));
+        assert!(engine.active_tab().pending_decode_frame.is_none());
+        assert!(
+            !engine
+                .reduce(select(audio))
+                .iter()
+                .any(|e| matches!(e, AppEffect::DecodeFrame { .. }))
+        );
+        assert!(engine.active_tab().decode_summary.is_none());
+        assert_eq!(engine.active_tab().decode_gen, current);
     }
 
     #[test]
@@ -564,9 +1018,10 @@ mod tests {
         let pid = key.packet_ids.remove(0);
         draft.packets[pid.0 as usize].frame_id = None;
         let mut engine = make_demo_engine();
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "https://example.test/live".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/live".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };
@@ -584,7 +1039,13 @@ mod tests {
         );
         let tab = engine.active_tab();
         assert_eq!(tab.selection.selected_frame, None);
-        assert!(matches!(tab.stage_data, StageDataKind::Signaling { .. }));
+        assert!(matches!(
+            tab.stage_data,
+            StageDataKind::Metadata {
+                label: "Packet",
+                ..
+            }
+        ));
         let view = tab.inspect_view.clone().unwrap();
         let node = view.tree.nodes.last().unwrap().id;
         engine.reduce(AppCommand::SelectSyntaxNode(node));
@@ -659,9 +1120,10 @@ mod tests {
             let mut draft = ingest::flv::ingest_flv(&source).unwrap();
             PreparedSession::new(builder.snapshot(source, &mut draft))
         };
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "http://localhost/live.flv".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "http://localhost/live.flv".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };

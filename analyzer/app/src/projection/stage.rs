@@ -1,5 +1,6 @@
 use analyzer_core::{
-    AnalysisSession, CodecKind, EntityAnchor, FrameId, FrameKind, InspectTarget, SubUnitId, TrackId,
+    AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
+    SubUnitId, TrackId, TransportId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -13,20 +14,6 @@ pub struct SummaryRow {
 pub struct SummarySection {
     pub title: String,
     pub rows: Vec<SummaryRow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AudioEnvelopeBar {
-    pub frame_id: FrameId,
-    pub dts_ms: i64,
-    pub energy: f32,
-    pub is_dtx: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AudioEnvelopeWindow {
-    pub bars: Vec<AudioEnvelopeBar>,
-    pub current_pos: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +38,6 @@ pub struct AudioMetaSummary {
     pub duration_ms: Option<i64>,
     pub byte_len: usize,
     pub approx_kbps: Option<u32>,
-    pub is_dtx: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +93,6 @@ pub enum StageDataKind {
         frame_id: FrameId,
         params: AudioMetaSummary,
         av_offset_ms: Option<i64>,
-        envelope_window: AudioEnvelopeWindow,
     },
     Config {
         title: String,
@@ -115,12 +100,26 @@ pub enum StageDataKind {
         sections: Vec<SummarySection>,
         sub_units: Vec<(SubUnitId, String)>,
     },
+    Metadata {
+        label: &'static str,
+        protocol: String,
+        headline: String,
+        sections: Vec<SummarySection>,
+    },
+    Transport {
+        id: TransportId,
+        direction: &'static str,
+        protocol: String,
+        headline: String,
+        sections: Vec<SummarySection>,
+        preview: Option<(&'static str, String)>,
+    },
     Signaling {
         direction: SignalingDirection,
         protocol: String,
         headline: String,
         sections: Vec<SummarySection>,
-        raw_preview: Option<String>,
+        preview: Option<(&'static str, String)>,
     },
     Telemetry {
         title: String,
@@ -138,6 +137,75 @@ pub enum StageDataKind {
     },
 }
 
+fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
+    match record.kind {
+        HttpPartKind::Request | HttpPartKind::Response => Some((
+            "HTTP · raw text",
+            std::str::from_utf8(&record.bytes).ok()?.to_owned(),
+        )),
+        HttpPartKind::Chunk => {
+            // The rest can be binary media. Keep the size line and any extensions verbatim.
+            let (line, _) = record.bytes.split_at_checked(record.data_range.start)?;
+            let line = std::str::from_utf8(line).ok()?.strip_suffix("\r\n")?;
+            Some(("Chunk size in hex · extensions", line.to_owned()))
+        }
+        HttpPartKind::Body => None,
+    }
+}
+
+fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKind {
+    let Some(event) = session.transport_event(id) else {
+        return StageDataKind::Empty {
+            hint: "Transport event not found",
+        };
+    };
+    let direction = match event.direction.as_str() {
+        "Tx" | "TX" => "Client → Server",
+        "Rx" | "RX" => "Server → Client",
+        _ => "Connection",
+    };
+    let http = event.http.as_ref();
+    let size = http.map_or_else(|| event.byte_range.len(), |record| record.bytes.len());
+    let mut rows = vec![
+        SummaryRow {
+            key: "Arrival".into(),
+            value: format!("{:.2} ms", event.timestamp_us as f64 / 1000.),
+        },
+        SummaryRow {
+            key: "Record".into(),
+            value: if size == 0 {
+                "Metadata only".into()
+            } else {
+                format!("{size} B")
+            },
+        },
+    ];
+    if let Some(record) = http
+        && record.kind == HttpPartKind::Chunk
+    {
+        let payload = record.data_range.len();
+        rows.push(SummaryRow {
+            key: "Chunk data".into(),
+            value: format!("{payload} B"),
+        });
+        rows.push(SummaryRow {
+            key: "Framing".into(),
+            value: format!("{} B", size.saturating_sub(payload)),
+        });
+    }
+    StageDataKind::Transport {
+        id,
+        direction,
+        protocol: event.protocol.clone(),
+        headline: event.summary.clone(),
+        sections: vec![SummarySection {
+            title: "Transport".into(),
+            rows,
+        }],
+        preview: http.and_then(http_preview),
+    }
+}
+
 /// Project an [`EntityAnchor`] into Zone 3's primary pure-data Stage presentation model.
 pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> StageDataKind {
     match anchor {
@@ -150,8 +218,8 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 if let Some(fid) = pkt.frame_id {
                     return project_frame_stage(session, fid);
                 }
-                return StageDataKind::Signaling {
-                    direction: SignalingDirection::NetworkPacket,
+                return StageDataKind::Metadata {
+                    label: "Packet",
                     protocol: pkt.protocol.clone(),
                     headline: format!("Packet #{} · {}", pkt.index, pkt.summary),
                     sections: vec![SummarySection {
@@ -179,13 +247,13 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                             },
                         ],
                     }],
-                    raw_preview: None,
                 };
             }
             StageDataKind::Empty {
                 hint: "Packet not found in session",
             }
         }
+        EntityAnchor::Transport(id) => project_transport(session, id),
         EntityAnchor::Signaling(sig_id) => {
             let Some(sig) = session.signaling_event(sig_id) else {
                 return StageDataKind::Empty {
@@ -193,9 +261,35 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 };
             };
             let dir = match sig.direction.as_str() {
-                "C->S" | "Outbound" | "Request" => SignalingDirection::ClientToServer,
-                "S->C" | "Inbound" | "Response" => SignalingDirection::ServerToClient,
+                "C->S" | "C -> S" | "Outbound" | "Request" | "Tx" | "TX" => {
+                    SignalingDirection::ClientToServer
+                }
+                "S->C" | "S -> C" | "Inbound" | "Response" | "Rx" | "RX" => {
+                    SignalingDirection::ServerToClient
+                }
+                "STREAM" => SignalingDirection::LocalMeta,
                 _ => SignalingDirection::NetworkPacket,
+            };
+            let (source, preview) = if let Some(text) = sig.redacted_transcript() {
+                (
+                    format!("{} B · redacted transcript", text.len()),
+                    Some(("Redacted transcript · local offsets only", text.to_owned())),
+                )
+            } else if sig.byte_range.is_empty() {
+                (
+                    "Metadata only".to_owned(),
+                    sig.raw_text.clone().map(|t| ("Event summary", t)),
+                )
+            } else {
+                let label = if dir == SignalingDirection::LocalMeta {
+                    "Decoded metadata"
+                } else {
+                    "Message text"
+                };
+                (
+                    format!("{} B · source", sig.byte_range.len()),
+                    sig.raw_text.clone().map(|t| (label, t)),
+                )
             };
             StageDataKind::Signaling {
                 direction: dir,
@@ -217,12 +311,12 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                             value: format!("{:.2} ms", sig.timestamp_us as f64 / 1000.0),
                         },
                         SummaryRow {
-                            key: "Size".to_owned(),
-                            value: format!("{} B", sig.byte_range.len()),
+                            key: "Bytes".to_owned(),
+                            value: source,
                         },
                     ],
                 }],
-                raw_preview: sig.raw_text.clone(),
+                preview,
             }
         }
         EntityAnchor::Issue(diag_id) => {
@@ -381,15 +475,12 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             },
         },
         FrameKind::Audio => {
-            let is_dtx = session.frame_byte_len(frame.id) <= 4
-                || (frame.codec == CodecKind::Opus && session.frame_byte_len(frame.id) <= 8);
             let approx_kbps = frame
                 .duration_ms
                 .filter(|&d| d > 0)
                 .map(|d| ((session.frame_byte_len(frame.id) as u64 * 8) / d as u64) as u32);
             let av_offset_ms = nearest_video_pts(session, frame.pts_ms)
                 .map(|v_pts| frame.pts_ms.saturating_sub(v_pts));
-            let envelope_window = build_audio_envelope_window(session, frame_id, 18);
 
             StageDataKind::Audio {
                 frame_id,
@@ -402,10 +493,8 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                     duration_ms: frame.duration_ms,
                     byte_len: session.frame_byte_len(frame.id),
                     approx_kbps,
-                    is_dtx,
                 },
                 av_offset_ms,
-                envelope_window,
             }
         }
         FrameKind::Config => {
@@ -469,38 +558,51 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             }
         }
         FrameKind::Script | FrameKind::Signaling => {
-            let direction = if frame.kind == FrameKind::Script {
-                SignalingDirection::LocalMeta
+            let script = frame.kind == FrameKind::Script;
+            let protocol = frame.codec.short_name().to_owned();
+            let headline = frame.summary.clone();
+            let sections = vec![SummarySection {
+                title: if script {
+                    "Script Metadata"
+                } else {
+                    "Control Frame"
+                }
+                .into(),
+                rows: vec![
+                    SummaryRow {
+                        key: "Frame Index".to_owned(),
+                        value: format!("#{}", frame.index),
+                    },
+                    SummaryRow {
+                        key: "Timestamp".to_owned(),
+                        value: format!("DTS {} ms · PTS {} ms", frame.dts_ms, frame.pts_ms),
+                    },
+                    SummaryRow {
+                        key: "Byte Range".to_owned(),
+                        value: format!(
+                            "0x{:06x}..0x{:06x} ({} B)",
+                            frame.byte_range.start,
+                            frame.byte_range.end,
+                            session.frame_byte_len(frame.id)
+                        ),
+                    },
+                ],
+            }];
+            if script {
+                StageDataKind::Metadata {
+                    label: "Container Meta",
+                    protocol,
+                    headline,
+                    sections,
+                }
             } else {
-                SignalingDirection::NetworkPacket
-            };
-            StageDataKind::Signaling {
-                direction,
-                protocol: frame.codec.short_name().to_owned(),
-                headline: frame.summary.clone(),
-                sections: vec![SummarySection {
-                    title: "Metadata / Control Frame".to_owned(),
-                    rows: vec![
-                        SummaryRow {
-                            key: "Frame Index".to_owned(),
-                            value: format!("#{}", frame.index),
-                        },
-                        SummaryRow {
-                            key: "Timestamp".to_owned(),
-                            value: format!("DTS {} ms · PTS {} ms", frame.dts_ms, frame.pts_ms),
-                        },
-                        SummaryRow {
-                            key: "Byte Range".to_owned(),
-                            value: format!(
-                                "0x{:06x}..0x{:06x} ({} B)",
-                                frame.byte_range.start,
-                                frame.byte_range.end,
-                                session.frame_byte_len(frame.id)
-                            ),
-                        },
-                    ],
-                }],
-                raw_preview: None,
+                StageDataKind::Signaling {
+                    direction: SignalingDirection::NetworkPacket,
+                    protocol,
+                    headline,
+                    sections,
+                    preview: None,
+                }
             }
         }
     }
@@ -558,7 +660,7 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
                         value: format!("{} B", sub.byte_range.len()),
                     }],
                 }],
-                raw_preview: preview,
+                preview: preview.map(|text| ("Message text", text)),
             }
         }
         _ => project_frame_stage(session, sub.frame_id),
@@ -573,52 +675,4 @@ fn nearest_video_pts(session: &AnalysisSession, audio_pts: i64) -> Option<i64> {
         .filter_map(|track| session.frame(session.nearest_presentation(track.id, audio_pts)?))
         .min_by_key(|frame| frame.pts_ms.abs_diff(audio_pts))
         .map(|frame| frame.pts_ms)
-}
-
-fn build_audio_envelope_window(
-    session: &AnalysisSession,
-    current_id: FrameId,
-    half_span: usize,
-) -> AudioEnvelopeWindow {
-    let Some(current) = session.frame(current_id) else {
-        return AudioEnvelopeWindow {
-            bars: Vec::new(),
-            current_pos: 0,
-        };
-    };
-    let ids = session.track_frames(current.track_id);
-    let center = ids.partition_point(|id| *id < current_id);
-    let start = center.saturating_sub(half_span);
-    let end = (center + half_span + 1).min(ids.len());
-    let slice: Vec<_> = ids
-        .range(start..end)
-        .filter_map(|id| session.frame(*id))
-        .filter(|f| f.kind == FrameKind::Audio)
-        .collect();
-    let pos = slice.partition_point(|f| f.id < current_id);
-    let max_bytes = slice
-        .iter()
-        .map(|f| session.frame_byte_len(f.id))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-
-    let bars = slice
-        .iter()
-        .map(|f| {
-            let len = session.frame_byte_len(f.id);
-            let is_dtx = len <= 4 || (f.codec == CodecKind::Opus && len <= 8);
-            AudioEnvelopeBar {
-                frame_id: f.id,
-                dts_ms: f.dts_ms,
-                energy: (len as f32 / max_bytes as f32).clamp(0.08, 1.0),
-                is_dtx,
-            }
-        })
-        .collect();
-
-    AudioEnvelopeWindow {
-        bars,
-        current_pos: pos,
-    }
 }

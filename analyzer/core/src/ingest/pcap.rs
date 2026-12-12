@@ -316,7 +316,7 @@ fn process_captured_packets(
     };
 
     let mut sig_track_idx: Option<usize> = None;
-    let mut rtp_streams: HashMap<u32, RtpStreamState> = HashMap::new();
+    let mut rtp_streams: HashMap<(u32, Option<u8>), RtpStreamState> = HashMap::new();
     let base_ts_us = captured.first().map(|c| c.timestamp_us).unwrap_or(0);
 
     for cap in captured {
@@ -457,7 +457,7 @@ fn classify_media_or_rtsp_payload(
     rel_ms: i64,
     draft: &mut IngestDraft,
     sig_track_idx: &mut Option<usize>,
-    rtp_streams: &mut HashMap<u32, RtpStreamState>,
+    rtp_streams: &mut HashMap<(u32, Option<u8>), RtpStreamState>,
 ) {
     let payload = &bytes[l7_range.clone()];
 
@@ -543,12 +543,20 @@ fn classify_media_or_rtsp_payload(
                 classify_rtp_media(pt, rtp_body);
 
             let tracks_len = draft.tracks.len() as u32;
-            let state = rtp_streams.entry(ssrc).or_insert_with(|| {
+            // G.711 can share an SSRC with dynamic payloads. Keep its 8 kHz
+            // timebase and access units separate even for identical timestamps.
+            let static_audio_pt = matches!(pt, 0 | 8).then_some(pt);
+            let stream_key = (ssrc, static_audio_pt);
+            let state = rtp_streams.entry(stream_key).or_insert_with(|| {
                 let tid = TrackId(tracks_len);
                 let (kind, clock_hz, label) = if is_audio {
                     (
                         TrackKind::Audio,
-                        48_000,
+                        if static_audio_pt.is_some() {
+                            8_000
+                        } else {
+                            48_000
+                        },
                         format!("RTP Audio SSRC 0x{ssrc:08x}"),
                     )
                 } else {
@@ -567,8 +575,8 @@ fn classify_media_or_rtsp_payload(
                     decoder_config: None,
                     width: None,
                     height: None,
-                    sample_rate: if is_audio { Some(48_000) } else { None },
-                    channels: None,
+                    sample_rate: is_audio.then_some(clock_hz),
+                    channels: static_audio_pt.map(|_| 1),
                 });
                 RtpStreamState {
                     track_id: tid,
@@ -595,12 +603,17 @@ fn classify_media_or_rtsp_payload(
             let rtp_pts_ms = time.micros() / 1000;
 
             let pkt_id = PacketId(draft.packets.len() as u32);
+            let inferred = if codec == CodecKind::Opus {
+                " [inferred Opus]"
+            } else {
+                ""
+            };
             let pkt_summary = format!(
-                "RTP PT={pt} seq={seq} ts={ts}{}",
+                "RTP PT={pt} seq={seq} ts={ts}{}{inferred}",
                 if rtp_hdr.marker { " [M]" } else { "" }
             );
 
-            // Reassemble packets sharing `(ssrc, rtp_timestamp)` into one `MediaFrame`
+            // Reassemble packets at the same timestamp within this stream.
             let frame_id = match state.last_au {
                 Some((prev_ts, existing_fid)) if prev_ts == ts => {
                     let frame = &mut draft.frames[existing_fid.0 as usize];
@@ -623,7 +636,7 @@ fn classify_media_or_rtsp_payload(
                     });
                     frame.sub_units.push(sub_id);
                     frame.summary = format!(
-                        "{} AU ({} RTP pkts)",
+                        "{} AU ({} RTP pkts){inferred}",
                         frame.codec.short_name(),
                         frame.packet_ids.len()
                     );
@@ -665,7 +678,7 @@ fn classify_media_or_rtsp_payload(
                         packet_ids: vec![pkt_id],
                         is_corrupted: false,
                         is_error_propagated: false,
-                        summary: format!("RTP seq={seq} PT={pt}"),
+                        summary: format!("RTP seq={seq} PT={pt}{inferred}"),
                     });
                     draft.frame_times.insert(fid, time);
                     state.last_au = Some((ts, fid));
@@ -820,12 +833,19 @@ fn ensure_sig_track(tracks: &mut Vec<MediaTrack>, slot: &mut Option<usize>) -> T
 }
 
 fn classify_rtp_media(pt: u8, rtp_body: &[u8]) -> (bool, CodecKind, bool, InspectTarget) {
-    // Static audio PTs (0=PCMU, 8=PCMA) or common dynamic Opus/AAC PT=111
-    if matches!(pt, 0 | 8 | 111 | 97) && rtp_body.len() < 400 {
-        // Heuristic: check if H.264 NAL type looks cleanly non-audio when PT=97 vs 96
-        if pt != 97 {
-            return (true, CodecKind::Opus, false, InspectTarget::RtpPacket);
-        }
+    // Static G.711 payload types are independent of packet size. Dynamic PT 111
+    // remains a display heuristic until the capture can bind RTP streams to SDP.
+    if matches!(pt, 0 | 8) {
+        let name = if pt == 0 { "PCMU" } else { "PCMA" };
+        return (
+            true,
+            CodecKind::Unknown(name.into()),
+            false,
+            InspectTarget::RtpPacket,
+        );
+    }
+    if pt == 111 && rtp_body.len() < 400 {
+        return (true, CodecKind::Opus, false, InspectTarget::RtpPacket);
     }
 
     if let Some(&b0) = rtp_body.first() {
@@ -1017,6 +1037,46 @@ mod tests {
         raw.extend_from_slice(data);
         raw.extend_from_slice(&[0, 2]);
         raw.into()
+    }
+
+    #[test]
+    fn static_g711_payloads_never_use_the_inferred_opus_clock() {
+        let mut draft = IngestDraft::default();
+        let mut streams = HashMap::new();
+        let mut sig = None;
+        let mut start = 0;
+        for (i, (pt, codec, step)) in [
+            (111, CodecKind::Opus, 960u32),
+            (0, CodecKind::Unknown("PCMU".into()), 160),
+            (8, CodecKind::Unknown("PCMA".into()), 160),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Reuse the SSRC and the previous payload's last timestamp.
+            for seq in [0u8, 1] {
+                let mut raw = vec![0x80, pt, 0, (2 * i) as u8 + seq];
+                raw.extend_from_slice(&(start + u32::from(seq) * step).to_be_bytes());
+                raw.extend_from_slice(&[0, 0, 0, 1, 0xf8, 0xff, 0xfe]);
+                let source = ByteSource::from_bytes("rtp", raw.into());
+                classify_media_or_rtsp_payload(
+                    &source,
+                    source.as_slice(),
+                    0..source.len(),
+                    0,
+                    0,
+                    &mut draft,
+                    &mut sig,
+                    &mut streams,
+                );
+            }
+            start += step;
+            assert_eq!(draft.tracks[i].codec, codec);
+            let frame = &draft.frames[2 * i + 1];
+            assert_eq!(frame.codec, codec);
+            assert_eq!(frame.pts_ms, 20);
+            assert_eq!(frame.summary.contains("inferred Opus"), pt == 111);
+        }
     }
 
     #[test]

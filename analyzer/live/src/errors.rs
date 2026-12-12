@@ -5,6 +5,9 @@ pub enum LiveCaptureError {
     #[error("invalid stream URL: {0}")]
     InvalidUrl(String),
 
+    #[error("Strip transport is available only for HTTP-FLV and HTTPS-FLV streams")]
+    StripTransportUnsupported,
+
     #[error("timed out waiting for capture to stop")]
     StopTimeout,
 

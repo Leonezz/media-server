@@ -1,7 +1,8 @@
 use analyzer_app::AppCommand;
+use analyzer_core::ByteBacking;
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::{
@@ -23,20 +24,31 @@ impl InspectorPresenter for RawTextPresenter {
         _cx: &mut App,
     ) -> AnyElement {
         let text = std::str::from_utf8(&ctx.view.raw_bytes).unwrap_or("<non-utf8>");
-        let hl_range = ctx.highlight_span.map(|s| s.byte_range());
+        let hl_range = ctx.selected_node.map(|node| node.span.byte_range());
 
+        let is_http = matches!(ctx.view.backing, ByteBacking::Http { .. });
         let mut offset = 0usize;
         let mut lines = Vec::new();
-        for (line_idx, raw_line) in text.split('\n').enumerate() {
-            let line_len_with_nl = raw_line.len() + 1;
+        for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
             let start = offset;
-            let end = start + raw_line.len();
-            offset += line_len_with_nl;
-            let trimmed = raw_line.trim_end_matches('\r').to_owned();
+            offset += raw_line.len();
+            let (line, delimiter) = if let Some(line) = raw_line.strip_suffix("\r\n") {
+                (line, "CRLF")
+            } else if let Some(line) = raw_line.strip_suffix('\n') {
+                (line, "LF")
+            } else {
+                (raw_line, "")
+            };
+            if ctx
+                .reveal_byte
+                .is_some_and(|byte| (start..offset).contains(&byte))
+            {
+                ctx.text_scroll_handle.scroll_to_item(line_idx);
+            }
             let is_hl = hl_range
                 .as_ref()
-                .is_some_and(|r| r.start < end && r.end > start);
-            lines.push((line_idx, start, trimmed, is_hl));
+                .is_some_and(|r| r.start < offset && r.end > start);
+            lines.push((line_idx, start, line.to_owned(), delimiter, is_hl));
         }
 
         div()
@@ -45,53 +57,84 @@ impl InspectorPresenter for RawTextPresenter {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(ctx.text_scroll_handle)
             .p_2()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .children(lines.into_iter().map(|(idx, byte_off, line, is_hl)| {
-                let svc = ctx.services.clone();
-                div()
-                    .id(("txt-line", idx))
-                    .w_full()
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_sm()
-                    .bg(if is_hl {
-                        colors::accent_blue_dim()
-                    } else {
-                        colors::bg_canvas()
-                    })
-                    .border_1()
-                    .border_color(if is_hl {
-                        colors::accent_blue()
-                    } else {
-                        colors::bg_canvas()
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(move |_ev, window, cx| {
-                        svc.dispatch(AppCommand::SelectByteOffset(byte_off), Some(window), cx);
-                    })
-                    .child(
+            .children(
+                lines
+                    .into_iter()
+                    .map(|(idx, byte_off, line, delimiter, is_hl)| {
+                        let svc = ctx.services.clone();
+                        let delimiter_offset = byte_off + line.len();
                         div()
-                            .w(px(32.))
-                            .text_color(colors::text_muted())
-                            .child(format!("{:02}", idx + 1)),
-                    )
-                    .child(
-                        div()
-                            .text_color(if is_hl {
-                                colors::text_primary()
+                            .id(("txt-line", idx))
+                            .flex_none()
+                            .w_full()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(if is_hl {
+                                colors::accent_blue_dim()
                             } else {
-                                colors::text_secondary()
+                                colors::bg_canvas()
                             })
-                            .child(line),
-                    )
-            }))
+                            .border_1()
+                            .border_color(if is_hl {
+                                colors::accent_blue()
+                            } else {
+                                colors::bg_canvas()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(move |_ev, window, cx| {
+                                svc.dispatch(
+                                    AppCommand::SelectByteOffset(byte_off),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                            .child(
+                                div()
+                                    .w(px(32.))
+                                    .text_color(colors::text_muted())
+                                    .child(format!("{:02}", idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_color(if is_hl {
+                                        colors::text_primary()
+                                    } else {
+                                        colors::text_secondary()
+                                    })
+                                    .child(line),
+                            )
+                            .when(is_http && !delimiter.is_empty(), |el| {
+                                let svc = ctx.services.clone();
+                                el.child(
+                                    div()
+                                        .id(("http-eol", idx))
+                                        .flex_none()
+                                        .text_color(colors::config_cyan())
+                                        .text_size(px(10.))
+                                        .child(delimiter)
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            svc.dispatch(
+                                                AppCommand::SelectByteOffset(delimiter_offset),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        }),
+                                )
+                            })
+                    }),
+            )
             .into_any_element()
     }
 }

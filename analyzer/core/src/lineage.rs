@@ -7,8 +7,8 @@ use tokio_util::bytes::Bytes;
 use crate::{
     detect::InputFormat,
     model::{
-        AnalysisSession, DiagnosticId, FrameId, FrameKind, InspectTarget, PacketId, SignalingId,
-        SubUnitId, SubUnitKind, TrackId,
+        AnalysisSession, DiagnosticId, FrameId, FrameKind, HttpPartKind, InspectTarget, PacketId,
+        SignalingId, SubUnitId, SubUnitKind, TrackId, TransportId,
     },
 };
 
@@ -17,6 +17,7 @@ use crate::{
 pub enum EntityAnchor {
     ContainerHeader,
     TrackConfig(TrackId),
+    Transport(TransportId),
     Packet(PacketId),
     Frame(FrameId),
     SubUnit(SubUnitId),
@@ -49,9 +50,9 @@ impl LayerRole {
     }
 }
 
-/// Backing byte region for an inspected node, carrying both outer enclosing frame/packet
-/// boundaries and the active layer range inside the session's byte source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An inspected node addresses either the session source (with its enclosing
+/// frame/packet bounds) or a self-contained buffer with local byte offsets.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ByteBacking {
     StreamSlice {
         outer_range: Range<usize>,
@@ -61,6 +62,52 @@ pub enum ByteBacking {
         bytes: Bytes,
         source_ranges: Vec<Range<usize>>,
     },
+    /// UTF-8 bytes of a sanitized control transcript. Offsets are local to this
+    /// text and have no mapping to the wire or the exported media source.
+    Redacted { bytes: Bytes },
+    /// Exact bytes of this part, with offsets relative to the part itself.
+    Http {
+        transport_id: TransportId,
+        kind: HttpPartKind,
+        bytes: Bytes,
+    },
+}
+
+impl std::fmt::Debug for ByteBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StreamSlice {
+                outer_range,
+                layer_range,
+            } => f
+                .debug_struct("StreamSlice")
+                .field("outer_range", outer_range)
+                .field("layer_range", layer_range)
+                .finish(),
+            Self::Reassembled {
+                bytes,
+                source_ranges,
+            } => f
+                .debug_struct("Reassembled")
+                .field("len", &bytes.len())
+                .field("source_ranges", source_ranges)
+                .finish(),
+            Self::Redacted { bytes } => f
+                .debug_struct("Redacted")
+                .field("len", &bytes.len())
+                .finish(),
+            Self::Http {
+                transport_id,
+                kind,
+                bytes,
+            } => f
+                .debug_struct("Http")
+                .field("transport_id", transport_id)
+                .field("kind", kind)
+                .field("len", &bytes.len())
+                .finish(),
+        }
+    }
 }
 
 /// How Zone 4 should present the inspected payload by default.
@@ -81,6 +128,7 @@ impl PayloadKind {
             InspectTarget::RtspRequest
             | InspectTarget::RtspResponse
             | InspectTarget::SdpSession => Self::TextUtf8,
+            InspectTarget::Http(kind) if kind.is_text() => Self::TextUtf8,
             _ => Self::Binary,
         }
     }
@@ -278,11 +326,79 @@ impl AnalysisSession {
                     }
                 }
             }
+            EntityAnchor::Transport(id) => {
+                let Some(event) = self.transport_event(id) else {
+                    return LineageStack::default();
+                };
+                let (byte_range, backing, target, payload_kind) = if let Some(http) = &event.http {
+                    (
+                        0..http.bytes.len(),
+                        ByteBacking::Http {
+                            transport_id: id,
+                            kind: http.kind,
+                            bytes: http.bytes.clone(),
+                        },
+                        InspectTarget::Http(http.kind),
+                        http.kind.payload_kind(&http.bytes),
+                    )
+                } else if !event.byte_range.is_empty() {
+                    (
+                        event.byte_range.clone(),
+                        ByteBacking::StreamSlice {
+                            outer_range: event.byte_range.clone(),
+                            layer_range: event.byte_range.clone(),
+                        },
+                        event.inspect_target,
+                        PayloadKind::for_target(event.inspect_target),
+                    )
+                } else {
+                    return LineageStack::default();
+                };
+                LineageStack {
+                    slots: vec![LineageSlot {
+                        role: LayerRole::Transport,
+                        active_idx: 0,
+                        siblings: vec![LineageNode {
+                            label: event.summary.clone(),
+                            badge: event.protocol.clone(),
+                            role: LayerRole::Transport,
+                            byte_range,
+                            backing,
+                            target,
+                            payload_kind,
+                            frame_id: None,
+                            packet_id: None,
+                            sub_unit_id: None,
+                        }],
+                    }],
+                    active_slot: 0,
+                }
+            }
             EntityAnchor::Signaling(sig_id) => {
                 let Some(sig) = self.signaling_event(sig_id) else {
                     return LineageStack::default();
                 };
                 let outer = sig.byte_range.clone();
+                let (byte_range, backing, payload_kind) = if !outer.is_empty() {
+                    (
+                        outer.clone(),
+                        ByteBacking::StreamSlice {
+                            outer_range: outer.clone(),
+                            layer_range: outer.clone(),
+                        },
+                        PayloadKind::for_target(sig.inspect_target),
+                    )
+                } else if let Some(text) = sig.redacted_transcript() {
+                    (
+                        0..text.len(),
+                        ByteBacking::Redacted {
+                            bytes: Bytes::copy_from_slice(text.as_bytes()),
+                        },
+                        PayloadKind::TextUtf8,
+                    )
+                } else {
+                    return LineageStack::default();
+                };
                 let mut slots = vec![LineageSlot {
                     role: LayerRole::Signaling,
                     active_idx: 0,
@@ -290,13 +406,10 @@ impl AnalysisSession {
                         label: sig.summary.clone(),
                         badge: sig.protocol.clone(),
                         role: LayerRole::Signaling,
-                        byte_range: outer.clone(),
-                        backing: ByteBacking::StreamSlice {
-                            outer_range: outer.clone(),
-                            layer_range: outer.clone(),
-                        },
+                        byte_range,
+                        backing,
                         target: sig.inspect_target,
-                        payload_kind: PayloadKind::for_target(sig.inspect_target),
+                        payload_kind,
                         frame_id: sig.frame_id,
                         packet_id: None,
                         sub_unit_id: None,
@@ -467,7 +580,9 @@ impl AnalysisSession {
                 .map(|(i, backing)| {
                     let byte_range = match &backing {
                         ByteBacking::StreamSlice { layer_range, .. } => layer_range.clone(),
-                        ByteBacking::Reassembled { bytes, .. } => 0..bytes.len(),
+                        ByteBacking::Reassembled { bytes, .. }
+                        | ByteBacking::Redacted { bytes }
+                        | ByteBacking::Http { bytes, .. } => 0..bytes.len(),
                     };
                     LineageNode {
                         label: format!("H.264 NAL #{} ({}B)", i, byte_range.len()),

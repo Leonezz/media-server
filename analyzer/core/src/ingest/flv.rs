@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use codec_opus::{head::OpusHead, packet::OpusPacketSummary};
 use flv_formats::{
     header::FLVHeader,
     tag::{
@@ -22,8 +23,7 @@ use crate::{
     ingest::IngestDraft,
     model::{
         CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
-        PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
-        TrackKind,
+        PacketRecord, SubUnit, SubUnitId, SubUnitKind, TrackId, TrackKind,
     },
     source::ByteSource,
 };
@@ -34,6 +34,7 @@ use crate::{
 pub struct FlvTagIndexer {
     video_track_idx: Option<usize>,
     audio_track_idx: Option<usize>,
+    multitrack_audio_idx: Option<usize>,
     script_track_idx: Option<usize>,
     avcc_len_size: u8,
     hvcc_len_size: u8,
@@ -45,6 +46,7 @@ impl Default for FlvTagIndexer {
         Self {
             video_track_idx: None,
             audio_track_idx: None,
+            multitrack_audio_idx: None,
             script_track_idx: None,
             avcc_len_size: 4,
             hvcc_len_size: 4,
@@ -319,6 +321,7 @@ fn process_decoded_flv_tag(
     let FlvTagIndexer {
         video_track_idx,
         audio_track_idx,
+        multitrack_audio_idx,
         script_track_idx,
         avcc_len_size,
         hvcc_len_size,
@@ -487,10 +490,28 @@ fn process_decoded_flv_tag(
             });
         }
         FLVTagBody::Audio { header, body } => {
-            let (codec, is_seq_hdr, sample_rate, channels, summary) = classify_audio_header(header);
+            // Even OneTrack wrappers may interleave different track IDs. Keep the
+            // tag available for inspection/export without assigning one stream's
+            // header or the first HashMap payload to every contained track.
+            let multitrack = matches!(header, AudioTagHeader::Enhanced(ex)
+                if ex.track_type.is_some() && ex.tracks.values().any(|t| t.codec == AudioFourCC::OPUS));
+            let (codec, is_seq_hdr, sample_rate, channels, summary) =
+                classify_audio_header(header, multitrack);
+            let slot = if multitrack {
+                multitrack_audio_idx
+            } else {
+                audio_track_idx
+            };
+            if let Some(idx) = *slot
+                && draft.tracks[idx].codec != codec
+                && (codec == CodecKind::Opus || draft.tracks[idx].codec == CodecKind::Opus)
+            {
+                // Codec changes delimit independent configuration histories.
+                *slot = None;
+            }
             let track_id = ensure_track(
                 &mut draft.tracks,
-                audio_track_idx,
+                slot,
                 TrackKind::Audio,
                 codec.clone(),
                 &format!("Audio ({})", codec.short_name()),
@@ -505,8 +526,12 @@ fn process_decoded_flv_tag(
                 }
             }
 
-            let payload_range =
-                subslice_file_range(tag_range.start, base_ptr, body, body_start_default);
+            let payload_range = subslice_file_range(tag_range.start, base_ptr, body, tag_range.end);
+            let mut summary = if is_seq_hdr && codec == CodecKind::Aac && body.is_empty() {
+                "AAC Sequence Header (empty)".to_owned()
+            } else {
+                summary
+            };
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
 
@@ -535,13 +560,68 @@ fn process_decoded_flv_tag(
 
             let kind = if is_seq_hdr {
                 FrameKind::Config
+            } else if matches!(header, AudioTagHeader::Enhanced(ex) if
+                (codec == CodecKind::Opus || multitrack) && ex.packet_type != AudioPacketType::CodedFrames)
+            {
+                FrameKind::Signaling
             } else {
                 FrameKind::Audio
             };
+            let mut arrival_us = dts_ms.saturating_mul(1000);
+            let mut duration_ms = None;
+            if codec == CodecKind::Opus {
+                let track = &mut draft.tracks[track_id.0 as usize];
+                // OpusHead.input_sample_rate describes the original input, not the PCM clock.
+                track.sample_rate = Some(48_000);
+                if is_seq_hdr {
+                    match OpusHead::decode_from_bytes(body.clone()) {
+                        Ok(head) => {
+                            track.channels = Some(u16::from(head.output_channel_count.get()));
+                            track.decoder_config = Some(body.clone());
+                        }
+                        Err(_) => {
+                            track.channels = None;
+                            track.decoder_config = None;
+                            frame_corrupted = true;
+                        }
+                    }
+                } else if kind == FrameKind::Audio && track.channels.is_none_or(|n| n <= 2) {
+                    match OpusPacketSummary::inspect(body) {
+                        Ok(packet) => {
+                            let channels = u16::from(packet.toc.channels().get());
+                            track.channels.get_or_insert(channels);
+                            let samples = packet.total_samples_48k();
+                            // Preserve fractional milliseconds (e.g. 120 samples) in the summary.
+                            duration_ms = samples
+                                .is_multiple_of(48)
+                                .then_some(i64::from(samples / 48));
+                            summary = format!("Opus · {channels} ch · {:?}", packet.duration());
+                        }
+                        Err(_) => frame_corrupted = true,
+                    }
+                }
+                if let AudioTagHeader::Enhanced(ex) = header
+                    && let Some(offset_ns) = ex.packet_mod_ex.timestamp_nano
+                {
+                    let ticks =
+                        u64::from(tag.tag_header.timestamp) * 1_000_000 + u64::from(offset_ns);
+                    let time = crate::FrameTime {
+                        domain: crate::ClockDomain::MediaPts {
+                            timescale: 1_000_000_000,
+                        },
+                        ticks,
+                        elapsed_ticks: ticks.into(),
+                        numerator: 1,
+                        denominator: 1_000_000_000,
+                    };
+                    arrival_us = time.micros();
+                    draft.frame_times.insert(frame_id, time);
+                }
+            }
             draft.packets.push(PacketRecord {
                 id: packet_id,
                 index: draft.packets.len(),
-                arrival_us: dts_ms.saturating_mul(1000),
+                arrival_us,
                 protocol: "FLV-Audio".to_owned(),
                 seq: Some(draft.packets.len() as u32),
                 byte_range: tag_range.clone(),
@@ -559,7 +639,7 @@ fn process_decoded_flv_tag(
                 dts_ms,
                 pts_ms: dts_ms,
                 cts_ms: 0,
-                duration_ms: None,
+                duration_ms,
                 byte_range: tag_range,
                 payload_range,
                 gop_index: *current_gop_index,
@@ -584,19 +664,6 @@ fn process_decoded_flv_tag(
                 .unwrap_or_else(|| "ScriptData".to_owned());
             let summary = format!("Script {event_name}");
 
-            let sig_id = SignalingId(draft.signaling.len() as u32);
-            draft.signaling.push(SignalingEvent {
-                id: sig_id,
-                index: draft.signaling.len(),
-                timestamp_us: dts_ms.saturating_mul(1000),
-                direction: "STREAM".to_owned(),
-                protocol: "FLV-AMF0".to_owned(),
-                summary: summary.clone(),
-                byte_range: tag_range.clone(),
-                frame_id: Some(frame_id),
-                inspect_target: InspectTarget::FlvTag,
-                raw_text: Some(format!("{value:#?}")),
-            });
             draft.packets.push(PacketRecord {
                 id: packet_id,
                 index: draft.packets.len(),
@@ -742,6 +809,7 @@ fn classify_video_header(header: &VideoTagHeader) -> (CodecKind, FrameKind, i64,
 
 fn classify_audio_header(
     header: &AudioTagHeader,
+    multitrack_opus: bool,
 ) -> (CodecKind, bool, Option<u32>, Option<u16>, String) {
     match header {
         AudioTagHeader::Legacy(leg) => {
@@ -767,6 +835,16 @@ fn classify_audio_header(
             };
             (codec, is_seq_hdr, sample_rate, channels, summary)
         }
+        AudioTagHeader::Enhanced(ex) if multitrack_opus => (
+            CodecKind::Unknown("Enhanced multitrack audio".into()),
+            ex.packet_type == AudioPacketType::SequenceStart,
+            None,
+            None,
+            format!(
+                "Enhanced multitrack audio {:?} (not decoded)",
+                ex.packet_type
+            ),
+        ),
         AudioTagHeader::Enhanced(ex) => {
             let fourcc = ex.tracks.values().next().map(|t| t.codec);
             let codec = match fourcc {
@@ -948,6 +1026,96 @@ pub(crate) fn push_nalu_subunit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn audio_tag(body: &[u8]) -> Bytes {
+        let mut tag = vec![
+            8,
+            0,
+            0,
+            u8::try_from(body.len()).unwrap(),
+            0,
+            0,
+            22,
+            0,
+            0,
+            0,
+            0,
+        ];
+        tag.extend_from_slice(body);
+        tag.into()
+    }
+
+    #[test]
+    fn opus_head_and_modex_keep_exact_payloads_and_pcm_clock() {
+        use wire_codec::WireEncode;
+        let mut head = OpusHead::stereo_48k(312);
+        head.input_sample_rate = std::num::NonZeroU32::new(16_000);
+        let raw = head.encode_to_bytes().unwrap();
+        let config = audio_tag(&[b"\x90Opus".as_slice(), &raw].concat());
+        let payload = b"\xfc\xff\xfe";
+        // 500,000 ns offset before the coded frame's FourCC.
+        let data = audio_tag(&[b"\x97\x02\x07\xa1\x20\x01Opus".as_slice(), payload].concat());
+        let mut file = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
+        for tag in [config, data] {
+            file.extend_from_slice(&tag);
+            file.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+        }
+        let session = crate::AnalysisSession::from_bytes("opus.flv", file.into(), None).unwrap();
+        let track = &session.tracks[0];
+        assert_eq!(track.sample_rate, Some(48_000));
+        assert_eq!(track.channels, Some(2));
+        assert_eq!(track.decoder_config.as_ref(), Some(&raw));
+        assert_eq!(session.frames[0].kind, FrameKind::Config);
+        assert_eq!(
+            session
+                .source
+                .slice(session.frames[0].payload_range.clone())
+                .unwrap(),
+            raw.as_ref()
+        );
+        let frame = &session.frames[1];
+        assert_eq!(frame.kind, FrameKind::Audio);
+        assert_eq!(frame.codec, CodecKind::Opus);
+        assert_eq!(
+            session.source.slice(frame.payload_range.clone()).unwrap(),
+            payload
+        );
+        assert_eq!(session.frame_time(frame.id).unwrap().micros(), 22_500);
+        assert_eq!(frame.duration_ms, Some(20));
+    }
+
+    #[test]
+    fn opus_multitrack_and_control_tags_do_not_become_single_stream_packets() {
+        let mut draft = IngestDraft::default();
+        let mut indexer = FlvTagIndexer::default();
+        let mut offset = 13;
+        for body in [
+            b"\x91Opus\x80\xff\xfe".as_slice(),
+            b"\x95\x01Opus\x05\xf8\xff\xfe", // OneTrack, ID 5
+            b"\x95\x11Opus\x01\0\0\x03\xf8\xff\xfe\x02\0\0\x03\xfc\xff\xfe",
+            b"\x92Opus",
+            b"\x94Opus\0\x02",
+            b"\x90Opusbad",
+            b"\x91Opus\xff", // code 3 missing the count
+        ] {
+            let tag = audio_tag(body);
+            indexer.push_tag(&mut draft, &tag, offset).unwrap();
+            offset += tag.len() + 4;
+        }
+        assert_eq!(draft.packets.len(), 7);
+        assert_eq!(draft.frames[0].codec, CodecKind::Opus);
+        assert!(draft.frames[0].summary.contains("2.5ms"));
+        assert_eq!(draft.frames[0].duration_ms, None);
+        for i in [1, 2] {
+            assert!(matches!(draft.frames[i].codec, CodecKind::Unknown(_)));
+            assert_ne!(draft.frames[i].track_id, draft.frames[0].track_id);
+            assert_eq!(draft.packets[i].byte_range, draft.frames[i].byte_range);
+        }
+        assert_eq!(draft.frames[3].kind, FrameKind::Signaling);
+        assert_eq!(draft.frames[4].kind, FrameKind::Signaling);
+        assert!(draft.frames[5].is_corrupted);
+        assert!(draft.frames[6].is_corrupted);
+    }
 
     #[test]
     fn end_of_sequence_is_indexed_without_starting_a_gop() {

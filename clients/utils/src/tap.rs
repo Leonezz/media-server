@@ -24,6 +24,24 @@ pub enum TapDir {
     Rx,
 }
 
+/// Raw HTTP/1 response body fragments, in consumption order, before dechunking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpBodyKind {
+    /// A piece of a Content-Length or EOF-delimited body.
+    Body,
+    /// The complete size line, including extensions and CRLF, also for the last chunk.
+    ChunkSize { size: usize },
+    /// A piece of the current chunk, possibly smaller than its declared size.
+    ChunkData,
+    /// The CRLF following a non-empty chunk's data.
+    ChunkDelimiter,
+    /// Trailer fields including the final blank line, or just CRLF for no trailers.
+    Trailers,
+    /// Only on a terminal protocol error or EOF. The remaining bytes of the
+    /// failed size line, data delimiter or trailer block, with no invented suffix.
+    IncompleteChunk,
+}
+
 /// Monotonically increasing identifier of a raw transport unit within a single client session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TapUnitId(pub u64);
@@ -249,6 +267,9 @@ pub trait WireTap: Send + 'static {
     /// Compile-time switch allowing `if T::ENABLED` blocks to be completely eliminated for [`NoopTap`].
     const ENABLED: bool = false;
 
+    /// Opt into raw response body framing on the native HTTP/1 backend.
+    const HTTP_BODY: bool = false;
+
     /// Whether sensitive cryptographic keying material (e.g. DTLS-SRTP keys) should be exported.
     #[inline(always)]
     fn wants_keylog(&self) -> bool {
@@ -257,6 +278,9 @@ pub trait WireTap: Send + 'static {
 
     #[inline(always)]
     fn on_event(&mut self, _now: Instant, _event: TapEvent) {}
+
+    #[inline(always)]
+    fn on_http_body(&mut self, _now: Instant, _kind: HttpBodyKind, _raw: Bytes) {}
 }
 
 /// Default zero-sized tap with zero runtime overhead.
@@ -267,6 +291,7 @@ impl WireTap for NoopTap {}
 
 impl<T: WireTap> WireTap for Arc<Mutex<T>> {
     const ENABLED: bool = T::ENABLED;
+    const HTTP_BODY: bool = T::HTTP_BODY;
 
     #[inline]
     fn wants_keylog(&self) -> bool {
@@ -282,6 +307,16 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
             && let Ok(mut guard) = self.lock()
         {
             guard.on_event(now, event);
+        }
+    }
+
+    #[inline]
+    fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
+        if T::ENABLED
+            && T::HTTP_BODY
+            && let Ok(mut guard) = self.lock()
+        {
+            guard.on_http_body(now, kind, raw);
         }
     }
 }
@@ -364,6 +399,8 @@ impl WireTap for FuturesChannelTap {
     }
 }
 
+pub(crate) const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
+
 /// Incremental `\r\n\r\n` HTTP raw header sniffer used by `TapHttpHeadIo` to capture exact wire
 /// header casing and formatting before `hyper` normalizes header names to lowercase.
 #[derive(Debug, Default)]
@@ -377,7 +414,9 @@ impl HttpHeadSniffer {
         if self.done || bytes.is_empty() {
             return None;
         }
-        let max_take = bytes.len().min(65_536usize.saturating_sub(self.buf.len()));
+        let max_take = bytes
+            .len()
+            .min(MAX_HTTP_HEAD_BYTES.saturating_sub(self.buf.len()));
         self.buf.extend_from_slice(&bytes[..max_take]);
         if let Some(pos) = find_crlf_crlf(&self.buf) {
             self.done = true;
@@ -385,7 +424,7 @@ impl HttpHeadSniffer {
             self.buf.clear();
             return Some(raw);
         }
-        if self.buf.len() >= 65_536 {
+        if self.buf.len() >= MAX_HTTP_HEAD_BYTES {
             self.done = true;
             self.buf.clear();
         }

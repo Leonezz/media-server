@@ -1,12 +1,13 @@
 use std::{rc::Rc, sync::Arc};
 
-use analyzer_app::TimelineItemCategory;
-use analyzer_app::{AppCommand, TimelineCurveOverlay, TimelineDimension};
-use analyzer_core::FrameKind;
+use analyzer_app::{
+    AppCommand, TimelineCurveOverlay, TimelineDimension, TimelineItem, TimelineItemCategory,
+};
+use analyzer_core::{AnalysisSession, EntityAnchor, FrameId, FrameKind};
 use gpui::{
     AnyElement, App, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathBuilder, RenderImage, ScrollDelta, Styled, Window, assets::IconName, canvas, div, fill,
-    hsla, point, prelude::FluentBuilder, px, size,
+    PathBuilder, RenderImage, ScrollDelta, StatefulInteractiveElement as _, Styled, Window,
+    assets::IconName, canvas, div, fill, hsla, point, prelude::FluentBuilder, px, size,
 };
 use gpui_kit::component::{Icon, Sizable as _, theme::ActiveTheme as _};
 
@@ -30,7 +31,6 @@ struct DrawItem {
     height_frac: f32,
     category: TimelineItemCategory,
     is_keyframe: bool,
-    is_dtx: bool,
     is_corrupted: bool,
     is_error_propagated: bool,
     has_issue: bool,
@@ -40,6 +40,21 @@ struct DrawItem {
     accent: gpui::Hsla,
     curve_val: Option<f32>,
     thumbnail: Option<Arc<RenderImage>>,
+}
+
+fn in_marked_range(
+    session: &AnalysisSession,
+    item: &TimelineItem,
+    (start, end): (usize, usize),
+) -> bool {
+    let within = |id: FrameId| (start..=end).contains(&(id.0 as usize));
+    // A packet can carry several frames. A frame card still represents only itself.
+    match item.anchor {
+        EntityAnchor::Packet(id) => session
+            .packet(id)
+            .is_some_and(|packet| packet.all_frame_ids().any(within)),
+        _ => item.frame_id.is_some_and(within),
+    }
 }
 
 impl TimelineLanePresenter for UnifiedCanvasLane {
@@ -62,17 +77,16 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
         let total_width = layout.total_width;
         let max_bytes = layout.max_bytes;
         let dim = tab.timeline_dimension;
-        let hover_idx = vp.timeline_hover_idx;
+        let hover_idx = ctx.hover_idx;
         let mark_range = ctx.mark_range;
         let curve_mode = tab.timeline_curve;
 
         let known_vw: f32 = vp.timeline_bounds.get().size.width.into();
-        let scroll_x = vp
-            .timeline_scroll_x
-            .clamp(0.0, (total_width - known_vw.max(0.0)).max(0.0));
+        let zoom = vp.timeline_zoom;
+        let scroll_x = vp.timeline_scroll(total_width);
         let item_count = layout.rows.len();
         let draw_items: Vec<DrawItem> = layout
-            .visible(scroll_x, if known_vw > 0. { known_vw } else { 2048. })
+            .viewport_rows(vp)
             .map(|i| {
                 let item = layout.item(tab, i).expect("layout built from this session");
                 let (x0, x1) = layout.spans[i];
@@ -92,27 +106,18 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     })
                     .accent;
 
-                let is_selected = match dim {
-                    TimelineDimension::Frames => {
-                        item.frame_id.is_some() && item.frame_id == tab.selection.selected_frame
-                    }
-                    TimelineDimension::Packets => {
-                        (item.packet_id.is_some()
-                            && item.packet_id == tab.selection.selected_packet)
-                            || (tab.selection.selected_packet.is_none()
-                                && item.frame_id.is_some()
-                                && item.frame_id == tab.selection.selected_frame)
-                    }
-                };
-                let in_mark = item.frame_id.is_some_and(|fid| {
-                    mark_range.is_some_and(|(s, e)| (fid.0 as usize) >= s && (fid.0 as usize) <= e)
-                });
+                // The locate target also covers an aggregate packet whose first
+                // frame differs from the selected one. Keep all sibling fragments lit.
+                let is_selected = ctx.selected_idx == Some(i)
+                    || (dim == TimelineDimension::Packets
+                        && tab.selection.selected_packet.is_none()
+                        && item.frame_id.is_some()
+                        && item.frame_id == tab.selection.selected_frame);
+                let in_mark =
+                    mark_range.is_some_and(|range| in_marked_range(&tab.session, item, range));
 
-                let height_frac = if item.is_dtx {
-                    0.12
-                } else {
-                    (item.byte_len as f32 / max_bytes as f32).clamp(0.18, 1.0)
-                };
+                // Timeline bars represent encoded size. Audio levels come from decoded PCM.
+                let height_frac = (item.byte_len as f32 / max_bytes as f32).clamp(0.18, 1.0);
 
                 let curve_val = match curve_mode {
                     TimelineCurveOverlay::None => None,
@@ -136,11 +141,10 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     index: item.index,
                     dts_ms: item.dts_ms,
                     pts_ms: item.pts_ms,
-                    x_span: (x0, x1),
+                    x_span: (x0 * zoom, x1 * zoom),
                     height_frac,
                     category: item.category,
                     is_keyframe: item.is_keyframe,
-                    is_dtx: item.is_dtx,
                     is_corrupted: item.is_corrupted,
                     is_error_propagated: item.is_error_propagated,
                     has_issue: item.has_issue,
@@ -173,7 +177,6 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
         };
 
         let bounds_cell_prepaint = vp.timeline_bounds.clone();
-        let bounds_cell_paint = vp.timeline_bounds.clone();
         let mono_font = cx.theme().mono_font_family.clone();
 
         // Build non-interactive Lucide badge & monospace #idx / DTS / PTS footer overlay
@@ -186,10 +189,27 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 if x1 < -2.0 || x0 > known_vw + 2.0 {
                     continue;
                 }
-                let card_w = (x1 - x0).max(16.0);
+                let card_w = x1 - x0;
+                if card_w < 26. {
+                    continue;
+                }
 
-                // 1. Top category / state Lucide badge
+                // Use a single icon on compact cards, never spill onto a neighbor.
                 let top_badge = match d.category {
+                    category if card_w < 54. => {
+                        let icon = match category {
+                            _ if d.is_corrupted || d.has_issue => IconName::TriangleAlert,
+                            TimelineItemCategory::Video if d.is_keyframe => IconName::KeyRound,
+                            TimelineItemCategory::Video => IconName::Film,
+                            TimelineItemCategory::Audio => IconName::AudioLines,
+                            TimelineItemCategory::Config => IconName::FileCode,
+                            TimelineItemCategory::Signaling => IconName::Radio,
+                        };
+                        Icon::new(icon)
+                            .xsmall()
+                            .text_color(colors::text_primary())
+                            .into_any_element()
+                    }
                     TimelineItemCategory::Video => {
                         let (icon, icon_color, tag) = if d.is_corrupted || d.has_issue {
                             (IconName::TriangleAlert, colors::error_crimson(), "ERR")
@@ -225,8 +245,6 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     TimelineItemCategory::Audio => {
                         let color = if d.is_corrupted || d.has_issue {
                             colors::error_crimson()
-                        } else if d.is_dtx {
-                            colors::text_muted()
                         } else {
                             colors::audio_emerald()
                         };
@@ -240,7 +258,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                     .text_size(px(9.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(color)
-                                    .child(if d.is_dtx { "DTX" } else { "AUD" }),
+                                    .child("AUD"),
                             )
                             .into_any_element()
                     }
@@ -282,6 +300,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
 
                 // 2. Bottom #idx + DTS/PTS caption
                 let footer_txt = match d.category {
+                    _ if card_w < 72. => format!("#{}", d.index),
                     TimelineItemCategory::Video => {
                         if d.dts_ms == d.pts_ms {
                             format!("#{} {}ms", d.index, d.dts_ms)
@@ -298,6 +317,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                         .left(px(x0))
                         .top(px(4.0))
                         .w(px(card_w))
+                        .overflow_hidden()
                         .bottom(px(6.0))
                         .px(px(4.0))
                         .py(px(3.0))
@@ -342,6 +362,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
         let vp_up = ctx.services.viewport.clone();
         let vp_up_out = ctx.services.viewport.clone();
         let vp_scroll = ctx.services.viewport.clone();
+        let vp_pinch = ctx.services.viewport.clone();
+        let vp_hover = ctx.services.viewport.clone();
 
         div()
             .id("unified-timeline-canvas")
@@ -349,6 +371,15 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
             .size_full()
             .overflow_hidden()
             .cursor_pointer()
+            .on_hover(move |inside, window, cx| {
+                let pointer = inside.then(|| window.mouse_position());
+                if vp_hover.read(cx).timeline_pointer != pointer {
+                    vp_hover.update(cx, |vp, cx| {
+                        vp.timeline_pointer = pointer;
+                        cx.notify();
+                    });
+                }
+            })
             .on_mouse_move(move |ev: &gpui::MouseMoveEvent, window, cx| {
                 let (hit, drag_range_update) = {
                     let store = svc_move.engine.read(cx);
@@ -377,12 +408,14 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     };
                     (hit, drag_range)
                 };
-                if svc_move.viewport.read(cx).timeline_hover_idx != hit {
-                    svc_move.viewport.update(cx, |v, cx| {
-                        v.timeline_hover_idx = hit;
+                // Keep the exact pointer for wheel/keyboard scrolling, but repaint only
+                // when crossing a card boundary.
+                svc_move.viewport.update(cx, |v, cx| {
+                    v.timeline_pointer = Some(ev.position);
+                    if hover_idx != hit {
                         cx.notify();
-                    });
-                }
+                    }
+                });
                 if let Some(next_range) = drag_range_update {
                     svc_move.dispatch(AppCommand::SetMarkRange(Some(next_range)), Some(window), cx);
                 }
@@ -441,27 +474,42 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     });
                 }
             })
+            .on_pinch(move |ev, _, cx| {
+                vp_pinch.update(cx, |vp, cx| {
+                    let x = f32::from(ev.position.x - vp.timeline_bounds.get().origin.x);
+                    vp.zoom_timeline_at(vp.timeline_zoom * (1. + ev.delta), x, total_width);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            })
             .on_scroll(move |ev: &gpui::ScrollEvent, _w, cx| {
                 let (dx, dy): (f32, f32) = match ev.delta {
                     ScrollDelta::Pixels(p) => (p.x.into(), p.y.into()),
                     ScrollDelta::Lines(l) => (l.x * 36.0, l.y * 36.0),
                 };
-                // Natural trackpad horizontal swipe + vertical scroll wheel both pan horizontally.
-                let delta_px = if dx.abs() >= dy.abs() { -dx } else { -dy };
-                if delta_px.abs() > 0.1 {
-                    vp_scroll.update(cx, |state, cx| {
-                        state.scroll_timeline_by(delta_px, total_width);
+                let delta = if dx.abs() >= dy.abs() { dx } else { dy };
+                if delta.abs() > 0.1 {
+                    vp_scroll.update(cx, |vp, cx| {
+                        if ev.modifiers.control || ev.modifiers.platform {
+                            let x = f32::from(ev.position.x - vp.timeline_bounds.get().origin.x);
+                            let factor = (delta / 200.).exp().clamp(0.5, 2.);
+                            vp.zoom_timeline_at(vp.timeline_zoom * factor, x, total_width);
+                        } else {
+                            vp.scroll_timeline_by(-delta, total_width);
+                        }
                         cx.notify();
                     });
+                    cx.stop_propagation();
                 }
             })
             .child(
                 canvas(
-                    move |bounds, _w, _cx| {
-                        bounds_cell_prepaint.set(bounds);
+                    move |bounds, window, _cx| {
+                        if bounds_cell_prepaint.replace(bounds) != bounds {
+                            window.request_animation_frame();
+                        }
                     },
                     move |bounds, _, window, _cx| {
-                        bounds_cell_paint.set(bounds);
                         let ox: f32 = bounds.origin.x.into();
                         let oy: f32 = bounds.origin.y.into();
                         let vw: f32 = bounds.size.width.into();
@@ -510,7 +558,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                 bg_col,
                             ));
 
-                            // Export mark top accent & translucent wash
+                            // Keep the range above the card. Audio, config and warning
+                            // stripes all use the top of the card itself.
                             if d.in_mark {
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
@@ -521,10 +570,10 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                 ));
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
-                                        point(px(card_x), px(card_y)),
+                                        point(px(card_x), px(oy)),
                                         size(px(card_w), px(2.5)),
                                     ),
-                                    colors::accent_blue(),
+                                    colors::config_cyan(),
                                 ));
                             }
 
@@ -542,7 +591,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                         );
                                         let _ = window.paint_image(
                                             img_bounds,
-                                            img_bounds,
+                                            gpui::ObjectFit::Contain
+                                                .get_bounds(img_bounds, thumb.size(0)),
                                             Corners::all(px(2.5)),
                                             thumb,
                                             0,
@@ -573,11 +623,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                     let bar_w = (card_w * 0.42).clamp(6.0, 26.0);
                                     let bar_x = card_x + (card_w - bar_w) * 0.5;
                                     let max_bar_h = (media_h - 22.0).max(6.0);
-                                    let bar_h = if d.is_dtx {
-                                        3.0
-                                    } else {
-                                        (d.height_frac * max_bar_h).clamp(4.0, max_bar_h)
-                                    };
+                                    let bar_h = (d.height_frac * max_bar_h).clamp(4.0, max_bar_h);
                                     window.paint_quad(fill(
                                         gpui::Bounds::new(
                                             point(px(bar_x), px(card_y + media_h - bar_h - 2.0)),
@@ -629,7 +675,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                             } else if d.is_error_propagated {
                                 (colors::warn_amber(), 1.5)
                             } else if d.is_hovered {
-                                (colors::border_bright(), 1.0)
+                                (colors::text_secondary(), 1.0)
                             } else {
                                 (colors::border(), 1.0)
                             };
@@ -657,7 +703,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                         }
 
                         // Subtle horizontal scroll indicator thumb at the very bottom when scrollable
-                        if total_width > vw + 1.0 {
+                        let content_width = total_width * zoom;
+                        if content_width > vw + 1.0 {
                             let track_y = oy + vh - 3.5;
                             window.paint_quad(fill(
                                 gpui::Bounds::new(
@@ -666,8 +713,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                 ),
                                 colors::bg_canvas(),
                             ));
-                            let thumb_w = ((vw / total_width) * vw).clamp(28.0, vw);
-                            let max_scroll = (total_width - vw).max(1.0);
+                            let thumb_w = ((vw / content_width) * vw).max(28.0).min(vw);
+                            let max_scroll = (content_width - vw).max(1.0);
                             let thumb_x = ox + (scroll_x / max_scroll) * (vw - thumb_w);
                             window.paint_quad(fill(
                                 gpui::Bounds::new(
@@ -722,4 +769,25 @@ fn paint_rect_border(
         gpui::Bounds::new(point(px(x + w - bw), px(y)), size(px(bw), px(h))),
         color,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::{SessionId, SessionState};
+    use analyzer_core::demo;
+
+    #[test]
+    fn range_highlights_an_aggregate_packet_but_not_its_unmarked_frames() {
+        let mut session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let packet = session.frames[3].packet_ids[0].0 as usize;
+        session.packets[packet].extra_frame_ids.push(FrameId(4));
+        let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        let items = &tab.timeline_model;
+        let marked = |item| in_marked_range(&tab.session, item, (4, 4));
+        assert!(marked(&items.packet_items[packet]));
+        assert!(marked(&items.frame_items[4]));
+        assert!(!marked(&items.frame_items[3]));
+    }
 }

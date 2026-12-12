@@ -170,7 +170,7 @@ impl StagePresenter for ConfigStagePresenter {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::config_cyan())
-                                .child("Embedded Config Sub-Units (click to inspect in Zone 4)"),
+                                .child("Inspect configuration records"),
                         )
                         .child(div().flex().flex_wrap().gap_2().children(
                             sub_units.iter().enumerate().map(|(i, (su_id, label))| {

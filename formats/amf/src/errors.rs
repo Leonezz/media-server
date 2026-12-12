@@ -23,6 +23,10 @@ pub enum AmfError {
     OutOfRangeReference { index: usize },
     #[error("circular reference not supported, index: {index}")]
     CircularReference { index: usize },
+    #[error("AMF container nesting limit exceeded")]
+    NestingTooDeep,
+    #[error("AMF inspection value limit exceeded")]
+    InspectionLimit,
     #[error("unexpected timezone in amf0: offset: {offset}")]
     UnexpectedTimeZone { offset: i16 },
     #[error("invalid value for a unix date: {milliseconds}")]

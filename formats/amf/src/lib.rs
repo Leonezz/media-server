@@ -12,6 +12,9 @@ pub mod amf0;
 pub mod amf3;
 pub mod errors;
 
+// Bound recursive containers in both AMF0 and embedded AVM+ data.
+const MAX_NESTING: usize = 32;
+
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "amf_value")]
 #[wire_scope(amf0)]

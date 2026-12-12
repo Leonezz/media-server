@@ -29,10 +29,10 @@ pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };
 pub use model::{
-    AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, InspectTarget,
-    LineageBreadcrumb, LineageLayer, MediaFrame, MediaTrack, PacketId, PacketRecord,
-    ProtocolStateEvent, SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId,
-    SubUnitKind, TrackId, TrackKind,
+    AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, HttpPartKind,
+    HttpRecord, InspectTarget, LineageBreadcrumb, LineageLayer, MediaFrame, MediaTrack, PacketId,
+    PacketRecord, ProtocolStateEvent, SessionSummary, SignalingEvent, SignalingId, SubUnit,
+    SubUnitId, SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,
@@ -41,9 +41,194 @@ pub use source::ByteSource;
 
 #[cfg(test)]
 mod tests {
-    use wire_codec::SyntaxValue;
+    use wire_codec::{BitHit, BitPos, SyntaxValue};
 
     use super::*;
+
+    #[test]
+    fn raw_http_is_local_to_the_capture_and_skipped_by_serialization() {
+        let event = TransportEvent {
+            id: TransportId(0),
+            index: 0,
+            timestamp_us: 0,
+            direction: "Tx".into(),
+            protocol: "HTTP".into(),
+            summary: "HTTP GET request".into(),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::Http(HttpPartKind::Request),
+            http: Some(HttpRecord {
+                kind: HttpPartKind::Request,
+                bytes: tokio_util::bytes::Bytes::from_static(
+                    b"GET /?token=secret HTTP/1.1\r\n\r\n",
+                ),
+                data_range: 0..0,
+                media_range: None,
+            }),
+        };
+        let serialized = serde_json::to_value(&event).unwrap();
+        assert!(serialized.get("http").is_none());
+        assert!(!format!("{event:?}").contains("secret"));
+        let decoded: TransportEvent = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded.inspect_target, event.inspect_target);
+        assert!(decoded.http.is_none());
+        assert!(decoded.no_bytes_reason().is_some());
+    }
+
+    #[test]
+    fn transport_chunk_links_newly_completed_tags_without_rewriting_older_snapshots() {
+        let bytes = demo::build_demo_flv_bytes();
+        let whole = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        let first = whole.packets[0].byte_range.clone();
+        let second = whole.packets[1].byte_range.clone();
+        let boundary = second.start + 3;
+
+        // The first HTTP chunk includes an extended FLV header, one complete
+        // tag and the first three bytes of a tag still being reconstructed.
+        let mut payload = bytes[..9].to_vec();
+        payload[5..9].copy_from_slice(&11u32.to_be_bytes());
+        payload.extend_from_slice(b"ex");
+        payload.extend_from_slice(&bytes[9..boundary]);
+        let mut wire = format!("{:x}\r\n", payload.len()).into_bytes();
+        let data_range = wire.len()..wire.len() + payload.len();
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(b"\r\n");
+        let http = HttpRecord {
+            kind: HttpPartKind::Chunk,
+            bytes: wire.into(),
+            data_range: data_range.clone(),
+            media_range: Some(first.start..boundary),
+        };
+        let id = TransportId(0);
+        let mut draft = ingest::IngestDraft {
+            container_header_range: Some(0..9),
+            ..Default::default()
+        };
+        draft.transport.push(TransportEvent {
+            id,
+            index: 0,
+            timestamp_us: 0,
+            direction: "Rx".into(),
+            protocol: "HTTP".into(),
+            summary: "Chunk #1".into(),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::Http(HttpPartKind::Chunk),
+            http: Some(http.clone()),
+        });
+        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
+        let mut tags = ingest::flv::FlvTagIndexer::default();
+        let mut append = |range: std::ops::Range<usize>| {
+            tags.push_tag(&mut draft, &bytes.slice(range.clone()), range.start)
+                .unwrap();
+            builder.snapshot_appended(
+                ByteSource::from_bytes("live", bytes.slice(..range.end + 4)),
+                &mut draft,
+            )
+        };
+        let old = append(first.clone());
+        let new = append(second);
+        assert_eq!(new.append_base_revision(), Some(old.revision));
+        assert_eq!(old.transport_packet_range(id), 0..1);
+        assert_eq!(new.transport_packet_range(id), 0..2);
+        assert_eq!(new.transport_packets(id).count(), 2);
+        assert_eq!(new.transport_packet_range(TransportId(1)), 0..0);
+        assert_eq!(
+            new.anchor_at_offset(first.start),
+            Some(EntityAnchor::Packet(PacketId(0)))
+        );
+        let local_start = data_range.start + 15;
+        assert_eq!(http.media_offset(local_start - 1), None);
+        assert_eq!(http.media_offset(local_start), Some(first.start));
+        assert_eq!(http.media_offset(data_range.end), None);
+        assert!(new.transport_packet_at(id, local_start - 1).is_none());
+        assert_eq!(
+            new.transport_packet_at(id, local_start).unwrap().id,
+            PacketId(0)
+        );
+        assert!(
+            new.transport_packet_at(id, local_start + first.len())
+                .is_none()
+        );
+        assert!(old.transport_packet_at(id, data_range.end - 1).is_none());
+        assert_eq!(
+            new.transport_packet_at(id, data_range.end - 1).unwrap().id,
+            PacketId(1)
+        );
+        assert!(new.transport_packet_at(id, data_range.end).is_none());
+        assert_eq!(
+            http.packet_overlap(&new.packets[0]),
+            Some(local_start..local_start + first.len())
+        );
+        assert_eq!(
+            http.packet_overlap(&new.packets[1]),
+            Some(data_range.end - 3..data_range.end)
+        );
+        assert_eq!(http.packet_overlap(&whole.packets[2]), None);
+
+        let lineage = old.resolve_lineage(EntityAnchor::Transport(id));
+        let node = lineage.active_node().unwrap();
+        assert_eq!(node.role, LayerRole::Transport);
+        let mut view = inspect_lineage_node(&old, node).unwrap();
+        assert_eq!(view.raw_bytes, http.bytes);
+        let data = view.tree.find_by_path("chunk_data").unwrap();
+        assert_eq!(data.span.byte_range(), data_range);
+        assert!(matches!(data.value, SyntaxValue::BytesRange { .. }));
+        let payload = data.id;
+        assert_eq!(view.transport_payload(), Some(payload));
+        assert_eq!(view.transport_packet(payload), None);
+        let packet = view.tree.find_by_path("chunk_data.packet[0]").unwrap().id;
+        assert_eq!(view.transport_packet(packet), Some((PacketId(0), true)));
+        assert!(view.tree.find_by_path("packet[1]").is_none());
+        assert!(view.tree.find_by_path("flv_tag").is_none());
+        assert_eq!(
+            view.tree.node_at_bit(BitPos::from_byte(local_start)),
+            BitHit::Node(packet)
+        );
+        assert!(view.expand_transport_packet(packet));
+        let event = view
+            .tree
+            .find_by_path("script_data.value[0].string")
+            .unwrap();
+        assert_eq!(event.value, SyntaxValue::Text("onMetaData".into()));
+        assert_eq!(&view.raw_bytes[event.span.byte_range()], b"onMetaData");
+        let event_id = event.id;
+        let event_start = event.span.start;
+        assert_eq!(view.transport_packet(event_id), None);
+        assert!(view.append_transport_packets(&new, old.packets.len()));
+        assert_eq!(view.tree.node_at_bit(event_start), BitHit::Node(event_id));
+        assert_eq!(view.transport_packet(packet), Some((PacketId(0), true)));
+        let partial = view.tree.find_by_path("chunk_data.packet[1]").unwrap();
+        assert_eq!(
+            partial.span.byte_range(),
+            data_range.end - 3..data_range.end
+        );
+        assert_eq!(partial.meaning.as_deref(), Some("FLV-Video · partial"));
+        let fragment = partial.id;
+        assert_eq!(view.transport_packet(fragment), Some((PacketId(1), false)));
+        let delimiter = view.tree.find_by_path("chunk_delimiter").unwrap().id;
+        for (byte, expected) in [
+            (local_start - 1, payload),
+            (local_start + first.len(), payload),
+            (data_range.end - 1, fragment),
+            (data_range.end, delimiter),
+        ] {
+            assert_eq!(
+                view.tree.node_at_bit(BitPos::from_byte(byte)),
+                BitHit::Node(expected)
+            );
+        }
+        let order = view.tree.preorder_ids();
+        assert!(order.ends_with(&[fragment, delimiter]));
+        assert!(!view.append_transport_packets(&new, 0));
+        assert!(!view.expand_transport_packet(packet));
+        assert!(!view.expand_transport_packet(fragment));
+        assert!(!view.expand_transport_packet(delimiter));
+        assert_eq!(view.tree.preorder_ids(), order);
+        assert_eq!(
+            new.with_origin(SessionOrigin::Recording)
+                .transport_packet_range(id),
+            0..0
+        );
+    }
 
     #[test]
     fn test_demo_flv_ingestion_lineage_inspection_doctor_filter_and_export() {
@@ -53,6 +238,22 @@ mod tests {
         assert_eq!(session.format, InputFormat::Flv);
         assert!(session.tracks.len() >= 2);
         assert!(session.summary.keyframe_count >= 2);
+        assert!(session.signaling.is_empty());
+        assert_eq!(session.frames[0].kind, FrameKind::Script);
+        for anchor in [
+            EntityAnchor::Frame(FrameId(0)),
+            EntityAnchor::Packet(PacketId(0)),
+        ] {
+            let stack = session.resolve_lineage(anchor);
+            let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            assert_eq!(
+                view.tree
+                    .find_by_path("script_data.value[0].string")
+                    .unwrap()
+                    .value,
+                SyntaxValue::Text("onMetaData".into())
+            );
+        }
 
         // Expect DTS rollback + corrupted frame from intentional anomalies
         assert!(session.diagnostics.iter().any(|d| d.code == "DTS_ROLLBACK"));

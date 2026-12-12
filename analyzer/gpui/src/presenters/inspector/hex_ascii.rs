@@ -1,17 +1,18 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use analyzer_app::AppCommand;
 use analyzer_core::{ByteSource, InspectView};
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, ScrollStrategy,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
-use gpui_kit::component::ActiveTheme as _;
-use wire_codec::{BitPos, SyntaxNode};
+use gpui_kit::component::{ActiveTheme as _, tooltip::Tooltip};
+use wire_codec::{BitOrder, BitPos, BitSpan, SyntaxNode};
 
 use crate::{
     components::StatusBadge,
     presenters::registry::{InspectorPresenter, InspectorRenderContext},
+    stores::AppServices,
     theme::colors,
 };
 
@@ -34,7 +35,20 @@ impl InspectorPresenter for HexAsciiPresenter {
         let layer_range = ctx.layer_local_range.clone();
         let total_bytes = display_source.len();
         let row_count = total_bytes.div_ceil(16);
-        let highlight_bytes = ctx.highlight_span.map(|s| s.byte_range());
+        let highlight_bytes = ctx.selected_node.map(|node| node.span.byte_range());
+        let cursor = ctx.selected_byte;
+        if let Some(offset) = ctx.reveal_byte.filter(|&off| off < layer_range.len()) {
+            ctx.hex_scroll_handle
+                .scroll_to_item((layer_range.start + offset) / 16, ScrollStrategy::Center);
+        }
+        let summary = match cursor {
+            Some(offset) => format!(
+                "0x{:06x} · {} B field",
+                ctx.base_addr + offset,
+                highlight_bytes.as_ref().map_or(0, Range::len)
+            ),
+            None => format!("{total_bytes} B · {} B layer", layer_range.len()),
+        };
         let ebsp_set = Arc::new(ctx.ebsp_set.clone());
         let services = ctx.services.clone();
         let mono_font = cx.theme().mono_font_family.clone();
@@ -55,10 +69,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                     .min_w_0()
                     .truncate()
                     .text_color(colors::text_muted())
-                    .child(format!(
-                        "{total_bytes} B · {} B selected · {row_count} rows",
-                        layer_range.len(),
-                    )),
+                    .child(summary),
             )
             .child(
                 div()
@@ -72,7 +83,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                         colors::text_muted(),
                     ))
                     .child(legend_chip(
-                        "Selected",
+                        "Layer",
                         colors::bg_surface(),
                         colors::text_secondary(),
                     ))
@@ -81,11 +92,13 @@ impl InspectorPresenter for HexAsciiPresenter {
                         colors::accent_blue_dim(),
                         colors::text_primary(),
                     ))
-                    .child(legend_chip(
-                        "0x03 EBSP",
-                        colors::ebsp_purple_dim(),
-                        colors::ebsp_purple(),
-                    )),
+                    .when(!ebsp_set.is_empty(), |el| {
+                        el.child(legend_chip(
+                            "0x03 EBSP",
+                            colors::ebsp_purple_dim(),
+                            colors::ebsp_purple(),
+                        ))
+                    }),
             );
 
         div()
@@ -100,7 +113,8 @@ impl InspectorPresenter for HexAsciiPresenter {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_hidden()
+                    .id("hex-horizontal")
+                    .overflow_x_scroll()
                     .bg(colors::bg_canvas())
                     .px_2()
                     .py_1()
@@ -118,6 +132,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                                             display_base,
                                             &layer_range,
                                             highlight_bytes.as_ref(),
+                                            cursor,
                                             &ebsp_set,
                                             &services,
                                         )
@@ -127,6 +142,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                             }
                         })
                         .track_scroll(ctx.hex_scroll_handle)
+                        .min_w(px(598.))
                         .size_full(),
                     ),
             )
@@ -137,7 +153,14 @@ impl InspectorPresenter for HexAsciiPresenter {
                         && node.span.effective_bits > 0
                         && view.tree.root().is_none_or(|root| root.id != node.id)
                 }),
-                |el, node| el.child(render_bit_magnifier(view, ctx.base_addr, node)),
+                |el, node| {
+                    el.child(render_bit_magnifier(
+                        view,
+                        ctx.base_addr,
+                        node,
+                        ctx.services,
+                    ))
+                },
             )
             .into_any_element()
     }
@@ -163,18 +186,77 @@ fn render_hex_row(
     row_idx: usize,
     display_source: &ByteSource,
     display_base: usize,
-    layer_range: &std::ops::Range<usize>,
-    highlight_bytes: Option<&std::ops::Range<usize>>,
+    layer_range: &Range<usize>,
+    highlight: Option<&Range<usize>>,
+    cursor: Option<usize>,
     ebsp_set: &HashSet<u32>,
-    services: &crate::stores::AppServices,
-) -> impl IntoElement {
-    let row_start = row_idx * 16;
-    let row_end = (row_start + 16).min(display_source.len());
-    let display_bytes = display_source
-        .slice_bytes(row_start..row_end)
-        .unwrap_or_default();
-    let row_len = row_end.saturating_sub(row_start);
-    let abs_row = display_base + row_start;
+    services: &AppServices,
+) -> impl IntoElement + use<> {
+    let start = row_idx * 16;
+    let end = (start + 16).min(display_source.len());
+    let bytes = display_source.slice_bytes(start..end).unwrap_or_default();
+
+    // Both byte columns must agree on selection, escape priority and address space.
+    let cell = |col: usize, ascii: bool| {
+        let width = if ascii { 8. } else { 20. };
+        let slot = div()
+            .flex_none()
+            .w(px(width))
+            .when(!ascii && col == 7, |el| el.mr_2());
+        let Some(&byte) = bytes.get(col) else {
+            return slot.into_any_element();
+        };
+        let index = start + col;
+        let absolute = display_base + index;
+        let local = layer_local_offset(index, layer_range);
+        let picked = local.is_some() && local == cursor;
+        let (bg, fg) = if local.is_some_and(|i| ebsp_set.contains(&(i as u32))) {
+            (colors::ebsp_purple_dim(), colors::ebsp_purple())
+        } else if picked {
+            (colors::accent_blue(), colors::text_primary())
+        } else if local.is_some_and(|i| highlight.is_some_and(|r| r.contains(&i))) {
+            (colors::accent_blue_dim(), colors::text_primary())
+        } else if local.is_some() {
+            (colors::bg_surface(), colors::text_secondary())
+        } else {
+            (colors::bg_canvas(), colors::text_muted())
+        };
+        let label = if ascii {
+            if byte.is_ascii_graphic() || byte == b' ' {
+                (byte as char).to_string()
+            } else {
+                ".".to_owned()
+            }
+        } else {
+            format!("{byte:02x}")
+        };
+        let svc = services.clone();
+        slot.id((if ascii { "asc-b" } else { "hex-b" }, index))
+            .text_center()
+            .when(!ascii, |el| el.rounded_sm())
+            .bg(bg)
+            .text_color(fg)
+            .when(picked, |el| el.underline())
+            .hover(|style| {
+                style
+                    .bg(colors::bg_elevated())
+                    .text_color(colors::text_primary())
+            })
+            .cursor_pointer()
+            .tooltip(move |window, cx| {
+                Tooltip::new(format!("0x{absolute:06x} · {byte:02X} · {byte:08b}"))
+                    .build(window, cx)
+            })
+            .on_click(move |_, window, cx| {
+                let command = match local {
+                    Some(offset) => AppCommand::SelectByteOffset(offset),
+                    None => AppCommand::SelectStreamByteOffset(absolute),
+                };
+                svc.dispatch(command, Some(window), cx);
+            })
+            .child(label)
+            .into_any_element()
+    };
 
     div()
         .h(px(20.))
@@ -186,135 +268,60 @@ fn render_hex_row(
         .child(
             div()
                 .w(px(72.))
-                .flex_shrink_0()
+                .flex_none()
                 .text_color(colors::text_muted())
-                .child(format!("{abs_row:08x}:")),
+                .child(format!("{:08x}:", display_base + start)),
         )
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .children((0..16usize).map(|col| {
-                    if col >= row_len {
-                        return div()
-                            .w(px(20.))
-                            .when(col == 7, |el| el.mr_2())
-                            .into_any_element();
-                    }
-                    let b_idx = row_start + col;
-                    let byte = display_bytes[col];
-                    let layer_off = layer_local_offset(b_idx, layer_range);
-                    let in_layer = layer_off.is_some();
-                    let is_ebsp = layer_off.is_some_and(|lo| ebsp_set.contains(&(lo as u32)));
-                    let in_field = layer_off.is_some_and(|lo| {
-                        highlight_bytes.is_some_and(|r| lo >= r.start && lo < r.end)
-                    });
-
-                    let (bg, fg) = if is_ebsp {
-                        (colors::ebsp_purple_dim(), colors::ebsp_purple())
-                    } else if in_field {
-                        (colors::accent_blue_dim(), colors::text_primary())
-                    } else if in_layer {
-                        (colors::bg_surface(), colors::text_secondary())
-                    } else {
-                        (colors::bg_canvas(), colors::text_muted())
-                    };
-
-                    let abs_off = display_base + b_idx;
-                    let svc = services.clone();
-                    div()
-                        .id(("hex-b", b_idx))
-                        .w(px(20.))
-                        .when(col == 7, |el| el.mr_2())
-                        .text_center()
-                        .rounded_sm()
-                        .bg(bg)
-                        .text_color(fg)
-                        .cursor_pointer()
-                        .on_click(move |_ev, window, cx| {
-                            let cmd = match layer_off {
-                                Some(lo) => AppCommand::SelectByteOffset(lo),
-                                None => AppCommand::SelectStreamByteOffset(abs_off),
-                            };
-                            svc.dispatch(cmd, Some(window), cx);
-                        })
-                        .child(format!("{byte:02x}"))
-                        .into_any_element()
-                })),
+                .children((0..16).map(|col| cell(col, false))),
         )
         .child(
             div()
+                .flex_none()
                 .pl_2()
                 .border_l_1()
                 .border_color(colors::border())
                 .flex()
                 .items_center()
-                .children((0..16usize).map(|col| {
-                    if col >= row_len {
-                        return div().w(px(8.)).into_any_element();
-                    }
-                    let b_idx = row_start + col;
-                    let byte = display_bytes[col];
-                    let ch = if byte.is_ascii_graphic() || byte == b' ' {
-                        (byte as char).to_string()
-                    } else {
-                        ".".to_owned()
-                    };
-                    let layer_off = layer_local_offset(b_idx, layer_range);
-                    let in_layer = layer_off.is_some();
-                    let is_ebsp = layer_off.is_some_and(|lo| ebsp_set.contains(&(lo as u32)));
-                    let in_field = layer_off.is_some_and(|lo| {
-                        highlight_bytes.is_some_and(|r| lo >= r.start && lo < r.end)
-                    });
-
-                    let (bg, fg) = if is_ebsp {
-                        (colors::ebsp_purple_dim(), colors::ebsp_purple())
-                    } else if in_field {
-                        (colors::accent_blue_dim(), colors::text_primary())
-                    } else if in_layer {
-                        (colors::bg_surface(), colors::text_secondary())
-                    } else {
-                        (colors::bg_canvas(), colors::text_muted())
-                    };
-
-                    let abs_off = display_base + b_idx;
-                    let svc = services.clone();
-                    div()
-                        .id(("asc-b", b_idx))
-                        .w(px(8.))
-                        .text_center()
-                        .bg(bg)
-                        .text_color(fg)
-                        .cursor_pointer()
-                        .on_click(move |_ev, window, cx| {
-                            let cmd = match layer_off {
-                                Some(lo) => AppCommand::SelectByteOffset(lo),
-                                None => AppCommand::SelectStreamByteOffset(abs_off),
-                            };
-                            svc.dispatch(cmd, Some(window), cx);
-                        })
-                        .child(ch)
-                        .into_any_element()
-                })),
+                .children((0..16).map(|col| cell(col, true))),
         )
 }
 
-pub fn render_bit_magnifier(
+fn magnifier_bytes(span: BitSpan, length: usize) -> Range<usize> {
+    // Unaligned fields can span a fifth byte, plus any skipped EBSP bytes.
+    let physical = span.byte_range();
+    let end = physical.end.min(length);
+    physical.start.min(end)..end
+}
+
+fn bit_value(byte: u8, index: u8, order: BitOrder) -> u8 {
+    let shift = match order {
+        BitOrder::Msb0 => 7 - index,
+        BitOrder::Lsb0 => index,
+    };
+    (byte >> shift) & 1
+}
+
+fn render_bit_magnifier(
     view: &InspectView,
     base_addr: usize,
     node: &SyntaxNode,
-) -> impl IntoElement {
-    let byte_range = node.span.byte_range();
-    let max_bytes = 4usize;
-    let slice_end = (byte_range.start + max_bytes)
-        .min(byte_range.end)
-        .min(view.raw_bytes.len());
-    let slice_start = byte_range.start.min(slice_end);
-    let bytes = &view.raw_bytes[slice_start..slice_end];
-
+    services: &AppServices,
+) -> impl IntoElement + use<> {
+    let span = node.span;
+    let bytes = magnifier_bytes(span, view.raw_bytes.len());
+    let order = match span.bit_order {
+        BitOrder::Msb0 => "MSB first",
+        BitOrder::Lsb0 => "LSB first",
+    };
     div()
         .w_full()
+        .flex_none()
         .px_2()
         .py_1()
         .bg(colors::bg_surface())
@@ -329,18 +336,25 @@ pub fn render_bit_magnifier(
                 .items_center()
                 .justify_between()
                 .text_xs()
-                .child(div().text_color(colors::text_secondary()).child(format!(
-                    "Bit Magnifier · {} [{}:{} -> {}:{}] · {} eff bits",
-                    node.display_name(),
-                    node.span.start.byte,
-                    node.span.start.bit,
-                    node.span.end.byte,
-                    node.span.end.bit,
-                    node.span.effective_bits
-                )))
-                .when(node.span.has_emulation_prevention(), |el| {
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors::text_secondary())
+                        .child(format!(
+                            "{} · {} {} · {order} · Click a bit to inspect",
+                            node.display_name(),
+                            span.effective_bits,
+                            if span.effective_bits == 1 {
+                                "bit"
+                            } else {
+                                "bits"
+                            },
+                        )),
+                )
+                .when(span.has_emulation_prevention(), |el| {
                     el.child(StatusBadge::custom(
-                        "Crosses 0x03 EBSP",
+                        "0x03 EBSP",
                         colors::ebsp_purple_dim(),
                         colors::ebsp_purple(),
                     ))
@@ -348,59 +362,81 @@ pub fn render_bit_magnifier(
         )
         .child(
             div()
+                .id("inspect-bits")
+                .w_full()
                 .flex()
-                .flex_wrap()
+                .overflow_x_scroll()
                 .gap_2()
-                .children(bytes.iter().enumerate().map(|(rel_idx, &byte_val)| {
-                    let abs_byte = (slice_start + rel_idx) as u32;
-                    let stream_byte = base_addr + slice_start + rel_idx;
-                    let is_escape = view.tree.ebsp_escapes.binary_search(&abs_byte).is_ok();
+                .children(bytes.map(|offset| {
+                    let byte = view.raw_bytes[offset];
+                    let address = base_addr + offset;
+                    let escape = view
+                        .tree
+                        .ebsp_escapes
+                        .binary_search(&(offset as u32))
+                        .is_ok();
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(2.))
-                        .px_1()
-                        .py(px(2.))
-                        .rounded_sm()
-                        .bg(colors::bg_panel())
-                        .border_1()
-                        .border_color(if is_escape {
-                            colors::ebsp_purple()
-                        } else {
-                            colors::border()
-                        })
+                        .gap(px(1.))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(colors::text_muted())
                                 .mr_1()
-                                .child(format!("{stream_byte:04x}:")),
+                                .child(format!("{address:04x}:")),
                         )
-                        .children((0..8u8).map(|bit_idx| {
-                            let bit_val = (byte_val >> (7 - bit_idx)) & 1;
-                            let pos = BitPos::new(abs_byte, bit_idx);
-                            let in_span = !is_escape && node.span.contains_bit(pos);
+                        .children((0..8u8).map(|bit| {
+                            let pos = BitPos::new(offset as u32, bit);
+                            let selected = !escape && span.contains_bit(pos);
+                            let svc = services.clone();
                             div()
-                                .w(px(14.))
-                                .h(px(16.))
+                                .id(("wire-bit", offset * 8 + bit as usize))
+                                .w(px(15.))
+                                .h(px(19.))
                                 .rounded_sm()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
-                                .bg(if is_escape {
+                                .bg(if escape {
                                     colors::ebsp_purple_dim()
-                                } else if in_span {
+                                } else if selected {
                                     colors::accent_blue()
                                 } else {
                                     colors::bg_elevated()
                                 })
-                                .text_color(if in_span || is_escape {
+                                .text_color(if selected {
                                     colors::text_primary()
+                                } else if escape {
+                                    colors::ebsp_purple()
                                 } else {
-                                    colors::text_muted()
+                                    colors::text_secondary()
                                 })
-                                .child(if bit_val == 1 { "1" } else { "0" })
+                                .when(!escape, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(colors::keyframe_indigo())
+                                                .text_color(colors::text_primary())
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(format!("0x{address:06x} · bit {bit}"))
+                                                .build(window, cx)
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            svc.dispatch(
+                                                AppCommand::SelectBit(pos),
+                                                Some(window),
+                                                cx,
+                                            )
+                                        })
+                                })
+                                .child(if bit_value(byte, bit, span.bit_order) == 1 {
+                                    "1"
+                                } else {
+                                    "0"
+                                })
                         }))
                 })),
         )
@@ -408,7 +444,25 @@ pub fn render_bit_magnifier(
 
 #[cfg(test)]
 mod tests {
-    use super::layer_local_offset;
+    use super::*;
+
+    #[test]
+    fn magnifier_honors_reader_order_and_physical_span() {
+        assert_eq!(bit_value(0x80, 0, BitOrder::Msb0), 1);
+        assert_eq!(bit_value(0x80, 0, BitOrder::Lsb0), 0);
+        assert_eq!(bit_value(0x80, 7, BitOrder::Lsb0), 1);
+        let mut span = BitSpan {
+            start: BitPos::new(2, 3),
+            end: BitPos::new(6, 3),
+            effective_bits: 32,
+            bit_order: BitOrder::Msb0,
+        };
+        assert_eq!(magnifier_bytes(span, 10), 2..7);
+        span.end.byte += 1; // Includes a physical 0x03 escape.
+        assert_eq!(magnifier_bytes(span, 10), 2..8);
+        assert_eq!(magnifier_bytes(span, 5), 2..5);
+        assert_eq!(magnifier_bytes(span, 1), 1..1);
+    }
 
     #[test]
     fn layer_local_offset_handles_outer_bytes_without_underflow() {

@@ -1,0 +1,500 @@
+//! One bounded audio window for the active stage. Single-frame decoding and
+//! context analysis never compete for the same stateful codec instance.
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use analyzer_app::{SessionId, StageDataKind};
+use analyzer_core::{AnalysisSession, FrameId, SourceId, TrackId};
+use analyzer_decode::{AudioContext, analyze_audio_context};
+use gpui::{App, Context, Entity, FocusHandle, RenderImage, Task};
+
+use super::{
+    engine_store::{EngineStore, render_image},
+    playback::{ListenChannel, Playback, PlaybackStatus},
+};
+use crate::presenters::stage::audio_context::spectrogram_image;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Target {
+    tab: SessionId,
+    source: SourceId,
+    track: TrackId,
+    anchor: FrameId,
+    seconds: u32,
+}
+
+impl Target {
+    fn active(store: &EngineStore, seconds: u32) -> Option<Self> {
+        let tab = store.active_tab();
+        let StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
+            return None;
+        };
+        if store.engine.secondary_tab().is_some() {
+            return None;
+        }
+        Some(Self {
+            tab: tab.id,
+            source: tab.session.source_id,
+            track: tab.session.frame(frame_id)?.track_id,
+            anchor: frame_id,
+            seconds,
+        })
+    }
+}
+
+struct Request {
+    target: Target,
+    // An append preserves the analyzed prefix. A repaired capture does not.
+    revision: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Request {
+    fn matches(
+        &self,
+        target: Target,
+        session: &AnalysisSession,
+        data: Option<&AudioContext>,
+    ) -> bool {
+        (self.revision == session.revision || session.append_base_revision() == Some(self.revision))
+            && Target {
+                anchor: target.anchor,
+                ..self.target
+            } == target
+            && (target.anchor == self.target.anchor
+                || data.is_some_and(|d| d.span(target.anchor).is_some()))
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct ContextPlot {
+    pub data: Arc<AudioContext>,
+    pub image: Arc<RenderImage>,
+    pub visible: Range<usize>,
+    pub selection: Option<Range<usize>>,
+}
+
+impl ContextPlot {
+    pub(crate) fn range(&self) -> &Range<usize> {
+        self.selection.as_ref().unwrap_or(&self.visible)
+    }
+
+    /// Playback and WAV export use the same per-channel interval, including
+    /// silence at gaps. An interval entirely inside a gap has no audio.
+    pub(crate) fn covered_samples(&self) -> usize {
+        let range = self.range();
+        self.data
+            .spans
+            .iter()
+            .map(|span| {
+                span.samples
+                    .end
+                    .min(range.end)
+                    .saturating_sub(span.samples.start.max(range.start))
+            })
+            .sum()
+    }
+
+    fn follow(&mut self, frame: FrameId) {
+        if let Some(span) = self.data.span(frame)
+            && (span.end <= self.visible.start || span.start >= self.visible.end)
+        {
+            self.visible = 0..self.data.samples();
+            self.selection = None;
+        }
+    }
+}
+
+/// Dropping the preview stops both the output and the UI refresh task.
+struct Preview {
+    output: Playback,
+    _poll: Task<()>,
+}
+
+/// Display options persist across frame steps. Only the active window owns a
+/// texture, and data-dependent ranges are always discarded with its samples.
+pub struct AudioContextStore {
+    engine: Entity<EngineStore>,
+    pub(crate) focus: FocusHandle,
+    pub(crate) enabled: bool,
+    pub(crate) seconds: u32,
+    request: Option<Request>,
+    pub(crate) plot: Option<ContextPlot>,
+    pub(crate) error: Option<String>,
+    pub(crate) appended: bool,
+    preview: Option<Preview>,
+    pub(crate) playback_error: Option<String>,
+    pub(crate) repeat: bool,
+    pub(crate) channel: ListenChannel,
+}
+
+impl AudioContextStore {
+    /// Follow moves the selection on every capture publication. Let the user
+    /// pin a snapshot before starting a longer transform or making a selection.
+    pub(crate) fn needs_pin(&self, cx: &App) -> bool {
+        let live = &self.engine.read(cx).active_tab().live;
+        live.is_live && live.following && !live.paused
+    }
+
+    pub fn new(engine: Entity<EngineStore>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&engine, |this, _, cx| this.sync(cx)).detach();
+        cx.on_release(|this, cx| this.clear(cx)).detach();
+        Self {
+            engine,
+            focus: cx.focus_handle(),
+            enabled: false,
+            seconds: 5,
+            request: None,
+            plot: None,
+            error: None,
+            appended: false,
+            preview: None,
+            playback_error: None,
+            repeat: false,
+            channel: ListenChannel::Both,
+        }
+    }
+
+    fn clear(&mut self, cx: &mut App) {
+        self.stop_preview();
+        self.request = None;
+        if let Some(plot) = self.plot.take() {
+            cx.drop_image(plot.image, None);
+        }
+        self.appended = false;
+        self.error = None;
+    }
+
+    pub(crate) fn set_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.enabled = enabled;
+        self.sync(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_duration(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.seconds = seconds;
+        self.clear(cx);
+        self.sync(cx);
+        cx.notify();
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.read(cx);
+        let Some(target) =
+            Target::active(engine, self.seconds).filter(|_| self.enabled && !self.needs_pin(cx))
+        else {
+            if self.request.is_some() {
+                self.clear(cx);
+                cx.notify();
+            }
+            return;
+        };
+        let session = engine.active_tab().session.clone();
+        if let Some(request) = &mut self.request
+            && request.matches(
+                target,
+                &session,
+                self.plot.as_ref().map(|p| p.data.as_ref()),
+            )
+        {
+            // Keep the time axis stable during inspection, including while live
+            // data arrives. A new selection outside this window starts a new job.
+            self.appended |= request.revision != session.revision;
+            request.revision = session.revision;
+            if target.anchor != request.target.anchor
+                && let Some(plot) = &mut self.plot
+            {
+                plot.follow(target.anchor);
+                request.target.anchor = target.anchor;
+                self.stop_preview();
+                cx.notify();
+            }
+            return;
+        }
+
+        self.clear(cx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.request = Some(Request {
+            target,
+            revision: session.revision,
+            cancel: cancel.clone(),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let flag = cancel.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let data =
+                        analyze_audio_context(&session, target.anchor, target.seconds, &flag)?;
+                    if flag.load(Ordering::Relaxed) {
+                        return Err("Cancelled".to_owned());
+                    }
+                    let pixels = spectrogram_image(&data);
+                    Ok((data, pixels))
+                })
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match result {
+                    Ok((data, pixels)) => {
+                        if data.pcm.channels == 1 {
+                            store.channel = ListenChannel::Both;
+                        }
+                        store.plot = Some(ContextPlot {
+                            visible: 0..data.samples(),
+                            data: Arc::new(data),
+                            image: render_image(pixels),
+                            selection: None,
+                        });
+                    }
+                    Err(message) => store.error = Some(message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        self.stop_preview();
+        if let Some(plot) = &mut self.plot {
+            plot.selection = range.filter(|r| {
+                !r.is_empty() && plot.visible.start <= r.start && r.end <= plot.visible.end
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn zoom(&mut self, reset: bool, cx: &mut Context<Self>) {
+        self.stop_preview();
+        if let Some(plot) = &mut self.plot {
+            let selection = plot.selection.take();
+            plot.visible = if reset {
+                0..plot.data.samples()
+            } else {
+                selection.unwrap_or_else(|| plot.visible.clone())
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn playback_status(&self) -> Option<PlaybackStatus> {
+        self.preview.as_ref().map(|preview| preview.output.status())
+    }
+
+    pub(crate) fn playhead(&self) -> Option<usize> {
+        match self.playback_status()? {
+            PlaybackStatus::Playing(sample) | PlaybackStatus::Paused(sample) => Some(sample),
+            _ => None,
+        }
+    }
+
+    fn stop_preview(&mut self) {
+        self.preview = None;
+        self.playback_error = None;
+    }
+
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stop_preview();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_repeat(&mut self, cx: &mut Context<Self>) {
+        self.repeat = !self.repeat;
+        if let Some(preview) = &self.preview {
+            preview.output.set_repeat(self.repeat);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn listen(&mut self, channel: ListenChannel, cx: &mut Context<Self>) {
+        self.channel = channel;
+        if let Some(preview) = &self.preview {
+            preview.output.set_channel(channel);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(plot) = self.current_plot(cx) else {
+            return false;
+        };
+        if let Some(preview) = &self.preview {
+            match preview.output.status() {
+                PlaybackStatus::Opening => return false,
+                status @ (PlaybackStatus::Playing(_) | PlaybackStatus::Paused(_)) => {
+                    preview
+                        .output
+                        .set_paused(matches!(status, PlaybackStatus::Playing(_)));
+                    cx.notify();
+                    return true;
+                }
+                PlaybackStatus::Ended | PlaybackStatus::Failed(_) => {}
+            }
+        }
+        let output = Playback::start(
+            plot.data.clone(),
+            plot.range().clone(),
+            self.channel,
+            self.repeat,
+        );
+        self.playback_error = None;
+        // Read the output cursor. The UI clock never advances the PCM position
+        // or changes the frame being inspected.
+        let poll = cx.spawn(async move |this, cx| {
+            let mut paused = false;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let Ok(true) = this.update(cx, |store, cx| {
+                    let Some(status) = store.playback_status() else {
+                        return false;
+                    };
+                    match status {
+                        PlaybackStatus::Opening => return true,
+                        PlaybackStatus::Playing(_) => paused = false,
+                        PlaybackStatus::Paused(_) if paused => return true,
+                        PlaybackStatus::Paused(_) => paused = true,
+                        PlaybackStatus::Ended => store.preview = None,
+                        PlaybackStatus::Failed(message) => {
+                            store.preview = None;
+                            store.playback_error = Some(message);
+                        }
+                    }
+                    cx.notify();
+                    store.preview.is_some()
+                }) else {
+                    break;
+                };
+            }
+        });
+        self.preview = Some(Preview {
+            output,
+            _poll: poll,
+        });
+        cx.notify();
+        true
+    }
+
+    fn current_plot(&self, cx: &App) -> Option<&ContextPlot> {
+        let plot = self.plot.as_ref()?;
+        let engine = self.engine.read(cx);
+        let target = Target::active(engine, self.seconds)?;
+        (self.enabled
+            && !self.needs_pin(cx)
+            && plot.covered_samples() > 0
+            && self.request.as_ref()?.matches(
+                target,
+                &engine.active_tab().session,
+                Some(&plot.data),
+            ))
+        .then_some(plot)
+    }
+
+    pub(crate) fn save_wave(&self, cx: &mut Context<Self>) {
+        let Some(plot) = self.current_plot(cx) else {
+            return;
+        };
+        self.engine.update(cx, |store, cx| {
+            store.export_audio(plot.data.clone(), plot.range().clone(), cx);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_core::demo::DEMO_AAC_ADTS;
+
+    #[test]
+    fn preview_and_export_prefer_the_selection_and_reject_gap_only_ranges() {
+        let session = AnalysisSession::from_bytes("audio.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+        let mut data =
+            analyze_audio_context(&session, FrameId(0), 1, &AtomicBool::new(false)).unwrap();
+        let gap = data.spans.remove(1).samples;
+        let mut plot = ContextPlot {
+            image: render_image(spectrogram_image(&data)),
+            data: Arc::new(data),
+            visible: gap.start - 20..gap.end + 10,
+            selection: None,
+        };
+        assert_eq!(plot.range(), &plot.visible);
+        assert_eq!(plot.covered_samples(), 30);
+        plot.selection = Some(gap.clone());
+        assert_eq!(plot.range(), &gap);
+        assert_eq!(plot.covered_samples(), 0);
+        plot.selection = Some(gap.end - 1..gap.end + 1);
+        assert_eq!(plot.covered_samples(), 1);
+        plot.follow(FrameId(0));
+        assert!(plot.selection.is_some());
+        plot.follow(FrameId(3));
+        assert_eq!(*plot.range(), 0..plot.data.samples());
+        assert!(plot.selection.is_none());
+    }
+
+    #[test]
+    fn cache_follows_only_frames_in_the_same_window_and_drops_cancel_work() {
+        let mut session =
+            AnalysisSession::from_bytes("audio.aac", DEMO_AAC_ADTS.repeat(8).into(), None).unwrap();
+        let target = Target {
+            tab: SessionId(1),
+            source: session.source_id,
+            track: session.frames[0].track_id,
+            anchor: FrameId(0),
+            seconds: 1,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = Request {
+            target,
+            revision: session.revision,
+            cancel: cancelled.clone(),
+        };
+        let other = Target {
+            anchor: FrameId(8),
+            ..target
+        };
+        assert!(request.matches(target, &session, None));
+        assert!(!request.matches(other, &session, None));
+        let data = analyze_audio_context(&session, target.anchor, 1, &cancelled).unwrap();
+        assert!(request.matches(other, &session, Some(&data)));
+        for changed in [
+            Target {
+                tab: SessionId(2),
+                ..target
+            },
+            Target {
+                track: TrackId(2),
+                ..target
+            },
+            Target {
+                anchor: FrameId(62),
+                ..target
+            },
+            Target {
+                seconds: 30,
+                ..target
+            },
+        ] {
+            assert!(!request.matches(changed, &session, Some(&data)));
+        }
+        session.revision += 1;
+        assert!(!request.matches(target, &session, Some(&data)));
+        drop(request);
+        assert!(cancelled.load(Ordering::Relaxed));
+    }
+}

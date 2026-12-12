@@ -21,6 +21,7 @@ pub struct Amf3DecodeContext {
     traits: Vec<Amf3Trait>,
     strings: Vec<String>,
     objects: Vec<Value>,
+    depth: usize,
 }
 
 fn read_u29<C: ByteCursor>(cursor: &mut C, field: FieldSpec) -> AmfResult<u32> {
@@ -93,9 +94,15 @@ where
                 }
             }),
         SizeOrIndex::Size(size) => {
+            if ctx.depth >= crate::MAX_NESTING {
+                return Err(AmfError::NestingTooDeep);
+            }
             let index = ctx.objects.len();
             ctx.objects.push(Value::Null);
-            let result = f(cursor, ctx, size)?;
+            ctx.depth += 1;
+            let result = f(cursor, ctx, size);
+            ctx.depth -= 1;
+            let result = result?;
             ctx.objects[index] = result.clone();
             Ok(result)
         }

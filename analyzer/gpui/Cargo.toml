@@ -17,6 +17,7 @@ linux-desktop = ["gpui-kit/x11"]
 [dependencies]
 gpui-kit.workspace = true
 image.workspace = true
+rodio.workspace = true
 smallvec.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }

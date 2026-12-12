@@ -40,6 +40,24 @@ impl SyntaxTreeBuilder {
         self.scope_stack.last().copied()
     }
 
+    pub(in crate::inspect) fn current_scope_mut(&mut self) -> Option<&mut SyntaxNode> {
+        let id = self.current_parent()?;
+        self.tree.nodes.get_mut(id.index())
+    }
+
+    pub(in crate::inspect) fn last_field_mut(
+        &mut self,
+        field: FieldSpec,
+    ) -> Option<&mut SyntaxNode> {
+        let parent = self.current_parent()?;
+        self.tree.nodes.last_mut().filter(|node| {
+            node.parent == Some(parent)
+                && node.status == NodeStatus::Ok
+                && node.coding != BitCoding::Group
+                && std::ptr::eq(node.desc, field.descriptor())
+        })
+    }
+
     #[inline]
     fn current_depth(&self) -> u16 {
         self.scope_stack.len() as u16

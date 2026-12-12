@@ -6,17 +6,24 @@ use std::{
 use analyzer_core::{AnalysisSession, InputFormat};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
-    http::DefaultHttpBackend,
+    http::native::NativeHttp1Backend,
     sink::{ClientControl, MediaSink, SequencedMediaFrame},
-    tap::{TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent, TapTransportKind, WireTap},
+    tap::{
+        HttpBodyKind, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
+        TapTransportKind, WireTap,
+    },
 };
 use codec_common::video::VideoConfig;
-use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
+use httpflv_client::{
+    client::{HttpFlvClient, HttpFlvClientConfig},
+    errors::HttpFlvClientError,
+};
 use moq_client::client::{MoqClient, MoqClientConfig};
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use stream_center::gop::MediaFrame;
 use tokio::sync::{Notify, mpsc};
+use tokio_util::bytes::Bytes;
 use url::{Position, Url};
 use wire_codec::WireEncode;
 
@@ -105,8 +112,17 @@ impl Default for CaptureLimits {
     }
 }
 
+/// Fixed at connection time so a capture never starts or stops recording
+/// HTTP messages halfway through a chunk.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CaptureOptions {
+    pub limits: CaptureLimits,
+    pub strip_transport: bool,
+}
+
 enum Input {
     Tap(Instant, TapEvent),
+    HttpBody(Instant, HttpBodyKind, Bytes),
     Frame(SequencedMediaFrame),
 }
 
@@ -114,6 +130,7 @@ impl Input {
     /// Bound both payload bytes and metadata (including fan-out and fragments).
     fn cost(&self) -> (usize, usize) {
         match self {
+            Self::HttpBody(_, _, raw) => (raw.len(), 1),
             Self::Frame(item) => {
                 match &item.frame {
                     MediaFrame::Video { payload, .. } => {
@@ -215,6 +232,25 @@ struct Feed {
 }
 
 impl Feed {
+    fn new(flv: bool, limits: CaptureLimits, bytes: usize) -> Self {
+        Self {
+            inbox: Mutex::new(Inbox {
+                pending: Vec::new(),
+                frames: 0,
+                packets: 0,
+                bytes,
+                records: 0,
+                status: LiveStatus::Connecting,
+                paused: false,
+                full: false,
+            }),
+            limits,
+            flv,
+            stop: Notify::new(),
+            finished: Condvar::new(),
+        }
+    }
+
     fn push(&self, input: Input) -> ClientUtilsResult<()> {
         let (bytes, count) = input.cost();
         let mut inbox = self.inbox.lock().unwrap();
@@ -269,6 +305,11 @@ struct CaptureWriter(Arc<Feed>);
 
 impl WireTap for CaptureWriter {
     const ENABLED: bool = true;
+    const HTTP_BODY: bool = true;
+
+    fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
+        let _ = self.0.push(Input::HttpBody(now, kind, raw));
+    }
 
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         // In a reconstructed FLV, the core's container index establishes exact
@@ -278,6 +319,27 @@ impl WireTap for CaptureWriter {
             return;
         }
         let _ = self.0.push(Input::Tap(now, event));
+    }
+}
+
+/// The HTTP-FLV demuxer supplies whole tags through WireTap, not MediaSink.
+/// Leave HTTP_BODY disabled so the native codec can skip framing callbacks,
+/// and discard connection / header events before they consume any Feed budget.
+struct FlvTagsOnly(CaptureWriter);
+
+impl WireTap for FlvTagsOnly {
+    const ENABLED: bool = true;
+
+    fn on_event(&mut self, now: Instant, event: TapEvent) {
+        if matches!(
+            &event,
+            TapEvent::TransportUnit {
+                kind: TapTransportKind::FlvTag { .. },
+                ..
+            }
+        ) {
+            self.0.on_event(now, event);
+        }
     }
 }
 
@@ -318,15 +380,31 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 impl LiveCaptureHandle {
     pub fn start(url: impl Into<String>) -> LiveCaptureResult<Arc<Self>> {
-        Self::start_with_limits(url, CaptureLimits::default())
+        Self::start_with_options(url, CaptureOptions::default())
     }
 
     pub fn start_with_limits(
         url: impl Into<String>,
         limits: CaptureLimits,
     ) -> LiveCaptureResult<Arc<Self>> {
+        Self::start_with_options(
+            url,
+            CaptureOptions {
+                limits,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn start_with_options(
+        url: impl Into<String>,
+        options: CaptureOptions,
+    ) -> LiveCaptureResult<Arc<Self>> {
         let url = url.into();
         let (protocol, format) = LiveProtocol::from_url(&url)?;
+        if options.strip_transport && protocol != LiveProtocol::HttpFlv {
+            return Err(LiveCaptureError::StripTransportUnsupported);
+        }
         let parsed_url =
             Url::parse(&url).map_err(|e| LiveCaptureError::InvalidUrl(e.to_string()))?;
         if !parsed_url.has_host() {
@@ -334,22 +412,11 @@ impl LiveCaptureHandle {
         }
         let display_name = redact_url(&url);
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
-        let feed = Arc::new(Feed {
-            inbox: Mutex::new(Inbox {
-                pending: Vec::new(),
-                frames: 0,
-                packets: 0,
-                bytes: accumulator.stats().2,
-                records: 0,
-                status: LiveStatus::Connecting,
-                paused: false,
-                full: false,
-            }),
-            limits,
-            flv: protocol == LiveProtocol::HttpFlv,
-            stop: Notify::new(),
-            finished: Condvar::new(),
-        });
+        let feed = Arc::new(Feed::new(
+            protocol == LiveProtocol::HttpFlv,
+            options.limits,
+            accumulator.stats().2,
+        ));
         let (control_tx, mut control_rx) = mpsc::channel(16);
         let handle = Arc::new(Self {
             display_name,
@@ -366,14 +433,24 @@ impl LiveCaptureHandle {
             let tap = CaptureWriter(feed.clone());
             let pull = async move {
                 let result = match protocol {
-                    LiveProtocol::HttpFlv => HttpFlvClient::<DefaultHttpBackend>::new(HttpFlvClientConfig::default())
-                        .with_tap(tap)
-                        .pull(&parsed_url, &mut sink, Some(&mut control_rx))
-                        .await
+                    LiveProtocol::HttpFlv => {
+                        let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig::default());
+                        if options.strip_transport {
+                            client.with_tap(FlvTagsOnly(tap))
+                                .pull(&parsed_url, &mut sink, Some(&mut control_rx)).await
+                        } else {
+                            client.with_tap(tap)
+                                .pull(&parsed_url, &mut sink, Some(&mut control_rx)).await
+                        }
+                    }
                         .map(|_| ())
                         .map_err(|e| match e {
-                            httpflv_client::errors::HttpFlvClientError::UnexpectedHttpStatus { status, .. } =>
+                            HttpFlvClientError::UnexpectedHttpStatus { status, .. }
+                            | HttpFlvClientError::ClientUtils(ClientUtilsError::HttpStatus { status, .. }) =>
                                 format!("HTTP-FLV request returned HTTP {status}"),
+                            // Protocol errors may include the offending header or status line.
+                            HttpFlvClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) =>
+                                "HTTP-FLV protocol error".to_owned(),
                             other => other.to_string(),
                         }),
                     LiveProtocol::Rtmp => RtmpClient::new(RtmpClientConfig::default())
@@ -430,23 +507,33 @@ impl LiveCaptureHandle {
 
     fn publish(&self, respect_pause: bool) -> Option<Arc<AnalysisSession>> {
         let mut publisher = self.publisher.lock().unwrap();
-        let pending = {
+        let (pending, terminal) = {
             let mut inbox = self.feed.inbox.lock().unwrap();
-            if respect_pause && inbox.paused && !inbox.status.is_terminal() {
+            let terminal = inbox.status.is_terminal();
+            if respect_pause && inbox.paused && !terminal {
                 return None;
             }
-            if inbox.pending.is_empty()
-                && let Some(session) = &publisher.cached
-            {
-                return Some(session.clone());
-            }
-            std::mem::take(&mut inbox.pending)
+            (std::mem::take(&mut inbox.pending), terminal)
         };
+        let mut changed = false;
         for item in pending {
             match item {
                 Input::Tap(now, event) => publisher.accumulator.push_tap_event(now, event),
+                Input::HttpBody(now, kind, raw) => {
+                    changed |= publisher.accumulator.push_http_body(now, kind, raw);
+                    continue;
+                }
                 Input::Frame(frame) => publisher.accumulator.push_media_frame(frame),
             }
+            changed = true;
+        }
+        // A previous poll can have drained all pending fragments before the
+        // terminal status arrives, including a stop or capture limit.
+        if terminal {
+            changed |= publisher.accumulator.finish_http();
+        }
+        if !changed && let Some(session) = &publisher.cached {
+            return Some(session.clone());
         }
         let session = Arc::new(publisher.accumulator.snapshot());
         publisher.cached = Some(session.clone());
@@ -512,4 +599,107 @@ fn redact_error(mut error: String, url: &Url) -> String {
         }
     }
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_transport_discards_tls_and_http_before_the_inbox() {
+        let limits = CaptureLimits {
+            max_bytes: 13,
+            max_records: 0,
+        };
+        let feed = Arc::new(Feed::new(true, limits, 13));
+        let mut writer = FlvTagsOnly(CaptureWriter(feed.clone()));
+        let now = Instant::now();
+        writer.on_event(
+            now,
+            TapEvent::Handshake(TapHandshakeEvent::TlsEstablished {
+                protocol_version: "TLSv1.3",
+                cipher_suite: "TLS_AES_128_GCM_SHA256",
+                alpn: None,
+                peer_certs_der: vec![Bytes::from_static(b"cert")],
+            }),
+        );
+        writer.on_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: client_utils::tap::TapDir::Rx,
+                status_code: Some(200),
+                raw_head: Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\n"),
+            }),
+        );
+        writer.on_http_body(now, HttpBodyKind::Body, Bytes::from_static(b"FLV"));
+        let inbox = feed.inbox.lock().unwrap();
+        assert!(!inbox.full);
+        assert!(inbox.pending.is_empty());
+        assert_eq!((inbox.bytes, inbox.records), (13, 0));
+    }
+
+    #[test]
+    fn http_framing_and_payload_share_the_same_ordered_capture_budget() {
+        for limits in [
+            CaptureLimits {
+                max_bytes: 13 + 3 + 4,
+                ..Default::default()
+            },
+            CaptureLimits {
+                max_records: 2,
+                ..Default::default()
+            },
+        ] {
+            let feed = Arc::new(Feed::new(true, limits, 13));
+            let mut writer = CaptureWriter(feed.clone());
+            let now = Instant::now();
+            writer.on_http_body(
+                now,
+                HttpBodyKind::ChunkSize { size: 4 },
+                Bytes::from_static(b"4\r\n"),
+            );
+            writer.on_http_body(now, HttpBodyKind::ChunkData, Bytes::from_static(b"abcd"));
+            writer.on_http_body(
+                now,
+                HttpBodyKind::ChunkDelimiter,
+                Bytes::from_static(b"\r\n"),
+            );
+            let inbox = feed.inbox.lock().unwrap();
+            assert!(inbox.full);
+            assert_eq!(inbox.bytes, 20);
+            assert_eq!((inbox.frames, inbox.packets), (0, 0));
+            assert!(matches!(
+                &inbox.pending[..],
+                [
+                    Input::HttpBody(_, HttpBodyKind::ChunkSize { size: 4 }, _),
+                    Input::HttpBody(_, HttpBodyKind::ChunkData, _),
+                ]
+            ));
+            drop(inbox);
+
+            // A poll drains the prefix before the failed status is published.
+            // The final poll must still flush the chunk, without faking a CRLF.
+            let handle = LiveCaptureHandle {
+                display_name: "budget".to_owned(),
+                protocol: LiveProtocol::HttpFlv,
+                feed: feed.clone(),
+                publisher: Mutex::new(Publisher {
+                    accumulator: LiveSessionAccumulator::new("budget", InputFormat::Flv),
+                    cached: None,
+                }),
+                control_tx: mpsc::channel(1).0,
+            };
+            let prefix = handle.snapshot();
+            assert!(prefix.transport.is_empty());
+            feed.finish(Ok(()));
+            let (revision, terminal) = handle.snapshot_if_changed(prefix.revision).unwrap();
+            assert_eq!(terminal.transport.len(), 1);
+            assert!(terminal.transport[0].summary.contains("truncated"));
+            assert_eq!(
+                terminal.transport[0].http.as_ref().unwrap().bytes.as_ref(),
+                b"4\r\nabcd"
+            );
+            assert!(handle.snapshot_if_changed(revision).is_none());
+        }
+    }
 }

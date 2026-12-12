@@ -40,7 +40,6 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let range = 0..bytes.len();
 
     Ok(IngestDraft {
-        frame_times: Default::default(),
         container_header_range: None,
         tracks: vec![MediaTrack {
             id: track_id,
@@ -83,7 +82,6 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             inspect_target: InspectTarget::SdpSession,
         }]
         .into(),
-        packets: Default::default(),
         signaling: vec![SignalingEvent {
             id: sig_id,
             index: 0,
@@ -97,6 +95,7 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             raw_text: Some(text.to_owned()),
         }]
         .into(),
+        ..Default::default()
     })
 }
 

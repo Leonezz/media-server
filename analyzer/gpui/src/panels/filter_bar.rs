@@ -1,20 +1,19 @@
 use analyzer_app::{AppCommand, FilterPreset};
 use analyzer_core::{EntityAnchor, FieldRegistry, FilterMode, TrackKind};
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, Styled, Subscription, Window, assets::IconName, div, prelude::FluentBuilder, px,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, Window,
+    assets::IconName, div, prelude::FluentBuilder, px, relative,
 };
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    input::{IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     separator::Separator,
 };
 
-use crate::{
-    actions::ToggleFilterMode, components::StatusBadge, stores::AppServices, theme::colors,
-};
+use crate::{actions::ToggleFilterMode, stores::AppServices, theme::colors};
 
 pub struct FilterBar {
     services: AppServices,
@@ -34,7 +33,7 @@ impl FilterBar {
 
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Press / to filter (e.g. frame.type == \"key\" && !frame.corrupted)")
+                .placeholder("Filter frames (/)  ·  frame.type == \"key\"")
                 .default_value(initial_value)
         });
 
@@ -56,11 +55,22 @@ impl FilterBar {
         });
     }
 
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.filter_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
     fn current_suggestions(target_text: &str) -> Vec<analyzer_core::FieldSuggestion> {
+        if target_text.trim().is_empty() {
+            return Vec::new();
+        }
         FieldRegistry::builtin()
             .suggest(target_text)
             .into_iter()
-            .take(5)
+            .filter(|s| s.insert_text.trim() != target_text.trim())
+            .take(4)
             .collect()
     }
 
@@ -73,49 +83,10 @@ impl FilterBar {
         self.selected_suggestion = 0;
         self.filter_input.update(cx, |input, cx| {
             input.set_value(insert_text.clone(), window, cx);
+            input.focus(window, cx);
         });
         self.services
             .dispatch(AppCommand::SetFilterInput(insert_text), Some(window), cx);
-    }
-
-    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (editing, target_text) = {
-            let store = self.services.engine.read(cx);
-            (
-                store.engine.editing_input,
-                store.active_tab().filter.filter_input.clone(),
-            )
-        };
-        if !editing {
-            return;
-        }
-        let suggestions = Self::current_suggestions(&target_text);
-        if suggestions.is_empty() {
-            return;
-        }
-        match ev.keystroke.key.as_str() {
-            "down" => {
-                self.selected_suggestion = (self.selected_suggestion + 1) % suggestions.len();
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "up" => {
-                self.selected_suggestion = if self.selected_suggestion == 0 {
-                    suggestions.len() - 1
-                } else {
-                    self.selected_suggestion - 1
-                };
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "tab" => {
-                let idx = self.selected_suggestion.min(suggestions.len() - 1);
-                let text = suggestions[idx].insert_text.clone();
-                self.accept_suggestion(text, window, cx);
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
     }
 
     fn on_input_event(
@@ -137,13 +108,21 @@ impl FilterBar {
             InputEvent::Change => {
                 self.selected_suggestion = 0;
                 let expr = state.read(cx).value().to_string();
-                self.services
-                    .dispatch(AppCommand::SetFilterInput(expr), Some(window), cx);
+                let filter = &self.services.engine.read(cx).active_tab().filter;
+                if expr != filter.filter_input {
+                    self.services
+                        .dispatch(AppCommand::SetFilterInput(expr), Some(window), cx);
+                }
             }
-            InputEvent::PressEnter { .. } => {
-                let expr = state.read(cx).value().to_string();
-                self.services
-                    .dispatch(AppCommand::SetFilterInput(expr), Some(window), cx);
+            InputEvent::PressEnter { secondary, shift } => {
+                let filter = &self.services.engine.read(cx).active_tab().filter;
+                if !secondary && filter.has_active_query() && !filter.filter_matches.is_empty() {
+                    self.services.dispatch(
+                        AppCommand::StepFilterMatch { forward: !shift },
+                        Some(window),
+                        cx,
+                    );
+                }
             }
         }
     }
@@ -157,10 +136,10 @@ impl Render for FilterBar {
             filter_error,
             active_preset,
             filter_mode,
-            visible_rows,
+            active_query,
             match_count,
             match_cursor,
-            editing_input,
+            can_reset,
             track_specs,
         ) = {
             let store = self.services.engine.read(cx);
@@ -192,16 +171,19 @@ impl Render for FilterBar {
                 tab.filter.filter_error.clone(),
                 tab.filter.filter_preset,
                 tab.filter.filter_mode,
-                tab.filter.visible_frame_ids.len(),
+                tab.filter.has_active_query(),
                 tab.filter.filter_matches.len(),
                 tab.filter.filter_match_cursor,
-                store.engine.editing_input,
+                !tab.filter.filter_input.is_empty()
+                    || !tab.filter.hidden_tracks.is_empty()
+                    || !tab.filter.quick_filter.is_empty(),
                 track_specs,
             )
         };
 
         if sync_rev != self.last_sync_rev {
             self.last_sync_rev = sync_rev;
+            self.selected_suggestion = 0;
             let current_val = self.filter_input.read(cx).value().to_string();
             if current_val != target_text {
                 self.filter_input.update(cx, |input, cx| {
@@ -211,25 +193,25 @@ impl Render for FilterBar {
         }
 
         let presets = [
-            ("All", FilterPreset::None),
             ("Keyframes", FilterPreset::Keyframes),
             ("Errors", FilterPreset::Errors),
             ("Video", FilterPreset::VideoOnly),
             ("CTS != 0", FilterPreset::NonZeroCts),
         ];
 
-        // Query built-in FieldRegistry for inline field & enum value suggestions when editing
-        let suggestions: Vec<_> = if editing_input || filter_error.is_some() {
+        let editing = self.is_focused(window, cx);
+        let suggestions = if editing {
             Self::current_suggestions(&target_text)
         } else {
             Vec::new()
         };
-        let active_sug_idx = if suggestions.is_empty() {
-            0
-        } else {
-            self.selected_suggestion.min(suggestions.len() - 1)
-        };
-        self.selected_suggestion = active_sug_idx;
+        let count = suggestions.len();
+        self.selected_suggestion = self.selected_suggestion.min(count.saturating_sub(1));
+        let active_sug_idx = self.selected_suggestion;
+        let completion = suggestions
+            .get(active_sug_idx)
+            .map(|s| s.insert_text.clone());
+        let has_text = !target_text.is_empty();
 
         let svc_prev_match = self.services.clone();
         let svc_next_match = self.services.clone();
@@ -237,7 +219,7 @@ impl Render for FilterBar {
         let svc_mode_filter = self.services.clone();
         let svc_mode_highlight = self.services.clone();
 
-        let preset_active = active_preset != FilterPreset::None && !target_text.is_empty();
+        let preset_active = active_preset != FilterPreset::None && has_text;
         let preset_btn_label = if preset_active {
             presets
                 .iter()
@@ -248,8 +230,10 @@ impl Render for FilterBar {
             "Presets"
         };
 
-        let match_label = match match_cursor {
-            Some(idx) if match_count > 0 => format!("{}/{match_count}", idx + 1),
+        let match_label = match (match_count, match_cursor) {
+            (0, _) => "No matches".to_owned(),
+            (_, Some(idx)) => format!("{}/{match_count}", idx + 1),
+            (1, None) => "1 match".to_owned(),
             _ => format!("{match_count} matches"),
         };
 
@@ -257,7 +241,26 @@ impl Render for FilterBar {
 
         div()
             .w_full()
-            .capture_key_down(cx.listener(Self::on_key_down))
+            // Input actions run before raw key listeners. Leave Shift+Tab and
+            // ordinary Tab with no completion to the native focus traversal.
+            .when_some(completion, |el, text| {
+                el.capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                    this.selected_suggestion = (this.selected_suggestion + 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                    this.selected_suggestion = (this.selected_suggestion + count - 1) % count;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .capture_action(cx.listener(
+                    move |this, _: &IndentInline, window, cx| {
+                        this.accept_suggestion(text.clone(), window, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+            })
             .px_3()
             .py(px(5.))
             .bg(colors::bg_surface())
@@ -275,10 +278,15 @@ impl Render for FilterBar {
                     .gap_2()
                     .when(has_tracks, |el| {
                         el.child(
-                            div().flex_none().flex().items_center().gap_1().children(
-                                track_specs
-                                    .into_iter()
-                                    .map(|(tid, kind, label, is_visible)| {
+                            div()
+                                .id("filter-tracks")
+                                .max_w(relative(0.42))
+                                .overflow_x_scroll()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(track_specs.into_iter().map(
+                                    |(tid, kind, label, is_visible)| {
                                         let svc_toggle = self.services.clone();
                                         let svc_ctx = self.services.clone();
                                         let svc_cfg = self.services.clone();
@@ -311,6 +319,7 @@ impl Render for FilterBar {
                                         };
                                         div()
                                             .id(("track-chip-ctx", tid.0 as usize))
+                                            .flex_none()
                                             .when(!is_visible, |d| d.opacity(0.38))
                                             .child(styled_btn)
                                             .context_menu(move |menu, _w, _cx| {
@@ -343,8 +352,8 @@ impl Render for FilterBar {
                                                         }),
                                                 )
                                             })
-                                    }),
-                            ),
+                                    },
+                                )),
                         )
                         .child(Separator::vertical().h(px(14.)))
                     })
@@ -372,7 +381,7 @@ impl Render for FilterBar {
                                     .label(preset_btn_label)
                                     .dropdown_caret(true)
                                     .xsmall()
-                                    .tooltip("Quick filter presets");
+                                    .tooltip("Filter presets and reset options");
                                 let btn = if preset_active {
                                     btn.primary()
                                 } else {
@@ -381,11 +390,7 @@ impl Render for FilterBar {
                                 btn.dropdown_menu(move |mut menu, _w, _cx| {
                                     for (name, preset) in presets {
                                         let svc = svc_preset_menu.clone();
-                                        let is_checked = if preset == FilterPreset::None {
-                                            target_text.is_empty()
-                                        } else {
-                                            active_preset == preset && !target_text.is_empty()
-                                        };
+                                        let is_checked = active_preset == preset && has_text;
                                         menu = menu.item(
                                             PopupMenuItem::new(name).checked(is_checked).on_click(
                                                 move |_, w, cx| {
@@ -398,11 +403,34 @@ impl Render for FilterBar {
                                             ),
                                         );
                                     }
-                                    menu
+                                    let clear = svc_preset_menu.clone();
+                                    let reset = svc_preset_menu.clone();
+                                    menu.separator()
+                                        .item(
+                                            PopupMenuItem::new("Clear query")
+                                                .disabled(!has_text)
+                                                .on_click(move |_, w, cx| {
+                                                    clear.dispatch(
+                                                        AppCommand::ApplyFilterPreset(
+                                                            FilterPreset::None,
+                                                        ),
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("Reset all filters")
+                                                .disabled(!can_reset)
+                                                .on_click(move |_, w, cx| {
+                                                    reset.dispatch(
+                                                        AppCommand::ClearFilter,
+                                                        Some(w),
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
                                 })
-                            })
-                            .when_some(filter_error, |el, err| {
-                                el.child(StatusBadge::new(err).danger())
                             }),
                     )
                     .child(
@@ -411,44 +439,50 @@ impl Render for FilterBar {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_color(colors::text_secondary())
-                                    .child(match_label),
-                            )
-                            .child(
-                                ButtonGroup::new("match-nav")
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .child(
-                                        Button::new("match-prev-btn")
-                                            .icon(IconName::ChevronUp)
-                                            .tooltip("Previous match")
-                                            .disabled(match_count == 0)
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_prev_match.dispatch(
-                                                    AppCommand::StepFilterMatch { forward: false },
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("match-next-btn")
-                                            .icon(IconName::ChevronDown)
-                                            .tooltip("Next match")
-                                            .disabled(match_count == 0)
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_next_match.dispatch(
-                                                    AppCommand::StepFilterMatch { forward: true },
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    ),
-                            )
-                            .child(Separator::vertical().h(px(14.)))
+                            .when(active_query, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(colors::text_secondary())
+                                        .child(match_label),
+                                )
+                                .child(
+                                    ButtonGroup::new("match-nav")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .child(
+                                            Button::new("match-prev-btn")
+                                                .icon(IconName::ChevronUp)
+                                                .tooltip("Previous match (Shift+Enter)")
+                                                .disabled(match_count == 0)
+                                                .on_click(move |_ev, window, cx| {
+                                                    svc_prev_match.dispatch(
+                                                        AppCommand::StepFilterMatch {
+                                                            forward: false,
+                                                        },
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("match-next-btn")
+                                                .icon(IconName::ChevronDown)
+                                                .tooltip("Next match (Enter)")
+                                                .disabled(match_count == 0)
+                                                .on_click(move |_ev, window, cx| {
+                                                    svc_next_match.dispatch(
+                                                        AppCommand::StepFilterMatch {
+                                                            forward: true,
+                                                        },
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }),
+                                        ),
+                                )
+                                .child(Separator::vertical().h(px(14.)))
+                            })
                             .child(
                                 ButtonGroup::new("filter-mode-group")
                                     .xsmall()
@@ -494,48 +528,75 @@ impl Render for FilterBar {
                                             });
                                         if is_sel { btn.primary() } else { btn.outline() }
                                     }),
-                            )
-                            .child(
-                                div()
-                                    .text_color(colors::text_muted())
-                                    .child(format!("Rows: {visible_rows}")),
                             ),
                     ),
             )
-            .when(!suggestions.is_empty(), |el| {
+            .when(editing || filter_error.is_some(), |el| {
+                let (hint, color) = match filter_error {
+                    Some(error) => (
+                        format!("Showing previous results · {error}"),
+                        colors::error_crimson(),
+                    ),
+                    None if active_query && match_count > 0 => (
+                        "Enter for next · Shift+Enter for previous · Esc to exit".into(),
+                        colors::text_muted(),
+                    ),
+                    None => (
+                        "Type a field or choose a preset · Esc to exit".into(),
+                        colors::text_muted(),
+                    ),
+                };
                 el.child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
-                        .flex_wrap()
                         .gap_1()
-                        .child(
-                            div()
-                                .text_color(colors::text_muted())
-                                .child("Autocomplete (Tab · ↑↓):"),
-                        )
+                        .overflow_hidden()
+                        .when(count > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(colors::text_muted())
+                                    .child("↑↓ to select · Tab to complete"),
+                            )
+                        })
                         .children(suggestions.into_iter().enumerate().map(|(i, sug)| {
-                            let is_active = i == active_sug_idx;
-                            let insert_text = sug.insert_text.clone();
-                            let svc = self.services.clone();
-                            let input_ent = self.filter_input.clone();
                             let btn = Button::new(("field-sug", i))
-                                .label(format!("{} ({})", sug.key, sug.description))
+                                .label(sug.key)
+                                .tooltip(format!("{} · {}", sug.description, sug.insert_text))
                                 .xsmall()
-                                .on_click(move |_ev, window, cx| {
-                                    let val = insert_text.clone();
-                                    input_ent.update(cx, |input, cx| {
-                                        input.set_value(val.clone(), window, cx);
-                                    });
-                                    svc.dispatch(AppCommand::SetFilterInput(val), Some(window), cx);
-                                });
-                            if is_active {
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.accept_suggestion(sug.insert_text.clone(), window, cx);
+                                }));
+                            if i == active_sug_idx {
                                 btn.primary()
                             } else {
                                 btn.ghost()
                             }
-                        })),
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(color)
+                                .child(hint),
+                        ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FilterBar;
+
+    #[test]
+    fn completion_only_offers_changes_to_nonempty_queries() {
+        assert!(FilterBar::current_suggestions("   ").is_empty());
+        assert!(FilterBar::current_suggestions(r#"frame.type == "key""#).is_empty());
+        let values = FilterBar::current_suggestions("frame.type == ");
+        assert_eq!(values[0].insert_text, r#"frame.type == "key""#);
     }
 }

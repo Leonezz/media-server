@@ -1,4 +1,5 @@
 pub mod audio;
+pub(crate) mod audio_context;
 pub mod config;
 pub mod flow;
 pub mod signaling;
@@ -8,7 +9,7 @@ pub mod video;
 pub use audio::AudioStagePresenter;
 pub use config::ConfigStagePresenter;
 pub use flow::FlowStagePresenter;
-pub use signaling::SignalingStagePresenter;
+pub use signaling::MessageStagePresenter;
 pub use telemetry::TelemetryStagePresenter;
 pub use video::VideoStagePresenter;
 

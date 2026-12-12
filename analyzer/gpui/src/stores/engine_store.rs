@@ -12,16 +12,21 @@ use analyzer_app::{
     AppCommand, AppEffect, AppEvent, FrontendCapabilities, ScrollRequest, SessionId, SessionState,
     StageDataKind, TaskId, WorkspaceEngine,
 };
-use analyzer_core::{ExportCapability, FrameId, InputFormat};
-use analyzer_decode::{ChannelView, DecodeState, YuvHistogram};
-use analyzer_live::{LiveCaptureHandle, LiveStatus};
+use analyzer_core::{AnalysisSession, FrameId, InputFormat};
+use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, YuvHistogram};
+use analyzer_live::{LiveCaptureHandle, LiveProtocol, LiveStatus};
 use analyzer_runtime::{
     Export, OpenedSession,
-    decode::{DecodeKey, DecodeQueue, DecodedPicture, RenderedPicture},
+    decode::{
+        AnalyzedAudio, DecodeKey, DecodeMode, DecodeOutput, DecodeQueue, DecodedPicture,
+        RenderedPicture,
+    },
 };
 use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
+
+use crate::panels::export_dialog;
 
 struct DisplayFrame {
     key: DecodeKey,
@@ -34,10 +39,11 @@ struct SessionCache {
     channel: ChannelView,
     terminal_status: Option<LiveStatus>,
     frame: Option<DisplayFrame>,
+    audio: Option<AnalyzedAudio>,
     thumbnails: Option<HashMap<FrameId, Arc<RenderImage>>>,
 }
 
-fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
+pub(super) fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(SmallVec::from_buf([ImageFrame::new(
         bgra,
     )])))
@@ -72,7 +78,7 @@ impl EngineStore {
 
     pub fn start_background_tasks(&mut self, cx: &mut Context<Self>) {
         let effects = std::mem::take(&mut self.initial_effects);
-        self.run_effects(effects, cx);
+        self.run_effects(effects, None, cx);
     }
 
     pub fn active_tab(&self) -> &SessionState {
@@ -86,23 +92,45 @@ impl EngineStore {
             .unwrap_or_default()
     }
 
-    fn active_frame(&self) -> Option<&DisplayFrame> {
-        let tab = self.active_tab();
+    fn frame_for(&self, tab: &SessionState) -> Option<&DisplayFrame> {
         let cache = self.caches.get(&tab.id)?;
         let frame = cache.frame.as_ref()?;
-        (frame.key.channel == cache.channel && matches_target(tab, frame.key)).then_some(frame)
+        (frame.key.mode == DecodeMode::Video(cache.channel) && matches_target(tab, frame.key))
+            .then_some(frame)
     }
 
     pub fn active_decode_state(&self) -> Option<&DecodeState> {
-        self.active_frame().map(|frame| &*frame.picture.state)
+        self.frame_for(self.active_tab())
+            .map(|frame| &*frame.picture.state)
+    }
+
+    pub fn active_audio_analysis(&self) -> Option<Result<&AudioAnalysis, &str>> {
+        let tab = self.active_tab();
+        let audio = self.caches.get(&tab.id)?.audio.as_ref()?;
+        matches_target(tab, audio.key).then(|| audio.analysis.as_ref().map_err(String::as_str))
     }
 
     pub fn active_histogram(&self) -> Option<&YuvHistogram> {
-        self.active_frame()?.picture.histogram.as_deref()
+        self.frame_for(self.active_tab())?
+            .picture
+            .histogram
+            .as_deref()
     }
 
     pub fn active_render_image(&self) -> Option<Arc<RenderImage>> {
-        self.active_frame()?.image.clone()
+        self.frame_for(self.active_tab())?.image.clone()
+    }
+
+    pub fn comparison_picture(
+        &self,
+        tab: &SessionState,
+    ) -> Option<(ChannelView, &DecodeState, Option<Arc<RenderImage>>)> {
+        let frame = self.frame_for(tab)?;
+        Some((
+            self.caches.get(&tab.id)?.channel,
+            &frame.picture.state,
+            frame.image.clone(),
+        ))
     }
 
     pub fn thumbnail(&self, session_id: SessionId, frame_id: FrameId) -> Option<Arc<RenderImage>> {
@@ -112,6 +140,10 @@ impl EngineStore {
             .as_ref()?
             .get(&frame_id)
             .cloned()
+    }
+
+    pub fn active_live_protocol(&self) -> Option<LiveProtocol> {
+        Some(self.live_handles.get(&self.engine.active_tab)?.protocol)
     }
 
     pub fn active_live_status(&self) -> Option<LiveStatus> {
@@ -129,7 +161,7 @@ impl EngineStore {
     pub fn dispatch(
         &mut self,
         cmd: AppCommand,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let closing = match &cmd {
@@ -145,9 +177,9 @@ impl EngineStore {
         if let Some(sid) = closing
             && self.engine.tab_by_id(sid).is_none()
         {
-            self.close_session(sid, window, cx);
+            self.close_session(sid, window.as_deref_mut(), cx);
         }
-        self.run_effects(effects, cx);
+        self.run_effects(effects, window, cx);
         cx.notify();
     }
 
@@ -197,7 +229,7 @@ impl EngineStore {
                 session_id: tab.id,
                 frame_id,
                 decode_gen: tab.decode_gen,
-                channel,
+                mode: DecodeMode::Video(channel),
             };
             let cached = cache
                 .frame
@@ -218,7 +250,12 @@ impl EngineStore {
         }
     }
 
-    fn run_effects(&mut self, effects: Vec<AppEffect>, cx: &mut Context<Self>) {
+    fn run_effects(
+        &mut self,
+        effects: Vec<AppEffect>,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.decode.retain(|key| {
             self.engine
                 .tab_by_id(key.session_id)
@@ -234,12 +271,17 @@ impl EngineStore {
                     let Some(tab) = self.engine.tab_by_id(session_id) else {
                         continue;
                     };
-                    let channel = self.caches.entry(session_id).or_default().channel;
+                    let cache = self.caches.entry(session_id).or_default();
+                    let mode = match tab.stage_data {
+                        StageDataKind::Video { .. } => DecodeMode::Video(cache.channel),
+                        StageDataKind::Audio { .. } => DecodeMode::Audio,
+                        _ => continue,
+                    };
                     let key = DecodeKey {
                         session_id,
                         frame_id,
                         decode_gen,
-                        channel,
+                        mode,
                     };
                     if matches_target(tab, key) {
                         self.decode.enqueue(key, tab.session.clone(), None);
@@ -276,15 +318,17 @@ impl EngineStore {
                                 sessions: batch.sessions,
                                 errors: batch.errors,
                             });
-                            store.run_effects(effects, cx);
+                            store.run_effects(effects, None, cx);
                             cx.notify();
                         });
                     })
                     .detach();
                 }
-                AppEffect::StartLiveCapture { task_id, url } => {
-                    self.start_live_capture(task_id, url, cx)
-                }
+                AppEffect::StartLiveCapture {
+                    task_id,
+                    url,
+                    strip_transport,
+                } => self.start_live_capture(task_id, url, strip_transport, cx),
                 AppEffect::StopLiveCapture { session_id } => {
                     if let Some(handle) = self.live_handles.get(&session_id) {
                         handle.stop();
@@ -294,13 +338,21 @@ impl EngineStore {
                     task_id,
                     session_id,
                 } => {
-                    self.prompt_export(task_id, session_id, true, cx);
+                    self.prompt_clip(task_id, session_id, window.as_deref_mut(), cx);
                 }
                 AppEffect::ExportReport {
                     task_id,
                     session_id,
                 } => {
-                    self.prompt_export(task_id, session_id, false, cx);
+                    if let Some(tab) = self.engine.tab_by_id(session_id) {
+                        self.prompt_export(
+                            task_id,
+                            session_id,
+                            tab.session.clone(),
+                            Export::Report,
+                            cx,
+                        );
+                    }
                 }
             }
         }
@@ -316,14 +368,37 @@ impl EngineStore {
                     .spawn(async move { job.run() })
                     .await;
                 let _ = this.update(cx, |store, cx| {
-                    if let Some(result) = store.decode.finish(done) {
-                        store.publish_picture(result, cx);
+                    match store.decode.finish(done) {
+                        Some(DecodeOutput::Video(frame)) => store.publish_picture(frame, cx),
+                        Some(DecodeOutput::Audio(audio)) => {
+                            if store.publish_audio(audio) {
+                                cx.notify();
+                            }
+                        }
+                        None => {}
                     }
                     store.start_decodes(cx);
                 });
             })
             .detach();
         }
+    }
+
+    fn publish_audio(&mut self, audio: AnalyzedAudio) -> bool {
+        let key = audio.key;
+        let Some(tab) = self.engine.tab_by_id(key.session_id) else {
+            return false;
+        };
+        if !matches_target(tab, key) || tab.pending_decode_frame != Some(key.frame_id) {
+            return false;
+        }
+        self.engine.apply_event(AppEvent::AudioDecoded {
+            session_id: key.session_id,
+            frame_id: key.frame_id,
+            decode_gen: key.decode_gen,
+        });
+        self.caches.entry(key.session_id).or_default().audio = Some(audio);
+        true
     }
 
     fn publish_picture(&mut self, result: RenderedPicture, cx: &mut Context<Self>) {
@@ -334,7 +409,7 @@ impl EngineStore {
         let Some(cache) = self.caches.get_mut(&key.session_id) else {
             return;
         };
-        if cache.channel != key.channel || !matches_target(tab, key) {
+        if DecodeMode::Video(cache.channel) != key.mode || !matches_target(tab, key) {
             return;
         }
         if tab.pending_decode_frame == Some(key.frame_id) {
@@ -398,12 +473,20 @@ impl EngineStore {
         .detach();
     }
 
-    fn start_live_capture(&mut self, task_id: TaskId, url: String, cx: &mut Context<Self>) {
+    fn start_live_capture(
+        &mut self,
+        task_id: TaskId,
+        url: String,
+        strip_transport: bool,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { analyzer_runtime::start_capture(url) })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        analyzer_runtime::start_capture_with_options(url, strip_transport)
+                    })
+                    .await;
             let _ = this.update(cx, |store, cx| {
                 match result {
                     Ok((handle, session)) => {
@@ -413,11 +496,11 @@ impl EngineStore {
                         };
                         let effects = store.engine.apply_event(AppEvent::LiveSessionStarted {
                             task_id,
-                            title: format!("LIVE: {}", handle.display_name()),
+                            title: handle.display_name().to_owned(),
                             session,
                         });
                         store.live_handles.insert(sid, handle.clone());
-                        store.run_effects(effects, cx);
+                        store.run_effects(effects, None, cx);
                         store.poll_capture(sid, handle, cx);
                     }
                     Err(message) => {
@@ -495,7 +578,7 @@ impl EngineStore {
                                 }
                             };
                             let effects = store.engine.apply_event(event);
-                            store.run_effects(effects, cx);
+                            store.run_effects(effects, None, cx);
                             cx.notify();
                         } else if changed {
                             cx.notify();
@@ -511,60 +594,102 @@ impl EngineStore {
         .detach();
     }
 
-    fn prompt_export(
+    fn prompt_clip(
         &mut self,
         task_id: TaskId,
         sid: SessionId,
-        slice: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.engine.tab_by_id(sid) else {
             return;
         };
-        let (export, suggested) = if slice {
-            let Some(range) = tab.effective_export_range() else {
-                self.finish_export(
-                    task_id,
-                    "No frame range available to export".into(),
-                    true,
-                    cx,
-                );
-                return;
-            };
-            let ext = match tab.session.format {
-                InputFormat::Flv => "flv",
-                InputFormat::AnnexBH264 => "h264",
-                InputFormat::AnnexBHevc => "h265",
-                InputFormat::Av1Obu => "obu",
-                InputFormat::Ivf => "ivf",
-                InputFormat::AacAdts => "aac",
-                _ => "",
-            };
-            if ext.is_empty()
-                || matches!(
-                    tab.session.export_capability(),
-                    ExportCapability::Unavailable
-                )
-            {
-                self.finish_export(
-                    task_id,
-                    "Slice export unavailable for this source".into(),
-                    true,
-                    cx,
-                );
-                return;
-            }
-            (
-                Export::Slice(range),
-                format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext),
-            )
-        } else {
-            (
-                Export::Report,
-                format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
-            )
+        if !export_dialog::available(tab) {
+            self.finish_export(
+                task_id,
+                "No exportable media in this session".into(),
+                true,
+                cx,
+            );
+            return;
+        }
+        let Some(window) = window else {
+            self.finish_export(task_id, "No window for export".into(), true, cx);
+            return;
         };
+        // Preview and save the same snapshot even if a live capture appends frames
+        // or another tab finishes loading while the dialog is open.
         let session = tab.session.clone();
+        let store = cx.weak_entity();
+        export_dialog::open(tab, window, cx, move |result, cx| {
+            let _ = store.update(cx, |store, cx| {
+                if let Some(range) = result {
+                    store.prompt_export(task_id, sid, session, Export::Slice(range), cx);
+                } else {
+                    store.finish_export(task_id, "Export cancelled".into(), false, cx);
+                }
+            });
+        });
+    }
+
+    pub(super) fn export_audio(
+        &mut self,
+        context: Arc<analyzer_decode::AudioContext>,
+        samples: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let task_id = self.engine.begin_export();
+        let tab = self.active_tab();
+        self.prompt_export(
+            task_id,
+            tab.id,
+            tab.session.clone(),
+            Export::Audio { context, samples },
+            cx,
+        );
+    }
+
+    fn prompt_export(
+        &mut self,
+        task_id: TaskId,
+        sid: SessionId,
+        session: Arc<AnalysisSession>,
+        export: Export,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.engine.tab_by_id(sid) else {
+            return;
+        };
+        let suggested = match &export {
+            Export::Slice(range) => {
+                let ext = match session.format {
+                    InputFormat::Flv => "flv",
+                    InputFormat::AnnexBH264 => "h264",
+                    InputFormat::AnnexBHevc => "h265",
+                    InputFormat::Av1Obu => "obu",
+                    InputFormat::Ivf => "ivf",
+                    InputFormat::AacAdts => "aac",
+                    _ => {
+                        self.finish_export(task_id, "Unsupported media format".into(), true, cx);
+                        return;
+                    }
+                };
+                format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext)
+            }
+            Export::Report => format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
+            Export::Audio { context, samples } => {
+                let millis = |n: usize| {
+                    (context.start_us as f64 / 1000.
+                        + n as f64 * 1000. / f64::from(context.pcm.sample_rate))
+                    .round() as i64
+                };
+                format!(
+                    "audio_{}-{}ms.wav",
+                    millis(samples.start),
+                    millis(samples.end)
+                )
+            }
+        };
         let default_dir = tab
             .source_path
             .as_ref()
@@ -625,8 +750,15 @@ impl EngineStore {
 }
 
 fn matches_target(tab: &SessionState, key: DecodeKey) -> bool {
-    tab.decode_gen == key.decode_gen
-        && matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == key.frame_id)
+    tab.id == key.session_id
+        && tab.decode_gen == key.decode_gen
+        && match (&tab.stage_data, key.mode) {
+            (StageDataKind::Video { frame_id, .. }, DecodeMode::Video(_))
+            | (StageDataKind::Audio { frame_id, .. }, DecodeMode::Audio) => {
+                *frame_id == key.frame_id
+            }
+            _ => false,
+        }
 }
 
 impl Drop for EngineStore {
@@ -637,5 +769,60 @@ impl Drop for EngineStore {
         for handle in self.live_handles.values() {
             handle.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::PreparedSession;
+    use analyzer_core::{EntityAnchor, FrameKind, demo};
+
+    #[test]
+    fn audio_errors_are_bound_to_the_current_tab_frame_and_request() {
+        let open = |name: &str| {
+            let session =
+                AnalysisSession::from_bytes(name, demo::build_demo_flv_bytes(), None).unwrap();
+            (name.to_owned(), None, PreparedSession::new(session))
+        };
+        let mut store = EngineStore::new(vec![open("a.flv"), open("b.flv")]);
+        let tab = store.active_tab();
+        let video = tab.selection.selected_frame.unwrap();
+        let audio = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .id;
+        let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(id));
+        store.engine.reduce(select(audio));
+        let key = DecodeKey {
+            session_id: store.engine.active_tab,
+            frame_id: audio,
+            decode_gen: store.active_tab().decode_gen,
+            mode: DecodeMode::Audio,
+        };
+        let error = || AnalyzedAudio {
+            key,
+            analysis: Err("AAC error".into()),
+        };
+        assert!(store.active_audio_analysis().is_none());
+        assert!(store.publish_audio(error()));
+        assert_eq!(store.active_audio_analysis(), Some(Err("AAC error")));
+        assert!(store.active_decode_state().is_none());
+        assert!(store.active_tab().decode_summary.is_none());
+        store
+            .engine
+            .reduce(AppCommand::SwitchTab(store.engine.tabs[1].id));
+        store.engine.reduce(select(audio));
+        assert!(store.active_audio_analysis().is_none());
+        store.engine.reduce(AppCommand::SwitchTab(key.session_id));
+        assert_eq!(store.active_audio_analysis(), Some(Err("AAC error")));
+        store.engine.reduce(select(video));
+        assert!(store.active_audio_analysis().is_none());
+        store.engine.reduce(select(audio));
+        assert!(!store.publish_audio(error()));
+        assert!(store.active_audio_analysis().is_none());
     }
 }

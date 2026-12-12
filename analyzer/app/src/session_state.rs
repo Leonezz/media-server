@@ -6,13 +6,13 @@ use std::{
 
 use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, InspectTarget, InspectView, LayerRole,
-    PacketId, SignalingId,
+    PacketId, SignalingId, TransportId,
 };
 
 use crate::{
     AppEffect, DecodeGen, DecodeSummary, InspectorDataMode, InspectorTab, ListViewTab, SessionId,
     StageDataKind, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension, TimelineModel,
-    TimelineTypeFilter, build_timeline_model, project_stage_data,
+    TimelineTypeFilter, TransportView, build_timeline_model, project_stage_data,
 };
 
 mod live;
@@ -74,9 +74,11 @@ pub struct SessionState {
     pub navigation: NavigationState,
     pub filter: FilterState,
     pub live: LiveState,
+    pub transport_view: TransportView,
 
     pub expanded_frame: Option<FrameId>,
     pub expanded_packet: Option<PacketId>,
+    pub expanded_transport: Option<TransportId>,
     pub expanded_signaling: Option<SignalingId>,
     pub timeline_model: TimelineModel,
     pub stage_data: StageDataKind,
@@ -92,6 +94,8 @@ pub struct SessionState {
     pub decode_gen: DecodeGen,
     pub pending_decode_frame: Option<FrameId>,
     pub decode_summary: Option<DecodeSummary>,
+    // The analysis itself belongs to the platform cache, just like video pixels.
+    decoded_audio_frame: Option<FrameId>,
 
     pub list_tab: ListViewTab,
     pub inspector_tab: InspectorTab,
@@ -158,11 +162,13 @@ impl SessionState {
             stage_data: project_stage_data(&session, anchor),
             session,
             live: LiveState::new(is_live),
+            transport_view: TransportView::Full,
             selection,
             navigation: NavigationState::default(),
             filter,
             expanded_frame: None,
             expanded_packet: None,
+            expanded_transport: None,
             expanded_signaling: None,
             timeline_model,
             inspect_view: None,
@@ -175,6 +181,7 @@ impl SessionState {
             decode_gen: DecodeGen(0),
             pending_decode_frame: None,
             decode_summary: None,
+            decoded_audio_frame: None,
             list_tab: ListViewTab::MediaFrames,
             inspector_tab: InspectorTab::SyntaxHex,
             timeline_axis: TimelineAxisMode::IndexUniform,
@@ -187,26 +194,29 @@ impl SessionState {
         (state, effects)
     }
 
-    /// Invalidate outstanding work even when moving to a layer that has no video.
+    /// A single generation covers the selected medium. Switching away invalidates
+    /// pending work, including transitions to metadata or a different kind of frame.
     pub(crate) fn request_selected_decode(&mut self) -> Vec<AppEffect> {
-        let StageDataKind::Video { frame_id, .. } = self.stage_data else {
-            if self.pending_decode_frame.take().is_some() || self.decode_summary.is_some() {
-                self.decode_gen = self.decode_gen.next();
-                self.decode_summary = None;
+        let target = match self.stage_data {
+            StageDataKind::Video { frame_id, .. } | StageDataKind::Audio { frame_id, .. } => {
+                Some(frame_id)
             }
-            return Vec::new();
+            _ => None,
         };
-        if self.pending_decode_frame == Some(frame_id)
-            || self
-                .decode_summary
-                .as_ref()
-                .is_some_and(|s| s.frame_id == frame_id)
-        {
+        let requested = self
+            .pending_decode_frame
+            .or(self.decoded_audio_frame)
+            .or_else(|| self.decode_summary.as_ref().map(|s| s.frame_id));
+        if target == requested {
             return Vec::new();
         }
         self.decode_gen = self.decode_gen.next();
         self.decode_summary = None;
-        self.pending_decode_frame = Some(frame_id);
+        self.decoded_audio_frame = None;
+        self.pending_decode_frame = target;
+        let Some(frame_id) = target else {
+            return Vec::new();
+        };
         vec![AppEffect::DecodeFrame {
             session_id: self.id,
             frame_id,
@@ -218,12 +228,23 @@ impl SessionState {
         if summary.session_id != self.id
             || summary.decode_gen != self.decode_gen
             || self.pending_decode_frame != Some(summary.frame_id)
+            || !matches!(self.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == summary.frame_id)
         {
             return false;
         }
         self.pending_decode_frame = None;
         self.decode_summary = Some(summary);
         true
+    }
+
+    pub(crate) fn apply_audio_decoded(&mut self, frame_id: FrameId, decode_gen: DecodeGen) {
+        if self.decode_gen == decode_gen
+            && self.pending_decode_frame == Some(frame_id)
+            && matches!(self.stage_data, StageDataKind::Audio { frame_id: selected, .. } if selected == frame_id)
+        {
+            self.pending_decode_frame = None;
+            self.decoded_audio_frame = Some(frame_id);
+        }
     }
 
     pub fn decoded_dimensions(&self) -> Option<(u32, u32)> {

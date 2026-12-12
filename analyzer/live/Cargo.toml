@@ -21,4 +21,5 @@ rtsp-client.workspace = true
 moq-client.workspace = true
 stream-center.workspace = true
 codec-common.workspace = true
+codec-opus.workspace = true
 wire-codec.workspace = true

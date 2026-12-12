@@ -159,7 +159,7 @@ mod tests {
             StageDataKind::Video { .. }
         ));
 
-        // Audio Frame -> Audio stage with envelope window
+        // Audio frame metadata is available before PCM decoding completes.
         let aud = session
             .frames
             .iter()
@@ -167,14 +167,16 @@ mod tests {
             .unwrap();
         match project_stage_data(&session, EntityAnchor::Frame(aud.id)) {
             StageDataKind::Audio {
-                envelope_window, ..
+                frame_id, params, ..
             } => {
-                assert!(!envelope_window.bars.is_empty());
+                assert_eq!(frame_id, aud.id);
+                assert_eq!(params.sample_rate, Some(48_000));
+                assert_eq!(params.channels, Some(2));
             }
             other => panic!("expected Audio stage, got {other:?}"),
         }
 
-        // Script / Metadata -> Signaling stage
+        // Script belongs to container metadata, independent of control messages.
         let script = session
             .frames
             .iter()
@@ -182,8 +184,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             project_stage_data(&session, EntityAnchor::Frame(script.id)),
-            StageDataKind::Signaling {
-                direction: SignalingDirection::LocalMeta,
+            StageDataKind::Metadata {
+                label: "Container Meta",
                 ..
             }
         ));

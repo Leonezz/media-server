@@ -20,7 +20,7 @@ jobs:
       - name: Install GPUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev libasound2-dev
       - name: Check isolated media and protocol dependencies
         shell: bash
         run: |
@@ -61,5 +61,5 @@ jobs:
       - name: Install GPUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev libasound2-dev
       - run: cargo test --workspace

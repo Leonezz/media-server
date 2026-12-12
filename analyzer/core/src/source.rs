@@ -216,6 +216,30 @@ impl ByteSource {
         }
     }
 
+    /// Verify wire-to-source mappings without copying a packet or flattening
+    /// the capture when it straddles several published chunks.
+    pub(crate) fn matches_at(&self, mut start: usize, mut expected: &[u8]) -> bool {
+        if start > self.len() || expected.len() > self.len() - start {
+            return false;
+        }
+        match &self.backing {
+            Backing::Contiguous(bytes) => &bytes[start..start + expected.len()] == expected,
+            Backing::Chunks(chunks) => {
+                while !expected.is_empty() {
+                    let (base, chunk) = chunks.containing_chunk(start);
+                    let suffix = &chunk[start - base..];
+                    let count = suffix.len().min(expected.len());
+                    if suffix[..count] != expected[..count] {
+                        return false;
+                    }
+                    expected = &expected[count..];
+                    start += count;
+                }
+                true
+            }
+        }
+    }
+
     /// Most inspection requests share a mapping or one immutable capture chunk.
     /// A cross-chunk request copies just the requested bytes.
     pub fn slice_bytes(&self, range: Range<usize>) -> AnalyzerResult<Bytes> {
@@ -285,6 +309,10 @@ mod tests {
         );
         assert_eq!(source.slice_bytes(0..3).unwrap().as_ptr(), chunk.as_ptr());
         assert_eq!(source.slice_bytes(3..8).unwrap().as_ref(), b"defgh");
+        assert!(source.matches_at(3, b"defgh"));
+        assert!(!source.matches_at(3, b"defgX"));
+        assert!(!source.matches_at(5, b"fghij"));
+        assert!(!source.matches_at(usize::MAX, b"x"));
         assert_eq!(source.slice(4..6).unwrap(), b"ef");
         assert!(source.slice_bytes(9..9).unwrap().is_empty());
         assert!(source.slice_bytes(0..10).is_err());

@@ -132,6 +132,7 @@ impl SessionBuilder {
             s.container_header_range == draft.container_header_range
                 && draft.tracks.starts_with(&s.tracks)
                 && s.sub_units.len() <= draft.sub_units.len()
+                && s.transport.len() <= draft.transport.len()
                 && s.signaling.len() <= draft.signaling.len()
                 && s.source.len() <= source.len()
         });
@@ -185,6 +186,7 @@ impl SessionBuilder {
             frames: draft.frames,
             sub_units: draft.sub_units,
             packets: draft.packets,
+            transport: draft.transport,
             signaling: draft.signaling,
             state_events: Vec::new(),
             diagnostics,

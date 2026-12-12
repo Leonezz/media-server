@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
 use crate::{TimelineItemCategory, ViewTarget};
-use analyzer_core::{EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId, TrackId};
-use wire_codec::NodeId;
+use analyzer_core::{
+    EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId, TrackId, TransportId,
+};
+use wire_codec::{BitPos, NodeId};
 
 use crate::session_state::PreparedSession;
 use crate::types::{
@@ -20,7 +22,11 @@ pub enum AppCommand {
     OpenPaths(Vec<PathBuf>),
     RequestOpenFileDialog,
     ToggleLiveBar,
-    StartLiveCapture(String),
+    StartLiveCapture {
+        url: String,
+        strip_transport: bool,
+    },
+    SetStripTransport(bool),
     ToggleLivePause,
     SetLiveFollow(bool),
     StopLiveCapture,
@@ -43,24 +49,45 @@ pub enum AppCommand {
     // Cross-Layer Selection & Stepping
     SelectAnchor(EntityAnchor),
     StepFrame(isize),
-    StepKeyframe { forward: bool },
-    StepProblem { forward: bool },
-    StepFilterMatch { forward: bool },
+    StepKeyframe {
+        forward: bool,
+    },
+    StepProblem {
+        forward: bool,
+    },
+    StepFilterMatch {
+        forward: bool,
+    },
     NavigateBack,
     NavigateForward,
     ClearSelection,
 
     // Lineage & Syntax Inspector
     SelectLineageSlot(usize),
-    StepLineageSibling { slot_idx: usize, delta: isize },
+    StepLineageSibling {
+        slot_idx: usize,
+        delta: isize,
+    },
     SelectSyntaxNode(NodeId),
+    /// Inspect an entire, locally contiguous FLV packet on first expansion.
+    ExpandTransportPacket(NodeId),
+    StepSyntaxNode {
+        forward: bool,
+    },
+    SelectBit(BitPos),
     SelectByteOffset(usize),
     SelectStreamByteOffset(usize),
-    TogglePathCollapsed { target: InspectTarget, path: String },
+    TogglePathCollapsed {
+        target: InspectTarget,
+        path: String,
+    },
     ToggleWatchPath(String),
     ToggleExpandedFrame(FrameId),
     ToggleExpandedPacket(PacketId),
     ToggleExpandedSignaling(SignalingId),
+    ToggleExpandedTransport(TransportId),
+    /// Show all FLV packets overlapping this record without changing the selected buffer.
+    RevealTransportPackets(TransportId),
     ExecuteSemanticAction(ViewTarget),
 
     // Filtering
@@ -101,6 +128,7 @@ pub enum AppEffect {
     StartLiveCapture {
         task_id: TaskId,
         url: String,
+        strip_transport: bool,
     },
     StopLiveCapture {
         session_id: SessionId,
@@ -120,6 +148,12 @@ pub enum AppEffect {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     FrameDecoded(DecodeSummary),
+    /// The adapter caches the PCM analysis or its error for this generation.
+    AudioDecoded {
+        session_id: SessionId,
+        frame_id: FrameId,
+        decode_gen: DecodeGen,
+    },
     FilesOpened {
         task_id: TaskId,
         sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,

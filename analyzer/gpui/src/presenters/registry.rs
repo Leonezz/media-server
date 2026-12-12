@@ -7,15 +7,15 @@ use std::{
 use analyzer_app::InspectorDataMode;
 use analyzer_app::StageDataKind;
 use analyzer_core::{ByteSource, InspectView, PayloadKind};
-use gpui::{AnyElement, App, Global, UniformListScrollHandle, Window};
-use wire_codec::{BitSpan, SyntaxNode};
+use gpui::{AnyElement, App, Global, ScrollHandle, UniformListScrollHandle, Window};
+use wire_codec::SyntaxNode;
 
 use crate::{
     presenters::{
         contributor::StageContributor,
         inspector::{HexAsciiPresenter, RawTextPresenter},
         stage::{
-            AudioStagePresenter, ConfigStagePresenter, FlowStagePresenter, SignalingStagePresenter,
+            AudioStagePresenter, ConfigStagePresenter, FlowStagePresenter, MessageStagePresenter,
             TelemetryStagePresenter, VideoStagePresenter,
         },
         style::{VisualStyleResolver, VisualStyleRule},
@@ -31,7 +31,7 @@ pub struct StageRenderContext<'a> {
     pub stage: &'a StageDataKind,
 }
 
-/// Extension point for rendering Zone 3 Stage cards (Video, Audio, Config, Signaling, Telemetry,
+/// Extension point for rendering Zone 3 Stage cards (Video, Audio, Config, Transport, Signaling, Telemetry,
 /// Flow, etc.) inside [`crate::slots::StageShell`].
 pub trait StagePresenter: Send + Sync {
     fn key(&self) -> &'static str;
@@ -53,8 +53,12 @@ pub struct InspectorRenderContext<'a> {
     pub display_base: usize,
     pub layer_local_range: Range<usize>,
     pub hex_scroll_handle: &'a UniformListScrollHandle,
+    pub text_scroll_handle: &'a ScrollHandle,
     pub selected_node: Option<&'a SyntaxNode>,
-    pub highlight_span: Option<BitSpan>,
+    /// Local byte picked by the user, independent of the enclosing field span.
+    pub selected_byte: Option<usize>,
+    /// Local byte to reveal on this paint only.
+    pub reveal_byte: Option<usize>,
     pub ebsp_set: &'a HashSet<u32>,
 }
 
@@ -96,7 +100,9 @@ impl PresenterRegistry {
         reg.register_stage(Arc::new(VideoStagePresenter));
         reg.register_stage(Arc::new(AudioStagePresenter));
         reg.register_stage(Arc::new(ConfigStagePresenter));
-        reg.register_stage(Arc::new(SignalingStagePresenter));
+        reg.register_stage(Arc::new(MessageStagePresenter::Metadata));
+        reg.register_stage(Arc::new(MessageStagePresenter::Transport));
+        reg.register_stage(Arc::new(MessageStagePresenter::Signaling));
         reg.register_stage(Arc::new(TelemetryStagePresenter));
         reg.register_stage(Arc::new(FlowStagePresenter));
 
@@ -134,6 +140,8 @@ impl PresenterRegistry {
             StageDataKind::Video { .. } => "video",
             StageDataKind::Audio { .. } => "audio",
             StageDataKind::Config { .. } => "config",
+            StageDataKind::Metadata { .. } => "metadata",
+            StageDataKind::Transport { .. } => "transport",
             StageDataKind::Signaling { .. } => "signaling",
             StageDataKind::Telemetry { .. } => "telemetry",
             StageDataKind::Flow { .. } => "flow",
@@ -257,6 +265,24 @@ mod tests {
             },
         };
         assert_eq!(reg.stage_for(&dummy_video).unwrap().key(), "video");
+
+        let transport = StageDataKind::Transport {
+            id: analyzer_core::TransportId(0),
+            direction: "Server → Client",
+            protocol: "HTTP".into(),
+            headline: "Chunk #1".into(),
+            sections: vec![],
+            preview: None,
+        };
+        assert_eq!(reg.stage_for(&transport).unwrap().key(), "transport");
+        let signaling = StageDataKind::Signaling {
+            direction: analyzer_app::SignalingDirection::ServerToClient,
+            protocol: "RTSP".into(),
+            headline: "RTSP 200".into(),
+            sections: vec![],
+            preview: None,
+        };
+        assert_eq!(reg.stage_for(&signaling).unwrap().key(), "signaling");
 
         let dummy_telem = StageDataKind::Telemetry {
             title: "t".into(),

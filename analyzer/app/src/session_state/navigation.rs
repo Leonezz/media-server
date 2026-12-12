@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, ExportRange, FilterExpr, FilterMode, FrameId, FrameKind,
-    QuickFilter, TrackId,
+    AnalysisSession, EntityAnchor, ExportCapability, ExportRange, FilterExpr, FilterMode, FrameId,
+    FrameKind, QuickFilter, TrackId,
 };
 
 use super::SessionState;
@@ -42,8 +42,15 @@ pub struct FilterState {
 }
 
 impl FilterState {
+    /// Invalid edits keep the previous rows, but those matches cannot be navigated.
+    pub fn has_active_query(&self) -> bool {
+        self.filter_error.is_none() && self.compiled_expr.is_some()
+    }
+
     pub(super) fn update_cursor(&mut self, frame: Option<FrameId>) {
-        self.filter_match_cursor = frame.and_then(|id| self.filter_matches.binary_search(&id).ok());
+        self.filter_match_cursor = frame
+            .filter(|_| self.has_active_query())
+            .and_then(|id| self.filter_matches.binary_search(&id).ok());
     }
 
     /// The immediately preceding filter revision, if this update only appended rows.
@@ -78,7 +85,7 @@ impl FilterState {
                     .compiled_expr
                     .as_ref()
                     .is_none_or(|e| e.matches(frame, session));
-            if matched {
+            if matched && self.compiled_expr.is_some() {
                 self.filter_matches.push(frame.id);
             }
             if self.filter_mode == FilterMode::Highlight || matched {
@@ -199,7 +206,18 @@ impl SessionState {
         };
         self.live.following = false;
         self.selection.preferred_role = prev.role;
-        self.select_anchor(prev.anchor, false)
+        let from = self.selection.anchor;
+        let effects = self.select_anchor(prev.anchor, false);
+        // Returning from a full tag should reveal its fragment in the HTTP tree.
+        if let (EntityAnchor::Packet(packet), EntityAnchor::Transport(_)) = (from, prev.anchor)
+            && let Some(node) = self.inspect_view.as_ref().and_then(|view| {
+                view.transport_packet_nodes()
+                    .find_map(|(id, pid)| (pid == packet).then_some(id))
+            })
+        {
+            self.select_syntax_node(node);
+        }
+        effects
     }
 
     pub fn navigate_forward(&mut self) -> Vec<AppEffect> {
@@ -236,12 +254,17 @@ impl SessionState {
     pub fn apply_filter_input(&mut self) {
         match FilterExpr::parse(&self.filter.filter_input) {
             Ok(expr) => {
-                self.filter.compiled_expr = expr;
                 self.filter.filter_error = None;
-                self.recompute_visible_frames();
+                if expr == self.filter.compiled_expr {
+                    self.filter.update_cursor(self.selection.selected_frame);
+                } else {
+                    self.filter.compiled_expr = expr;
+                    self.recompute_visible_frames();
+                }
             }
             Err(err) => {
                 self.filter.filter_error = Some(err.to_string());
+                self.filter.filter_match_cursor = None;
             }
         }
     }
@@ -284,12 +307,28 @@ impl SessionState {
 
     pub fn step_problem(&mut self, forward: bool) -> Vec<AppEffect> {
         let current = self.selection.selected_frame;
-        let mut visible = self
-            .session
-            .diagnostics
-            .iter()
-            .filter(|issue| issue.frame_id.is_none_or(|id| self.frame_visible(id)));
-        let target = if forward {
+        let issues = &self.session.diagnostics;
+        let is_visible = |issue: &&analyzer_core::DiagnosticIssue| {
+            issue.frame_id.is_none_or(|id| self.frame_visible(id))
+        };
+        let mut visible = issues.iter().filter(is_visible);
+        // An issue is a distinct destination even when it shares a frame with
+        // another issue or only has a packet. Follow the order in Problems.
+        let target = if let Some(id) = self.selection.selected_issue {
+            let at = (id.0 as usize).min(issues.len());
+            if forward {
+                let start = (at + 1).min(issues.len());
+                issues
+                    .range(start..)
+                    .chain(issues.range(..start))
+                    .find(is_visible)
+            } else {
+                issues
+                    .range(at..)
+                    .chain(issues.range(..at))
+                    .rfind(is_visible)
+            }
+        } else if forward {
             visible
                 .clone()
                 .find(|d| d.frame_id > current)
@@ -309,7 +348,7 @@ impl SessionState {
 
     pub fn step_filter_match(&mut self, forward: bool) -> Vec<AppEffect> {
         let matches = &self.filter.filter_matches;
-        if matches.is_empty() {
+        if !self.filter.has_active_query() || matches.is_empty() {
             return Vec::new();
         }
         let current = self.selection.selected_frame;
@@ -334,14 +373,20 @@ impl SessionState {
         }
     }
 
+    // Crossing the other endpoint swaps their roles, just like a reverse drag.
+    // The next edit always moves the endpoint displayed under the same name.
     pub fn set_mark_in_at(&mut self, frame_idx: usize) {
-        if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
+        if let Some(end) = self.navigation.mark_out {
+            self.set_mark_range(Some((frame_idx, end)));
+        } else if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
             self.navigation.mark_in = Some(frame_idx.min(max_idx));
         }
     }
 
     pub fn set_mark_out_at(&mut self, frame_idx: usize) {
-        if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
+        if let Some(start) = self.navigation.mark_in {
+            self.set_mark_range(Some((start, frame_idx)));
+        } else if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
             self.navigation.mark_out = Some(frame_idx.min(max_idx));
         }
     }
@@ -379,27 +424,183 @@ impl SessionState {
         }
     }
 
+    /// The actual media span for the current snapshot. Preserve the user's
+    /// marks, but resolve the preceding keyframe once for both preview and save.
     pub fn effective_export_range(&self) -> Option<ExportRange> {
-        if let Some((start_frame, end_frame)) = self.normalized_mark_range() {
-            return Some(ExportRange {
-                start_frame,
-                end_frame,
-                snap_to_gop_idr: true,
-            });
+        if self.session.export_capability() == ExportCapability::Unavailable {
+            return None;
         }
-        let cur = self
-            .selection
-            .selected_frame
-            .map(|id| id.0 as usize)
-            .unwrap_or(0);
-        if cur < self.session.frames.len() {
-            Some(ExportRange {
-                start_frame: cur,
-                end_frame: cur,
-                snap_to_gop_idr: true,
-            })
-        } else {
-            None
-        }
+        let (start, end_frame) = self.normalized_mark_range().or_else(|| {
+            let selected = self.selection.selected_frame?;
+            self.session.frame(selected)?;
+            let index = selected.0 as usize;
+            Some((index, index))
+        })?;
+        Some(ExportRange {
+            start_frame: self.session.export_start_frame(start),
+            end_frame,
+            snap_to_gop_idr: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use analyzer_core::{AnalysisSession, demo};
+
+    use super::*;
+    use crate::{AppCommand, FrontendCapabilities, WorkspaceEngine};
+
+    fn demo_engine() -> WorkspaceEngine {
+        let session =
+            AnalysisSession::from_bytes("test.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        WorkspaceEngine::new(
+            vec![("test.flv".into(), None, session)],
+            FrontendCapabilities::gpui(),
+        )
+        .0
+    }
+
+    #[test]
+    fn open_marks_use_source_bounds_and_crossed_marks_keep_sorted_roles() {
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        let last = tab.session.frames.len() - 1;
+        tab.set_mark_in_at(5);
+        assert_eq!(tab.normalized_mark_range(), Some((5, last)));
+        assert_eq!(tab.navigation.mark_out, None);
+        tab.set_mark_out_at(2);
+        assert_eq!(
+            (tab.navigation.mark_in, tab.navigation.mark_out),
+            (Some(2), Some(5))
+        );
+        tab.set_mark_in_at(4);
+        assert_eq!(tab.normalized_mark_range(), Some((4, 5)));
+        tab.set_mark_in_at(8);
+        assert_eq!(
+            (tab.navigation.mark_in, tab.navigation.mark_out),
+            (Some(5), Some(8))
+        );
+        tab.set_mark_out_at(5);
+        assert_eq!(tab.normalized_mark_range(), Some((5, 5)));
+        tab.clear_marks();
+        tab.set_mark_out_at(2);
+        assert_eq!(tab.normalized_mark_range(), Some((0, 2)));
+        assert_eq!(tab.navigation.mark_in, None);
+        tab.clear_marks();
+        assert_eq!(tab.normalized_mark_range(), None);
+    }
+
+    #[test]
+    fn export_resolves_the_keyframe_without_moving_the_requested_marks() {
+        use analyzer_core::export_sample_bytes;
+
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        let key = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .index;
+        let start = key + 1;
+        let end = key + 3;
+        tab.set_mark_range(Some((start, end)));
+        tab.select_anchor(EntityAnchor::ContainerHeader, true);
+        let actual = tab.effective_export_range().unwrap();
+        assert_eq!(
+            actual,
+            ExportRange {
+                start_frame: key,
+                end_frame: end,
+                snap_to_gop_idr: false
+            }
+        );
+        let requested = ExportRange {
+            start_frame: start,
+            end_frame: end,
+            snap_to_gop_idr: true,
+        };
+        assert_eq!(
+            export_sample_bytes(&tab.session, actual).unwrap(),
+            export_sample_bytes(&tab.session, requested).unwrap()
+        );
+        assert_eq!(tab.normalized_mark_range(), Some((start, end)));
+        tab.clear_marks();
+        assert_eq!(tab.effective_export_range(), None);
+        tab.select_anchor(EntityAnchor::Frame(FrameId(start as u32)), true);
+        let selected = tab.effective_export_range().unwrap();
+        assert_eq!((selected.start_frame, selected.end_frame), (key, start));
+    }
+
+    #[test]
+    fn unsupported_captures_allow_marks_but_never_offer_slice_export() {
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        std::sync::Arc::make_mut(&mut tab.session).origin =
+            analyzer_core::SessionOrigin::LiveTransport;
+        tab.set_mark_in();
+        assert!(tab.normalized_mark_range().is_some());
+        assert_eq!(tab.effective_export_range(), None);
+    }
+
+    #[test]
+    fn match_navigation_requires_a_valid_query_and_wraps_both_ways() {
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        let first = tab.selection.selected_frame;
+        assert!(tab.filter.filter_matches.is_empty());
+        assert_eq!(tab.filter.filter_match_cursor, None);
+        assert!(tab.step_filter_match(true).is_empty());
+        assert_eq!(tab.selection.selected_frame, first);
+
+        tab.set_filter_preset(FilterPreset::Keyframes);
+        let revision = tab.filter.revision;
+        let last = *tab.filter.filter_matches.last().unwrap();
+        assert_ne!(first, Some(last));
+        tab.step_filter_match(false);
+        assert_eq!(tab.selection.selected_frame, Some(last));
+
+        tab.filter.filter_input = "frame.type == \"".into();
+        tab.apply_filter_input();
+        assert!(tab.filter.filter_error.is_some());
+        assert_eq!(tab.filter.filter_match_cursor, None);
+        assert!(tab.step_filter_match(true).is_empty());
+        assert_eq!(tab.selection.selected_frame, Some(last));
+        tab.set_filter_preset(FilterPreset::Keyframes);
+        assert_eq!(tab.filter.revision, revision);
+        assert_eq!(
+            tab.filter.filter_match_cursor,
+            Some(tab.filter.filter_matches.len() - 1)
+        );
+        tab.step_filter_match(true);
+        assert_eq!(tab.selection.selected_frame, first);
+
+        tab.filter.filter_input = "frame.type == \"unknown\"".into();
+        tab.apply_filter_input();
+        assert!(tab.filter.has_active_query());
+        assert!(tab.filter.filter_matches.is_empty());
+        assert!(tab.step_filter_match(false).is_empty());
+        assert_eq!(tab.selection.selected_frame, first);
+    }
+
+    #[test]
+    fn clearing_query_keeps_track_and_quick_filters_until_reset() {
+        let mut engine = demo_engine();
+        let track = engine.active_tab().session.tracks.first().unwrap().id;
+        engine.reduce(AppCommand::ToggleTrackFilter(track));
+        engine.reduce(AppCommand::ToggleQuickVideo);
+        engine.reduce(AppCommand::ApplyFilterPreset(FilterPreset::Keyframes));
+        engine.reduce(AppCommand::ApplyFilterPreset(FilterPreset::None));
+        let filter = &engine.active_tab().filter;
+        assert!(!filter.has_active_query());
+        assert!(filter.hidden_tracks.contains(&track));
+        assert!(filter.quick_filter.only_video);
+        engine.reduce(AppCommand::ClearFilter);
+        let tab = engine.active_tab();
+        assert!(tab.filter.hidden_tracks.is_empty());
+        assert!(tab.filter.quick_filter.is_empty());
+        assert_eq!(tab.filter.visible_frame_ids.len(), tab.session.frames.len());
     }
 }
