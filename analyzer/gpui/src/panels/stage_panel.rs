@@ -51,7 +51,24 @@ impl DockPanel for StagePanel {
 
 impl StagePanel {
     pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
-        let sub_engine = cx.observe(&services.engine, |_, _, cx| cx.notify());
+        let video_source = |tab: &analyzer_app::SessionState| {
+            let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
+                return None;
+            };
+            tab.session.frame(frame_id).map(|f| (tab.id, f.track_id))
+        };
+        let mut source = video_source(services.engine.read(cx).active_tab());
+        let sub_engine = cx.observe(&services.engine, move |this, store, cx| {
+            // Keep a probe across frame steps, never across video tracks or tabs.
+            if let Some(active) = video_source(store.read(cx).active_tab())
+                && source.replace(active) != Some(active)
+            {
+                this.services
+                    .viewport
+                    .update(cx, |vp, _| vp.video = Default::default());
+            }
+            cx.notify();
+        });
         let sub_vp = cx.observe(&services.viewport, |_, _, cx| cx.notify());
         Self {
             services,

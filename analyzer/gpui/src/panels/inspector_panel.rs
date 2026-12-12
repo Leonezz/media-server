@@ -1,16 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+};
 
-use analyzer_app::{AppCommand, InspectorDataMode, InspectorTab, SessionState};
-use analyzer_app::{SemanticAction, actions_for_syntax_node};
+use analyzer_app::{
+    AppCommand, InspectorDataMode, InspectorTab, ScrollRequest, ScrollTarget, SessionState,
+    actions_for_syntax_node,
+};
 use analyzer_core::{
-    ByteBacking, ByteSource, DiagnosticSeverity, EntityAnchor, InspectTarget, InspectView,
-    PayloadKind,
+    ByteBacking, ByteSource, DiagnosticSeverity, EntityAnchor, InspectView, PayloadKind,
 };
 use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, assets::IconName, div, prelude::FluentBuilder,
-    px,
+    IntoElement, ParentElement, Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement,
+    Styled, Subscription, UniformListScrollHandle, Window, assets::IconName, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Icon, Selectable as _, Sizable as _,
@@ -21,10 +25,12 @@ use gpui_kit::component::{
     resizable::{h_resizable, resizable_panel},
     tab::{Tab, TabBar},
     theme::ActiveTheme as _,
+    tooltip::Tooltip,
 };
-use wire_codec::{BitSpan, FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxTree, SyntaxValue};
+use wire_codec::{FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
 
 use crate::{
+    actions::{NextProblem, PrevProblem},
     components::{KeyValueRow, PanelHeader, StatusBadge},
     presenters::{InspectorRenderContext, PresenterRegistry},
     stores::AppServices,
@@ -34,9 +40,67 @@ use crate::{
 pub struct InspectorPanel {
     services: AppServices,
     hex_scroll_handle: UniformListScrollHandle,
-    last_hex_scroll_key: Option<(analyzer_app::SessionId, InspectTarget, usize, usize)>,
+    problem_scroll: UniformListScrollHandle,
+    problem_target: Option<(analyzer_app::SessionId, Option<analyzer_core::DiagnosticId>)>,
+    tree_scroll: UniformListScrollHandle,
+    text_scroll: ScrollHandle,
+    reveal: InspectorReveal,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A matching selection command may be repeated to reveal a field after a manual scroll.
+/// Ordinary paints and live appends must leave both scroll positions untouched.
+#[derive(Default)]
+struct InspectorReveal {
+    view: Weak<InspectView>,
+    row: Option<usize>,
+    node: Option<NodeId>,
+    byte: Option<usize>,
+    mode: InspectorDataMode,
+    consumed_seq: u64,
+}
+
+impl InspectorReveal {
+    fn update(
+        &mut self,
+        tab: &SessionState,
+        row: Option<usize>,
+        request: Option<&ScrollRequest>,
+    ) -> Option<usize> {
+        let view = tab.inspect_view.as_ref()?;
+        let node = tab.selection.selected_node_id;
+        let byte = tab.selection.selected_byte_offset;
+        let explicit = request.filter(|req| {
+            req.session_id == tab.id
+                && req.seq > self.consumed_seq
+                && match req.target {
+                    ScrollTarget::SyntaxNode(id) => node == Some(id),
+                    ScrollTarget::HexByte(offset) => byte == Some(offset),
+                    _ => false,
+                }
+        });
+        let view_id = Arc::downgrade(view);
+        let changed = !self.view.ptr_eq(&view_id)
+            || self.row != row
+            || self.node != node
+            || self.byte != byte
+            || self.mode != tab.inspector_data_mode;
+        if !changed && explicit.is_none() {
+            return None;
+        }
+        *self = Self {
+            view: view_id,
+            row,
+            node,
+            byte,
+            mode: tab.inspector_data_mode,
+            consumed_seq: explicit.map_or(self.consumed_seq, |r| r.seq),
+        };
+        let start = view.tree.get(node?)?.span.byte_range().start;
+        let last_byte = view.raw_bytes.len().checked_sub(1)?;
+        Some(byte.unwrap_or(start).min(last_byte))
+    }
 }
 
 impl EventEmitter<PanelEvent> for InspectorPanel {}
@@ -77,7 +141,11 @@ impl InspectorPanel {
         Self {
             services,
             hex_scroll_handle: UniformListScrollHandle::new(),
-            last_hex_scroll_key: None,
+            problem_scroll: UniformListScrollHandle::new(),
+            problem_target: None,
+            tree_scroll: UniformListScrollHandle::new(),
+            text_scroll: ScrollHandle::new(),
+            reveal: InspectorReveal::default(),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
@@ -143,10 +211,7 @@ impl InspectorPanel {
                 ByteBacking::StreamSlice { layer_range, .. } => layer_range.start,
                 ByteBacking::Reassembled { .. } => 0,
             };
-            let target_id = tab
-                .selection
-                .selected_node_id
-                .or_else(|| view.tree.root().map(|r| r.id));
+            let target_id = tab.selection.selected_node_id;
             if let Some(sel_id) = target_id {
                 let chain = view.tree.ancestors_and_self(sel_id);
                 let last_idx = chain.len().saturating_sub(1);
@@ -172,6 +237,8 @@ impl InspectorPanel {
                     }
                     breadcrumb = breadcrumb.child(item);
                 }
+            } else {
+                breadcrumb = breadcrumb.child(BreadcrumbItem::new("Select a field or byte"));
             }
         } else {
             breadcrumb = breadcrumb.child(BreadcrumbItem::new("Syntax Path"));
@@ -202,212 +269,145 @@ impl InspectorPanel {
             })
     }
 
-    fn render_sticky_watch(&self, tab: &SessionState) -> impl IntoElement {
-        let view_opt = tab.inspect_view.as_ref();
-        let items: Vec<_> = tab
-            .watched_fields
-            .iter()
-            .enumerate()
-            .map(|(idx, path)| {
-                let cur_val = view_opt
-                    .and_then(|v| v.tree.find_by_path(path))
-                    .map(|n| n.formatted_value());
-                let prev_val = tab.prev_watch_values.get(path).cloned();
-                let changed = matches!((&cur_val, &prev_val), (Some(c), Some(p)) if c != p);
-                let display_val = match (&cur_val, &prev_val, changed) {
-                    (Some(c), Some(p), true) => format!("{c} (Δ from {p}) ×"),
-                    (Some(c), _, _) => format!("{c} ×"),
-                    (None, _, _) => "— ×".to_owned(),
-                };
-                (idx, path.clone(), display_val, changed)
-            })
-            .collect();
-
+    fn render_sticky_watch(&self, tab: &SessionState) -> impl IntoElement + use<> {
+        let items = tab.watched_fields.iter().enumerate().map(|(idx, path)| {
+            let node = tab
+                .inspect_view
+                .as_ref()
+                .and_then(|v| v.tree.find_by_path(path));
+            let current = node.map(|n| n.formatted_value());
+            let previous = tab.prev_watch_values.get(path);
+            let changed = matches!((&current, previous), (Some(c), Some(p)) if c != p);
+            let value = match (current, previous, changed) {
+                (Some(c), Some(p), true) => format!("{c} (Δ from {p})"),
+                (Some(c), _, _) => c,
+                _ => "—".to_owned(),
+            };
+            let select = self.services.clone();
+            let unpin = self.services.clone();
+            let path = path.clone();
+            let label = node
+                .map(|n| n.display_name().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let tooltip = if node.is_some() {
+                format!("Reveal {path}")
+            } else {
+                format!("{path} is unavailable")
+            };
+            let row = KeyValueRow::new(format!("{label} ="), value).accent(if changed {
+                colors::warn_amber()
+            } else {
+                colors::accent_blue()
+            });
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id(("watch-chip", idx))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                        .when_some(node.map(|n| n.id), |el, id| {
+                            el.cursor_pointer().on_click(move |_, window, cx| {
+                                select.dispatch(AppCommand::SelectSyntaxNode(id), Some(window), cx);
+                            })
+                        })
+                        .child(row),
+                )
+                .child(
+                    Button::new(("watch-remove", idx))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .tooltip("Unpin from Watch")
+                        .on_click(move |_, window, cx| {
+                            unpin.dispatch(
+                                AppCommand::ToggleWatchPath(path.clone()),
+                                Some(window),
+                                cx,
+                            );
+                        }),
+                )
+        });
         div()
+            .id("inspector-watch")
             .w_full()
             .px_2()
-            .py(px(5.))
+            .py(px(3.))
             .bg(colors::bg_panel())
             .border_b_1()
             .border_color(colors::border())
             .flex()
             .items_center()
-            .flex_wrap()
+            .overflow_x_scroll()
             .gap_1()
             .child(
                 div()
                     .text_xs()
                     .text_color(colors::text_muted())
-                    .child("Watch:"),
+                    .child("Watch"),
             )
-            .children(items.into_iter().map(|(idx, path, val, changed)| {
-                let path_clone = path.clone();
-                let svc = self.services.clone();
-                let row = KeyValueRow::new(format!("{path}="), val).accent(if changed {
-                    colors::warn_amber()
-                } else {
-                    colors::accent_blue()
-                });
-                div()
-                    .id(("watch-chip", idx))
-                    .cursor_pointer()
-                    .on_click(move |_ev, window, cx| {
-                        svc.dispatch(
-                            AppCommand::ToggleWatchPath(path_clone.clone()),
-                            Some(window),
-                            cx,
-                        );
-                    })
-                    .child(row)
-            }))
+            .children(items)
     }
 
     fn render_inspect_body(
         &mut self,
-        view: &InspectView,
+        view: &Arc<InspectView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        struct NodeRowSpec {
-            nid: NodeId,
-            depth: u16,
-            is_selected: bool,
-            is_scope: bool,
-            has_children: bool,
-            is_collapsed: bool,
-            full_path: String,
-            is_pinned: bool,
-            role_color: gpui::Hsla,
-            status_border: gpui::Hsla,
-            name: String,
-            raw_value: String,
-            meaning: Option<String>,
-            span_offset_str: String,
-            bits_str: String,
-            span_start_frac: f32,
-            span_width_frac: f32,
-            actions: Vec<SemanticAction>,
-        }
-
         let mono_font = cx.theme().mono_font_family.clone();
-        let total_bits = view.raw_bytes.len().saturating_mul(8).max(1) as f32;
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
+        let data_mode = tab.inspector_data_mode;
+        let visible_nodes = tab.visible_syntax_nodes();
+        let selected_node = tab
+            .selection
+            .selected_node_id
+            .and_then(|id| view.tree.get(id));
+        let row = selected_node.and_then(|n| visible_nodes.iter().position(|id| *id == n.id));
+        let reveal_byte = self.reveal.update(tab, row, store.last_scroll.as_ref());
+        if let Some(index) = row.filter(|_| reveal_byte.is_some()) {
+            self.tree_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+        let parents: HashSet<_> = view.tree.nodes.iter().filter_map(|n| n.parent).collect();
+        // Build RFC-style bit-layout bar for active scope (direct children of selected node or its parent)
+        let scope_id = selected_node.and_then(|n| {
+            if parents.contains(&n.id) {
+                Some(n.id)
+            } else {
+                n.parent.or(Some(n.id))
+            }
+        });
+        let bit_layout_blocks: Vec<_> = scope_id
+            .map(|sid| {
+                view.tree
+                    .nodes
+                    .iter()
+                    .filter(|n| n.parent == Some(sid) && n.span.effective_bits > 0)
+                    .take(10)
+                    .map(|n| {
+                        let color = match n.role() {
+                            FieldRole::Transient => colors::text_muted(),
+                            FieldRole::Computed => colors::config_cyan(),
+                            FieldRole::Scope => colors::keyframe_indigo(),
+                            FieldRole::Stored => colors::accent_blue(),
+                        };
+                        (
+                            n.id,
+                            n.display_name().into_owned(),
+                            n.span.effective_bits,
+                            tab.selection.selected_node_id == Some(n.id),
+                            color,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        let (selected_node_id, data_mode, node_rows, highlight_span, bit_layout_blocks) = {
-            let store = self.services.engine.read(cx);
-            let tab = store.active_tab();
-            let visible_nodes = compute_visible_nodes(tab, view);
-            let selected_node = tab
-                .selection
-                .selected_node_id
-                .and_then(|id| view.tree.get(id))
-                .or_else(|| view.tree.root());
-            let highlight_span = selected_node.map(|n| n.span);
-            let children_map = count_children_map(&view.tree);
-
-            // Build RFC-style bit-layout bar for active scope (direct children of selected node or its parent)
-            let scope_id = selected_node.and_then(|n| {
-                if children_map.get(&n.id).copied().unwrap_or(0) > 0 {
-                    Some(n.id)
-                } else {
-                    n.parent.or(Some(n.id))
-                }
-            });
-            let bit_layout_blocks: Vec<_> = scope_id
-                .map(|sid| {
-                    view.tree
-                        .nodes
-                        .iter()
-                        .filter(|n| n.parent == Some(sid) && n.span.effective_bits > 0)
-                        .take(10)
-                        .map(|n| {
-                            let color = match n.role() {
-                                FieldRole::Transient => colors::text_muted(),
-                                FieldRole::Computed => colors::config_cyan(),
-                                FieldRole::Scope => colors::keyframe_indigo(),
-                                FieldRole::Stored => colors::accent_blue(),
-                            };
-                            (
-                                n.id,
-                                n.display_name().into_owned(),
-                                n.span.effective_bits,
-                                tab.selection.selected_node_id == Some(n.id),
-                                color,
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let node_rows: Vec<NodeRowSpec> = visible_nodes
-                .into_iter()
-                .map(|node| {
-                    let is_selected = tab.selection.selected_node_id == Some(node.id);
-                    let is_scope = matches!(node.value, SyntaxValue::Group);
-                    let has_children = children_map.get(&node.id).copied().unwrap_or(0) > 0;
-                    let full_path = view.tree.node_path(node.id);
-                    let is_collapsed = tab.is_path_collapsed(view.target, &full_path);
-                    let is_pinned = tab.watched_fields.iter().any(|w| w == &full_path);
-
-                    let role_color = match node.role() {
-                        FieldRole::Transient => colors::text_muted(),
-                        FieldRole::Computed => colors::config_cyan(),
-                        FieldRole::Scope => colors::keyframe_indigo(),
-                        FieldRole::Stored => colors::text_primary(),
-                    };
-                    let status_border = match node.status {
-                        NodeStatus::Ok => {
-                            if is_selected {
-                                colors::accent_blue()
-                            } else {
-                                colors::bg_panel()
-                            }
-                        }
-                        NodeStatus::Truncated | NodeStatus::Invalid => colors::error_crimson(),
-                    };
-                    let raw_value = node.formatted_value();
-                    let span_offset_str =
-                        format!("@{}:{}", node.span.start.byte, node.span.start.bit);
-                    let bits_str = format!("{}b", node.span.effective_bits);
-                    let start_bit =
-                        (node.span.start.byte as f32) * 8.0 + (node.span.start.bit as f32);
-                    let end_bit = (node.span.end.byte as f32) * 8.0 + (node.span.end.bit as f32);
-                    let span_start_frac = (start_bit / total_bits).clamp(0.0, 0.96);
-                    let span_width_frac =
-                        (((end_bit - start_bit).max(1.0)) / total_bits).clamp(0.04, 1.0);
-                    let actions = actions_for_syntax_node(node);
-                    NodeRowSpec {
-                        nid: node.id,
-                        depth: node.depth,
-                        is_selected,
-                        is_scope,
-                        has_children,
-                        is_collapsed,
-                        full_path,
-                        is_pinned,
-                        role_color,
-                        status_border,
-                        name: node.display_name().into_owned(),
-                        raw_value,
-                        meaning: node.meaning.as_deref().map(str::to_owned),
-                        span_offset_str,
-                        bits_str,
-                        span_start_frac,
-                        span_width_frac,
-                        actions,
-                    }
-                })
-                .collect();
-
-            (
-                tab.selection.selected_node_id,
-                tab.inspector_data_mode,
-                node_rows,
-                highlight_span,
-                bit_layout_blocks,
-            )
-        };
-
-        let target = view.target;
+        let services = self.services.clone();
+        let tree_view = view.clone();
         let has_layout_blocks = !bit_layout_blocks.is_empty();
         let tree_pane = div()
             .size_full()
@@ -479,276 +479,45 @@ impl InspectorPanel {
                 )
             })
             .child(
-                div()
-                    .id("syntax-tree-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(node_rows.into_iter().map(|spec| {
-                        let depth_count = spec.depth as usize;
-                        let nid = spec.nid;
-                        let svc_sel = self.services.clone();
-                        let svc_tog = self.services.clone();
-                        let svc_pin = self.services.clone();
-                        let svc_ctx = self.services.clone();
-                        let tog_path = spec.full_path.clone();
-                        let pin_path = spec.full_path.clone();
-                        let ctx_path = spec.full_path;
-                        let ctx_val = spec.raw_value.clone();
-                        let ctx_pinned = spec.is_pinned;
-                        let ctx_actions = spec.actions;
-
-                        let bar_w = 44.0f32;
-                        let seg_x = (spec.span_start_frac * bar_w).min(bar_w - 3.0);
-                        let seg_w = (spec.span_width_frac * bar_w).clamp(3.0, bar_w - seg_x);
-
-                        div()
-                            .id(("syn-node", nid.index()))
-                            .w_full()
-                            .h(px(24.))
-                            .px_2()
-                            .rounded_sm()
-                            .bg(if spec.is_selected {
-                                colors::accent_blue_dim()
-                            } else if spec.is_scope {
-                                colors::bg_surface()
-                            } else {
-                                colors::bg_panel()
-                            })
-                            .border_1()
-                            .border_color(spec.status_border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(move |_ev, window, cx| {
-                                svc_sel.dispatch(
-                                    AppCommand::SelectSyntaxNode(nid),
-                                    Some(window),
-                                    cx,
-                                );
-                            })
-                            .child(
+                gpui::uniform_list(
+                    "syntax-tree-scroll",
+                    visible_nodes.len(),
+                    move |range, _, cx| {
+                        let tab = services.engine.read(cx).active_tab();
+                        range
+                            .map(|index| {
+                                let id = visible_nodes[index];
+                                let node = &tree_view.tree.nodes[id.index()];
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .children((0..depth_count).map(|_| {
-                                        div()
-                                            .w(px(12.))
-                                            .h(px(18.))
-                                            .flex_none()
-                                            .border_l_1()
-                                            .border_color(colors::border_bright())
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(16.))
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(spec.has_children, |el| {
-                                                el.child(
-                                                    div()
-                                                        .id(("syn-toggle", nid.index()))
-                                                        .p(px(1.))
-                                                        .rounded_sm()
-                                                        .text_color(colors::text_secondary())
-                                                        .on_click(move |_ev, window, cx| {
-                                                            cx.stop_propagation();
-                                                            svc_tog.dispatch(
-                                                                AppCommand::TogglePathCollapsed {
-                                                                    target,
-                                                                    path: tog_path.clone(),
-                                                                },
-                                                                Some(window),
-                                                                cx,
-                                                            );
-                                                        })
-                                                        .child(
-                                                            Icon::new(if spec.is_collapsed {
-                                                                IconName::ChevronRight
-                                                            } else {
-                                                                IconName::ChevronDown
-                                                            })
-                                                            .xsmall(),
-                                                        ),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(6.))
-                                            .h(px(6.))
-                                            .rounded_full()
-                                            .flex_none()
-                                            .bg(spec.role_color),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono_font.clone())
-                                            .font_weight(if spec.is_scope {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::NORMAL
-                                            })
-                                            .text_color(spec.role_color)
-                                            .child(spec.name),
-                                    )
-                                    .when(!spec.is_scope, |el| {
-                                        el.child(
-                                            div()
-                                                .font_family(mono_font.clone())
-                                                .text_color(colors::accent_blue())
-                                                .truncate()
-                                                .child(spec.raw_value),
-                                        )
-                                    })
-                                    .when_some(spec.meaning, |el, meaning| {
-                                        el.child(StatusBadge::custom(
-                                            meaning,
-                                            colors::bg_elevated(),
-                                            colors::config_cyan(),
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w(px(bar_w))
-                                            .h(px(5.))
-                                            .rounded_sm()
-                                            .bg(colors::bg_canvas())
-                                            .border_1()
-                                            .border_color(colors::border())
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(seg_x))
-                                                    .top(px(0.))
-                                                    .w(px(seg_w))
-                                                    .h(px(3.))
-                                                    .bg(if spec.is_selected {
-                                                        colors::accent_blue()
-                                                    } else {
-                                                        spec.role_color
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(50.))
-                                            .font_family(mono_font.clone())
-                                            .text_right()
-                                            .text_color(colors::text_muted())
-                                            .child(spec.span_offset_str),
-                                    )
-                                    .child(StatusBadge::new(spec.bits_str).fixed_w(px(36.)))
-                                    .child(
-                                        div()
-                                            .id(("pin-node", nid.index()))
-                                            .p(px(2.))
-                                            .rounded_sm()
-                                            .text_color(if spec.is_pinned {
-                                                colors::warn_amber()
-                                            } else {
-                                                colors::text_muted()
-                                            })
-                                            .on_click(move |_ev, window, cx| {
-                                                cx.stop_propagation();
-                                                svc_pin.dispatch(
-                                                    AppCommand::ToggleWatchPath(pin_path.clone()),
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            })
-                                            .child(Icon::new(IconName::Star).xsmall()),
-                                    ),
-                            )
-                            .context_menu(move |mut menu, _window, _cx| {
-                                if !ctx_actions.is_empty() {
-                                    for act in &ctx_actions {
-                                        let svc = svc_ctx.clone();
-                                        let action_target = act.target.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(act.label.clone()).on_click(
-                                                move |_, w, cx| {
-                                                    svc.dispatch(
-                                                        AppCommand::ExecuteSemanticAction(
-                                                            action_target.clone(),
-                                                        ),
-                                                        Some(w),
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        );
-                                    }
-                                    menu = menu.separator();
-                                }
-                                let svc_w = svc_ctx.clone();
-                                let watch_path = ctx_path.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(if ctx_pinned {
-                                        "Unpin from Watch"
-                                    } else {
-                                        "Pin to Watch"
-                                    })
-                                    .on_click(
-                                        move |_, w, cx| {
-                                            svc_w.dispatch(
-                                                AppCommand::ToggleWatchPath(watch_path.clone()),
-                                                Some(w),
-                                                cx,
-                                            );
-                                        },
-                                    ),
-                                );
-                                let copy_path = ctx_path.clone();
-                                let copy_val = ctx_val.clone();
-                                menu.item(PopupMenuItem::new("Copy Field Path").on_click(
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_path.clone(),
-                                        ));
-                                    },
-                                ))
-                                .item(
-                                    PopupMenuItem::new("Copy Value").on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_val.clone(),
-                                        ));
-                                    }),
-                                )
+                                    .h(px(26.))
+                                    .w_full()
+                                    .px_2()
+                                    .py(px(1.))
+                                    .child(render_syntax_row(
+                                        &services,
+                                        tab,
+                                        &tree_view,
+                                        node,
+                                        parents.contains(&id),
+                                        cx,
+                                    ))
+                                    .into_any_element()
                             })
-                    })),
+                            .collect()
+                    },
+                )
+                .track_scroll(&self.tree_scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full(),
             );
 
         let ebsp_set: HashSet<u32> = view.tree.ebsp_escapes.iter().copied().collect();
-        let selected_node = selected_node_id
-            .and_then(|id| view.tree.get(id))
-            .or_else(|| view.tree.root());
         let right_pane = self.render_right_data_pane(
             view,
             data_mode,
             selected_node,
-            highlight_span,
+            reveal_byte,
             &ebsp_set,
             window,
             cx,
@@ -790,7 +559,7 @@ impl InspectorPanel {
         view: &InspectView,
         data_mode: InspectorDataMode,
         selected_node: Option<&SyntaxNode>,
-        highlight_span: Option<BitSpan>,
+        reveal_byte: Option<usize>,
         ebsp_set: &HashSet<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -823,24 +592,6 @@ impl InspectorPanel {
             ),
         };
 
-        if let Some(node) = selected_node {
-            let byte_off = layer_local_range
-                .start
-                .saturating_add(node.span.byte_range().start);
-            let target_row = byte_off / 16;
-            let key = (
-                self.services.engine.read(cx).active_tab().id,
-                view.target,
-                base_addr,
-                target_row,
-            );
-            if self.last_hex_scroll_key != Some(key) {
-                self.last_hex_scroll_key = Some(key);
-                self.hex_scroll_handle
-                    .scroll_to_item(target_row, ScrollStrategy::Center);
-            }
-        }
-
         let backing_label = match &view.backing {
             ByteBacking::StreamSlice { layer_range, .. } => format!(
                 "Stream Range 0x{:06x}..0x{:06x} ({} B)",
@@ -868,7 +619,15 @@ impl InspectorPanel {
                     layer_local_range,
                     hex_scroll_handle: &self.hex_scroll_handle,
                     selected_node,
-                    highlight_span,
+                    text_scroll_handle: &self.text_scroll,
+                    selected_byte: self
+                        .services
+                        .engine
+                        .read(cx)
+                        .active_tab()
+                        .selection
+                        .selected_byte_offset,
+                    reveal_byte,
                     ebsp_set,
                 };
                 p.render(&ctx, window, cx)
@@ -959,115 +718,232 @@ impl InspectorPanel {
             .child(body)
     }
 
-    fn render_problems_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.services.engine.read(cx);
-        let tab = store.active_tab();
-        let selected_issue = tab.selection.selected_issue;
+    fn render_problems_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.services.engine.read(cx).active_tab();
         let session = tab.session.clone();
-        let services = self.services.clone();
-        let list_id = ("problems", tab.id.0);
-        gpui::uniform_list(list_id, session.diagnostics.len(), move |range, _, _| {
-            range
-                .map(|idx| {
-                    let issue = &session.diagnostics[idx];
-                    let diag_id = issue.id;
-                    let severity = issue.severity;
-                    let timestamp_ms = issue.timestamp_ms;
-                    let code = issue.code.clone();
-                    let title = issue.title.clone();
-                    let detail = issue.detail.clone();
-                    let is_sel = selected_issue == Some(diag_id);
-                    let (border_col, badge) = match severity {
-                        DiagnosticSeverity::Error => (
-                            colors::error_crimson(),
-                            StatusBadge::new(severity.label()).danger(),
-                        ),
-                        DiagnosticSeverity::Warning => (
-                            colors::warn_amber(),
-                            StatusBadge::new(severity.label()).warn(),
-                        ),
-                        DiagnosticSeverity::Info => (
-                            colors::accent_blue(),
-                            StatusBadge::new(severity.label()).accent(),
-                        ),
-                    };
-                    let svc = services.clone();
+        if session.diagnostics.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(colors::text_secondary())
+                .child("No problems detected in this session")
+                .into_any_element();
+        }
+        let selected = tab.selection.selected_issue;
+        let target = (tab.id, selected);
+        if self.problem_target != Some(target) {
+            self.problem_scroll.scroll_to_item(
+                selected.map_or(0, |id| id.0 as usize),
+                ScrollStrategy::Nearest,
+            );
+            self.problem_target = Some(target);
+        }
 
-                    div()
-                        .id(("problem-card", idx))
-                        .w_full()
-                        .p_2()
-                        .rounded_sm()
-                        .bg(if is_sel {
-                            colors::accent_blue_dim()
-                        } else {
-                            colors::bg_surface()
-                        })
-                        .border_1()
-                        .border_color(if is_sel {
-                            colors::accent_blue()
-                        } else {
-                            border_col
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .cursor_pointer()
-                        .on_click(move |_ev, window, cx| {
-                            svc.dispatch(
-                                AppCommand::SelectAnchor(EntityAnchor::Issue(diag_id)),
-                                Some(window),
-                                cx,
-                            );
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .child(
-                                    div().flex().items_center().gap_2().child(badge).child(
+        let services = self.services.clone();
+        gpui::uniform_list(
+            ("problems", tab.id.0),
+            session.diagnostics.len(),
+            move |range, _, _| {
+                range
+                    .map(|idx| {
+                        let issue = &session.diagnostics[idx];
+                        let id = issue.id;
+                        let selected = selected == Some(id);
+                        let severity = issue.severity;
+                        let color = match severity {
+                            DiagnosticSeverity::Error => colors::error_crimson(),
+                            DiagnosticSeverity::Warning => colors::warn_amber(),
+                            DiagnosticSeverity::Info => colors::config_cyan(),
+                        };
+                        let location = match (issue.frame_id, issue.packet_id) {
+                            (Some(frame), Some(packet)) => {
+                                format!("Frame #{} · Packet #{}", frame.0, packet.0)
+                            }
+                            (Some(frame), None) => format!("Frame #{}", frame.0),
+                            (None, Some(packet)) => format!("Packet #{}", packet.0),
+                            (None, None) => "Session".to_owned(),
+                        };
+                        let tooltip = format!("{} · {}\n{}", issue.code, issue.title, issue.detail);
+                        let svc = services.clone();
+                        div()
+                            .id(("problem-row", idx))
+                            .w_full()
+                            .h(px(56.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .border_b_1()
+                            .border_color(colors::border())
+                            .bg(if selected {
+                                colors::accent_blue_dim()
+                            } else {
+                                colors::bg_panel()
+                            })
+                            .when(!selected, |el| {
+                                el.hover(|style| style.bg(colors::bg_elevated()))
+                            })
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .on_click(move |_ev, window, cx| {
+                                svc.dispatch(
+                                    AppCommand::SelectAnchor(EntityAnchor::Issue(id)),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                            .child(
+                                div()
+                                    .w(px(54.))
+                                    .flex_none()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(severity.label()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
                                         div()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(colors::text_primary())
-                                            .child(code),
-                                    ),
-                                )
-                                .when_some(timestamp_ms, |el, ts| {
-                                    el.child(
-                                        div()
-                                            .text_color(colors::text_muted())
-                                            .child(format!("{ts} ms")),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(issue.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_color(colors::text_muted())
+                                                    .child(issue.code.clone()),
+                                            ),
                                     )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors::text_primary())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors::text_secondary())
-                                .child(detail),
-                        )
-                })
-                .collect()
-        })
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(colors::text_secondary())
+                                            .child(issue.detail.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap_1()
+                                    .text_color(colors::text_secondary())
+                                    .child(location)
+                                    .when_some(issue.timestamp_ms, |el, ms| {
+                                        el.child(
+                                            div()
+                                                .text_color(colors::text_muted())
+                                                .child(format!("{ms} ms")),
+                                        )
+                                    }),
+                            )
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&self.problem_scroll)
         .flex_1()
         .min_h_0()
         .w_full()
+        .into_any_element()
     }
 }
 
 impl Render for InspectorPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, issue_count) = {
+        let (active_tab, issue_count, selected_issue, layer) = {
             let tab = self.services.engine.read(cx).active_tab();
-            (tab.inspector_tab, tab.session.diagnostics.len())
+            (
+                tab.inspector_tab,
+                tab.session.diagnostics.len(),
+                tab.selection.selected_issue,
+                tab.selection
+                    .lineage_stack
+                    .active_node()
+                    .map(|node| node.role.label()),
+            )
+        };
+        let header_actions = if active_tab == InspectorTab::Problems && issue_count > 0 {
+            let prev = self.services.clone();
+            let next = self.services.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(colors::text_secondary())
+                .when_some(selected_issue, |el, id| {
+                    el.child(format!("{} / {issue_count}", id.0 + 1))
+                })
+                .child(
+                    ButtonGroup::new("problem-nav")
+                        .xsmall()
+                        .ghost()
+                        .child(
+                            Button::new("previous-problem")
+                                .icon(IconName::ChevronUp)
+                                .tooltip_with_action(
+                                    "Previous problem",
+                                    &PrevProblem,
+                                    Some("AnalyzerWorkbench"),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    prev.dispatch(
+                                        AppCommand::StepProblem { forward: false },
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("next-problem")
+                                .icon(IconName::ChevronDown)
+                                .tooltip_with_action(
+                                    "Next problem",
+                                    &NextProblem,
+                                    Some("AnalyzerWorkbench"),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    next.dispatch(
+                                        AppCommand::StepProblem { forward: true },
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                        ),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_xs()
+                .text_color(colors::text_secondary())
+                .when(active_tab == InspectorTab::SyntaxHex, |el| {
+                    el.when(
+                        layer.is_some() && window.viewport_size().width > px(600.),
+                        |el| el.child(div().text_color(colors::text_muted()).child("↑ ↓  Field")),
+                    )
+                    .children(layer)
+                })
         };
         let selected_idx = match active_tab {
             InspectorTab::SyntaxHex => 0,
@@ -1103,52 +979,334 @@ impl Render for InspectorPanel {
                                 );
                             }),
                     )
-                    .right(
-                        div()
-                            .text_xs()
-                            .text_color(colors::text_muted())
-                            .child("ZONE 4 · MICROSCOPE"),
-                    ),
+                    .right(header_actions),
             )
             .child(match active_tab {
                 InspectorTab::SyntaxHex => {
                     self.render_syntax_and_hex(window, cx).into_any_element()
                 }
-                InspectorTab::Problems => self.render_problems_tab(cx).into_any_element(),
+                InspectorTab::Problems => {
+                    self.reveal = InspectorReveal::default();
+                    self.render_problems_tab(cx).into_any_element()
+                }
             })
     }
 }
 
-fn compute_visible_nodes<'a>(tab: &SessionState, view: &'a InspectView) -> Vec<&'a SyntaxNode> {
-    let preorder = view.tree.preorder_ids();
-    let mut visible = Vec::with_capacity(preorder.len());
-    let mut hidden_depth: Option<u16> = None;
+fn render_syntax_row(
+    services: &AppServices,
+    tab: &SessionState,
+    view: &InspectView,
+    node: &SyntaxNode,
+    has_children: bool,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let mono_font = cx.theme().mono_font_family.clone();
+    let total_bits = view.raw_bytes.len().saturating_mul(8).max(1) as f32;
+    let target = view.target;
+    let is_selected = tab.selection.selected_node_id == Some(node.id);
+    let is_scope = matches!(node.value, SyntaxValue::Group);
 
-    for nid in preorder {
-        let Some(node) = view.tree.get(nid) else {
-            continue;
-        };
-        if let Some(hd) = hidden_depth {
-            if node.depth > hd {
-                continue;
+    let full_path = view.tree.node_path(node.id);
+    let is_collapsed = tab.is_path_collapsed(view.target, &full_path);
+    let is_pinned = tab.watched_fields.iter().any(|w| w == &full_path);
+
+    let role_color = match node.role() {
+        FieldRole::Transient => colors::text_muted(),
+        FieldRole::Computed => colors::config_cyan(),
+        FieldRole::Scope => colors::keyframe_indigo(),
+        FieldRole::Stored => colors::text_primary(),
+    };
+    let status_border = match node.status {
+        NodeStatus::Ok => {
+            if is_selected {
+                colors::accent_blue()
+            } else {
+                colors::bg_panel()
             }
-            hidden_depth = None;
         }
-        visible.push(node);
-        let path = view.tree.node_path(node.id);
-        if tab.is_path_collapsed(view.target, &path) {
-            hidden_depth = Some(node.depth);
-        }
-    }
-    visible
+        NodeStatus::Truncated | NodeStatus::Invalid => colors::error_crimson(),
+    };
+    let raw_value = node.formatted_value();
+    let span_offset_str = format!("@{}:{}", node.span.start.byte, node.span.start.bit);
+    let bits_str = format!("{}b", node.span.effective_bits);
+    let start_bit = (node.span.start.byte as f32) * 8.0 + (node.span.start.bit as f32);
+    let end_bit = (node.span.end.byte as f32) * 8.0 + (node.span.end.bit as f32);
+    let span_start_frac = (start_bit / total_bits).clamp(0.0, 0.96);
+    let span_width_frac = (((end_bit - start_bit).max(1.0)) / total_bits).clamp(0.04, 1.0);
+    let depth_count = node.depth as usize;
+    let nid = node.id;
+    let svc_sel = services.clone();
+    let svc_tog = services.clone();
+    let svc_pin = services.clone();
+    let svc_ctx = services.clone();
+    let tog_path = full_path.clone();
+    let pin_path = full_path.clone();
+    let ctx_path = full_path;
+    let ctx_val = raw_value.clone();
+    let ctx_pinned = is_pinned;
+    let ctx_actions = actions_for_syntax_node(node);
+
+    let bar_w = 44.0f32;
+    let seg_x = (span_start_frac * bar_w).min(bar_w - 3.0);
+    let seg_w = (span_width_frac * bar_w).clamp(3.0, bar_w - seg_x);
+
+    div()
+        .id(("syn-node", nid.index()))
+        .w_full()
+        .h(px(24.))
+        .px_2()
+        .rounded_sm()
+        .bg(if is_selected {
+            colors::accent_blue_dim()
+        } else if is_scope {
+            colors::bg_surface()
+        } else {
+            colors::bg_panel()
+        })
+        .border_1()
+        .border_color(status_border)
+        .when(!is_selected, |el| {
+            el.hover(|style| style.bg(colors::bg_elevated()))
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .cursor_pointer()
+        .on_click(move |_ev, window, cx| {
+            svc_sel.dispatch(AppCommand::SelectSyntaxNode(nid), Some(window), cx);
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children((0..depth_count).map(|_| {
+                    div()
+                        .w(px(12.))
+                        .h(px(18.))
+                        .flex_none()
+                        .border_l_1()
+                        .border_color(colors::border_bright())
+                }))
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(has_children, |el| {
+                            el.child(
+                                div()
+                                    .id(("syn-toggle", nid.index()))
+                                    .p(px(1.))
+                                    .rounded_sm()
+                                    .text_color(colors::text_secondary())
+                                    .on_click(move |_ev, window, cx| {
+                                        cx.stop_propagation();
+                                        svc_tog.dispatch(
+                                            AppCommand::TogglePathCollapsed {
+                                                target,
+                                                path: tog_path.clone(),
+                                            },
+                                            Some(window),
+                                            cx,
+                                        );
+                                    })
+                                    .child(
+                                        Icon::new(if is_collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall(),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .flex_none()
+                        .bg(role_color),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font.clone())
+                        .font_weight(if is_scope {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(role_color)
+                        .truncate()
+                        .child(node.display_name().into_owned()),
+                )
+                .when(!is_scope, |el| {
+                    el.child(
+                        div()
+                            .font_family(mono_font.clone())
+                            .text_color(colors::accent_blue())
+                            .truncate()
+                            .child(raw_value),
+                    )
+                })
+                .when_some(node.meaning.as_deref().map(str::to_owned), |el, meaning| {
+                    el.child(StatusBadge::custom(
+                        meaning,
+                        colors::bg_elevated(),
+                        colors::config_cyan(),
+                    ))
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(bar_w))
+                        .h(px(5.))
+                        .rounded_sm()
+                        .bg(colors::bg_canvas())
+                        .border_1()
+                        .border_color(colors::border())
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(seg_x))
+                                .top(px(0.))
+                                .w(px(seg_w))
+                                .h(px(3.))
+                                .bg(if is_selected {
+                                    colors::accent_blue()
+                                } else {
+                                    role_color
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(50.))
+                        .font_family(mono_font.clone())
+                        .text_right()
+                        .text_color(colors::text_muted())
+                        .child(span_offset_str),
+                )
+                .child(StatusBadge::new(bits_str).fixed_w(px(36.)))
+                .child(
+                    div()
+                        .id(("pin-node", nid.index()))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if is_pinned {
+                                "Unpin from Watch"
+                            } else {
+                                "Pin to Watch"
+                            })
+                            .build(window, cx)
+                        })
+                        .p(px(2.))
+                        .rounded_sm()
+                        .text_color(if is_pinned {
+                            colors::warn_amber()
+                        } else {
+                            colors::text_muted()
+                        })
+                        .on_click(move |_ev, window, cx| {
+                            cx.stop_propagation();
+                            svc_pin.dispatch(
+                                AppCommand::ToggleWatchPath(pin_path.clone()),
+                                Some(window),
+                                cx,
+                            );
+                        })
+                        .child(Icon::new(IconName::Star).xsmall()),
+                ),
+        )
+        .context_menu(move |mut menu, _window, _cx| {
+            if !ctx_actions.is_empty() {
+                for act in &ctx_actions {
+                    let svc = svc_ctx.clone();
+                    let action_target = act.target.clone();
+                    menu = menu.item(PopupMenuItem::new(act.label.clone()).on_click(
+                        move |_, w, cx| {
+                            svc.dispatch(
+                                AppCommand::ExecuteSemanticAction(action_target.clone()),
+                                Some(w),
+                                cx,
+                            );
+                        },
+                    ));
+                }
+                menu = menu.separator();
+            }
+            let svc_w = svc_ctx.clone();
+            let watch_path = ctx_path.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if ctx_pinned {
+                    "Unpin from Watch"
+                } else {
+                    "Pin to Watch"
+                })
+                .on_click(move |_, w, cx| {
+                    svc_w.dispatch(AppCommand::ToggleWatchPath(watch_path.clone()), Some(w), cx);
+                }),
+            );
+            let copy_path = ctx_path.clone();
+            let copy_val = ctx_val.clone();
+            menu.item(
+                PopupMenuItem::new("Copy Field Path").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                }),
+            )
+            .item(PopupMenuItem::new("Copy Value").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+            }))
+        })
 }
 
-fn count_children_map(tree: &SyntaxTree) -> HashMap<NodeId, usize> {
-    let mut map = HashMap::new();
-    for node in &tree.nodes {
-        if let Some(parent) = node.parent {
-            *map.entry(parent).or_insert(0) += 1;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::SessionId;
+    use analyzer_core::{AnalysisSession, demo};
+
+    #[test]
+    fn inspector_reveal_is_scoped_repeatable_and_keeps_the_picked_byte() {
+        let sample =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, sample);
+        let mut reveal = InspectorReveal::default();
+        let offset = tab.inspect_view.as_ref().unwrap().raw_bytes.len() / 2;
+        let id = tab.select_byte_offset(offset).unwrap();
+        let row = tab.visible_syntax_nodes().iter().position(|n| *n == id);
+        let mut request = ScrollRequest {
+            session_id: tab.id,
+            seq: 1,
+            target: ScrollTarget::SyntaxNode(id),
+        };
+        assert_eq!(reveal.update(&tab, row, Some(&request)), Some(offset));
+        assert_eq!(reveal.update(&tab, row, Some(&request)), None);
+        request.seq += 1;
+        request.session_id = SessionId(2);
+        assert_eq!(reveal.update(&tab, row, Some(&request)), None);
+        request.session_id = tab.id;
+        assert_eq!(reveal.update(&tab, row, Some(&request)), Some(offset));
+        assert_eq!(reveal.update(&tab, row, None), None);
+        tab.inspector_data_mode = InspectorDataMode::ForceHex;
+        assert_eq!(reveal.update(&tab, row, None), Some(offset));
+        tab.refresh_inspect_view();
+        tab.select_byte_offset(offset);
+        assert_eq!(reveal.update(&tab, row, None), Some(offset));
     }
-    map
 }

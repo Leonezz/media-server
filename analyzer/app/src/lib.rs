@@ -83,6 +83,184 @@ mod tests {
     }
 
     #[test]
+    fn syntax_navigation_follows_visible_rows_and_reveals_watched_fields() {
+        let mut engine = make_demo_engine();
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        let field = view.tree.find_by_path("tag_type").unwrap();
+        let parent = field.parent.unwrap();
+        let fold = AppCommand::TogglePathCollapsed {
+            target: view.target,
+            path: view.tree.node_path(parent),
+        };
+        engine.reduce(AppCommand::SelectSyntaxNode(field.id));
+        engine.reduce(fold.clone());
+        let tab = engine.active_tab();
+        assert_eq!(tab.selection.selected_node_id, Some(parent));
+        let visible = tab.visible_syntax_nodes();
+        assert!(!visible.contains(&field.id));
+        let i = visible.iter().position(|&id| id == parent).unwrap();
+        engine.reduce(AppCommand::StepSyntaxNode { forward: true });
+        assert_eq!(
+            engine.active_tab().selection.selected_node_id,
+            Some(visible[i + 1])
+        );
+        engine.reduce(AppCommand::StepSyntaxNode { forward: false });
+        assert_eq!(engine.active_tab().selection.selected_node_id, Some(parent));
+        assert!(
+            !engine
+                .active_tab()
+                .visible_syntax_nodes()
+                .contains(&field.id)
+        );
+        for _ in 0..2 {
+            let effects = engine.reduce(AppCommand::SelectSyntaxNode(field.id));
+            assert!(
+                matches!(effects.as_slice(), [AppEffect::Scroll(ScrollRequest {
+                target: ScrollTarget::SyntaxNode(id), ..
+            })] if *id == field.id)
+            );
+            assert!(
+                engine
+                    .active_tab()
+                    .visible_syntax_nodes()
+                    .contains(&field.id)
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_range_keeps_the_whole_scope_instead_of_its_first_bit() {
+        let mut engine = make_demo_engine();
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        let range = view.tree.root().unwrap().span.byte_range();
+        let inspect =
+            |range| AppCommand::ExecuteSemanticAction(ViewTarget::InspectByteRange(range));
+        assert!(engine.reduce(inspect(0..0)).is_empty());
+        assert!(
+            engine
+                .reduce(inspect(0..view.raw_bytes.len() + 1))
+                .is_empty()
+        );
+        assert_eq!(
+            engine.active_tab().inspector_data_mode,
+            InspectorDataMode::Auto
+        );
+        let effects = engine.reduce(inspect(range.clone()));
+        let tab = engine.active_tab();
+        assert_eq!(tab.inspector_data_mode, InspectorDataMode::ForceHex);
+        let node = view
+            .tree
+            .get(tab.selection.selected_node_id.unwrap())
+            .unwrap();
+        assert_eq!(node.span.byte_range(), range);
+        assert!(
+            matches!(effects.as_slice(), [AppEffect::Scroll(ScrollRequest {
+            target: ScrollTarget::HexByte(first), ..
+        })] if *first == range.start)
+        );
+    }
+
+    #[test]
+    fn bit_click_selects_a_field_within_a_shared_byte_and_clears_on_navigation() {
+        let mut engine = make_demo_engine();
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        let field = view.tree.find_by_path("tag_type").unwrap();
+        let position = field.span.start;
+        let offset = position.byte as usize;
+        assert_ne!(position.bit, 0);
+        engine.reduce(AppCommand::SelectByteOffset(offset));
+        assert_ne!(
+            engine.active_tab().selection.selected_node_id,
+            Some(field.id)
+        );
+        engine.reduce(AppCommand::SelectBit(position));
+        let selection = &engine.active_tab().selection;
+        assert_eq!(selection.selected_node_id, Some(field.id));
+        assert_eq!(selection.selected_byte_offset, Some(offset));
+        for command in [
+            AppCommand::SelectBit(wire_codec::BitPos::new(position.byte, 8)),
+            AppCommand::SelectByteOffset(view.raw_bytes.len()),
+            AppCommand::SelectSyntaxNode(wire_codec::NodeId(u32::MAX)),
+        ] {
+            assert!(engine.reduce(command).is_empty());
+            assert_eq!(
+                engine.active_tab().selection.selected_node_id,
+                Some(field.id)
+            );
+        }
+        engine.reduce(AppCommand::ClearSelection);
+        assert!(engine.active_tab().selection.selected_node_id.is_none());
+        assert!(engine.active_tab().selection.selected_byte_offset.is_none());
+        engine.reduce(AppCommand::SelectBit(position));
+        engine.reduce(AppCommand::StepFrame(1));
+        assert!(engine.active_tab().selection.selected_byte_offset.is_none());
+    }
+
+    #[test]
+    fn inspector_follows_explicit_drill_downs_and_stays_put_on_frame_steps() {
+        let mut engine = make_demo_engine();
+        let subunit = engine.active_tab().session.sub_units.first().unwrap().id;
+        engine.reduce(AppCommand::StepProblem { forward: true });
+        assert!(engine.active_tab().selection.selected_issue.is_some());
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::Problems);
+        engine.reduce(AppCommand::StepFrame(1));
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::Problems);
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(subunit)));
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::SyntaxHex);
+    }
+
+    #[test]
+    fn problem_navigation_visits_siblings_and_packet_only_issues_in_both_directions() {
+        use analyzer_core::{DiagnosticId, DiagnosticIssue, DiagnosticSeverity, PacketId};
+
+        let mut engine = make_demo_engine();
+        let tab = engine.active_tab_mut();
+        let frame = tab.selection.selected_frame.unwrap();
+        let video = tab.session.frame(frame).unwrap().track_id;
+        let session = std::sync::Arc::make_mut(&mut tab.session);
+        session.diagnostics = Default::default();
+        for (index, frame_id) in [Some(frame), Some(frame), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            session.diagnostics.push(DiagnosticIssue {
+                id: DiagnosticId(index as u32),
+                code: format!("test-{index}"),
+                severity: DiagnosticSeverity::Warning,
+                title: String::new(),
+                detail: String::new(),
+                frame_id,
+                packet_id: Some(PacketId(index as u32)),
+                timestamp_ms: None,
+            });
+        }
+
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Issue(DiagnosticId(
+            0,
+        ))));
+        for (forward, expected) in [
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (true, 0),
+            (false, 3),
+            (false, 2),
+        ] {
+            engine.reduce(AppCommand::StepProblem { forward });
+            assert_eq!(
+                engine.active_tab().selection.selected_issue,
+                Some(DiagnosticId(expected))
+            );
+        }
+        engine.reduce(AppCommand::ToggleTrackFilter(video));
+        engine.reduce(AppCommand::StepProblem { forward: false });
+        assert_eq!(
+            engine.active_tab().selection.selected_issue,
+            Some(DiagnosticId(3))
+        );
+    }
+
+    #[test]
     fn engine_sync_link_locksteps_secondary_tab_and_drops_stale_decode() {
         let mut engine = make_demo_engine();
 

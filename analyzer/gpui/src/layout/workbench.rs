@@ -1,7 +1,7 @@
 use std::{cell::Cell, path::PathBuf, sync::Arc};
 
 use analyzer_app::PreparedSession;
-use analyzer_app::{AppCommand, WorkspaceMode};
+use analyzer_app::{AppCommand, FilterPreset, InspectorTab, WorkspaceMode};
 use analyzer_decode::ChannelView;
 use gpui::{
     AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
@@ -16,10 +16,10 @@ use gpui_kit::component::{
 use crate::{
     actions::{
         ClearMarks, ClearSelection, ExportReport, ExportSlice, FocusFilter, MarkIn, MarkOut,
-        NextFrame, NextKeyframe, NextProblem, OpenCommandPalette, OpenFile, PrevFrame,
-        PrevKeyframe, PrevProblem, Quit, ResetZoom, SelectChannelRgb, SelectChannelU,
-        SelectChannelV, SelectChannelY, ToggleFilterMode, ToggleHistogram, ToggleLiveBar,
-        ToggleReviewMode, ZoomIn, ZoomOut,
+        NextFrame, NextInspectorRow, NextKeyframe, NextProblem, OpenCommandPalette, OpenFile,
+        PrevFrame, PrevInspectorRow, PrevKeyframe, PrevProblem, Quit, ResetZoom, SelectChannelRgb,
+        SelectChannelU, SelectChannelV, SelectChannelY, ToggleFilterMode, ToggleHistogram,
+        ToggleLiveBar, ToggleReviewMode, ZoomIn, ZoomOut,
     },
     panels::{
         FilterBar, InspectorPanel, ListPanel, LiveBar, StagePanel, StatusBar, TimelinePanel,
@@ -84,7 +84,14 @@ impl AnalyzerWorkbench {
             area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
         });
 
-        let sub_engine = cx.observe(&services.engine, |_, _, cx| cx.notify());
+        let sub_engine = cx.observe_in(&services.engine, window, |this, store, window, cx| {
+            // A successful connection closes the URL input asynchronously.
+            if !store.read(cx).engine.live_bar_open && this.live_bar.read(cx).is_focused(window, cx)
+            {
+                window.focus(&this.focus_handle, cx);
+            }
+            cx.notify();
+        });
         let sub_top_bar = cx.subscribe_in(&top_bar, window, Self::on_top_bar_event);
 
         Self {
@@ -108,8 +115,6 @@ impl AnalyzerWorkbench {
             self.live_bar
                 .update(cx, |bar, cx| bar.focus_input(window, cx));
         } else {
-            self.services
-                .dispatch(AppCommand::SetEditingInput(false), Some(window), cx);
             window.focus(&self.focus_handle, cx);
         }
     }
@@ -143,6 +148,22 @@ impl AnalyzerWorkbench {
             TopBarEvent::ToggleLiveBar => self.toggle_live_bar_and_focus(window, cx),
             TopBarEvent::ToggleMode => self.toggle_workspace_mode(window, cx),
             TopBarEvent::OpenCommandPalette => self.open_command_palette(window, cx),
+            TopBarEvent::ShowProblems(id) => {
+                // The badge also works on a background tab and in Review mode.
+                if self.services.engine.read(cx).active_tab().id != *id {
+                    self.services
+                        .dispatch(AppCommand::SwitchTab(*id), Some(window), cx);
+                }
+                if self.services.engine.read(cx).engine.mode == WorkspaceMode::Review {
+                    self.toggle_workspace_mode(window, cx);
+                }
+                self.services.dispatch(
+                    AppCommand::SetInspectorTab(analyzer_app::InspectorTab::Problems),
+                    Some(window),
+                    cx,
+                );
+                window.focus(&self.focus_handle, cx);
+            }
         }
     }
 
@@ -346,7 +367,7 @@ impl AnalyzerWorkbench {
                         }
                         (2, 5) => {
                             svc_confirm.viewport.update(cx, |state, cx| {
-                                state.set_zoom(1.0);
+                                state.video.fit();
                                 cx.notify();
                             });
                         }
@@ -401,6 +422,19 @@ impl AnalyzerWorkbench {
     fn on_prev_problem(&mut self, _: &PrevProblem, w: &mut Window, cx: &mut Context<Self>) {
         self.services
             .dispatch(AppCommand::StepProblem { forward: false }, Some(w), cx);
+    }
+
+    fn step_inspector(&self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.services.engine.read(cx);
+        if store.engine.mode != WorkspaceMode::Workbench {
+            cx.propagate();
+            return;
+        }
+        let command = match store.active_tab().inspector_tab {
+            InspectorTab::SyntaxHex => AppCommand::StepSyntaxNode { forward },
+            InspectorTab::Problems => AppCommand::StepProblem { forward },
+        };
+        self.services.dispatch(command, Some(window), cx);
     }
 
     fn on_toggle_review(&mut self, _: &ToggleReviewMode, w: &mut Window, cx: &mut Context<Self>) {
@@ -474,7 +508,7 @@ impl AnalyzerWorkbench {
 
     fn on_reset_zoom(&mut self, _: &ResetZoom, _w: &mut Window, cx: &mut Context<Self>) {
         self.services.viewport.update(cx, |state, cx| {
-            state.set_zoom(1.0);
+            state.video.fit();
             cx.notify();
         });
     }
@@ -509,23 +543,20 @@ impl AnalyzerWorkbench {
     }
 
     fn on_clear(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
-        let (was_editing, live_open) = {
-            let eng = &self.services.engine.read(cx).engine;
-            (eng.editing_input, eng.live_bar_open)
-        };
-        if was_editing {
-            self.services
-                .dispatch(AppCommand::SetEditingInput(false), Some(window), cx);
+        if self.filter_bar.read(cx).is_focused(window, cx) {
             window.focus(&self.focus_handle, cx);
             return;
         }
-        if live_open {
-            self.services
-                .dispatch(AppCommand::ClearSelection, Some(window), cx);
+        let store = self.services.engine.read(cx);
+        let command = if !store.engine.live_bar_open
+            && store.engine.overlay == analyzer_app::OverlayState::None
+            && !store.active_tab().filter.filter_input.is_empty()
+        {
+            AppCommand::ApplyFilterPreset(FilterPreset::None)
         } else {
-            self.services
-                .dispatch(AppCommand::ClearFilter, Some(window), cx);
-        }
+            AppCommand::ClearSelection
+        };
+        self.services.dispatch(command, Some(window), cx);
     }
 
     fn on_quit(&mut self, _: &Quit, _w: &mut Window, cx: &mut Context<Self>) {
@@ -540,8 +571,9 @@ impl Focusable for AnalyzerWorkbench {
 }
 
 impl Render for AnalyzerWorkbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editing_input = self.services.engine.read(cx).engine.editing_input;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing_input = self.filter_bar.read(cx).is_focused(window, cx)
+            || self.live_bar.read(cx).is_focused(window, cx);
         let key_ctx = if editing_input {
             "AnalyzerWorkbench editing=true"
         } else {
@@ -564,6 +596,12 @@ impl Render for AnalyzerWorkbench {
             .on_action(cx.listener(Self::on_prev_keyframe))
             .on_action(cx.listener(Self::on_next_problem))
             .on_action(cx.listener(Self::on_prev_problem))
+            .on_action(
+                cx.listener(|this, _: &NextInspectorRow, w, cx| this.step_inspector(true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevInspectorRow, w, cx| this.step_inspector(false, w, cx)),
+            )
             .on_action(cx.listener(Self::on_toggle_review))
             .on_action(cx.listener(Self::on_toggle_filter_mode))
             .on_action(cx.listener(Self::on_focus_filter))

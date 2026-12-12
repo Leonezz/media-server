@@ -1,5 +1,5 @@
-use analyzer_app::TimelineItemCategory;
 use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension};
+use analyzer_app::{TimelineItem, TimelineItemCategory};
 use gpui::{
     Anchor, Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     assets::IconName, div, prelude::FluentBuilder, px,
@@ -14,12 +14,104 @@ use gpui_kit::component::{
 
 use crate::{
     actions::ClearMarks,
-    components::StatusBadge,
     presenters::{PresenterRegistry, TimelineLaneContext, timeline::TimelineLayout},
     slots::LaneSlot,
-    stores::{AppServices, PanelCache},
+    stores::{
+        AppServices, PanelCache,
+        viewport::{TIMELINE_ZOOM_MAX, TIMELINE_ZOOM_MIN},
+    },
     theme::colors,
 };
+
+fn hover_text(item: &TimelineItem) -> String {
+    let time = if item.dts_ms == item.pts_ms {
+        format!("{} ms", item.pts_ms)
+    } else {
+        format!("DTS {} · PTS {} ms", item.dts_ms, item.pts_ms)
+    };
+    // Packet labels already include the packet size.
+    if matches!(item.anchor, analyzer_core::EntityAnchor::Packet(_)) {
+        format!("{} · {time}", item.label)
+    } else {
+        format!("{} · {time} · {} B", item.label, item.byte_len)
+    }
+}
+
+fn timeline_navigation(
+    services: &AppServices,
+    zoom: f32,
+    selection: Option<(f32, f32)>,
+    total_width: f32,
+    width: f32,
+) -> impl IntoElement + use<> {
+    let zoom_button = |button: Button, next: f32| {
+        let viewport = services.viewport.clone();
+        button
+            .disabled(total_width == 0. || !(TIMELINE_ZOOM_MIN..=TIMELINE_ZOOM_MAX).contains(&next))
+            .on_click(move |_, _, cx| {
+                viewport.update(cx, |vp, cx| {
+                    vp.zoom_timeline(next, selection, total_width);
+                    cx.notify();
+                });
+            })
+    };
+    let viewport = services.viewport.clone();
+    let reset_hint = if cfg!(target_os = "macos") {
+        "Reset timeline to 100% · Pinch or ⌘-scroll to zoom"
+    } else {
+        "Reset timeline to 100% · Pinch or Ctrl-scroll to zoom"
+    };
+
+    div()
+        .flex_none()
+        .flex()
+        .gap_1()
+        .items_center()
+        .child(
+            ButtonGroup::new("timeline-zoom")
+                .xsmall()
+                .outline()
+                .child(zoom_button(
+                    Button::new("tl-zoom-out")
+                        .icon(IconName::Minus)
+                        .tooltip("Zoom timeline out"),
+                    ((zoom * 4.).ceil() - 1.) / 4.,
+                ))
+                .child(zoom_button(
+                    Button::new("tl-reset-zoom")
+                        .label(format!("{:.0}%", zoom * 100.))
+                        .tooltip(reset_hint),
+                    1.,
+                ))
+                .child(zoom_button(
+                    Button::new("tl-zoom-in")
+                        .icon(IconName::Plus)
+                        .tooltip("Zoom timeline in"),
+                    ((zoom * 4.).floor() + 1.) / 4.,
+                )),
+        )
+        .child(
+            Button::new("tl-locate-selection")
+                .xsmall()
+                .outline()
+                .icon(IconName::LocateFixed)
+                .when(width >= 900., |btn| btn.label("Locate"))
+                .disabled(selection.is_none())
+                .tooltip(if selection.is_some() {
+                    "Center selection on timeline"
+                } else {
+                    "No selected item in this timeline view"
+                })
+                .on_click(move |_, _, cx| {
+                    if let Some(span) = selection {
+                        viewport.update(cx, |vp, cx| {
+                            vp.center_timeline_item(span, total_width);
+                            cx.notify();
+                        });
+                    }
+                }),
+        )
+}
 
 pub struct TimelinePanel {
     services: AppServices,
@@ -43,81 +135,95 @@ impl Render for TimelinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let engine = &self.services.engine.read(cx).engine;
         let tab = engine.active_tab();
-        let layout = TimelineLayout::cached(self.layouts.active(engine), tab);
+        let cache = self.layouts.active(engine);
+        let mode_changed = cache
+            .as_ref()
+            .is_some_and(|layout| layout.mode_changed(tab));
+        let layout = TimelineLayout::cached(cache, tab);
+        let selected = layout.selected_position(tab);
+        let selection = selected.map(|i| layout.spans[i]);
         let exportable =
             tab.session.export_capability() != analyzer_core::ExportCapability::Unavailable;
-        // Auto-scroll fixed-width timeline to keep newly selected frame visible.
-        if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
-            let consumed = self
-                .services
-                .viewport
-                .read(cx)
-                .last_consumed_timeline_scroll_seq
-                >= req.seq;
-            if !consumed && req.session_id == self.services.engine.read(cx).active_tab().id {
-                self.services.viewport.update(cx, |vp, _| {
-                    vp.last_consumed_timeline_scroll_seq = req.seq;
-                });
-                let target = {
-                    let tab = self.services.engine.read(cx).active_tab();
-                    match req.target {
-                        ScrollTarget::TimelineFrame(fid) => layout.frame_position(tab, fid),
-                        ScrollTarget::TimelinePacket(pid)
-                            if tab.timeline_dimension == TimelineDimension::Packets =>
-                        {
-                            layout.rows.binary_search(&(pid.0 as usize)).ok()
-                        }
-                        _ => None,
+        // Wait for the lane's first measurement before consuming a pending reveal.
+        let vp = self.services.viewport.read(cx);
+        let width = f32::from(vp.timeline_bounds.get().size.width);
+        let reveal = self
+            .services
+            .engine
+            .read(cx)
+            .last_scroll
+            .as_ref()
+            .filter(|req| {
+                width > 1.
+                    && req.session_id == tab.id
+                    && req.seq > vp.last_consumed_timeline_scroll_seq
+            })
+            .map(|req| {
+                let row = match req.target {
+                    ScrollTarget::TimelineFrame(fid)
+                        if Some(fid) == tab.selection.selected_frame =>
+                    {
+                        selected
                     }
+                    ScrollTarget::TimelineFrame(fid) => layout.frame_position(tab, fid),
+                    ScrollTarget::TimelinePacket(pid)
+                        if tab.timeline_dimension == TimelineDimension::Packets =>
+                    {
+                        layout.rows.binary_search(&(pid.0 as usize)).ok()
+                    }
+                    _ => None,
                 };
-                if let Some((x0, x1)) = target.and_then(|i| layout.spans.get(i).copied()) {
-                    self.services.viewport.update(cx, |vp, _| {
-                        vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
-                    });
+                (req.seq, row.map(|i| layout.spans[i]))
+            });
+        if mode_changed || reveal.is_some() {
+            self.services.viewport.update(cx, |vp, _| {
+                if mode_changed && let Some(span) = selection {
+                    vp.center_timeline_item(span, layout.total_width);
                 }
-            }
+                if let Some((seq, target)) = reveal {
+                    vp.last_consumed_timeline_scroll_seq = seq;
+                    if let Some((x0, x1)) = target {
+                        vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
+                    }
+                }
+            });
         }
 
-        let (dimension, type_filter, curve, mark_range, summary_txt, hover_readout) = {
-            let store = self.services.engine.read(cx);
-            let vp = self.services.viewport.read(cx);
-            let tab = store.active_tab();
-            let tl = &tab.timeline_model;
-            let mark_range = tab.normalized_mark_range();
-            let summary_txt = match tab.timeline_dimension {
-                TimelineDimension::Frames => format!(
-                    "{}/{} frames · {} ms · {} B",
-                    layout.rows.len(),
-                    tl.frame_items.len(),
-                    tab.session.summary.duration_ms,
-                    tab.session.summary.total_bytes
-                ),
-                TimelineDimension::Packets => format!(
-                    "{}/{} pkts · {} ms · {} B",
-                    layout.rows.len(),
-                    tl.packet_items.len(),
-                    tab.session.summary.duration_ms,
-                    tab.session.summary.total_bytes
-                ),
-            };
-            let hover_readout = vp
-                .timeline_hover_idx
-                .and_then(|idx| layout.item(tab, idx))
-                .map(|item| {
-                    format!(
-                        "{} · D:{}ms P:{}ms · {} B",
-                        item.label, item.dts_ms, item.pts_ms, item.byte_len
-                    )
-                });
-            (
-                tab.timeline_dimension,
-                tab.timeline_type_filter,
-                tab.timeline_curve,
-                mark_range,
-                summary_txt,
-                hover_readout,
-            )
-        };
+        let vp = self.services.viewport.read(cx);
+        let hover_idx = vp.hovered_timeline_item(&layout.spans, layout.total_width);
+        let compact = width < 660.;
+        let navigation = timeline_navigation(
+            &self.services,
+            vp.timeline_zoom,
+            selection,
+            layout.total_width,
+            width,
+        );
+        let tab = self.services.engine.read(cx).active_tab();
+        let dimension = tab.timeline_dimension;
+        let type_filter = tab.timeline_type_filter;
+        let curve = tab.timeline_curve;
+        let mark_range = tab.normalized_mark_range();
+        let readout = hover_idx
+            .and_then(|idx| layout.item(tab, idx))
+            .map(hover_text)
+            .unwrap_or_else(|| {
+                let (total, unit) = match dimension {
+                    TimelineDimension::Frames => (tab.timeline_model.frame_items.len(), "frames"),
+                    TimelineDimension::Packets => {
+                        (tab.timeline_model.packet_items.len(), "packets")
+                    }
+                };
+                let count = if layout.rows.len() == total {
+                    total.to_string()
+                } else {
+                    format!("{}/{total}", layout.rows.len())
+                };
+                format!(
+                    "{count} {unit} · {} ms · {} B",
+                    tab.session.summary.duration_ms, tab.session.summary.total_bytes
+                )
+            });
 
         let rendered_lanes: Vec<_> = {
             let store = self.services.engine.read(cx);
@@ -130,6 +236,8 @@ impl Render for TimelinePanel {
                 engine_store: store,
                 tab,
                 viewport: vp,
+                selected_idx: selected,
+                hover_idx,
                 style: &reg.style,
                 mark_range,
             };
@@ -183,19 +291,23 @@ impl Render for TimelinePanel {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
+                    .whitespace_nowrap()
                     .text_xs()
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_color(colors::text_secondary())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Timeline"),
-                            )
+                            .when(width >= 900., |el| {
+                                el.child(
+                                    div()
+                                        .text_color(colors::text_secondary())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child("Timeline"),
+                                )
+                            })
                             .child(
                                 ButtonGroup::new("tl-dim-group")
                                     .xsmall()
@@ -244,7 +356,7 @@ impl Render for TimelinePanel {
                                     .trigger({
                                         let btn = Button::new("tl-view-trigger")
                                             .icon(IconName::SlidersHorizontal)
-                                            .label(view_label)
+                                            .when(!compact, |btn| btn.label(view_label))
                                             .dropdown_caret(true)
                                             .xsmall()
                                             .tooltip("Track filters & overlay curve");
@@ -362,29 +474,48 @@ impl Render for TimelinePanel {
                                             )
                                     }),
                             )
-                            .child(div().text_color(colors::text_muted()).child(summary_txt))
-                            .when_some(hover_readout, |el, txt| {
-                                el.child(StatusBadge::new(txt).config())
-                            }),
+                            .child(navigation),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if hover_idx.is_some() {
+                                colors::text_primary()
+                            } else {
+                                colors::text_secondary()
+                            })
+                            .child(readout),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_1()
                             .when_some(mark_range, |el, (s, e)| {
-                                el.child(
-                                    StatusBadge::new(format!("Range #{s}..#{e} ({}f)", e - s + 1))
-                                        .accent(),
-                                )
+                                el.when(width >= 460., |el| {
+                                    el.child(div().text_color(colors::text_secondary()).child(
+                                        if compact {
+                                            format!("{} frames", e - s + 1)
+                                        } else {
+                                            format!("#{s}–#{e} · {} frames", e - s + 1)
+                                        },
+                                    ))
+                                })
                                 .child(
                                     Button::new("tl-export-slice")
                                         .icon(IconName::Download)
-                                        .label("Export Slice")
+                                        .when(!compact, |btn| btn.label("Export"))
                                         .disabled(!exportable)
                                         .xsmall()
                                         .primary()
-                                        .tooltip("Export marked range slice")
+                                        .tooltip(if exportable {
+                                            format!("Export frames #{s}–#{e}")
+                                        } else {
+                                            "Slice export unavailable for this source".to_owned()
+                                        })
                                         .on_click(move |_ev, window, cx| {
                                             svc_export.dispatch(
                                                 AppCommand::RequestExportSlice,
@@ -413,11 +544,11 @@ impl Render for TimelinePanel {
                                         }),
                                 )
                             })
-                            .when(mark_range.is_none(), |el| {
+                            .when(mark_range.is_none() && width >= 1100., |el| {
                                 el.child(
                                     div()
                                         .text_color(colors::text_muted())
-                                        .child("Click overview to seek · Shift+Drag to mark"),
+                                        .child("Click overview to seek · Shift-drag to mark"),
                                 )
                             }),
                     ),
@@ -436,8 +567,40 @@ impl Render for TimelinePanel {
                     .flex_col()
                     .justify_between()
                     .gap(px(2.))
-                    .child(layout.overview(&self.services, self.services.viewport.read(cx)))
+                    .child(layout.overview(
+                        &self.services,
+                        self.services.viewport.read(cx),
+                        selected,
+                    ))
                     .children(rendered_lanes),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::{SessionId, SessionState};
+    use analyzer_core::{AnalysisSession, demo};
+
+    #[test]
+    fn hover_readout_shows_distinct_times_and_packet_size_once() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        let mut frame = tab.timeline_model.frame_items[0].clone();
+        frame.dts_ms = 125;
+        frame.pts_ms = 125;
+        assert_eq!(
+            hover_text(&frame),
+            format!("{} · 125 ms · {} B", frame.label, frame.byte_len)
+        );
+        frame.pts_ms = 170;
+        assert!(hover_text(&frame).contains("DTS 125 · PTS 170 ms"));
+        let packet = &tab.timeline_model.packet_items[0];
+        assert_eq!(
+            hover_text(packet).matches('B').count(),
+            packet.label.matches('B').count()
+        );
     }
 }

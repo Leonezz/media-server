@@ -4,10 +4,10 @@ use analyzer_core::{
     AnalysisSession, ByteBacking, DiagnosticId, EntityAnchor, FrameId, InspectTarget, LayerRole,
     LineageNode, LineageStack, PacketId, SignalingId, SubUnitId, inspect_lineage_node,
 };
-use wire_codec::NodeId;
+use wire_codec::{BitHit, BitPos, NodeId};
 
 use super::SessionState;
-use crate::{AppEffect, InspectorDataMode, NavEntry, project_stage_data};
+use crate::{AppEffect, InspectorDataMode, InspectorTab, NavEntry, project_stage_data};
 
 /// All entity IDs here are resolved together from the same anchor. Slot changes only
 /// adjust the inspected layer within that entity.
@@ -19,6 +19,8 @@ pub struct SelectionState {
     pub selected_signaling: Option<SignalingId>,
     pub selected_issue: Option<DiagnosticId>,
     pub selected_node_id: Option<NodeId>,
+    /// Byte picked in the current inspection buffer, including within a large field.
+    pub selected_byte_offset: Option<usize>,
     pub lineage_stack: LineageStack,
     pub preferred_role: LayerRole,
 }
@@ -70,6 +72,7 @@ impl SelectionState {
             },
             selected_issue,
             selected_node_id: None,
+            selected_byte_offset: None,
             lineage_stack,
             preferred_role,
         }
@@ -165,6 +168,15 @@ impl SessionState {
         self.snapshot_current_watches();
         self.selection =
             SelectionState::resolve(&self.session, anchor, self.selection.preferred_role);
+        // Explicit drill-downs reveal their destination. Ordinary frame navigation
+        // preserves the inspector the user is working in.
+        match anchor {
+            EntityAnchor::Issue(_) => self.inspector_tab = InspectorTab::Problems,
+            EntityAnchor::SubUnit(_) | EntityAnchor::TrackConfig(_) => {
+                self.inspector_tab = InspectorTab::SyntaxHex;
+            }
+            _ => {}
+        }
         self.filter.update_cursor(self.selection.selected_frame);
         self.stage_data = project_stage_data(&self.session, anchor);
         self.inspector_data_mode = InspectorDataMode::Auto;
@@ -175,6 +187,7 @@ impl SessionState {
     pub fn refresh_inspect_view(&mut self) {
         self.watched_fields.clear();
         self.selection.selected_node_id = None;
+        self.selection.selected_byte_offset = None;
         let Some(active_node) = self.selection.lineage_stack.active_node().cloned() else {
             self.inspect_view = None;
             self.inspect_error = None;
@@ -265,24 +278,115 @@ impl SessionState {
     pub fn toggle_path_collapsed(&mut self, target: InspectTarget, path: String) {
         let key = (target, path);
         if !self.collapsed_paths.remove(&key) {
+            // Folding the selected field's parent must not leave a hidden cursor.
+            if let Some(view) = &self.inspect_view
+                && view.target == target
+                && let Some(selected) = self.selection.selected_node_id
+                && let Some(parent) = view
+                    .tree
+                    .ancestors_and_self(selected)
+                    .into_iter()
+                    .find(|&id| id != selected && view.tree.node_path(id) == key.1)
+            {
+                self.select_syntax_node(parent);
+            }
             self.collapsed_paths.insert(key);
         }
     }
 
-    pub fn select_byte_offset(&mut self, byte_idx: usize) {
+    /// The keyboard cursor and the rendered tree share the same pre-order, including
+    /// subtrees mounted after the outer parser has finished.
+    pub fn visible_syntax_nodes(&self) -> Vec<NodeId> {
         let Some(view) = &self.inspect_view else {
-            return;
+            return Vec::new();
         };
-        if byte_idx >= view.raw_bytes.len() {
-            return;
+        let mut ids = view.tree.preorder_ids();
+        if !self.collapsed_paths.is_empty() {
+            let mut folded_depth = None;
+            ids.retain(|&id| {
+                let node = &view.tree.nodes[id.index()];
+                if folded_depth.is_some_and(|depth| node.depth > depth) {
+                    return false;
+                }
+                folded_depth = self
+                    .is_path_collapsed(view.target, &view.tree.node_path(id))
+                    .then_some(node.depth);
+                true
+            });
         }
-        let hit = match view
+        ids
+    }
+
+    pub(crate) fn step_syntax_node(&mut self, forward: bool) -> Option<NodeId> {
+        let ids = self.visible_syntax_nodes();
+        let cursor = ids
+            .iter()
+            .position(|id| Some(*id) == self.selection.selected_node_id);
+        let index = match cursor {
+            None => 0,
+            Some(i) if forward => i + 1,
+            Some(i) => i.checked_sub(1)?,
+        };
+        self.select_syntax_node(*ids.get(index)?)
+    }
+
+    pub(crate) fn select_syntax_node(&mut self, id: NodeId) -> Option<NodeId> {
+        let view = self.inspect_view.as_ref()?;
+        let node = view.tree.get(id)?;
+        if let Some(parent) = node.parent {
+            for ancestor in view.tree.ancestors_and_self(parent) {
+                self.collapsed_paths
+                    .remove(&(view.target, view.tree.node_path(ancestor)));
+            }
+        }
+        self.live.following = false;
+        self.selection.selected_node_id = Some(id);
+        self.selection.selected_byte_offset = None;
+        Some(id)
+    }
+
+    pub fn select_byte_offset(&mut self, byte_idx: usize) -> Option<NodeId> {
+        self.select_bit(BitPos::new(byte_idx.try_into().ok()?, 0))
+    }
+
+    /// A byte-range action can refer to a container with a more specific field
+    /// at its first byte. Prefer the whole matching span for this action.
+    pub(crate) fn inspect_byte_range(&mut self, range: std::ops::Range<usize>) -> Option<NodeId> {
+        let view = self.inspect_view.as_ref()?;
+        if range.is_empty() || range.end > view.raw_bytes.len() {
+            return None;
+        }
+        let exact = view
             .tree
-            .node_at_bit(wire_codec::BitPos::from_byte(byte_idx))
-        {
-            wire_codec::BitHit::Node(id) => Some(id),
-            wire_codec::BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
-            wire_codec::BitHit::None => view
+            .nodes
+            .iter()
+            .filter(|node| node.span.byte_range() == range)
+            .max_by_key(|node| {
+                (
+                    matches!(node.value, wire_codec::SyntaxValue::BytesRange { .. }),
+                    node.depth,
+                )
+            })
+            .map(|node| node.id);
+        let id = match exact {
+            Some(id) => self.select_syntax_node(id)?,
+            None => self.select_byte_offset(range.start)?,
+        };
+        self.selection.selected_byte_offset = Some(range.start);
+        self.inspector_data_mode = InspectorDataMode::ForceHex;
+        Some(id)
+    }
+
+    pub(crate) fn select_bit(&mut self, pos: BitPos) -> Option<NodeId> {
+        let byte_idx = pos.byte as usize;
+        let view = self.inspect_view.as_ref()?;
+        if pos.bit >= 8 || byte_idx >= view.raw_bytes.len() {
+            return None;
+        }
+        let hit = match view.tree.node_at_bit(pos) {
+            BitHit::Node(id) => Some(id),
+            BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
+            BitHit::None => view
                 .tree
                 .nodes
                 .iter()
@@ -291,14 +395,9 @@ impl SessionState {
                 .or_else(|| view.tree.root())
                 .map(|n| n.id),
         };
-        if let Some(hit_id) = hit {
-            self.live.following = false;
-            for anc_id in view.tree.ancestors_and_self(hit_id) {
-                let path = view.tree.node_path(anc_id);
-                self.collapsed_paths.remove(&(view.target, path));
-            }
-            self.selection.selected_node_id = Some(hit_id);
-        }
+        let id = self.select_syntax_node(hit?)?;
+        self.selection.selected_byte_offset = Some(byte_idx);
+        Some(id)
     }
 
     /// Resolve a stream-absolute byte offset across the active `InspectView` or surrounding

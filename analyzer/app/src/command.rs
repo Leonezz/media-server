@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::{TimelineItemCategory, ViewTarget};
 use analyzer_core::{EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId, TrackId};
-use wire_codec::NodeId;
+use wire_codec::{BitPos, NodeId};
 
 use crate::session_state::PreparedSession;
 use crate::types::{
@@ -54,6 +54,8 @@ pub enum AppCommand {
     SelectLineageSlot(usize),
     StepLineageSibling { slot_idx: usize, delta: isize },
     SelectSyntaxNode(NodeId),
+    StepSyntaxNode { forward: bool },
+    SelectBit(BitPos),
     SelectByteOffset(usize),
     SelectStreamByteOffset(usize),
     TogglePathCollapsed { target: InspectTarget, path: String },

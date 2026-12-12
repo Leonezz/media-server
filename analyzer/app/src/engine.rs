@@ -7,8 +7,8 @@ use crate::{
     command::{AppCommand, AppEffect, AppEvent},
     session_state::{PreparedSession, SessionState},
     types::{
-        FilterPreset, FrontendCapabilities, InspectorDataMode, OverlayState, ScrollRequest,
-        ScrollTarget, SessionId, SyncLink, SyncMode, TaskId, WorkspaceMode,
+        FilterPreset, FrontendCapabilities, OverlayState, ScrollRequest, ScrollTarget, SessionId,
+        SyncLink, SyncMode, TaskId, WorkspaceMode,
     },
 };
 
@@ -433,6 +433,7 @@ impl WorkspaceEngine {
                     self.live_bar_open = false;
                 } else {
                     self.active_tab_mut().selection.selected_node_id = None;
+                    self.active_tab_mut().selection.selected_byte_offset = None;
                 }
             }
             AppCommand::SelectLineageSlot(slot_idx) => {
@@ -441,22 +442,23 @@ impl WorkspaceEngine {
             AppCommand::StepLineageSibling { slot_idx, delta } => {
                 self.active_tab_mut().step_lineage_sibling(slot_idx, delta);
             }
-            AppCommand::SelectSyntaxNode(node_id) => {
-                let tab = self.active_tab_mut();
-                if tab
-                    .inspect_view
-                    .as_ref()
-                    .is_none_or(|view| view.tree.get(node_id).is_none())
-                {
-                    return effects;
+            AppCommand::SelectSyntaxNode(id) => {
+                if let Some(id) = self.active_tab_mut().select_syntax_node(id) {
+                    self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
                 }
-                tab.live.following = false;
-                tab.selection.selected_node_id = Some(node_id);
-                self.push_scroll(ScrollTarget::SyntaxNode(node_id), &mut effects);
+            }
+            AppCommand::StepSyntaxNode { forward } => {
+                if let Some(id) = self.active_tab_mut().step_syntax_node(forward) {
+                    self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
+                }
+            }
+            AppCommand::SelectBit(pos) => {
+                if let Some(id) = self.active_tab_mut().select_bit(pos) {
+                    self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
+                }
             }
             AppCommand::SelectByteOffset(byte_idx) => {
-                self.active_tab_mut().select_byte_offset(byte_idx);
-                if let Some(node_id) = self.active_tab().selection.selected_node_id {
+                if let Some(node_id) = self.active_tab_mut().select_byte_offset(byte_idx) {
                     self.push_scroll(ScrollTarget::SyntaxNode(node_id), &mut effects);
                 }
             }
@@ -516,10 +518,10 @@ impl WorkspaceEngine {
                 self.bump_filter_sync();
             }
             AppCommand::ExecuteSemanticAction(ViewTarget::InspectByteRange(range)) => {
-                let tab = self.active_tab_mut();
-                tab.inspector_data_mode = InspectorDataMode::ForceHex;
-                tab.select_byte_offset(range.start);
-                self.push_scroll(ScrollTarget::HexByte(range.start), &mut effects);
+                let start = range.start;
+                if self.active_tab_mut().inspect_byte_range(range).is_some() {
+                    self.push_scroll(ScrollTarget::HexByte(start), &mut effects);
+                }
             }
             AppCommand::SetFilterInput(text) => {
                 let tab = self.active_tab_mut();

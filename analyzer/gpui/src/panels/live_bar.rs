@@ -1,7 +1,7 @@
 use analyzer_app::AppCommand;
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
-    Window, div, px,
+    App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement, Render,
+    Styled, Subscription, Window, div, px,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -41,6 +41,10 @@ impl LiveBar {
         self.url_input.update(cx, |state, cx| {
             state.focus(window, cx);
         });
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.url_input.read(cx).focus_handle(cx).is_focused(window)
     }
 
     fn connect_current_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -104,14 +108,10 @@ impl Render for LiveBar {
             .child(
                 Button::new("live-cancel-btn")
                     .label("Cancel")
+                    .tooltip("Close stream input (Esc)")
                     .xsmall()
                     .ghost()
                     .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.services.dispatch(
-                            AppCommand::SetEditingInput(false),
-                            Some(window),
-                            cx,
-                        );
                         this.services
                             .dispatch(AppCommand::ToggleLiveBar, Some(window), cx);
                     })),

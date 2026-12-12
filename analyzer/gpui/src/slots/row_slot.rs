@@ -13,7 +13,7 @@ type RowClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
 pub struct RowSlot {
     id: ElementId,
     bg: Hsla,
-    border_color: Hsla,
+    selected: bool,
     opacity: f32,
     left: AnyElement,
     right: AnyElement,
@@ -25,7 +25,7 @@ impl RowSlot {
         Self {
             id: id.into(),
             bg: colors::bg_panel(),
-            border_color: colors::border(),
+            selected: false,
             opacity: 1.0,
             left: left.into_any_element(),
             right: right.into_any_element(),
@@ -38,8 +38,8 @@ impl RowSlot {
         self
     }
 
-    pub fn border_color(mut self, color: Hsla) -> Self {
-        self.border_color = color;
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
         self
     }
 
@@ -65,21 +65,29 @@ impl RenderOnce for RowSlot {
             .h(px(28.))
             .whitespace_nowrap()
             .overflow_hidden()
-            .mb(px(2.))
-            .px_2()
-            .py(px(4.))
-            .rounded_sm()
-            .bg(self.bg)
-            .border_1()
-            .border_color(self.border_color)
+            .px(px(4.))
+            .bg(if self.selected {
+                colors::accent_blue_dim()
+            } else {
+                self.bg
+            })
+            .border_l_2()
+            .border_color(if self.selected {
+                colors::accent_blue()
+            } else {
+                gpui::transparent_black()
+            })
             .opacity(self.opacity)
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap(px(4.))
             .text_xs()
             .when_some(self.on_click, |el, cb| {
                 el.cursor_pointer()
+                    .when(!self.selected, |el| {
+                        el.hover(|style| style.bg(colors::bg_elevated()))
+                    })
                     .on_click(move |ev, window, cx| cb(ev, window, cx))
             })
             .child(self.left)

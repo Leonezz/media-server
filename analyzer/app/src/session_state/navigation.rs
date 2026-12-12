@@ -42,8 +42,15 @@ pub struct FilterState {
 }
 
 impl FilterState {
+    /// Invalid edits keep the previous rows, but those matches cannot be navigated.
+    pub fn has_active_query(&self) -> bool {
+        self.filter_error.is_none() && self.compiled_expr.is_some()
+    }
+
     pub(super) fn update_cursor(&mut self, frame: Option<FrameId>) {
-        self.filter_match_cursor = frame.and_then(|id| self.filter_matches.binary_search(&id).ok());
+        self.filter_match_cursor = frame
+            .filter(|_| self.has_active_query())
+            .and_then(|id| self.filter_matches.binary_search(&id).ok());
     }
 
     /// The immediately preceding filter revision, if this update only appended rows.
@@ -78,7 +85,7 @@ impl FilterState {
                     .compiled_expr
                     .as_ref()
                     .is_none_or(|e| e.matches(frame, session));
-            if matched {
+            if matched && self.compiled_expr.is_some() {
                 self.filter_matches.push(frame.id);
             }
             if self.filter_mode == FilterMode::Highlight || matched {
@@ -236,12 +243,17 @@ impl SessionState {
     pub fn apply_filter_input(&mut self) {
         match FilterExpr::parse(&self.filter.filter_input) {
             Ok(expr) => {
-                self.filter.compiled_expr = expr;
                 self.filter.filter_error = None;
-                self.recompute_visible_frames();
+                if expr == self.filter.compiled_expr {
+                    self.filter.update_cursor(self.selection.selected_frame);
+                } else {
+                    self.filter.compiled_expr = expr;
+                    self.recompute_visible_frames();
+                }
             }
             Err(err) => {
                 self.filter.filter_error = Some(err.to_string());
+                self.filter.filter_match_cursor = None;
             }
         }
     }
@@ -284,12 +296,28 @@ impl SessionState {
 
     pub fn step_problem(&mut self, forward: bool) -> Vec<AppEffect> {
         let current = self.selection.selected_frame;
-        let mut visible = self
-            .session
-            .diagnostics
-            .iter()
-            .filter(|issue| issue.frame_id.is_none_or(|id| self.frame_visible(id)));
-        let target = if forward {
+        let issues = &self.session.diagnostics;
+        let is_visible = |issue: &&analyzer_core::DiagnosticIssue| {
+            issue.frame_id.is_none_or(|id| self.frame_visible(id))
+        };
+        let mut visible = issues.iter().filter(is_visible);
+        // An issue is a distinct destination even when it shares a frame with
+        // another issue or only has a packet. Follow the order in Problems.
+        let target = if let Some(id) = self.selection.selected_issue {
+            let at = (id.0 as usize).min(issues.len());
+            if forward {
+                let start = (at + 1).min(issues.len());
+                issues
+                    .range(start..)
+                    .chain(issues.range(..start))
+                    .find(is_visible)
+            } else {
+                issues
+                    .range(at..)
+                    .chain(issues.range(..at))
+                    .rfind(is_visible)
+            }
+        } else if forward {
             visible
                 .clone()
                 .find(|d| d.frame_id > current)
@@ -309,7 +337,7 @@ impl SessionState {
 
     pub fn step_filter_match(&mut self, forward: bool) -> Vec<AppEffect> {
         let matches = &self.filter.filter_matches;
-        if matches.is_empty() {
+        if !self.filter.has_active_query() || matches.is_empty() {
             return Vec::new();
         }
         let current = self.selection.selected_frame;
@@ -401,5 +429,82 @@ impl SessionState {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use analyzer_core::{AnalysisSession, demo};
+
+    use super::*;
+    use crate::{AppCommand, FrontendCapabilities, WorkspaceEngine};
+
+    fn demo_engine() -> WorkspaceEngine {
+        let session =
+            AnalysisSession::from_bytes("test.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        WorkspaceEngine::new(
+            vec![("test.flv".into(), None, session)],
+            FrontendCapabilities::gpui(),
+        )
+        .0
+    }
+
+    #[test]
+    fn match_navigation_requires_a_valid_query_and_wraps_both_ways() {
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        let first = tab.selection.selected_frame;
+        assert!(tab.filter.filter_matches.is_empty());
+        assert_eq!(tab.filter.filter_match_cursor, None);
+        assert!(tab.step_filter_match(true).is_empty());
+        assert_eq!(tab.selection.selected_frame, first);
+
+        tab.set_filter_preset(FilterPreset::Keyframes);
+        let revision = tab.filter.revision;
+        let last = *tab.filter.filter_matches.last().unwrap();
+        assert_ne!(first, Some(last));
+        tab.step_filter_match(false);
+        assert_eq!(tab.selection.selected_frame, Some(last));
+
+        tab.filter.filter_input = "frame.type == \"".into();
+        tab.apply_filter_input();
+        assert!(tab.filter.filter_error.is_some());
+        assert_eq!(tab.filter.filter_match_cursor, None);
+        assert!(tab.step_filter_match(true).is_empty());
+        assert_eq!(tab.selection.selected_frame, Some(last));
+        tab.set_filter_preset(FilterPreset::Keyframes);
+        assert_eq!(tab.filter.revision, revision);
+        assert_eq!(
+            tab.filter.filter_match_cursor,
+            Some(tab.filter.filter_matches.len() - 1)
+        );
+        tab.step_filter_match(true);
+        assert_eq!(tab.selection.selected_frame, first);
+
+        tab.filter.filter_input = "frame.type == \"unknown\"".into();
+        tab.apply_filter_input();
+        assert!(tab.filter.has_active_query());
+        assert!(tab.filter.filter_matches.is_empty());
+        assert!(tab.step_filter_match(false).is_empty());
+        assert_eq!(tab.selection.selected_frame, first);
+    }
+
+    #[test]
+    fn clearing_query_keeps_track_and_quick_filters_until_reset() {
+        let mut engine = demo_engine();
+        let track = engine.active_tab().session.tracks.first().unwrap().id;
+        engine.reduce(AppCommand::ToggleTrackFilter(track));
+        engine.reduce(AppCommand::ToggleQuickVideo);
+        engine.reduce(AppCommand::ApplyFilterPreset(FilterPreset::Keyframes));
+        engine.reduce(AppCommand::ApplyFilterPreset(FilterPreset::None));
+        let filter = &engine.active_tab().filter;
+        assert!(!filter.has_active_query());
+        assert!(filter.hidden_tracks.contains(&track));
+        assert!(filter.quick_filter.only_video);
+        engine.reduce(AppCommand::ClearFilter);
+        let tab = engine.active_tab();
+        assert!(tab.filter.hidden_tracks.is_empty());
+        assert!(tab.filter.quick_filter.is_empty());
+        assert_eq!(tab.filter.visible_frame_ids.len(), tab.session.frames.len());
     }
 }

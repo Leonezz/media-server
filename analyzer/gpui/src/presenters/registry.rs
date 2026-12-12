@@ -7,8 +7,8 @@ use std::{
 use analyzer_app::InspectorDataMode;
 use analyzer_app::StageDataKind;
 use analyzer_core::{ByteSource, InspectView, PayloadKind};
-use gpui::{AnyElement, App, Global, UniformListScrollHandle, Window};
-use wire_codec::{BitSpan, SyntaxNode};
+use gpui::{AnyElement, App, Global, ScrollHandle, UniformListScrollHandle, Window};
+use wire_codec::SyntaxNode;
 
 use crate::{
     presenters::{
@@ -53,8 +53,12 @@ pub struct InspectorRenderContext<'a> {
     pub display_base: usize,
     pub layer_local_range: Range<usize>,
     pub hex_scroll_handle: &'a UniformListScrollHandle,
+    pub text_scroll_handle: &'a ScrollHandle,
     pub selected_node: Option<&'a SyntaxNode>,
-    pub highlight_span: Option<BitSpan>,
+    /// Local byte picked by the user, independent of the enclosing field span.
+    pub selected_byte: Option<usize>,
+    /// Local byte to reveal on this paint only.
+    pub reveal_byte: Option<usize>,
     pub ebsp_set: &'a HashSet<u32>,
 }
 

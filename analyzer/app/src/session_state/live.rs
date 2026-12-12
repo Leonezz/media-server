@@ -192,6 +192,7 @@ impl SessionState {
                 });
         if keep_inspector {
             updated.selected_node_id = selection.selected_node_id;
+            updated.selected_byte_offset = selection.selected_byte_offset;
         }
         self.stage_data = project_stage_data(current, selection.anchor);
         let previous_node = selection.selected_node_id;
