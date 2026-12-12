@@ -138,6 +138,10 @@ fn legend_chip(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl Into
         .child(label)
 }
 
+fn layer_local_offset(b_idx: usize, layer_range: &std::ops::Range<usize>) -> Option<usize> {
+    (b_idx >= layer_range.start && b_idx < layer_range.end).then(|| b_idx - layer_range.start)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_hex_row(
     row_idx: usize,
@@ -171,8 +175,8 @@ fn render_hex_row(
                 .gap(px(3.))
                 .children((row_start..row_end).map(|b_idx| {
                     let byte = display_bytes[b_idx];
-                    let in_layer = b_idx >= layer_range.start && b_idx < layer_range.end;
-                    let layer_off = in_layer.then_some(b_idx - layer_range.start);
+                    let layer_off = layer_local_offset(b_idx, layer_range);
+                    let in_layer = layer_off.is_some();
                     let is_ebsp = layer_off.is_some_and(|lo| ebsp_set.contains(&(lo as u32)));
                     let in_field = layer_off.is_some_and(|lo| {
                         highlight_bytes.is_some_and(|r| lo >= r.start && lo < r.end)
@@ -218,8 +222,8 @@ fn render_hex_row(
                     } else {
                         ".".to_owned()
                     };
-                    let in_layer = b_idx >= layer_range.start && b_idx < layer_range.end;
-                    let layer_off = in_layer.then_some(b_idx - layer_range.start);
+                    let layer_off = layer_local_offset(b_idx, layer_range);
+                    let in_layer = layer_off.is_some();
                     let is_ebsp = layer_off.is_some_and(|lo| ebsp_set.contains(&(lo as u32)));
                     let in_field = layer_off.is_some_and(|lo| {
                         highlight_bytes.is_some_and(|r| lo >= r.start && lo < r.end)
@@ -356,4 +360,19 @@ pub fn render_bit_magnifier(
                         }))
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layer_local_offset;
+
+    #[test]
+    fn layer_local_offset_handles_outer_bytes_without_underflow() {
+        let layer_range = 16..32;
+        assert_eq!(layer_local_offset(0, &layer_range), None);
+        assert_eq!(layer_local_offset(15, &layer_range), None);
+        assert_eq!(layer_local_offset(16, &layer_range), Some(0));
+        assert_eq!(layer_local_offset(31, &layer_range), Some(15));
+        assert_eq!(layer_local_offset(32, &layer_range), None);
+    }
 }
