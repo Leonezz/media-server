@@ -74,6 +74,35 @@ mod tests {
         assert!(decoded.no_bytes_reason().is_some());
     }
 
+    fn push_flv_chunk(
+        draft: &mut ingest::IngestDraft,
+        payload: &[u8],
+        media_range: std::ops::Range<usize>,
+    ) -> HttpRecord {
+        let mut wire = format!("{:x}\r\n", payload.len()).into_bytes();
+        let data_range = wire.len()..wire.len() + payload.len();
+        wire.extend_from_slice(payload);
+        wire.extend_from_slice(b"\r\n");
+        let http = HttpRecord {
+            kind: HttpPartKind::Chunk,
+            bytes: wire.into(),
+            data_range,
+            media_range: Some(media_range),
+        };
+        draft.transport.push(TransportEvent {
+            id: TransportId(0),
+            index: 0,
+            timestamp_us: 0,
+            direction: "Rx".into(),
+            protocol: "HTTP".into(),
+            summary: "Chunk #1".into(),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::Http(HttpPartKind::Chunk),
+            http: Some(http.clone()),
+        });
+        http
+    }
+
     #[test]
     fn transport_chunk_links_newly_completed_tags_without_rewriting_older_snapshots() {
         let bytes = demo::build_demo_flv_bytes();
@@ -88,32 +117,13 @@ mod tests {
         payload[5..9].copy_from_slice(&11u32.to_be_bytes());
         payload.extend_from_slice(b"ex");
         payload.extend_from_slice(&bytes[9..boundary]);
-        let mut wire = format!("{:x}\r\n", payload.len()).into_bytes();
-        let data_range = wire.len()..wire.len() + payload.len();
-        wire.extend_from_slice(&payload);
-        wire.extend_from_slice(b"\r\n");
-        let http = HttpRecord {
-            kind: HttpPartKind::Chunk,
-            bytes: wire.into(),
-            data_range: data_range.clone(),
-            media_range: Some(first.start..boundary),
-        };
         let id = TransportId(0);
         let mut draft = ingest::IngestDraft {
             container_header_range: Some(0..9),
             ..Default::default()
         };
-        draft.transport.push(TransportEvent {
-            id,
-            index: 0,
-            timestamp_us: 0,
-            direction: "Rx".into(),
-            protocol: "HTTP".into(),
-            summary: "Chunk #1".into(),
-            byte_range: 0..0,
-            inspect_target: InspectTarget::Http(HttpPartKind::Chunk),
-            http: Some(http.clone()),
-        });
+        let http = push_flv_chunk(&mut draft, &payload, first.start..boundary);
+        let data_range = http.data_range.clone();
         let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
         let mut tags = ingest::flv::FlvTagIndexer::default();
         let mut append = |range: std::ops::Range<usize>| {
@@ -228,6 +238,211 @@ mod tests {
                 .transport_packet_range(id),
             0..0
         );
+    }
+
+    fn push_video_tag(flv: &mut Vec<u8>, timestamp: u8, header: &[u8], payload: &[u8]) {
+        let size = u8::try_from(header.len() + payload.len()).unwrap();
+        flv.extend_from_slice(&[9, 0, 0, size, 0, 0, timestamp, 0, 0, 0, 0]);
+        flv.extend_from_slice(header);
+        flv.extend_from_slice(payload);
+        flv.extend_from_slice(&(11 + u32::from(size)).to_be_bytes());
+    }
+
+    fn assert_video_packet_offsets(
+        flv: Vec<u8>,
+        codec: CodecKind,
+        widths: &[usize],
+    ) -> AnalysisSession {
+        let source = ByteSource::from_bytes("video.flv", flv.into());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        let bytes = source.as_slice();
+        let http = push_flv_chunk(&mut draft, bytes, 13..bytes.len());
+        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv)
+            .snapshot(source, &mut draft);
+        assert_eq!(session.packets.len(), 2 * widths.len());
+        let transport = session.resolve_lineage(EntityAnchor::Transport(TransportId(0)));
+        let mut chunk = inspect_lineage_node(&session, transport.active_node().unwrap()).unwrap();
+        assert!(chunk.tree.find_by_path("nalu_length").is_none());
+
+        // Each coded tag follows its own config. Expand newest first to catch
+        // accidental use of the track's final configuration for older packets.
+        for (i, &width) in widths.iter().enumerate().rev() {
+            let packet = &session.packets[2 * i + 1];
+            let frame = session.frame(packet.frame_id.unwrap()).unwrap();
+            assert_eq!(frame.codec, codec);
+            let units = session.sub_units_of(frame.id);
+            assert_eq!(units.len(), 2);
+            // 11 bytes of FLV tag header + 5 bytes of AVC or Enhanced video header.
+            let mut cursor = packet.byte_range.start + 16;
+            for unit in &units {
+                assert_eq!(unit.byte_range.start, cursor + width);
+                cursor = unit.byte_range.end;
+            }
+            assert_eq!(cursor, packet.byte_range.end);
+            let lineage = session.resolve_lineage(EntityAnchor::Packet(packet.id));
+            let node = lineage.active_node().unwrap();
+            assert_eq!(node.target, InspectTarget::FlvTag);
+            let tag = inspect_lineage_node(&session, node).unwrap();
+            let offset = packet.byte_range.start;
+            let chunk_offset = http.data_range.start + offset;
+            let packet_node = chunk
+                .transport_packet_nodes()
+                .find(|&(_, id)| id == packet.id)
+                .unwrap()
+                .0;
+            let before = chunk.tree.nodes.len();
+            assert!(chunk.expand_transport_packet(packet_node));
+
+            for (nodes, base) in [
+                (&tag.tree.nodes[..], 0),
+                (&chunk.tree.nodes[before..], chunk_offset),
+            ] {
+                let mut lengths = nodes.iter().filter(|n| n.name() == "nalu_length");
+                let mut types = nodes.iter().filter(|n| n.name() == "nal_unit_type");
+                for unit in &units {
+                    let start = base + unit.byte_range.start - offset;
+                    let length = lengths.next().unwrap();
+                    assert_eq!(length.span.byte_range(), start - width..start);
+                    assert_eq!(
+                        length.value,
+                        SyntaxValue::UInt(unit.byte_range.len() as u64)
+                    );
+                    let header = types.next().unwrap();
+                    let (bit, nal_type) = match &unit.kind {
+                        SubUnitKind::HevcNalu { nal_type } => (1, *nal_type),
+                        SubUnitKind::H264Nalu { nal_type } => (3, *nal_type),
+                        other => panic!("expected a video NAL, got {other:?}"),
+                    };
+                    assert_eq!(header.value, SyntaxValue::UInt(u64::from(nal_type)));
+                    assert_eq!(header.span.start, BitPos::new(start as u32, bit));
+                    assert_eq!(header.span.byte_range(), start..start + 1);
+                }
+                assert!(lengths.next().is_none());
+                assert!(types.next().is_none());
+            }
+        }
+        session
+    }
+
+    #[test]
+    fn enhanced_flv_indexes_config_and_coded_obus_at_their_wire_offsets() {
+        use codec_av1::av1c::Av1CodecConfigurationRecord;
+        use tokio_util::bytes::Bytes;
+        use wire_codec::WireEncode;
+        let config = Av1CodecConfigurationRecord {
+            config_obus: Bytes::from_static(&[0x7a, 1, 0]),
+            ..Default::default()
+        }
+        .encode_to_bytes()
+        .unwrap();
+        let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        push_video_tag(&mut file, 0, b"\x90av01", &config);
+        push_video_tag(&mut file, 1, b"\x93av01", &[0x12, 0, 0x32, 2, 0, 0]);
+        let session = AnalysisSession::from_bytes("av1.flv", file.into(), None).unwrap();
+        let units = session.sub_units_of(FrameId(0));
+        assert_eq!(units[0].inspect_target, InspectTarget::Av1Config);
+        let stack = session.resolve_lineage(EntityAnchor::SubUnit(units[0].id));
+        let config_view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(
+            config_view
+                .tree
+                .find_by_path("obu[0]")
+                .unwrap()
+                .span
+                .byte_range(),
+            4..7
+        );
+        for (frame, types) in [(FrameId(0), &[15][..]), (FrameId(1), &[2, 6][..])] {
+            let stack = session.resolve_lineage(EntityAnchor::Frame(frame));
+            let tag = stack.slots[0].active_node().unwrap();
+            let view = inspect_lineage_node(&session, tag).unwrap();
+            assert_eq!(view.error_message, None);
+            let units = session.sub_units_of(frame);
+            let obus = units
+                .iter()
+                .filter(|u| matches!(u.kind, SubUnitKind::Av1Obu { .. }))
+                .collect::<Vec<_>>();
+            assert_eq!(obus.len(), types.len());
+            for (i, unit) in obus.iter().enumerate() {
+                assert_eq!(unit.kind, SubUnitKind::Av1Obu { obu_type: types[i] });
+                let local = view
+                    .tree
+                    .find_by_path(&format!("obu[{i}]"))
+                    .unwrap()
+                    .span
+                    .byte_range();
+                assert_eq!(
+                    unit.byte_range,
+                    tag.byte_range.start + local.start..tag.byte_range.start + local.end
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flv_and_lazy_http_inspection_follow_midstream_avcc_prefix_changes() {
+        let demo =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let video = demo
+            .tracks
+            .iter()
+            .find(|t| t.codec == CodecKind::H264)
+            .unwrap();
+        let mut avcc = video.decoder_config.as_ref().unwrap().to_vec();
+        let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        let widths = [1, 2, 4];
+        for (i, &width) in widths.iter().enumerate() {
+            let timestamp = (40 * i) as u8;
+            avcc[4] = 0xfc | (width as u8 - 1);
+            push_video_tag(&mut flv, timestamp, b"\x17\0\0\0\0", &avcc);
+            let mut body = Vec::new();
+            for nalu in [b"\x09\xf0".as_slice(), b"\x65\x88\x84\x21\xa0"] {
+                body.extend_from_slice(&(nalu.len() as u32).to_be_bytes()[4 - width..]);
+                body.extend_from_slice(nalu);
+            }
+            push_video_tag(&mut flv, timestamp, b"\x17\x01\0\0\0", &body);
+        }
+        assert_video_packet_offsets(flv, CodecKind::H264, &widths);
+    }
+
+    #[test]
+    fn enhanced_flv_hevc_exposes_hvcc_sps_and_two_byte_coded_frames_x() {
+        use std::num::NonZeroU32;
+
+        use codec_hevc::{
+            hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize},
+            params::HevcSps,
+        };
+        use wire_codec::WireEncode;
+
+        let sps = HevcSps::minimal_main(
+            NonZeroU32::new(640).unwrap(),
+            NonZeroU32::new(360).unwrap(),
+            Default::default(),
+        );
+        let mut hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
+            vec![],
+            vec![sps.to_nalu().encode_to_bytes().unwrap()],
+            vec![],
+            &sps,
+        );
+        hvcc.length_size = HevcNaluLengthSize::TwoBytes;
+        let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        push_video_tag(&mut flv, 0, b"\x90hvc1", &hvcc.encode_to_bytes().unwrap());
+        push_video_tag(
+            &mut flv,
+            40,
+            b"\x93hvc1",
+            b"\0\x03\x46\x01\x50\0\x04\x26\x01\xaa\xbb",
+        );
+        let session = assert_video_packet_offsets(flv, CodecKind::Hevc, &[2]);
+        let config = session.resolve_lineage(EntityAnchor::Packet(PacketId(0)));
+        let view = inspect_lineage_node(&session, config.active_node().unwrap()).unwrap();
+        let width = view
+            .tree
+            .find_by_path("sps_rbsp.pic_width_in_luma_samples")
+            .unwrap();
+        assert_eq!(width.value, SyntaxValue::UInt(640));
     }
 
     #[test]

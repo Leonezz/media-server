@@ -131,7 +131,11 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
                     "IVF source missing 32-byte header".to_owned(),
                 ));
             }
-            out.extend_from_slice(&raw[..32]);
+            let header_end = session
+                .container_header_range
+                .as_ref()
+                .map_or(32, |r| r.end.max(32));
+            out.extend_from_slice(session.source.slice(0..header_end)?);
             let count = (range.end_frame - snapped_start + 1) as u32;
             out[24..28].copy_from_slice(&count.to_le_bytes());
             for frame in session.frames.range(snapped_start..=range.end_frame) {

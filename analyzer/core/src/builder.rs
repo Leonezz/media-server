@@ -193,6 +193,7 @@ impl SessionBuilder {
             summary,
             index,
             frame_times: draft.frame_times,
+            flv_configs: draft.flv_configs,
         }
     }
 }

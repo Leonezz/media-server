@@ -1,9 +1,11 @@
+mod framing;
 mod http;
 
 use std::fmt::Write;
 
+use codec_aac::adts::AdtsFrame;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_av1::{obu::Av1Obu, seq::Av1SequenceHeader};
+use codec_av1::{av1c::Av1CodecConfigurationRecord, obu::Av1Obu, seq::Av1SequenceHeader};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     avcc::AvccNaluStream,
@@ -11,14 +13,19 @@ use codec_h264::{
     pps::Pps,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
-use codec_hevc::{hvcc::HevcDecoderConfigurationRecord, nalu::HevcNalUnit};
+use codec_hevc::{
+    hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
+    nalu::HevcNalUnit,
+};
+use codec_opus::{head::OpusHead, packet::OpusPacket};
 use codec_vp8::frame::Vp8Frame;
-use codec_vp9::header::Vp9FrameHeader;
 use flv_formats::{
     header::FLVHeader,
     tag::{
-        FLVTag, audio_tag_header::AudioTagHeader, flv_tag_body::FLVTagBody,
-        video_tag_header::CodecID, video_tag_header::VideoTagHeader,
+        FLVTag,
+        audio_tag_header::AudioTagHeader,
+        enhanced::ex_audio::ex_audio_header::{AudioFourCC, AudioPacketType},
+        flv_tag_body::FLVTagBody,
     },
 };
 use rtp_formats::{
@@ -38,7 +45,9 @@ use wire_codec::{
 };
 
 use crate::{
+    CodecKind, FrameKind,
     errors::AnalyzerResult,
+    ingest::flv::{FlvConfig, classify_video_header},
     lineage::{ByteBacking, LineageNode, PayloadKind},
     model::{AnalysisSession, InspectTarget, LineageLayer},
 };
@@ -95,7 +104,21 @@ fn inspect_target_bytes(
     };
     let (raw_bytes, tree, error_message) = match target {
         InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
-        InspectTarget::FlvTag => inspect_flv_tag_tree(&slice),
+        InspectTarget::FlvTag => {
+            let context = match &backing {
+                ByteBacking::StreamSlice { layer_range, .. } => {
+                    session.flv_configs.at(layer_range.start)
+                }
+                _ => FlvConfig::default(),
+            };
+            inspect_flv_tag_tree(&slice, context)
+        }
+        InspectTarget::AnnexB | InspectTarget::IvfHeader | InspectTarget::IvfFrame => {
+            framing::inspect(session, target, &slice)
+        }
+        InspectTarget::AacAdtsFrame => from_report(&slice, AdtsFrame::inspect_bytes(slice.clone())),
+        InspectTarget::OpusHead => from_report(&slice, OpusHead::inspect_bytes(slice.clone())),
+        InspectTarget::OpusPacket => from_report(&slice, OpusPacket::inspect_bytes(slice.clone())),
         InspectTarget::H264Nalu => from_report(&slice, NalUnit::inspect_bytes(slice.clone())),
         InspectTarget::H264Sps => {
             let body = if slice.len() > 1 {
@@ -131,13 +154,18 @@ fn inspect_target_bytes(
             &slice,
             HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
         ),
+        InspectTarget::Av1Config => {
+            let (tree, error) = inspect_av1_config(slice.clone());
+            (slice, tree, error)
+        }
         InspectTarget::Av1Obu => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
         InspectTarget::Av1SequenceHeader => {
             from_report(&slice, Av1SequenceHeader::inspect_bytes(slice.clone()))
         }
         InspectTarget::Vp8Frame => from_report(&slice, Vp8Frame::inspect_bytes(slice.clone())),
         InspectTarget::Vp9FrameHeader => {
-            from_report(&slice, Vp9FrameHeader::inspect_bytes(slice.clone()))
+            let (tree, error) = framing::inspect_vp9(slice.clone());
+            (slice, tree, error)
         }
         InspectTarget::AacAudioSpecificConfig => {
             from_report(&slice, AudioSpecificConfig::inspect_bytes(slice.clone()))
@@ -196,57 +224,114 @@ fn inspect_target_bytes(
     Ok(view)
 }
 
-fn find_child_span_by_name(
-    tree: &SyntaxTree,
-    name: &str,
-    max_len: usize,
-) -> Option<(wire_codec::NodeId, usize)> {
-    tree.nodes.iter().find_map(|n| {
-        if n.name() == name {
-            let r = n.span.byte_range();
-            if r.start <= max_len && r.end <= max_len {
-                return Some((n.id, r.start));
-            }
+fn inspect_flv_tag_tree(slice: &Bytes, config: FlvConfig) -> (Bytes, SyntaxTree, Option<String>) {
+    let report = FLVTag::inspect_bytes(slice.clone());
+    let mut tree = report.tree;
+    let tag = match report.parsed {
+        Ok(tag) => tag,
+        Err(err) => return (slice.clone(), tree, Some(err.to_string())),
+    };
+    let payload = match &tag.body_with_filter.body {
+        FLVTagBody::Video { body, .. } | FLVTagBody::Audio { body, .. }
+            if !tag.tag_header.filter_enabled && !body.is_empty() =>
+        {
+            body
         }
-        None
-    })
+        _ => return (slice.clone(), tree, None),
+    };
+    // Match the exact recorded slice, including optional ModEx header bytes.
+    let Some(range) = wire_codec::subslice_byte_range(slice, payload) else {
+        return (slice.clone(), tree, None);
+    };
+    let Some(node) = tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "payload" && n.span.byte_range() == range)
+    else {
+        return (slice.clone(), tree, None);
+    };
+    let Some((child, err)) = inspect_flv_payload(tag.body_with_filter.body, config) else {
+        return (slice.clone(), tree, None);
+    };
+    tree.mount_subtree(node.id, range.start as u32, child);
+    (slice.clone(), tree, err)
 }
 
-fn inspect_flv_tag_tree(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
-    let report = FLVTag::inspect_bytes(slice.clone());
-    let err = report.parsed.as_ref().err().map(|e| e.to_string());
-    let mut tree = report.tree;
+fn trace<T, E: std::fmt::Display>(report: InspectReport<T, E>) -> (SyntaxTree, Option<String>) {
+    (report.tree, report.parsed.err().map(|e| e.to_string()))
+}
 
-    let Some((payload_id, p_start)) = find_child_span_by_name(&tree, "payload", slice.len()) else {
-        return (slice.clone(), tree, err);
-    };
-
-    if let Ok(ref tag) = report.parsed {
-        match &tag.body_with_filter.body {
-            FLVTagBody::Video {
-                header: VideoTagHeader::Legacy(vh),
-                body,
-            } if vh.get_codec_id() == CodecID::AVC && !body.is_empty() => {
-                if vh.is_sequence_header() {
-                    let avcc_rep = AvcDecoderConfigurationRecord::inspect_bytes(body.clone());
-                    tree.mount_subtree(payload_id, p_start as u32, avcc_rep.tree);
-                } else if vh.is_avc_nalu() {
-                    let avcc_stream = AvccNaluStream::inspect_bytes_with(body.clone(), 4);
-                    tree.mount_subtree(payload_id, p_start as u32, avcc_stream.tree);
-                }
-            }
-            FLVTagBody::Audio {
-                header: AudioTagHeader::Legacy(ah),
-                body,
-            } if ah.is_aac() && ah.is_aac_sequence_header() && !body.is_empty() => {
-                let asc_rep = AudioSpecificConfig::inspect_bytes(body.clone());
-                tree.mount_subtree(payload_id, p_start as u32, asc_rep.tree);
-            }
-            _ => {}
-        }
+fn inspect_av1_config(body: Bytes) -> (SyntaxTree, Option<String>) {
+    let report = Av1CodecConfigurationRecord::inspect_bytes(body);
+    let obus = report.parsed.as_ref().ok().map(|r| r.config_obus.clone());
+    let (mut tree, mut error) = trace(report);
+    if let Some(bytes) = obus.filter(|b| !b.is_empty())
+        && let Some(node) = tree.find_by_path("config_obus")
+    {
+        let (child, err) = trace(framing::ObuStream::inspect_bytes(bytes));
+        tree.mount_subtree(node.id, node.span.start.byte, child);
+        error = error.or(err);
     }
+    (tree, error)
+}
 
-    (slice.clone(), tree, err)
+fn inspect_flv_payload(
+    body: FLVTagBody,
+    config: FlvConfig,
+) -> Option<(SyntaxTree, Option<String>)> {
+    Some(match body {
+        FLVTagBody::Video { header, body } => {
+            let (codec, kind, _, sequence, _) = classify_video_header(&header);
+            if kind == FrameKind::Signaling {
+                return None;
+            }
+            match (codec, sequence) {
+                (CodecKind::H264, true) => {
+                    trace(AvcDecoderConfigurationRecord::inspect_bytes(body))
+                }
+                (CodecKind::H264, false) => trace(AvccNaluStream::inspect_bytes_with(
+                    body,
+                    config.avcc_len_size,
+                )),
+                (CodecKind::Hevc, true) => {
+                    trace(HevcDecoderConfigurationRecord::inspect_bytes(body))
+                }
+                (CodecKind::Hevc, false) => trace(HvccNaluStream::inspect_bytes_with(
+                    body,
+                    config.hvcc_len_size,
+                )),
+                (CodecKind::Av1, true) => inspect_av1_config(body),
+                (CodecKind::Av1, false) => trace(framing::ObuStream::inspect_bytes(body)),
+                (CodecKind::Vp8, false) => trace(Vp8Frame::inspect_bytes(body)),
+                (CodecKind::Vp9, false) => framing::inspect_vp9(body),
+                _ => return None,
+            }
+        }
+        FLVTagBody::Audio {
+            header: AudioTagHeader::Legacy(ah),
+            body,
+        } if ah.is_aac() && ah.is_aac_sequence_header() => {
+            trace(AudioSpecificConfig::inspect_bytes(body))
+        }
+        FLVTagBody::Audio {
+            header: AudioTagHeader::Enhanced(ex),
+            body,
+        } if ex.track_type.is_none() && ex.tracks.len() == 1 => {
+            match (ex.tracks.values().next()?.codec, ex.packet_type) {
+                (AudioFourCC::AAC, AudioPacketType::SequenceStart) => {
+                    trace(AudioSpecificConfig::inspect_bytes(body))
+                }
+                (AudioFourCC::OPUS, AudioPacketType::SequenceStart) => {
+                    trace(OpusHead::inspect_bytes(body))
+                }
+                (AudioFourCC::OPUS, AudioPacketType::CodedFrames) if !config.opus_multistream => {
+                    trace(OpusPacket::inspect_bytes(body))
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn from_report<T, E: std::fmt::Display>(

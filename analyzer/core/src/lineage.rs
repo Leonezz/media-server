@@ -469,6 +469,11 @@ impl AnalysisSession {
             return LineageStack::default();
         };
         let (target, badge, label) = match self.format {
+            InputFormat::Ivf => (
+                InspectTarget::IvfHeader,
+                "IVF".to_owned(),
+                "IVF Header".to_owned(),
+            ),
             InputFormat::Flv => (
                 InspectTarget::FlvHeader,
                 "HDR".to_owned(),
@@ -548,11 +553,11 @@ impl AnalysisSession {
                         siblings,
                     });
                 } else {
-                    slots.push(default_frame_slot(frame));
+                    slots.push(default_frame_slot(self, frame));
                 }
             }
             _ => {
-                slots.push(default_frame_slot(frame));
+                slots.push(default_frame_slot(self, frame));
             }
         }
 
@@ -614,7 +619,20 @@ impl AnalysisSession {
                     && !matches!(s.kind, SubUnitKind::RtpPacket { .. })
             })
             .collect();
-        if !inner_subs.is_empty() {
+        // An ADTS frame and its sole indexed unit describe the same bytes.
+        // Keep both navigation IDs on one layer.
+        if let [sub] = inner_subs.as_slice()
+            && let Some(slot) = slots.last_mut()
+            && slot.role == LayerRole::Frame
+            && let [node] = slot.siblings.as_mut_slice()
+            && node.target == sub.inspect_target
+            && node.byte_range == sub.byte_range
+            && node.target != InspectTarget::RawBytes
+        {
+            node.sub_unit_id = Some(sub.id);
+            node.badge = sub_unit_badge(&sub.kind).to_owned();
+            node.label.clone_from(&sub.label);
+        } else if !inner_subs.is_empty() {
             let role = match frame.kind {
                 FrameKind::Config => LayerRole::CodecConfig,
                 FrameKind::Signaling | FrameKind::Script => LayerRole::Signaling,
@@ -645,7 +663,16 @@ impl AnalysisSession {
             });
         }
 
-        let active_slot = slots.len().saturating_sub(1);
+        // Framed elementary streams already contain the nested codec tree.
+        // Start at the complete frame unless the caller selected a sub-unit.
+        let active_slot = if matches!(
+            self.format,
+            InputFormat::AnnexBH264 | InputFormat::AnnexBHevc | InputFormat::Ivf
+        ) {
+            0
+        } else {
+            slots.len().saturating_sub(1)
+        };
         LineageStack { slots, active_slot }
     }
 }
@@ -673,7 +700,17 @@ fn make_packet_node(pkt: &crate::model::PacketRecord, outer: Range<usize>) -> Li
     }
 }
 
-fn default_frame_slot(frame: &crate::model::MediaFrame) -> LineageSlot {
+fn default_frame_slot(session: &AnalysisSession, frame: &crate::model::MediaFrame) -> LineageSlot {
+    let packet = match frame.packet_ids.as_slice() {
+        [id] => session.packet(*id).filter(|p| {
+            p.byte_range == frame.byte_range
+                && matches!(
+                    p.inspect_target,
+                    InspectTarget::AnnexB | InspectTarget::IvfFrame | InspectTarget::AacAdtsFrame
+                )
+        }),
+        _ => None,
+    };
     LineageSlot {
         role: LayerRole::Frame,
         active_idx: 0,
@@ -686,10 +723,10 @@ fn default_frame_slot(frame: &crate::model::MediaFrame) -> LineageSlot {
                 outer_range: frame.byte_range.clone(),
                 layer_range: frame.byte_range.clone(),
             },
-            target: InspectTarget::RawBytes,
+            target: packet.map_or(InspectTarget::RawBytes, |p| p.inspect_target),
             payload_kind: PayloadKind::Binary,
             frame_id: Some(frame.id),
-            packet_id: None,
+            packet_id: packet.map(|p| p.id),
             sub_unit_id: None,
         }],
     }
