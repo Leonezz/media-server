@@ -29,6 +29,8 @@ pub enum PictureDetails {
         frame_num: u16,
     },
     Hevc {
+        pps_id: u8,
+        decode_start: Option<FrameId>,
         temporal_id: u8,
         skipped_rasl: bool,
         rps: Vec<HevcReference>,
@@ -363,6 +365,8 @@ impl Tracker {
                 Ok(PictureReferences {
                     poc: picture.poc,
                     details: PictureDetails::Hevc {
+                        pps_id: picture.pps_id,
+                        decode_start: picture.decode_start.map(FrameId),
                         temporal_id: picture.temporal_id,
                         skipped_rasl: picture.skipped_rasl,
                         rps,
@@ -383,6 +387,22 @@ impl AnalysisSession {
     /// None for non-pictures or if the current prediction chain is unavailable.
     pub fn picture_references(&self, id: FrameId) -> Option<&PictureReferences> {
         self.index.references.picture(id)
+    }
+
+    /// Resolve the active PPS and its dependencies at the first slice. A
+    /// later hvcC or in-band parameter set with the same ID cannot leak back.
+    pub fn hevc_decoder_parameters(
+        &self,
+        id: FrameId,
+    ) -> Option<codec_hevc::slice::DecoderParameterSets<'_>> {
+        let picture = self.picture_references(id)?;
+        let PictureDetails::Hevc { pps_id, .. } = picture.details else {
+            return None;
+        };
+        let first = self.sub_unit(picture.slices.first()?.sub_unit_id)?;
+        self.video_parameters(Some(id), first.byte_range.start)
+            .hevc()
+            .decoder_parameters(pps_id)
     }
 
     /// Pictures whose active lists include this candidate, once per picture

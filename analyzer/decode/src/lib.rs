@@ -5,10 +5,12 @@ pub mod demo;
 mod diagnostic;
 pub mod errors;
 pub mod frame;
+mod hevc;
 pub mod openh264_backend;
 mod opus;
 mod spectrum;
 pub mod traits;
+mod video;
 
 pub use aac::AacDecoder;
 pub use context::{AudioContext, AudioSpan, analyze_audio_context};
@@ -18,10 +20,10 @@ pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,
 };
-pub use openh264_backend::HybridVideoDecoder;
 pub use opus::OpusDecoder;
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
+pub use video::HybridVideoDecoder;
 
 /// Codec state belongs to one session. Each backend validates its own input
 /// framing and restores its prediction state after non-sequential selections.

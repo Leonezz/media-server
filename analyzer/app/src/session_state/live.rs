@@ -157,6 +157,11 @@ impl SessionState {
         let frame_changed = selection.selected_frame.is_some_and(|id| {
             previous.frame(id) != current.frame(id)
                 || previous.nearest_keyframe_before(id) != current.nearest_keyframe_before(id)
+                // Loss in the preceding GOP can turn a pinned HEVC RASL
+                // into a skipped picture even when the CRA is unchanged.
+                || (current.append_base_revision() != Some(previous.revision)
+                    && (previous.picture_references(id) != current.picture_references(id)
+                        || previous.reference_error(id) != current.reference_error(id)))
                 || current.frame(id).is_some_and(|frame| {
                     previous.track(frame.track_id) != current.track(frame.track_id)
                 })
@@ -609,6 +614,36 @@ mod tests {
         assert!(tab.timeline_model.frame_items[0].is_corrupted);
         assert_eq!(tab.filter.append_base_revision(), None);
         assert_equivalent(&tab);
+    }
+
+    #[test]
+    fn loss_before_a_cra_invalidates_a_pinned_leading_picture() {
+        let stream = include_bytes!("../../../decode/tests/open_gop.h265");
+        let source = ByteSource::from_bytes("live.h265", stream.as_slice().into());
+        let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
+        let mut builder =
+            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
+        let first = builder.snapshot_appended(source.clone(), &mut draft);
+        let rasl = FrameId(12);
+        assert!(!first.picture_references(rasl).unwrap().skipped_rasl());
+        let mut tab = SessionState::new(SessionId(1), "live".into(), None, true, first).0;
+        tab.set_live_follow(false);
+        tab.select_anchor(EntityAnchor::Frame(rasl), true);
+        let generation = tab.decode_gen;
+
+        draft.frames[4].is_corrupted = true;
+        builder.reset_diagnostics();
+        let next = builder.snapshot_appended(source, &mut draft);
+        assert_eq!(tab.session.frame(rasl), next.frame(rasl));
+        assert_eq!(
+            tab.session.nearest_keyframe_before(rasl),
+            next.nearest_keyframe_before(rasl)
+        );
+        assert!(next.picture_references(rasl).unwrap().skipped_rasl());
+        let replay = tab.live_snapshot_base().prepare(Arc::new(next));
+        tab.apply_live_snapshot(replay, false, false);
+        assert_eq!(tab.selection.selected_frame, Some(rasl));
+        assert_ne!(tab.decode_gen, generation);
     }
 
     #[test]

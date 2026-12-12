@@ -43,6 +43,10 @@ pub struct Reference {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
+    pub pps_id: u8,
+    /// IRAP from which this picture can be reconstructed. A continuous
+    /// RASL needs the preceding GOP. A skipped RASL has no decode start.
+    pub decode_start: Option<u32>,
     pub poc: i64,
     pub temporal_id: u8,
     /// Reference status within this temporal sub-layer. A higher temporal
@@ -83,6 +87,8 @@ struct Sequence {
     sps: Arc<SliceSps>,
     prev_tid0: i64,
     irap: HevcNaluType,
+    irap_id: u32,
+    previous_irap: Option<u32>,
     irap_poc: i64,
     no_rasl_output: bool,
     trailing: bool,
@@ -166,6 +172,8 @@ impl PictureTracker {
                 sps: sps.clone(),
                 prev_tid0: poc,
                 irap: ty,
+                irap_id: id,
+                previous_irap: self.sequence.as_ref().filter(|_| !reset).map(|s| s.irap_id),
                 irap_poc: poc,
                 no_rasl_output: reset,
                 trailing: false,
@@ -246,6 +254,12 @@ impl PictureTracker {
             self.dpb = next;
         }
         Ok(Picture {
+            pps_id: first.pps_id,
+            decode_start: if ty.is_rasl() {
+                seq.previous_irap
+            } else {
+                Some(seq.irap_id)
+            },
             poc,
             temporal_id: tid,
             is_reference: !ty.is_slnr(),

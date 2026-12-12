@@ -114,11 +114,22 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    frame ID and `DecodeGen`. Inspection can proceed while the picture is pending.
 3. `EngineStore` adds the channel to the [`DecodeKey`](runtime/src/decode.rs).
    `DecodeQueue` coalesces pending requests per tab and allows two running jobs in total.
-   The worker can cancel a superseded seek during GOP replay. The
-   [OpenH264 backend](decode/src/openh264_backend.rs) returns `Ready`,
-   `CorruptedBestEffort` or `Undecodable`. Picture decoding currently covers H.264.
-4. The adapter checks the tab, target frame, generation and channel before installing
-   a picture. Reusing decoded planes also requires the same source. The adapter keeps
+   The worker can cancel a superseded seek during GOP replay.
+   [HybridVideoDecoder](decode/src/video.rs) routes H.264 to
+   [OpenH264](decode/src/openh264_backend.rs) and HEVC to
+   [rust_h265](decode/src/hevc.rs). Both return `Ready`, `CorruptedBestEffort`
+   or `Undecodable`.
+4. For HEVC, [codec-hevc](../codec/hevc/src/picture.rs) determines the replay
+   start and active PPS. The [session index](core/src/index/references.rs)
+   resolves the original VPS, SPS and PPS at the first slice. The backend feeds
+   all slices in decoding order and drains once per picture, checking POC and
+   cropped dimensions. A RASL needs the preceding GOP. Without it the picture
+   remains inspectable but has no preview. The canvas, probes, histograms and
+   thumbnails share 8-bit 4:2:0 planes. Higher-depth 4:2:0 inputs (10 or 12 bits)
+   use the most significant eight bits and show the conversion in the canvas.
+5. The adapter checks the tab, target frame, generation and channel before installing
+   a picture. Reusing decoded planes requires the same source and either the
+   same revision or a verified append. The adapter keeps
    the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
    request. A slow decode cannot replace a newer selection.
 
@@ -190,6 +201,6 @@ the standard session builder leaves this collection empty.
 | Change | Start here | Check |
 | --- | --- | --- |
 | New container or transport | Add [detection](core/src/detect.rs) and an [ingester](core/src/ingest/mod.rs) for files. For live inputs adapt the client in [capture](live/src/capture.rs) and join events in the [accumulator](live/src/accumulator.rs). | Check packet links in both directions, source spans and explicit [sample export support](core/src/export.rs). |
-| New codec syntax or picture decoder | Wire `WireInspect` or `TextInspect` into [inspection](core/src/inspect.rs) for syntax. For pixels implement [`VideoDecoder`](decode/src/traits.rs) and connect the backend to the [decode job](runtime/src/decode.rs). | Test syntax spans independently of picture availability. Exercise cancellation and unsupported inputs. |
+| New codec syntax or picture decoder | Wire `WireInspect` or `TextInspect` into [inspection](core/src/inspect.rs) for syntax. For pixels add a backend to [HybridVideoDecoder](decode/src/video.rs) and update [thumbnail eligibility](runtime/src/thumbnails.rs). | Test syntax spans independently of picture availability. Exercise cancellation and unsupported inputs. |
 | New query or diagnostic | Use `syntax.<path>` for an existing syntax value. For a stored field add a descriptor and evaluator to [the schema](core/src/schema.rs). Add stream-wide rules to [the doctor](core/src/doctor.rs). | Compare matches and issue links after each append with a fresh analysis. |
 | New interaction or view | Define a [command](app/src/command.rs) and reducer behavior for shared state. [`SemanticAction`](app/src/projection/mod.rs) pairs a label with a `ViewTarget`, such as applying a filter or highlighting bytes. For a new stage kind update [the projection](app/src/projection/stage.rs), `stage_for` and [default registration](gpui/src/presenters/registry.rs). | Exercise the reducer without GPUI, then check panel behavior across tab switches, filter changes and late updates. |

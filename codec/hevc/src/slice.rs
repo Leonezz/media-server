@@ -37,19 +37,61 @@ pub struct HevcParameterSets {
 
 // Sharing individual sets keeps an in-band update from duplicating the RPS
 // tables of every other SPS in the same snapshot.
-type SetTable<T, const N: usize> = Option<Arc<[Option<Arc<T>>; N]>>;
+type SetTable<T, const N: usize> = Option<Arc<[Option<StoredSet<T>>; N]>>;
 
-fn update<T: Eq, const N: usize>(table: &mut SetTable<T, N>, id: u8, value: T) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredSet<T> {
+    parsed: Arc<T>,
+    // Keep the EBSP, including decoding tools not retained by the header parser.
+    nalu: HevcNalUnit,
+}
+
+fn update<T: Clone, const N: usize>(
+    table: &mut SetTable<T, N>,
+    id: u8,
+    value: T,
+    nalu: &HevcNalUnit,
+) -> bool {
     let table = table.get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
     let i = usize::from(id);
-    if table[i].as_deref() == Some(&value) {
+    if table[i].as_ref().is_some_and(|old| old.nalu == *nalu) {
         return false;
     }
-    Arc::make_mut(table)[i] = Some(Arc::new(value));
+    Arc::make_mut(table)[i] = Some(StoredSet {
+        parsed: Arc::new(value),
+        nalu: nalu.clone(),
+    });
     true
 }
 
+/// Original base-layer NALs selected by one slice's PPS. Some captures
+/// contain only an SPS and PPS. Do not manufacture a missing VPS.
+pub struct DecoderParameterSets<'a> {
+    pub vps: Option<&'a HevcNalUnit>,
+    pub sps: &'a HevcNalUnit,
+    pub pps: &'a HevcNalUnit,
+    pub sequence: &'a crate::params::HevcSps,
+    pub poc_lsb_bits: u32,
+}
+
 impl HevcParameterSets {
+    pub fn decoder_parameters(&self, pps_id: u8) -> Option<DecoderParameterSets<'_>> {
+        let pps = self.pps.as_ref()?.get(usize::from(pps_id))?.as_ref()?;
+        let sps = self.sps.as_ref()?[usize::from(pps.parsed.pps.sps_id.get())].as_ref()?;
+        let sequence = &sps.parsed.sps;
+        let vps = self
+            .vps
+            .as_ref()
+            .and_then(|table| table[usize::from(sequence.vps_id.get())].as_ref());
+        Some(DecoderParameterSets {
+            vps: vps.map(|v| &v.nalu),
+            sps: &sps.nalu,
+            pps: &pps.nalu,
+            sequence,
+            poc_lsb_bits: sps.parsed.poc_lsb_bits,
+        })
+    }
+
     /// Parse one complete base-layer VCL NAL (including its two-byte header,
     /// without framing). Only the segment header is read, never the CABAC data.
     pub fn parse_slice(&self, nal: &[u8]) -> HevcCodecResult<SliceSegment> {
@@ -87,11 +129,11 @@ impl HevcParameterSets {
     pub(crate) fn sequences(&self) -> impl Iterator<Item = &SliceSps> {
         self.sps
             .iter()
-            .flat_map(|table| table.iter().filter_map(Option::as_deref))
+            .flat_map(|table| table.iter().flatten().map(|set| set.parsed.as_ref()))
     }
 
     /// Observe a complete NAL (including its two-byte header, without framing).
-    /// Returns true only when the parsed parameter set changes this snapshot.
+    /// Returns true only when the encoded parameter set changes this snapshot.
     pub fn observe_bytes(&mut self, raw: Bytes) -> bool {
         HevcNalUnit::decode_from_bytes(raw).is_ok_and(|nalu| self.observe(&nalu))
     }
@@ -101,13 +143,12 @@ impl HevcParameterSets {
             return false;
         }
         match nalu.header.nal_unit_type {
-            HevcNaluType::VpsNut => {
-                HevcVps::from_nalu(nalu).is_ok_and(|v| update(&mut self.vps, v.vps_id.get(), v))
-            }
+            HevcNaluType::VpsNut => HevcVps::from_nalu(nalu)
+                .is_ok_and(|v| update(&mut self.vps, v.vps_id.get(), v, nalu)),
             HevcNaluType::SpsNut => SliceSps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload))
-                .is_ok_and(|s| update(&mut self.sps, s.sps.sps_id.get(), s)),
+                .is_ok_and(|s| update(&mut self.sps, s.sps.sps_id.get(), s, nalu)),
             HevcNaluType::PpsNut => SlicePps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload))
-                .is_ok_and(|p| update(&mut self.pps, p.pps.pps_id.get(), p)),
+                .is_ok_and(|p| update(&mut self.pps, p.pps.pps_id.get(), p, nalu)),
             _ => false,
         }
     }
@@ -263,7 +304,8 @@ fn decode_header<C: BitCursor>(
     let Some(pps) = sets
         .pps
         .as_ref()
-        .and_then(|t| t[usize::from(id.get())].as_deref())
+        .and_then(|t| t[usize::from(id.get())].as_ref())
+        .map(|set| set.parsed.as_ref())
     else {
         b.computed(f.missing_parameter_set, || {
             (SyntaxValue::Text(format!("PPS {}", id.get()).into()), None)
@@ -273,7 +315,8 @@ fn decode_header<C: BitCursor>(
     let sps = sets
         .sps
         .as_ref()
-        .and_then(|t| t[usize::from(pps.pps.sps_id.get())].as_ref());
+        .and_then(|t| t[usize::from(pps.pps.sps_id.get())].as_ref())
+        .map(|set| &set.parsed);
     let missing_sps = || {
         (
             SyntaxValue::Text(format!("SPS {}", pps.pps.sps_id.get()).into()),
@@ -731,7 +774,7 @@ mod tests {
         assert_eq!(idr.sps.max_dec_pic_buffering, 2);
         assert!(Arc::ptr_eq(
             &idr.sps,
-            sets.sps.as_ref().unwrap()[0].as_ref().unwrap()
+            &sets.sps.as_ref().unwrap()[0].as_ref().unwrap().parsed
         ));
         assert_eq!(
             idr.independent.unwrap(),
@@ -806,6 +849,10 @@ mod tests {
         .encode_to_bytes()
         .unwrap();
         assert!(newer.observe_bytes(updated.clone()));
+        let active = newer.decoder_parameters(0).unwrap();
+        assert_eq!(active.pps.encode_to_bytes().unwrap(), updated);
+        assert_ne!(sets.decoder_parameters(0).unwrap().pps, active.pps);
+        assert!(newer.decoder_parameters(u8::MAX).is_none());
         assert!(Arc::ptr_eq(
             sets.sps.as_ref().unwrap(),
             newer.sps.as_ref().unwrap()
@@ -904,15 +951,22 @@ mod tests {
         }
     }
 
+    // Override the parsed test context without constructing a new bitstream.
+    fn override_first<T: Clone, const N: usize>(table: &mut SetTable<T, N>, parsed: T) {
+        Arc::make_mut(table.as_mut().unwrap())[0]
+            .as_mut()
+            .unwrap()
+            .parsed = Arc::new(parsed);
+    }
+
     #[test]
     fn typed_slice_and_inspection_keep_both_list_edits_and_unused_references() {
         let mut sets = HevcParameterSets::from_hvcc(&config());
         let mut sps = sets.sequences().next().unwrap().clone();
         sps.max_dec_pic_buffering = 5;
-        update(&mut sets.sps, 0, sps);
-        update(
+        override_first(&mut sets.sps, sps);
+        override_first(
             &mut sets.pps,
-            0,
             SlicePps {
                 lists_modification_present_flag: true,
                 ..Default::default()
@@ -1223,7 +1277,7 @@ mod tests {
             slice_segment_header_extension_present_flag: true,
             ..Default::default()
         };
-        update(&mut sets.pps, 0, pps);
+        override_first(&mut sets.pps, pps);
         let mut w = MsbBitWriter::new();
         w.write_bits(6, 0b101011).unwrap(); // first IDR, PPS 0, I
         for v in [-4, 2, -1] {

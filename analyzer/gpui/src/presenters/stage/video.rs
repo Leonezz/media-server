@@ -116,8 +116,11 @@ fn render_video_stage(
     let zoom_label = zoom
         .filter(|&z| z != 1.)
         .map_or_else(String::new, |z| format!("{:.0}% · ", z * 100.));
+    let conversion = decoded
+        .filter(|f| f.source_bit_depth > 8)
+        .map_or_else(String::new, |f| format!("{}→8 bit · ", f.source_bit_depth));
     let right_info = format!(
-        "{zoom_label}{dim_str} · {} · {} · GOP #{}",
+        "{conversion}{zoom_label}{dim_str} · {} · {} · GOP #{}",
         meta.kind_badge, meta.codec, meta.gop_index
     );
 
