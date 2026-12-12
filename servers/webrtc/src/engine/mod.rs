@@ -167,6 +167,13 @@ impl WebRtcPeerEngine {
         self.transport.ice().is_turn_server(addr)
     }
 
+    pub(crate) fn selected_transport(&self) -> Option<TransportId> {
+        self.transport
+            .ice()
+            .selected_pair()
+            .map(|pair| pair.transport_id)
+    }
+
     #[inline]
     pub fn pop_transmit(&mut self) -> Option<PeerTransmit> {
         self.transport.pop_transmit()

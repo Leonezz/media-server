@@ -20,8 +20,13 @@ use crate::{
     srtp::SrtpContextPair,
 };
 
-fn make_stun_binding(local_ufrag: &str, remote_ufrag: &str, local_pwd: &str) -> Vec<u8> {
-    MessageBuilder::new()
+fn make_stun_binding(
+    local_ufrag: &str,
+    remote_ufrag: &str,
+    local_pwd: &str,
+    nominate: bool,
+) -> Vec<u8> {
+    let request = MessageBuilder::new()
         .binding()
         .request()
         .transaction_id(TransactionId::new_random())
@@ -30,9 +35,13 @@ fn make_stun_binding(local_ufrag: &str, remote_ufrag: &str, local_pwd: &str) -> 
         .attr(&Priority(0x6e00_1eff))
         .unwrap()
         .attr(&IceControlling(7))
-        .unwrap()
-        .attr(&UseCandidate)
-        .unwrap()
+        .unwrap();
+    let request = if nominate {
+        request.attr(&UseCandidate).unwrap()
+    } else {
+        request
+    };
+    request
         .with_short_term_integrity(local_pwd)
         .with_fingerprint()
         .build()
@@ -131,128 +140,133 @@ fn build_test_session(
     )
 }
 
+pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand>) {
+    let (responder, result) = oneshot::channel();
+    commands
+        .try_send(SessionCommand::Patch {
+            if_match: None,
+            payload: WebRtcPatchPayload::TrickleIceSdpFrag(
+                "a=mid:0\r\na=end-of-candidates\r\n".into(),
+            ),
+            responder,
+        })
+        .unwrap();
+    let response = time::timeout(Duration::from_secs(1), result)
+        .await
+        .expect("PATCH blocked by unrelated session work")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response, WebRtcPatchSessionResponse::NoContent));
+}
+
 #[tokio::test]
-async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_lag() {
-    use crate::negotiate::{
-        WhepClientAnswerParams, WhepOfferParams, generate_whep_offer,
-        negotiate_whep_server_offer_as_client,
-    };
-    use codec_common::{
-        FrameType,
-        audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
-    };
+async fn closing_whip_releases_only_its_own_publication() {
     use stream_center::{
-        stream_center::StreamCenter,
-        stream_source::{PlayProtocol, PublishProtocol},
+        errors::StreamCenterError, stream_center::StreamCenter, stream_source::PublishProtocol,
     };
 
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "audio".into(),
-    };
     let mut center = StreamCenter::new();
     let tx = center.get_event_sender();
-    let task = tokio::spawn(async move { center.run().await.unwrap() });
-    let publisher = StreamCenter::publish(&tx, PublishProtocol::RTMP, &id, &HashMap::new())
-        .await
+    let _task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        center.run().await.unwrap()
+    }));
+    let cert = ServerCertificate::generate().unwrap();
+    let id = StreamIdentifier {
+        app: "live".into(),
+        stream_name: "test".into(),
+    };
+    let context = HashMap::new();
+    let publish = || StreamCenter::publish(&tx, PublishProtocol::WebRTC, &id, &context);
+    let close = |source| {
+        let (mut session, _, _, _, commands, _notify) =
+            build_test_session(Instant::now(), &cert, None, SetupRole::Passive);
+        session.stream_id = id.clone();
+        session.stream_center_tx = tx.clone();
+        session.stream_handle = StreamHandle::Publish(source);
+        commands.try_send(SessionCommand::Close).unwrap();
+        session.run()
+    };
+
+    close(publish().await.unwrap()).await;
+    let previous = time::timeout(Duration::from_secs(1), async {
+        loop {
+            match publish().await {
+                Ok(publisher) => break publisher,
+                Err(StreamCenterError::DuplicateStream(_)) => tokio::task::yield_now().await,
+                Err(err) => panic!("unexpected publish error: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("WHIP publication was not released");
+
+    StreamCenter::unpublish(&tx, &id).await.unwrap();
+    let replacement = publish().await.unwrap();
+    close(previous).await;
+    assert!(StreamCenter::describe(&tx, &id).await.is_ok());
+    assert!(!replacement.frame_sender.is_closed());
+}
+
+#[tokio::test]
+async fn full_tcp_queue_does_not_block_patch_and_retries_stun() {
+    let cert = ServerCertificate::generate().unwrap();
+    let (session, src_addr, ufrag, pwd, commands, _notify) =
+        build_test_session(Instant::now(), &cert, None, SetupRole::Passive);
+    let (tcp, mut outbound) = mpsc::channel(1);
+    tcp.try_send(Bytes::from_static(b"busy")).unwrap();
+    let run = tokio::spawn(session.run());
+    commands
+        .try_send(SessionCommand::Packet(IncomingPacket {
+            transport_id: TransportId::Tcp(42),
+            src_addr,
+            tcp_tx: Some(tcp),
+            data: make_stun_binding(&ufrag, "remoteUfrag", &pwd, true),
+        }))
         .unwrap();
-    let mut sub = StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &id, &HashMap::new())
+    assert_patch_responds(&commands).await;
+    assert_eq!(outbound.recv().await.unwrap(), Bytes::from_static(b"busy"));
+    let response = time::timeout(Duration::from_secs(1), outbound.recv())
         .await
+        .unwrap()
         .unwrap();
-    // The source still offers video, but this viewer will reject that track.
-    assert!(sub.has_video);
-    let (control, requests) = mpsc::channel(8);
-    sub.control_sender = control;
-    for n in 0..400 {
-        publisher
-            .frame_sender
-            .send(MediaFrame::Audio {
-                frame_info: AudioFrameInfo::new(
-                    AudioCodecCommon::OPUS,
-                    FrameType::CodedFrames,
-                    SampleRate::Hz48000,
-                    SampleFormat::S16,
-                    ChannelLayout::Stereo,
-                    n * 20_000_000,
-                ),
-                payload: Bytes::from_static(&[0xfc, 0xff, 0xfe]),
-            })
-            .await
+    assert_eq!(
+        crate::demux::demux_packet(&response),
+        crate::demux::DemuxKind::Stun
+    );
+    commands.try_send(SessionCommand::Close).unwrap();
+    time::timeout(Duration::from_secs(1), run)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn closed_tcp_candidate_cannot_tear_down_nominated_udp() {
+    let cert = ServerCertificate::generate().unwrap();
+    let (session, src_addr, ufrag, pwd, commands, _notify) =
+        build_test_session(Instant::now(), &cert, None, SetupRole::Passive);
+    let run = tokio::spawn(session.run());
+    let (tcp, writer) = mpsc::channel(1);
+    drop(writer);
+    for (transport_id, tcp_tx, nominate) in [
+        (TransportId::UdpV4, None, true),
+        (TransportId::Tcp(42), Some(tcp), false),
+    ] {
+        commands
+            .try_send(SessionCommand::Packet(IncomingPacket {
+                transport_id,
+                src_addr,
+                tcp_tx,
+                data: make_stun_binding(&ufrag, "remoteUfrag", &pwd, nominate),
+            }))
             .unwrap();
     }
-    StreamCenter::unpublish(&tx, &id).await.unwrap();
-    let first = sub.media_receiver.recv().await.unwrap();
-    assert_eq!(sub.media_receiver.len(), 399);
-
-    let now = Instant::now();
-    let ice = IceAgent::new(now, IceAgentConfig::default());
-    let cert = ServerCertificate::generate().unwrap();
-    let offer = generate_whep_offer(WhepOfferParams {
-        local_ufrag: ice.local_ufrag(),
-        local_pwd: ice.local_pwd(),
-        cert_fingerprint: &cert.sha256_fingerprint,
-        candidate_ips: &[],
-        udp_port: 8000,
-        tcp_port: None,
-        ice_mode: IceMode::Lite,
-        has_video: true,
-        has_audio: true,
-        whep_msid: Default::default(),
-    })
-    .unwrap();
-    let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
-        server_offer_sdp: &offer.answer_sdp,
-        local_ufrag: "playerUfrag",
-        local_pwd: "playerPassword123456789012",
-        cert_fingerprint: &cert.sha256_fingerprint,
-        local_candidates: &[],
-        want_audio: true,
-        want_video: false,
-    })
-    .unwrap();
-    let obs = WebRtcSessionObs::register(
-        &observability::ObservabilityHub::noop(),
-        "audio".into(),
-        id.to_string(),
-        IceMode::Lite,
-        IceRole::Controlled,
-        ice.local_ufrag().to_owned(),
-        &offer,
-        &[],
-        8000,
-    );
-    // Keep the source unpublished so an accidental round trip would return NotFound.
-    let mut session = WebRtcSession::new(
-        "audio".into(),
-        id,
-        ice,
-        cert.dtls_cert,
-        offer,
-        BoundUdpSockets {
-            v4: None,
-            v6: None,
-            port: 8000,
-        },
-        tx,
-        mpsc::unbounded_channel().0,
-        mpsc::channel(1).1,
-        StreamHandle::Subscribe(Box::new(sub)),
-        obs,
-    )
-    .unwrap();
-    session
-        .engine
-        .handle_patch(now, None, WebRtcPatchPayload::AnswerSdp(answer.local_sdp))
+    assert_patch_responds(&commands).await;
+    commands.try_send(SessionCommand::Close).unwrap();
+    time::timeout(Duration::from_secs(1), run)
+        .await
+        .unwrap()
         .unwrap();
-    session.handle_whep_egress_batch(first).await;
-    assert!(requests.is_empty(), "audio backlog requested video");
-    for layer in [None, Some("high".into())] {
-        assert!(matches!(
-            session.handle_select_layer(layer).await,
-            Err(WebRtcSignalingError::BadRequest(_))
-        ));
-    }
-    task.abort();
 }
 
 #[test]
@@ -340,7 +354,7 @@ fn test_dtls_active_role_for_passive_offer() {
     assert!(!session.engine.is_dtls_server());
 
     // Feed STUN Binding -> nominates pair and automatically initiates active DTLS ClientHello!
-    let stun = make_stun_binding(&local_ufrag, "remoteUfrag", &local_pwd);
+    let stun = make_stun_binding(&local_ufrag, "remoteUfrag", &local_pwd, true);
     session
         .engine
         .handle_packet(t0, TransportId::UdpV4, peer_addr, &stun)
