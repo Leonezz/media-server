@@ -1,9 +1,6 @@
 //! Opus loopback fixtures. Complete each DTLS handshake before measuring
 //! delivery so signaling failures cannot look like missing audio.
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use client_utils::{
     sink::{ClientControl, FuturesMpscMediaSink},
@@ -13,65 +10,35 @@ use futures::{
     StreamExt,
     stream::{self, BoxStream},
 };
-use http_server::{config::HttpServerConfig, server::HttpServer};
-use observability::ObservabilityHub;
-use server_utils::service_bus::ServiceBus;
-use stream_center::{gop::MediaFrame, stream_center::StreamCenter};
+use stream_center::gop::MediaFrame;
 use tokio::{
-    net::TcpListener,
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time,
 };
-use tokio_util::sync::CancellationToken;
 use webrtc_client::{
     client::{IceTransportPolicy, WebRtcClient, WebRtcClientConfig, WhepSignalingMode},
     errors::WebRtcClientResult,
 };
-use webrtc_server::{config::WebRtcServerConfig, server::WebRtcServer};
 
-use super::make_test_opus_frame;
+use super::services;
 
-async fn start_services() -> u16 {
-    let (hub, _layer) = ObservabilityHub::with_defaults();
-    let mut center = StreamCenter::with_observability(hub.clone());
-    let sc_tx = center.get_event_sender();
-    tokio::spawn(async move { center.run().await.unwrap() });
-    let bus = ServiceBus::new();
-    let server = WebRtcServer::new(
-        WebRtcServerConfig {
-            enable: true,
-            address: "127.0.0.1".into(),
-            port: 0,
-            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            enable_tcp: true,
-            ice_timeout_ms: 10_000,
-            ..Default::default()
-        },
-        sc_tx.clone(),
-        bus.clone(),
-    )
-    .unwrap()
-    .with_observability(hub.clone())
-    .prepare()
-    .await
-    .unwrap();
-    tokio::spawn(server.run_until(CancellationToken::new()));
-
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let http = HttpServer::new(
-        HttpServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
-            workers: 2,
-        },
-        sc_tx,
-        bus,
-    )
-    .with_observability(hub);
-    tokio::spawn(async move { http.serve_with_listener(listener).await.unwrap() });
-    port
+fn make_test_opus_frame(ts_ms: u64, payload: &[u8]) -> stream_center::gop::MediaFrame {
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+    };
+    stream_center::gop::MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::CodedFrames,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            ts_ms * 1_000_000,
+        ),
+        payload: tokio_util::bytes::Bytes::copy_from_slice(payload),
+    }
 }
 
 struct HandshakeTap {
@@ -162,28 +129,44 @@ impl Loopback {
         whep_mode: WhepSignalingMode,
         output: Output,
     ) -> Self {
-        let http_port = start_services().await;
+        Self::connect(
+            services::start().await,
+            stream,
+            WebRtcClientConfig {
+                transport_policy,
+                ..Default::default()
+            },
+            WebRtcClientConfig {
+                whep_mode,
+                ..Default::default()
+            },
+            output,
+        )
+        .await
+    }
+
+    pub(super) async fn connect(
+        http_port: u16,
+        stream: &str,
+        publisher_config: WebRtcClientConfig,
+        player_config: WebRtcClientConfig,
+        output: Output,
+    ) -> Self {
         let url = |role| format!("http://127.0.0.1:{http_port}/webrtc/v1/{role}/live/{stream}");
         let whip = url("whip");
         let (input, frames) = mpsc::channel(64);
         input.send(make_test_opus_frame(0, b"SEED")).await.unwrap();
         let publisher = Peer::connect("WHIP", |tap, rx| async move {
-            WebRtcClient::new(WebRtcClientConfig {
-                transport_policy,
-                ..Default::default()
-            })
-            .with_tap(tap)
-            .push(&whip, frames, Some(rx))
-            .await
+            WebRtcClient::new(publisher_config)
+                .with_tap(tap)
+                .push(&whip, frames, Some(rx))
+                .await
         })
         .await;
 
         // WHIP is registered now. A WHEP 404 is a real failure.
         let whep = url("whep");
-        let client = WebRtcClient::new(WebRtcClientConfig {
-            whep_mode,
-            ..Default::default()
-        });
+        let client = WebRtcClient::new(player_config);
         let (player, output) = match output {
             Output::FuturesSink => {
                 let (mut sink, frames) = FuturesMpscMediaSink::channel(64);
