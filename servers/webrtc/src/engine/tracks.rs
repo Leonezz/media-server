@@ -1,0 +1,161 @@
+//! Local RTP/RTCP SSRC registration and per-layer packet reordering.
+use std::time::{Duration, Instant};
+
+use rtp_formats::{
+    codec::{
+        av1::RtpAv1Sequencer,
+        h264::{
+            packet::sequencer::RtpH264Sequencer, paramters::packetization_mode::PacketizationMode,
+        },
+        hevc::RtpHevcSequencer,
+        opus::OPUS_RTP_CLOCK_RATE,
+        vp8::RtpVp8Sequencer,
+        vp9::RtpVp9Sequencer,
+    },
+    packet::{
+        RtpTrivialPacket,
+        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer},
+    },
+    payload_types::RtpVideoCodec,
+};
+use rtp_session::{loss_detector::SequencerGapWatchdog, mux::RtpMuxedEngine};
+
+use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
+
+/// A server-created WHEP offer only proposes SSRCs. Wait for the answer so a
+/// rejected track can never acquire RTCP statistics or retransmission history.
+pub(super) fn register_local_tracks(mux: &mut RtpMuxedEngine, negotiated: &NegotiatedSession) {
+    if negotiated.role == SessionRole::WhepPlay && negotiated.remote_ufrag.is_empty() {
+        return;
+    }
+    if let Some(v) = &negotiated.video {
+        mux.add_track(v.ssrc, 90_000, 2_000_000, Some("yams-video".into()), 512);
+        mux.set_track_codec(v.ssrc, v.payload_type, v.codec.as_sdp_name());
+        if negotiated.role == SessionRole::WhepPlay
+            && let Some(rtx) = v.rtx
+        {
+            mux.configure_outbound_rtx(
+                v.ssrc,
+                rtx.ssrc,
+                rtx.payload_type,
+                90_000,
+                Some("yams-video".into()),
+            );
+        }
+    }
+    if let Some(a) = &negotiated.audio {
+        mux.add_track(
+            a.ssrc,
+            OPUS_RTP_CLOCK_RATE,
+            128_000,
+            Some("yams-audio".into()),
+            256,
+        );
+        mux.set_track_codec(a.ssrc, a.payload_type, a.codec.as_sdp_name());
+    }
+}
+
+fn create_webrtc_video_sequencer(
+    codec: RtpVideoCodec,
+) -> Box<dyn RtpBufferedSequencer + Send + Sync> {
+    match codec {
+        RtpVideoCodec::H264 => Box::new(RtpH264Sequencer::new(
+            PacketizationMode::NonInterleaved,
+            Default::default(),
+            None,
+            None,
+        )),
+        RtpVideoCodec::H265 => Box::new(RtpHevcSequencer::new_passthru()),
+        RtpVideoCodec::Av1 => Box::new(RtpAv1Sequencer::new_passthru()),
+        RtpVideoCodec::Vp8 => Box::new(RtpVp8Sequencer::new_passthru()),
+        RtpVideoCodec::Vp9 => Box::new(RtpVp9Sequencer::new_passthru()),
+    }
+}
+
+pub(super) struct InboundVideoLayer {
+    pub(super) layer_id: Option<String>,
+    pub(super) rid: String,
+    pub(super) paused: bool,
+    pub(super) local_rx_ssrc: u32,
+    pub(super) primary_ssrc: Option<u32>,
+    pub(super) rtx_ssrc: Option<u32>,
+    pkt_sequencer: RtpTrivialSequencer,
+    gap_watchdog: SequencerGapWatchdog,
+    pub(super) video_sequencer: Box<dyn RtpBufferedSequencer + Send + Sync>,
+    pub(super) ts_anchor: Option<(u32, u64)>,
+    pub(super) last_config_sig: Option<Vec<u8>>,
+    pub(super) width: Option<u32>,
+    pub(super) height: Option<u32>,
+}
+
+impl InboundVideoLayer {
+    /// The first layer uses the receiver already registered by register_local_tracks.
+    /// Additional layers need independent loss history and RTCP contexts.
+    pub(super) fn register(
+        mux: &mut RtpMuxedEngine,
+        track: &NegotiatedTrack<RtpVideoCodec>,
+        index: usize,
+        rid: Option<String>,
+        primary_ssrc: Option<u32>,
+        rtx_ssrc: Option<u32>,
+    ) -> Self {
+        let layer_id = rid;
+        let rid = layer_id.clone().unwrap_or_else(|| "main".into());
+        let local_rx_ssrc = track.ssrc.wrapping_add((index as u32) * 2);
+        let codec = track.codec;
+        if index > 0 {
+            mux.add_track(
+                local_rx_ssrc,
+                90_000,
+                2_000_000,
+                Some(format!("yams-video-{rid}")),
+                256,
+            );
+            mux.set_track_codec(local_rx_ssrc, track.payload_type, codec.as_sdp_name());
+        }
+        if let Some(rtx) = track.rtx {
+            mux.configure_inbound_rtx(local_rx_ssrc, rtx.payload_type, rtx_ssrc);
+        }
+        let layer = track.simulcast_layers.get(index);
+        let paused = layer.is_some_and(|l| l.paused);
+        let width = layer.and_then(|l| l.max_width);
+        let height = layer.and_then(|l| l.max_height);
+        Self {
+            layer_id,
+            rid,
+            paused,
+            local_rx_ssrc,
+            primary_ssrc,
+            rtx_ssrc,
+            pkt_sequencer: RtpTrivialSequencer::new_realtime(128),
+            gap_watchdog: SequencerGapWatchdog::new(Duration::from_millis(200)),
+            video_sequencer: create_webrtc_video_sequencer(codec),
+            ts_anchor: None,
+            last_config_sig: None,
+            width,
+            height,
+        }
+    }
+
+    pub(super) fn next_timeout(&self) -> Option<Instant> {
+        self.gap_watchdog.next_timeout()
+    }
+
+    pub(super) fn poll_gap(&mut self, now: Instant) -> Vec<RtpTrivialPacket> {
+        self.gap_watchdog
+            .observe_and_poll(now, &mut self.pkt_sequencer)
+    }
+
+    pub(super) fn enqueue(&mut self, now: Instant, pkt: RtpTrivialPacket) -> Vec<RtpTrivialPacket> {
+        let _ = self.pkt_sequencer.enqueue(pkt);
+        let mut out = self.pkt_sequencer.try_dump();
+        out.extend(self.poll_gap(now));
+        out
+    }
+
+    pub(super) fn abandon(&mut self, now: Instant, abandoned: &[u16]) -> Vec<RtpTrivialPacket> {
+        let mut out = self.pkt_sequencer.mark_abandoned(abandoned);
+        out.extend(self.poll_gap(now));
+        out
+    }
+}

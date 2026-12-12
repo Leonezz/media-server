@@ -1,0 +1,526 @@
+use std::net::{IpAddr, Ipv4Addr};
+
+use client_utils::tap::MemoryTap;
+use codec_common::{
+    FrameType,
+    audio::{
+        AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+        SampleFormat, SampleRate,
+    },
+    video::{VideoCodecCommon, VideoConfig},
+};
+use codec_vp8::frame::Vp8FrameHeader;
+use moq_adapter::egress::{MoqEgressEngine, MoqStandardTrackKind, PackagedMoqObject};
+use moq_formats::{
+    codec_id::WebCodecsCodec,
+    msf::{MsfTrack, MsfTrackRole},
+    primitives::{ALPN_H3, ALPN_MOQT},
+};
+use moq_proto::tls::{MoqCertVerification, build_quic_client_config};
+use moq_server::{cert::build_quic_server_config, config::MoqServerConfig};
+
+use super::*;
+
+fn make_synthetic_vp8_keyframe() -> Bytes {
+    // RFC 6386 3-byte uncompressed tag (keyframe=0, version=0, show_frame=1, part0_len=4)
+    // + start code 0x9d 0x01 0x2a + width=64 (0x0040) + height=64 (0x0040) + dummy partition
+    let raw = vec![
+        0x90, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x00, 0x40, 0x00, 0x00, 0x11, 0x22, 0x33,
+    ];
+    assert!(Vp8FrameHeader::inspect(&raw).unwrap().is_keyframe());
+    Bytes::from(raw)
+}
+
+#[test]
+fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
+    for alpn in [ALPN_MOQT, ALPN_H3] {
+        let srv_cfg_raw = MoqServerConfig::default();
+        let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).unwrap();
+        let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
+
+        let quic_client_cfg = build_quic_client_config(
+            &[alpn.to_vec()],
+            MoqCertVerification::PinnedSha256Hex(pinned_hashes),
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+
+        let mut srv_ep = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(quic_server_cfg)),
+            true,
+            None,
+        );
+        let mut srv_conn_slot: Option<(ConnectionHandle, QuicMoqConnectionDriver)> = None;
+
+        let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51000);
+        let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
+        let ns = TrackNamespace::from_yams_stream("live", "sans_io");
+        let now = Instant::now();
+
+        let tap = MemoryTap::new();
+        let mut cli = MoqClientEngine::connect(
+            now,
+            quic_client_cfg,
+            MoqClientEngineParams {
+                local_addr: cli_addr,
+                remote_addr: srv_addr,
+                server_name: "localhost".to_owned(),
+                authority: "localhost:4443".to_owned(),
+                path_and_query: "/moq/live/sans_io".to_owned(),
+                namespace: ns.clone(),
+                mode: MoqSessionMode::PullSubscribe {
+                    want_video: true,
+                    want_audio: true,
+                    filter: SubscriptionFilter::LatestObject,
+                    group_order: GroupOrder::Ascending,
+                },
+                auth: None,
+                moqt_cfg: MoqtEngineConfig::default(),
+            },
+            tap.clone(),
+        )
+        .unwrap();
+
+        let mut srv_egress = MoqEgressEngine::new(2);
+        let _ = srv_egress
+            .push_frame(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(Default::default())),
+                layer_id: None,
+            })
+            .unwrap();
+        let _ = srv_egress
+            .push_frame(&MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: AudioFormat {
+                    sample_rate: SampleRate::Hz48000,
+                    sample_format: SampleFormat::S16,
+                    channels: ChannelLayout::Stereo,
+                },
+                config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+            })
+            .unwrap();
+        let _ = srv_egress
+            .push_frame(&MediaFrame::Video {
+                frame_info: codec_common::video::VideoFrameInfo::new(
+                    codec_common::video::VideoCodecCommon::VP8,
+                    FrameType::KeyFrame,
+                    codec_common::MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: codec_common::video::VideoFrameUnit::Vp8 {
+                    frame: make_synthetic_vp8_keyframe(),
+                },
+            })
+            .unwrap();
+        let _ = srv_egress
+            .push_frame(&MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    20_000_000,
+                ),
+                payload: Bytes::from_static(b"opus-sans-io"),
+            })
+            .unwrap();
+
+        let mut tx_buf = Vec::with_capacity(65536);
+        let mut srv_resp_buf = Vec::with_capacity(4096);
+        let mut received_frames = Vec::new();
+
+        for _ in 0..40 {
+            let mut progressed = false;
+
+            while let Some((_, size)) = cli.poll_transmit(now, &mut tx_buf) {
+                progressed = true;
+                let pkt = BytesMut::from(&tx_buf[..size]);
+                srv_resp_buf.clear();
+                match srv_ep.handle(
+                    now,
+                    cli_addr,
+                    Some(srv_addr.ip()),
+                    None,
+                    pkt,
+                    &mut srv_resp_buf,
+                ) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        let (ch, conn) = srv_ep
+                            .accept(incoming, now, &mut srv_resp_buf, None)
+                            .unwrap();
+                        srv_conn_slot = Some((
+                            ch,
+                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                        ));
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                        if let Some((_, drv)) = &mut srv_conn_slot {
+                            drv.handle_connection_event(cev);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some((srv_ch, srv_drv)) = &mut srv_conn_slot {
+                let poll = srv_drv.drive(now);
+                for ep_ev in poll.endpoint_events {
+                    if let Some(rev) = srv_ep.handle_event(*srv_ch, ep_ev) {
+                        srv_drv.handle_connection_event(rev);
+                    }
+                }
+                for ev in poll.moqt_events {
+                    if let MoqtSessionEvent::SubscribeRequested { request, .. } = ev
+                        && let Some(kind) =
+                            MoqStandardTrackKind::from_track_name(&request.track.name)
+                        && let Some(moqt) = srv_drv.moqt_mut()
+                    {
+                        let alias = moqt.accept_subscribe(
+                            request.request_id,
+                            &request.track,
+                            kind.default_publisher_priority(),
+                        );
+                        for obj in srv_egress.latest_cached_group(kind) {
+                            moqt.send_subgroup_object(alias, &obj, GroupOrder::Ascending);
+                        }
+                    }
+                }
+                let _ = srv_drv.drive(now);
+
+                while let Some(tx) = srv_drv.poll_transmit(now, 1, &mut tx_buf) {
+                    progressed = true;
+                    cli.handle_datagram(now, srv_addr, BytesMut::from(&tx_buf[..tx.size]));
+                }
+            }
+
+            for ev in cli.poll_events() {
+                if let MoqClientEngineEvent::Frame(f) = ev {
+                    received_frames.push(f);
+                }
+            }
+
+            if !progressed {
+                break;
+            }
+        }
+
+        assert!(
+            received_frames
+                .iter()
+                .any(|f| matches!(f.frame, MediaFrame::Video { .. })),
+            "missing VP8 video frame over ALPN {:?}",
+            std::str::from_utf8(alpn)
+        );
+        assert!(
+            received_frames
+                .iter()
+                .any(|f| matches!(f.frame, MediaFrame::Audio { .. })),
+            "missing Opus audio frame over ALPN {:?}",
+            std::str::from_utf8(alpn)
+        );
+
+        let tap_events = tap.snapshot();
+        assert!(tap_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Handshake(TapHandshakeEvent::QuicEstablished { .. })
+        )));
+        assert!(tap_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                msg_kind: "SETUP",
+                ..
+            })
+        )));
+        assert!(
+            tap_events.iter().any(|(_, e)| matches!(
+                e,
+                TapEvent::Signaling(TapSignalingEvent::MsfCatalog { .. })
+            ))
+        );
+        assert!(tap_events.iter().any(|(_, e)| matches!(
+            e,
+            TapEvent::TransportUnit {
+                kind: TapTransportKind::MoqObject { .. },
+                ..
+            }
+        )));
+        assert!(
+            tap_events
+                .iter()
+                .any(|(_, e)| matches!(e, TapEvent::Qos(TapQosEvent::FrameLineage { .. })))
+        );
+    }
+}
+
+#[test]
+fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
+    use codec_h264::{
+        avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use moq_formats::msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument, MsfPackaging};
+    use wire_codec::{WireDecode as _, WireEncode as _};
+
+    // Baseline 320x192 H.264 SPS & PPS
+    let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+        0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+    ]))
+    .unwrap();
+    let pps =
+        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+    let parsed_sps = Sps::try_from(&sps).unwrap();
+    let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+    let avcc_bytes = avcc.encode_to_bytes().unwrap();
+
+    let catalog = MsfCatalog {
+        version: MSF_CATALOG_VERSION,
+        generated_at: None,
+        is_complete: Some(true),
+        tracks: vec![
+            MsfTrack {
+                namespace: None,
+                name: "video_low".to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: None,
+                codec: Some(WebCodecsCodec::Avc1 {
+                    profile_idc: 0x42,
+                    constraint_flags: 0xC0,
+                    level_idc: 0x1E,
+                }),
+                width: Some(320),
+                height: Some(192),
+                framerate: Some(30.0),
+                bitrate: Some(400_000),
+                timescale: Some(1_000_000),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            }
+            .with_init_data_bytes(&avcc_bytes),
+            MsfTrack {
+                namespace: None,
+                name: "video_high".to_owned(),
+                packaging: MsfPackaging::Loc,
+                role: Some(MsfTrackRole::Video),
+                is_live: true,
+                stream_mapping: None,
+                codec: Some("vp09.00.31.08".parse().unwrap()),
+                width: Some(1280),
+                height: Some(720),
+                framerate: Some(60.0),
+                bitrate: Some(2_500_000),
+                timescale: Some(1_000_000),
+                samplerate: None,
+                channel_config: None,
+                init_data: None,
+                render_group: Some(1),
+                alt_group: None,
+                depends: Vec::new(),
+            },
+        ],
+    };
+    let cat_json = Bytes::from(MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap());
+
+    let srv_cfg_raw = MoqServerConfig::default();
+    let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).unwrap();
+    let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
+    let quic_client_cfg = build_quic_client_config(
+        &[ALPN_MOQT.to_vec()],
+        MoqCertVerification::PinnedSha256Hex(pinned_hashes),
+        Duration::from_secs(10),
+        None,
+    )
+    .unwrap();
+
+    let mut srv_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(quic_server_cfg)),
+        true,
+        None,
+    );
+    let mut srv_conn_slot: Option<(ConnectionHandle, QuicMoqConnectionDriver)> = None;
+
+    let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51010);
+    let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
+    let ns = TrackNamespace::from_yams_stream("live", "multirate");
+    let now = Instant::now();
+
+    let mut cli = MoqClientEngine::connect(
+        now,
+        quic_client_cfg,
+        MoqClientEngineParams {
+            local_addr: cli_addr,
+            remote_addr: srv_addr,
+            server_name: "localhost".to_owned(),
+            authority: "localhost:4443".to_owned(),
+            path_and_query: "/moq/live/multirate".to_owned(),
+            namespace: ns,
+            mode: MoqSessionMode::PullSubscribe {
+                want_video: true,
+                want_audio: false,
+                filter: SubscriptionFilter::LatestObject,
+                group_order: GroupOrder::Ascending,
+            },
+            auth: None,
+            moqt_cfg: MoqtEngineConfig::default(),
+        },
+        NoopTap,
+    )
+    .unwrap();
+
+    // AVCC length-prefixed IDR NALU WITHOUT inline LocProperty::VideoConfig
+    let idr_nal = [0x65u8, 0x88, 0x84, 0x00, 0x10];
+    let mut avcc_idr = Vec::with_capacity(4 + idr_nal.len());
+    avcc_idr.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
+    avcc_idr.extend_from_slice(&idr_nal);
+
+    let cat_obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Catalog,
+        group_id: GroupId(0),
+        object_id: ObjectId(0),
+        publisher_priority: PublisherPriority(0),
+        properties: Vec::new(),
+        payload: cat_json,
+        is_keyframe: true,
+    };
+    let low_idr_obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(0),
+        object_id: ObjectId(0),
+        publisher_priority: PublisherPriority(96),
+        properties: vec![
+            LocProperty::Timestamp(0),
+            LocProperty::VideoFrameMarking(moq_formats::loc::VideoFrameMarking::keyframe()),
+        ],
+        payload: Bytes::from(avcc_idr),
+        is_keyframe: true,
+    };
+
+    let mut tx_buf = Vec::with_capacity(65536);
+    let mut srv_resp_buf = Vec::with_capacity(4096);
+    let mut initial_frames = Vec::new();
+    let mut pump = |cli: &mut MoqClientEngine<NoopTap>,
+                    srv_conn_slot: &mut Option<(ConnectionHandle, QuicMoqConnectionDriver)>,
+                    out_frames: &mut Vec<MediaFrame>| {
+        for _ in 0..25 {
+            let mut progressed = false;
+            while let Some((_, size)) = cli.poll_transmit(now, &mut tx_buf) {
+                progressed = true;
+                let pkt = BytesMut::from(&tx_buf[..size]);
+                srv_resp_buf.clear();
+                match srv_ep.handle(
+                    now,
+                    cli_addr,
+                    Some(srv_addr.ip()),
+                    None,
+                    pkt,
+                    &mut srv_resp_buf,
+                ) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        let (ch, conn) = srv_ep
+                            .accept(incoming, now, &mut srv_resp_buf, None)
+                            .unwrap();
+                        *srv_conn_slot = Some((
+                            ch,
+                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                        ));
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_, cev)) => {
+                        if let Some((_, drv)) = srv_conn_slot {
+                            drv.handle_connection_event(cev);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((srv_ch, srv_drv)) = srv_conn_slot {
+                let poll = srv_drv.drive(now);
+                for ep_ev in poll.endpoint_events {
+                    if let Some(rev) = srv_ep.handle_event(*srv_ch, ep_ev) {
+                        srv_drv.handle_connection_event(rev);
+                    }
+                }
+                for ev in poll.moqt_events {
+                    if let MoqtSessionEvent::SubscribeRequested { request, .. } = ev
+                        && let Some(moqt) = srv_drv.moqt_mut()
+                    {
+                        let alias = moqt.accept_subscribe(
+                            request.request_id,
+                            &request.track,
+                            PublisherPriority(0),
+                        );
+                        if request.track.name == FullTrackName::CATALOG_TRACK_NAME {
+                            moqt.send_subgroup_object(alias, &cat_obj, GroupOrder::Ascending);
+                        } else if request.track.name == "video_low" {
+                            moqt.send_subgroup_object(alias, &low_idr_obj, GroupOrder::Ascending);
+                        }
+                    }
+                }
+                let _ = srv_drv.drive(now);
+                while let Some(tx) = srv_drv.poll_transmit(now, 1, &mut tx_buf) {
+                    progressed = true;
+                    cli.handle_datagram(now, srv_addr, BytesMut::from(&tx_buf[..tx.size]));
+                }
+            }
+            for ev in cli.poll_events() {
+                if let MoqClientEngineEvent::Frame(sf) = ev {
+                    out_frames.push(sf.frame);
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    };
+
+    pump(&mut cli, &mut srv_conn_slot, &mut initial_frames);
+
+    // Must emit ONLY `video_low`'s H264 config (NEVER `video_high`'s VP9 config!)
+    let vcfgs: Vec<&VideoConfig> = initial_frames
+        .iter()
+        .filter_map(|f| match f {
+            MediaFrame::VideoConfig { config, .. } => Some(config.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        vcfgs.len(),
+        1,
+        "expected exactly 1 VideoConfig for selected rendition"
+    );
+    assert!(matches!(vcfgs[0], VideoConfig::H264(_)));
+    assert!(!initial_frames.iter().any(|f| matches!(
+        f,
+        MediaFrame::VideoConfig { config, .. } if matches!(config.as_ref(), VideoConfig::Vp9(_))
+    )));
+    assert!(initial_frames.iter().any(|f| matches!(
+        f,
+        MediaFrame::Video { frame_info, .. } if frame_info.codec_id == VideoCodecCommon::AVC
+    )));
+
+    // Switching to `video_high` must cancel `video_low`, subscribe `video_high`, and immediately emit VP9 config!
+    let mut switch_frames = Vec::new();
+    cli.select_video_track(now, "video_high");
+    for ev in cli.poll_events() {
+        if let MoqClientEngineEvent::Frame(sf) = ev {
+            switch_frames.push(sf.frame);
+        }
+    }
+    assert!(switch_frames.iter().any(|f| matches!(
+        f,
+        MediaFrame::VideoConfig { config, .. }
+            if matches!(config.as_ref(), VideoConfig::Vp9(c) if c.width == Some(1280) && c.height == Some(720))
+    )));
+}

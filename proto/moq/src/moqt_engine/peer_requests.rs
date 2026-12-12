@@ -1,0 +1,365 @@
+use quinn_proto::StreamId;
+use tokio_util::bytes::{Bytes, BytesMut};
+
+use moq_adapter::egress::PackagedMoqObject;
+use moq_formats::{
+    primitives::{
+        FullTrackName, Location, PublisherPriority, RequestId, SubgroupId, SubscriberPriority,
+        TrackAlias,
+    },
+    transport::{
+        data_streams::{FetchHeader, FetchObjectRecord, ObjectStatus},
+        error_codes::{RequestErrorCode, SessionErrorCode},
+        messages::{
+            ControlStreamMessage, RequestErrorMessage, RequestOkMessage, RequestStreamMessage,
+            SubscribeOkMessage,
+        },
+        params::{GroupOrder, MessageParameter, SubscriptionFilter},
+    },
+};
+use wire_codec::{ByteWriter, WireEncode};
+
+use super::{
+    MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction, OutboundUniContext,
+    decode_request_messages,
+};
+use crate::underlay_engine::MoqEndpointRole;
+
+impl MoqtSessionEngine {
+    /// Accept a peer `PUBLISH_NAMESPACE` request with `REQUEST_OK`.
+    pub fn accept_publish_namespace(&mut self, request_id: RequestId) {
+        let Some(&stream_id) = self.peer_req_id_to_stream.get(&request_id) else {
+            return;
+        };
+        let msg = RequestStreamMessage::RequestOk(RequestOkMessage {
+            request_id,
+            parameters: Vec::new(),
+        });
+        if let Ok(bytes) = msg.encode_to_bytes() {
+            self.record_tx_trace(stream_id, "REQUEST_OK", &bytes);
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin: false,
+            });
+        }
+    }
+
+    /// Accept a peer `PUBLISH` request and register its inbound `TrackAlias`.
+    pub fn accept_publish(
+        &mut self,
+        request_id: RequestId,
+        track: FullTrackName,
+        alias: TrackAlias,
+    ) {
+        let Some(&stream_id) = self.peer_req_id_to_stream.get(&request_id) else {
+            return;
+        };
+        if self.inbound_alias_to_track.contains_key(&alias) {
+            self.fail_session(
+                SessionErrorCode::DuplicateTrackAlias,
+                format!("duplicate inbound track_alias {}", alias.0),
+            );
+            return;
+        }
+        self.inbound_alias_to_track.insert(alias, track);
+        self.replay_pending_uni_streams_for_alias(alias);
+        let msg =
+            RequestStreamMessage::PublishOk(moq_formats::transport::messages::PublishOkMessage {
+                request_id,
+                forward: true,
+                subscriber_priority: SubscriberPriority(32),
+                group_order: GroupOrder::Ascending,
+                filter: SubscriptionFilter::LatestObject,
+                parameters: Vec::new(),
+            });
+        if let Ok(bytes) = msg.encode_to_bytes() {
+            self.record_tx_trace(stream_id, "PUBLISH_OK", &bytes);
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin: false,
+            });
+        }
+    }
+
+    /// Accept a peer `SUBSCRIBE` request, allocating or reusing a canonical [`TrackAlias`].
+    pub fn accept_subscribe(
+        &mut self,
+        request_id: RequestId,
+        track: &FullTrackName,
+        default_priority: PublisherPriority,
+    ) -> TrackAlias {
+        let alias = *self
+            .egress_track_aliases
+            .entry(track.clone())
+            .or_insert_with(|| {
+                let a = TrackAlias(self.next_egress_alias);
+                self.next_egress_alias += 1;
+                a
+            });
+
+        if let Some(&stream_id) = self.peer_req_id_to_stream.get(&request_id) {
+            let ok = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+                request_id,
+                track_alias: alias,
+                parameters: vec![MessageParameter::PublisherPriority(default_priority)],
+            });
+            if let Ok(bytes) = ok.encode_to_bytes() {
+                self.record_tx_trace(stream_id, "SUBSCRIBE_OK", &bytes);
+                self.pending_actions.push(MoqtTransportAction::WriteStream {
+                    stream_id,
+                    bytes,
+                    fin: false,
+                });
+            }
+        }
+        alias
+    }
+
+    /// Reject any peer-initiated bidirectional request with `REQUEST_ERROR` and close the request stream.
+    pub fn reject_request(
+        &mut self,
+        request_id: RequestId,
+        error_code: RequestErrorCode,
+        reason: impl Into<String>,
+    ) {
+        let Some(stream_id) = self.peer_req_id_to_stream.remove(&request_id) else {
+            return;
+        };
+        let err = RequestStreamMessage::RequestError(RequestErrorMessage {
+            request_id,
+            error_code,
+            retry_interval_ms: None,
+            reason_phrase: reason.into(),
+        });
+        if let Ok(bytes) = err.encode_to_bytes() {
+            self.record_tx_trace(stream_id, "REQUEST_ERROR", &bytes);
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin: true,
+            });
+        }
+    }
+
+    /// Serve a peer `FETCH` request with a slice of cached objects over a dedicated `FETCH_HEADER` stream.
+    pub fn fulfill_fetch(
+        &mut self,
+        request_id: RequestId,
+        group_order: GroupOrder,
+        end_location: Location,
+        objects: &[PackagedMoqObject],
+    ) {
+        let Some(req_stream) = self.peer_req_id_to_stream.remove(&request_id) else {
+            return;
+        };
+        let ok = RequestStreamMessage::FetchOk(moq_formats::transport::messages::FetchOkMessage {
+            request_id,
+            group_order,
+            end_of_track: false,
+            end_location,
+            parameters: Vec::new(),
+        });
+        if let Ok(bytes) = ok.encode_to_bytes() {
+            self.record_tx_trace(req_stream, "FETCH_OK", &bytes);
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id: req_stream,
+                bytes,
+                fin: true,
+            });
+        }
+
+        let mut data_buf = BytesMut::with_capacity(256);
+        {
+            let mut writer = ByteWriter::new(&mut data_buf);
+            let _ = FetchHeader { request_id }.encode(&mut writer);
+            for obj in objects {
+                let rec = FetchObjectRecord {
+                    group_id: obj.group_id,
+                    subgroup_id: SubgroupId(0),
+                    object_id: obj.object_id,
+                    publisher_priority: obj.publisher_priority,
+                    properties: obj.properties.clone(),
+                    status: ObjectStatus::Normal,
+                    payload: obj.payload.clone(),
+                };
+                let _ = rec.encode(&mut writer);
+            }
+        }
+
+        self.pending_actions
+            .push(MoqtTransportAction::OpenUniDataStream {
+                context: OutboundUniContext::Fetch {
+                    request_id,
+                    priority: 500_000,
+                },
+                initial_bytes: data_buf.freeze(),
+                fin: true,
+            });
+    }
+
+    pub(super) fn process_peer_initiated_req_stream(
+        &mut self,
+        stream_id: StreamId,
+        data: &[u8],
+        fin: bool,
+    ) {
+        let entry = self
+            .peer_req_streams
+            .entry(stream_id)
+            .or_insert_with(|| (None, BytesMut::new()));
+        let messages = decode_request_messages(
+            &mut entry.1,
+            data,
+            fin,
+            stream_id,
+            self.record_wire_traces.then_some(&mut self.wire_traces),
+        );
+        let messages = match messages {
+            Ok(messages) => messages,
+            Err((code, reason)) => return self.fail_session(code, reason),
+        };
+
+        for msg in messages {
+            let req_id = msg.request_id();
+            let bound_id = self.peer_req_streams.get(&stream_id).and_then(|e| e.0);
+
+            if bound_id.is_none() {
+                if !msg.is_request_initiator() {
+                    self.fail_session(
+                        SessionErrorCode::ProtocolViolation,
+                        "non-initiator message at start of peer request stream",
+                    );
+                    return;
+                }
+                let valid_parity = match self.role {
+                    MoqEndpointRole::Server => req_id.is_client_initiated(),
+                    MoqEndpointRole::Client => req_id.is_server_initiated(),
+                };
+                if !valid_parity {
+                    self.fail_session(
+                        SessionErrorCode::InvalidRequestId,
+                        format!("peer sent invalid-parity RequestId {}", req_id.0),
+                    );
+                    return;
+                }
+                if req_id.0 >= self.max_peer_request_id {
+                    self.fail_session(
+                        SessionErrorCode::TooManyRequests,
+                        format!(
+                            "RequestId {} >= max_peer_request_id {}",
+                            req_id.0, self.max_peer_request_id
+                        ),
+                    );
+                    return;
+                }
+                if !self.seen_peer_request_ids.insert(req_id) {
+                    self.fail_session(
+                        SessionErrorCode::InvalidRequestId,
+                        format!("duplicate peer RequestId {}", req_id.0),
+                    );
+                    return;
+                }
+
+                self.requests_rx += 1;
+                if let Some(slot) = self.peer_req_streams.get_mut(&stream_id) {
+                    slot.0 = Some(req_id);
+                }
+                self.peer_req_id_to_stream.insert(req_id, stream_id);
+
+                // Replenish MAX_REQUEST_ID credit proactively
+                if self.requests_rx.is_multiple_of(32) {
+                    self.max_peer_request_id = self.max_peer_request_id.saturating_add(64);
+                    if let Ok(bytes) =
+                        ControlStreamMessage::MaxRequestId(RequestId(self.max_peer_request_id))
+                            .encode_to_bytes()
+                        && let Some(ctrl) = self.control_stream
+                    {
+                        self.record_tx_trace(ctrl, "MAX_REQUEST_ID", &bytes);
+                        self.pending_actions.push(MoqtTransportAction::WriteStream {
+                            stream_id: ctrl,
+                            bytes,
+                            fin: false,
+                        });
+                    }
+                }
+
+                match msg {
+                    RequestStreamMessage::PublishNamespace(request) => {
+                        self.pending_events
+                            .push(MoqtSessionEvent::PublishNamespaceRequested {
+                                stream_id,
+                                request,
+                            });
+                    }
+                    RequestStreamMessage::Publish(request) => {
+                        self.pending_events
+                            .push(MoqtSessionEvent::PublishRequested { stream_id, request });
+                    }
+                    RequestStreamMessage::Subscribe(request) => {
+                        if request
+                            .parameters
+                            .iter()
+                            .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)))
+                        {
+                            self.pending_events.push(
+                                MoqtSessionEvent::SubscriberRequestedNewGroup {
+                                    request_id: req_id,
+                                },
+                            );
+                        }
+                        self.pending_events
+                            .push(MoqtSessionEvent::SubscribeRequested { stream_id, request });
+                    }
+                    RequestStreamMessage::Fetch(request) => {
+                        self.pending_events
+                            .push(MoqtSessionEvent::FetchRequested { stream_id, request });
+                    }
+                    RequestStreamMessage::SubscribeNamespace(_)
+                    | RequestStreamMessage::TrackStatus(_) => {
+                        self.accept_publish_namespace(req_id);
+                    }
+                    _ => {}
+                }
+            } else {
+                if bound_id != Some(req_id) {
+                    self.fail_session(
+                        SessionErrorCode::InvalidRequestId,
+                        "mismatched RequestId on follow-up message",
+                    );
+                    return;
+                }
+                // A rejection or FETCH_OK already closed our half of the stream.
+                if self.peer_req_id_to_stream.contains_key(&req_id)
+                    && let RequestStreamMessage::RequestUpdate(upd) = msg
+                {
+                    if upd
+                        .parameters
+                        .iter()
+                        .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)))
+                    {
+                        self.pending_events
+                            .push(MoqtSessionEvent::SubscriberRequestedNewGroup {
+                                request_id: req_id,
+                            });
+                    }
+                    self.accept_publish_namespace(req_id);
+                }
+            }
+        }
+
+        if fin
+            && let Some((Some(req_id), _)) = self.peer_req_streams.remove(&stream_id)
+            && self.peer_req_id_to_stream.remove(&req_id).is_some()
+        {
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes: Bytes::new(),
+                fin: true,
+            });
+            self.pending_events
+                .push(MoqtSessionEvent::RequestCancelled { request_id: req_id });
+        }
+    }
+}

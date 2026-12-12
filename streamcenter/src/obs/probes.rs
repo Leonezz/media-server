@@ -113,7 +113,7 @@ pub struct StreamSourceObs {
     audio_config_updates: u64,
     last_keyframe_at: Option<Instant>,
     stall_threshold_ms: u64,
-    prev_non_kf_drops: u64,
+    non_keyframe_drops: u64,
     prev_sync_adj_total: u64,
     kf_requests_forwarded: u64,
     kf_requests_throttled: u64,
@@ -176,7 +176,7 @@ impl StreamSourceObs {
             audio_config_updates: 0,
             last_keyframe_at: None,
             stall_threshold_ms: 200,
-            prev_non_kf_drops: 0,
+            non_keyframe_drops: 0,
             prev_sync_adj_total: 0,
             kf_requests_forwarded: 0,
             kf_requests_throttled: 0,
@@ -349,6 +349,25 @@ impl StreamSourceObs {
         }
     }
 
+    /// Count frames rejected by the live timeline across all RIDs. Cache eviction
+    /// alone does not interrupt decoding and must not count as packet loss.
+    pub(crate) fn on_non_keyframe_dropped(&mut self) {
+        self.non_keyframe_drops += 1;
+        observability::counter!(
+            "yams.streamcenter.frames_dropped_total",
+            "reason" => "not_keyframe"
+        )
+        .increment(1);
+        observability::obs_event!(
+            warn,
+            node = %self.stream_key,
+            stream = %self.stream_key,
+            domain = "streamcenter",
+            kind = "stream.non_keyframe_dropped",
+            dropped_total = self.non_keyframe_drops,
+        );
+    }
+
     pub fn on_gop_cache_updated(
         &mut self,
         gop_cache: &GopQueue,
@@ -365,25 +384,6 @@ impl StreamSourceObs {
         if cur_mix_len > self.mix_queue_peak {
             self.mix_queue_peak = cur_mix_len;
         }
-        let cur_non_kf_drops = gop_cache.get_non_keyframe_drops_cnt();
-        if cur_non_kf_drops > self.prev_non_kf_drops {
-            let delta = cur_non_kf_drops - self.prev_non_kf_drops;
-            self.prev_non_kf_drops = cur_non_kf_drops;
-            observability::counter!(
-                "yams.streamcenter.frames_dropped_total",
-                "reason" => "not_keyframe"
-            )
-            .increment(delta);
-            observability::obs_event!(
-                warn,
-                node = %self.stream_key,
-                stream = %self.stream_key,
-                domain = "streamcenter",
-                kind = "stream.non_keyframe_dropped",
-                dropped_total = cur_non_kf_drops,
-            );
-        }
-
         let last_kf = self.last_keyframe_at;
         let kf_fwd = self.kf_requests_forwarded;
         let kf_thr = self.kf_requests_throttled;
@@ -409,7 +409,7 @@ impl StreamSourceObs {
                     subscriber_queue_max_backlog: sub_max_backlog,
                     av_sync_adjustments_video: adj_v,
                     av_sync_adjustments_audio: adj_a,
-                    non_keyframe_drops: gop_cache.get_non_keyframe_drops_cnt(),
+                    non_keyframe_drops: self.non_keyframe_drops,
                     keyframe_requests_forwarded: kf_fwd,
                     keyframe_requests_throttled: kf_thr,
                 }

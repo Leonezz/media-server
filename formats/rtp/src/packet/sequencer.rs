@@ -1,94 +1,109 @@
 use super::RtpTrivialPacket;
-use crate::{
-    codec::{
-        av1::RtpAv1BufferItem, h264::packet::sequencer::RtpH264BufferItem, hevc::RtpHevcBufferItem,
-        mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem, opus::RtpOpusBufferItem,
-        vp8::RtpVp8BufferItem, vp9::RtpVp9BufferItem,
-    },
-    errors::RtpError,
-};
+use crate::errors::RtpError;
 use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
 };
-use utils::traits::buffer::GenericSequencer;
 
-#[derive(Debug)]
-pub enum RtpBufferVideoItem {
-    H264(RtpH264BufferItem),
-    Hevc(RtpHevcBufferItem),
-    Av1(RtpAv1BufferItem),
-    Vp8(RtpVp8BufferItem),
-    Vp9(RtpVp9BufferItem),
-}
+#[cfg(feature = "codecs")]
+pub use media::*;
+#[cfg(feature = "codecs")]
+mod media {
+    use crate::packet::RtpTrivialPacket;
+    use crate::{
+        codec::{
+            av1::RtpAv1BufferItem, h264::packet::sequencer::RtpH264BufferItem,
+            hevc::RtpHevcBufferItem, mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem,
+            opus::RtpOpusBufferItem, vp8::RtpVp8BufferItem, vp9::RtpVp9BufferItem,
+        },
+        errors::RtpError,
+    };
+    #[derive(Debug)]
+    pub enum RtpBufferVideoItem {
+        H264(RtpH264BufferItem),
+        Hevc(RtpHevcBufferItem),
+        Av1(RtpAv1BufferItem),
+        Vp8(RtpVp8BufferItem),
+        Vp9(RtpVp9BufferItem),
+    }
 
-#[derive(Debug)]
-pub enum RtpBufferAudioItem {
-    AAC(RtpMpeg4GenericBufferItem),
-    Opus(RtpOpusBufferItem),
-}
+    #[derive(Debug)]
+    pub enum RtpBufferAudioItem {
+        AAC(RtpMpeg4GenericBufferItem),
+        Opus(RtpOpusBufferItem),
+    }
 
-#[derive(Debug)]
-pub enum RtpBufferItem {
-    Video(RtpBufferVideoItem),
-    Audio(RtpBufferAudioItem),
-}
+    #[derive(Debug)]
+    pub enum RtpBufferItem {
+        Video(RtpBufferVideoItem),
+        Audio(RtpBufferAudioItem),
+    }
 
-impl RtpBufferItem {
-    pub fn get_presentation_timestamp_ms(&self) -> u32 {
-        match self {
-            Self::Audio(audio) => match audio {
-                RtpBufferAudioItem::AAC(aac) => aac.access_unit.presentation_timestamp_ms,
-                RtpBufferAudioItem::Opus(opus) => opus.rtp_header.timestamp,
-            },
-            Self::Video(video) => match video {
-                RtpBufferVideoItem::H264(h264) => h264
-                    .rtp_header
-                    .timestamp
-                    .checked_add(h264.timestamp_offset.unwrap_or(0))
-                    .unwrap(),
-                RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.timestamp,
-                RtpBufferVideoItem::Av1(av1) => av1.rtp_header.timestamp,
-                RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.timestamp,
-                RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.timestamp,
-            },
+    impl RtpBufferItem {
+        pub fn get_presentation_timestamp_ms(&self) -> u32 {
+            match self {
+                Self::Audio(audio) => match audio {
+                    RtpBufferAudioItem::AAC(aac) => aac.access_unit.presentation_timestamp_ms,
+                    RtpBufferAudioItem::Opus(opus) => opus.rtp_header.timestamp,
+                },
+                Self::Video(video) => match video {
+                    RtpBufferVideoItem::H264(h264) => h264
+                        .rtp_header
+                        .timestamp
+                        .wrapping_add(h264.timestamp_offset.unwrap_or(0)),
+                    RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.timestamp,
+                    RtpBufferVideoItem::Av1(av1) => av1.rtp_header.timestamp,
+                    RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.timestamp,
+                    RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.timestamp,
+                },
+            }
+        }
+        pub fn get_sequence_number(&self) -> u16 {
+            match self {
+                Self::Audio(audio) => match audio {
+                    RtpBufferAudioItem::AAC(aac) => aac.rtp_header.sequence_number,
+                    RtpBufferAudioItem::Opus(opus) => opus.rtp_header.sequence_number,
+                },
+                Self::Video(video) => match video {
+                    RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,
+                    RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.sequence_number,
+                    RtpBufferVideoItem::Av1(av1) => av1.rtp_header.sequence_number,
+                    RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.sequence_number,
+                    RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.sequence_number,
+                },
+            }
+        }
+
+        pub fn is_video(&self) -> bool {
+            matches!(self, Self::Video(_))
+        }
+
+        pub fn is_audio(&self) -> bool {
+            matches!(self, Self::Audio(_))
+        }
+
+        pub fn get_packet_type(&self) -> String {
+            match self {
+                Self::Audio(_) => "audio".to_owned(),
+                Self::Video(_) => "video".to_owned(),
+            }
         }
     }
-    pub fn get_sequence_number(&self) -> u16 {
-        match self {
-            Self::Audio(audio) => match audio {
-                RtpBufferAudioItem::AAC(aac) => aac.rtp_header.sequence_number,
-                RtpBufferAudioItem::Opus(opus) => opus.rtp_header.sequence_number,
-            },
-            Self::Video(video) => match video {
-                RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,
-                RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.sequence_number,
-                RtpBufferVideoItem::Av1(av1) => av1.rtp_header.sequence_number,
-                RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.sequence_number,
-                RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.sequence_number,
-            },
-        }
+
+    pub trait RtpBufferedSequencer {
+        fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError>;
+        fn try_dump(&mut self) -> Vec<RtpBufferItem>;
     }
 
-    pub fn is_video(&self) -> bool {
-        matches!(self, Self::Video(_))
+    #[test]
+    fn h264_offsets_wrap_at_the_rtp_timestamp_boundary() {
+        let header = crate::header::RtpHeaderBuilder::new()
+            .timestamp(u32::MAX - 1)
+            .build();
+        let frame = RtpH264BufferItem::new(Vec::new(), header, None, Some(3), None, None);
+        let item = RtpBufferItem::Video(RtpBufferVideoItem::H264(frame));
+        assert_eq!(item.get_presentation_timestamp_ms(), 1);
     }
-
-    pub fn is_audio(&self) -> bool {
-        matches!(self, Self::Audio(_))
-    }
-
-    pub fn get_packet_type(&self) -> String {
-        match self {
-            Self::Audio(_) => "audio".to_owned(),
-            Self::Video(_) => "video".to_owned(),
-        }
-    }
-}
-
-pub trait RtpBufferedSequencer {
-    fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError>;
-    fn try_dump(&mut self) -> Vec<RtpBufferItem>;
 }
 
 #[derive(Debug)]
@@ -274,12 +289,23 @@ impl RtpTrivialSequencer {
     }
 }
 
-impl GenericSequencer for RtpTrivialSequencer {
+#[cfg(feature = "codecs")]
+impl utils::traits::buffer::GenericSequencer for RtpTrivialSequencer {
     type In = RtpTrivialPacket;
     type Out = RtpTrivialPacket;
     type Error = RtpError;
 
     fn enqueue(&mut self, packet: Self::In) -> Result<(), Self::Error> {
+        self.enqueue(packet)
+    }
+
+    fn try_dump(&mut self) -> Vec<Self::Out> {
+        self.try_dump()
+    }
+}
+
+impl RtpTrivialSequencer {
+    pub fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         let seq = packet.header.sequence_number;
         if !self.initialized {
             self.initialized = true;
@@ -322,7 +348,7 @@ impl GenericSequencer for RtpTrivialSequencer {
         Ok(())
     }
 
-    fn try_dump(&mut self) -> Vec<Self::Out> {
+    pub fn try_dump(&mut self) -> Vec<RtpTrivialPacket> {
         let mut result: Vec<RtpTrivialPacket> = self.overflow_ready.drain(..).collect();
         if self.pending.is_empty() {
             return result;

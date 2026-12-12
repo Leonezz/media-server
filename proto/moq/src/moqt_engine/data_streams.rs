@@ -1,0 +1,471 @@
+use quinn_proto::StreamId;
+use tokio_util::bytes::{Bytes, BytesMut};
+
+use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
+use moq_formats::{
+    primitives::{GroupId, ObjectId, SubgroupId, TrackAlias},
+    transport::{
+        data_streams::{
+            FetchObjectRecord, ObjectDatagram, ObjectStatus, SubgroupHeader, SubgroupIdMode,
+            SubgroupObjectRecord, UniStreamHeader,
+        },
+        error_codes::{SessionErrorCode, StreamResetErrorCode},
+        params::GroupOrder,
+    },
+};
+use wire_codec::{ByteWriter, WireDecode, WireEncode, WireEncodeWith};
+
+use super::{
+    ActiveOutboundSubgroup, InboundUniState, MoqtSessionEngine, MoqtSessionEvent,
+    MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext,
+};
+
+impl MoqtSessionEngine {
+    /// Bind a newly allocated QUIC unidirectional stream requested via `OpenUniDataStream`.
+    pub fn register_opened_uni_stream(
+        &mut self,
+        context: &OutboundUniContext,
+        stream_id: StreamId,
+    ) {
+        match context {
+            OutboundUniContext::Subgroup { key, .. } => {
+                if let Some(sub) = self.outbound_subgroups.get_mut(key) {
+                    sub.stream_id = Some(stream_id);
+                    self.uni_stream_to_subgroup.insert(stream_id, *key);
+                    let track_kind = sub.track_kind;
+                    if !sub.pending_buf.is_empty() || sub.pending_fin {
+                        let bytes = sub.pending_buf.split().freeze();
+                        let fin = sub.pending_fin;
+                        self.pending_actions.push(MoqtTransportAction::WriteStream {
+                            stream_id,
+                            bytes,
+                            fin,
+                        });
+                        if fin && track_kind != MoqStandardTrackKind::Video {
+                            self.remove_outbound_subgroup(key);
+                        }
+                    }
+                }
+            }
+            // FETCH sends its complete payload and FIN in OpenUniDataStream.
+            OutboundUniContext::Fetch { .. } => {}
+        }
+    }
+
+    /// Feed incoming application unidirectional stream bytes (`SUBGROUP_HEADER` or `FETCH_HEADER`).
+    pub fn handle_uni_stream_data(&mut self, stream_id: StreamId, data: &[u8], fin: bool) {
+        if self.closed {
+            return;
+        }
+        if !self.setup_completed {
+            self.fail_session(
+                SessionErrorCode::ProtocolViolation,
+                "received unidirectional data stream before SETUP completed",
+            );
+            return;
+        }
+
+        let state = self
+            .inbound_uni
+            .entry(stream_id)
+            .or_insert_with(|| InboundUniState {
+                buf: BytesMut::new(),
+                header: None,
+                next_expected_obj_id: ObjectId(0),
+                resolved_subgroup: None,
+                fin_seen: false,
+            });
+        state.buf.extend_from_slice(data);
+        state.fin_seen |= fin;
+        let effective_fin = state.fin_seen;
+
+        let mut protocol_err = None;
+        let mut emitted = Vec::new();
+        let mut waiting_for_alias = false;
+
+        if state.header.is_none() {
+            match UniStreamHeader::try_decode(&mut state.buf) {
+                Ok(Some(hdr)) => state.header = Some(hdr),
+                Ok(None) => {}
+                Err(e) => protocol_err = Some((e.session_error_code(), e.to_string())),
+            }
+        }
+
+        let decoded_header = state.header;
+        if protocol_err.is_none()
+            && let Some(hdr) = decoded_header
+        {
+            match hdr {
+                UniStreamHeader::Subgroup(sub_hdr) => {
+                    if let Some(track) = self
+                        .inbound_alias_to_track
+                        .get(&sub_hdr.track_alias)
+                        .cloned()
+                    {
+                        loop {
+                            match SubgroupObjectRecord::try_decode(
+                                sub_hdr.has_properties,
+                                &mut state.buf,
+                            ) {
+                                Ok(Some(rec)) => {
+                                    let obj_id = ObjectId(
+                                        state
+                                            .next_expected_obj_id
+                                            .0
+                                            .saturating_add(rec.object_id_delta),
+                                    );
+                                    state.next_expected_obj_id = obj_id.next();
+                                    let subgroup_id =
+                                        *state.resolved_subgroup.get_or_insert_with(|| {
+                                            sub_hdr.resolved_subgroup_id(Some(obj_id))
+                                        });
+                                    emitted.push(MoqtSessionEvent::InboundObject {
+                                        track: track.clone(),
+                                        track_alias: sub_hdr.track_alias,
+                                        group_id: sub_hdr.group_id,
+                                        subgroup_id,
+                                        object_id: obj_id,
+                                        status: rec.status,
+                                        properties: rec.properties,
+                                        payload: rec.payload,
+                                        from_datagram: false,
+                                    });
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    protocol_err = Some((e.session_error_code(), e.to_string()));
+                                    break;
+                                }
+                            }
+                        }
+                    } else if state.buf.len() <= 256 * 1024 {
+                        // Hold out-of-order subgroup data until SUBSCRIBE_OK / PUBLISH registers `track_alias`.
+                        waiting_for_alias = true;
+                    }
+                }
+                UniStreamHeader::Fetch(fetch_hdr)
+                    if !self.inbound_fetches.contains_key(&fetch_hdr.request_id) =>
+                {
+                    // Late fragments of a cancelled FETCH must not reach the application.
+                    state.buf.clear();
+                }
+                UniStreamHeader::Fetch(fetch_hdr) => loop {
+                    match FetchObjectRecord::try_decode(&mut state.buf) {
+                        Ok(Some(rec)) => {
+                            let track = self
+                                .inbound_fetches
+                                .get(&fetch_hdr.request_id)
+                                .cloned()
+                                .flatten();
+                            emitted.push(MoqtSessionEvent::InboundFetchObject {
+                                request_id: fetch_hdr.request_id,
+                                track,
+                                group_id: rec.group_id,
+                                subgroup_id: rec.subgroup_id,
+                                object_id: rec.object_id,
+                                publisher_priority: rec.publisher_priority,
+                                status: rec.status,
+                                properties: rec.properties,
+                                payload: rec.payload,
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            protocol_err = Some((e.session_error_code(), e.to_string()));
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+
+        if effective_fin && !waiting_for_alias {
+            self.inbound_uni.remove(&stream_id);
+            if protocol_err.is_none()
+                && let Some(UniStreamHeader::Fetch(fetch_hdr)) = decoded_header
+                && self.inbound_fetches.remove(&fetch_hdr.request_id).is_some()
+            {
+                emitted.push(MoqtSessionEvent::FetchStreamFinished {
+                    request_id: fetch_hdr.request_id,
+                });
+            }
+        }
+
+        if let Some((code, reason)) = protocol_err {
+            self.fail_session(code, reason);
+            return;
+        }
+        self.pending_events.extend(emitted);
+    }
+
+    pub fn handle_datagram(&mut self, data: Bytes) {
+        if self.closed || !self.setup_completed {
+            return;
+        }
+        match ObjectDatagram::decode_from_bytes(data) {
+            Ok(dgram) => {
+                if let Some(track) = self.inbound_alias_to_track.get(&dgram.track_alias).cloned() {
+                    self.pending_events.push(MoqtSessionEvent::InboundObject {
+                        track,
+                        track_alias: dgram.track_alias,
+                        group_id: dgram.group_id,
+                        subgroup_id: SubgroupId(0),
+                        object_id: dgram.object_id.unwrap_or(ObjectId(0)),
+                        status: dgram.status,
+                        properties: dgram.properties,
+                        payload: dgram.payload,
+                        from_datagram: true,
+                    });
+                }
+            }
+            Err(e) => self.fail_session(e.session_error_code(), e.to_string()),
+        }
+    }
+
+    /// Transmit a single object as an unreliable MOQT `OBJECT_DATAGRAM`.
+    pub fn send_datagram_object(&mut self, track_alias: TrackAlias, obj: &PackagedMoqObject) {
+        if self.closed {
+            return;
+        }
+        let dgram = ObjectDatagram {
+            track_alias,
+            group_id: obj.group_id,
+            object_id: Some(obj.object_id),
+            publisher_priority: Some(obj.publisher_priority),
+            end_of_group: false,
+            properties: obj.properties.clone(),
+            status: ObjectStatus::Normal,
+            payload: obj.payload.clone(),
+        };
+        if let Ok(bytes) = dgram.encode_to_bytes() {
+            self.pending_actions
+                .push(MoqtTransportAction::SendDatagram { bytes });
+        }
+    }
+
+    /// Enqueue a media or catalog object on its `(TrackAlias, GroupId, SubgroupId(0))` subgroup stream,
+    /// automatically resetting stale unfinished video GOPs when `max_pending_video_groups` is exceeded.
+    pub fn send_subgroup_object(
+        &mut self,
+        track_alias: TrackAlias,
+        obj: &PackagedMoqObject,
+        group_order: GroupOrder,
+    ) {
+        if self.closed {
+            return;
+        }
+        let key = OutboundSubgroupKey {
+            track_alias,
+            group_id: obj.group_id,
+            subgroup_id: SubgroupId(0),
+        };
+
+        if !self.outbound_subgroups.contains_key(&key) {
+            // Congestion protection: drop oldest unfinished video group before opening a new one
+            if obj.track == MoqStandardTrackKind::Video {
+                while self.active_video_group_order.len() >= self.cfg.max_pending_video_groups {
+                    if let Some(oldest_key) = self.active_video_group_order.pop_front()
+                        && let Some(stale) = self.outbound_subgroups.remove(&oldest_key)
+                    {
+                        self.groups_reset_dropped += 1;
+                        if let Some(sid) = stale.stream_id {
+                            self.uni_stream_to_subgroup.remove(&sid);
+                            self.pending_actions.push(MoqtTransportAction::ResetStream {
+                                stream_id: sid,
+                                code: StreamResetErrorCode::DeliveryTimeout,
+                            });
+                        } else {
+                            self.pending_actions
+                                .push(MoqtTransportAction::CancelPendingSubgroup {
+                                    key: oldest_key,
+                                });
+                        }
+                    }
+                }
+                self.active_video_group_order.push_back(key);
+            }
+
+            let prio = compute_quic_stream_priority(obj.track, obj.group_id, group_order);
+            let hdr = SubgroupHeader {
+                track_alias,
+                group_id: obj.group_id,
+                subgroup_id_mode: SubgroupIdMode::Zero,
+                publisher_priority: Some(obj.publisher_priority),
+                has_properties: true,
+                end_of_group_on_fin: true,
+            };
+
+            let mut init_buf = BytesMut::with_capacity(32 + obj.payload.len());
+            {
+                let mut writer = ByteWriter::new(&mut init_buf);
+                let _ = hdr.encode(&mut writer);
+                let rec = SubgroupObjectRecord {
+                    object_id_delta: obj.object_id.0,
+                    properties: obj.properties.clone(),
+                    status: ObjectStatus::Normal,
+                    payload: obj.payload.clone(),
+                };
+                let _ = rec.encode_with(&mut writer, true);
+            }
+
+            // Catalog groups contain a single independent snapshot -> close stream immediately with FIN
+            let fin_immediately = obj.track == MoqStandardTrackKind::Catalog;
+            if !fin_immediately {
+                self.outbound_subgroups.insert(
+                    key,
+                    ActiveOutboundSubgroup {
+                        track_kind: obj.track,
+                        stream_id: None,
+                        pending_buf: BytesMut::new(),
+                        pending_fin: false,
+                        finished: false,
+                        next_expected_obj_id: obj.object_id.next(),
+                    },
+                );
+            }
+
+            self.pending_actions
+                .push(MoqtTransportAction::OpenUniDataStream {
+                    context: OutboundUniContext::Subgroup {
+                        key,
+                        track_kind: obj.track,
+                        priority: prio,
+                    },
+                    initial_bytes: init_buf.freeze(),
+                    fin: fin_immediately,
+                });
+            return;
+        }
+
+        let Some(sub) = self.outbound_subgroups.get_mut(&key) else {
+            return;
+        };
+        let delta = obj.object_id.0.saturating_sub(sub.next_expected_obj_id.0);
+        sub.next_expected_obj_id = obj.object_id.next();
+
+        let rec = SubgroupObjectRecord {
+            object_id_delta: delta,
+            properties: obj.properties.clone(),
+            status: ObjectStatus::Normal,
+            payload: obj.payload.clone(),
+        };
+        let mut obj_buf = BytesMut::with_capacity(24 + obj.payload.len());
+        let _ = rec.encode_with(&mut ByteWriter::new(&mut obj_buf), true);
+
+        if let Some(sid) = sub.stream_id {
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id: sid,
+                bytes: obj_buf.freeze(),
+                fin: false,
+            });
+        } else {
+            sub.pending_buf.extend_from_slice(&obj_buf);
+        }
+    }
+
+    /// Gracefully finish an open subgroup stream (`FIN` with `END_OF_GROUP` flag set).
+    pub fn finish_subgroup(&mut self, track_alias: TrackAlias, group_id: GroupId) {
+        let key = OutboundSubgroupKey {
+            track_alias,
+            group_id,
+            subgroup_id: SubgroupId(0),
+        };
+        let Some(sub) = self.outbound_subgroups.get_mut(&key) else {
+            return;
+        };
+        if sub.finished {
+            return;
+        }
+        sub.finished = true;
+
+        if sub.track_kind == MoqStandardTrackKind::Video {
+            if let Some(sid) = sub.stream_id {
+                self.pending_actions.push(MoqtTransportAction::WriteStream {
+                    stream_id: sid,
+                    bytes: Bytes::new(),
+                    fin: true,
+                });
+            } else {
+                sub.pending_fin = true;
+            }
+        } else if let Some(sid) = sub.stream_id {
+            self.uni_stream_to_subgroup.remove(&sid);
+            self.outbound_subgroups.remove(&key);
+            self.pending_actions.push(MoqtTransportAction::WriteStream {
+                stream_id: sid,
+                bytes: Bytes::new(),
+                fin: true,
+            });
+        } else {
+            sub.pending_fin = true;
+        }
+    }
+
+    /// Gracefully finish all open subgroup streams (`FIN` with `END_OF_GROUP` flag set).
+    pub fn finish_all_subgroups(&mut self) {
+        let keys: Vec<(TrackAlias, GroupId)> = self
+            .outbound_subgroups
+            .keys()
+            .map(|k| (k.track_alias, k.group_id))
+            .collect();
+        for (alias, group_id) in keys {
+            self.finish_subgroup(alias, group_id);
+        }
+    }
+
+    /// Called by the QUIC transport driver once all queued bytes + `FIN` for `stream_id` have been
+    /// flushed into `quinn_proto::SendStream` (or the stream was closed/stopped by peer).
+    pub fn notify_uni_stream_flushed(&mut self, stream_id: StreamId) {
+        if let Some(&key) = self.uni_stream_to_subgroup.get(&stream_id)
+            && self
+                .outbound_subgroups
+                .get(&key)
+                .is_some_and(|sub| sub.finished || sub.pending_fin)
+        {
+            self.remove_outbound_subgroup(&key);
+        }
+    }
+
+    pub(super) fn replay_pending_uni_streams_for_alias(&mut self, alias: TrackAlias) {
+        let waiting: Vec<(StreamId, bool)> = self
+            .inbound_uni
+            .iter()
+            .filter_map(|(&sid, st)| match st.header {
+                Some(UniStreamHeader::Subgroup(sh)) if sh.track_alias == alias => {
+                    Some((sid, st.fin_seen))
+                }
+                _ => None,
+            })
+            .collect();
+        for (sid, fin_seen) in waiting {
+            self.handle_uni_stream_data(sid, &[], fin_seen);
+        }
+    }
+
+    fn remove_outbound_subgroup(&mut self, key: &OutboundSubgroupKey) {
+        if let Some(sub) = self.outbound_subgroups.remove(key)
+            && let Some(sid) = sub.stream_id
+        {
+            self.uni_stream_to_subgroup.remove(&sid);
+        }
+        self.active_video_group_order.retain(|k| k != key);
+    }
+}
+
+fn compute_quic_stream_priority(
+    track: MoqStandardTrackKind,
+    group_id: GroupId,
+    group_order: GroupOrder,
+) -> i32 {
+    match track {
+        MoqStandardTrackKind::Catalog => i32::MAX,
+        MoqStandardTrackKind::Audio => 1_000_000,
+        MoqStandardTrackKind::Video => {
+            let capped = group_id.0.min(500_000) as i32;
+            match group_order {
+                GroupOrder::Ascending => 500_000 - capped,
+                GroupOrder::Default | GroupOrder::Descending => capped,
+            }
+        }
+    }
+}

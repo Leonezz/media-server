@@ -35,13 +35,16 @@ stream-center = { workspace = true }
 
 [dev-dependencies]
 client-utils = { workspace = true }
+codec-aac = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 futures = { workspace = true }
+httpflv-client = { workspace = true }
 iana-formats = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 rtp-formats = { workspace = true }
+rtsp-client = { workspace = true }
 serde_json = { workspace = true }
 stun-formats = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }

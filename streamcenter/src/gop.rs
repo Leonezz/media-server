@@ -6,12 +6,12 @@ use codec_common::{
 };
 pub use media_core::MediaFrame;
 
-/// One admission decision for both cache replay and live delivery.
+/// Cache retention never determines whether an existing decoder can consume a frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Admission {
-    Forward,
+pub(crate) enum CacheUpdate {
+    Cached,
     NewConfig,
-    Drop,
+    Uncached,
 }
 
 /// Only coded frames live here. Config and metadata are stored once per cache.
@@ -90,6 +90,7 @@ impl GopQueue {
         self.dropped_audio_cnt
     }
 
+    /// Deltas omitted from replay. Existing live viewers may still receive them.
     #[inline]
     pub fn get_non_keyframe_drops_cnt(&self) -> u64 {
         self.non_keyframe_drops_cnt
@@ -154,10 +155,10 @@ impl GopQueue {
         self.gops.retain(|g| !g.media_frames.is_empty());
     }
 
-    pub(crate) fn append_frame(&mut self, frame: MediaFrame) -> Admission {
+    pub(crate) fn append_frame(&mut self, frame: MediaFrame) -> CacheUpdate {
         if frame.is_sequence_header() {
             if !self.changes_decoder(&frame) {
-                return Admission::Forward;
+                return CacheUpdate::Cached;
             }
             // Sequence headers are barriers. Retain metadata on the very first header.
             let video = frame.is_video();
@@ -175,11 +176,11 @@ impl GopQueue {
                 } => self.audio_config = Some((*config, audio_format)),
                 _ => unreachable!(),
             }
-            return Admission::NewConfig;
+            return CacheUpdate::NewConfig;
         }
         if frame.is_metadata() {
             self.metadata_frame = Some(frame);
-            return Admission::Forward;
+            return CacheUpdate::Cached;
         }
         let first = self.gops.front().map_or(0, |g| g.first_video_dts_nano);
         let last = self.gops.back().map_or(0, |g| g.last_video_dts_nano);
@@ -196,7 +197,7 @@ impl GopQueue {
         if frame.is_video() && !frame.is_video_key_frame() && self.get_video_frame_cnt() == 0 {
             self.dropped_video_cnt += 1;
             self.non_keyframe_drops_cnt += 1;
-            return Admission::Drop;
+            return CacheUpdate::Uncached;
         }
         if frame.is_video_key_frame() || self.gops.is_empty() {
             self.gops.push_back(Gop::default());
@@ -207,7 +208,7 @@ impl GopQueue {
             .expect("GOP created above")
             .append(frame);
         self.total_frame_cnt += 1;
-        Admission::Forward
+        CacheUpdate::Cached
     }
 
     pub(crate) fn replay(&self, count: usize) -> impl Iterator<Item = &MediaFrame> {

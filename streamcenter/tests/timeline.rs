@@ -347,9 +347,9 @@ async fn publisher_eof_flushes_and_stale_completion_cannot_remove_a_replacement(
 
 #[tokio::test]
 async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair() {
-    use observability::ObservabilityHub;
+    use std::sync::Arc;
     use stream_center::{
-        obs::StreamCenterObs,
+        obs::{StreamNode, StreamSourceObs},
         signal::StreamSignal,
         stream_source::{ParsedContext, StreamSource, SubscribeHandler},
     };
@@ -360,11 +360,16 @@ async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair(
         app: "live".into(),
         stream_name: "layer".into(),
     };
-    let (lifecycle, obs) = StreamCenterObs::register(
-        &ObservabilityHub::noop(),
-        &id,
-        &PublishProtocol::WebRTC,
-        &EndpointInfo::default(),
+    let node = Arc::new(StreamNode::new(
+        id.app.clone(),
+        id.stream_name.clone(),
+        Default::default(),
+    ));
+    let obs = StreamSourceObs::new(
+        node.clone(),
+        id.to_string(),
+        PublishProtocol::WebRTC,
+        EndpointInfo::default(),
     );
     let (frames, data) = mpsc::channel(8);
     let (signals, commands) = mpsc::channel(8);
@@ -403,8 +408,14 @@ async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair(
         reply.await.unwrap().unwrap();
         receivers.push(receiver);
     }
-    // The first keyframe has no config. Only the second can activate the layer.
-    for frame in [video(0, 320, true), config(640), video(40, 640, true)] {
+    // Reject the initial delta. The first keyframe has no config, so only
+    // the second one can activate the layer.
+    for frame in [
+        video(0, 320, false),
+        video(10, 320, true),
+        config(640),
+        video(40, 640, true),
+    ] {
         frames
             .send(frame.with_video_layer(Some("low".into())))
             .await
@@ -424,5 +435,273 @@ async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair(
     assert!(first.is_video_key_frame());
     assert_eq!(first.get_decode_timestamp_ms(), 40);
     assert!(receivers[1].recv().await.is_none());
-    lifecycle.close("test");
+    assert_eq!(
+        node.gop_and_sync.get_cloned().unwrap().non_keyframe_drops,
+        1
+    );
+}
+
+async fn next_video(receiver: &mut stream_center::events::MediaReceiver) -> MediaFrame {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = receiver.recv().await.expect("source ended");
+            if matches!(frame, MediaFrame::Video { .. }) {
+                break frame;
+            }
+        }
+    })
+    .await
+    .expect("no coded video")
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_only_keeps_headers_and_waits_for_the_next_keyframe() {
+    let (tx, id) = center();
+    let publisher = StreamCenter::publish(&tx, PublishProtocol::RTMP, &id, &HashMap::new())
+        .await
+        .unwrap();
+    let mut existing = StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &id, &HashMap::new())
+        .await
+        .unwrap();
+    for frame in [
+        config(640),
+        video(10, 640, true),
+        video(20, 640, false),
+        audio(30),
+    ] {
+        publisher.frame_sender.send(frame).await.unwrap();
+    }
+    for dts in [10, 20] {
+        assert_eq!(
+            next_video(&mut existing.media_receiver)
+                .await
+                .get_decode_timestamp_ms(),
+            dts
+        );
+    }
+    let opts = HashMap::from([("backtraceGopCnt".to_owned(), "0".to_owned())]);
+    let mut live = StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &id, &opts)
+        .await
+        .unwrap();
+    let mut cached = StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &id, &HashMap::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        live.media_receiver.try_recv(),
+        Ok(MediaFrame::VideoConfig { .. })
+    ));
+    assert!(live.media_receiver.is_empty());
+    assert_eq!(
+        next_video(&mut cached.media_receiver)
+            .await
+            .get_decode_timestamp_ms(),
+        10
+    );
+    for frame in [
+        video(40, 640, false),
+        video(50, 640, true),
+        video(60, 640, false),
+    ] {
+        publisher.frame_sender.send(frame).await.unwrap();
+    }
+    for dts in [50, 60] {
+        assert_eq!(
+            next_video(&mut live.media_receiver)
+                .await
+                .get_decode_timestamp_ms(),
+            dts
+        );
+    }
+    assert_eq!(
+        next_video(&mut existing.media_receiver)
+            .await
+            .get_decode_timestamp_ms(),
+        40
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_eviction_does_not_interrupt_a_live_decoder() {
+    let (tx, id) = center();
+    let publisher = StreamCenter::publish(&tx, PublishProtocol::RTMP, &id, &HashMap::new())
+        .await
+        .unwrap();
+    let mut existing = StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &id, &HashMap::new())
+        .await
+        .unwrap();
+    // Only the cached keyframe is evicted. The existing viewer has already received it.
+    for frame in [
+        config(640),
+        video(10, 640, true),
+        video(60_011, 640, false),
+        video(60_012, 640, false),
+        audio(60_013),
+    ] {
+        publisher.frame_sender.send(frame).await.unwrap();
+    }
+    for dts in [10, 60_011, 60_012] {
+        assert_eq!(
+            next_video(&mut existing.media_receiver)
+                .await
+                .get_decode_timestamp_ms(),
+            dts
+        );
+    }
+    let mut late = StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &id, &HashMap::new())
+        .await
+        .unwrap();
+    for frame in [video(60_014, 640, false), video(60_015, 640, true)] {
+        publisher.frame_sender.send(frame).await.unwrap();
+    }
+    assert_eq!(
+        next_video(&mut existing.media_receiver)
+            .await
+            .get_decode_timestamp_ms(),
+        60_014
+    );
+    assert_eq!(
+        next_video(&mut late.media_receiver)
+            .await
+            .get_decode_timestamp_ms(),
+        60_015
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn layer_replay_uses_one_rendition_and_interleaves_shared_audio() {
+    let (tx, id) = center();
+    let (result_sender, reply) = oneshot::channel();
+    tx.send(StreamCenterEvent::Publish {
+        stream_id: id.clone(),
+        protocol: PublishProtocol::WebRTC,
+        endpoint: EndpointInfo::default(),
+        context: HashMap::new(),
+        track_ids: Box::new(stream_center::events::StreamTrackIds {
+            simulcast_rids: vec!["h".into(), "l".into()],
+            ..Default::default()
+        }),
+        result_sender,
+    })
+    .unwrap();
+    let publisher = reply.await.unwrap().unwrap();
+    let low = |frame: MediaFrame| frame.with_video_layer(Some("l".into()));
+    let high = |frame: MediaFrame| frame.with_video_layer(Some("h".into()));
+    let mut witness = StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &id, &HashMap::new())
+        .await
+        .unwrap();
+    for frame in [
+        opus(ChannelLayout::Stereo),
+        high(config(1280)),
+        low(config(320)),
+        high(video(10, 1280, true)),
+        low(video(10, 320, true)),
+        audio(15),
+        high(video(20, 1280, true)),
+        low(video(20, 320, true)),
+        audio(25),
+        high(video(30, 1280, false)),
+    ] {
+        publisher.frame_sender.send(frame).await.unwrap();
+    }
+    for dts in [10, 20, 30] {
+        assert_eq!(
+            next_video(&mut witness.media_receiver)
+                .await
+                .get_decode_timestamp_ms(),
+            dts
+        );
+    }
+    for count in ["2", "1", "0"] {
+        let opts = HashMap::from([
+            ("layer".to_owned(), "l".to_owned()),
+            ("backtraceGopCnt".to_owned(), count.to_owned()),
+        ]);
+        let mut sub = StreamCenter::subscribe(&tx, PlayProtocol::HTTPFLV, &id, &opts)
+            .await
+            .unwrap();
+        assert_eq!(sub.selected_layer.as_deref(), Some("l"));
+        let mut frames = vec![];
+        let mut width = None;
+        let mut dimensions = None;
+        while let Ok(frame) = sub.media_receiver.try_recv() {
+            match &frame {
+                MediaFrame::Metadata { metadata, .. } => width = metadata.width,
+                MediaFrame::VideoConfig { config, .. } => dimensions = config.dimensions(),
+                MediaFrame::AudioConfig { .. } => {}
+                _ => {
+                    if frame.is_video() {
+                        assert_eq!(frame.video_layer(), Some("l"));
+                    }
+                    frames.push(frame.get_decode_timestamp_ms());
+                }
+            }
+        }
+        assert_eq!(width, Some(320));
+        assert_eq!(dimensions, Some((320, 240)));
+        assert_eq!(
+            frames,
+            match count {
+                "2" => vec![10, 15, 20, 25],
+                "1" => vec![20, 25],
+                _ => vec![],
+            }
+        );
+        publisher
+            .frame_sender
+            .send(MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(media_core::StreamMetadata {
+                    width: Some(1280),
+                    frame_rate: Some(25.0),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+        let Some(MediaFrame::Metadata { metadata, .. }) =
+            timeout(Duration::from_secs(1), sub.media_receiver.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected updated metadata");
+        };
+        assert_eq!(metadata.width, Some(320));
+        assert_eq!(metadata.frame_rate, Some(25.0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_selection_skips_a_higher_layer_without_a_keyframe() {
+    let (tx, id) = center();
+    let publisher = StreamCenter::publish(&tx, PublishProtocol::WebRTC, &id, &HashMap::new())
+        .await
+        .unwrap();
+    let mut witness = StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &id, &HashMap::new())
+        .await
+        .unwrap();
+    for (rid, frame) in [
+        ("h", config(1280)),
+        ("l", config(320)),
+        ("h", video(10, 1280, false)),
+        ("l", video(20, 320, true)),
+        ("h", video(30, 1280, false)),
+    ] {
+        publisher
+            .frame_sender
+            .send(frame.with_video_layer(Some(rid.into())))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        next_video(&mut witness.media_receiver).await.video_layer(),
+        Some("l")
+    );
+    let mut late = StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &id, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(late.selected_layer.as_deref(), Some("l"));
+    assert_eq!(
+        next_video(&mut late.media_receiver).await.video_layer(),
+        Some("l")
+    );
 }

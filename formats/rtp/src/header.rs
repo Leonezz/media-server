@@ -4,7 +4,6 @@ use std::{
 };
 
 use tokio_util::bytes::{Buf, Bytes};
-use utils::system::time::get_timestamp_ms;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
     WireEncode, WireInspect, WireSchema,
@@ -593,8 +592,13 @@ impl RtpHeaderBuilder {
         self
     }
 
+    /// Compatibility helper for callers using millisecond timestamps.
+    #[deprecated(note = "pass an explicit RTP clock value to timestamp")]
     pub fn timestamp_now(&mut self) -> &mut Self {
-        self.timestamp(get_timestamp_ms().unwrap_or(0) as u32)
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        self.timestamp(elapsed.as_millis() as u32)
     }
 
     pub fn ssrc(&mut self, ssrc: u32) -> &mut Self {

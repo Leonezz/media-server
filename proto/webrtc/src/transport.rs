@@ -15,7 +15,9 @@ use tokio::{
 };
 use tokio_util::bytes::Bytes;
 
+mod outbound;
 mod resolver;
+pub use outbound::{WriteError, WriteQueue};
 pub use resolver::resolve_ice_servers;
 
 /// Identifier distinguishing local transport endpoints inside `IceAgent` and WebRTC sessions.

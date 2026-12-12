@@ -1,0 +1,731 @@
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Instant,
+};
+
+use client_utils::{
+    sink::SequencedMediaFrame,
+    tap::{RtpWireTransport, TapDir, TapEvent, TapQosEvent, TapTransportKind, TapUnitId, WireTap},
+};
+use media_core::MediaFrame;
+use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
+use rtp_formats::{
+    packet::RtpTrivialPacket,
+    rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket},
+};
+use rtp_session::{mux::RtpFeedbackEvent, track_engine::RtpTrackEngine};
+use rtsp_formats::{
+    RtspMessage, header::transport::TransportHeader, interleaved::RtspInterleavedPacket,
+    response::RtspResponse,
+};
+use sdp_formats::session::SDPMediaType;
+use smallvec::SmallVec;
+use tokio_util::{bytes::Bytes, codec::Encoder};
+use wire_codec::WireEncode;
+
+use super::{
+    DialogRole, RtspClientEngine, RtspClientEvent, RtspClientPhase, RtspNegotiatedTransport,
+    RtspUdpOutbound,
+};
+use crate::{
+    errors::{RtspClientError, RtspClientResult},
+    sdp::RtspTrackDescriptor,
+};
+
+const LINEAGE_TIMESTAMP_RING_CAP: usize = 32;
+
+enum ClientTrackPipeline {
+    Ingest(Box<RtpIngestTrackEngine>),
+    Egress(RtpEgressTrackEngine),
+}
+
+type LineagePackets = SmallVec<[(u16, TapUnitId); 4]>;
+
+/// Bounded per-track FIFO ring mapping `rtp_timestamp -> [(seq, TapUnitId)]` when `WireTap::ENABLED`.
+#[derive(Debug, Default)]
+struct TrackLineageRing {
+    entries: VecDeque<(u32, LineagePackets)>,
+}
+
+impl TrackLineageRing {
+    fn record(&mut self, rtp_ts: u32, seq: u16, unit_id: TapUnitId) {
+        if let Some((_, list)) = self.entries.iter_mut().find(|(ts, _)| *ts == rtp_ts) {
+            if !list.iter().any(|(s, _)| *s == seq) {
+                list.push((seq, unit_id));
+            }
+            return;
+        }
+        if self.entries.len() >= LINEAGE_TIMESTAMP_RING_CAP {
+            self.entries.pop_front();
+        }
+        let mut list = SmallVec::new();
+        list.push((seq, unit_id));
+        self.entries.push_back((rtp_ts, list));
+    }
+
+    fn resolve(&self, rtp_ts: u32) -> (SmallVec<[TapUnitId; 4]>, u16) {
+        let Some((_, raw_list)) = self.entries.iter().find(|(ts, _)| *ts == rtp_ts) else {
+            return (SmallVec::new(), 0);
+        };
+        if raw_list.len() <= 1 {
+            let units = raw_list.iter().map(|(_, id)| *id).collect();
+            return (units, 0);
+        }
+        let mut sorted = raw_list.clone();
+        let anchor_seq = sorted[0].0;
+        sorted.sort_by_key(|(seq, _)| seq.wrapping_sub(anchor_seq) as i16);
+
+        let mut missing_fragments = 0u16;
+        for pair in sorted.windows(2) {
+            let gap = pair[1].0.wrapping_sub(pair[0].0).saturating_sub(1);
+            if gap < 0x8000 {
+                missing_fragments = missing_fragments.saturating_add(gap);
+            }
+        }
+        let units = sorted.into_iter().map(|(_, id)| id).collect();
+        (units, missing_fragments)
+    }
+}
+
+pub(super) struct ClientTrackState {
+    descriptor: RtspTrackDescriptor,
+    transport: RtspNegotiatedTransport,
+    rtp_engine: RtpTrackEngine,
+    pipeline: ClientTrackPipeline,
+    remote_ssrc: Option<u32>,
+    highest_rx_seq: Option<u16>,
+    lineage: TrackLineageRing,
+}
+
+impl ClientTrackState {
+    pub(super) fn deadline(&self) -> Instant {
+        let rtcp = self.rtp_engine.poll_timeout();
+        match &self.pipeline {
+            ClientTrackPipeline::Ingest(ingest) => ingest
+                .poll_timeout()
+                .map_or(rtcp, |watchdog| rtcp.min(watchdog)),
+            ClientTrackPipeline::Egress(_) => rtcp,
+        }
+    }
+
+    fn wire_transport(&self, is_rtcp: bool) -> RtpWireTransport {
+        match self.transport {
+            RtspNegotiatedTransport::TcpInterleaved {
+                rtp_channel,
+                rtcp_channel,
+            } => RtpWireTransport::TcpInterleaved {
+                channel: if is_rtcp { rtcp_channel } else { rtp_channel },
+            },
+            RtspNegotiatedTransport::UdpUnicast {
+                local_rtp,
+                local_rtcp,
+                remote_rtp,
+                remote_rtcp,
+            } => {
+                if is_rtcp {
+                    RtpWireTransport::Udp {
+                        local: local_rtcp,
+                        remote: remote_rtcp,
+                    }
+                } else {
+                    RtpWireTransport::Udp {
+                        local: local_rtp,
+                        remote: remote_rtp,
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl RtspClientEngine {
+    pub(super) fn poll_tracks<T: WireTap>(
+        &mut self,
+        now: Instant,
+        rtcp_jitter_factor: f64,
+        tap: &mut T,
+    ) -> RtspClientResult<()> {
+        for idx in 0..self.tracks.len() {
+            if let Some(compound) = self.tracks[idx]
+                .rtp_engine
+                .poll_rtcp(now, rtcp_jitter_factor)?
+            {
+                let raw = compound.encode_to_bytes()?;
+                self.enqueue_track_packet(now, idx, true, None, raw, tap)?;
+            }
+
+            let flushed = match self.tracks[idx].pipeline {
+                ClientTrackPipeline::Ingest(ref mut ingest) => Some(ingest.poll_watchdog(now)?),
+                ClientTrackPipeline::Egress(_) => None,
+            };
+            if let Some(out) = flushed
+                && !out.frames.is_empty()
+            {
+                self.emit_ingested_frames(now, idx, out, tap);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn send_bye<T: WireTap>(&mut self, now: Instant, tap: &mut T) {
+        for idx in 0..self.tracks.len() {
+            if let Ok(bye_compound) = self.tracks[idx]
+                .rtp_engine
+                .build_bye(now, Some("client teardown".to_owned()))
+                && let Ok(raw) = bye_compound.encode_to_bytes()
+            {
+                let _ = self.enqueue_track_packet(now, idx, true, None, raw, tap);
+            }
+        }
+    }
+
+    /// Process an inbound UDP RTP or RTCP datagram received on `track_index`.
+    pub fn handle_udp_datagram<T: WireTap>(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        is_rtcp: bool,
+        data: &[u8],
+        tap: &mut T,
+    ) -> RtspClientResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.last_rx_at = now;
+        self.total_rx_bytes = self.total_rx_bytes.saturating_add(data.len() as u64);
+        let payload = Bytes::copy_from_slice(data);
+        self.process_inbound_track_packet(now, track_index, is_rtcp, payload, tap)
+    }
+
+    /// Send an immediate RTCP `PLI` compound packet on all active inbound `Play` video tracks.
+    pub fn request_keyframe<T: WireTap>(
+        &mut self,
+        now: Instant,
+        rtcp_jitter_factor: f64,
+        tap: &mut T,
+    ) -> RtspClientResult<()> {
+        for idx in 0..self.tracks.len() {
+            if !matches!(self.tracks[idx].pipeline, ClientTrackPipeline::Ingest(_))
+                || !matches!(self.tracks[idx].descriptor.media_type, SDPMediaType::Video)
+            {
+                continue;
+            }
+            let Some(remote_ssrc) = self.tracks[idx].remote_ssrc else {
+                continue;
+            };
+            let pli = self.tracks[idx].rtp_engine.build_pli(remote_ssrc);
+            if T::ENABLED {
+                tap.on_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::Feedback {
+                        kind: "PLI",
+                        direction: TapDir::Tx,
+                        detail: format!("media_ssrc={remote_ssrc:#010x}"),
+                    }),
+                );
+            }
+            let compound = self.tracks[idx].rtp_engine.build_rtcp_report(
+                now,
+                rtcp_jitter_factor,
+                vec![RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli))],
+            )?;
+            let raw = compound.encode_to_bytes()?;
+            self.enqueue_track_packet(now, idx, true, None, raw, tap)?;
+        }
+        Ok(())
+    }
+
+    /// Packetize and queue an outbound [`MediaFrame`] in `Recording` mode, recording multi-packet
+    /// [`TapQosEvent::FrameLineage`] when `T::ENABLED`.
+    pub fn push_media_frame<T: WireTap>(
+        &mut self,
+        now: Instant,
+        frame: MediaFrame,
+        tap: &mut T,
+    ) -> RtspClientResult<()> {
+        if self.phase != RtspClientPhase::Recording {
+            return Err(RtspClientError::Protocol(format!(
+                "cannot push media frame while in phase {:?}",
+                self.phase
+            )));
+        }
+
+        let is_video = frame.is_video();
+        let is_audio = frame.is_audio();
+        if !is_video && !is_audio {
+            return Ok(());
+        }
+
+        let Some(track_idx) = self.tracks.iter().position(|t| {
+            matches!(t.pipeline, ClientTrackPipeline::Egress(_))
+                && ((is_video && matches!(t.descriptor.media_type, SDPMediaType::Video))
+                    || (is_audio && matches!(t.descriptor.media_type, SDPMediaType::Audio)))
+        }) else {
+            return Ok(());
+        };
+
+        let is_keyframe = frame.is_video_key_frame();
+        let is_coded = matches!(&frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
+        let packets = match self.tracks[track_idx].pipeline {
+            ClientTrackPipeline::Egress(ref mut egress) => egress.packetize_frame(frame)?,
+            ClientTrackPipeline::Ingest(_) => return Ok(()),
+        };
+        if packets.is_empty() {
+            return Ok(());
+        }
+
+        let mut frame_units: SmallVec<[TapUnitId; 4]> = SmallVec::new();
+        for pkt in packets {
+            self.tracks[track_idx].rtp_engine.on_outbound_rtp(now, &pkt);
+            let raw = pkt.encode_to_bytes()?;
+            let unit_id =
+                self.enqueue_track_packet(now, track_idx, false, Some(&pkt.header), raw, tap)?;
+            if T::ENABLED
+                && let Some(id) = unit_id
+            {
+                frame_units.push(id);
+            }
+            self.rtp_packets_sent = self.rtp_packets_sent.saturating_add(1);
+        }
+
+        if is_coded {
+            self.frames_published = self.frames_published.saturating_add(1);
+        }
+        if T::ENABLED && !frame_units.is_empty() {
+            let frame_seq = self.tap_seq.next_frame_seq();
+            tap.on_event(
+                now,
+                TapEvent::Qos(TapQosEvent::FrameLineage {
+                    frame_seq,
+                    units: frame_units,
+                    missing_fragments: 0,
+                    is_keyframe,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_track_setup(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        response: &RtspResponse,
+    ) -> RtspClientResult<()> {
+        let descriptor = self
+            .presentation
+            .as_ref()
+            .and_then(|p| p.tracks.get(track_index))
+            .cloned()
+            .ok_or_else(|| {
+                RtspClientError::Protocol(format!("missing track descriptor {track_index}"))
+            })?;
+
+        let server_th = response.headers().transport().ok_or_else(|| {
+            RtspClientError::Protocol("SETUP 200 OK missing valid Transport header".to_owned())
+        })?;
+
+        let negotiated_tcp = match server_th.profile {
+            Some(p) => p.is_tcp(),
+            None => !self.use_udp,
+        };
+
+        let negotiated_transport = if negotiated_tcp {
+            let default_rtp = (track_index as u8).saturating_mul(2);
+            let (rtp_ch, rtcp_ch) = server_th
+                .interleaved
+                .unwrap_or((default_rtp, default_rtp.saturating_add(1)));
+            self.interleaved_channels
+                .insert(rtp_ch, (self.tracks.len(), false));
+            if rtcp_ch != rtp_ch {
+                self.interleaved_channels
+                    .insert(rtcp_ch, (self.tracks.len(), true));
+            }
+            RtspNegotiatedTransport::TcpInterleaved {
+                rtp_channel: rtp_ch,
+                rtcp_channel: rtcp_ch,
+            }
+        } else {
+            let (local_rtp, local_rtcp) = self
+                .staged_udp_ports
+                .get(&track_index)
+                .copied()
+                .unwrap_or_else(|| {
+                    (
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                    )
+                });
+            let (srv_rtp_port, srv_rtcp_port) = server_th.server_port.ok_or_else(|| {
+                RtspClientError::Protocol(
+                    "UDP SETUP 200 OK missing server_port parameter in Transport header".to_owned(),
+                )
+            })?;
+            let remote_ip = resolve_server_media_ip(&server_th, self.peer_ip);
+            RtspNegotiatedTransport::UdpUnicast {
+                local_rtp,
+                local_rtcp,
+                remote_rtp: SocketAddr::new(remote_ip, srv_rtp_port),
+                remote_rtcp: SocketAddr::new(remote_ip, srv_rtcp_port),
+            }
+        };
+
+        let local_ssrc = self.config.base_local_ssrc.wrapping_add(track_index as u32);
+        let pipeline = match self.role {
+            DialogRole::Play => {
+                ClientTrackPipeline::Ingest(Box::new(RtpIngestTrackEngine::from_sdp(
+                    descriptor.media_type.clone(),
+                    &descriptor.rtpmap,
+                    descriptor.fmtp.as_ref(),
+                    self.config.reorder_capacity,
+                    self.config.max_gap_wait,
+                )?))
+            }
+            DialogRole::Publish => ClientTrackPipeline::Egress(RtpEgressTrackEngine::from_sdp(
+                local_ssrc,
+                &descriptor.rtpmap,
+                descriptor.fmtp.as_ref(),
+                self.config.rtp_mtu,
+            )?),
+        };
+
+        let clock_rate = match &pipeline {
+            ClientTrackPipeline::Ingest(i) => i.clock_rate(),
+            ClientTrackPipeline::Egress(e) => e.clock_rate(),
+        };
+        let session_bw_bytes_per_sec = descriptor
+            .bandwidth_kbps
+            .map(|kbps| kbps.saturating_mul(125).max(1_000))
+            .unwrap_or(10_000);
+        let history_cap = match self.role {
+            DialogRole::Play => 0,
+            DialogRole::Publish => 512,
+        };
+        let rtp_engine = RtpTrackEngine::new_with_jitter(
+            local_ssrc,
+            clock_rate,
+            session_bw_bytes_per_sec,
+            Some(self.config.user_agent.clone()),
+            history_cap,
+            self.anchor.reanchor_at(now),
+            1.0,
+        )
+        .with_codec(
+            descriptor.rtpmap.payload_type,
+            descriptor.rtpmap.encoding_name.clone(),
+        );
+
+        let remote_ssrc = server_th.ssrc_list.first().copied();
+        let committed_idx = self.tracks.len();
+        self.events.push_back(RtspClientEvent::TrackSetupCompleted {
+            track_index: committed_idx,
+            media_type: descriptor.media_type.clone(),
+            encoding_name: descriptor.rtpmap.encoding_name.clone(),
+            transport: negotiated_transport.clone(),
+        });
+
+        self.tracks.push(ClientTrackState {
+            descriptor,
+            transport: negotiated_transport,
+            rtp_engine,
+            pipeline,
+            remote_ssrc,
+            highest_rx_seq: None,
+            lineage: TrackLineageRing::default(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn process_inbound_track_packet<T: WireTap>(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        is_rtcp: bool,
+        payload: Bytes,
+        tap: &mut T,
+    ) -> RtspClientResult<()> {
+        let Some(track) = self.tracks.get_mut(track_index) else {
+            return Ok(());
+        };
+        let wire_transport = track.wire_transport(is_rtcp);
+
+        if is_rtcp {
+            if T::ENABLED {
+                let unit_id = self.tap_seq.next_unit_id();
+                tap.on_event(
+                    now,
+                    TapEvent::TransportUnit {
+                        id: unit_id,
+                        direction: TapDir::Rx,
+                        kind: TapTransportKind::Rtcp {
+                            transport: wire_transport,
+                        },
+                        payload: payload.clone(),
+                    },
+                );
+            }
+
+            let Ok((_, feedback_events)) = track.rtp_engine.on_inbound_rtcp_bytes(now, &payload)
+            else {
+                return Ok(());
+            };
+            let mut retransmit: Vec<RtpTrivialPacket> = Vec::new();
+            let mut keyframe_requested = false;
+            for fb in feedback_events {
+                match fb {
+                    RtpFeedbackEvent::Nack {
+                        lost_seqs,
+                        retransmit_packets,
+                        ..
+                    } => {
+                        if T::ENABLED {
+                            tap.on_event(
+                                now,
+                                TapEvent::Qos(TapQosEvent::Feedback {
+                                    kind: "NACK",
+                                    direction: TapDir::Rx,
+                                    detail: format!(
+                                        "lost={lost_seqs:?}, retransmitted={}",
+                                        retransmit_packets.len()
+                                    ),
+                                }),
+                            );
+                        }
+                        retransmit.extend(retransmit_packets);
+                    }
+                    RtpFeedbackEvent::Pli { media_ssrc, .. } => {
+                        if T::ENABLED {
+                            tap.on_event(
+                                now,
+                                TapEvent::Qos(TapQosEvent::Feedback {
+                                    kind: "PLI",
+                                    direction: TapDir::Rx,
+                                    detail: format!("media_ssrc={media_ssrc:#010x}"),
+                                }),
+                            );
+                        }
+                        keyframe_requested = true;
+                    }
+                    RtpFeedbackEvent::Fir {
+                        media_ssrc, seq_nr, ..
+                    } => {
+                        if T::ENABLED {
+                            tap.on_event(
+                                now,
+                                TapEvent::Qos(TapQosEvent::Feedback {
+                                    kind: "FIR",
+                                    direction: TapDir::Rx,
+                                    detail: format!("media_ssrc={media_ssrc:#010x}, seq={seq_nr}"),
+                                }),
+                            );
+                        }
+                        keyframe_requested = true;
+                    }
+                }
+            }
+            for pkt in retransmit {
+                let raw = pkt.encode_to_bytes()?;
+                self.enqueue_track_packet(now, track_index, false, Some(&pkt.header), raw, tap)?;
+                self.rtp_packets_sent = self.rtp_packets_sent.saturating_add(1);
+            }
+            if keyframe_requested {
+                self.events.push_back(RtspClientEvent::KeyFrameRequested);
+            }
+            return Ok(());
+        }
+
+        // Dedicated RTP channel
+        let Ok(pkt) = track.rtp_engine.on_inbound_rtp_bytes(now, &payload) else {
+            return Ok(());
+        };
+        self.rtp_packets_received = self.rtp_packets_received.saturating_add(1);
+        track.remote_ssrc = Some(pkt.header.ssrc);
+
+        if T::ENABLED {
+            let seq = pkt.header.sequence_number;
+            if let Some(prev_max) = track.highest_rx_seq {
+                let expected = prev_max.wrapping_add(1);
+                let forward_delta = seq.wrapping_sub(expected);
+                if forward_delta > 0 && forward_delta < 0x8000 {
+                    tap.on_event(
+                        now,
+                        TapEvent::Qos(TapQosEvent::SequenceGap {
+                            track_key: track_index as u64,
+                            expected_seq: u64::from(expected),
+                            actual_seq: u64::from(seq),
+                        }),
+                    );
+                }
+                if seq.wrapping_sub(prev_max) < 0x8000 {
+                    track.highest_rx_seq = Some(seq);
+                }
+            } else {
+                track.highest_rx_seq = Some(seq);
+            }
+
+            let unit_id = self.tap_seq.next_unit_id();
+            track.lineage.record(pkt.header.timestamp, seq, unit_id);
+            tap.on_event(
+                now,
+                TapEvent::TransportUnit {
+                    id: unit_id,
+                    direction: TapDir::Rx,
+                    kind: TapTransportKind::Rtp {
+                        transport: wire_transport,
+                        ssrc: pkt.header.ssrc,
+                        payload_type: pkt.header.payload_type,
+                        seq,
+                        timestamp: pkt.header.timestamp,
+                        marker: pkt.header.marker,
+                        is_rtx: false,
+                    },
+                    payload,
+                },
+            );
+        }
+
+        let ingest_out = match track.pipeline {
+            ClientTrackPipeline::Ingest(ref mut ingest) => Some(ingest.push_rtp(now, pkt)?),
+            ClientTrackPipeline::Egress(_) => None,
+        };
+        if let Some(out) = ingest_out
+            && !out.frames.is_empty()
+        {
+            self.emit_ingested_frames(now, track_index, out, tap);
+        }
+        Ok(())
+    }
+
+    fn emit_ingested_frames<T: WireTap>(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        out: RtpIngestOutput,
+        tap: &mut T,
+    ) {
+        let mut ts_iter = out.frame_rtp_timestamps.into_iter();
+        for frame in out.frames {
+            let maybe_rtp_ts = ts_iter.next().flatten();
+            let frame_seq = self.tap_seq.next_frame_seq();
+            let is_keyframe = frame.is_video_key_frame();
+            if T::ENABLED {
+                let (units, missing_fragments) = match maybe_rtp_ts {
+                    Some(rtp_ts) => self.tracks[track_index].lineage.resolve(rtp_ts),
+                    None => (SmallVec::new(), 0),
+                };
+                tap.on_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::FrameLineage {
+                        frame_seq,
+                        units,
+                        missing_fragments,
+                        is_keyframe,
+                    }),
+                );
+            }
+            self.frames_received = self.frames_received.saturating_add(1);
+            self.events
+                .push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {
+                    frame_seq,
+                    received_at: now,
+                    frame,
+                }));
+        }
+    }
+
+    fn enqueue_track_packet<T: WireTap>(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        is_rtcp: bool,
+        rtp_hdr: Option<&rtp_formats::header::RtpHeader>,
+        payload: Bytes,
+        tap: &mut T,
+    ) -> RtspClientResult<Option<TapUnitId>> {
+        let Some(track) = self.tracks.get(track_index) else {
+            return Ok(None);
+        };
+        let wire_transport = track.wire_transport(is_rtcp);
+        let unit_id = if T::ENABLED {
+            let id = self.tap_seq.next_unit_id();
+            let kind = match (is_rtcp, rtp_hdr) {
+                (false, Some(hdr)) => TapTransportKind::Rtp {
+                    transport: wire_transport,
+                    ssrc: hdr.ssrc,
+                    payload_type: hdr.payload_type,
+                    seq: hdr.sequence_number,
+                    timestamp: hdr.timestamp,
+                    marker: hdr.marker,
+                    is_rtx: false,
+                },
+                _ => TapTransportKind::Rtcp {
+                    transport: wire_transport,
+                },
+            };
+            tap.on_event(
+                now,
+                TapEvent::TransportUnit {
+                    id,
+                    direction: TapDir::Tx,
+                    kind,
+                    payload: payload.clone(),
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
+
+        match track.transport {
+            RtspNegotiatedTransport::TcpInterleaved {
+                rtp_channel,
+                rtcp_channel,
+            } => {
+                let channel_id = if is_rtcp { rtcp_channel } else { rtp_channel };
+                let was_empty = self.out_buf.is_empty();
+                self.codec.encode(
+                    RtspMessage::Interleaved(RtspInterleavedPacket {
+                        channel_id,
+                        payload,
+                    }),
+                    &mut self.out_buf,
+                )?;
+                if was_empty && !self.out_buf.is_empty() {
+                    self.pending_write_since = Some(now);
+                }
+            }
+            RtspNegotiatedTransport::UdpUnicast {
+                remote_rtp,
+                remote_rtcp,
+                ..
+            } => {
+                self.udp_out.push_back(RtspUdpOutbound {
+                    track_index,
+                    is_rtcp,
+                    remote_addr: if is_rtcp { remote_rtcp } else { remote_rtp },
+                    payload,
+                });
+            }
+        }
+        Ok(unit_id)
+    }
+}
+
+fn resolve_server_media_ip(th: &TransportHeader, fallback_peer_ip: IpAddr) -> IpAddr {
+    for src in &th.src_addr {
+        match src {
+            rtsp_formats::header::transport::Addr::Host(h)
+            | rtsp_formats::header::transport::Addr::HostPort((h, _)) => {
+                if let Ok(ip) = h.parse::<IpAddr>()
+                    && !ip.is_unspecified()
+                {
+                    return ip;
+                }
+            }
+            rtsp_formats::header::transport::Addr::Port(_) => {}
+        }
+    }
+    fallback_peer_ip
+}

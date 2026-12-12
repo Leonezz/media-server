@@ -248,7 +248,6 @@ mod tests {
     use super::*;
     use rtp_formats::header::RtpHeaderBuilder;
     use tokio_util::bytes::Bytes;
-    use utils::traits::buffer::GenericSequencer;
 
     fn pkt(seq: u16) -> RtpTrivialPacket {
         let hdr = RtpHeaderBuilder::new().sequence_number(seq).build();

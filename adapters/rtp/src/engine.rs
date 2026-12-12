@@ -36,7 +36,6 @@ use sdp_formats::{
     attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
     session::SDPMediaType,
 };
-use utils::traits::buffer::GenericSequencer;
 
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},

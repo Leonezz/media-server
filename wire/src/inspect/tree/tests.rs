@@ -1,0 +1,204 @@
+use crate::{
+    WireCodecError,
+    inspect::{BitCursor, ByteCursor, InspectByteReader, inspect_rbsp},
+};
+
+use super::*;
+
+const ROOT_DESC: FieldDescriptor = FieldDescriptor {
+    name: "outer",
+    rust_name: "outer",
+    role: FieldRole::Scope,
+    display: DisplayHint::Default,
+    unit: None,
+    doc: None,
+};
+const PAYLOAD_DESC: FieldDescriptor = FieldDescriptor {
+    name: "payload",
+    rust_name: "payload",
+    role: FieldRole::Transient,
+    display: DisplayHint::Default,
+    unit: Some("bytes"),
+    doc: None,
+};
+const TAIL_DESC: FieldDescriptor = FieldDescriptor {
+    name: "tail",
+    rust_name: "tail",
+    role: FieldRole::Stored,
+    display: DisplayHint::Default,
+    unit: None,
+    doc: None,
+};
+const CHILD_ROOT_DESC: FieldDescriptor = FieldDescriptor {
+    name: "inner",
+    rust_name: "inner",
+    role: FieldRole::Scope,
+    display: DisplayHint::Default,
+    unit: None,
+    doc: None,
+};
+const CHILD_FIELD_DESC: FieldDescriptor = FieldDescriptor {
+    name: "profile",
+    rust_name: "profile",
+    role: FieldRole::Stored,
+    display: DisplayHint::Default,
+    unit: None,
+    doc: None,
+};
+
+#[test]
+fn invalid_byte_mapping_preserves_wire_value_and_diagnostic_when_mounted() {
+    let mut reader = InspectByteReader::new_root(
+        ScopeSpec::from_static(&CHILD_ROOT_DESC),
+        Bytes::from_static(&[0xfe, 0xff]),
+    );
+    let result = reader.try_map_i16_le(FieldSpec::from_static(&CHILD_FIELD_DESC), |v| {
+        assert_eq!(v, -2);
+        Err::<(), _>(WireCodecError::InvalidData("negative profile"))
+    });
+    let report = reader.finish(result);
+    assert!(report.parsed.is_err());
+    assert_eq!(report.tree.root().unwrap().status, NodeStatus::Invalid);
+
+    let mut parent = InspectByteReader::new_root(
+        ScopeSpec::from_static(&ROOT_DESC),
+        Bytes::from_static(&[0, 0, 0xfe, 0xff]),
+    );
+    parent.remaining_bytes(FieldSpec::from_static(&PAYLOAD_DESC));
+    parent.mount_subtree_here(2, report.tree);
+    let tree = parent.finish(Ok::<_, WireCodecError>(())).tree;
+    let profile = tree.find_by_path("inner.profile").unwrap();
+    assert_eq!(profile.value, SyntaxValue::Int(-2));
+    assert_eq!(profile.status, NodeStatus::Invalid);
+    assert_eq!(profile.span, BitSpan::from_byte_range(2, 4));
+    assert_eq!(tree.diagnostics.len(), 1);
+    assert_eq!(tree.diagnostics[0].node_id, profile.id);
+    assert_eq!(tree.diagnostics[0].span, profile.span);
+    assert!(tree.diagnostics[0].message.contains("negative profile"));
+}
+
+#[test]
+fn truncated_byte_and_rbsp_mappings_skip_conversion_and_report_available_bits() {
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let field = FieldSpec::from_static(&TAIL_DESC);
+    let mut reader = InspectByteReader::new_root(root, Bytes::from_static(&[0, 0, 1]));
+    let result = reader.try_map_array::<4, (), WireCodecError, _>(field, |_| {
+        panic!("truncated array reached mapper")
+    });
+    let byte_report = reader.finish(result);
+    let bit_report = inspect_rbsp(root, &[0, 0, 3, 1], |bits| {
+        bits.try_map_bits::<(), WireCodecError, _>(field, 32, |_| {
+            panic!("truncated bits reached mapper")
+        })
+    });
+    assert_eq!(bit_report.tree.ebsp_escapes, [2]);
+    for (report, end) in [(byte_report, 3), (bit_report, 4)] {
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        assert_eq!(report.tree.root().unwrap().status, NodeStatus::Truncated);
+        let tail = report.tree.find_by_path("tail").unwrap();
+        assert_eq!(tail.status, NodeStatus::Truncated);
+        assert_eq!(tail.value, SyntaxValue::Incomplete);
+        assert_eq!(tail.span.byte_range(), 0..end);
+        assert_eq!(tail.span.effective_bits, 24);
+        assert_eq!(report.tree.diagnostics.len(), 1);
+        assert_eq!(report.tree.diagnostics[0].span, tail.span);
+    }
+}
+
+#[test]
+fn mount_subtree_preserves_preorder_ancestors_and_shifted_offsets() {
+    let mut parent = SyntaxTree {
+        nodes: vec![
+            SyntaxNode {
+                id: NodeId(0),
+                parent: None,
+                depth: 0,
+                desc: &ROOT_DESC,
+                index: None,
+                span: BitSpan::from_byte_range(0, 10),
+                coding: BitCoding::Group,
+                value: SyntaxValue::Group,
+                meaning: None,
+                status: NodeStatus::Ok,
+            },
+            SyntaxNode {
+                id: NodeId(1),
+                parent: Some(NodeId(0)),
+                depth: 1,
+                desc: &PAYLOAD_DESC,
+                index: None,
+                span: BitSpan::from_byte_range(2, 8),
+                coding: BitCoding::Blob,
+                value: SyntaxValue::BytesRange { start: 2, len: 6 },
+                meaning: None,
+                status: NodeStatus::Ok,
+            },
+            SyntaxNode {
+                id: NodeId(2),
+                parent: Some(NodeId(0)),
+                depth: 1,
+                desc: &TAIL_DESC,
+                index: None,
+                span: BitSpan::from_byte_range(8, 10),
+                coding: BitCoding::Bits(16),
+                value: SyntaxValue::UInt(42),
+                meaning: None,
+                status: NodeStatus::Ok,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let child = SyntaxTree {
+        nodes: vec![
+            SyntaxNode {
+                id: NodeId(0),
+                parent: None,
+                depth: 0,
+                desc: &CHILD_ROOT_DESC,
+                index: None,
+                span: BitSpan::from_byte_range(0, 6),
+                coding: BitCoding::Group,
+                value: SyntaxValue::Group,
+                meaning: None,
+                status: NodeStatus::Ok,
+            },
+            SyntaxNode {
+                id: NodeId(1),
+                parent: Some(NodeId(0)),
+                depth: 1,
+                desc: &CHILD_FIELD_DESC,
+                index: None,
+                span: BitSpan::from_byte_range(1, 2),
+                coding: BitCoding::Bits(8),
+                value: SyntaxValue::UInt(100),
+                meaning: None,
+                status: NodeStatus::Ok,
+            },
+        ],
+        ebsp_escapes: vec![4],
+        ..Default::default()
+    };
+
+    let child_root = parent.mount_subtree(NodeId(1), 2, child).unwrap();
+    assert_eq!(child_root, NodeId(3));
+
+    // Pre-order places mounted child (3, 4) right after payload (1) and before tail (2).
+    assert_eq!(
+        parent.preorder_ids(),
+        vec![NodeId(0), NodeId(1), NodeId(3), NodeId(4), NodeId(2)]
+    );
+    assert_eq!(
+        parent.ancestors_and_self(NodeId(4)),
+        vec![NodeId(0), NodeId(1), NodeId(3), NodeId(4)]
+    );
+    assert_eq!(parent.ebsp_escapes, vec![6]);
+    assert!(matches!(
+        parent.node_at_bit(BitPos::from_byte(3)),
+        BitHit::Node(NodeId(4))
+    ));
+    assert_eq!(parent.find_by_path("profile").unwrap().id, NodeId(4));
+}

@@ -1,8 +1,15 @@
+#[cfg(feature = "codecs")]
 pub mod av1;
+#[cfg(feature = "codecs")]
 pub mod h264;
+#[cfg(feature = "codecs")]
 pub mod hevc;
+#[cfg(feature = "codecs")]
 pub mod mpeg4_generic;
+#[cfg(feature = "codecs")]
 pub mod opus;
 pub mod rtx;
+#[cfg(feature = "codecs")]
 pub mod vp8;
+#[cfg(feature = "codecs")]
 pub mod vp9;

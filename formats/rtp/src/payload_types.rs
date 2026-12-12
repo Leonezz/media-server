@@ -1,5 +1,6 @@
 use std::{fmt, str::FromStr};
 
+#[cfg(feature = "media-types")]
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use iana_formats::media_types::{
     AUDIO_MPEG4_GENERIC, AUDIO_OPUS, MediaTypeInfo, MediaTypeStatic, SUBTYPE_AV1, SUBTYPE_H264,
@@ -122,6 +123,7 @@ impl FromStr for RtpVideoCodec {
     }
 }
 
+#[cfg(feature = "media-types")]
 impl From<RtpVideoCodec> for VideoCodecCommon {
     fn from(codec: RtpVideoCodec) -> Self {
         match codec {
@@ -134,6 +136,7 @@ impl From<RtpVideoCodec> for VideoCodecCommon {
     }
 }
 
+#[cfg(feature = "media-types")]
 impl TryFrom<VideoCodecCommon> for RtpVideoCodec {
     type Error = RtpError;
 
@@ -219,6 +222,7 @@ impl FromStr for RtpAudioCodec {
     }
 }
 
+#[cfg(feature = "media-types")]
 impl From<RtpAudioCodec> for AudioCodecCommon {
     fn from(codec: RtpAudioCodec) -> Self {
         match codec {
@@ -228,6 +232,7 @@ impl From<RtpAudioCodec> for AudioCodecCommon {
     }
 }
 
+#[cfg(feature = "media-types")]
 impl TryFrom<AudioCodecCommon> for RtpAudioCodec {
     type Error = RtpError;
 
@@ -308,9 +313,12 @@ impl FromStr for RtpCodec {
 }
 
 pub mod rtp_payload_type {
+    #[cfg(feature = "media-types")]
     use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 
-    use super::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
+    use super::RtpCodec;
+    #[cfg(feature = "media-types")]
+    use super::{RtpAudioCodec, RtpVideoCodec};
 
     pub const MGEP4_AUDIO: u8 = 97;
     pub const H264_VIDEO: u8 = 96;
@@ -334,36 +342,42 @@ pub mod rtp_payload_type {
             .map(|c| u64::from(c.default_clock_rate()))
     }
 
+    #[cfg(feature = "media-types")]
     pub fn audio_get_rtp_encoding_name(codec: AudioCodecCommon) -> Option<&'static str> {
         RtpAudioCodec::try_from(codec)
             .ok()
             .map(RtpAudioCodec::as_sdp_name)
     }
 
+    #[cfg(feature = "media-types")]
     pub fn get_audio_rtp_payload_type(codec: AudioCodecCommon) -> Option<u8> {
         RtpAudioCodec::try_from(codec)
             .ok()
             .map(RtpAudioCodec::default_payload_type)
     }
 
+    #[cfg(feature = "media-types")]
     pub fn audio_get_rtp_clockrate(codec: AudioCodecCommon) -> Option<u64> {
         RtpAudioCodec::try_from(codec)
             .ok()
             .map(|c| u64::from(c.default_clock_rate()))
     }
 
+    #[cfg(feature = "media-types")]
     pub fn video_get_rtp_encoding_name(codec: VideoCodecCommon) -> Option<&'static str> {
         RtpVideoCodec::try_from(codec)
             .ok()
             .map(RtpVideoCodec::as_sdp_name)
     }
 
+    #[cfg(feature = "media-types")]
     pub fn get_video_rtp_payload_type(codec: VideoCodecCommon) -> Option<u8> {
         RtpVideoCodec::try_from(codec)
             .ok()
             .map(RtpVideoCodec::default_payload_type)
     }
 
+    #[cfg(feature = "media-types")]
     pub fn video_get_rtp_clockrate(codec: VideoCodecCommon) -> Option<u64> {
         RtpVideoCodec::try_from(codec)
             .ok()
@@ -414,8 +428,11 @@ mod tests {
             RtpVideoCodec::Vp9,
             RtpVideoCodec::Av1,
         ] {
-            let common = VideoCodecCommon::from(vc);
-            assert_eq!(RtpVideoCodec::try_from(common).unwrap(), vc);
+            #[cfg(feature = "media-types")]
+            {
+                let common = VideoCodecCommon::from(vc);
+                assert_eq!(RtpVideoCodec::try_from(common).unwrap(), vc);
+            }
             assert_eq!(
                 vc.as_sdp_name().parse::<RtpCodec>().unwrap(),
                 RtpCodec::Video(vc)
@@ -423,8 +440,11 @@ mod tests {
         }
 
         for ac in [RtpAudioCodec::Mpeg4Generic, RtpAudioCodec::Opus] {
-            let common = AudioCodecCommon::from(ac);
-            assert_eq!(RtpAudioCodec::try_from(common).unwrap(), ac);
+            #[cfg(feature = "media-types")]
+            {
+                let common = AudioCodecCommon::from(ac);
+                assert_eq!(RtpAudioCodec::try_from(common).unwrap(), ac);
+            }
             assert_eq!(
                 ac.as_sdp_name().parse::<RtpCodec>().unwrap(),
                 RtpCodec::Audio(ac)

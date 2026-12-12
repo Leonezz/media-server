@@ -103,31 +103,35 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     engine3.handle_bi_stream_data(ctrl_sid, &setup_bytes, false);
     let _ = engine3.poll();
 
-    let pub_sid_a = StreamId::new(Side::Client, Dir::Bi, 1);
     let ns = TrackNamespace::from_yams_stream("live", "cam");
-    let pub_a = RequestStreamMessage::Publish(PublishRequest {
-        request_id: RequestId(0),
-        track: FullTrackName::new(ns.clone(), "video"),
-        track_alias: TrackAlias(9),
-        group_order: GroupOrder::Ascending,
-        largest_location: None,
-        forward: true,
-        parameters: vec![],
-    })
-    .encode_to_bytes()
-    .unwrap();
-    engine3.handle_bi_stream_data(pub_sid_a, &pub_a, false);
-    let _ = engine3.poll();
-    engine3.accept_publish(
-        RequestId(0),
-        FullTrackName::new(ns.clone(), "video"),
-        TrackAlias(9),
-    );
-    let _ = engine3.poll();
+    let mut publish = |stream_index, request_id, name: &str| {
+        let sid = StreamId::new(Side::Client, Dir::Bi, stream_index);
+        let bytes = RequestStreamMessage::Publish(PublishRequest {
+            request_id,
+            track: FullTrackName::new(ns.clone(), name),
+            track_alias: TrackAlias(9),
+            group_order: GroupOrder::Ascending,
+            largest_location: None,
+            forward: true,
+            parameters: vec![],
+        })
+        .encode_to_bytes()
+        .unwrap();
+        engine3.handle_bi_stream_data(sid, &bytes, false);
+        let Some(MoqtSessionEvent::PublishRequested { request, .. }) = engine3.poll().events.pop()
+        else {
+            panic!("missing PUBLISH for {name}")
+        };
+        engine3.accept_publish(request.request_id, request.track, request.track_alias);
+        engine3.poll()
+    };
+    let first = publish(1, RequestId(0), "video");
+    assert!(matches!(
+        first.actions.as_slice(),
+        [MoqtTransportAction::WriteStream { fin: false, .. }]
+    ));
 
-    // Registering another track with same TrackAlias(9) must close session with DuplicateTrackAlias
-    engine3.accept_publish(RequestId(2), FullTrackName::new(ns, "audio"), TrackAlias(9));
-    let p_dup = engine3.poll();
+    let p_dup = publish(2, RequestId(2), "audio");
     assert!(p_dup.actions.iter().any(|a| matches!(
         a,
         MoqtTransportAction::CloseSession {

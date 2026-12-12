@@ -1,0 +1,432 @@
+use std::time::Instant;
+
+use client_utils::{
+    http::native::NativeHttp1Backend,
+    tap::{TapDir, TapEvent, TapSignalingEvent},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::timeout,
+};
+use url::Url;
+use webrtc_proto::{
+    ice::{IceAgent, IceAgentConfig},
+    types::IceMode,
+};
+
+use super::*;
+use crate::errors::WebRtcClientError;
+
+#[tokio::test]
+async fn gathering_combines_configuration_and_both_discovery_responses() {
+    let client = WebRtcClient::new(WebRtcClientConfig {
+        ice_servers: vec![IceServerConfig::stun("stun:127.0.0.1:3478")],
+        ..Default::default()
+    });
+    let options =
+        IceServerConfig::parse_from_link_headers([r#"<stun:127.0.0.1:3479>; rel="ice-server""#]);
+    let post = IceServerConfig::parse_from_link_headers([
+        r#"<stun:127.0.0.1:3479>; rel="ice-server", <turn:127.0.0.1:3480>; rel="ice-server"; username="alice"; credential="example""#,
+    ]);
+    let now = Instant::now();
+    let mut ice = IceAgent::new(
+        now,
+        IceAgentConfig {
+            mode: IceMode::Full,
+            ..Default::default()
+        },
+    );
+    ice.add_local_host_candidates(&[IpAddr::from([127, 0, 0, 1])], 5000, None);
+    client.configure_ice_servers(&mut ice, options, post).await;
+    assert!(ice.has_turn_servers());
+    let sent = ice.start_gathering(now).transmits;
+    assert_eq!(
+        sent.iter().map(|tx| tx.dst.port()).collect::<Vec<_>>(),
+        [3478, 3479, 3480]
+    );
+}
+
+#[tokio::test]
+async fn relay_only_excludes_stun_from_config_and_discovery() {
+    let client = WebRtcClient::new(WebRtcClientConfig {
+        transport_policy: IceTransportPolicy::RelayOnly,
+        ice_servers: vec![IceServerConfig::stun("stun:127.0.0.1:3478")],
+        ..Default::default()
+    });
+    let now = Instant::now();
+    let sockets = webrtc_proto::transport::bind_dual_stack_udp("127.0.0.1", 0).unwrap();
+    let mut ice = client.build_initial_ice_agent(
+        now,
+        webrtc_proto::ice::IceRole::Controlling,
+        &[IpAddr::from([127, 0, 0, 1])],
+        Some(&sockets),
+    );
+    client
+        .configure_ice_servers(
+            &mut ice,
+            vec![IceServerConfig::stun("stun:127.0.0.1:3479")],
+            vec![IceServerConfig::turn(
+                "turn:127.0.0.1:3480",
+                "user",
+                "example",
+            )],
+        )
+        .await;
+    let sent = ice.start_gathering(now).transmits;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].dst.port(), 3480);
+    assert!(ice.local_candidates().next().is_none());
+}
+
+/// Read the whole request so closing our HTTP/1.1 connection cannot reset the reply.
+async fn read_request(listener: &TcpListener) -> (TcpStream, String) {
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 2048];
+    loop {
+        let n = conn.read(&mut chunk).await.unwrap();
+        assert_ne!(n, 0);
+        bytes.extend_from_slice(&chunk[..n]);
+        if let Some(at) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+            let head = std::str::from_utf8(&bytes[..at]).unwrap();
+            let len = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+            if bytes.len() >= at + 4 + len {
+                return (conn, String::from_utf8(bytes).unwrap());
+            }
+        }
+    }
+}
+
+async fn request(listener: &TcpListener, reply: &str) -> String {
+    let (mut conn, request) = read_request(listener).await;
+    conn.write_all(reply.as_bytes()).await.unwrap();
+    request.lines().next().unwrap().to_owned()
+}
+
+const BAD_SDP: &str = "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nConnection: close\r\nContent-Length: 3\r\n\r\nbad";
+const DELETE_REPLY: &str = "HTTP/1.1 500 Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const NO_CONTENT: &str = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+
+async fn expect_cleanup(listener: &TcpListener, mut stalled: TcpStream) {
+    // Start the cancellation deadline only after sending Stop, excluding
+    // certificate generation and session setup from the measurement.
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            request(listener, NO_CONTENT).await,
+            "DELETE /live/session/1 HTTP/1.1"
+        );
+        assert_eq!(stalled.read(&mut [0; 1]).await.unwrap(), 0);
+    })
+    .await
+    .expect("Stop did not cancel the stalled request and delete the session");
+}
+
+#[derive(Default)]
+struct RequestLog {
+    methods: Vec<String>,
+    created: Option<oneshot::Sender<()>>,
+}
+
+impl WireTap for RequestLog {
+    const ENABLED: bool = true;
+
+    fn on_event(&mut self, _: Instant, event: TapEvent) {
+        match event {
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: TapDir::Tx,
+                raw_head,
+                ..
+            }) => {
+                let head = std::str::from_utf8(&raw_head).unwrap();
+                self.methods
+                    .push(head.split_whitespace().next().unwrap().into());
+            }
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: TapDir::Rx,
+                status_code: Some(201),
+                ..
+            }) => {
+                if let Some(ready) = self.created.take() {
+                    ready.send(()).unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_control() {
+    for (publish, mode) in [
+        (false, WhepSignalingMode::ClientOffer),
+        (false, WhepSignalingMode::ServerOffer),
+        (true, WhepSignalingMode::ClientOffer),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
+        let client = WebRtcClient::new(WebRtcClientConfig {
+            whep_mode: mode,
+            ..Default::default()
+        });
+        let (tx, rx) = mpsc::channel(1);
+        let (ctrl, controls) = mpsc::channel(1);
+        let session = async {
+            if publish {
+                client
+                    .push_with_spec(
+                        &url,
+                        WhipPublishSpec {
+                            video_codec: Some(RtpVideoCodec::Vp8),
+                            ..Default::default()
+                        },
+                        rx,
+                        None,
+                    )
+                    .await
+            } else {
+                client.pull(&url, tx, Some(controls)).await
+            }
+        };
+        let http = async {
+            assert_eq!(
+                request(&listener, BAD_SDP).await,
+                "POST /live/stream HTTP/1.1"
+            );
+            assert_eq!(
+                request(&listener, DELETE_REPLY).await,
+                "DELETE /live/session/1 HTTP/1.1"
+            );
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(session, http)
+        })
+        .await
+        .expect("missing resource cleanup");
+        assert!(
+            matches!(
+                result,
+                Err(WebRtcClientError::Sdp(_) | WebRtcClientError::Proto(_))
+            ),
+            "{result:?}"
+        );
+        assert!(
+            ctrl.is_closed(),
+            "a forwarding task kept the caller's control channel open"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stop_interrupts_whip_codec_probing_before_any_media_arrives() {
+    let (_tx, frames) = mpsc::channel(1);
+    let (ctrl, controls) = mpsc::channel(1);
+    ctrl.send(ClientControl::Stop).await.unwrap();
+    timeout(
+        Duration::from_secs(1),
+        WebRtcClient::default().push("http://127.0.0.1:9/whip", frames, Some(controls)),
+    )
+    .await
+    .expect("stop did not interrupt the pending probe")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_after_location_before_body_collection_still_deletes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Url::parse(&format!(
+        "http://{}/live/stream",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let client = WebRtcClient::default();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let session = tokio::spawn(async move {
+        let created = client.post_sdp_offer(&target, None).await.unwrap();
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+        drop(created);
+    });
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            request(&listener, BAD_SDP).await,
+            "POST /live/stream HTTP/1.1"
+        );
+        ready.await.unwrap();
+        session.abort();
+        assert!(session.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            request(&listener, DELETE_REPLY).await,
+            "DELETE /live/session/1 HTTP/1.1"
+        );
+    })
+    .await
+    .expect("dropping the WHIP/WHEP task leaked its server resource");
+}
+
+#[tokio::test]
+async fn stop_cancels_a_stalled_sdp_body_and_deletes_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
+    // The native backend reports parsed headers inline. By the time the
+    // joined mock wakes up, the client has already started collecting SDP.
+    let (created, ready) = oneshot::channel();
+    let client =
+        WebRtcClient::<NativeHttp1Backend>::with_backend(Default::default()).with_tap(RequestLog {
+            created: Some(created),
+            ..Default::default()
+        });
+    let (ctrl, controls) = mpsc::channel(1);
+    let http = async {
+        let (mut post, raw) = read_request(&listener).await;
+        assert_eq!(raw.lines().next().unwrap(), "POST /live/stream HTTP/1.1");
+        let partial =
+            "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nContent-Length: 100\r\n\r\nv=0\r\n";
+        post.write_all(partial.as_bytes()).await.unwrap();
+        ready.await.unwrap();
+        ctrl.send(ClientControl::Stop).await.unwrap();
+        expect_cleanup(&listener, post).await;
+    };
+    let (frames, _rx) = mpsc::channel(1);
+    let session = client.pull(&url, frames, Some(controls));
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(session, http)
+    })
+    .await
+    .expect("Stop waited for the rest of the SDP body");
+    result.unwrap();
+    assert_eq!(
+        client.shared_tap().lock().unwrap().methods,
+        ["POST", "DELETE"]
+    );
+}
+
+fn created_video() -> String {
+    let sdp = concat!(
+        "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+        "a=group:BUNDLE 0\r\na=ice-ufrag:test\r\na=ice-pwd:testPassword12345678901234\r\n",
+        "a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n",
+        "a=setup:active\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n",
+        "a=mid:0\r\na=sendonly\r\na=rtpmap:96 H264/90000\r\n",
+    );
+    format!(
+        "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nETag: \"initial\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sdp}",
+        sdp.len()
+    )
+}
+
+#[tokio::test]
+async fn empty_restart_reply_stops_the_session_and_deletes_the_resource() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
+    let created = created_video();
+    let http = async {
+        assert_eq!(
+            request(&listener, &created).await,
+            "POST /live/stream HTTP/1.1"
+        );
+        assert_eq!(
+            request(&listener, NO_CONTENT).await,
+            "PATCH /live/session/1 HTTP/1.1"
+        );
+        assert_eq!(
+            request(&listener, NO_CONTENT).await,
+            "DELETE /live/session/1 HTTP/1.1"
+        );
+    };
+    let client = WebRtcClient::new(WebRtcClientConfig {
+        want_audio: false,
+        ..Default::default()
+    });
+    let (ctrl, controls) = mpsc::channel(1);
+    ctrl.send(WebRtcControl::IceRestart).await.unwrap();
+    let mut sink = TokioMpscMediaSink::new(mpsc::channel(1).0);
+    let session = client.pull_with_webrtc_control(&url, &mut sink, Some(controls));
+    let (result, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(session, http)
+    })
+    .await
+    .expect("ICE restart left the session waiting for remote credentials");
+    assert!(
+        matches!(result, Err(WebRtcClientError::Protocol(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_cancels_a_stalled_restart_patch_and_deletes_once() {
+    use webrtc_formats::sdp_extension::rfc8840::TrickleIceSdpFrag;
+
+    async fn restart(listener: &TcpListener, etag: &str) -> (TcpStream, String) {
+        let (conn, raw) = read_request(listener).await;
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            headers.lines().next().unwrap(),
+            "PATCH /live/session/1 HTTP/1.1"
+        );
+        let matched = headers
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("If-Match"))
+            .map(|(_, value)| value.trim());
+        assert_eq!(matched, Some(etag));
+        let frag = TrickleIceSdpFrag::parse(body).unwrap();
+        (
+            conn,
+            frag.ice_ufrag.expect("missing local restart credentials"),
+        )
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
+    let client = WebRtcClient::new(WebRtcClientConfig {
+        want_audio: false,
+        ..Default::default()
+    })
+    .with_tap(RequestLog::default());
+    let (ctrl, controls) = mpsc::channel(4);
+    let http = async {
+        assert_eq!(
+            request(&listener, &created_video()).await,
+            "POST /live/stream HTTP/1.1"
+        );
+        ctrl.send(WebRtcControl::IceRestart).await.unwrap();
+        let (mut first, first_ufrag) = restart(&listener, r#""initial""#).await;
+        // Queue another restart before the first one returns. The next PATCH
+        // must use the ETag installed by the preceding successful response.
+        ctrl.send(WebRtcControl::IceRestart).await.unwrap();
+        let body = "a=ice-ufrag:next\r\na=ice-pwd:nextPassword12345678901234\r\na=mid:0\r\n";
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"next\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        first.write_all(reply.as_bytes()).await.unwrap();
+        drop(first);
+        let (blocked, second_ufrag) = restart(&listener, r#""next""#).await;
+        assert_ne!(first_ufrag, second_ufrag);
+
+        // Hold the socket open with no response until Stop retires the request.
+        ctrl.send(WebRtcControl::Client(ClientControl::Stop))
+            .await
+            .unwrap();
+        expect_cleanup(&listener, blocked).await;
+    };
+    let (frames, _rx) = mpsc::channel(1);
+    let mut sink = TokioMpscMediaSink::new(frames);
+    let session = client.pull_with_webrtc_control(&url, &mut sink, Some(controls));
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(session, http)
+    })
+    .await
+    .expect("Stop did not interrupt a pending ICE restart PATCH");
+    result.unwrap();
+    assert_eq!(
+        client.shared_tap().lock().unwrap().methods,
+        ["POST", "PATCH", "PATCH", "DELETE"]
+    );
+}

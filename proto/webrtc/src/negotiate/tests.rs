@@ -1,0 +1,825 @@
+use std::net::Ipv4Addr;
+
+use sdp_formats::{attributes::extension::SdpAttributeExtension, session::Sdp};
+use webrtc_formats::sdp_extension::rfc8285::EXTMAP_URI_TRANSPORT_WIDE_CC;
+
+use super::*;
+
+const SAMPLE_OFFER: &str = "\
+v=0\r\n\
+o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0 1\r\n\
+a=ice-options:trickle\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 102 103\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:obsUfrag\r\n\
+a=ice-pwd:obsPassword12345678901234\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=rtpmap:102 H264/90000\r\n\
+a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+a=rtpmap:103 rtx/90000\r\n\
+a=fmtp:103 apt=102;rtx-time=3000\r\n\
+a=rtcp-fb:102 nack\r\n\
+a=rtcp-fb:102 nack pli\r\n\
+a=ssrc-group:FID 111111 222222\r\n\
+a=ssrc:111111 cname:obs-client\r\n\
+a=ssrc:222222 cname:obs-client\r\n\
+a=candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:obsUfrag\r\n\
+a=ice-pwd:obsPassword12345678901234\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:1\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=fmtp:111 minptime=10;useinbandfec=1\r\n";
+
+#[test]
+fn test_negotiate_whip_and_whep_answer_bundle_and_tcp_candidates() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let whip = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: SAMPLE_OFFER,
+        local_ufrag: "srvUfrag",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: Some(8000),
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+
+    assert_eq!(whip.remote_ufrag, "obsUfrag");
+    assert_eq!(whip.remote_candidates.len(), 1);
+    assert!(whip.answer_sdp.contains("a=ice-lite"));
+    assert!(whip.answer_sdp.contains("a=ice-options:trickle"));
+    assert!(whip.answer_sdp.contains("tcptype passive"));
+    assert!(
+        whip.answer_sdp
+            .contains("m=video 9 UDP/TLS/RTP/SAVPF 102 103")
+    );
+    assert!(whip.answer_sdp.contains("a=rtpmap:103 rtx/90000"));
+    assert!(whip.answer_sdp.contains("a=fmtp:103 apt=102;rtx-time=3000"));
+    let whip_v = whip.video.as_ref().unwrap();
+    assert_eq!(whip_v.remote_ssrc, Some(111111));
+    assert_eq!(whip_v.rtx.unwrap().payload_type, 103);
+    assert_eq!(whip_v.rtx.unwrap().remote_ssrc, Some(222222));
+
+    let parsed = Sdp::reader().read_from(&whip.answer_sdp).unwrap();
+    let m0_cands = parsed.media_description[0]
+        .attributes
+        .iter()
+        .filter(|a| Candidate::try_from_attr(a).is_ok())
+        .count();
+    let m1_cands = parsed.media_description[1]
+        .attributes
+        .iter()
+        .filter(|a| Candidate::try_from_attr(a).is_ok())
+        .count();
+    assert_eq!(m0_cands, 2);
+    assert_eq!(m1_cands, 0);
+
+    let full_ans = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhepPlay,
+        offer_sdp: SAMPLE_OFFER,
+        local_ufrag: "srvUfrag",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Full,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    assert!(!full_ans.answer_sdp.contains("a=ice-lite"));
+    assert!(
+        full_ans
+            .answer_sdp
+            .contains("a=msid-semantic: WMS yams-srvUfrag")
+    );
+    assert!(full_ans.answer_sdp.contains("a=msid:yams-srvUfrag video-0"));
+    assert!(full_ans.answer_sdp.contains("a=msid:yams-srvUfrag audio-1"));
+    let full_v = full_ans.video.as_ref().unwrap();
+    let full_rtx = full_v.rtx.unwrap();
+    assert!(full_ans.answer_sdp.contains(&format!(
+        "a=ssrc-group:FID {} {}",
+        full_v.ssrc, full_rtx.ssrc
+    )));
+    assert!(full_ans.answer_sdp.contains(&format!(
+        "a=ssrc:{} msid:yams-srvUfrag video-0",
+        full_v.ssrc
+    )));
+    assert!(
+        !full_ans
+            .answer_sdp
+            .contains(&format!("a=ssrc:{} msid:", full_rtx.ssrc))
+    );
+}
+
+#[test]
+fn test_whep_server_offer_and_apply_client_answer() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let mut offer_sess = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "whepSrvU",
+        local_pwd: "whepSrvPwd12345678901234",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: Some(8000),
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig {
+            default_stream_id: Some("live/camera:01".to_owned()),
+            video_msids: Vec::new(),
+            audio_msids: Vec::new(),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert!(offer_sess.answer_sdp.contains("a=setup:actpass"));
+    assert!(offer_sess.answer_sdp.contains("a=sendonly"));
+    assert!(
+        offer_sess
+            .answer_sdp
+            .contains("a=msid-semantic: WMS live-camera-01")
+    );
+    assert!(
+        offer_sess
+            .answer_sdp
+            .contains("a=msid:live-camera-01 video-0")
+    );
+    assert!(
+        offer_sess
+            .answer_sdp
+            .contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97")
+    );
+    assert!(offer_sess.answer_sdp.contains("a=rtpmap:97 rtx/90000"));
+    assert!(offer_sess.answer_sdp.contains("a=fmtp:97 apt=96"));
+    assert!(offer_sess.answer_sdp.contains("a=ssrc-group:FID "));
+
+    let client_answer = "\
+v=0\r\n\
+o=- 12345 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0 1\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=mid:0\r\n\
+a=recvonly\r\n\
+a=rtcp-mux\r\n\
+a=ice-ufrag:cliAnsUf\r\n\
+a=ice-pwd:cliAnsPwd123456789012345\r\n\
+a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n\
+a=setup:active\r\n\
+a=rtpmap:96 H264/90000\r\n\
+m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=mid:1\r\n\
+a=inactive\r\n";
+
+    apply_whep_answer(&mut offer_sess, client_answer).unwrap();
+    assert_eq!(offer_sess.remote_ufrag, "cliAnsUf");
+    assert_eq!(offer_sess.dtls_setup, SetupRole::Passive);
+    assert!(offer_sess.video.is_some());
+    assert!(offer_sess.video.as_ref().unwrap().rtx.is_none());
+    assert!(offer_sess.audio.is_none());
+}
+
+#[test]
+fn test_rfc8830_multi_msid_no_stream_and_ssrc_fallback() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let whip_offer = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0 1\r\n\
+a=msid-semantic: WMS streamA streamB\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:ufrag1\r\n\
+a=ice-pwd:password1234567890123456\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=msid:streamA cam0\r\n\
+a=msid:streamB cam0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:ufrag1\r\n\
+a=ice-pwd:password1234567890123456\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:1\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=ssrc:777888 cname:legacy-pub\r\n\
+a=ssrc:777888 msid:- mic0\r\n";
+
+    let whip = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: whip_offer,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+
+    assert!(whip.answer_sdp.contains("a=msid-semantic: WMS\r\n"));
+    assert!(!whip.answer_sdp.contains("a=msid:"));
+
+    let whip_v = whip.video.as_ref().unwrap();
+    assert_eq!(
+        whip_v.msids,
+        vec![
+            Msid::with_track("streamA", "cam0"),
+            Msid::with_track("streamB", "cam0"),
+        ]
+    );
+    let whip_a = whip.audio.as_ref().unwrap();
+    assert_eq!(whip_a.msids, vec![Msid::no_stream("mic0")]);
+    assert_eq!(
+        whip.msid_semantic.to_summary_string(),
+        "WMS streamA streamB"
+    );
+
+    let whep_offer = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "whepU",
+        local_pwd: "whepPassword123456789012",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig {
+            default_stream_id: Some("live-fallback".to_owned()),
+            video_msids: whip_v.msids.clone(),
+            audio_msids: whip_a.msids.clone(),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+
+    assert!(
+        whep_offer
+            .answer_sdp
+            .contains("a=msid-semantic: WMS streamA streamB\r\n")
+    );
+    assert!(whep_offer.answer_sdp.contains("a=msid:streamA cam0\r\n"));
+    assert!(whep_offer.answer_sdp.contains("a=msid:streamB cam0\r\n"));
+    assert!(whep_offer.answer_sdp.contains("a=msid:- mic0\r\n"));
+    let whep_a = whep_offer.audio.as_ref().unwrap();
+    assert!(
+        !whep_offer
+            .answer_sdp
+            .contains(&format!("a=ssrc:{} msid:", whep_a.ssrc))
+    );
+}
+
+#[test]
+fn test_negotiate_whip_simulcast_rfc8851_rfc8853_and_sim_fallback() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let sim_offer = "\
+v=0\r\n\
+o=- 77 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:simUf\r\n\
+a=ice-pwd:simPassword1234567890123\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n\
+a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+a=rtpmap:97 rtx/90000\r\n\
+a=fmtp:97 apt=96\r\n\
+a=rid:h send max-width=1280;max-height=720;max-br=2500000\r\n\
+a=rid:m send max-width=640;max-height=360;max-br=800000\r\n\
+a=rid:l send max-width=320;max-height=180;max-br=250000\r\n\
+a=simulcast:send h;m;~l\r\n";
+
+    let whip = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: sim_offer,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+
+    assert_eq!(whip.extmap.rtp_stream_id, Some(10));
+    assert_eq!(whip.extmap.repaired_rtp_stream_id, Some(11));
+    assert!(
+        whip.answer_sdp
+            .contains("a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n")
+    );
+    assert!(
+        whip.answer_sdp
+            .contains("a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\n")
+    );
+    assert!(whip.answer_sdp.contains("a=rid:h recv\r\n"));
+    assert!(whip.answer_sdp.contains("a=rid:m recv\r\n"));
+    assert!(whip.answer_sdp.contains("a=rid:l recv\r\n"));
+    assert!(whip.answer_sdp.contains("a=simulcast:recv h;m;~l\r\n"));
+
+    let layers = &whip.video.as_ref().unwrap().simulcast_layers;
+    assert_eq!(layers.len(), 3);
+    assert_eq!(layers[0].rid, "h");
+    assert_eq!(layers[0].max_width, Some(1280));
+    assert!(!layers[0].paused);
+    assert_eq!(layers[2].rid, "l");
+    assert!(layers[2].paused);
+}
+
+#[test]
+fn test_vp8_whip_and_whep_offer_negotiation() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let vp8_offer = "\
+v=0\r\n\
+o=- 99 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 98 99\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:vp8Uf\r\n\
+a=ice-pwd:vp8Password1234567890123\r\n\
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:98 VP8/90000\r\n\
+a=rtpmap:99 rtx/90000\r\n\
+a=fmtp:99 apt=98\r\n";
+
+    let whip = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: vp8_offer,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+
+    let v = whip.video.as_ref().unwrap();
+    assert_eq!(v.codec, RtpVideoCodec::Vp8);
+    assert_eq!(v.payload_type, 98);
+    assert_eq!(v.rtx.map(|r| r.payload_type), Some(99));
+    assert!(whip.answer_sdp.contains("a=rtpmap:98 VP8/90000\r\n"));
+    assert!(!whip.answer_sdp.contains("H264"));
+
+    let whep_offer = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "whepU",
+        local_pwd: "whepPassword123456789012",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig {
+            preferred_video_codec: Some(VideoCodecCommon::VP8),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(whep_offer.video.as_ref().unwrap().codec, RtpVideoCodec::Vp8);
+    assert!(whep_offer.answer_sdp.contains("a=rtpmap:98 VP8/90000\r\n"));
+
+    let whep_vp9 = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "whepU9",
+        local_pwd: "whepPassword123456789012",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig {
+            preferred_video_codec: Some(VideoCodecCommon::VP9),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(whep_vp9.video.as_ref().unwrap().codec, RtpVideoCodec::Vp9);
+    assert!(whep_vp9.answer_sdp.contains("a=rtpmap:100 VP9/90000\r\n"));
+    assert!(whep_vp9.answer_sdp.contains("a=fmtp:100 profile-id=0\r\n"));
+
+    let whep_hevc = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "whepU265",
+        local_pwd: "whepPassword123456789012",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig {
+            preferred_video_codec: Some(VideoCodecCommon::HEVC),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(whep_hevc.video.as_ref().unwrap().codec, RtpVideoCodec::H265);
+    assert!(whep_hevc.answer_sdp.contains("a=rtpmap:104 H265/90000\r\n"));
+
+    let whep_av1 = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "whepUAv1",
+        local_pwd: "whepPassword123456789012",
+        cert_fingerprint: fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig {
+            preferred_video_codec: Some(VideoCodecCommon::AV1),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(whep_av1.video.as_ref().unwrap().codec, RtpVideoCodec::Av1);
+    assert!(whep_av1.answer_sdp.contains("a=rtpmap:106 AV1/90000\r\n"));
+    assert!(
+        whep_av1
+            .answer_sdp
+            .contains("a=fmtp:106 level-idx=8;profile=0;tier=0\r\n")
+    );
+}
+
+#[test]
+fn test_client_whip_simulcast_and_whep_offer_answer_roundtrip_with_server() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let cli_fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    let srv_fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let cli_cands = build_client_local_candidates(&ips, Some(51000), true);
+    let sim_specs = [
+        WhipSimulcastLayerSpec::new("h", 1001, Some(1002)).with_resolution(
+            1280,
+            720,
+            Some(2_500_000),
+        ),
+        WhipSimulcastLayerSpec::new("m", 2001, Some(2002)).with_resolution(640, 360, Some(800_000)),
+        WhipSimulcastLayerSpec::new("l", 3001, Some(3002))
+            .with_resolution(320, 180, Some(250_000))
+            .with_paused(true),
+    ];
+
+    let mut whip_cli = build_whip_client_offer(WhipClientOfferParams {
+        local_ufrag: "cliWhipU",
+        local_pwd: "cliWhipPassword1234567890",
+        cert_fingerprint: cli_fp,
+        local_candidates: &cli_cands,
+        stream_id: "live-cam",
+        video_codec: Some(RtpVideoCodec::Av1),
+        video_fmtp: None,
+        enable_video_rtx: true,
+        simulcast_layers: &sim_specs,
+        audio_codec: Some(RtpAudioCodec::Opus),
+        enable_trickle: true,
+    })
+    .unwrap();
+
+    let whip_srv = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &whip_cli.local_sdp,
+        local_ufrag: "srvWhipU",
+        local_pwd: "srvWhipPassword1234567890",
+        cert_fingerprint: srv_fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: Some(8000),
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    assert_eq!(whip_srv.video.as_ref().unwrap().codec, RtpVideoCodec::Av1);
+    assert_eq!(whip_srv.video.as_ref().unwrap().simulcast_layers.len(), 3);
+    assert_eq!(
+        whip_srv.video.as_ref().unwrap().simulcast_layers[0].ssrc,
+        Some(1001)
+    );
+    assert_eq!(
+        whip_srv.video.as_ref().unwrap().simulcast_layers[0].rtx_ssrc,
+        Some(1002)
+    );
+
+    apply_client_offer_answer(&mut whip_cli, &whip_srv.answer_sdp).unwrap();
+    assert_eq!(whip_cli.remote_ufrag, "srvWhipU");
+    assert!(whip_cli.remote_ice_lite);
+    assert_eq!(whip_cli.dtls_setup, SetupRole::Active);
+    assert_eq!(whip_cli.extmap.rtp_stream_id, Some(10));
+    assert_eq!(whip_cli.extmap.repaired_rtp_stream_id, Some(11));
+
+    // Now test WHEP Client-Offer negotiating AV1 from the server's active stream
+    let mut whep_cli = build_whep_client_offer(WhepClientOfferParams {
+        local_ufrag: "cliWhepU",
+        local_pwd: "cliWhepPassword1234567890",
+        cert_fingerprint: cli_fp,
+        local_candidates: &cli_cands,
+        want_video: true,
+        want_audio: true,
+        preferred_video_codec: None,
+        enable_trickle: true,
+    })
+    .unwrap();
+
+    let whep_srv = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhepPlay,
+        offer_sdp: &whep_cli.local_sdp,
+        local_ufrag: "srvWhepU",
+        local_pwd: "srvWhepPassword1234567890",
+        cert_fingerprint: srv_fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: Some(8000),
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig {
+            preferred_video_codec: Some(VideoCodecCommon::AV1),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    apply_client_offer_answer(&mut whep_cli, &whep_srv.answer_sdp).unwrap();
+    let whep_v = whep_cli.video.as_ref().unwrap();
+    assert_eq!(whep_v.codec, RtpVideoCodec::Av1);
+    assert_eq!(whep_v.payload_type, 106);
+    assert_eq!(whep_v.rtx.unwrap().payload_type, 107);
+    assert_eq!(
+        whep_v.remote_ssrc,
+        Some(whep_srv.video.as_ref().unwrap().ssrc)
+    );
+
+    // And test WHEP Server-Offer -> Client-Answer -> apply_whep_answer
+    let mut srv_offer_sess = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "srvOffU",
+        local_pwd: "srvOffPassword12345678901",
+        cert_fingerprint: srv_fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Full,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig {
+            preferred_video_codec: Some(VideoCodecCommon::HEVC),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let cli_ans_sess = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+        server_offer_sdp: &srv_offer_sess.answer_sdp,
+        local_ufrag: "cliAnsU",
+        local_pwd: "cliAnsPassword12345678901",
+        cert_fingerprint: cli_fp,
+        local_candidates: &cli_cands,
+        want_video: true,
+        want_audio: true,
+    })
+    .unwrap();
+    assert!(!cli_ans_sess.remote_ice_lite);
+    assert_eq!(cli_ans_sess.dtls_setup, SetupRole::Active);
+    assert_eq!(
+        cli_ans_sess.video.as_ref().unwrap().codec,
+        RtpVideoCodec::H265
+    );
+    apply_whep_answer(&mut srv_offer_sess, &cli_ans_sess.local_sdp).unwrap();
+    assert_eq!(srv_offer_sess.remote_ufrag, "cliAnsU");
+    assert_eq!(srv_offer_sess.dtls_setup, SetupRole::Passive);
+}
+
+fn pending_offers() -> (ClientNegotiatedSession, NegotiatedSession) {
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let client = build_whip_client_offer(WhipClientOfferParams {
+        local_ufrag: "pubU",
+        local_pwd: "pubPassword12345678901234",
+        cert_fingerprint: fp,
+        local_candidates: &[],
+        stream_id: "camera",
+        video_codec: Some(RtpVideoCodec::H264),
+        video_fmtp: None,
+        enable_video_rtx: true,
+        simulcast_layers: &[],
+        audio_codec: Some(RtpAudioCodec::Opus),
+        enable_trickle: false,
+    })
+    .unwrap();
+    let server = generate_whep_offer(WhepOfferParams {
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword12345678901234",
+        cert_fingerprint: fp,
+        candidate_ips: &[],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Full,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    (client, server)
+}
+
+// A WHIP client and a WHEP server both offer sendonly H264/Opus tracks.
+fn recvonly_answer(audio: u16, video: u16, feedback: &str) -> String {
+    format!(
+        "\
+v=0\r\n\
+o=- 12345 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 1 0\r\n\
+a=ice-ufrag:answerU\r\n\
+a=ice-pwd:answerPassword12345678901234\r\n\
+a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n\
+a=setup:active\r\n\
+m=audio {audio} UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=mid:1\r\n\
+a=recvonly\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+m=video {video} UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=mid:0\r\n\
+a=recvonly\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=extmap:5 {EXTMAP_URI_TRANSPORT_WIDE_CC}\r\n\
+{feedback}"
+    )
+}
+
+#[test]
+fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
+    let (mut client, mut server) = pending_offers();
+    let answer = recvonly_answer(0, 0, "");
+    let client_ssrc = client.video.as_ref().unwrap().ssrc;
+    let server_ssrc = server.video.as_ref().unwrap().ssrc;
+    assert!(apply_client_offer_answer(&mut client, &answer).is_err());
+    assert!(apply_whep_answer(&mut server, &answer).is_err());
+    assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+    assert!(client.audio.is_some() && server.audio.is_some());
+    assert_eq!(client.video.as_ref().unwrap().ssrc, client_ssrc);
+    assert_eq!(server.video.as_ref().unwrap().ssrc, server_ssrc);
+
+    let retry = recvonly_answer(9, 9, "a=rtcp-fb:96 transport-cc\r\n");
+    apply_client_offer_answer(&mut client, &retry).unwrap();
+    apply_whep_answer(&mut server, &retry).unwrap();
+    assert!(client.audio.is_some() && server.audio.is_some());
+    assert_eq!(client.video.unwrap().mid, "0");
+    assert_eq!(server.video.unwrap().mid, "0");
+    assert!(client.transport_cc && server.transport_cc);
+}
+
+#[test]
+fn answer_twcc_requires_feedback_on_the_accepted_payload() {
+    for (feedback, expected) in [
+        ("", false),
+        ("a=rtcp-fb:97 transport-cc\r\n", false),
+        ("a=rtcp-fb:* transport-cc\r\n", true),
+        ("a=rtcp-fb:96 transport-cc\r\n", true),
+    ] {
+        let (mut client, mut server) = pending_offers();
+        let answer = recvonly_answer(0, 9, feedback);
+        apply_client_offer_answer(&mut client, &answer).unwrap();
+        apply_whep_answer(&mut server, &answer).unwrap();
+        assert!(client.audio.is_none() && server.audio.is_none());
+        assert!(client.video.unwrap().rtx.is_none() && server.video.unwrap().rtx.is_none());
+        assert_eq!(client.transport_cc, expected, "{feedback:?}");
+        assert_eq!(server.transport_cc, expected, "{feedback:?}");
+        assert_eq!(client.extmap.transport_wide_cc, expected.then_some(5));
+        assert_eq!(server.extmap.transport_wide_cc, expected.then_some(5));
+    }
+}
+
+#[test]
+fn rejected_media_cannot_contribute_extensions_to_the_answer() {
+    let (mut client, mut server) = pending_offers();
+    let answer = recvonly_answer(9, 0, "a=rtcp-fb:96 transport-cc\r\n");
+    apply_client_offer_answer(&mut client, &answer).unwrap();
+    apply_whep_answer(&mut server, &answer).unwrap();
+    assert!(client.video.is_none() && server.video.is_none());
+    assert_eq!(client.audio.unwrap().mid, "1");
+    assert_eq!(server.audio.unwrap().mid, "1");
+    assert!(client.extmap.is_empty() && server.extmap.is_empty());
+    assert!(!client.transport_cc && !server.transport_cc);
+}
+
+#[test]
+fn inactive_or_unmatched_tracks_do_not_apply_remote_state() {
+    for answer in [
+        recvonly_answer(9, 9, "").replace("a=recvonly", "a=inactive"),
+        recvonly_answer(0, 9, "").replace("a=mid:0", "a=mid:unknown"),
+        recvonly_answer(0, 9, "").replace("H264/90000", "VP8/90000"),
+        recvonly_answer(0, 9, "").replace("a=setup:active", "a=setup:actpass"),
+    ] {
+        let (mut client, mut server) = pending_offers();
+        assert!(apply_client_offer_answer(&mut client, &answer).is_err());
+        assert!(apply_whep_answer(&mut server, &answer).is_err());
+        assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        assert!(client.audio.is_some() && server.audio.is_some());
+        assert!(client.video.unwrap().rtx.is_some() && server.video.unwrap().rtx.is_some());
+    }
+}
+
+#[test]
+fn bundled_only_offer_keeps_its_zero_port_track_without_enabling_unconfirmed_twcc() {
+    let (client, _) = pending_offers();
+    let offer = client
+        .local_sdp
+        .replace("m=audio 9", "m=audio 0")
+        .replace("a=mid:1\r\n", "a=mid:1\r\na=bundle-only\r\n")
+        .replace("a=rtcp-fb:96 transport-cc\r\n", "")
+        .replace("a=rtcp-fb:111 transport-cc\r\n", "");
+    let answer = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &offer,
+        local_ufrag: "srvUfrag",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+        candidate_ips: &[],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    }).unwrap();
+    assert_eq!(answer.audio.unwrap().mid, "1");
+    assert!(answer.video.is_some());
+    assert!(!answer.transport_cc);
+    assert!(!answer.answer_sdp.contains(EXTMAP_URI_TRANSPORT_WIDE_CC));
+}

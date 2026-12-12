@@ -4,7 +4,6 @@ pub mod parameters;
 
 use codec_opus::packet::OpusPacketSummary;
 use tokio_util::bytes::Bytes;
-use utils::traits::buffer::GenericSequencer;
 
 use crate::{
     errors::RtpError,

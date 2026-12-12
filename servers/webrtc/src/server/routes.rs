@@ -1,0 +1,313 @@
+//! Packet and signaling routing. The dispatcher is the only writer of these
+//! tables. No operation here waits for a session or the stream center.
+use std::{collections::HashMap, net::SocketAddr};
+
+use server_utils::contracts::webrtc::WebRtcSignalingError;
+use stun_proto::tx_pool::extract_transaction_tag;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    demux::{DemuxKind, demux_packet},
+    ice::extract_local_ufrag,
+    obs::WebRtcServerObs,
+    session::{IncomingPacket, SessionCommand, SessionNotify},
+    transport::TransportId,
+};
+
+// The dispatcher is the sole producer. Leave capacity for signaling during
+// a packet burst and one final slot for DELETE during a signaling burst.
+const CONTROL_RESERVE: usize = 8;
+
+type Reply<T> = oneshot::Sender<Result<T, WebRtcSignalingError>>;
+
+#[derive(Clone)]
+struct SessionEntry {
+    session_id: String,
+    cmd_tx: mpsc::Sender<SessionCommand>,
+}
+
+impl SessionEntry {
+    fn packet(&self, pkt: IncomingPacket) {
+        if self.cmd_tx.capacity() > CONTROL_RESERVE {
+            let _ = self.cmd_tx.try_send(SessionCommand::Packet(pkt));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SessionRoutes {
+    ufrag_routes: HashMap<String, SessionEntry>,
+    addr_routes: HashMap<SocketAddr, SessionEntry>,
+    tag_routes: HashMap<u32, SessionEntry>,
+    tcp_routes: HashMap<u64, SessionEntry>,
+    sessions: HashMap<String, SessionEntry>,
+}
+
+impl SessionRoutes {
+    pub fn has_tag(&self, tag: u32) -> bool {
+        self.tag_routes.contains_key(&tag)
+    }
+
+    pub fn register(
+        &mut self,
+        tag: u32,
+        session_id: String,
+        local_ufrag: String,
+        cmd_tx: mpsc::Sender<SessionCommand>,
+    ) {
+        let entry = SessionEntry {
+            session_id: session_id.clone(),
+            cmd_tx,
+        };
+        self.tag_routes.insert(tag, entry.clone());
+        self.ufrag_routes.insert(local_ufrag, entry.clone());
+        self.sessions.insert(session_id, entry);
+    }
+
+    pub fn tcp_closed(&mut self, conn_id: u64) {
+        self.tcp_routes.remove(&conn_id);
+    }
+
+    pub fn control<T>(
+        &self,
+        session_id: &str,
+        responder: Reply<T>,
+        command: impl FnOnce(Reply<T>) -> SessionCommand,
+    ) {
+        let error = match self.sessions.get(session_id) {
+            Some(entry) => match entry.cmd_tx.try_reserve() {
+                Ok(permit) if entry.cmd_tx.capacity() > 0 => {
+                    permit.send(command(responder));
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    WebRtcSignalingError::NotFound(format!("session closed: {session_id}"))
+                }
+                _ => WebRtcSignalingError::Internal(format!(
+                    "session command queue busy: {session_id}"
+                )),
+            },
+            None => WebRtcSignalingError::NotFound(format!("session not found: {session_id}")),
+        };
+        let _ = responder.send(Err(error));
+    }
+
+    pub fn delete(&mut self, session_id: &str) -> bool {
+        let Some(entry) = self.remove(session_id) else {
+            return false;
+        };
+        // Even if the receiver is already closed or saturated, dropping the
+        // final sender guarantees shutdown once it drains its bounded backlog.
+        let _ = entry.cmd_tx.try_send(SessionCommand::Close);
+        true
+    }
+
+    fn remove(&mut self, session_id: &str) -> Option<SessionEntry> {
+        let entry = self.sessions.remove(session_id)?;
+        // A late Closed notification must never remove a replacement route.
+        self.tag_routes.retain(|_, v| v.session_id != session_id);
+        self.ufrag_routes.retain(|_, v| v.session_id != session_id);
+        self.tcp_routes.retain(|_, v| v.session_id != session_id);
+        self.addr_routes.retain(|_, v| v.session_id != session_id);
+        Some(entry)
+    }
+
+    pub fn dispatch_packet(
+        &mut self,
+        pkt: IncomingPacket,
+        notify_rx: &mut mpsc::UnboundedReceiver<SessionNotify>,
+    ) {
+        while let Ok(notify) = notify_rx.try_recv() {
+            self.handle_session_notify(notify);
+        }
+
+        if let TransportId::Tcp(conn_id) = pkt.transport_id
+            && let Some(entry) = self.tcp_routes.get(&conn_id)
+        {
+            entry.packet(pkt);
+            return;
+        }
+
+        if matches!(pkt.transport_id, TransportId::UdpV4 | TransportId::UdpV6)
+            && let Some(entry) = self.addr_routes.get(&pkt.src_addr)
+        {
+            entry.packet(pkt);
+            return;
+        }
+
+        let kind = demux_packet(&pkt.data);
+        if kind == DemuxKind::Stun {
+            if let Some(ufrag) = extract_local_ufrag(&pkt.data) {
+                if let Some(entry) = self.ufrag_routes.get(&ufrag).cloned() {
+                    if let TransportId::Tcp(conn_id) = pkt.transport_id {
+                        self.tcp_routes.insert(conn_id, entry.clone());
+                    }
+                    entry.packet(pkt);
+                } else {
+                    WebRtcServerObs::on_unknown_ufrag(pkt.src_addr, &ufrag);
+                    tracing::warn!(
+                        src = %pkt.src_addr,
+                        ufrag = %ufrag,
+                        "WebRtcServer STUN packet for unknown ufrag"
+                    );
+                }
+                return;
+            }
+
+            if let Some(tag) = extract_transaction_tag(&pkt.data)
+                && let Some(entry) = self.tag_routes.get(&tag)
+            {
+                entry.packet(pkt);
+                return;
+            }
+
+            WebRtcServerObs::on_missing_ufrag(pkt.src_addr);
+            tracing::warn!(
+                src = %pkt.src_addr,
+                len = pkt.data.len(),
+                "WebRtcServer failed to route STUN packet by ufrag or session_tag"
+            );
+        } else {
+            WebRtcServerObs::on_unbound_non_stun(pkt.src_addr, kind);
+            tracing::warn!(
+                src = %pkt.src_addr,
+                kind = ?kind,
+                len = pkt.data.len(),
+                "WebRtcServer received non-STUN packet from unbound peer"
+            );
+        }
+    }
+
+    pub fn handle_session_notify(&mut self, notify: SessionNotify) {
+        match notify {
+            SessionNotify::PeerAddrBound {
+                session_id,
+                peer_addr,
+            } => {
+                self.addr_routes.retain(|_, v| v.session_id != session_id);
+                if let Some(entry) = self.sessions.get(&session_id).cloned() {
+                    self.addr_routes.insert(peer_addr, entry);
+                }
+            }
+            SessionNotify::UfragRotated {
+                session_id,
+                new_ufrag,
+            } => {
+                if let Some(entry) = self.sessions.get(&session_id).cloned() {
+                    self.ufrag_routes.insert(new_ufrag, entry);
+                }
+            }
+            SessionNotify::UfragRetired {
+                session_id,
+                old_ufrag,
+            } => {
+                if self
+                    .ufrag_routes
+                    .get(&old_ufrag)
+                    .is_some_and(|e| e.session_id == session_id)
+                {
+                    self.ufrag_routes.remove(&old_ufrag);
+                }
+            }
+            SessionNotify::Closed { session_id, .. } => {
+                self.remove(&session_id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_bursts_leave_room_for_control_and_delete() {
+        let mut routes = SessionRoutes::default();
+        let (tx, mut rx) = mpsc::channel(CONTROL_RESERVE + 1);
+        routes.register(42, "active".into(), "user".into(), tx);
+        let peer_addr = "127.0.0.1:9000".parse().unwrap();
+        routes.handle_session_notify(SessionNotify::PeerAddrBound {
+            session_id: "active".into(),
+            peer_addr,
+        });
+        let (_, mut notifications) = mpsc::unbounded_channel();
+        for _ in 0..100 {
+            routes.dispatch_packet(
+                IncomingPacket {
+                    transport_id: TransportId::UdpV4,
+                    src_addr: peer_addr,
+                    tcp_tx: None,
+                    data: vec![0x80, 96],
+                },
+                &mut notifications,
+            );
+        }
+        assert_eq!(rx.len(), 1);
+        for n in 0..CONTROL_RESERVE {
+            let (tx, mut reply) = oneshot::channel();
+            routes.control("active", tx, |responder| SessionCommand::SelectLayer {
+                encoding_id: None,
+                responder,
+            });
+            if n + 1 == CONTROL_RESERVE {
+                assert!(matches!(
+                    reply.try_recv(),
+                    Ok(Err(WebRtcSignalingError::Internal(_)))
+                ));
+            } else {
+                assert!(matches!(
+                    reply.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+            }
+        }
+        assert!(routes.delete("active"));
+        assert!(!routes.delete("active"));
+        assert!(rx.is_closed());
+        assert!(matches!(rx.try_recv(), Ok(SessionCommand::Packet(_))));
+        for _ in 1..CONTROL_RESERVE {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(SessionCommand::SelectLayer { .. })
+            ));
+        }
+        assert!(matches!(rx.try_recv(), Ok(SessionCommand::Close)));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn late_close_after_delete_cannot_erase_reused_routes() {
+        let mut routes = SessionRoutes::default();
+        let peer_addr = "127.0.0.1:9001".parse().unwrap();
+        let mut receivers = Vec::new();
+        for id in ["old", "new"] {
+            let (tx, rx) = mpsc::channel(1);
+            if id == "old" {
+                // DELETE must revoke every producer even when no slot remains.
+                tx.try_send(SessionCommand::Close).unwrap();
+            }
+            routes.register(7, id.into(), "reused".into(), tx);
+            routes.handle_session_notify(SessionNotify::PeerAddrBound {
+                session_id: id.into(),
+                peer_addr,
+            });
+            routes.tcp_routes.insert(1, routes.sessions[id].clone());
+            if id == "old" {
+                assert!(routes.delete(id));
+                assert!(rx.is_closed());
+            }
+            receivers.push(rx);
+        }
+        routes.handle_session_notify(SessionNotify::Closed {
+            session_id: "old".into(),
+            session_tag: 7,
+            ufrags: vec!["reused".into()],
+            peer_addr: Some(peer_addr),
+        });
+        assert_eq!(routes.tag_routes[&7].session_id, "new");
+        assert_eq!(routes.ufrag_routes["reused"].session_id, "new");
+        assert_eq!(routes.addr_routes[&peer_addr].session_id, "new");
+        assert_eq!(routes.tcp_routes[&1].session_id, "new");
+        assert!(!receivers[1].is_closed());
+    }
+}

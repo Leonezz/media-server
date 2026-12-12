@@ -12,10 +12,7 @@ use codec_av1::{
     seq::{Av1SequenceHeader, inspect_av1_obus},
 };
 use tokio_util::bytes::{Bytes, BytesMut};
-use utils::{
-    random::{random_u16, random_u32},
-    traits::buffer::GenericSequencer,
-};
+use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteReader, ByteWriter, WireDecode};
 
 use crate::{
