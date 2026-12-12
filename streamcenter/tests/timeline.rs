@@ -8,18 +8,15 @@ use codec_common::{
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
 };
 use media_core::MediaFrame;
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use stream_center::{
-    events::{
-        EndpointInfo, PublishRequest, SubscribeRequest, Subscription, TrackRevision, TrackState,
-    },
+    events::{PublishRequest, SubscribeRequest, Subscription, TrackRevision, TrackState},
     mix_queue::MixQueue,
     stream_center::{StreamCenter, StreamCenterHandle},
-    stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
+    stream_source::{PlayProtocol, PublishProtocol},
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
+use stream_types::{LayerId, LayerSelection, PlaybackOptions};
 use tokio::time::timeout;
 use tokio_util::bytes::Bytes;
 
@@ -129,7 +126,11 @@ async fn short_bursts_wake_without_another_packet_and_unpublish_flushes_pending_
             .await
             .unwrap();
         let mut sub = tx
-            .subscribe(SubscribeRequest::new(PlayProtocol::RTMP, id.clone()))
+            .subscribe(SubscribeRequest::current(
+                PlayProtocol::RTMP,
+                id.clone(),
+                Default::default(),
+            ))
             .await
             .unwrap();
         for i in 0..10 {
@@ -177,7 +178,11 @@ async fn live_and_late_subscribers_observe_consistent_decoder_generations() {
         .await
         .unwrap();
     let mut live = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     for frame in [
@@ -217,12 +222,13 @@ async fn live_and_late_subscribers_observe_consistent_decoder_generations() {
         }
     }
     assert_eq!(widths, [320, 320, 640, 640, 640]);
-    let opts = HashMap::from([("backtraceGopCnt".to_owned(), "2".to_owned())]);
+    let opts = PlaybackOptions::new(Default::default(), 2usize.into(), Default::default()).unwrap();
     let mut late = tx
-        .subscribe(SubscribeRequest {
-            context: opts.clone(),
-            ..SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone())
-        })
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            opts.clone(),
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -245,10 +251,11 @@ async fn live_and_late_subscribers_observe_consistent_decoder_generations() {
         Some(MediaFrame::AudioConfig { .. })
     ) {}
     let mut after_audio = tx
-        .subscribe(SubscribeRequest {
-            context: opts.clone(),
-            ..SubscribeRequest::new(PlayProtocol::RTMP, id.clone())
-        })
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id.clone(),
+            opts.clone(),
+        ))
         .await
         .unwrap();
     let mut keys = 0;
@@ -263,10 +270,11 @@ async fn live_and_late_subscribers_observe_consistent_decoder_generations() {
         .await
         .unwrap();
     let fresh = tx
-        .subscribe(SubscribeRequest {
-            context: opts.clone(),
-            ..SubscribeRequest::new(PlayProtocol::RTMP, id.clone())
-        })
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id.clone(),
+            opts.clone(),
+        ))
         .await
         .unwrap();
     assert_ne!(
@@ -285,8 +293,11 @@ async fn cancelled_subscribe_replies_release_quiet_stream_registrations() {
         .await
         .unwrap();
     for cancel_before_send in [true, false] {
-        let mut reply =
-            Box::pin(tx.subscribe(SubscribeRequest::new(PlayProtocol::WebRTC, id.clone())));
+        let mut reply = Box::pin(tx.subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        )));
         assert!(futures::poll!(&mut reply).is_pending());
         if !cancel_before_send {
             assert_eq!(tx.describe(&id).await.unwrap().subscribers.len(), 1);
@@ -306,7 +317,11 @@ async fn publisher_eof_flushes_and_old_subscriber_cannot_control_a_replacement()
         .await
         .unwrap();
     let mut sub = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::RTMP, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     publisher.send(audio(10)).await.unwrap();
@@ -368,7 +383,11 @@ async fn live_only_keeps_headers_and_waits_for_the_next_keyframe() {
         .await
         .unwrap();
     let mut existing = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     for frame in [
@@ -385,16 +404,21 @@ async fn live_only_keeps_headers_and_waits_for_the_next_keyframe() {
             dts
         );
     }
-    let opts = HashMap::from([("backtraceGopCnt".to_owned(), "0".to_owned())]);
+    let opts = PlaybackOptions::new(Default::default(), 0usize.into(), Default::default()).unwrap();
     let mut live = tx
-        .subscribe(SubscribeRequest {
-            context: opts.clone(),
-            ..SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone())
-        })
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            opts.clone(),
+        ))
         .await
         .unwrap();
     let mut cached = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     assert!(matches!(
@@ -427,7 +451,11 @@ async fn replay_eviction_does_not_interrupt_a_live_decoder() {
         .await
         .unwrap();
     let mut existing = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     // Only the cached keyframe is evicted. The existing viewer has already received it.
@@ -447,7 +475,11 @@ async fn replay_eviction_does_not_interrupt_a_live_decoder() {
         );
     }
     let mut late = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     for frame in [video(60_014, 640, false), video(60_015, 640, true)] {
@@ -471,6 +503,7 @@ async fn layer_replay_uses_one_rendition_and_interleaves_shared_audio() {
             stream_id: id.clone(),
             protocol: PublishProtocol::WebRTC,
             endpoint: EndpointInfo::default(),
+            attributes: Default::default(),
             track_ids: stream_center::events::StreamTrackIds {
                 simulcast_rids: vec!["h".into(), "l".into()],
                 ..Default::default()
@@ -481,7 +514,11 @@ async fn layer_replay_uses_one_rendition_and_interleaves_shared_audio() {
     let low = |frame: MediaFrame| frame.with_video_layer(Some("l".into()));
     let high = |frame: MediaFrame| frame.with_video_layer(Some("h".into()));
     let mut witness = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     for frame in [
@@ -504,16 +541,19 @@ async fn layer_replay_uses_one_rendition_and_interleaves_shared_audio() {
             dts
         );
     }
-    for count in ["2", "1", "0"] {
-        let opts = HashMap::from([
-            ("layer".to_owned(), "l".to_owned()),
-            ("backtraceGopCnt".to_owned(), count.to_owned()),
-        ]);
+    for count in [2usize, 1, 0] {
+        let opts = PlaybackOptions::new(
+            Default::default(),
+            count.into(),
+            LayerSelection::Fixed(LayerId::new("l".into()).unwrap()),
+        )
+        .unwrap();
         let mut sub = tx
-            .subscribe(SubscribeRequest {
-                context: opts.clone(),
-                ..SubscribeRequest::new(PlayProtocol::HTTPFLV, id.clone())
-            })
+            .subscribe(SubscribeRequest::current(
+                PlayProtocol::HTTPFLV,
+                id.clone(),
+                opts.clone(),
+            ))
             .await
             .unwrap();
         assert_eq!(sub.selected_layer(), Some("l"));
@@ -538,8 +578,8 @@ async fn layer_replay_uses_one_rendition_and_interleaves_shared_audio() {
         assert_eq!(
             frames,
             match count {
-                "2" => vec![10, 15, 20, 25],
-                "1" => vec![20, 25],
+                2 => vec![10, 15, 20, 25],
+                1 => vec![20, 25],
                 _ => vec![],
             }
         );
@@ -575,7 +615,11 @@ async fn auto_selection_skips_a_higher_layer_without_a_keyframe() {
         .await
         .unwrap();
     let mut witness = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::WebRTC, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     for (rid, frame) in [
@@ -592,7 +636,11 @@ async fn auto_selection_skips_a_higher_layer_without_a_keyframe() {
     }
     assert_eq!(next_video(&mut witness).await.video_layer(), Some("l"));
     let mut late = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::WebRTC, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     assert_eq!(late.selected_layer(), Some("l"));
@@ -603,7 +651,7 @@ async fn auto_selection_skips_a_higher_layer_without_a_keyframe() {
 async fn negotiated_subscription_checks_the_selected_rid_before_replay_or_feedback() {
     use stream_center::{
         errors::StreamCenterError,
-        events::{NegotiationSnapshot, RevisionPolicy, StreamTrackIds, SubscribeCondition},
+        events::{NegotiationSnapshot, RevisionPolicy, StreamTrackIds},
     };
     let (tx, id) = center();
     let mut publisher = tx
@@ -619,10 +667,16 @@ async fn negotiated_subscription_checks_the_selected_rid_before_replay_or_feedba
         .unwrap();
     let desc = tx.describe(&id).await.unwrap();
     assert_eq!(desc.selected_layer.as_deref(), Some("high"));
-    let plan = |policy| NegotiationSnapshot::from_description(&desc, policy).restrict(false, true);
-    let request = |plan| SubscribeRequest {
-        condition: SubscribeCondition::Negotiated(plan),
-        ..SubscribeRequest::new(PlayProtocol::WebRTC, id.clone())
+    let plan = |policy| NegotiationSnapshot::from_description(&desc, policy);
+    let request = |plan| {
+        SubscribeRequest::negotiated(
+            PlayProtocol::WebRTC,
+            plan,
+            PlaybackOptions::default(),
+            false,
+            true,
+        )
+        .unwrap()
     };
     let low = |frame: MediaFrame| frame.with_video_layer(Some("low".into()));
     let high = |frame: MediaFrame| frame.with_video_layer(Some("high".into()));
@@ -727,10 +781,11 @@ async fn negotiated_subscription_checks_the_selected_rid_before_replay_or_feedba
         Err(StreamCenterError::PublicationChanged)
     ));
     assert!(matches!(
-        tx.subscribe(SubscribeRequest {
-            condition: SubscribeCondition::SamePublication(desc.key()),
-            ..SubscribeRequest::new(PlayProtocol::MoQ, id.clone())
-        })
+        tx.subscribe(SubscribeRequest::same_publication(
+            PlayProtocol::MoQ,
+            desc.key(),
+            Default::default()
+        ))
         .await,
         Err(StreamCenterError::PublicationChanged)
     ));

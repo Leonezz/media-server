@@ -2,13 +2,13 @@
 use std::{io, net::SocketAddr, time::Instant};
 
 use rtp_session::clock::ClockAnchor;
+use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use stream_center::{
     control::StreamControl,
     events::{NegotiationSnapshot, Publication, Subscription},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
-    stream_source::StreamIdentifier,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -35,12 +35,12 @@ const EGRESS_BATCH_CAP: usize = 64;
 #[derive(Debug)]
 enum ActiveRtspRole {
     Idle,
-    Announced(StreamIdentifier),
+    Announced(AuthorizedRequest<PublishIntent>),
     Publishing(Publication),
     Described {
         negotiation: NegotiationSnapshot,
         selected_layer: Option<String>,
-        layer_required: bool,
+        description: AuthorizedRequest<DescribeIntent>,
     },
     Playing(Subscription),
 }

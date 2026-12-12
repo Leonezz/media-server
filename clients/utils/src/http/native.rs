@@ -13,7 +13,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, transport::MaybeTlsStream,
+        HttpResponseHead, message::response_header_value, transport::MaybeTlsStream,
     },
     tap::{
         HttpBodyKind, MAX_HTTP_HEAD_BYTES, NoopTap, TapDir, TapEvent, TapSignalingEvent, WireTap,
@@ -190,9 +190,7 @@ impl Http1ClientCodec {
                 if let Some(cl_str) = head.header("Content-Length") {
                     let len = cl_str.trim().parse::<u64>().map_err(|e| {
                         tap_failed_response_head(tap, &raw_head);
-                        ClientUtilsError::HttpProtocol(format!(
-                            "invalid Content-Length '{cl_str}': {e}"
-                        ))
+                        ClientUtilsError::HttpProtocol(format!("invalid Content-Length: {e}"))
                     })?;
                     if len == 0 {
                         self.state = BodyFraming::Idle;
@@ -443,22 +441,22 @@ fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<HttpResponseHea
     let status_line = std::str::from_utf8(status_line)
         .map_err(|e| ClientUtilsError::HttpProtocol(format!("non-UTF8 HTTP status line: {e}")))?;
 
-    let (version, rest) = status_line.split_once(' ').ok_or_else(|| {
-        ClientUtilsError::HttpProtocol(format!("malformed HTTP status line: {status_line}"))
-    })?;
+    let (version, rest) = status_line
+        .split_once(' ')
+        .ok_or_else(|| ClientUtilsError::HttpProtocol("malformed HTTP status line".into()))?;
     if !version.starts_with("HTTP/1.") {
-        return Err(ClientUtilsError::HttpProtocol(format!(
-            "unsupported HTTP version: {version}"
-        )));
+        return Err(ClientUtilsError::HttpProtocol(
+            "unsupported HTTP version".into(),
+        ));
     }
     let rest = rest.trim_start();
     let (status_str, reason) = match rest.split_once(' ') {
         Some((code, r)) => (code, r.trim()),
         None => (rest, ""),
     };
-    let status = status_str.parse::<u16>().map_err(|e| {
-        ClientUtilsError::HttpProtocol(format!("invalid HTTP status code '{status_str}': {e}"))
-    })?;
+    let status = status_str
+        .parse::<u16>()
+        .map_err(|e| ClientUtilsError::HttpProtocol(format!("invalid HTTP status code: {e}")))?;
 
     let mut headers = Vec::new();
     for line in lines {
@@ -478,20 +476,7 @@ fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<HttpResponseHea
             ));
         }
         let name = std::str::from_utf8(name).expect("ASCII field name");
-        if !val.is_ascii()
-            && ["Content-Length", "Transfer-Encoding", "Connection"]
-                .iter()
-                .any(|field| name.eq_ignore_ascii_case(field))
-        {
-            return Err(ClientUtilsError::HttpProtocol(
-                "non-ASCII HTTP framing field".into(),
-            ));
-        }
-        let value = match std::str::from_utf8(val) {
-            Ok(text) => text.trim().to_owned(),
-            Err(_) => val.trim_ascii().iter().copied().map(char::from).collect(),
-        };
-        headers.push((name.to_owned(), value));
+        headers.push((name.to_owned(), response_header_value(name, val)?));
     }
 
     Ok(HttpResponseHead {
@@ -623,10 +608,10 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
                         ));
                     }
                 }
-                other => {
-                    return Err(ClientUtilsError::HttpProtocol(format!(
-                        "unexpected codec state while reading headers: {other:?}"
-                    )));
+                _ => {
+                    return Err(ClientUtilsError::HttpProtocol(
+                        "unexpected codec state while reading headers".into(),
+                    ));
                 }
             }
         }
@@ -666,10 +651,10 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
                         return Ok(None);
                     }
                 }
-                other => {
-                    return Err(ClientUtilsError::HttpProtocol(format!(
-                        "unexpected codec output while reading body: {other:?}"
-                    )));
+                _ => {
+                    return Err(ClientUtilsError::HttpProtocol(
+                        "unexpected codec output while reading body".into(),
+                    ));
                 }
             }
         }

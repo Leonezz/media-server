@@ -30,7 +30,7 @@ async fn test_reverse_control_channel_and_throttling() {
     let sub_res = tx
         .subscribe(SubscribeRequest {
             endpoint: EndpointInfo::new(Some("whep-sess-1".into()), None),
-            ..SubscribeRequest::new(PlayProtocol::WebRTC, stream_id.clone())
+            ..SubscribeRequest::current(PlayProtocol::WebRTC, stream_id.clone(), Default::default())
         })
         .await
         .unwrap();
@@ -153,6 +153,7 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
             protocol: PublishProtocol::WebRTC,
             stream_id: stream_id.clone(),
             endpoint: EndpointInfo::new(Some("whip-sim".into()), None),
+            attributes: Default::default(),
             track_ids: StreamTrackIds {
                 simulcast_rids: vec!["h".into(), "m".into(), "l".into()],
                 ..Default::default()
@@ -184,21 +185,27 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
 
     // 1. Default subscriber (`auto`) gets `h`; explicit `?layer=l` subscriber gets `l`
     let mut sub_auto = tx
-        .subscribe(SubscribeRequest::new(
+        .subscribe(SubscribeRequest::current(
             PlayProtocol::WebRTC,
             stream_id.clone(),
+            Default::default(),
         ))
         .await
         .unwrap();
     assert_eq!(sub_auto.available_layers(), vec!["h", "m", "l"]);
 
-    let mut low_ctx = HashMap::new();
-    low_ctx.insert("layer".to_string(), "l".to_string());
+    let low_options = stream_types::PlaybackOptions::new(
+        Default::default(),
+        Default::default(),
+        stream_types::LayerSelection::Fixed(stream_types::LayerId::new("l".into()).unwrap()),
+    )
+    .unwrap();
     let mut sub_low = tx
-        .subscribe(SubscribeRequest {
-            context: low_ctx,
-            ..SubscribeRequest::new(PlayProtocol::WebRTC, stream_id.clone())
-        })
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            stream_id.clone(),
+            low_options,
+        ))
         .await
         .unwrap();
     assert_eq!(sub_low.selected_layer(), Some("l"));
@@ -370,7 +377,11 @@ async fn stalled_source_requests_do_not_block_another_publication() {
                 result_sender: describe_tx,
             },
             StreamCenterEvent::Subscribe {
-                request: SubscribeRequest::new(PlayProtocol::WebRTC, slow.clone()),
+                request: SubscribeRequest::current(
+                    PlayProtocol::WebRTC,
+                    slow.clone(),
+                    Default::default(),
+                ),
                 result_sender: subscribe_tx,
             },
             StreamCenterEvent::SelectLayer {
@@ -448,7 +459,7 @@ async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair(
     use crate::{
         obs::{StreamNode, StreamSourceObs},
         signal::StreamSignal,
-        stream_source::{ParsedContext, StreamSource, SubscribeHandler},
+        stream_source::{StreamSource, SubscribeHandler},
     };
     use std::sync::Arc;
     use tokio::sync::mpsc;
@@ -493,8 +504,8 @@ async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair(
                     negotiation: None,
                     _on_remove: tokio_util::sync::CancellationToken::new().drop_guard(),
                     endpoint: Default::default(),
-                    context: Default::default(),
-                    parsed_context: ParsedContext::from(&HashMap::new()),
+                    attributes: Default::default(),
+                    options: Default::default(),
                     data_sender,
                     stat: Default::default(),
                     play_protocol: PlayProtocol::WebRTC,
@@ -629,7 +640,10 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     let mut center = StreamCenter::new();
     let publisher = local_publish(&mut center, &id);
     let (tx, rx) = oneshot::channel();
-    center.process_subscribe_event(SubscribeRequest::new(PlayProtocol::WebRTC, id.clone()), tx);
+    center.process_subscribe_event(
+        SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default()),
+        tx,
+    );
     let mut sub = rx.await.unwrap().unwrap();
     center.sources.abort_all();
     let joined = center.sources.join_next_with_id().await.unwrap();
@@ -656,7 +670,10 @@ async fn subscription_close_transfers_cleanup_once_even_when_cancelled() {
     let id = source_id("quiet");
     let _publisher = local_publish(&mut center, &id);
     let (tx, rx) = oneshot::channel();
-    center.process_subscribe_event(SubscribeRequest::new(PlayProtocol::RTMP, id.clone()), tx);
+    center.process_subscribe_event(
+        SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default()),
+        tx,
+    );
     let sub = rx.await.unwrap().unwrap();
     let mut close = Box::pin(sub.close());
     assert!(futures::poll!(&mut close).is_pending());
@@ -677,7 +694,10 @@ async fn subscription_close_waits_for_release_when_publication_is_closing() {
         let id = source_id("simultaneous-close");
         let publisher = local_publish(&mut center, &id);
         let (tx, rx) = oneshot::channel();
-        center.process_subscribe_event(SubscribeRequest::new(PlayProtocol::RTMP, id.clone()), tx);
+        center.process_subscribe_event(
+            SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default()),
+            tx,
+        );
         let sub = rx.await.unwrap().unwrap();
 
         // Keep the source alive and its unsubscribe command undelivered.
@@ -733,7 +753,10 @@ async fn cancelled_registration_does_not_request_a_keyframe_or_register() {
         blocked_tx,
     );
     let (tx, rx) = oneshot::channel();
-    center.process_subscribe_event(SubscribeRequest::new(PlayProtocol::WebRTC, id.clone()), tx);
+    center.process_subscribe_event(
+        SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default()),
+        tx,
+    );
     let mut signal = blocked.recv().await.unwrap();
     drop(rx);
     let StreamSignal::Subscribe { responder, .. } = &mut signal else {

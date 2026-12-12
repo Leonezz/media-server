@@ -14,7 +14,7 @@ use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use futures::StreamExt;
 use media_core::MediaFrame;
 use server_utils::{
-    auth::{AuthCredential, AuthDecision, AuthFuture, AuthMiddleware, AuthRequest},
+    auth::{AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthRequest},
     contracts::webrtc::IceMode,
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -174,13 +174,13 @@ pub(super) async fn server_offer_and_bearer_auth() {
     struct BearerTokenAuth;
 
     impl AuthMiddleware for BearerTokenAuth {
-        fn authenticate<'a>(&'a self, request: &'a AuthRequest) -> AuthFuture<'a> {
+        fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
             Box::pin(async move {
-                match &request.credential {
+                match request.credential {
                     AuthCredential::Bearer(token) if token == "webrtc-secret-2026" => {
-                        AuthDecision::Allow
+                        Ok(server_utils::auth::Grant::default())
                     }
-                    _ => AuthDecision::unauthorized("Bearer token required"),
+                    _ => Err(AuthError::unauthorized("Bearer token required")),
                 }
             })
         }

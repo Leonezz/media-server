@@ -16,9 +16,10 @@ use stream_center::{
     errors::StreamCenterError,
     events::{Publication, PublishRequest},
     stream_center::StreamCenter,
-    stream_source::{PublishProtocol, StreamIdentifier},
+    stream_source::PublishProtocol,
     test_support::{self, StreamCenterEvent},
 };
+use stream_types::StreamIdentifier;
 use tokio::io::DuplexStream;
 use tokio_util::{bytes::Bytes, codec::Framed};
 use wire_codec::{WireDecode, WireEncode};
@@ -311,9 +312,13 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
     assert_eq!(res.status(), RtspStatus::OK);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn rtsp_observability_introspection_and_topology() {
-    let (obs_hub, _layer) = observability::ObservabilityHub::with_defaults();
+    use tracing_subscriber::layer::SubscriberExt;
+
+    // The tracing dispatcher and the session tasks share the current thread.
+    let (obs_hub, layer) = observability::ObservabilityHub::with_defaults();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
     let mut center = StreamCenter::with_observability(obs_hub.clone());
     let stream_center_tx = center.handle();
     tokio::spawn(async move {
@@ -349,7 +354,8 @@ async fn rtsp_observability_introspection_and_topology() {
         .version(RtspVersion::V1)
         .header(RtspHeader::CSeq, "1")
         .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
-        .body(TEST_SDP.to_owned())
+        .header(RtspHeader::Authorization, "Bearer PRIVATE_AUTH_MARKER")
+        .body(TEST_SDP.replace("streamid=0", "streamid=0?key=PRIVATE_SDP_MARKER"))
         .build()
         .unwrap();
     assert_eq!(
@@ -362,7 +368,7 @@ async fn rtsp_observability_introspection_and_topology() {
     let pub_setup = RtspRequest::builder()
         .method(RtspMethod::Setup)
         .uri(
-            "rtsp://127.0.0.1:8554/live/obs_rtsp/streamid=0"
+            "rtsp://127.0.0.1:8554/live/obs_rtsp/streamid=0?key=PRIVATE_SDP_MARKER"
                 .parse()
                 .unwrap(),
         )
@@ -400,6 +406,14 @@ async fn rtsp_observability_introspection_and_topology() {
     let pub_report = obs_hub
         .get_node(Some("rtsp_session"), "rtsp-pub-1", false)
         .expect("publisher rtsp_session node registered");
+    let events = obs_hub.query_events(&observability::EventQuery {
+        domain: Some("rtsp".to_owned()),
+        ..Default::default()
+    });
+    assert!(events.iter().any(|ev| ev.kind == "rtsp.method"));
+    let diagnostics = format!("{:?} {events:?}", pub_report.snapshot);
+    assert!(!diagnostics.contains("PRIVATE_AUTH_MARKER"));
+    assert!(!diagnostics.contains("PRIVATE_SDP_MARKER"));
     assert_eq!(pub_report.snapshot["state"], "recording");
     assert_eq!(pub_report.snapshot["stream_id"], "live/obs_rtsp");
     assert_eq!(pub_report.snapshot["methods"]["announce"], 1);
@@ -486,6 +500,11 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     for (path, transport, status) in [
         ("other/streamid=0", RECORD_TRANSPORT, RtspStatus::NotFound),
         ("source/streamid=00", RECORD_TRANSPORT, RtspStatus::NotFound),
+        (
+            "source/streamid=0?token=PRIVATE_SETUP",
+            RECORD_TRANSPORT,
+            RtspStatus::NotFound,
+        ),
         (
             "source/streamid=0",
             PLAY_TRANSPORT,

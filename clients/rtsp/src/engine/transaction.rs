@@ -269,7 +269,7 @@ impl RtspClientEngine {
         }
 
         self.write_control(now, RtspMessage::Request(builder.build()?), tap, || {
-            format!("{method} {uri} (CSeq={cseq})")
+            format!("{method} (CSeq={cseq})")
         })?;
         *self.transactions.slot(slot) = Some(Pending { cseq, request });
         Ok(())

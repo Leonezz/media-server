@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 
-use server_utils::auth::{AuthCredential, AuthDecision, StunSecret};
+use server_utils::auth::{StunAuthError, StunCredential, StunSecret};
 use stun_formats::{
     attributes::rfc8489::{Fingerprint, Nonce, Realm, Username},
     error_codes::{ERROR_CODE_FORBIDDEN, ERROR_CODE_UNAUTHENTICATED},
@@ -64,8 +64,8 @@ impl StunServerEngine {
         self
     }
 
-    /// Extract [`AuthCredential::Stun`] (`USERNAME`, `REALM`, `NONCE`) from a decoded STUN [`Message`].
-    pub fn extract_stun_credential(msg: &Message) -> AuthCredential {
+    /// Extract [`StunCredential`] (`USERNAME`, `REALM`, `NONCE`) from a decoded STUN [`Message`].
+    pub fn extract_stun_credential(msg: &Message) -> StunCredential {
         let username = msg
             .get_attr::<Username>()
             .transpose()
@@ -84,7 +84,7 @@ impl StunServerEngine {
             .ok()
             .flatten()
             .map(|n| n.0);
-        AuthCredential::Stun {
+        StunCredential {
             username,
             realm,
             nonce,
@@ -92,11 +92,11 @@ impl StunServerEngine {
     }
 
     /// Pre-check a raw STUN packet (`decode`, `FINGERPRINT`, `MessageClass::Request`) and extract
-    /// its [`AuthCredential::Stun`] before invoking [`server_utils::auth::AuthMiddleware`].
+    /// its [`StunCredential`] before invoking [`server_utils::auth::AuthMiddleware`].
     pub fn decode_request_credential(
         raw: &[u8],
         require_fingerprint: bool,
-    ) -> Result<(Message, AuthCredential), StunDiscardReason> {
+    ) -> Result<(Message, StunCredential), StunDiscardReason> {
         let msg = Message::decode(raw).map_err(|_| StunDiscardReason::Malformed)?;
         let has_fp = msg.has_attr::<Fingerprint>();
         if (has_fp || require_fingerprint) && !Message::verify_fingerprint(raw) {
@@ -109,21 +109,24 @@ impl StunServerEngine {
         Ok((msg, cred))
     }
 
-    /// Convert a rejected [`AuthDecision`] (`Unauthorized` or `Forbidden`) into a wire-encoded
+    /// Convert a rejected [`StunAuthError`] (`Unauthorized` or `Forbidden`) into a wire-encoded
     /// STUN Error Response (`401` with optional `REALM`/`NONCE` challenge, or `403 Forbidden`).
     pub fn build_auth_rejection(
         method: StunMethod,
         tx_id: TransactionId,
-        decision: &AuthDecision,
+        decision: &StunAuthError,
     ) -> (StunErrorKind, Vec<u8>) {
         let (code, kind, realm_nonce) = match decision {
-            AuthDecision::Forbidden { .. } => {
-                (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None)
-            }
-            AuthDecision::Unauthorized { .. } | AuthDecision::Allow => (
+            StunAuthError::Forbidden => (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None),
+            StunAuthError::Unauthorized | StunAuthError::Challenge { .. } => (
                 ERROR_CODE_UNAUTHENTICATED,
                 StunErrorKind::Unauthenticated401,
-                decision.stun_realm_nonce(),
+                match decision {
+                    StunAuthError::Challenge { realm, nonce } => {
+                        Some((realm.as_str(), nonce.as_str()))
+                    }
+                    _ => None,
+                },
             ),
         };
         let StunValidationError::ErrorResponse {

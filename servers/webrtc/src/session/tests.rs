@@ -1,10 +1,11 @@
 use std::time::Duration;
+use stream_types::StreamIdentifier;
 
 use server_utils::contracts::webrtc::IceMode;
 use stream_center::{
     events::PublishRequest,
     stream_center::{StreamCenter, StreamCenterHandle},
-    stream_source::{PublishProtocol, StreamIdentifier},
+    stream_source::PublishProtocol,
 };
 use stun_formats::{
     attributes::{

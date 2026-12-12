@@ -25,7 +25,8 @@ impl WebRtcPeerEngine {
         body: &str,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
         let normalized_if_match = normalize_etag(if_match);
-        let frag = TrickleIceSdpFrag::parse(body).map_err(WebRtcSignalingError::BadRequest)?;
+        let frag = TrickleIceSdpFrag::parse(body)
+            .map_err(|_| WebRtcSignalingError::BadRequest("invalid trickle ICE".into()))?;
 
         let cur_rem_ufrag = self.negotiated.remote_ufrag.as_str();
         let cur_rem_pwd = self.negotiated.remote_pwd.as_str();
@@ -67,7 +68,6 @@ impl WebRtcPeerEngine {
 
             let new_rem_ufrag = frag.ice_ufrag.expect("checked Some");
             let new_rem_pwd = frag.ice_pwd.expect("checked Some");
-            let old_local_ufrag = self.transport.ice().local_ufrag().to_owned();
 
             let new_creds = self.transport.begin_restart(now, None);
             self.negotiated.remote_ufrag = new_rem_ufrag;
@@ -76,11 +76,7 @@ impl WebRtcPeerEngine {
 
             self.events
                 .push_back(WebRtcPeerEvent::UfragRotated(new_creds.ufrag.clone()));
-            self.obs.on_ice_restarted(
-                &old_local_ufrag,
-                &new_creds.ufrag,
-                &self.negotiated.remote_ufrag,
-            );
+            self.obs.on_ice_restarted(&new_creds.ufrag);
             self.obs
                 .on_signaling_updated(&new_creds.ufrag, &self.negotiated);
             self.apply_remote_ice(now)?;
@@ -150,7 +146,7 @@ impl WebRtcPeerEngine {
 
         let mut accepted = self.negotiated.clone();
         apply_whep_answer(&mut accepted, answer_sdp)
-            .map_err(|e| WebRtcSignalingError::BadRequest(e.to_string()))?;
+            .map_err(|_| WebRtcSignalingError::BadRequest("invalid SDP answer".into()))?;
         Ok(accepted)
     }
 

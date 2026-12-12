@@ -5,6 +5,8 @@ use webrtc_proto::errors::WebRtcProtoError;
 
 #[derive(Debug, Error)]
 pub enum WebRtcServerError {
+    #[error("authorization expired or out of scope")]
+    Forbidden,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("sdp error: {0}")]
@@ -67,8 +69,8 @@ pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
         | StreamCenterError::TrackUnavailable => WebRtcSignalingError::Conflict(
             "stream changed during negotiation, retry playback".into(),
         ),
-        StreamCenterError::InvalidLayer(layer) => {
-            WebRtcSignalingError::BadRequest(format!("invalid simulcast layer: {layer}"))
+        StreamCenterError::InvalidLayer(_) => {
+            WebRtcSignalingError::BadRequest("invalid simulcast layer".into())
         }
         other => WebRtcSignalingError::Internal(other.to_string()),
     }

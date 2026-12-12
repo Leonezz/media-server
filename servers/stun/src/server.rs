@@ -6,7 +6,7 @@ use std::{net::SocketAddr, sync::Arc};
 use futures::{SinkExt, StreamExt};
 use observability::ObservabilityHub;
 use server_utils::auth::{
-    AuthAction, AuthCredential, AuthProtocol, AuthRequest, SharedAuthMiddleware,
+    AuthProtocol, RequestMeta, SharedAuthMiddleware, StunAction, StunAuthRequest,
     noop_auth_middleware,
 };
 use stun_formats::message::{Message, MessageFramed};
@@ -146,14 +146,12 @@ pub(crate) async fn process_stun_packet(
             Err(reason) => return StunDatagramAction::Discard(reason),
         };
 
-    let req_username = match &cred {
-        AuthCredential::Stun { username, .. } => username.clone(),
-        _ => None,
+    let req_username = cred.username.clone();
+    let auth_req = StunAuthRequest {
+        meta: RequestMeta::new(AuthProtocol::Stun, Some(peer_addr), None),
+        action: StunAction::Bind,
+        credential: cred,
     };
-
-    let auth_req = AuthRequest::new(AuthProtocol::Stun, AuthAction::Bind)
-        .with_peer_addr(Some(peer_addr))
-        .with_credential(cred);
 
     match auth.authenticate_stun(&auth_req).await {
         Ok(secret) => {
@@ -211,7 +209,7 @@ async fn handle_tcp_client(
 mod tests {
     use super::*;
     use server_utils::auth::{
-        AuthDecision, AuthFuture, AuthMiddleware, StunAuthFuture, StunSecret,
+        AuthMiddleware, StunAuthError, StunAuthFuture, StunCredential, StunSecret,
     };
     use stun_formats::{
         attributes::rfc8489::{ErrorCode, Nonce, Realm, Username, XorMappedAddress},
@@ -224,17 +222,13 @@ mod tests {
     struct TestStunAuth;
 
     impl AuthMiddleware for TestStunAuth {
-        fn authenticate<'a>(&'a self, _request: &'a AuthRequest) -> AuthFuture<'a> {
-            Box::pin(async { AuthDecision::unauthorized("stun credentials required") })
-        }
-
-        fn authenticate_stun<'a>(&'a self, request: &'a AuthRequest) -> StunAuthFuture<'a> {
+        fn authenticate_stun<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
             Box::pin(async move {
                 match &request.credential {
-                    AuthCredential::Stun {
+                    StunCredential {
                         username: Some(u), ..
-                    } if u == "banned" => Err(AuthDecision::forbidden("blocked user")),
-                    AuthCredential::Stun {
+                    } if u == "banned" => Err(StunAuthError::Forbidden),
+                    StunCredential {
                         username: Some(u), ..
                     } if u == "alice" => Ok(Some(StunSecret::long_term_from_password(
                         "alice",
@@ -242,11 +236,7 @@ mod tests {
                         "nonce-1",
                         "s3cr3t",
                     ))),
-                    _ => Err(AuthDecision::stun_challenge(
-                        "missing credentials",
-                        "yams.local",
-                        "nonce-1",
-                    )),
+                    _ => Err(StunAuthError::challenge("yams.local", "nonce-1")),
                 }
             })
         }

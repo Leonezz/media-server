@@ -329,7 +329,7 @@ export function OverviewPage() {
                 const spark =
                   ringSeriesStore.get(`stream:${st.meta.key}`)?.latestValues('video_bitrate_kbps', 36) ??
                   [];
-                const href = `/streams/${s.app}/${s.stream_name}`;
+                const href = `/streams/${encodeURIComponent(s.app)}/${encodeURIComponent(s.stream_name)}`;
 
                 return (
                   <div
@@ -404,6 +404,7 @@ export function OverviewPage() {
                               app: s.app,
                               stream: s.stream_name,
                               protocol: 'whep',
+                              options: {},
                             });
                             navigate(href);
                           }}
@@ -439,7 +440,7 @@ export function OverviewPage() {
                     return (
                       <tr
                         key={st.meta.key}
-                        onClick={() => navigate(`/streams/${s.app}/${s.stream_name}`)}
+                        onClick={() => navigate(`/streams/${encodeURIComponent(s.app)}/${encodeURIComponent(s.stream_name)}`)}
                         className="hover:bg-zinc-900/60 cursor-pointer"
                       >
                         <td className="px-3.5 py-2.5 font-semibold text-zinc-100">{st.meta.key}</td>

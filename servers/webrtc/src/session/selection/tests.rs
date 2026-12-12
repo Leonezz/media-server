@@ -1,4 +1,5 @@
 use std::time::{Duration, Instant};
+use stream_types::StreamIdentifier;
 
 use server_utils::contracts::webrtc::{
     IceMode, WebRtcPatchPayload, WebRtcSelectLayerResponse, WebRtcSignalingError,
@@ -8,7 +9,6 @@ use stream_center::{
     events::{Publication, PublishRequest, SubscribeRequest},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
-    stream_source::StreamIdentifier,
     test_support::{StreamCenterEvent, channel, override_center},
 };
 use tokio::{
@@ -51,7 +51,11 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
         .await
         .unwrap();
     let sub = tx
-        .subscribe(SubscribeRequest::new(PlayProtocol::WebRTC, id.clone()))
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     let now = Instant::now();

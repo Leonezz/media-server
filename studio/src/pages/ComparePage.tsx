@@ -125,7 +125,7 @@ function CompareSlotCard({
             app,
             stream,
             videoElement: vEl,
-            backtrackGopCnt: proto === 'flv_gop1' ? 1 : 0,
+            replayGops: proto === 'flv_gop1' ? 1 : 0,
             onError: (e) => setErr(e),
           });
           if (cancelledRef?.current) {
@@ -382,7 +382,6 @@ export function ComparePage() {
         stream: targetStream,
         stateLabel: '推流中',
         sessionId: whip.sessionId,
-        etag: whip.etag,
         previewStream: synth.stream,
         stopFn: async () => {
           await whip.stop();
@@ -402,14 +401,14 @@ export function ComparePage() {
           <span className="text-sm font-semibold text-zinc-100">协议对比</span>
           <input
             value={app}
-            onChange={(e) => setApp(e.target.value.trim())}
+            onChange={(e) => setApp(e.target.value)}
             className="w-20 h-8 px-2 rounded bg-zinc-950 border border-zinc-800 text-zinc-100 mono-num"
             placeholder="app"
           />
           <span className="text-zinc-600">/</span>
           <input
             value={stream}
-            onChange={(e) => setStream(e.target.value.trim())}
+            onChange={(e) => setStream(e.target.value)}
             className="w-36 h-8 px-2 rounded bg-zinc-950 border border-zinc-800 text-zinc-100 mono-num"
             placeholder="stream"
           />

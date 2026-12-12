@@ -90,7 +90,7 @@ impl RtmpServer {
                             "graceful"
                         }
                         Err(err) => {
-                            tracing::error!("{:?}", err);
+                            tracing::error!(%err, "rtmp session failed");
                             "error"
                         }
                     }

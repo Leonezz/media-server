@@ -18,8 +18,7 @@ use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
 use media_core::MediaFrame;
 use server_utils::{
     auth::{
-        AuthCredential, AuthDecision, AuthFuture, AuthMiddleware, AuthRequest, StunAuthFuture,
-        StunSecret,
+        AuthMiddleware, StunAuthError, StunAuthFuture, StunAuthRequest, StunCredential, StunSecret,
     },
     contracts::webrtc::{IceMode, IceServerConfig},
 };
@@ -90,14 +89,10 @@ pub(super) async fn turn_relay_and_tcp() {
     struct TurnLongTermAuth;
 
     impl AuthMiddleware for TurnLongTermAuth {
-        fn authenticate<'a>(&'a self, _request: &'a AuthRequest) -> AuthFuture<'a> {
-            Box::pin(async { AuthDecision::unauthorized("turn long-term auth required") })
-        }
-
-        fn authenticate_stun<'a>(&'a self, request: &'a AuthRequest) -> StunAuthFuture<'a> {
+        fn authenticate_stun<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
             Box::pin(async move {
                 match &request.credential {
-                    AuthCredential::Stun {
+                    StunCredential {
                         username: Some(u), ..
                     } if u == "alice" => Ok(Some(StunSecret::long_term_from_password(
                         "alice",
@@ -105,11 +100,7 @@ pub(super) async fn turn_relay_and_tcp() {
                         "nonce-turn-e2e",
                         "turnpass",
                     ))),
-                    _ => Err(AuthDecision::stun_challenge(
-                        "challenge",
-                        "yams.local",
-                        "nonce-turn-e2e",
-                    )),
+                    _ => Err(StunAuthError::challenge("yams.local", "nonce-turn-e2e")),
                 }
             })
         }

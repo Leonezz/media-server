@@ -10,35 +10,37 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codec_common::audio::AudioCodecCommon;
 use futures::Stream;
-use server_utils::stream_properities::StreamProperties;
+use server_utils::{
+    auth::{AuthProtocol, AuthorizedRequest, PlayIntent},
+    params::FlvMode,
+};
 use stream_center::{
-    events::{EndpointInfo, SubscribeRequest, Subscription, TrackState},
+    events::{SubscribeRequest, Subscription},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
-    stream_source::{PlayProtocol, StreamIdentifier},
+    stream_source::PlayProtocol,
 };
+use stream_types::EndpointInfo;
 use tokio_util::bytes::Bytes;
 
-use crate::routes::params::{AUDIO_ONLY_KEY, LEGACY_KEY, MOD_EX_KEY, VIDEO_ONLY_KEY};
-
 use super::{
-    engine::{FlvStreamMuxConfig, FlvStreamMuxEngine},
-    errors::HttpFlvSessionResult,
+    engine::{FlvStreamMuxConfig, FlvStreamMuxEngine, supports_audio, supports_video},
+    errors::{HttpFlvSessionError, HttpFlvSessionResult},
     obs::HttpFlvSessionObs,
 };
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HttpFlvSessionConfig {
     pub chunk_size: u32,
+    pub mode: FlvMode,
 }
 
 #[derive(Debug)]
 pub struct HttpFlvSession {
     config: HttpFlvSessionConfig,
     center: StreamCenterHandle,
-    stream_properties: StreamProperties,
+    request: AuthorizedRequest<PlayIntent>,
     obs: HttpFlvSessionObs,
 }
 
@@ -46,12 +48,12 @@ impl HttpFlvSession {
     pub fn new(
         config: HttpFlvSessionConfig,
         center: StreamCenterHandle,
-        stream_properties: StreamProperties,
+        request: AuthorizedRequest<PlayIntent>,
     ) -> Self {
         Self {
             config,
             center,
-            stream_properties,
+            request,
             obs: HttpFlvSessionObs::noop(),
         }
     }
@@ -62,60 +64,64 @@ impl HttpFlvSession {
     }
 
     pub async fn into_body_stream(self) -> HttpFlvSessionResult<HttpFlvBodyStream> {
-        let id = StreamIdentifier {
-            stream_name: self.stream_properties.stream_name,
-            app: self.stream_properties.app,
-        };
-        let query = self.stream_properties.stream_context;
-        let enabled = |key| {
-            query
-                .get(key)
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        };
-        let legacy_compat = enabled(LEGACY_KEY);
-        let emit_mod_ex = !legacy_compat && enabled(MOD_EX_KEY);
-        let video_requested = !query.contains_key(AUDIO_ONLY_KEY);
-        let audio_requested = !query.contains_key(VIDEO_ONLY_KEY);
-        let mut subscription = self
-            .center
-            .subscribe(SubscribeRequest {
-                endpoint: EndpointInfo::new(Some(self.obs.session_id().to_owned()), None),
-                context: query,
-                ..SubscribeRequest::new(PlayProtocol::HTTPFLV, id)
-            })
-            .await?;
+        let (meta, intent, grant) = self.request.into_parts();
+        if meta.protocol != AuthProtocol::HttpFlv || grant.is_expired() {
+            return Err(HttpFlvSessionError::Forbidden);
+        }
+        let options = intent.options;
+        let mut request =
+            SubscribeRequest::current(PlayProtocol::HTTPFLV, intent.stream, options.clone());
+        request.endpoint =
+            EndpointInfo::new(Some(self.obs.session_id().to_owned()), meta.peer_addr);
+        request.attributes = grant.attributes;
+        let mut subscription = self.center.subscribe(request).await?;
         let stream_key = subscription.publication().stream_id.to_string();
-        if let Err(error) = subscription.request_keyframe() {
+        let mut has_audio = options.tracks().audio() && subscription.has_audio();
+        let mut has_video = options.tracks().video() && subscription.has_video();
+        let mode = self.config.mode;
+        let mut audio = subscription.snapshot().audio.codec();
+        let mut video = subscription.snapshot().video.codec();
+        if has_video
+            && video.is_none_or(|codec| supports_video(mode, codec))
+            && let Err(error) = subscription.request_keyframe()
+        {
             tracing::debug!(%error, "HTTP-FLV keyframe request was not delivered");
         }
-        let allow_audio = audio_requested && subscription.has_audio();
-        let mut audio_codec = subscription.snapshot().audio.codec();
         let mut pending = VecDeque::new();
-
-        // A legacy FLV header is immutable. Wait briefly for the first audio declaration
-        // when a publisher has just connected. Preserve ordering and bound the lookahead.
-        if legacy_compat && allow_audio && subscription.snapshot().audio == TrackState::Unknown {
+        if self.config.mode == FlvMode::Standard {
+            // Standard FLV cannot mux enhanced codecs. Resolve unknown codecs
+            // before writing its immutable header, preserving every read frame.
             let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
-            while pending.len() < 32 && audio_codec.is_none() {
+            while pending.len() < 32
+                && ((has_audio && audio.is_none()) || (has_video && video.is_none()))
+            {
                 let Ok(next) = tokio::time::timeout_at(deadline, subscription.recv()).await else {
                     break;
                 };
                 let Some(frame) = next? else { break };
-                audio_codec = match &frame {
-                    MediaFrame::AudioConfig { config, .. } => Some(config.as_ref().into()),
-                    MediaFrame::Audio { frame_info, .. } => Some(frame_info.codec_id),
-                    _ => None,
-                };
+                match &frame {
+                    MediaFrame::AudioConfig { config, .. } => audio = Some(config.as_ref().into()),
+                    MediaFrame::Audio { frame_info, .. } => audio = Some(frame_info.codec_id),
+                    MediaFrame::VideoConfig { config, .. } => video = Some(config.as_ref().into()),
+                    MediaFrame::Video { frame_info, .. } => video = Some(frame_info.codec_id),
+                    MediaFrame::Metadata { .. } => {}
+                }
                 pending.push_back(frame);
             }
         }
+        // Enhanced FLV can start on a quiet stream before the first headers.
+        // Standard FLV must first establish a compatible output track.
+        let allow_unknown = mode != FlvMode::Standard;
+        has_audio &= audio.map_or(allow_unknown, |codec| supports_audio(mode, codec));
+        has_video &= video.map_or(allow_unknown, |codec| supports_video(mode, codec));
+        options
+            .negotiate(has_audio, has_video)
+            .map_err(|_| HttpFlvSessionError::NoCompatibleTracks)?;
         let plan = FlvStreamMuxConfig {
             chunk_size: self.config.chunk_size as usize,
-            has_video: video_requested && subscription.has_video(),
-            has_audio: allow_audio
-                && (!legacy_compat || audio_codec == Some(AudioCodecCommon::AAC)),
-            emit_mod_ex,
-            legacy_compat,
+            has_video,
+            has_audio,
+            mode: self.config.mode,
         };
         let engine = FlvStreamMuxEngine::new(plan)?;
         self.obs.on_connected(
@@ -123,7 +129,7 @@ impl HttpFlvSession {
             subscription.id(),
             plan.has_video,
             plan.has_audio,
-            plan.emit_mod_ex,
+            plan.mode == FlvMode::EnhancedModex,
         );
 
         Ok(HttpFlvBodyStream {
@@ -221,12 +227,17 @@ mod tests {
         header::FLVHeader,
         tag::{FLVTag, flv_tag_header::FLVTagType},
     };
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
+    use server_utils::{
+        auth::{AuthCredential, RequestMeta, authorize, noop_auth_middleware},
+        params::parse_flv,
+    };
     use stream_center::control::StreamControl;
     use stream_center::{
         events::PublishRequest, metadata::StreamMetadata, stream_center::StreamCenter,
         stream_source::PublishProtocol,
     };
+    use stream_types::StreamIdentifier;
     use wire_codec::{WireDecode, WireFrame};
 
     fn session(
@@ -234,18 +245,55 @@ mod tests {
         id: &StreamIdentifier,
         option: Option<&str>,
     ) -> HttpFlvSession {
-        HttpFlvSession::new(
-            HttpFlvSessionConfig { chunk_size: 4096 },
-            handle.clone(),
-            StreamProperties {
-                app: id.app.clone(),
-                stream_name: id.stream_name.clone(),
-                stream_context: option
-                    .into_iter()
-                    .map(|key| (key.into(), "1".into()))
-                    .collect(),
+        let (options, mode) = parse_flv(option).unwrap();
+        let request = authorize(
+            &noop_auth_middleware(),
+            RequestMeta::new(AuthProtocol::HttpFlv, None, None),
+            PlayIntent {
+                stream: id.clone(),
+                options,
             },
+            &AuthCredential::None,
         )
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+        HttpFlvSession::new(
+            HttpFlvSessionConfig {
+                chunk_size: 4096,
+                mode,
+            },
+            handle.clone(),
+            request,
+        )
+    }
+
+    #[tokio::test]
+    async fn whep_admission_does_not_grant_flv_access() {
+        let center = StreamCenter::new();
+        let request = authorize(
+            &noop_auth_middleware(),
+            RequestMeta::new(AuthProtocol::Whep, None, None),
+            PlayIntent {
+                stream: StreamIdentifier::new("live".into(), "cam".into()).unwrap(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        let session = HttpFlvSession::new(
+            HttpFlvSessionConfig {
+                chunk_size: 4096,
+                mode: FlvMode::Enhanced,
+            },
+            center.handle(),
+            request,
+        );
+        assert!(matches!(
+            session.into_body_stream().await,
+            Err(HttpFlvSessionError::Forbidden)
+        ));
     }
 
     #[tokio::test]
@@ -277,13 +325,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_legacy_audio_lookahead_releases_the_quiet_subscription() {
+    async fn cancelling_standard_codec_lookahead_releases_the_quiet_subscription() {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         let task = tokio::spawn(async move { center.run().await.unwrap() });
         let id = StreamIdentifier {
             app: "live".into(),
-            stream_name: "legacy".into(),
+            stream_name: "standard".into(),
         };
         let mut publisher = handle
             .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
@@ -294,8 +342,8 @@ mod tests {
         tokio::select! {
             biased;
             Some(StreamControl::RequestKeyFrame) = publisher.recv_control() => {}
-            _ = session(&handle, &id, Some(LEGACY_KEY)).into_body_stream() => {
-                panic!("legacy body should still be waiting for audio");
+            _ = session(&handle, &id, Some("flv=standard")).into_body_stream() => {
+                panic!("standard body should still be waiting for codecs");
             }
         }
         assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
@@ -311,30 +359,31 @@ mod tests {
         for aac in [true, false] {
             for option in [
                 None,
-                Some(LEGACY_KEY),
-                Some(VIDEO_ONLY_KEY),
-                Some(AUDIO_ONLY_KEY),
-                Some(MOD_EX_KEY),
+                Some("flv=standard"),
+                Some("tracks=video"),
+                Some("tracks=audio"),
+                Some("flv=enhanced-modex"),
             ] {
-                let legacy = option == Some(LEGACY_KEY);
-                let video_only = option == Some(VIDEO_ONLY_KEY);
-                let audio_only = option == Some(AUDIO_ONLY_KEY);
+                let standard = option == Some("flv=standard");
+                let video_only = option == Some("tracks=video");
+                let audio_only = option == Some("tracks=audio");
                 let id = StreamIdentifier {
                     app: "live".into(),
                     stream_name: "test".into(),
                 };
-                let mut publisher = handle
+                let publisher = handle
                     .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
                     .await
                     .unwrap();
                 let make_session = || session(&handle, &id, option);
                 let early = tokio::spawn(make_session().into_body_stream());
-                // The keyframe request is emitted only once the early view is registered.
-                let control =
-                    tokio::time::timeout(Duration::from_secs(1), publisher.recv_control())
-                        .await
-                        .unwrap();
-                assert!(matches!(control, Some(StreamControl::RequestKeyFrame)));
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while handle.describe(&id).await.unwrap().subscribers.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
                 let config = if aac {
                     AudioConfig::from(AudioSpecificConfig::parse(&[0x12, 0x08]).unwrap())
                 } else {
@@ -383,15 +432,25 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                let early = early.await.unwrap().unwrap();
-                let late = make_session().into_body_stream().await.unwrap();
+                let early = early.await.unwrap();
+                let late = make_session().into_body_stream().await;
                 publisher.close().await.unwrap();
-                for mut body in [early, late] {
+                if standard && !aac {
+                    for result in [early, late] {
+                        assert!(matches!(
+                            result,
+                            Err(HttpFlvSessionError::NoCompatibleTracks)
+                        ));
+                    }
+                    continue;
+                }
+                for mut body in [early.unwrap(), late.unwrap()] {
                     let data = body.next().await.unwrap().unwrap();
                     let header = FLVHeader::decode_from_slice(&data[..FLVHeader::LEN]).unwrap();
-                    let expected_audio = !video_only && (!legacy || aac);
+                    let expected_audio = !video_only && (!standard || aac);
+                    let expected_video = !audio_only && !standard;
                     assert_eq!(header.has_audio(), expected_audio);
-                    assert_eq!(header.has_video(), !audio_only);
+                    assert_eq!(header.has_video(), expected_video);
                     let mut tags = data.slice(FLVHeader::LEN + 4..);
                     let mut audio_count = 0;
                     let mut video_count = 0;
@@ -418,9 +477,9 @@ mod tests {
                         }
                     }
                     assert_eq!(audio_count, usize::from(expected_audio));
-                    assert_eq!(video_count, usize::from(!audio_only));
+                    assert_eq!(video_count, usize::from(expected_video));
                     let meta = meta.unwrap();
-                    assert_eq!(meta.width, (!audio_only).then_some(320));
+                    assert_eq!(meta.width, expected_video.then_some(320));
                     assert_eq!(
                         meta.audio_sample_rate,
                         expected_audio.then_some(format.sample_rate.as_hz())

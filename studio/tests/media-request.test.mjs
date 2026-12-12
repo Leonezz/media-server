@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mediaUrl, moqNamespace, moqTransportUrl, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
+import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
+
+const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
+
+test('each protocol encodes the same stream and playback intent exactly once', () => {
+  const path = '%E4%B8%AD%E6%96%87%20%2B/%252F.flv';
+  const options = { tracks: 'video', replayGops: 0, layer: 'Auto+%2F', flv: 'enhanced-modex' };
+  const query = 'tracks=video&replayGops=0&layer=Auto%2B%252F';
+  assert.deepEqual(moqNamespace(target), ['yams', '中文 +', '%2F.flv']);
+  assert.equal(playbackQuery(options).toString(), query);
+  assert.equal(mediaUrl('whip', target), target.httpBaseUrl + 'webrtc/v1/whip/' + path);
+  assert.equal(mediaUrl('whep', target, options), target.httpBaseUrl + 'webrtc/v1/whep/' + path + '?' + query);
+  assert.equal(mediaUrl('httpflv', target, options),
+    target.httpBaseUrl + 'live_stream/v1/' + path + '.flv?' + query + '&flv=enhanced-modex');
+  assert.equal(playbackQuery().toString(), 'tracks=auto&replayGops=1');
+  assert.equal(playbackQuery({ replayGops: 100, layer: 'auto' }).get('layer'), 'auto');
+});
+
+test('reject invalid path segments, credentials, conflicting tracks and invalid replay', () => {
+  for (const name of ['', '.', '..', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\u0000b']) {
+    assert.throws(() => streamPath('live', name));
+    assert.throws(() => streamPath(name, 'cam'));
+    assert.throws(() => moqNamespace({ ...target, stream: name }));
+  }
+  for (const httpBaseUrl of ['https://user:PRIVATE@example.org', 'https://host?token=PRIVATE']) {
+    assert.throws(() => mediaUrl('whip', { ...target, httpBaseUrl }), (error) => !String(error).includes('PRIVATE'));
+  }
+  for (const replayGops of [-1, 1.1, 101, NaN]) assert.throws(() => playbackQuery({ replayGops }));
+  for (const layer of ['', ' low', 'high\u007f']) assert.throws(() => playbackQuery({ layer }));
+  assert.throws(() => playbackQuery({ tracks: 'audio', layer: 'l' }));
+});
+
+const endpoint = 'https://media.example/webrtc/v1/whep/live/cam?tracks=video';
+
+test('MoQ uses only a transport path on the configured server', () => {
+  assert.equal(moqTransportUrl('media.example', 4443, '/moq').href, 'https://media.example:4443/moq');
+  for (const path of ['@peer.example/stream', '//peer.example', '/moq?token=PRIVATE', '/moq#unused']) {
+    assert.equal(moqTransportUrl('media.example', 4443, path), null);
+  }
+});
+
+const layerLink = (url) => `<${url}>; rel="urn:ietf:params:whep:ext:core:layer"`;
+
+function signal(t, headers, setRemoteDescription = async () => {}) {
+  const requests = [];
+  const pc = { close() {}, setRemoteDescription };
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push([init.method, url.href]);
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.referrerPolicy, 'no-referrer');
+    assert.ok(init.signal instanceof AbortSignal);
+    return new Response('answer', { status: 201, headers });
+  });
+  return {
+    requests,
+    open: () => openWebRtcResource(pc, endpoint, async () => 'offer'),
+  };
+}
+
+test('relative resources use the response base, concurrent stops delete only once', async (t) => {
+  const { open, requests } = signal(t, {
+    Location: '../../resource/id',
+    Link: layerLink('../../resource/id/layer'),
+  });
+  const resource = await open();
+  assert.equal(resource.sessionId, 'id');
+  assert.equal(resource.layerUrl.href, 'https://media.example/webrtc/v1/resource/id/layer');
+  await Promise.all([resource.close(), resource.close()]);
+  assert.deepEqual(requests, [['POST', endpoint], ['DELETE', 'https://media.example/webrtc/v1/resource/id']]);
+});
+
+for (const Location of ['https://peer.example/id', 'http://media.example/id',
+  'https://media.example:8443/id', 'https://user@media.example/id', '?token=PRIVATE', '/']) {
+  test(`reject untrusted or unusable Location (${Location}) before cleanup`, async (t) => {
+    const { open, requests } = signal(t, { Location });
+    await assert.rejects(open(), (error) => !String(error).includes('PRIVATE'));
+    assert.deepEqual(requests, [['POST', endpoint]]);
+  });
+}
+
+for (const badLink of [true, false]) {
+  test(`clean up the validated resource after ${badLink ? 'cross-origin Link' : 'SDP rejection'}`, async (t) => {
+    const headers = { Location: '/resource/owned' };
+    if (badLink) headers.Link = layerLink('https://peer.example/layer');
+    const { open, requests } = signal(t, headers, badLink ? undefined : async () => {
+      throw new Error('WebRTC invalid a=ice-pwd:PRIVATE');
+    });
+    await assert.rejects(open(), (error) => !String(error).includes('PRIVATE'));
+    assert.deepEqual(requests, [['POST', endpoint], ['DELETE', 'https://media.example/resource/owned']]);
+  });
+}

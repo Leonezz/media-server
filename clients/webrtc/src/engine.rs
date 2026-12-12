@@ -244,7 +244,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         now: Instant,
         sdpfrag_body: &str,
     ) -> WebRtcClientResult<()> {
-        let frag = TrickleIceSdpFrag::parse(sdpfrag_body).map_err(WebRtcClientError::Protocol)?;
+        let frag = TrickleIceSdpFrag::parse(sdpfrag_body)
+            .map_err(|_| WebRtcClientError::InvalidIceRestartFragment)?;
         let new_rem_ufrag = frag.ice_ufrag.ok_or_else(|| {
             WebRtcClientError::Protocol("ICE restart response missing a=ice-ufrag".into())
         })?;

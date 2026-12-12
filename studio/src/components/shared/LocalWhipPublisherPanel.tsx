@@ -1,5 +1,3 @@
-import { useState } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { LocalWhipStatsSnapshot } from '@/types/observability';
 import { cn, formatKbps } from '@/lib/utils';
 
@@ -10,8 +8,6 @@ export function LocalWhipPublisherPanel({
   stats: LocalWhipStatsSnapshot;
   compact?: boolean;
 }) {
-  const [showSdp, setShowSdp] = useState(false);
-
   const reason = stats.qualityLimitationReason || 'none';
   const reasonBadge =
     reason === 'none'
@@ -130,16 +126,6 @@ export function LocalWhipPublisherPanel({
           {stats.pliCount} · 收 NACK: {stats.nackCount} (重传: {stats.retransmittedPacketsSent}) ·
           受限累计 BW {bwDur.toFixed(1)}s / CPU {cpuDur.toFixed(1)}s
         </div>
-        {(stats.offerSdp || stats.answerSdp) && (
-          <button
-            type="button"
-            onClick={() => setShowSdp((v) => !v)}
-            className="text-sky-400 hover:text-sky-300 flex items-center gap-0.5 cursor-pointer font-sans"
-          >
-            <span>{showSdp ? '收起 SDP 信令原文' : '查看 SDP 信令原文'}</span>
-            {showSdp ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          </button>
-        )}
       </div>
 
       {captureLow && (
@@ -148,22 +134,6 @@ export function LocalWhipPublisherPanel({
         </div>
       )}
 
-      {showSdp && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
-          <div className="space-y-1">
-            <div className="text-[10px] text-zinc-400 font-semibold">Local Offer SDP</div>
-            <pre className="p-2 rounded bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 max-h-44 overflow-auto whitespace-pre-wrap break-all mono-num">
-              {stats.offerSdp ?? '-'}
-            </pre>
-          </div>
-          <div className="space-y-1">
-            <div className="text-[10px] text-zinc-400 font-semibold">Remote Answer SDP</div>
-            <pre className="p-2 rounded bg-zinc-950 border border-zinc-800 text-[10px] text-zinc-300 max-h-44 overflow-auto whitespace-pre-wrap break-all mono-num">
-              {stats.answerSdp ?? '-'}
-            </pre>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

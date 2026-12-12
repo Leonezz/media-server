@@ -2,7 +2,7 @@
 //!
 //! Exercises both `NativeHttp1Backend` and `HyperHttpBackend` (when `hyper-client` is enabled) across:
 //! - Legacy H.264 (`AVC`) + AAC live stream
-//! - Enhanced FLV v2 `HEVC` (`hvc1`), `AV1` (`av01`), `VP9` (`vp09`), `VP8` (`vp08`) + `Opus` with `?modEx=1`
+//! - Enhanced FLV v2 `HEVC` (`hvc1`), `AV1` (`av01`), `VP9` (`vp09`), `VP8` (`vp08`) + `Opus` with `?flv=enhanced-modex`
 //! - `ClientControl::Stop` graceful mid-stream cancellation
 //! - HTTP `404` error handling and full `WireTap` (`TcpConnected`, `HttpRawHead`, `FlvTag`, `FrameLineage`) verification.
 
@@ -61,12 +61,13 @@ use httpflv_client::{
 use server_utils::service_bus::ServiceBus;
 use stream_center::{
     control::StreamControl,
-    events::{EndpointInfo, Publication, PublishRequest},
+    events::{Publication, PublishRequest},
     gop::MediaFrame,
     metadata::StreamMetadata,
     stream_center::{StreamCenter, StreamCenterHandle},
-    stream_source::{PublishProtocol, StreamIdentifier},
+    stream_source::PublishProtocol,
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_util::bytes::Bytes;
 use url::Url;
@@ -489,7 +490,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
         assert_eq!(lineages, report.frames_emitted);
     }
 
-    // 2. Enhanced FLV v2 multi-codec matrix (HEVC, AV1, VP9, VP8 + Opus with ?modEx=1)
+    // 2. Enhanced FLV v2 multi-codec matrix (HEVC, AV1, VP9, VP8 + Opus with ?flv=enhanced-modex)
     for (slug, codec) in [
         ("hevc_opus", VideoCodecCommon::HEVC),
         ("av1_opus", VideoCodecCommon::AV1),
@@ -504,7 +505,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
         }
 
         let url = Url::parse(&format!(
-            "http://{}/live_stream/v1/live/{slug}.flv?modEx=1",
+            "http://{}/live_stream/v1/live/{slug}.flv?flv=enhanced-modex",
             env.addr
         ))
         .unwrap();
@@ -572,7 +573,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
         }
 
         let url = Url::parse(&format!(
-            "http://{}/live_stream/v1/live/ongoing.flv?enhanced=1",
+            "http://{}/live_stream/v1/live/ongoing.flv?flv=enhanced",
             env.addr
         ))
         .unwrap();

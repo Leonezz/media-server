@@ -84,7 +84,7 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
           ? 'Full ICE 候选连通性探测与路径提名'
           : 'ICE-Lite STUN 连通性校验与地址绑定',
       detail: iceDone
-        ? `对端 ${s.ice.peer_addr} (${(s.ice.selected_transport ?? 'udp').toUpperCase()}${s.ice.selected_pair_types ? ` · ${s.ice.selected_pair_types}` : ''}${s.ice.nominated ? ' ★' : ''}) · ufrag ${s.ice.remote_ufrag}→${s.ice.local_ufrag} · STUN 收/发 ${s.ice.stun_rx}/${s.ice.stun_tx}`
+        ? `对端 ${s.ice.peer_addr} (${(s.ice.selected_transport ?? 'udp').toUpperCase()}${s.ice.selected_pair_types ? ` · ${s.ice.selected_pair_types}` : ''}${s.ice.nominated ? ' ★' : ''}) · STUN 收/发 ${s.ice.stun_rx}/${s.ice.stun_tx}`
         : s.ice.mode === 'full'
           ? `状态 ${s.ice.state ?? 'checking'} · 等待候选对连通提名`
           : '等待客户端 STUN Binding Request',

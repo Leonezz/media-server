@@ -1,0 +1,166 @@
+//! Shared HTTP media admission. Extract from request parts only so an
+//! unauthorized request never needs to poll or buffer the signaling body.
+use std::net::SocketAddr;
+
+use axum::{
+    extract::{ConnectInfo, FromRequestParts},
+    http::{HeaderMap, HeaderName, Method, StatusCode, header, request::Parts},
+};
+use server_utils::{
+    auth::{
+        AuthCredential, AuthProtocol, AuthorizedRequest, Intent, PlayIntent, PublishIntent,
+        RequestMeta, ResourceAction, ResourceIntent, authorize,
+    },
+    params::{FlvMode, ParamError, decode_segment, parse_flv, parse_playback},
+};
+use stream_types::StreamIdentifier;
+
+use crate::{
+    errors::{HttpServerError, HttpServerResult},
+    server::HttpServerContext,
+};
+
+pub(crate) struct Flv(pub AuthorizedRequest<PlayIntent>, pub FlvMode);
+pub(crate) struct Whip(pub AuthorizedRequest<PublishIntent>);
+pub(crate) struct Whep(pub AuthorizedRequest<PlayIntent>);
+pub(crate) struct Resource(pub AuthorizedRequest<ResourceIntent>);
+
+pub(super) fn single_header(
+    headers: &HeaderMap,
+    name: HeaderName,
+) -> HttpServerResult<Option<&str>> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    value
+        .map(|v| v.to_str().map_err(|_| StatusCode::BAD_REQUEST.into()))
+        .transpose()
+}
+
+async fn admit<T: Intent + Send>(
+    parts: &Parts,
+    ctx: &HttpServerContext,
+    protocol: AuthProtocol,
+    intent: T,
+) -> HttpServerResult<AuthorizedRequest<T>> {
+    let credential = single_header(&parts.headers, header::AUTHORIZATION)?
+        .map(AuthCredential::from_authorization_header)
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .unwrap_or_default();
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|addr| addr.0);
+    let meta = RequestMeta::new(protocol, peer, None);
+    Ok(authorize(&ctx.auth, meta, intent, &credential).await?)
+}
+
+// The router has matched exactly two trailing segments. Read those raw
+// segments to detect malformed escapes and decode each exactly once.
+fn stream_target(parts: &Parts, suffix: &str) -> Result<StreamIdentifier, ParamError> {
+    let mut segments = parts.uri.path().rsplit('/');
+    let name = decode_segment(segments.next().ok_or(ParamError::Target)?)?;
+    let app = decode_segment(segments.next().ok_or(ParamError::Target)?)?;
+    let stream_name = name.strip_suffix(suffix).ok_or(ParamError::Target)?;
+    StreamIdentifier::new(app, stream_name.to_owned()).map_err(|_| ParamError::Target)
+}
+
+impl FromRequestParts<HttpServerContext> for Flv {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        let stream = stream_target(parts, ".flv")?;
+        let (options, mode) = parse_flv(parts.uri.query())?;
+        let request = admit(
+            parts,
+            ctx,
+            AuthProtocol::HttpFlv,
+            PlayIntent { stream, options },
+        )
+        .await?;
+        Ok(Self(request, mode))
+    }
+}
+
+impl FromRequestParts<HttpServerContext> for Whip {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        if parts.uri.query().is_some() {
+            return Err(ParamError::Unexpected.into());
+        }
+        let stream = stream_target(parts, "")?;
+        Ok(Self(
+            admit(parts, ctx, AuthProtocol::Whip, PublishIntent { stream }).await?,
+        ))
+    }
+}
+
+impl FromRequestParts<HttpServerContext> for Whep {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        let stream = stream_target(parts, "")?;
+        let options = parse_playback(parts.uri.query())?;
+        Ok(Self(
+            admit(
+                parts,
+                ctx,
+                AuthProtocol::Whep,
+                PlayIntent { stream, options },
+            )
+            .await?,
+        ))
+    }
+}
+
+impl FromRequestParts<HttpServerContext> for Resource {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        if parts.uri.query().is_some() {
+            return Err(ParamError::Unexpected.into());
+        }
+        let path = parts
+            .uri
+            .path()
+            .strip_prefix("/webrtc/v1/resource/")
+            .ok_or(ParamError::Target)?;
+        let layer = path.strip_suffix("/layer");
+        let session_id = decode_segment(layer.unwrap_or(path))?;
+        if session_id.is_empty()
+            || !session_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(ParamError::Target.into());
+        }
+        let action = match (&parts.method, layer.is_some()) {
+            (&Method::PATCH, false) => ResourceAction::Patch,
+            (&Method::DELETE, false) => ResourceAction::Delete,
+            (&Method::PATCH, true) => ResourceAction::SelectLayer,
+            (&Method::DELETE, true) => ResourceAction::ResetLayer,
+            _ => return Err(StatusCode::METHOD_NOT_ALLOWED.into()),
+        };
+        Ok(Self(
+            admit(
+                parts,
+                ctx,
+                AuthProtocol::WebRtcResource,
+                ResourceIntent { session_id, action },
+            )
+            .await?,
+        ))
+    }
+}

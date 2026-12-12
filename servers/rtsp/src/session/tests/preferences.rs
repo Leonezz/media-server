@@ -60,10 +60,23 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
             .build()
             .unwrap()
     };
+    let duplicate = control(RtspMethod::Describe, "source")
+        .header(RtspHeader::Authorization, "Bearer PRIVATE_AUTH_A")
+        .header(RtspHeader::Authorization, "Bearer PRIVATE_AUTH_B")
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, duplicate)
+            .await
+            .status(),
+        RtspStatus::BadRequest
+    );
     for (invalid, status) in [
         ("layer=unknown", RtspStatus::NotAcceptable),
         ("audioOnly&videoOnly", RtspStatus::BadRequest),
-        ("audioOnly&layer=low", RtspStatus::BadRequest),
+        ("tracks=audio&layer=low", RtspStatus::BadRequest),
+        ("tracks=video&tracks=audio", RtspStatus::BadRequest),
+        ("token=DO_NOT_RETAIN", RtspStatus::BadRequest),
     ] {
         assert_eq!(
             send_and_recv_response(&mut client, describe(invalid))
@@ -74,8 +87,8 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
     }
 
     for (query, track, excluded, conflict) in [
-        ("videoOnly&layer=low", "video", "audio", "layer=high"),
-        ("audioOnly", "audio", "video", "videoOnly"),
+        ("tracks=video&layer=low", "video", "audio", "layer=high"),
+        ("tracks=audio", "audio", "video", "tracks=video"),
     ] {
         let response = send_and_recv_response(&mut client, describe(query)).await;
         assert_eq!(response.status(), RtspStatus::OK);
@@ -126,16 +139,11 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
         );
         let description = center.describe(&test_id()).await.unwrap();
         assert_eq!(description.subscribers.len(), 1);
-        let options = &description
-            .subscribers
-            .values()
-            .next()
-            .unwrap()
-            .parsed_context;
-        assert_eq!(options.audio_only, track == "audio");
-        assert_eq!(options.video_only, track == "video");
+        let options = &description.subscribers.values().next().unwrap().options;
+        assert_eq!(!options.tracks().video(), track == "audio");
+        assert_eq!(!options.tracks().audio(), track == "video");
         assert_eq!(
-            options.preferred_layer.as_deref(),
+            options.preferred_layer(),
             (track == "video").then_some("low")
         );
         let teardown = control(RtspMethod::TearDown, "source")
@@ -167,7 +175,7 @@ async fn play_can_narrow_a_two_track_setup() {
             .status(),
         RtspStatus::OK
     );
-    let audio_only = control(RtspMethod::Play, "source?audioOnly")
+    let audio_only = control(RtspMethod::Play, "source?tracks=audio")
         .header(RtspHeader::Session, &sid)
         .build()
         .unwrap();
@@ -178,13 +186,12 @@ async fn play_can_narrow_a_two_track_setup() {
         RtspStatus::OK
     );
     let description = center.describe(&test_id()).await.unwrap();
-    let options = &description
-        .subscribers
-        .values()
-        .next()
-        .unwrap()
-        .parsed_context;
-    assert!(options.audio_only && !options.video_only && options.preferred_layer.is_none());
+    let options = &description.subscribers.values().next().unwrap().options;
+    assert!(
+        !options.tracks().video()
+            && options.tracks().audio()
+            && options.preferred_layer().is_none()
+    );
     // No video keyframe will arrive. Draining the publication must still
     // deliver the Opus frame over the negotiated audio channel.
     let payload = Bytes::from_static(&[0xFC, 0x10, 0x20, 0x30]);

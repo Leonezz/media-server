@@ -11,17 +11,18 @@ use rtsp_formats::{
 };
 use sdp_formats::session::{SDPMediaType, Sdp};
 use server_utils::{
-    auth::{AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest},
-    stream_properities::StreamProperties,
+    auth::{
+        AuthCredential, AuthError, AuthProtocol, AuthorizedRequest, DescribeIntent, Intent,
+        PlayIntent, PublishIntent, RequestMeta, authorize,
+    },
+    params::{self, ParamError},
 };
 use stream_center::{
     errors::StreamCenterError,
-    events::{
-        EndpointInfo, NegotiationSnapshot, PublishRequest, RevisionPolicy, SubscribeCondition,
-        SubscribeRequest,
-    },
-    stream_source::{ParsedContext, PlayProtocol, PublishProtocol, StreamIdentifier},
+    events::{NegotiationSnapshot, PublishRequest, RevisionPolicy, SubscribeRequest},
+    stream_source::{PlayProtocol, PublishProtocol},
 };
+use stream_types::EndpointInfo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::Instrument;
 use utils::random::{random_u32, uniform_random_f64};
@@ -34,21 +35,12 @@ use crate::{
     rtsp_server_simple_response,
 };
 
-fn playback_options(props: &StreamProperties) -> Option<ParsedContext> {
-    let options = ParsedContext::from(&props.stream_context);
-    if options.audio_only && (options.video_only || options.preferred_layer.is_some()) {
-        return None;
-    }
-    Some(options)
-}
-
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     pub(super) async fn respond(&mut self, request: RtspRequest) -> RtspServerResult<()> {
         let span = tracing::debug_span!(
             "handle_rtsp_request",
             method = %request.method(),
-            uri = %request.uri(),
-            session_id = ?request.headers().get_unique(RtspHeader::Session),
+            session_id = %self.obs.session_id(),
             cseq = ?request.headers().cseq(),
         );
         let res = self
@@ -57,8 +49,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             .await;
         let response = match res {
             Ok(resp) => resp,
-            Err(RtspServerError::ParseStreamProperitiesFailed(err)) => {
-                tracing::error!("invalid stream url in rtsp request: {}", err);
+            Err(RtspServerError::Authorization(AuthError::Unauthorized { challenge, .. })) => {
+                let mut builder = RtspResponse::builder().status(RtspStatus::Unauthorized);
+                if let Some(challenge) = challenge {
+                    builder = builder.header(RtspHeader::WWWAuthenticate, challenge);
+                }
+                builder.build()?
+            }
+            Err(RtspServerError::Authorization(AuthError::Forbidden { .. })) => {
+                rtsp_server_simple_response(RtspStatus::Forbidden)
+            }
+            Err(RtspServerError::Parameters(_)) => {
                 rtsp_server_simple_response(RtspStatus::BadRequest)
             }
             Err(RtspServerError::StreamCenterError(StreamCenterError::StreamNotFound(s))) => {
@@ -81,8 +82,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             Err(RtspServerError::RtpAdapter(_)) if request.method() == RtspMethod::Setup => {
                 rtsp_server_simple_response(RtspStatus::UnsupportedMediaType)
             }
-            Err(err) => {
-                tracing::error!("error processing rtsp control request: {}", err);
+            Err(_) => {
+                tracing::error!("error processing rtsp control request");
                 rtsp_server_simple_response(RtspStatus::InternalServerError)
             }
         };
@@ -97,6 +98,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         &mut self,
         request: &RtspRequest,
     ) -> RtspServerResult<RtspResponse> {
+        if request.headers().get(RtspHeader::Authorization).len() > 1
+            || request.uri().password().is_some()
+            || !request.uri().username().is_empty()
+            || request.uri().fragment().is_some()
+        {
+            return Ok(rtsp_server_simple_response(RtspStatus::BadRequest));
+        }
         match request.method() {
             RtspMethod::Describe | RtspMethod::Announce
                 if self.engine.mode() != RtspEngineMode::Idle =>
@@ -118,23 +126,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     }
 
     async fn handle_describe(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
-        let stream_props: StreamProperties = request.uri().try_into()?;
-        if let Some(resp) = self
-            .check_auth(request, AuthAction::Describe, &stream_props)
-            .await?
-        {
-            return Ok(resp);
-        }
-        let Some(options) = playback_options(&stream_props) else {
-            return Ok(rtsp_server_simple_response(RtspStatus::BadRequest));
-        };
-        let stream_id = StreamIdentifier {
-            stream_name: stream_props.stream_name,
-            app: stream_props.app,
-        };
+        let description = self
+            .check_auth(
+                request,
+                DescribeIntent {
+                    stream: params::stream_from_url(request.uri())?,
+                    options: params::parse_playback(request.uri().query())?,
+                },
+            )
+            .await?;
+        let stream_id = &description.payload().stream;
+        let options = &description.payload().options;
         let mut media_description = match self
             .center
-            .describe_layer(&stream_id, options.preferred_layer.as_deref())
+            .describe_layer(stream_id, options.preferred_layer())
             .await
         {
             Ok(description) => description,
@@ -145,18 +150,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         };
         // SDP and the later PLAY condition must refer to the same decoder
         // configuration. A named layer cannot fall back to audio alone.
-        let layer_required = options.preferred_layer.is_some();
+        let layer_required = options.preferred_layer().is_some();
         media_description.has_audio &=
-            !options.video_only && media_description.audio_config.is_some();
+            options.tracks().audio() && media_description.audio_config.is_some();
         media_description.has_video &=
-            !options.audio_only && media_description.video_config.is_some();
+            options.tracks().video() && media_description.video_config.is_some();
         if !media_description.has_video && (layer_required || !media_description.has_audio) {
             return Ok(rtsp_server_simple_response(RtspStatus::NotAcceptable));
         }
         let sdp = build_describe_sdp(&media_description)?;
+        let mut content_base = request.uri().clone();
+        content_base.set_query(None);
         let response = RtspResponseBuilder::new()
             .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
-            .header(RtspHeader::ContentBase, request.uri().as_str())
+            .header(RtspHeader::ContentBase, content_base.as_str())
             .header(
                 RtspHeader::Expires,
                 chrono::Utc::now()
@@ -167,9 +174,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             .body(sdp.to_string())
             .status(RtspStatus::OK)
             .build()?;
-        if let Err(resp) =
-            self.engine
-                .set_presentation(sdp, request.uri().clone(), RtspDirection::Play)
+        if let Err(resp) = self
+            .engine
+            .set_presentation(sdp, content_base, RtspDirection::Play)
         {
             return Ok(resp);
         }
@@ -177,22 +184,25 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             negotiation: NegotiationSnapshot::from_description(
                 &media_description,
                 RevisionPolicy::Exact,
-            )
-            .restrict(media_description.has_audio, media_description.has_video),
+            ),
             selected_layer: media_description.selected_layer,
-            layer_required,
+            description,
         };
         Ok(response)
     }
 
     async fn handle_announce(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
-        let stream_props: StreamProperties = request.uri().try_into()?;
-        if let Some(resp) = self
-            .check_auth(request, AuthAction::Publish, &stream_props)
-            .await?
-        {
-            return Ok(resp);
+        if request.uri().query().is_some() {
+            return Err(ParamError::Unexpected.into());
         }
+        let publisher = self
+            .check_auth(
+                request,
+                PublishIntent {
+                    stream: params::stream_from_url(request.uri())?,
+                },
+            )
+            .await?;
         let content_type = request.headers().get_unique(RtspHeader::ContentType);
         if !content_type.is_some_and(|ct| mime_matches(ct, MIME_APPLICATION_SDP)) {
             return Ok(rtsp_server_simple_response(
@@ -209,10 +219,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         {
             return Ok(resp);
         }
-        self.role = ActiveRtspRole::Announced(StreamIdentifier {
-            app: stream_props.app,
-            stream_name: stream_props.stream_name,
-        });
+        self.role = ActiveRtspRole::Announced(publisher);
         Ok(rtsp_server_simple_response(RtspStatus::OK))
     }
 
@@ -235,8 +242,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
 
         // Only the first recording track needs to acquire the authorized target.
         // Failure drops the UDP pair and staged track without disturbing earlier SETUPs.
-        if let ActiveRtspRole::Announced(id) = &self.role {
+        if let ActiveRtspRole::Announced(publisher) = &self.role {
+            if publisher.grant().is_expired() {
+                return Err(AuthError::forbidden("expired grant").into());
+            }
+            let id = &publisher.payload().stream;
             let mut publish = PublishRequest::new(PublishProtocol::RTSP, id.clone());
+            publish.attributes = publisher.grant().attributes.clone();
             publish.endpoint =
                 EndpointInfo::new(Some(self.obs.session_id().to_owned()), Some(self.peer_addr));
             let publication = self.center.publish(publish).await?;
@@ -256,7 +268,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         let ActiveRtspRole::Described {
             negotiation,
             selected_layer,
-            layer_required,
+            description,
         } = &self.role
         else {
             return Ok(rtsp_server_simple_response(
@@ -268,39 +280,48 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 RtspStatus::MethodNotValidInThisState,
             ));
         }
-        let stream_props: StreamProperties = request.uri().try_into()?;
-        if let Some(resp) = self
-            .check_auth(request, AuthAction::Play, &stream_props)
-            .await?
-        {
-            return Ok(resp);
+        let stream = params::stream_from_url(request.uri())?;
+        let described = description.payload();
+        if stream != described.stream || description.grant().is_expired() {
+            return Ok(rtsp_server_simple_response(
+                RtspStatus::MethodNotValidInThisState,
+            ));
         }
-
-        let Some(options) = playback_options(&stream_props) else {
-            return Ok(rtsp_server_simple_response(RtspStatus::BadRequest));
+        let options = params::parse_playback_update(request.uri().query(), &described.options)?;
+        let audio = self.engine.has_track(SDPMediaType::Audio);
+        let video = self.engine.has_track(SDPMediaType::Video);
+        let Ok(effective) = options.negotiate(audio, video) else {
+            return Ok(rtsp_server_simple_response(
+                RtspStatus::MethodNotValidInThisState,
+            ));
         };
-        // PLAY can narrow the tracks installed by SETUP, but cannot switch
-        // the RID described by SDP or discard an explicitly requested layer.
-        let audio = self.engine.has_track(SDPMediaType::Audio) && !options.video_only;
-        let video = self.engine.has_track(SDPMediaType::Video) && !options.audio_only;
-        if (!video && (!audio || *layer_required || options.preferred_layer.is_some()))
-            || (options.preferred_layer.is_some() && options.preferred_layer != *selected_layer)
+        if options.preferred_layer().is_some()
+            && options.preferred_layer() != selected_layer.as_deref()
         {
             return Ok(rtsp_server_simple_response(
                 RtspStatus::MethodNotValidInThisState,
             ));
         }
-        let negotiated = negotiation.clone().restrict(audio, video);
-        let request = SubscribeRequest {
-            protocol: PlayProtocol::RTSP,
-            stream_id: StreamIdentifier {
-                app: stream_props.app,
-                stream_name: stream_props.stream_name,
-            },
-            endpoint: self.endpoint(),
-            context: stream_props.stream_context,
-            condition: SubscribeCondition::Negotiated(negotiated),
-        };
+        let play = self
+            .check_auth(
+                request,
+                PlayIntent {
+                    stream,
+                    options: effective.options(),
+                },
+            )
+            .await?;
+        let (_, intent, grant) = play.into_parts();
+        let video = intent.options.tracks().video();
+        let mut request = SubscribeRequest::negotiated(
+            PlayProtocol::RTSP,
+            negotiation.clone(),
+            intent.options,
+            audio,
+            video,
+        )?;
+        request.endpoint = self.endpoint();
+        request.attributes = grant.attributes;
         let subscription = match self.center.subscribe(request).await {
             Ok(subscription) => subscription,
             Err(err) => {
@@ -318,41 +339,27 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         Ok(rtsp_server_simple_response(RtspStatus::OK))
     }
 
-    fn check_auth(
+    fn check_auth<T: Intent + Send + 'static>(
         &self,
         request: &RtspRequest,
-        action: AuthAction,
-        stream_props: &StreamProperties,
-    ) -> impl std::future::Future<Output = RtspServerResult<Option<RtspResponse>>> + Send + 'static
-    {
+        intent: T,
+    ) -> impl Future<Output = RtspServerResult<AuthorizedRequest<T>>> + Send + 'static {
         let auth = self.auth.clone();
-        let auth_header = request
+        let meta = RequestMeta::new(
+            AuthProtocol::Rtsp,
+            Some(self.peer_addr),
+            Some(self.obs.session_id().to_owned()),
+        );
+        let credential = request
             .headers()
             .get_unique(RtspHeader::Authorization)
-            .map(|s| s.as_str());
-        let query_params = &stream_props.stream_context;
-        let auth_req = AuthRequest::new(AuthProtocol::Rtsp, action)
-            .with_stream(stream_props.app.clone(), stream_props.stream_name.clone())
-            .with_peer_addr(Some(self.peer_addr))
-            .with_credential(AuthCredential::from_header_or_query(
-                auth_header,
-                query_params,
-            ))
-            .with_query_params(query_params.clone());
+            .map(|v| AuthCredential::from_authorization_header(v))
+            .transpose();
         async move {
-            match auth.authenticate(&auth_req).await {
-                AuthDecision::Allow => Ok(None),
-                AuthDecision::Unauthorized { challenge, .. } => {
-                    let mut builder = RtspResponse::builder().status(RtspStatus::Unauthorized);
-                    if let Some(ch) = challenge {
-                        builder = builder.header(RtspHeader::WWWAuthenticate, ch);
-                    }
-                    Ok(Some(builder.build()?))
-                }
-                AuthDecision::Forbidden { .. } => {
-                    Ok(Some(rtsp_server_simple_response(RtspStatus::Forbidden)))
-                }
-            }
+            let credential = credential
+                .map_err(|_| ParamError::Invalid("authorization"))?
+                .unwrap_or_default();
+            Ok(authorize(&auth, meta, intent, &credential).await?)
         }
     }
 }

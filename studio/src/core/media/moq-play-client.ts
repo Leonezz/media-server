@@ -1,3 +1,4 @@
+import { moqNamespace, type StreamTarget, type TrackSelection } from './media-request';
 import {
   MSG_REQUEST_ERROR,
   MSG_SUBSCRIBE_OK,
@@ -15,39 +16,39 @@ export interface MoqPlayerHandle {
   stop: () => Promise<void>;
 }
 
-export async function startMoqPlay(opts: {
-  httpBaseUrl: string;
-  app: string;
-  stream: string;
-  videoOnly?: boolean;
-  audioOnly?: boolean;
-}): Promise<MoqPlayerHandle> {
-  if (typeof VideoDecoder === 'undefined') {
+export async function startMoqPlay(
+  opts: StreamTarget & { tracks?: TrackSelection },
+): Promise<MoqPlayerHandle> {
+  const receiveVideo = opts.tracks !== 'audio';
+  const receiveAudio = opts.tracks !== 'video';
+  if (receiveVideo && typeof VideoDecoder === 'undefined') {
     throw new Error('当前浏览器不支持 WebCodecs VideoDecoder API');
   }
 
-  const { wt } = await connectMoqSession(opts.httpBaseUrl, opts.app, opts.stream);
-  const namespace = ['yams', opts.app, opts.stream];
+  const namespace = moqNamespace(opts);
+  const { wt } = await connectMoqSession(opts.httpBaseUrl);
   let stopped = false;
 
   const canvas = document.createElement('canvas');
   canvas.width = 1280;
   canvas.height = 720;
   const ctx2d = canvas.getContext('2d')!;
-  const outStream = canvas.captureStream(60);
+  const outStream = receiveVideo ? canvas.captureStream(60) : new MediaStream();
 
   let audioCtx: AudioContext | null = null;
   let audioDest: MediaStreamAudioDestinationNode | null = null;
   let nextAudioPlayTime = 0;
 
-  try {
-    audioCtx = new AudioContext({ sampleRate: 48000 });
-    audioDest = audioCtx.createMediaStreamDestination();
-    for (const at of audioDest.stream.getAudioTracks()) {
-      outStream.addTrack(at);
+  if (receiveAudio) {
+    try {
+      audioCtx = new AudioContext({ sampleRate: 48000 });
+      audioDest = audioCtx.createMediaStreamDestination();
+      for (const at of audioDest.stream.getAudioTracks()) {
+        outStream.addTrack(at);
+      }
+    } catch {
+      // AudioContext unavailable
     }
-  } catch {
-    // AudioContext unavailable
   }
 
   const aliasToRole = new Map<number, 'catalog' | 'video' | 'audio'>();
@@ -180,26 +181,9 @@ export async function startMoqPlay(opts: {
       throw new Error(`SUBSCRIBE '${trackName}' 未收到服务端响应`);
     }
     if (resp.msgType === MSG_REQUEST_ERROR) {
-      let reason = 'stream not found';
       const idVi = tryDecodeVarInt(resp.payload, 0);
-      if (idVi) {
-        const codeVi = tryDecodeVarInt(resp.payload, idVi.bytesRead);
-        if (codeVi) {
-          const retryVi = tryDecodeVarInt(resp.payload, idVi.bytesRead + codeVi.bytesRead);
-          if (retryVi) {
-            const reasonVi = tryDecodeVarInt(
-              resp.payload,
-              idVi.bytesRead + codeVi.bytesRead + retryVi.bytesRead,
-            );
-            if (reasonVi) {
-              const start =
-                idVi.bytesRead + codeVi.bytesRead + retryVi.bytesRead + reasonVi.bytesRead;
-              reason = decodeUtf8(resp.payload.slice(start, start + Number(reasonVi.value)));
-            }
-          }
-        }
-      }
-      throw new Error(`SUBSCRIBE '${trackName}' 失败: ${reason}`);
+      const codeVi = idVi ? tryDecodeVarInt(resp.payload, idVi.bytesRead) : null;
+      throw new Error(`SUBSCRIBE '${role}' 被拒绝 (code=${codeVi?.value ?? -1})`);
     }
     if (resp.msgType !== MSG_SUBSCRIBE_OK) {
       throw new Error(`SUBSCRIBE '${trackName}' 非预期响应 (${resp.msgType})`);
@@ -232,12 +216,12 @@ export async function startMoqPlay(opts: {
               if (role === 'catalog') {
                 const snap = JSON.parse(decodeUtf8(obj.payload)) as MsfCatalogSnapshot;
                 for (const tr of snap.tracks ?? []) {
-                  if ((tr.role === 'video' || tr.name === 'video') && tr.codec && !opts.audioOnly) {
+                  if ((tr.role === 'video' || tr.name === 'video') && tr.codec && receiveVideo) {
                     ensureVideoDecoder(tr.codec, tr.initData);
                   } else if (
                     (tr.role === 'audio' || tr.name === 'audio') &&
                     tr.codec &&
-                    !opts.videoOnly
+                    receiveAudio
                   ) {
                     ensureAudioDecoder(
                       tr.codec,
@@ -294,10 +278,10 @@ export async function startMoqPlay(opts: {
   })();
 
   await subscribeTrack(0, 'catalog', 'catalog', 0);
-  if (!opts.audioOnly) {
+  if (receiveVideo) {
     await subscribeTrack(2, 'video', 'video', 64);
   }
-  if (!opts.videoOnly) {
+  if (receiveAudio) {
     await subscribeTrack(4, 'audio', 'audio', 32).catch(() => {});
   }
 

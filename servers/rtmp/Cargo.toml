@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+stream-types = { workspace = true }
 rtmp-formats = { workspace = true }
 amf-formats = { workspace = true }
 flv-formats = { workspace = true }
@@ -25,7 +26,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec"] }
 serde = { workspace = true, features = ["derive"] }
-url = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 

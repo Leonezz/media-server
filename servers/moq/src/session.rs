@@ -81,13 +81,12 @@ impl MoqSessionTask {
         let mut stats_tick = time::interval(Duration::from_millis(250));
         stats_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
-        let mut close_reason = "closed".to_owned();
+        let mut close_reason = "closed";
 
         // Initial drive for server handshake flight
-        let (terminated, mut next_deadline) =
-            self.step_and_flush(&mut tx_buf, &mut close_reason).await;
+        let (terminated, mut next_deadline) = self.step_and_flush(&mut tx_buf).await;
         if terminated {
-            self.cleanup(&close_reason).await;
+            self.cleanup(close_reason).await;
             return;
         }
 
@@ -109,7 +108,7 @@ impl MoqSessionTask {
                             self.driver.handle_connection_event(*ev);
                         }
                         Some(SessionInput::Shutdown) | None => {
-                            close_reason = "server_shutdown".to_owned();
+                            close_reason = "server_shutdown";
                             break;
                         }
                     }
@@ -118,12 +117,12 @@ impl MoqSessionTask {
                     let frame = match maybe_frame {
                         Ok(Some(frame)) => frame,
                         Ok(None) => {
-                            close_reason = "upstream_ended".to_owned();
+                            close_reason = "upstream_ended";
                             break;
                         }
                         Err(error) => {
                             tracing::warn!(%error, "MoQ subscription failed");
-                            close_reason = "upstream_failed".to_owned();
+                            close_reason = "upstream_failed";
                             break;
                         }
                     };
@@ -131,7 +130,7 @@ impl MoqSessionTask {
                         && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
                     {
                         tracing::warn!(%error, "MoQ subscription failed");
-                        close_reason = "upstream_failed".to_owned();
+                        close_reason = "upstream_failed";
                         break;
                     }
                 }
@@ -140,7 +139,7 @@ impl MoqSessionTask {
                         Some(StreamControl::RequestKeyFrame) => tracing::debug!(session = %self.bindings.session_id, "MoQ publisher received a keyframe request"),
                         Some(_) => {}
                         None => {
-                            close_reason = "publication_ended".to_owned();
+                            close_reason = "publication_ended";
                             break;
                         }
                     }
@@ -153,23 +152,19 @@ impl MoqSessionTask {
                 }
             }
 
-            let (done, dl) = self.step_and_flush(&mut tx_buf, &mut close_reason).await;
+            let (done, dl) = self.step_and_flush(&mut tx_buf).await;
             next_deadline = dl;
             if done {
                 break;
             }
         }
 
-        self.cleanup(&close_reason).await;
+        self.cleanup(close_reason).await;
     }
 
     /// Drive Sans-I/O engines, process high-level MOQT events, and transmit outgoing UDP datagrams.
     /// Returns `(terminated, next_timeout)`.
-    async fn step_and_flush(
-        &mut self,
-        tx_buf: &mut Vec<u8>,
-        close_reason: &mut String,
-    ) -> (bool, Option<Instant>) {
+    async fn step_and_flush(&mut self, tx_buf: &mut Vec<u8>) -> (bool, Option<Instant>) {
         let mut last_deadline;
         loop {
             let now = Instant::now();
@@ -201,9 +196,6 @@ impl MoqSessionTask {
                     event: ep_ev,
                 });
                 if is_drained {
-                    if let Some(r) = poll.close_reason {
-                        *close_reason = r;
-                    }
                     return (true, None);
                 }
             }
@@ -221,9 +213,6 @@ impl MoqSessionTask {
             self.flush_udp_transmits(Instant::now(), tx_buf).await;
 
             if poll.is_closed {
-                if let Some(r) = poll.close_reason {
-                    *close_reason = r;
-                }
                 return (true, None);
             }
 

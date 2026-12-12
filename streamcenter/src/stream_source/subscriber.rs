@@ -1,15 +1,16 @@
-use std::{collections::HashMap, time::Instant};
+use std::time::Instant;
+use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
 
 use codec_common::video::VideoCodecCommon;
 use tokio::sync::mpsc;
 
 use crate::{
-    events::{EndpointInfo, SubscriptionId},
+    events::SubscriptionId,
     gop::MediaFrame,
     obs::{StreamSourceObs, play_protocol_label},
 };
 
-use super::{PlayProtocol, StreamIdentifier};
+use super::PlayProtocol;
 
 #[derive(Debug, Clone)]
 pub struct PlayStat {
@@ -69,43 +70,12 @@ pub(crate) struct SubscribeHandler {
     pub(crate) negotiation: Option<crate::events::NegotiationSnapshot>,
     pub id: SubscriptionId,
     pub endpoint: EndpointInfo,
-    pub context: HashMap<String, String>,
-    pub parsed_context: ParsedContext,
+    pub attributes: PublicAttributes,
+    pub options: PlaybackOptions,
     pub data_sender: mpsc::Sender<MediaFrame>,
     pub stat: PlayStat,
     pub play_protocol: PlayProtocol,
     pub layer_state: SubscriberLayerState,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedContext {
-    // videoOnly
-    pub video_only: bool,
-    // audioOnly
-    pub audio_only: bool,
-    /// Zero requests live media only. Missing or invalid values replay one GOP.
-    pub backtrack_gop_cnt: usize,
-    /// Optional Simulcast `rid` requested via `?layer=<rid>` (`None` for `"auto"` or absent).
-    pub preferred_layer: Option<String>,
-}
-
-impl From<&HashMap<String, String>> for ParsedContext {
-    fn from(value: &HashMap<String, String>) -> Self {
-        let preferred_layer = value
-            .get("layer")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-            .map(str::to_owned);
-        Self {
-            video_only: value.contains_key("videoOnly"),
-            audio_only: value.contains_key("audioOnly"),
-            backtrack_gop_cnt: value
-                .get("backtraceGopCnt")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1),
-            preferred_layer,
-        }
-    }
 }
 
 impl SubscribeHandler {

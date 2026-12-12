@@ -4,6 +4,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
+use stream_types::StreamIdentifier;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -16,7 +17,7 @@ use crate::{
         Subscription, SubscriptionId, TrackState,
     },
     signal::StreamSignal,
-    stream_source::{ParsedContext, StreamIdentifier, SubscribeHandler, SubscriberLayerState},
+    stream_source::{SubscribeHandler, SubscriberLayerState},
 };
 
 const MAX_PENDING_REPLIES: usize = 256;
@@ -155,6 +156,7 @@ impl StreamCenter {
         let publish_protocol = stream.publish_protocol.clone();
         let publisher_endpoint = stream.publisher_endpoint.clone();
         let track_ids = stream.track_ids.clone();
+        let publisher_attributes = stream.publisher_attributes.clone();
         let publish_start_time = stream.publish_start_time;
         self.replies.spawn(async move {
             let info = tokio::select! {
@@ -170,6 +172,7 @@ impl StreamCenter {
                     selected_layer: info.selected_layer,
                     publish_protocol,
                     publisher_endpoint,
+                    publisher_attributes,
                     track_ids,
                     stream_id,
                     video_config: info.video_config,
@@ -189,11 +192,11 @@ impl StreamCenter {
         if result_sender.is_closed() {
             return;
         }
+        let stream_id = request.stream_id().clone();
         let SubscribeRequest {
             protocol,
-            stream_id,
             endpoint,
-            context,
+            attributes,
             condition,
         } = request;
         let Some(stream) = self.streams.get(&stream_id) else {
@@ -204,16 +207,13 @@ impl StreamCenter {
             stream_id: stream_id.clone(),
             id: stream.publication_id,
         };
-        let mut parsed_context = ParsedContext::from(&context);
-        let negotiation = match condition {
-            SubscribeCondition::Current => None,
-            SubscribeCondition::SamePublication(expected) if expected == key => None,
-            SubscribeCondition::Negotiated(plan) if plan.key == key => {
-                if let Err(err) = plan.configure(&mut parsed_context) {
-                    let _ = result_sender.send(Err(err));
-                    return;
-                }
-                Some(plan)
+        let (options, negotiation) = match condition {
+            SubscribeCondition::Current(_, options) => (options, None),
+            SubscribeCondition::SamePublication(expected, options) if expected == key => {
+                (options, None)
+            }
+            SubscribeCondition::Negotiated(snapshot, plan) if snapshot.key == key => {
+                (plan.options(), Some(*snapshot))
             }
             _ => {
                 let _ = result_sender.send(Err(StreamCenterError::PublicationChanged));
@@ -242,13 +242,13 @@ impl StreamCenter {
             _on_remove: removed.drop_guard(),
             id,
             endpoint,
-            context,
+            attributes,
             play_protocol: protocol,
             layer_state: SubscriberLayerState {
-                preferred_layer: parsed_context.preferred_layer.clone(),
+                preferred_layer: options.preferred_layer().map(str::to_owned),
                 ..Default::default()
             },
-            parsed_context,
+            options,
             negotiation,
             data_sender: tx,
             stat: Default::default(),

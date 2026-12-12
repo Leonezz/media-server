@@ -1,4 +1,8 @@
-use axum::{body::Body, response::IntoResponse};
+use axum::{
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use server_utils::{auth::AuthError, contracts::webrtc::WebRtcSignalingError, params::ParamError};
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 
@@ -6,78 +10,86 @@ use crate::sessions::httpflv::errors::HttpFlvSessionError;
 
 #[derive(Error, Debug)]
 pub enum HttpServerError {
-    #[error("common http not found error: {0}")]
-    NotFound(String),
-    #[error("bad request error: {0}")]
-    BadRequest(String),
-    #[error("unauthorized: {reason}")]
-    Unauthorized {
-        reason: String,
-        challenge: Option<String>,
-    },
-    #[error("forbidden: {0}")]
-    Forbidden(String),
-    #[error("common http internal error: {0}")]
+    #[error("HTTP server error: {0}")]
     InternalError(String),
-    #[error("media service unavailable")]
-    ServiceUnavailable,
-    #[error("invalid request payload type: {0}")]
-    InvalidRequestPayloadType(String),
+    #[error("HTTP request failed ({0})")]
+    Request(StatusCode),
+    #[error("authentication required")]
+    Unauthorized(HeaderValue),
 }
 
 pub type HttpServerResult<T> = Result<T, HttpServerError>;
 
-impl From<HttpFlvSessionError> for HttpServerError {
-    fn from(value: HttpFlvSessionError) -> Self {
+impl From<StatusCode> for HttpServerError {
+    fn from(status: StatusCode) -> Self {
+        Self::Request(status)
+    }
+}
+
+impl From<AuthError> for HttpServerError {
+    fn from(value: AuthError) -> Self {
         match value {
-            HttpFlvSessionError::StreamCenterError(err) => match err {
-                StreamCenterError::StreamNotFound(id) => Self::NotFound(format!(
-                    "stream not found, app: {}, stream: {}",
-                    id.app, id.stream_name
-                )),
-                StreamCenterError::Busy | StreamCenterError::Closed => Self::ServiceUnavailable,
-                _ => Self::InternalError("internal error".to_string()),
-            },
-            _ => Self::InternalError("internal error".to_string()),
+            AuthError::Unauthorized { challenge, .. } => {
+                let mut challenge = challenge
+                    .as_deref()
+                    .and_then(|v| HeaderValue::from_str(v).ok())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| HeaderValue::from_static("Bearer"));
+                challenge.set_sensitive(true);
+                Self::Unauthorized(challenge)
+            }
+            AuthError::Forbidden { .. } => StatusCode::FORBIDDEN.into(),
         }
     }
 }
 
-impl IntoResponse for HttpServerError {
-    fn into_response(self) -> axum::response::Response {
-        let response_builder = axum::response::Response::builder();
-        match self {
-            Self::BadRequest(body) => response_builder
-                .status(axum::http::StatusCode::BAD_REQUEST)
-                .body(Body::from(body))
-                .unwrap(),
-            Self::Unauthorized { reason, challenge } => {
-                let mut builder = response_builder.status(axum::http::StatusCode::UNAUTHORIZED);
-                if let Some(ch) = challenge {
-                    builder = builder.header(axum::http::header::WWW_AUTHENTICATE, ch);
-                }
-                builder.body(Body::from(reason)).unwrap()
+impl From<ParamError> for HttpServerError {
+    fn from(_: ParamError) -> Self {
+        StatusCode::BAD_REQUEST.into()
+    }
+}
+
+impl From<HttpFlvSessionError> for HttpServerError {
+    fn from(value: HttpFlvSessionError) -> Self {
+        use HttpFlvSessionError::{NoCompatibleTracks, StreamCenterError as Center};
+        match value {
+            HttpFlvSessionError::Forbidden => StatusCode::FORBIDDEN,
+            Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
+            Center(StreamCenterError::Busy | StreamCenterError::Closed) => {
+                StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::Forbidden(body) => response_builder
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .body(Body::from(body))
-                .unwrap(),
-            Self::InternalError(body) => response_builder
-                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(body))
-                .unwrap(),
-            Self::ServiceUnavailable => response_builder
-                .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
-                .body(Body::from("media service unavailable"))
-                .unwrap(),
-            Self::NotFound(body) => response_builder
-                .status(axum::http::StatusCode::NOT_FOUND)
-                .body(Body::from(body))
-                .unwrap(),
-            Self::InvalidRequestPayloadType(body) => response_builder
-                .status(axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
-                .body(Body::from(body))
-                .unwrap(),
+            Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
+            NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
+                StatusCode::NOT_ACCEPTABLE
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+        .into()
+    }
+}
+
+pub(crate) fn signaling_status(error: WebRtcSignalingError) -> StatusCode {
+    match error {
+        WebRtcSignalingError::Forbidden => StatusCode::FORBIDDEN,
+        WebRtcSignalingError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        WebRtcSignalingError::NotFound(_) => StatusCode::NOT_FOUND,
+        WebRtcSignalingError::Conflict(_) => StatusCode::CONFLICT,
+        WebRtcSignalingError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+        WebRtcSignalingError::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
+        WebRtcSignalingError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+impl IntoResponse for HttpServerError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unauthorized(challenge) => (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, challenge)],
+            )
+                .into_response(),
+            Self::Request(status) => status.into_response(),
+            Self::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 }
@@ -92,7 +104,7 @@ mod tests {
             let error = HttpServerError::from(HttpFlvSessionError::from(error));
             assert_eq!(
                 error.into_response().status(),
-                axum::http::StatusCode::SERVICE_UNAVAILABLE
+                StatusCode::SERVICE_UNAVAILABLE
             );
         }
     }

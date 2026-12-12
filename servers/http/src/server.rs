@@ -1,4 +1,7 @@
-use axum::routing::{delete, get, options, post};
+use axum::{
+    http::{HeaderValue, Method, StatusCode, header},
+    routing::{delete, get, patch, post},
+};
 use futures::StreamExt;
 use observability::ObservabilityHub;
 use server_utils::{
@@ -14,6 +17,7 @@ use crate::{
     config::{DynamicCertHashesGetter, HttpServerConfig, ServerProtocolsInfo},
     errors::{HttpServerError, HttpServerResult},
     routes,
+    sessions::httpflv::obs::HttpFlvSessionObs,
 };
 
 #[derive(Clone)]
@@ -145,23 +149,15 @@ impl HttpServer {
             )
             .route(
                 "/live_stream/v1/{app}/{stream}",
-                get(routes::httpflv::serve),
-            )
-            .route(
-                "/webrtc/v1/whip",
-                post(routes::whip::serve_query).options(routes::whip::cors_preflight),
+                get(routes::httpflv::serve).options(|| async { StatusCode::NO_CONTENT }),
             )
             .route(
                 "/webrtc/v1/whip/{app}/{stream}",
-                post(routes::whip::serve_path).options(routes::whip::cors_preflight),
-            )
-            .route(
-                "/webrtc/v1/whep",
-                post(routes::whep::serve_query).options(routes::whip::cors_preflight),
+                post(routes::whip::serve).options(routes::whip::cors_preflight),
             )
             .route(
                 "/webrtc/v1/whep/{app}/{stream}",
-                post(routes::whep::serve_path).options(routes::whip::cors_preflight),
+                post(routes::whep::serve).options(routes::whip::cors_preflight),
             )
             .route(
                 "/webrtc/v1/resource/{session_id}",
@@ -171,13 +167,11 @@ impl HttpServer {
             )
             .route(
                 "/webrtc/v1/resource/{session_id}/layer",
-                post(routes::whep::select_layer)
-                    .patch(routes::whep::select_layer)
+                patch(routes::whep::select_layer)
                     .delete(routes::whep::reset_layer)
                     .options(routes::whip::cors_preflight),
             )
-            .route("/webrtc/v1/{*path}", options(routes::whip::cors_preflight))
-            .layer(axum::middleware::from_fn(trace_signaling_http_requests))
+            .layer(axum::middleware::from_fn(media_response))
             .with_state(context)
     }
 
@@ -236,60 +230,69 @@ impl HttpServer {
                 }
             },
         ));
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")))
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")))
     }
 }
 
-async fn trace_signaling_http_requests(
+async fn media_response(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use tracing::Instrument;
 
-    let path = req.uri().path();
-    let is_traced = path.starts_with("/webrtc/")
-        || path.starts_with("/live_stream/")
-        || path.starts_with("/debug/");
-    if !is_traced || req.method() == axum::http::Method::OPTIONS {
+    let Some(route) = req.extensions().get::<axum::extract::MatchedPath>() else {
+        return next.run(req).await;
+    };
+    let route = route.as_str();
+    let flv = route.starts_with("/live_stream/");
+    let media = flv || route.starts_with("/webrtc/");
+    if !media && !route.starts_with("/debug/") {
         return next.run(req).await;
     }
 
-    let method = req.method().as_str().to_owned();
-    let path_owned = path.to_owned();
-    let traceparent = req
-        .headers()
-        .get("traceparent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-
-    // Extract `app/stream` from `/webrtc/v1/whip/{app}/{stream}` or `/live_stream/v1/{app}/{stream}`
-    let segs: Vec<&str> = path_owned.trim_start_matches('/').split('/').collect();
-    let stream_attr = if segs.len() >= 5 && (segs[0] == "webrtc" || segs[0] == "live_stream") {
-        format!("{}/{}", segs[3], segs[4].trim_end_matches(".flv"))
-    } else if segs.len() >= 4 && segs[0] == "live_stream" {
-        format!("{}/{}", segs[2], segs[3].trim_end_matches(".flv"))
-    } else {
-        String::new()
-    };
-
-    let span_name = format!("{method} {path_owned}");
+    let preflight = req.method() == Method::OPTIONS;
     let span = tracing::info_span!(
         target: "http_server.otlp",
         "http.request",
-        "otel.name" = %span_name,
-        "http.method" = %method,
-        "http.target" = %path_owned,
-        "stream" = %stream_attr,
-        "traceparent" = %traceparent,
+        "otel.name" = %format_args!("{} {}", req.method(), route),
+        "http.method" = %req.method(),
+        "http.route" = %route,
         "http.status_code" = tracing::field::Empty,
     );
-
-    let resp = next.run(req).instrument(span.clone()).await;
+    let mut resp = next.run(req).instrument(span.clone()).await;
     span.record("http.status_code", resp.status().as_u16() as i64);
+    if flv && !preflight {
+        HttpFlvSessionObs::on_request_status(resp.status());
+    }
+    if media {
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static(if flv {
+                "GET, OPTIONS"
+            } else {
+                "POST, DELETE, PATCH, OPTIONS"
+            }),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Content-Type, Authorization, If-Match"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Location, ETag, Link, WWW-Authenticate"),
+        );
+    }
     resp
 }
 

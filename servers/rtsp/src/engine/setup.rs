@@ -382,17 +382,9 @@ impl Presentation {
                 } else {
                     suffix.strip_prefix('/') == Some(path)
                 };
-                path_matches
-                    && query.is_none_or(|q| {
-                        uri.query().is_some_and(|actual| {
-                            actual == q
-                                || actual
-                                    .strip_suffix(q)
-                                    .is_some_and(|head| head.ends_with('&'))
-                        })
-                    })
+                path_matches && uri.query() == query
             }
-            RtspSDPControl::Asterisk => suffix.is_empty(),
+            RtspSDPControl::Asterisk => suffix.is_empty() && uri.query().is_none(),
         }
     }
 }

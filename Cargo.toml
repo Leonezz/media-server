@@ -38,6 +38,7 @@ members = [
     "wire/macros",
     "observability",
     "streamcenter",
+    "stream-types",
     "media-core",
     "debug_tools",
     "yam_server",
@@ -79,6 +80,8 @@ itertools = "0.14.0"
 futures = "0.3.34"
 base64 = "0.22.1"
 url = "2.5.9"
+tower = "0.5"
+percent-encoding = "2"
 chrono = "0.4.45"
 time = "0.3.55"
 axum = "0.8.9"
@@ -181,6 +184,7 @@ wire-macros = { path = "wire/macros" }
 
 media-core = { path = "media-core" }
 stream-center = { path = "streamcenter" }
+stream-types = { path = "stream-types" }
 flv-adapter = { path = "adapters/flv" }
 moq-adapter = { path = "adapters/moq" }
 rtp-adapter = { path = "adapters/rtp" }

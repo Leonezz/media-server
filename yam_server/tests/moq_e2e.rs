@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::{Duration, Instant},
@@ -31,11 +30,12 @@ use moq_server::{config::MoqServerConfig, server::MoqServer};
 use observability::ObservabilityHub;
 use server_utils::service_bus::ServiceBus;
 use stream_center::{
-    events::{EndpointInfo, PublishRequest, SubscribeCondition, SubscribeRequest},
+    events::{PublishRequest, SubscribeRequest},
     gop::MediaFrame,
     stream_center::StreamCenter,
-    stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
+    stream_source::{PlayProtocol, PublishProtocol},
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -225,15 +225,17 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Ok(sub) = sc_tx
-                .subscribe(SubscribeRequest {
-                    stream_id: StreamIdentifier {
-                        app: "live".to_owned(),
-                        stream_name: "moq_e2e".to_owned(),
-                    },
-                    protocol: PlayProtocol::HTTPFLV,
-                    endpoint: EndpointInfo::new(Some("flv-bridge-check".to_owned()), None),
-                    context: HashMap::from([("backtraceGopCnt".to_owned(), "1".to_owned())]),
-                    condition: SubscribeCondition::Current,
+                .subscribe({
+                    let mut request = SubscribeRequest::current(
+                        PlayProtocol::HTTPFLV,
+                        StreamIdentifier {
+                            app: "live".to_owned(),
+                            stream_name: "moq_e2e".to_owned(),
+                        },
+                        Default::default(),
+                    );
+                    request.endpoint = EndpointInfo::new(Some("flv-bridge-check".to_owned()), None);
+                    request
                 })
                 .await
             {
@@ -485,6 +487,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
             protocol: PublishProtocol::RTMP,
             stream_id,
             endpoint: EndpointInfo::new(Some("rtmp-pub-1".to_owned()), None),
+            attributes: Default::default(),
             track_ids: Default::default(),
         })
         .await

@@ -266,7 +266,7 @@ impl RtspServerEngine {
                     self.handle_interleaved_packet(now, interleaved)?;
                 }
                 RtspMessage::Response(response) => {
-                    tracing::debug!("received rtsp response from peer: {:?}", response);
+                    tracing::debug!(status = ?response.status(), "received rtsp response from peer");
                 }
                 RtspMessage::Request(request) => {
                     let request = self.run_pre_request(request)?;

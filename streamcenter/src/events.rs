@@ -1,4 +1,5 @@
-use std::{collections::HashMap, fmt, net::SocketAddr, time::SystemTime};
+use std::{collections::HashMap, fmt, time::SystemTime};
+use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
 
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig},
@@ -7,19 +8,7 @@ use codec_common::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::stream_source::{
-    ParsedContext, PlayProtocol, PlayStat, PublishProtocol, StreamIdentifier, SubscribeHandler,
-};
-
-/// Lightweight session/endpoint identity attached to publishers and subscribers in `StreamCenter`
-/// so stream topology directly links to protocol session introspection nodes.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EndpointInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub peer_addr: Option<SocketAddr>,
-}
+use crate::stream_source::{PlayProtocol, PlayStat, PublishProtocol, SubscribeHandler};
 
 /// Optional MediaStream / Track / Simulcast identification metadata carried from an upstream
 /// publisher (such as WebRTC RFC 8830 `a=msid` and RFC 8851/8853 `a=rid` / `a=simulcast`).
@@ -52,19 +41,11 @@ pub struct LayerSelectionResult {
     pub switch_count: u64,
 }
 
-impl EndpointInfo {
-    pub fn new(session_id: Option<String>, peer_addr: Option<SocketAddr>) -> Self {
-        Self {
-            session_id,
-            peer_addr,
-        }
-    }
-}
-
 mod negotiation;
 mod ownership;
 
-pub use negotiation::{NegotiationSnapshot, RevisionPolicy, SubscribeCondition};
+pub(crate) use negotiation::SubscribeCondition;
+pub use negotiation::{NegotiationSnapshot, RevisionPolicy};
 pub(crate) use ownership::Registration;
 pub use ownership::{
     Publication, PublishError, PublishRequest, SubscribeRequest, Subscription, TryRecvError,
@@ -108,8 +89,8 @@ pub struct SubscriberInfo {
     pub id: SubscriptionId,
     pub play_protocol: PlayProtocol,
     pub endpoint: EndpointInfo,
-    pub context: HashMap<String, String>,
-    pub parsed_context: ParsedContext,
+    pub attributes: PublicAttributes,
+    pub options: PlaybackOptions,
     pub play_stat: PlayStat,
 }
 
@@ -119,8 +100,8 @@ impl From<&SubscribeHandler> for SubscriberInfo {
             id: value.id,
             play_protocol: value.play_protocol.clone(),
             endpoint: value.endpoint.clone(),
-            context: value.context.clone(),
-            parsed_context: value.parsed_context.clone(),
+            attributes: value.attributes.clone(),
+            options: value.options.clone(),
             play_stat: value.stat.clone(),
         }
     }
@@ -132,6 +113,7 @@ pub struct StreamDescription {
     pub selected_layer: Option<String>,
     pub publish_protocol: PublishProtocol,
     pub publisher_endpoint: EndpointInfo,
+    pub publisher_attributes: PublicAttributes,
     pub track_ids: StreamTrackIds,
     pub stream_id: StreamIdentifier,
     pub video_config: Option<VideoConfig>,

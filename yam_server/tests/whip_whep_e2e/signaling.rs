@@ -135,14 +135,16 @@ impl server_utils::auth::AuthMiddleware for StaticBearerAuth {
         &'a self,
         request: &'a server_utils::auth::AuthRequest,
     ) -> server_utils::auth::AuthFuture<'a> {
-        let decision = match &request.credential {
+        let decision = match request.credential {
             server_utils::auth::AuthCredential::Bearer(tok) if tok == &self.expected_token => {
-                server_utils::auth::AuthDecision::Allow
+                Ok(server_utils::auth::Grant::default())
             }
-            server_utils::auth::AuthCredential::Bearer(tok) if tok == &self.forbidden_token => {
-                server_utils::auth::AuthDecision::forbidden("insufficient scope")
-            }
-            _ => server_utils::auth::AuthDecision::unauthorized("missing or invalid bearer token"),
+            server_utils::auth::AuthCredential::Bearer(tok) if tok == &self.forbidden_token => Err(
+                server_utils::auth::AuthError::forbidden("insufficient scope"),
+            ),
+            _ => Err(server_utils::auth::AuthError::unauthorized(
+                "missing or invalid bearer token",
+            )),
         };
         Box::pin(async move { decision })
     }

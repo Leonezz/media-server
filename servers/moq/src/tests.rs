@@ -41,11 +41,11 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     let mut engine = MoqtSessionEngine::new(
         t0,
         MoqtVersion::Draft23,
-        None,
         MoqtEngineConfig {
             setup_timeout: Duration::from_secs(3),
             max_pending_video_groups: 2,
             server_implementation: "yams-test".into(),
+            ..Default::default()
         },
     );
 
@@ -64,7 +64,7 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     ));
 
     // 2. Odd client RequestId triggers InvalidRequestId
-    let mut engine2 = MoqtSessionEngine::new(t0, MoqtVersion::Draft23, None, Default::default());
+    let mut engine2 = MoqtSessionEngine::new(t0, MoqtVersion::Draft23, Default::default());
     let ctrl_sid = StreamId::new(Side::Client, Dir::Bi, 0);
     let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
         options: vec![SetupOption::Path("/moq/live/cam".into())],
@@ -99,7 +99,7 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     ));
 
     // 3. Duplicate inbound TrackAlias triggers DuplicateTrackAlias
-    let mut engine3 = MoqtSessionEngine::new(t0, MoqtVersion::Draft23, None, Default::default());
+    let mut engine3 = MoqtSessionEngine::new(t0, MoqtVersion::Draft23, Default::default());
     engine3.handle_bi_stream_data(ctrl_sid, &setup_bytes, false);
     let _ = engine3.poll();
 
@@ -147,11 +147,11 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
     let mut engine = MoqtSessionEngine::new(
         t0,
         MoqtVersion::Draft23,
-        None,
         MoqtEngineConfig {
             setup_timeout: Duration::from_secs(5),
             max_pending_video_groups: 2,
             server_implementation: "yams-test".into(),
+            ..Default::default()
         },
     );
 

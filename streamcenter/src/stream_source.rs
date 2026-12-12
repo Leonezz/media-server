@@ -1,8 +1,8 @@
 use std::{
     collections::HashMap,
-    fmt,
     time::{Duration, Instant, SystemTime},
 };
+use stream_types::StreamIdentifier;
 
 use tokio::sync::mpsc;
 
@@ -22,7 +22,7 @@ mod simulcast;
 mod subscriber;
 mod timeline;
 
-pub use subscriber::{ParsedContext, PlayStat};
+pub use subscriber::PlayStat;
 pub(crate) use subscriber::{SubscribeHandler, SubscriberLayerState};
 use timeline::Timeline;
 
@@ -45,18 +45,6 @@ pub enum PlayProtocol {
     WebRTC,
     MoQ,
     Custom(String),
-}
-
-#[derive(Debug, Hash, Clone, PartialEq, Eq)]
-pub struct StreamIdentifier {
-    pub stream_name: String,
-    pub app: String,
-}
-
-impl fmt::Display for StreamIdentifier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.app, self.stream_name)
-    }
 }
 
 #[derive(Debug)]
@@ -137,6 +125,9 @@ impl StreamSource {
             .subscribers
             .get_mut(&subscribe_id)
             .ok_or(StreamCenterError::SubscriberNotFound(subscribe_id))?;
+        if !handler.options.tracks().video() {
+            return Err(StreamCenterError::TrackUnavailable);
+        }
         let result = handler
             .layer_state
             .select(&self.timeline, target_layer, Instant::now())?;
@@ -180,6 +171,9 @@ impl StreamSource {
                         let result = self.subscribers.get(&subscribe_id)
                             .ok_or(StreamCenterError::SubscriberNotFound(subscribe_id))
                             .and_then(|handler| {
+                                if !video && handler.options.preferred_layer().is_some() {
+                                    return Err(StreamCenterError::TrackUnavailable);
+                                }
                                 let plan = handler.negotiation.as_ref().ok_or(StreamCenterError::NegotiationStale)?;
                                 let layer = &handler.layer_state;
                                 let selected = layer.active_layer.as_deref().or(layer.pending_layer.as_deref());
@@ -360,7 +354,7 @@ impl StreamSource {
         mut handler: SubscribeHandler,
     ) -> StreamCenterResult<(TrackSnapshot, Option<String>)> {
         let now = Instant::now();
-        let view = if handler.parsed_context.audio_only {
+        let view = if !handler.options.tracks().video() {
             self.timeline.view(None)
         } else {
             match self

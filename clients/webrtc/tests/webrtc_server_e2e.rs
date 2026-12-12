@@ -12,7 +12,7 @@
 //!    `Link: <turn:...>; rel="ice-server"` discovery + Trickle ICE `PATCH` + 100% TURN relay media).
 //! 4. RFC 6544 / RFC 4571 `ICE-TCP` (`IceTransportPolicy::TcpOnly`) active-to-passive media path.
 //! 5. 3-layer H.264 Simulcast WHIP (`h`/`m`/`l`) + targeted RTCP `PLI` callback + WHEP
-//!    `ClientControl::SelectLayer` (`POST /layer` & `DELETE /layer`) switching.
+//!    `ClientControl::SelectLayer` (`PATCH /layer` & `DELETE /layer`) switching.
 //! 6. Live zero-downtime client UDP port rebind + RFC 9725 `PATCH` (`If-Match: <etag>`) ICE Restart.
 //! 7. Ordered WHEP delivery and prompt cancellation while a media sink is blocked.
 

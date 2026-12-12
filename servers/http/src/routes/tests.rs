@@ -1,0 +1,380 @@
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{ConnectInfo, Request},
+    http::{Method, StatusCode, header},
+};
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use observability::ObservabilityHub;
+use server_utils::{
+    auth::{
+        Action, AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthProtocol, AuthRequest,
+        Grant, PlayIntent, ResourceAction, SharedAuthMiddleware, noop_auth_middleware,
+    },
+    contracts::webrtc::{
+        WebRtcSelectLayerRequest, WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse,
+    },
+    service_bus::ServiceBus,
+};
+use stream_center::{
+    events::PublishRequest, stream_center::StreamCenter, stream_source::PublishProtocol,
+};
+use stream_types::{
+    LayerId, LayerSelection, PublicAttributes, ReplayPolicy, StreamIdentifier, TrackSelection,
+};
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+use crate::{
+    config::{HttpServerConfig, ServerProtocolsInfo},
+    server::{HttpServer, HttpServerContext},
+};
+
+fn router(auth: SharedAuthMiddleware, bus: ServiceBus, center: &StreamCenter) -> Router {
+    HttpServer::build_router(HttpServerContext {
+        config: HttpServerConfig {
+            address: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            workers: 1,
+        },
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: center.handle(),
+        service_bus: bus,
+        observability: ObservabilityHub::noop(),
+        auth,
+        ice_servers: Vec::new(),
+    })
+}
+
+fn request(method: Method, uri: &str, body: Body) -> Request {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(body)
+        .unwrap()
+}
+
+#[derive(Debug, Default)]
+struct Policy {
+    plays: Mutex<Vec<(AuthProtocol, PlayIntent)>>,
+    controls: Mutex<Vec<ResourceAction>>,
+}
+
+impl AuthMiddleware for Policy {
+    fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async move {
+            match req.action {
+                Action::Play(play) => self
+                    .plays
+                    .lock()
+                    .unwrap()
+                    .push((req.meta.protocol, play.clone())),
+                Action::Resource(resource) => self.controls.lock().unwrap().push(resource.action),
+                _ => {}
+            }
+            match req.credential {
+                AuthCredential::None => Err(AuthError::unauthorized("private-policy-reason")),
+                AuthCredential::Bearer(v) if v == "approved" => Ok(Grant {
+                    subject: Some("viewer".into()),
+                    attributes: PublicAttributes::new("retained".into()).unwrap(),
+                    ..Grant::default()
+                }),
+                _ => Err(AuthError::forbidden("private-policy-reason")),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn paths_and_parameters_have_one_unambiguous_representation() {
+    let app = router(
+        noop_auth_middleware(),
+        ServiceBus::new(),
+        &StreamCenter::new(),
+    );
+    for (method, path, status) in [
+        (Method::POST, "/webrtc/v1/whep?app=live&stream=x", 404),
+        (Method::POST, "/webrtc/v1/whip?app=live&stream=x", 404),
+        (Method::POST, "/webrtc/v1/whip/live/x?tracks=video", 400),
+        (Method::POST, "/webrtc/v1/whep/live/x?app=other", 400),
+        (Method::POST, "/webrtc/v1/whep/live/x?token=secret", 400),
+        (Method::POST, "/webrtc/v1/whep/live/%2F", 400),
+        (Method::POST, "/webrtc/v1/whep/live/%FF", 400),
+        (Method::POST, "/webrtc/v1/whep/live/%2", 400),
+        (Method::POST, "/webrtc/v1/whep/live/x?flv=standard", 400),
+        (
+            Method::POST,
+            "/webrtc/v1/whep/live/x?tracks=audio&layer=h",
+            400,
+        ),
+        (
+            Method::POST,
+            "/webrtc/v1/whep/live/x?tracks=video&%74racks=audio",
+            400,
+        ),
+        (Method::GET, "/live_stream/v1/live/.flv", 400),
+        (Method::GET, "/live_stream/v1/live/name", 400),
+        (
+            Method::GET,
+            "/live_stream/v1/live/cam.flv?videoOnly=false",
+            400,
+        ),
+        (Method::GET, "/live_stream/v1/live/cam.flv?legacy=true", 400),
+        (Method::PATCH, "/webrtc/v1/resource/s?token=secret", 400),
+        (Method::POST, "/webrtc/v1/resource/s/layer", 405),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(request(method, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{path}");
+    }
+    for credentials in [
+        vec!["Bearer"],
+        vec!["Bearer x", "Bearer y"],
+        vec!["Bearer x, Bearer y"],
+    ] {
+        let mut req = request(Method::POST, "/webrtc/v1/whep/live/x", Body::empty());
+        for value in credentials {
+            req.headers_mut()
+                .append(header::AUTHORIZATION, value.parse().unwrap());
+        }
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization() {
+    let policy = Arc::new(Policy::default());
+    let app = router(policy.clone(), ServiceBus::new(), &StreamCenter::new());
+    for (method, uri) in [
+        (Method::POST, "/webrtc/v1/whip/a/b"),
+        (Method::POST, "/webrtc/v1/whep/a/b"),
+        (Method::PATCH, "/webrtc/v1/resource/session"),
+        (Method::DELETE, "/webrtc/v1/resource/session"),
+        (Method::PATCH, "/webrtc/v1/resource/session/layer"),
+        (Method::DELETE, "/webrtc/v1/resource/session/layer"),
+    ] {
+        let stream = futures::stream::poll_fn::<Result<Bytes, std::io::Error>, _>(|_| {
+            panic!("polled a denied body")
+        });
+        let resp = app
+            .clone()
+            .oneshot(request(method, uri, Body::from_stream(stream)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
+    }
+    assert_eq!(
+        *policy.controls.lock().unwrap(),
+        [
+            ResourceAction::Patch,
+            ResourceAction::Delete,
+            ResourceAction::SelectLayer,
+            ResourceAction::ResetLayer
+        ]
+    );
+    let mut req = request(Method::GET, "/live_stream/v1/live/x.flv", Body::empty());
+    req.headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer forbidden".parse().unwrap());
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
+    let policy = Arc::new(Policy::default());
+    let bus = ServiceBus::new();
+    let mut whep = bus.register::<WhepPlayRequest>().await.unwrap();
+    let mut center = StreamCenter::new();
+    let app = router(policy.clone(), bus, &center);
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let peer: SocketAddr = "127.0.0.1:4567".parse().unwrap();
+    let stream = StreamIdentifier::new("app".into(), "cam%2F.flv".into()).unwrap();
+    let _publication = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
+        .await
+        .unwrap();
+    let authorized = |method, uri| {
+        let mut req = request(method, uri, Body::empty());
+        req.extensions_mut().insert(ConnectInfo(peer));
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer approved".parse().unwrap());
+        req.headers_mut()
+            .insert("x-forwarded-for", "203.0.113.1".parse().unwrap());
+        req
+    };
+    let flv = app
+        .clone()
+        .oneshot(authorized(
+            Method::GET,
+            "/live_stream/v1/%61pp/cam%252F.flv.flv?tracks=video&replayGops=0&flv=enhanced",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(flv.status(), StatusCode::OK);
+    let desc = handle.describe(&stream).await.unwrap();
+    let sub = desc.subscribers.values().next().unwrap();
+    assert_eq!(sub.endpoint.peer_addr, Some(peer));
+    assert_eq!(sub.attributes.label(), Some("retained"));
+    assert_eq!(sub.options.tracks(), TrackSelection::VideoOnly);
+    assert_eq!(sub.options.replay(), ReplayPolicy::LiveOnly);
+    let req = authorized(
+        Method::POST,
+        "/webrtc/v1/whep/app/cam%252F.flv?tracks=video&replayGops=0",
+    );
+    let handler = async {
+        let call = whep.recv().await.unwrap();
+        let auth = &call.request.authorization;
+        assert_eq!(auth.meta().peer_addr, Some(peer));
+        assert_eq!(auth.payload().stream, stream);
+        assert_eq!(auth.payload().options, sub.options);
+        assert_eq!(auth.grant().attributes, sub.attributes);
+        assert!(call.request.offer_sdp.is_none());
+        call.respond(Ok(WhepPlayResponse {
+            session_id: "session".into(),
+            sdp: "sdp".into(),
+            etag: "etag".into(),
+            has_simulcast: true,
+        }))
+        .unwrap();
+    };
+    let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(app.oneshot(req), handler)
+    })
+    .await
+    .unwrap();
+    let response = response.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/webrtc/v1/resource/session"
+    );
+    assert!(response.headers().contains_key(header::LINK));
+    let plays = policy.plays.lock().unwrap();
+    assert_eq!(plays[0].0, AuthProtocol::HttpFlv);
+    assert_eq!(plays[1].0, AuthProtocol::Whep);
+    assert_eq!(plays[0].1, plays[1].1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
+    let bus = ServiceBus::new();
+    let mut layers = bus.register::<WebRtcSelectLayerRequest>().await.unwrap();
+    let app = router(noop_auth_middleware(), bus, &StreamCenter::new());
+    let layer = "/webrtc/v1/resource/session/layer";
+    let json = |body| {
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(layer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for bad in [
+        "{}",
+        r#"{"rid":"h"}"#,
+        r#"{"layer":""}"#,
+        r#"{"layer":"h","other":"x"}"#,
+        r#"{"layer":"h","layer":"l"}"#,
+        r#"{"layer":" l "}"#,
+    ] {
+        assert_eq!(
+            app.clone().oneshot(json(bad)).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for (req, expected, action) in [
+        (
+            json(r#"{"layer":"auto"}"#),
+            LayerSelection::Fixed(LayerId::new("auto".into()).unwrap()),
+            ResourceAction::SelectLayer,
+        ),
+        (
+            request(Method::DELETE, layer, Body::empty()),
+            LayerSelection::Auto,
+            ResourceAction::ResetLayer,
+        ),
+    ] {
+        let handler = async {
+            let call = layers.recv().await.unwrap();
+            assert_eq!(call.request.layer, expected);
+            assert_eq!(call.request.authorization.payload().action, action);
+            call.respond(Err(WebRtcSignalingError::BadRequest(
+                "private-service-diagnostic".into(),
+            )))
+            .unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(app.clone().oneshot(req), handler)
+        })
+        .await
+        .unwrap();
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let mut oversized = request(
+        Method::POST,
+        "/webrtc/v1/whip/live/x",
+        Body::from(vec![0; 1024 * 1024 + 1]),
+    );
+    oversized
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/sdp".parse().unwrap());
+    assert_eq!(
+        app.oneshot(oversized).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[tokio::test]
+async fn flv_rejects_incompatible_output_before_response_headers() {
+    let mut center = StreamCenter::new();
+    let app = router(noop_auth_middleware(), ServiceBus::new(), &center);
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let id = StreamIdentifier::new("live".into(), "quiet".into()).unwrap();
+    let mut publish = PublishRequest::new(PublishProtocol::WebRTC, id.clone());
+    publish.track_ids.announced_audio_codec = Some(AudioCodecCommon::OPUS);
+    publish.track_ids.announced_video_codec = Some(VideoCodecCommon::VP8);
+    publish.track_ids.complete = true;
+    let _publication = handle.publish(publish).await.unwrap();
+    for (mode, expected) in [
+        ("standard", StatusCode::NOT_ACCEPTABLE),
+        ("enhanced", StatusCode::OK),
+        ("enhanced-modex", StatusCode::OK),
+    ] {
+        let uri = format!("/live_stream/v1/live/quiet.flv?flv={mode}");
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, &uri, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        drop(response);
+        assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
+    }
+    task.abort();
+}

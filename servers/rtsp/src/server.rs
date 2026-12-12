@@ -83,8 +83,8 @@ impl RtspServer {
                             tracing::info!("rtsp session gracefully closed, peer addr: {}", addr);
                             "graceful"
                         }
-                        Err(err) => {
-                            tracing::error!("rtsp session exit with error: {}", err);
+                        Err(_) => {
+                            tracing::error!("rtsp session exit with error");
                             "closed_or_eof"
                         }
                     }

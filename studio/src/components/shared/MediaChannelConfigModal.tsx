@@ -138,11 +138,6 @@ export function MediaChannelConfigModal({
         label: 'WebRTC 视频 RTP / RTX / MSID 协商',
         value: `mid=${w.signaling.video_mid ?? '-'} · PT=${w.signaling.video_pt ?? '-'} · SSRC=${w.signaling.video_ssrc !== undefined ? `0x${w.signaling.video_ssrc.toString(16)}` : '-'} · RTX=${w.signaling.video_rtx_pt !== undefined ? `PT ${w.signaling.video_rtx_pt}${w.signaling.video_rtx_ssrc !== undefined ? ` (FID 0x${w.signaling.video_rtx_ssrc.toString(16)})` : ''}` : '未协商'} · msid=${w.signaling.video_msid ?? '未声明'} · Clock=${vt?.clock_rate ?? 90000}Hz`,
       },
-      {
-        label: 'SDP Video a=fmtp 完整参数',
-        value: w.signaling.video_fmtp || '未携带 fmtp',
-        fullWidth: true,
-      },
     );
   } else if (report.meta.kind === 'rtsp_session') {
     const r = report.snapshot as RtspSessionSnapshot;
@@ -150,7 +145,7 @@ export function MediaChannelConfigModal({
     if (vt) {
       videoItems.push({
         label: 'RTSP 视频轨道',
-        value: `control=${vt.control_uri} · ${vt.codec} · PT=${vt.payload_type}`,
+        value: `${vt.codec} · PT=${vt.payload_type}`,
         fullWidth: true,
       });
     }
@@ -181,11 +176,6 @@ export function MediaChannelConfigModal({
         label: 'WebRTC 音频 RTP / MSID 协商',
         value: `mid=${w.signaling.audio_mid ?? '-'} · PT=${w.signaling.audio_pt ?? '-'} · SSRC=${w.signaling.audio_ssrc !== undefined ? `0x${w.signaling.audio_ssrc.toString(16)} (${w.signaling.audio_ssrc})` : '-'} · msid=${w.signaling.audio_msid ?? '未声明'}`,
       },
-      {
-        label: 'SDP Audio a=fmtp 完整参数',
-        value: w.signaling.audio_fmtp || '未携带音频 fmtp / 未协商音频轨',
-        fullWidth: true,
-      },
     );
   } else if (report.meta.kind === 'rtsp_session') {
     const r = report.snapshot as RtspSessionSnapshot;
@@ -193,7 +183,7 @@ export function MediaChannelConfigModal({
     if (at) {
       audioItems.push({
         label: 'RTSP 音频轨道',
-        value: `control=${at.control_uri} · ${at.codec} · PT=${at.payload_type}`,
+        value: `${at.codec} · PT=${at.payload_type}`,
         fullWidth: true,
       });
     }
@@ -271,8 +261,8 @@ export function MediaChannelConfigModal({
                 : 'warn',
         },
         {
-          label: 'ICE 凭据、保活与重启统计',
-          value: `对端 ${w.ice.peer_addr ?? '未绑定'} · ufrag ${w.ice.remote_ufrag} → ${w.ice.local_ufrag} · 绑定 ${w.ice.bind_latency_ms !== undefined ? `${w.ice.bind_latency_ms.toFixed(1)}ms` : '-'} · 保活 ${w.ice.consent_age_ms !== undefined ? `${(w.ice.consent_age_ms / 1000).toFixed(1)}s` : '-'} · 重启 ${w.ice.restart_count ?? 0} 次 · TCP丢包 ${w.ice.tcp_tx_dropped ?? 0}`,
+          label: 'ICE 绑定、保活与重启统计',
+          value: `对端 ${w.ice.peer_addr ?? '未绑定'} · 绑定 ${w.ice.bind_latency_ms !== undefined ? `${w.ice.bind_latency_ms.toFixed(1)}ms` : '-'} · 保活 ${w.ice.consent_age_ms !== undefined ? `${(w.ice.consent_age_ms / 1000).toFixed(1)}s` : '-'} · 重启 ${w.ice.restart_count ?? 0} 次 · TCP丢包 ${w.ice.tcp_tx_dropped ?? 0}`,
           fullWidth: true,
         },
         {
@@ -325,17 +315,12 @@ export function MediaChannelConfigModal({
         {
           label: 'AMF Connect 客户端环境',
           value: r.connect
-            ? `app="${r.connect.app}" · flashVer="${r.connect.flash_version}" · ${r.connect.object_encoding}`
+            ? `app="${r.connect.app}" · ${r.connect.object_encoding}`
             : '尚未接收 connect',
         },
         {
           label: 'Enhanced-RTMP FourCC 列表',
           value: r.connect?.four_cc_list?.length ? r.connect.four_cc_list.join(', ') : '经典 RTMP (未声明 FourCC)',
-        },
-        {
-          label: '完整 tcUrl',
-          value: r.connect?.tc_url ?? '-',
-          fullWidth: true,
         },
       );
       break;
@@ -356,8 +341,8 @@ export function MediaChannelConfigModal({
           label: `Track #${i} 传输信道 (${tr.media_type})`,
           value:
             tr.transport.transport === 'tcp_interleaved'
-              ? `TCP Interleaved · RTP=$${tr.transport.rtp_channel} / RTCP=$${tr.transport.rtcp_channel} · URI=${tr.control_uri}`
-              : `UDP · 客户端端口 ${tr.transport.client_rtp_port ?? '-'}/${tr.transport.client_rtcp_port ?? '-'} ↔ 服务端端口 ${tr.transport.server_rtp_port ?? '-'}/${tr.transport.server_rtcp_port ?? '-'} · URI=${tr.control_uri}`,
+              ? `TCP Interleaved · RTP=$${tr.transport.rtp_channel} / RTCP=$${tr.transport.rtcp_channel}`
+              : `UDP · 客户端端口 ${tr.transport.client_rtp_port ?? '-'}/${tr.transport.client_rtcp_port ?? '-'} ↔ 服务端端口 ${tr.transport.server_rtp_port ?? '-'}/${tr.transport.server_rtcp_port ?? '-'}`,
           fullWidth: true,
         })),
       );

@@ -27,8 +27,9 @@ use stream_center::{
     gop::MediaFrame,
     metadata::StreamMetadata,
     stream_center::{StreamCenter, StreamCenterHandle},
-    stream_source::{PublishProtocol, StreamIdentifier},
+    stream_source::PublishProtocol,
 };
+use stream_types::StreamIdentifier;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time};
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 use webrtc_client::client::WebRtcClient;
@@ -125,7 +126,7 @@ impl Services {
 enum Player {
     Rtsp,
     Flv,
-    LegacyFlv,
+    StandardFlv,
     Whep,
     Moq,
 }
@@ -133,7 +134,9 @@ enum Player {
 impl Player {
     async fn verify(self, services: &Services, audio: AudioCodecCommon) {
         let expected = match (self, audio) {
-            (Self::Whep, AudioCodecCommon::AAC) | (Self::LegacyFlv, AudioCodecCommon::OPUS) => None,
+            (Self::Whep, AudioCodecCommon::AAC) | (Self::StandardFlv, AudioCodecCommon::OPUS) => {
+                None
+            }
             _ => Some(audio),
         };
         let (mut sink, mut frames) = FuturesMpscMediaSink::channel(32);
@@ -160,9 +163,9 @@ impl Player {
                         .unwrap();
                     check_sdp(&tap, "whep-answer", expected);
                 }
-                Self::Flv | Self::LegacyFlv => {
-                    let query = if matches!(self, Self::LegacyFlv) {
-                        "?legacy=1"
+                Self::Flv | Self::StandardFlv => {
+                    let query = if matches!(self, Self::StandardFlv) {
+                        "?flv=standard"
                     } else {
                         ""
                     };
@@ -225,7 +228,7 @@ impl Player {
                         assert_eq!(payload.as_ref(), AUDIO_PACKET, "{self:?}");
                     }
                     MediaFrame::Metadata { metadata, .. }
-                        if matches!(self, Self::Flv | Self::LegacyFlv) =>
+                        if matches!(self, Self::Flv | Self::StandardFlv) =>
                     {
                         saw_metadata = true;
                         assert_eq!(metadata.audio_codec, expected, "{self:?}");
@@ -244,7 +247,7 @@ impl Player {
                 stopped,
                 "{self:?} ended after {keys} keyframes with {received_audio:?}"
             );
-            if matches!(self, Self::Flv | Self::LegacyFlv) {
+            if matches!(self, Self::Flv | Self::StandardFlv) {
                 assert!(saw_metadata, "{self:?} missing onMetaData");
             }
         };
@@ -399,7 +402,7 @@ async fn verify_publication(audio_config: AudioConfig) {
         }
         use Player::*;
         join_all(
-            [Rtsp, Flv, LegacyFlv, Whep, Moq]
+            [Rtsp, Flv, StandardFlv, Whep, Moq]
                 .into_iter()
                 .map(|player| player.verify(&services, audio)),
         )
@@ -434,6 +437,6 @@ async fn h264_aac_keeps_video_when_whep_rejects_audio() {
 }
 
 #[tokio::test]
-async fn h264_opus_keeps_video_when_legacy_flv_filters_audio() {
+async fn h264_opus_keeps_video_when_standard_flv_filters_audio() {
     verify_publication(OpusConfig::default().into()).await;
 }

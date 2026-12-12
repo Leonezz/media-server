@@ -30,10 +30,6 @@ pub struct MoqTransportSnapshot {
     pub alpn: String,
     pub negotiated_version: String,
     pub peer_addr: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub peer_implementation: Option<String>,
     pub rtt_ms: f64,
     pub cwnd_bytes: u64,
     pub lost_packets: u64,

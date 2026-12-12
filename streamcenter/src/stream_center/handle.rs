@@ -1,3 +1,4 @@
+use stream_types::StreamIdentifier;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -6,7 +7,6 @@ use crate::{
         LayerSelectionResult, Publication, PublicationKey, PublishRequest, StreamDescription,
         SubscribeRequest, Subscription, SubscriptionId,
     },
-    stream_source::StreamIdentifier,
 };
 
 type Reply<T> = oneshot::Sender<StreamCenterResult<T>>;

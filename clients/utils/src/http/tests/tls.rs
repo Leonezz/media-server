@@ -110,9 +110,9 @@ async fn run_tls_backend_suite<B: HttpClientBackend>() {
         }
     });
 
-    let client = HttpClient::<B>::default();
     let tap = Arc::new(Mutex::new(MemoryTap::new()));
     let url = Url::parse(&format!("https://localhost:{port}/webrtc/v1/whip")).unwrap();
+    let client = HttpClient::<B>::new(HttpClientConfig::default(), &url).unwrap();
     let (_u, head, mut conn) = client
         .execute_with_tap(
             &url,

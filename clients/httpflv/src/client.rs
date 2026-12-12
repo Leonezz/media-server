@@ -5,6 +5,7 @@
 //! challenges before streaming response body chunks into [`FlvStreamDemuxEngine`].
 
 use std::{
+    fmt,
     marker::PhantomData,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -28,12 +29,22 @@ use crate::{
     errors::{HttpFlvClientError, HttpFlvClientResult},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpFlvClientConfig {
     pub http: HttpClientConfig,
     pub read_idle_timeout: Duration,
     pub extra_headers: Vec<(String, String)>,
     pub demux: FlvStreamDemuxConfig,
+}
+
+impl fmt::Debug for HttpFlvClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpFlvClientConfig")
+            .field("http", &self.http)
+            .field("read_idle_timeout", &self.read_idle_timeout)
+            .field("demux", &self.demux)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for HttpFlvClientConfig {
@@ -47,7 +58,7 @@ impl Default for HttpFlvClientConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpFlvPullReport {
     pub final_url: Url,
     pub response_head: HttpResponseHead,
@@ -55,6 +66,17 @@ pub struct HttpFlvPullReport {
     pub tags_received: u64,
     pub frames_emitted: u64,
     pub bytes_received: u64,
+}
+
+impl fmt::Debug for HttpFlvPullReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpFlvPullReport")
+            .field("status", &self.response_head.status)
+            .field("tags_received", &self.tags_received)
+            .field("frames_emitted", &self.frames_emitted)
+            .field("bytes_received", &self.bytes_received)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct HttpFlvClient<B: HttpClientBackend = DefaultHttpBackend, T: WireTap = NoopTap> {
@@ -114,7 +136,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
         headers.push(("Accept".to_owned(), "video/x-flv, */*".to_owned()));
         headers.extend(self.config.extra_headers.iter().cloned());
 
-        let http_client = HttpClient::<B>::new(self.config.http.clone());
+        let http_client = HttpClient::<B>::new(self.config.http.clone(), url)?;
         let mut shared_tap = Arc::new(Mutex::new(self.tap));
         let (final_url, response_head, mut conn) = http_client
             .execute_with_tap(
@@ -127,12 +149,8 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
             .await?;
 
         if response_head.status != 200 {
-            let preview_bytes = conn.collect_body(4096).await.unwrap_or_default();
-            let body_preview = String::from_utf8_lossy(&preview_bytes).into_owned();
             return Err(HttpFlvClientError::UnexpectedHttpStatus {
                 status: response_head.status,
-                reason: response_head.reason,
-                body_preview,
             });
         }
 
@@ -149,8 +167,8 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
                             tracing::debug!(target: "httpflv_client", "stopping HTTP-FLV pull on ClientControl::Stop");
                             break;
                         }
-                        Some(other) => {
-                            tracing::debug!(target: "httpflv_client", ?other, "ignoring unsupported ClientControl on unidirectional HTTP-FLV stream");
+                        Some(_) => {
+                            tracing::debug!(target: "httpflv_client", "ignoring unsupported ClientControl on unidirectional HTTP-FLV stream");
                         }
                         None => {}
                     }

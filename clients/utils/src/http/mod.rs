@@ -33,6 +33,7 @@ mod transport;
 mod tests;
 
 pub use message::{HttpEndpoint, HttpMethod, HttpRequest, HttpResponseHead};
+pub use policy::CredentialScope;
 use policy::{Next, RequestPolicy};
 
 #[cfg(feature = "hyper-client")]
@@ -108,21 +109,22 @@ impl Default for HttpClientConfig {
 #[derive(Debug, Clone)]
 pub struct HttpClient<B: HttpClientBackend = DefaultHttpBackend> {
     config: HttpClientConfig,
+    scope: CredentialScope,
     _backend: PhantomData<B>,
 }
 
-impl<B: HttpClientBackend> Default for HttpClient<B> {
-    fn default() -> Self {
-        Self::new(HttpClientConfig::default())
-    }
-}
-
 impl<B: HttpClientBackend> HttpClient<B> {
-    pub fn new(config: HttpClientConfig) -> Self {
-        Self {
+    /// Bind all exchanges, including follow-up resource requests, to the caller's original URL.
+    pub fn new(config: HttpClientConfig, initial_url: &Url) -> ClientUtilsResult<Self> {
+        Ok(Self {
             config,
+            scope: CredentialScope::new(initial_url)?,
             _backend: PhantomData,
-        }
+        })
+    }
+
+    pub fn scope(&self) -> &CredentialScope {
+        &self.scope
     }
 
     pub fn config(&self) -> &HttpClientConfig {
@@ -139,8 +141,14 @@ impl<B: HttpClientBackend> HttpClient<B> {
         body: Bytes,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<(Url, HttpResponseHead, B::Connection<T>)> {
-        let mut policy =
-            RequestPolicy::new(&self.config, initial_url, method, extra_headers, body)?;
+        let mut policy = RequestPolicy::new(
+            &self.config,
+            &self.scope,
+            initial_url,
+            method,
+            extra_headers,
+            body,
+        )?;
         let mut cached_conn = None;
 
         loop {
@@ -156,7 +164,7 @@ impl<B: HttpClientBackend> HttpClient<B> {
                     .await?
                 }
             };
-            let head = conn.send_request(policy.request()).await?;
+            let head = conn.send_request(policy.request()?).await?;
             let Next::Retry { reuse } = policy.on_response(&head)? else {
                 return Ok((policy.url, head, conn));
             };

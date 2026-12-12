@@ -1,18 +1,25 @@
 //! Cross-server `ServiceBus` contracts between `http-server` (WHIP/WHEP routes)
 //! and `webrtc-server` (media engine).
 
-use std::collections::HashMap;
+use std::fmt;
+
+use stream_types::LayerSelection;
 
 pub use ice_formats::{IceMode, IceServerConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::service_bus::ServiceRequest;
+use crate::{
+    auth::{AuthorizedRequest, PlayIntent, PublishIntent, ResourceIntent},
+    service_bus::ServiceRequest,
+};
 
 /// Structured signaling error returned by `webrtc-server` over `ServiceBus`
 /// so `http-server` can map each case to the exact RFC 9725 / WHEP HTTP status code.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WebRtcSignalingError {
+    #[error("resource access forbidden")]
+    Forbidden,
     #[error("{0}")]
     BadRequest(String),
     #[error("{0}")]
@@ -27,15 +34,13 @@ pub enum WebRtcSignalingError {
     Internal(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WhipPublishRequest {
-    pub app: String,
-    pub stream_name: String,
+    pub authorization: AuthorizedRequest<PublishIntent>,
     pub offer_sdp: String,
-    pub query_params: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WhipPublishResponse {
     pub session_id: String,
     pub answer_sdp: String,
@@ -46,16 +51,14 @@ impl ServiceRequest for WhipPublishRequest {
     type Response = Result<WhipPublishResponse, WebRtcSignalingError>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WhepPlayRequest {
-    pub app: String,
-    pub stream_name: String,
+    pub authorization: AuthorizedRequest<PlayIntent>,
     /// `Some(offer)` for standard client-offer WHEP; `None` for empty-POST server-offer WHEP.
     pub offer_sdp: Option<String>,
-    pub query_params: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WhepPlayResponse {
     pub session_id: String,
     /// Answer SDP (when client sent Offer) or Server Offer SDP (when client sent empty POST).
@@ -69,7 +72,7 @@ impl ServiceRequest for WhepPlayRequest {
     type Response = Result<WhepPlayResponse, WebRtcSignalingError>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum WebRtcPatchPayload {
     /// `Content-Type: application/trickle-ice-sdpfrag` (Trickle ICE or ICE Restart).
     TrickleIceSdpFrag(String),
@@ -77,14 +80,14 @@ pub enum WebRtcPatchPayload {
     AnswerSdp(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebRtcPatchSessionRequest {
-    pub session_id: String,
+    pub authorization: AuthorizedRequest<ResourceIntent>,
     pub if_match: Option<String>,
     pub payload: WebRtcPatchPayload,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum WebRtcPatchSessionResponse {
     /// `204 No Content` (Trickle ICE candidates accepted or WHEP Answer SDP applied).
     NoContent,
@@ -98,7 +101,7 @@ impl ServiceRequest for WebRtcPatchSessionRequest {
 
 #[derive(Debug, Clone)]
 pub struct WebRtcDeleteSessionRequest {
-    pub session_id: String,
+    pub authorization: AuthorizedRequest<ResourceIntent>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,14 +110,13 @@ pub struct WebRtcDeleteSessionResponse {
 }
 
 impl ServiceRequest for WebRtcDeleteSessionRequest {
-    type Response = WebRtcDeleteSessionResponse;
+    type Response = Result<WebRtcDeleteSessionResponse, WebRtcSignalingError>;
 }
 
 #[derive(Debug, Clone)]
 pub struct WebRtcSelectLayerRequest {
-    pub session_id: String,
-    /// `None` selects automatic highest-active-layer mode; `Some(rid)` pins `rid`.
-    pub encoding_id: Option<String>,
+    pub authorization: AuthorizedRequest<ResourceIntent>,
+    pub layer: LayerSelection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,9 +133,46 @@ impl ServiceRequest for WebRtcSelectLayerRequest {
     type Response = Result<WebRtcSelectLayerResponse, WebRtcSignalingError>;
 }
 
+// These messages can carry SDP, ICE credentials or If-Match. A diagnostic
+// may identify a failed message, but must never render its signaling payload.
+macro_rules! opaque_signaling_debug {
+    ($($ty:ident),+ $(,)?) => {$(
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($ty)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+opaque_signaling_debug!(
+    WhipPublishRequest,
+    WhipPublishResponse,
+    WhepPlayRequest,
+    WhepPlayResponse,
+    WebRtcPatchPayload,
+    WebRtcPatchSessionRequest,
+    WebRtcPatchSessionResponse,
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_omit_sdp_and_ice_material() {
+        let marker = "private-wire-data";
+        let patch = WebRtcPatchPayload::AnswerSdp(marker.into());
+        let answer = WhipPublishResponse {
+            session_id: "session".into(),
+            answer_sdp: marker.into(),
+            etag: marker.into(),
+        };
+        let restart = WebRtcPatchSessionResponse::IceRestart {
+            sdpfrag: marker.into(),
+            new_etag: marker.into(),
+        };
+        assert!(!format!("{patch:?} {answer:?} {restart:?}").contains(marker));
+    }
 
     #[test]
     fn test_ice_server_link_header_and_compact_turn_parse() {

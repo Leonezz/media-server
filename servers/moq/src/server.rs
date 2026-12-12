@@ -99,9 +99,8 @@ impl MoqServer {
         };
 
         tracing::info!(
-            "MoqServer listening on UDP port={} (WebTransport path='{}', ephemeral_cert={}, sha256={:?})",
+            "MoqServer listening on UDP port={} (ephemeral_cert={}, sha256={:?})",
             sockets.port,
-            self.config.webtransport_path,
             self.cert_resolver.is_ephemeral(),
             self.cert_resolver.hashes_handle().current_sha256_hashes()
         );
@@ -247,6 +246,7 @@ impl MoqServer {
 
                         let moqt_cfg = MoqtEngineConfig {
                             setup_timeout: Duration::from_millis(self.config.setup_timeout_ms),
+                            max_auth_token_cache_size: 16 * 1024,
                             max_pending_video_groups: self.config.max_pending_video_groups,
                             ..Default::default()
                         };

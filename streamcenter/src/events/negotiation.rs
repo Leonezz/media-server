@@ -1,14 +1,12 @@
 use super::{PublicationKey, StreamDescription, TrackRevision, TrackSnapshot, TrackState};
-use crate::{
-    errors::{StreamCenterError, StreamCenterResult},
-    stream_source::ParsedContext,
-};
+use crate::errors::{StreamCenterError, StreamCenterResult};
+use stream_types::{EffectiveTracks, LayerId, LayerSelection, PlaybackOptions, PlaybackPlan};
 
 #[derive(Debug, Clone)]
-pub enum SubscribeCondition {
-    Current,
-    SamePublication(PublicationKey),
-    Negotiated(NegotiationSnapshot),
+pub(crate) enum SubscribeCondition {
+    Current(stream_types::StreamIdentifier, PlaybackOptions),
+    SamePublication(PublicationKey, PlaybackOptions),
+    Negotiated(Box<NegotiationSnapshot>, PlaybackPlan),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,23 +56,51 @@ impl NegotiationSnapshot {
     }
 
     #[must_use]
-    pub fn restrict(mut self, audio: bool, video: bool) -> Self {
+    fn restrict(mut self, audio: bool, video: bool) -> Self {
         self.audio &= audio;
         self.video &= video;
         self
     }
 
-    pub(crate) fn configure(&self, options: &mut ParsedContext) -> StreamCenterResult<()> {
-        if !(self.audio || self.video) {
-            return Err(StreamCenterError::TrackUnavailable);
-        }
-        options.audio_only = !self.video;
-        options.video_only = !self.audio;
-        options.preferred_layer = match &self.layer {
-            Layer::Fixed(layer) if self.video => layer.clone(),
+    pub(super) fn bind(
+        self,
+        options: PlaybackOptions,
+        audio: bool,
+        video: bool,
+    ) -> StreamCenterResult<SubscribeCondition> {
+        let video = video && self.video && options.tracks().video();
+        let selected = match &self.layer {
+            Layer::Fixed(rid) if video => rid.as_deref(),
             _ => None,
         };
-        Ok(())
+        // RTSP can pin the layer actually described even when no RID was requested.
+        let options = match (options.preferred_layer(), selected) {
+            (Some(requested), actual) if Some(requested) != actual => {
+                return Err(StreamCenterError::NegotiationStale);
+            }
+            (None, Some(rid)) => {
+                let layer = LayerId::new(rid.to_owned())
+                    .map_err(|_| StreamCenterError::NegotiationStale)?;
+                PlaybackOptions::new(
+                    options.tracks(),
+                    options.replay(),
+                    LayerSelection::Fixed(layer),
+                )
+                .map_err(|_| StreamCenterError::TrackUnavailable)?
+            }
+            _ => options,
+        };
+        let plan = options
+            .negotiate(audio && self.audio, video)
+            .map_err(|_| StreamCenterError::TrackUnavailable)?;
+        let tracks = plan.tracks();
+        Ok(SubscribeCondition::Negotiated(
+            Box::new(self.restrict(
+                tracks != EffectiveTracks::Video,
+                tracks != EffectiveTracks::Audio,
+            )),
+            plan,
+        ))
     }
 
     pub(crate) fn validate(

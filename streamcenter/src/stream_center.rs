@@ -6,6 +6,7 @@ use std::{
     },
     time::SystemTime,
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use observability::ObservabilityHub;
@@ -24,12 +25,12 @@ use crate::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        EndpointInfo, Publication, PublicationId, PublicationKey, PublishRequest, StreamTrackIds,
-        SubscriberInfo, SubscriptionId, TrackSnapshot,
+        Publication, PublicationId, PublicationKey, PublishRequest, StreamTrackIds, SubscriberInfo,
+        SubscriptionId, TrackSnapshot,
     },
     obs::StreamCenterObs,
     signal::StreamSignal,
-    stream_source::{PublishProtocol, StreamIdentifier, StreamSource},
+    stream_source::{PublishProtocol, StreamSource},
 };
 
 #[derive(Debug)]
@@ -54,6 +55,7 @@ struct StreamSourceHandles {
     publication_id: PublicationId,
     publish_protocol: PublishProtocol,
     publisher_endpoint: EndpointInfo,
+    publisher_attributes: stream_types::PublicAttributes,
     track_ids: StreamTrackIds,
     publish_start_time: SystemTime,
     obs: StreamCenterObs,
@@ -256,6 +258,7 @@ impl StreamCenter {
             stream_id,
             endpoint,
             track_ids,
+            attributes,
         } = request;
         if self.streams.contains_key(&stream_id) {
             let _ = result_sender.send(Err(StreamCenterError::DuplicateStream(stream_id)));
@@ -309,6 +312,7 @@ impl StreamCenter {
                 publication_id: key.id,
                 publish_protocol: protocol,
                 publisher_endpoint: endpoint,
+                publisher_attributes: attributes,
                 track_ids,
                 publish_start_time,
                 obs,

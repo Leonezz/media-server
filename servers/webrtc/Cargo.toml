@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+stream-types = { workspace = true }
 dimpl = { workspace = true }
 futures = { workspace = true }
 rand = { workspace = true }

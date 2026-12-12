@@ -15,7 +15,6 @@ use std::{
 };
 
 use client_utils::{
-    auth::ClientAuth,
     sink::SequencedMediaFrame,
     tap::{
         NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSequencer, TapSignalingEvent,
@@ -109,24 +108,19 @@ pub enum MoqClientEngineEvent {
     SetupCompleted {
         underlay: MoqUnderlayKind,
         version: MoqtVersion,
-        peer_implementation: Option<String>,
     },
     Frame(SequencedMediaFrame),
     FetchCompleted(MoqFetchBatch),
     PublishReady,
     KeyframeRequested,
     Goaway {
-        new_session_uri: String,
         timeout: Option<Duration>,
     },
     RequestRejected {
         request_id: RequestId,
         code: RequestErrorCode,
-        reason: String,
     },
-    Closed {
-        reason: String,
-    },
+    Closed,
 }
 
 #[derive(Debug, Clone)]
@@ -135,26 +129,11 @@ pub struct MoqClientEngineParams {
     pub remote_addr: SocketAddr,
     pub server_name: String,
     pub authority: String,
-    pub path_and_query: String,
+    pub transport_path: String,
     pub namespace: TrackNamespace,
     pub mode: MoqSessionMode,
-    pub auth: Option<ClientAuth>,
+    pub auth: Option<AuthToken>,
     pub moqt_cfg: MoqtEngineConfig,
-}
-
-/// Convert [`ClientAuth`] into an MOQT [`AuthToken`] (`token_type = 0`).
-pub fn auth_token_from_client_auth(auth: &ClientAuth) -> AuthToken {
-    match auth {
-        ClientAuth::Bearer { token } => AuthToken::UseValue {
-            token_type: 0,
-            token_value: Bytes::copy_from_slice(token.as_bytes()),
-        },
-        ClientAuth::Basic { username, password }
-        | ClientAuth::UsernamePassword { username, password } => AuthToken::UseValue {
-            token_type: 0,
-            token_value: Bytes::from(format!("{username}:{password}")),
-        },
-    }
 }
 
 /// Pure deterministic Sans-I/O Media over QUIC client session engine.
@@ -191,6 +170,16 @@ impl<T: WireTap> MoqClientEngine<T> {
         params: MoqClientEngineParams,
         tap: T,
     ) -> MoqClientResult<Self> {
+        if let Some(token) = &params.auth
+            && !matches!(token, AuthToken::UseValue { token_type, token_value } if !token_value.is_empty() && *token_type <= wire_codec::QUIC_VARINT_MAX)
+        {
+            return Err(MoqClientError::InvalidCredential);
+        }
+        if params.transport_path.contains(['?', '#']) {
+            return Err(MoqClientError::InvalidUrl(
+                "invalid transport route".to_owned(),
+            ));
+        }
         let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
         let (ch, conn) = ep
             .connect(
@@ -205,12 +194,11 @@ impl<T: WireTap> MoqClientEngine<T> {
                 )))
             })?;
 
-        let auth_token = params.auth.as_ref().map(auth_token_from_client_auth);
         let driver = QuicMoqConnectionDriver::new_client(
             conn,
             params.authority,
-            params.path_and_query,
-            auth_token.clone(),
+            params.transport_path,
+            None,
             T::ENABLED,
             params.moqt_cfg,
         );
@@ -223,7 +211,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             remote_addr: params.remote_addr,
             namespace: params.namespace,
             mode: params.mode,
-            auth_token,
+            auth_token: params.auth,
             ingest: MoqIngestEngine::new(),
             catalog: CatalogSelection::default(),
             fetch: None,
@@ -389,11 +377,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
             if poll.is_closed && !self.closed_event_emitted {
                 self.closed_event_emitted = true;
-                self.pending_events.push(MoqClientEngineEvent::Closed {
-                    reason: poll
-                        .close_reason
-                        .unwrap_or_else(|| "connection closed".to_owned()),
-                });
+                self.pending_events.push(MoqClientEngineEvent::Closed);
             }
 
             if !needs_redrive {
@@ -412,22 +396,14 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     fn process_moqt_event(&mut self, now: Instant, ev: MoqtSessionEvent) {
         match ev {
-            MoqtSessionEvent::SetupCompleted {
-                version,
-                peer_implementation,
-                ..
-            } => {
+            MoqtSessionEvent::SetupCompleted { version } => {
                 self.setup_completed = true;
                 let underlay = self
                     .driver
                     .underlay_kind()
                     .unwrap_or(MoqUnderlayKind::RawQuic);
                 self.pending_events
-                    .push(MoqClientEngineEvent::SetupCompleted {
-                        underlay,
-                        version,
-                        peer_implementation,
-                    });
+                    .push(MoqClientEngineEvent::SetupCompleted { underlay, version });
                 self.on_setup_completed(now);
             }
             MoqtSessionEvent::PublishNamespaceAccepted { .. } => {
@@ -510,23 +486,17 @@ impl<T: WireTap> MoqClientEngine<T> {
             MoqtSessionEvent::RequestRejected {
                 request_id,
                 error_code,
-                reason,
+                ..
             } => {
                 self.pending_events
                     .push(MoqClientEngineEvent::RequestRejected {
                         request_id,
                         code: error_code,
-                        reason,
                     });
             }
-            MoqtSessionEvent::GoawayReceived {
-                new_session_uri,
-                timeout,
-            } => {
-                self.pending_events.push(MoqClientEngineEvent::Goaway {
-                    new_session_uri,
-                    timeout,
-                });
+            MoqtSessionEvent::GoawayReceived { timeout, .. } => {
+                self.pending_events
+                    .push(MoqClientEngineEvent::Goaway { timeout });
             }
             MoqtSessionEvent::ServerSubscribeAccepted { .. }
             | MoqtSessionEvent::FetchAccepted { .. }
@@ -620,8 +590,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                     self.advance_fetch(now);
                 }
             }
-            Err(e) => {
-                tracing::warn!(%track, "failed to depackage inbound MoQ object: {e}");
+            Err(_) => {
+                tracing::warn!("failed to depackage inbound MoQ object");
             }
         }
     }

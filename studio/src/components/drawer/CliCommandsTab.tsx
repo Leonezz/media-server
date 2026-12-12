@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
+import { mediaUrl, playbackQuery, streamPath, type PlaybackOptions } from '@/core/media/media-request';
 import { ConnectionSteps } from './ConnectionSteps';
 
 type CliKind =
@@ -41,6 +42,7 @@ export function CliCommandsTab({
   app,
   stream,
   endpoints,
+  playback,
   onOpenStream,
 }: {
   app: string;
@@ -51,6 +53,7 @@ export function CliCommandsTab({
     rtmpPort: number;
     rtspPort: number;
   };
+  playback?: PlaybackOptions;
   onOpenStream: () => void;
 }) {
   const [cliKind, setCliKind] = useState<CliKind>('rtmp_pub');
@@ -73,6 +76,8 @@ export function CliCommandsTab({
     cliKind === 'rtsp_play' || cliKind === 'rtmp_play' || cliKind === 'httpflv_play';
 
   const cliText = useMemo(() => {
+    const target = { httpBaseUrl: endpoints.httpBaseUrl, app, stream };
+    const path = streamPath(app, stream);
     const gopFrames = cliFps * cliGopSec;
     const bufKbps = cliKbps * 2;
     const [resW, resH] = cliRes.split('x');
@@ -131,44 +136,43 @@ export function CliCommandsTab({
           `ffmpeg ${inputClause} \\`,
           `  ${videoEnc} \\`,
           `  ${audioEnc} \\`,
-          `  -f flv "rtmp://${endpoints.host}:${endpoints.rtmpPort}/${app}/${stream}"`,
+          `  -f flv "rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}"`,
         ].join('\n');
       case 'rtsp_tcp':
         return [
           `ffmpeg ${inputClause} \\`,
           `  ${videoEnc} \\`,
           `  ${audioEnc} \\`,
-          `  -f rtsp -rtsp_transport tcp "rtsp://${endpoints.host}:${endpoints.rtspPort}/${app}/${stream}"`,
+          `  -f rtsp -rtsp_transport tcp "rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}"`,
         ].join('\n');
       case 'rtsp_udp':
         return [
           `ffmpeg ${inputClause} \\`,
           `  ${videoEnc} \\`,
           `  ${audioEnc} \\`,
-          `  -f rtsp -rtsp_transport udp "rtsp://${endpoints.host}:${endpoints.rtspPort}/${app}/${stream}"`,
+          `  -f rtsp -rtsp_transport udp "rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}"`,
         ].join('\n');
       case 'obs':
         return [
           `[OBS -> 设置 -> 直播 (Enhanced RTMP v2 — 支持 H.264 / HEVC / AV1 / Opus / AAC)]`,
           `服务      : 自定义`,
-          `服务器    : rtmp://${endpoints.host}:${endpoints.rtmpPort}/${app}`,
-          `串流密钥  : ${stream}`,
+          `服务器    : rtmp://${endpoints.host}:${endpoints.rtmpPort}/${encodeURIComponent(app)}`,
+          `串流密钥  : ${encodeURIComponent(stream)}`,
           ``,
           `[OBS -> 设置 -> 直播 (WHIP 超低延迟 — 支持 H.264 / HEVC / VP8 / VP9 / AV1 + Opus)]`,
           `服务      : WHIP`,
-          `服务器    : ${endpoints.httpBaseUrl}/webrtc/v1/whip/${app}/${stream}`,
-          `兼容参数式: ${endpoints.httpBaseUrl}/webrtc/v1/whip?app=${app}&stream=${stream}`,
+          `服务器    : ${mediaUrl('whip', target)}`,
           ``,
           `[推荐编码参数 (${cliRes.replace('x', '×')} @ ${cliFps}fps)]`,
           `视频编码  : ${cliVideoCodec.toUpperCase()} | 码率控制: CBR ${cliKbps} Kbps | 关键帧间隔: ${cliGopSec} s`,
           `低延迟建议: B帧=0${cliVideoCodec === 'h264' ? ` | Profile: ${cliProfile} | Tune: zerolatency` : ''}`,
         ].join('\n');
       case 'rtsp_play':
-        return `ffplay -rtsp_transport tcp ${playFlags}"rtsp://${endpoints.host}:${endpoints.rtspPort}/${app}/${stream}"`;
+        return `ffplay -rtsp_transport tcp ${playFlags}"rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}?${playbackQuery(playback)}"`;
       case 'rtmp_play':
-        return `ffplay ${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${app}/${stream}"`;
+        return `ffplay ${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}?${playbackQuery(playback)}"`;
       case 'httpflv_play':
-        return `ffplay ${playFlags}"${endpoints.httpBaseUrl}/live_stream/v1/${app}/${stream}.flv?backtrackGopCnt=1"`;
+        return `ffplay ${playFlags}"${mediaUrl('httpflv', target, playback)}"`;
     }
   }, [
     app,
@@ -184,6 +188,7 @@ export function CliCommandsTab({
     cliSource,
     cliVideoCodec,
     endpoints,
+    playback,
     stream,
   ]);
 

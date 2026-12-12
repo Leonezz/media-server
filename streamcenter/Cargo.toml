@@ -13,6 +13,7 @@ crate-type = ["lib"]
 test-support = []
 
 [dependencies]
+stream-types = { workspace = true }
 futures = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

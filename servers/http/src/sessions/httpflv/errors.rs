@@ -7,6 +7,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum HttpFlvSessionError {
+    #[error("authorization expired or out of scope")]
+    Forbidden,
+    #[error("no compatible tracks for this FLV mode")]
+    NoCompatibleTracks,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("stream center process event failed: {0:?}")]

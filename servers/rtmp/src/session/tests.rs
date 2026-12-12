@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -16,7 +16,11 @@ use rtmp_formats::{
     protocol_control::{ProtocolControlMessage, SetChunkSize},
     user_control::UserControlEvent,
 };
+use server_utils::auth::{
+    Action, AuthCredential, AuthFuture, AuthMiddleware, AuthProtocol, AuthRequest, Grant,
+};
 use stream_center::{gop::MediaFrame, stream_center::StreamCenter};
+use stream_types::{PublicAttributes, ReplayPolicy, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -72,14 +76,13 @@ async fn expect_status(
 #[test]
 fn only_a_missing_stream_returns_play_stream_not_found() {
     use response_code::{NET_STREAM_PLAY_FAILED, NET_STREAM_PLAY_NOT_FOUND};
-    use stream_center::{errors::StreamCenterError, stream_source::StreamIdentifier};
+    use stream_center::errors::StreamCenterError;
 
     for (error, code, description) in [
         (
-            StreamCenterError::StreamNotFound(StreamIdentifier {
-                app: "live".into(),
-                stream_name: "missing".into(),
-            }),
+            StreamCenterError::StreamNotFound(
+                StreamIdentifier::new("live".into(), "missing".into()).unwrap(),
+            ),
             NET_STREAM_PLAY_NOT_FOUND,
             "stream not found",
         ),
@@ -155,6 +158,36 @@ async fn tcp_loopback_publish_and_full_duplex_play_with_live_ping() {
         .expect("tcp_loopback timed out");
 }
 
+#[derive(Debug)]
+struct LoopbackPolicy;
+
+impl AuthMiddleware for LoopbackPolicy {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(request.meta.protocol, AuthProtocol::Rtmp);
+            assert!(request.meta.peer_addr.unwrap().ip().is_loopback());
+            let (stream, role) = match request.action {
+                Action::Publish(intent) => (&intent.stream, "publisher"),
+                Action::Play(intent) => {
+                    assert_eq!(intent.options.replay(), ReplayPolicy::LiveOnly);
+                    (&intent.stream, "player")
+                }
+                _ => panic!("unexpected RTMP action"),
+            };
+            assert_eq!(stream.to_string(), "live/test_stream");
+            assert_eq!(
+                request.credential,
+                &AuthCredential::QueryToken(format!("PRIVATE-{role}"))
+            );
+            Ok(Grant {
+                subject: Some("PRIVATE-subject".into()),
+                attributes: PublicAttributes::new(role.into()).unwrap(),
+                ..Default::default()
+            })
+        })
+    }
+}
+
 async fn tcp_loopback_inner() {
     let mut center = StreamCenter::default();
     let center_tx = center.handle();
@@ -179,7 +212,8 @@ async fn tcp_loopback_inner() {
                         write_timeout_ms: 5_000,
                         read_timeout_ms: 5_000,
                     },
-                );
+                )
+                .with_auth(Arc::new(LoopbackPolicy));
                 let _ = sess.run().await;
                 let _ = sess.clean_up().await;
             });
@@ -195,8 +229,8 @@ async fn tcp_loopback_inner() {
     pub_writer.write_set_chunk_size(4096).unwrap();
     pub_writer
         .write_connect_request(ConnectCommandRequest::new(ConnectCommandRequestObject {
-            app: "live".to_owned(),
-            tc_url: format!("rtmp://{addr}/live"),
+            app: "live?token=PRIVATE-publisher".to_owned(),
+            tc_url: format!("rtmp://{addr}/live?token=PRIVATE-ignored"),
             ..Default::default()
         }))
         .unwrap();
@@ -224,7 +258,7 @@ async fn tcp_loopback_inner() {
     let mut play_writer = Writer::new();
     play_writer
         .write_connect_request(ConnectCommandRequest::new(ConnectCommandRequestObject {
-            app: "live".to_owned(),
+            app: "live?token=PRIVATE-connection".to_owned(),
             tc_url: format!("rtmp://{addr}/live"),
             ..Default::default()
         }))
@@ -233,7 +267,12 @@ async fn tcp_loopback_inner() {
         .write_create_stream_request(CreateStreamCommandRequest::new(2.0))
         .unwrap();
     play_writer
-        .write_play_request(PlayCommand::new("test_stream", -2, -1, false))
+        .write_play_request(PlayCommand::new(
+            "test_stream?replayGops=0&token=PRIVATE-player",
+            -2,
+            -1,
+            false,
+        ))
         .unwrap();
     play_sock
         .write_all(&play_writer.take_bytes())
@@ -247,6 +286,22 @@ async fn tcp_loopback_inner() {
         response_code::NET_STREAM_PLAY_START,
     )
     .await;
+
+    let stream = StreamIdentifier::new("live".into(), "test_stream".into()).unwrap();
+    let description = center_tx.describe(&stream).await.unwrap();
+    assert!(!format!("{description:?}").contains("PRIVATE"));
+    assert_eq!(description.publisher_attributes.label(), Some("publisher"));
+    assert_eq!(
+        description.publisher_endpoint.peer_addr,
+        Some(pub_sock.local_addr().unwrap())
+    );
+    let player = description.subscribers.values().next().unwrap();
+    assert_eq!(player.attributes.label(), Some("player"));
+    assert_eq!(
+        player.endpoint.peer_addr,
+        Some(play_sock.local_addr().unwrap())
+    );
+    assert_eq!(player.options.replay(), ReplayPolicy::LiveOnly);
 
     // 3. Publisher sends Enhanced-RTMP VP8 video + Opus audio (so MixQueue has both A+V and pops immediately!),
     // AND Player simultaneously sends PingRequest(4242)!

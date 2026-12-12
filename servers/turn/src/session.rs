@@ -12,7 +12,7 @@ use iana_formats::{
     protocol_numbers::Protocol,
 };
 use observability::ObservabilityHub;
-use server_utils::auth::{AuthAction, SharedAuthMiddleware, noop_auth_middleware};
+use server_utils::auth::{SharedAuthMiddleware, StunAction, noop_auth_middleware};
 use socket2::{Domain, Type};
 use stun_formats::methods::StunMethod;
 use tokio::{
@@ -184,7 +184,7 @@ impl Session {
     async fn authenticate_turn_request(
         &self,
         message: &stun_formats::message::Message,
-        action: AuthAction,
+        action: StunAction,
     ) -> TurnSessionResult<TurnAuthVerdict> {
         let (auth_req, req_username) = self.engine.build_auth_request(message, action);
         let auth_res = self.auth.authenticate_stun(&auth_req).await;
@@ -216,7 +216,7 @@ impl Session {
         message: &stun_formats::message::Message,
     ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
         let signing_key = match self
-            .authenticate_turn_request(message, AuthAction::Manage)
+            .authenticate_turn_request(message, StunAction::Manage)
             .await?
         {
             TurnAuthVerdict::Authorized { signing_key, .. } => signing_key,
@@ -254,7 +254,7 @@ impl Session {
         message: &stun_formats::message::Message,
     ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
         let signing_key = match self
-            .authenticate_turn_request(message, AuthAction::Manage)
+            .authenticate_turn_request(message, StunAction::Manage)
             .await?
         {
             TurnAuthVerdict::Authorized { signing_key, .. } => signing_key,
@@ -287,7 +287,7 @@ impl Session {
         message: &stun_formats::message::Message,
     ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
         let signing_key = match self
-            .authenticate_turn_request(message, AuthAction::Manage)
+            .authenticate_turn_request(message, StunAction::Manage)
             .await?
         {
             TurnAuthVerdict::Authorized { signing_key, .. } => signing_key,
@@ -320,7 +320,7 @@ impl Session {
         message: &stun_formats::message::Message,
     ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
         let (signing_key, auth_username) = match self
-            .authenticate_turn_request(message, AuthAction::Allocate)
+            .authenticate_turn_request(message, StunAction::Allocate)
             .await?
         {
             TurnAuthVerdict::Authorized {

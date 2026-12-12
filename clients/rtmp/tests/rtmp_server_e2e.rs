@@ -55,7 +55,7 @@ use codec_vp9::header::{
     Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
     Vp9IntraFrameInfo, Vp9Profile,
 };
-use futures::StreamExt;
+use futures::{StreamExt, channel::mpsc::Receiver};
 use rtmp_client::{
     client::{RtmpClient, RtmpClientConfig},
     errors::RtmpClientError,
@@ -101,6 +101,63 @@ impl TestRtmpEnv {
 
         Self { addr }
     }
+}
+
+async fn send_batch(publisher: &mpsc::Sender<MediaFrame>, frames: Vec<MediaFrame>) {
+    for frame in frames {
+        publisher.send(frame).await.unwrap();
+    }
+    // push() only reads frames after NetStream.Publish.Start. Reserving the
+    // entire queue waits for that acknowledgement and consumption of the batch.
+    let _permits = publisher
+        .reserve_many(publisher.max_capacity())
+        .await
+        .expect("publisher exited before accepting the frames");
+}
+
+async fn prime_publication(
+    publisher: &mpsc::Sender<MediaFrame>,
+    mut frames: Vec<MediaFrame>,
+    prefix_len: usize,
+) -> Vec<MediaFrame> {
+    let tail = frames.split_off(prefix_len);
+    tokio::time::timeout(Duration::from_secs(3), send_batch(publisher, frames))
+        .await
+        .expect("publisher did not accept the initial frames");
+    tail
+}
+
+async fn play_live_tail(
+    publisher: &mpsc::Sender<MediaFrame>,
+    player: &mut Receiver<SequencedMediaFrame>,
+    tail: Vec<MediaFrame>,
+    live_frame: fn(&MediaFrame) -> bool,
+) -> Vec<SequencedMediaFrame> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut received = Vec::new();
+        let mut pending = Some(tail);
+        while let Some(item) = player.next().await {
+            // Receiving the initial keyframe proves the subscription is active.
+            // Only the trailing frames can satisfy the live-frame predicate.
+            if pending.is_none() && live_frame(&item.frame) {
+                received.push(item);
+                return received;
+            }
+            if item.frame.is_video_key_frame()
+                && let Some(frames) = pending.take()
+            {
+                send_batch(publisher, frames).await;
+            }
+            received.push(item);
+        }
+        panic!("playback ended before the live frame");
+    })
+    .await
+    .expect("playback did not reach the live frame")
+}
+
+fn is_live_enhanced_keyframe(frame: &MediaFrame) -> bool {
+    frame.is_video_key_frame() && frame.get_decode_timestamp_ms() == 80
 }
 
 fn build_h264_aac_multichunk_sequence() -> Vec<MediaFrame> {
@@ -397,12 +454,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
                 .await
         });
 
-        let mut seq = build_h264_aac_multichunk_sequence();
-        let trailing = seq.split_off(5);
-        for f in seq {
-            pub_tx.send(f).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let trailing = prime_publication(&pub_tx, build_h264_aac_multichunk_sequence(), 5).await;
 
         let (mut play_sink, mut play_rx) = FuturesMpscMediaSink::channel(32);
         let play_url = url.clone();
@@ -414,11 +466,10 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        for f in trailing {
-            pub_tx.send(f).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut received = play_live_tail(&pub_tx, &mut play_rx, trailing, |frame| {
+            frame.is_audio() && frame.get_decode_timestamp_ms() == 42
+        })
+        .await;
         // Drop `pub_tx` -> RtmpClient::push sends FCUnpublish + deleteStream -> RtmpServer closes subscriber!
         drop(pub_tx);
 
@@ -444,7 +495,6 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
         assert_eq!(pub_report.frames_published, 8);
         assert!(play_report.frames_received >= 6);
 
-        let mut received: Vec<SequencedMediaFrame> = Vec::new();
         while let Some(item) = play_rx.next().await {
             received.push(item);
         }
@@ -525,12 +575,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
                 .await
         });
 
-        let mut seq = build_enhanced_sequence(codec);
-        let trailing = seq.split_off(4);
-        for f in seq {
-            pub_tx.send(f).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        let trailing = prime_publication(&pub_tx, build_enhanced_sequence(codec), 4).await;
 
         let (mut play_sink, mut play_rx) = FuturesMpscMediaSink::channel(32);
         let play_url = url.clone();
@@ -540,11 +585,8 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        for f in trailing {
-            pub_tx.send(f).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        let mut received =
+            play_live_tail(&pub_tx, &mut play_rx, trailing, is_live_enhanced_keyframe).await;
         drop(pub_tx);
 
         let pub_rep = tokio::time::timeout(Duration::from_secs(3), pub_handle)
@@ -560,20 +602,24 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
         assert_eq!(pub_rep.frames_published, 6, "codec={codec:?}");
         assert!(play_rep.frames_received >= 5, "codec={codec:?}");
 
-        let mut frames = Vec::new();
         while let Some(item) = play_rx.next().await {
-            frames.push(item.frame);
+            received.push(item);
         }
+        assert_eq!(
+            received.len() as u64,
+            play_rep.frames_received,
+            "codec={codec:?}"
+        );
         assert!(
-            frames
-                .iter()
-                .any(|f| f.video_codec_id() == Some(codec) && f.is_video_key_frame()),
+            received.iter().any(|item| {
+                item.frame.video_codec_id() == Some(codec) && item.frame.is_video_key_frame()
+            }),
             "missing video keyframe for {codec:?}"
         );
         assert!(
-            frames
+            received
                 .iter()
-                .any(|f| f.audio_codec_id() == Some(AudioCodecCommon::OPUS)),
+                .any(|item| item.frame.audio_codec_id() == Some(AudioCodecCommon::OPUS)),
             "missing Opus audio frame for {codec:?}"
         );
     }
@@ -719,12 +765,8 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
             .await
     });
 
-    let mut seq = build_enhanced_sequence(VideoCodecCommon::VP8);
-    let trailing = seq.split_off(4);
-    for f in seq {
-        pub_tx.send(f).await.unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let trailing =
+        prime_publication(&pub_tx, build_enhanced_sequence(VideoCodecCommon::VP8), 4).await;
 
     let (mut play_sink, mut play_rx) = FuturesMpscMediaSink::channel(16);
     let (play_ctrl_tx, mut play_ctrl_rx) = mpsc::channel(4);
@@ -735,23 +777,7 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    for f in trailing {
-        pub_tx.send(f).await.unwrap();
-    }
-
-    // The first keyframe can arrive from replay before the publisher has read
-    // the trailing pair. Wait for the live keyframe released by that pair.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(item) = play_rx.next().await {
-            if item.frame.is_video_key_frame() && item.frame.get_decode_timestamp_ms() == 80 {
-                return;
-            }
-        }
-        panic!("RTMPS playback ended before the live keyframe");
-    })
-    .await
-    .expect("RTMPS playback did not reach the live keyframe");
+    play_live_tail(&pub_tx, &mut play_rx, trailing, is_live_enhanced_keyframe).await;
 
     play_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();

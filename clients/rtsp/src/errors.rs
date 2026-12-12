@@ -5,7 +5,6 @@ use rtp_adapter::errors::RtpAdapterError;
 use rtp_formats::errors::RtpError;
 use rtp_session::errors::RtpSessionError;
 use rtsp_formats::{consts::status::RtspStatus, errors::RtspMessageError};
-use sdp_formats::errors::SDPError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -22,8 +21,8 @@ pub enum RtspClientError {
     #[error("rtsp framing error: {0}")]
     RtspMessage(#[from] RtspMessageError),
 
-    #[error("sdp error: {0}")]
-    Sdp(#[from] SDPError),
+    #[error("invalid RTSP session description")]
+    InvalidSdp,
 
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] RtpError),
@@ -37,11 +36,10 @@ pub enum RtspClientError {
     #[error("rtsp protocol error: {0}")]
     Protocol(String),
 
-    #[error("rtsp status error on {method}: {status:?} ({detail})")]
+    #[error("rtsp status error on {method}: {status:?}")]
     UnexpectedStatus {
         method: &'static str,
         status: RtspStatus,
-        detail: String,
     },
 
     #[error("rtsp authentication rejected on {method}: {detail}")]

@@ -10,6 +10,7 @@ use std::{
 
 use observability::ObservabilityHub;
 use server_utils::{
+    auth::ResourceAction,
     contracts::webrtc::{
         WebRtcDeleteSessionRequest, WebRtcDeleteSessionResponse, WebRtcPatchSessionRequest,
         WebRtcSelectLayerRequest, WhepPlayRequest, WhipPublishRequest,
@@ -17,6 +18,7 @@ use server_utils::{
     service_bus::{ServiceBus, ServiceReceiver},
 };
 use stream_center::stream_center::StreamCenterHandle;
+use stream_types::LayerSelection;
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::mpsc,
@@ -88,10 +90,7 @@ impl WebRtcServer {
         service_bus: ServiceBus,
     ) -> WebRtcServerResult<Self> {
         let cert = ServerCertificate::generate()?;
-        tracing::info!(
-            "WebRtcServer initialized, DTLS SHA-256 fingerprint: {}",
-            cert.sha256_fingerprint
-        );
+        tracing::info!("WebRtcServer initialized");
         Ok(Self {
             config,
             resolved_ice_servers: Vec::new(),
@@ -286,12 +285,16 @@ impl WebRtcServer {
                     pending_opens.start(&routes, call, |req, tag| factory.play(req, tag));
                 }
                 (tag, ready) = pending_opens.next() => {
-                    routes.register(tag, ready.session_id, ready.local_ufrag, ready.cmd_tx);
+                    routes.register(tag, ready.session_id, ready.local_ufrag, ready.subject, ready.cmd_tx);
                     session_tasks.spawn(ready.session.run());
                 }
                 Some(call) = patch_rx.recv() => {
                     let (req, responder) = call.into_parts();
-                    routes.control(&req.session_id, responder, |responder| SessionCommand::Patch {
+                    let session_id = match routes.authorized_session(req.authorization, ResourceAction::Patch) {
+                        Ok(id) => id,
+                        Err(err) => { let _ = responder.send(Err(err)); continue; }
+                    };
+                    routes.control(&session_id, responder, |responder| SessionCommand::Patch {
                         if_match: req.if_match,
                         payload: req.payload,
                         responder,
@@ -299,15 +302,24 @@ impl WebRtcServer {
                 }
                 Some(call) = layer_rx.recv() => {
                     let (req, responder) = call.into_parts();
-                    routes.control(&req.session_id, responder, |responder| SessionCommand::SelectLayer {
-                        encoding_id: req.encoding_id,
+                    let (action, encoding_id) = match req.layer {
+                        LayerSelection::Auto => (ResourceAction::ResetLayer, None),
+                        LayerSelection::Fixed(id) => (ResourceAction::SelectLayer, Some(id.as_str().to_owned())),
+                    };
+                    let session_id = match routes.authorized_session(req.authorization, action) {
+                        Ok(id) => id,
+                        Err(err) => { let _ = responder.send(Err(err)); continue; }
+                    };
+                    routes.control(&session_id, responder, |responder| SessionCommand::SelectLayer {
+                        encoding_id,
                         responder,
                     });
                 }
                 Some(call) = del_rx.recv() => {
                     let (req, responder) = call.into_parts();
-                    let deleted = routes.delete(&req.session_id);
-                    let _ = responder.send(WebRtcDeleteSessionResponse { deleted });
+                    let result = routes.authorized_session(req.authorization, ResourceAction::Delete)
+                        .map(|id| WebRtcDeleteSessionResponse { deleted: routes.delete(&id) });
+                    let _ = responder.send(result);
                 }
                 Some(notify) = notify_rx.recv() => {
                     routes.handle_session_notify(notify);

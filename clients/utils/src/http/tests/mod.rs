@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::{
     auth::ClientAuth,
+    errors::ClientUtilsError,
     tap::{MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapSignalingEvent},
 };
 
@@ -20,6 +21,42 @@ use super::{
 
 mod redirects;
 mod tls;
+
+async fn reject_ambiguous_redirect<B: HttpClientBackend>() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/start", listener.local_addr().unwrap())).unwrap();
+    let client = HttpClient::<B>::new(Default::default(), &url).unwrap();
+    let serve = async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        socket.write_all(
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /first\r\nlocation: /second\xff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ).await.unwrap();
+    };
+    let send = client.execute_with_tap(
+        &url,
+        HttpMethod::Get,
+        Vec::new(),
+        Bytes::new(),
+        Arc::new(Mutex::new(MemoryTap::new())),
+    );
+    let (result, ()) = tokio::join!(send, serve);
+    assert!(matches!(
+        result,
+        Err(ClientUtilsError::HttpProtocol(reason)) if reason == "ambiguous Location"
+    ));
+}
+
+#[tokio::test]
+async fn non_ascii_location_cannot_hide_a_duplicate_redirect_target() {
+    reject_ambiguous_redirect::<native::NativeHttp1Backend>().await;
+    #[cfg(feature = "hyper-client")]
+    reject_ambiguous_redirect::<hyper_backend::HyperHttpBackend>().await;
+}
 
 async fn run_backend_suite<B: HttpClientBackend>() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -92,10 +129,10 @@ async fn run_backend_suite<B: HttpClientBackend>() {
         }),
         ..Default::default()
     };
-    let client = HttpClient::<B>::new(cfg);
     let tap = Arc::new(Mutex::new(MemoryTap::new()));
     let url = Url::parse(&format!("http://{addr}/redirect")).unwrap();
 
+    let client = HttpClient::<B>::new(cfg, &url).unwrap();
     let (final_url, head, mut conn) = client
         .execute_with_tap(&url, HttpMethod::Get, Vec::new(), Bytes::new(), tap.clone())
         .await

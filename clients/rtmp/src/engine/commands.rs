@@ -166,11 +166,9 @@ impl RtmpClientEngine {
                 self.pending_txs.remove(&1);
                 if !resp.success {
                     self.phase = RtmpClientPhase::Closed;
-                    let (code, description) = Self::extract_connect_error_info(&resp.information);
                     return Err(RtmpClientError::CommandRejected {
                         stage: "connect",
-                        code,
-                        description,
+                        code: "NetConnection.Connect.Rejected".into(),
                     });
                 }
 
@@ -212,7 +210,6 @@ impl RtmpClientEngine {
                     return Err(RtmpClientError::CommandRejected {
                         stage: "createStream",
                         code: "NetStream.Create.Failed".to_owned(),
-                        description: "server rejected createStream".to_owned(),
                     });
                 }
 
@@ -259,10 +256,6 @@ impl RtmpClientEngine {
                     return Err(RtmpClientError::CommandRejected {
                         stage: "rpc_call",
                         code: "NetStream.Publish.Rejected".to_owned(),
-                        description: format!(
-                            "RPC call (tx={}) returned _error",
-                            resp.transaction_id
-                        ),
                     });
                 }
             }
@@ -282,17 +275,13 @@ impl RtmpClientEngine {
             .info_object
             .extract_string_field("code")
             .unwrap_or_default();
-        let description = status
-            .info_object
-            .extract_string_field("description")
-            .unwrap_or_default();
-
         if code == "NetConnection.Connect.ReconnectRequest" {
-            let tc_url = status.info_object.extract_string_field("tcUrl");
-            self.events.push_back(RtmpClientEvent::ReconnectRequested {
-                tc_url,
-                description,
-            });
+            let tc_url = status
+                .info_object
+                .extract_string_field("tcUrl")
+                .and_then(|raw| crate::url::ReconnectTarget::parse(&raw));
+            self.events
+                .push_back(RtmpClientEvent::ReconnectRequested { tc_url });
             return Ok(());
         }
 
@@ -309,8 +298,7 @@ impl RtmpClientEngine {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: "play",
-                        code,
-                        description,
+                        code: public_status_code(&code).to_owned(),
                     });
                 }
                 if code == "NetStream.Play.Start" {
@@ -326,8 +314,7 @@ impl RtmpClientEngine {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: "publish",
-                        code,
-                        description,
+                        code: public_status_code(&code).to_owned(),
                     });
                 }
                 if code == "NetStream.Publish.Start" {
@@ -349,8 +336,7 @@ impl RtmpClientEngine {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: "playing",
-                        code,
-                        description,
+                        code: public_status_code(&code).to_owned(),
                     });
                 }
             }
@@ -358,8 +344,7 @@ impl RtmpClientEngine {
                 self.phase = RtmpClientPhase::Closed;
                 return Err(RtmpClientError::CommandRejected {
                     stage: "publishing",
-                    code,
-                    description,
+                    code: public_status_code(&code).to_owned(),
                 });
             }
             _ => {}
@@ -367,32 +352,17 @@ impl RtmpClientEngine {
 
         Ok(())
     }
+}
 
-    fn extract_connect_error_info(
-        info: &Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
-    ) -> (String, String) {
-        let map = match info {
-            Some(Either::Right(m)) => Some(m.clone()),
-            Some(Either::Left(v)) => v
-                .clone()
-                .try_into_pairs()
-                .ok()
-                .map(|it| it.collect::<HashMap<_, _>>()),
-            None => None,
-        };
-        if let Some(m) = map {
-            let code = m
-                .extract_string_field("code")
-                .unwrap_or_else(|| "NetConnection.Connect.Rejected".to_owned());
-            let desc = m
-                .extract_string_field("description")
-                .unwrap_or_else(|| "connection rejected".to_owned());
-            (code, desc)
-        } else {
-            (
-                "NetConnection.Connect.Rejected".to_owned(),
-                "connection rejected".to_owned(),
-            )
-        }
+// A remote description or arbitrary status code may echo the request URL.
+fn public_status_code(code: &str) -> &'static str {
+    match code {
+        "NetStream.Play.StreamNotFound" => "NetStream.Play.StreamNotFound",
+        "NetStream.Play.Failed" => "NetStream.Play.Failed",
+        "NetStream.Play.Rejected" => "NetStream.Play.Rejected",
+        "NetStream.Publish.BadName" => "NetStream.Publish.BadName",
+        "NetStream.Publish.Rejected" => "NetStream.Publish.Rejected",
+        "NetStream.Publish.Failed" => "NetStream.Publish.Failed",
+        _ => "NetStream.Failed",
     }
 }

@@ -20,12 +20,8 @@ pub enum HttpFlvClientError {
     InvalidPreviousTagSize { expected: u32, actual: u32 },
     #[error("FLV tag data_size {data_size} exceeds configured limit {max}")]
     TagTooLarge { data_size: u32, max: u32 },
-    #[error("unexpected HTTP status {status} {reason}: {body_preview}")]
-    UnexpectedHttpStatus {
-        status: u16,
-        reason: String,
-        body_preview: String,
-    },
+    #[error("unexpected HTTP status {status}")]
+    UnexpectedHttpStatus { status: u16 },
     #[error("HTTP-FLV stream read idle timeout after {0:?}")]
     ReadIdleTimeout(Duration),
     #[error("unexpected EOF in HTTP-FLV stream: {0}")]

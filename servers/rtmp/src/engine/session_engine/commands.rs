@@ -9,15 +9,21 @@ use rtmp_formats::{
     },
     protocol_control::SetPeerBandWidthLimitType,
 };
+use server_utils::{
+    auth::{AuthCredential, PlayIntent, PublishIntent},
+    params::{ParamError, decode_segment, parse_rtmp},
+};
+use stream_types::{PlaybackOptions, StreamIdentifier};
 use tokio_util::either::Either;
-use url::Url;
 
 use crate::{
     consts::{DEFAULT_WINDOW_ACK_SIZE, FMS_CAPABILITIES, FMSVER, response_code, response_level},
-    errors::{RtmpServerError, RtmpServerResult},
+    errors::RtmpServerResult,
 };
 
-use super::{RtmpEngineEvent, RtmpEnginePhase, RtmpPublishReply, RtmpSessionEngine};
+use super::{
+    RtmpConnectInfo, RtmpEngineEvent, RtmpEnginePhase, RtmpPublishReply, RtmpSessionEngine,
+};
 
 impl RtmpSessionEngine {
     pub(super) fn handle_c2s_command(
@@ -29,12 +35,9 @@ impl RtmpSessionEngine {
             RtmpC2SCommands::Connect(request) => self.handle_connect(request)?,
             RtmpC2SCommands::CreateStream(request) => self.handle_create_stream(request)?,
             RtmpC2SCommands::Call(request) => self.handle_call(request)?,
-            RtmpC2SCommands::Publish(request) => self.request_publish(
-                &request.publishing_name,
-                RtmpPublishReply::PublishCommand {
-                    publishing_type: request.publishing_type,
-                },
-            )?,
+            RtmpC2SCommands::Publish(request) => {
+                self.request_publish(&request.publishing_name, RtmpPublishReply::PublishCommand)?
+            }
             RtmpC2SCommands::Play(request) => self.handle_play(request, header)?,
             RtmpC2SCommands::Play2(request) => self.handle_play2(request, header)?,
             RtmpC2SCommands::DeleteStream(request) => self.handle_delete_stream(request)?,
@@ -54,34 +57,31 @@ impl RtmpSessionEngine {
             SetPeerBandWidthLimitType::Dynamic,
         )?;
 
-        self.connection_context.clear();
-        if let Ok(tc_url) = Url::parse(&request.command_object.tc_url) {
-            for (k, v) in tc_url.query_pairs() {
-                self.connection_context
-                    .insert(k.into_owned(), v.into_owned());
-            }
+        if !self.connect_info.app.is_empty() {
+            return Err(ParamError::Target.into());
         }
-
-        let raw_app = request.command_object.app.trim_matches('/');
-        if let Ok(app_url) = Url::parse(&format!("rtmp://fake_host/{raw_app}")) {
-            let app_path = app_url.path().trim_matches('/').to_owned();
-            self.stream_properties.app = if app_path.is_empty() {
-                request.command_object.app.clone()
-            } else {
-                app_path
-            };
-            for (k, v) in app_url.query_pairs() {
-                self.connection_context
-                    .insert(k.into_owned(), v.into_owned());
-            }
-        } else {
-            self.stream_properties.app = request.command_object.app.clone();
-        }
-
-        self.stream_properties
-            .stream_context
-            .clone_from(&self.connection_context);
-        self.connect_info = request.command_object;
+        let command = request.command_object;
+        // tcUrl describes the connection and never supplies credentials.
+        let (raw_app, query) = split_target(&command.app);
+        let app = decode_segment(raw_app)?;
+        stream_types::validate_segment(&app).map_err(|_| ParamError::Target)?;
+        let (_, credential) = parse_rtmp(query, false)?;
+        self.connection_credential = credential.unwrap_or_default();
+        self.connect_info = RtmpConnectInfo {
+            app,
+            object_encoding: command.object_encoding,
+            four_cc_list: command
+                .four_cc_list
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|cc| {
+                    matches!(
+                        cc.as_str(),
+                        "avc1" | "hvc1" | "hev1" | "av01" | "vp08" | "vp09" | "mp4a" | "Opus"
+                    )
+                })
+                .collect(),
+        };
         self.phase = RtmpEnginePhase::Connected;
 
         self.chunk_writer.write_connect_response(
@@ -117,11 +117,7 @@ impl RtmpSessionEngine {
         match request.procedure_name.as_str() {
             "releaseStream" | "FCPublish" => {
                 let Some(raw_stream) = Self::extract_call_stream_name(&request) else {
-                    tracing::warn!(
-                        "ignoring {} call without stream name: {:?}",
-                        request.procedure_name,
-                        request
-                    );
+                    tracing::warn!("ignoring publish call without stream name");
                     return Ok(());
                 };
 
@@ -138,20 +134,17 @@ impl RtmpSessionEngine {
                     .write_call_response(true, request.transaction_id, None, None)?;
                 // A delayed cancellation may name a previous authorization of the same stream.
                 let matches_active = raw_stream.is_some_and(|raw| {
-                    Self::parse_stream_target(&raw).is_ok_and(|(name, query)| {
-                        self.matches_stream_target(&name, &self.target_context(query))
-                    })
+                    self.publish_target(&raw)
+                        .is_ok_and(|scope| self.publish_scope.as_ref() == Some(&scope))
                 });
                 if self.is_publishing() && matches_active {
+                    self.publish_scope = None;
                     self.phase = RtmpEnginePhase::Connected;
-                    self.events.push_back(RtmpEngineEvent::UnpublishRequested {
-                        app: self.stream_properties.app.clone(),
-                        stream_name: self.stream_properties.stream_name.clone(),
-                    });
+                    self.events.push_back(RtmpEngineEvent::UnpublishRequested);
                 }
             }
             _ => {
-                tracing::debug!("ignoring rtmp rpc call: {:?}", request);
+                tracing::debug!("ignoring unrecognized rtmp rpc call");
             }
         }
         Ok(())
@@ -164,67 +157,30 @@ impl RtmpSessionEngine {
         }
     }
 
-    fn target_context(&self, query_params: Vec<(String, String)>) -> HashMap<String, String> {
-        let mut context = self.connection_context.clone();
-        context.extend(query_params);
-        context
+    fn parse_target(
+        &self,
+        raw: &str,
+        play: bool,
+    ) -> RtmpServerResult<(StreamIdentifier, PlaybackOptions, AuthCredential)> {
+        let (name, query) = split_target(raw);
+        let stream = StreamIdentifier::new(self.connect_info.app.clone(), decode_segment(name)?)
+            .map_err(|_| ParamError::Target)?;
+        let (options, token) = parse_rtmp(query, play)?;
+        let credential = token.unwrap_or_else(|| self.connection_credential.clone());
+        Ok((stream, options, credential))
     }
 
-    fn matches_stream_target(&self, name: &str, context: &HashMap<String, String>) -> bool {
-        self.stream_properties.stream_name == name
-            && &self.stream_properties.stream_context == context
+    pub(super) fn publish_target(
+        &self,
+        raw: &str,
+    ) -> RtmpServerResult<(PublishIntent, AuthCredential)> {
+        let (stream, _, credential) = self.parse_target(raw, false)?;
+        Ok((PublishIntent { stream }, credential))
     }
 
-    /// Return whether the target or its effective authorization context changed.
-    pub(super) fn apply_stream_target(
-        &mut self,
-        name: &str,
-        query_params: Vec<(String, String)>,
-    ) -> bool {
-        let context = self.target_context(query_params);
-        if self.matches_stream_target(name, &context) {
-            return false;
-        }
-        self.stream_properties.stream_name = name.to_owned();
-        self.stream_properties.stream_context = context;
-        true
-    }
-
-    pub(super) fn parse_stream_target(
-        raw_target: &str,
-    ) -> RtmpServerResult<(String, Vec<(String, String)>)> {
-        let trimmed = raw_target.trim().trim_start_matches('/');
-        if trimmed.is_empty() {
-            return Err(RtmpServerError::InvalidStreamParam(
-                "stream name must not be empty".to_owned(),
-            ));
-        }
-
-        let url = Url::parse(&format!("rtmp://fake_host/{trimmed}")).map_err(|err| {
-            RtmpServerError::InvalidStreamParam(format!(
-                "invalid stream target '{}': {}",
-                raw_target, err
-            ))
-        })?;
-
-        let stream_name = url
-            .path_segments()
-            .and_then(|mut segs| segs.next())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                RtmpServerError::InvalidStreamParam(format!(
-                    "missing stream name in target '{}'",
-                    raw_target
-                ))
-            })?
-            .to_owned();
-
-        let query_params = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-
-        Ok((stream_name, query_params))
+    pub(super) fn play_target(&self, raw: &str) -> RtmpServerResult<(PlayIntent, AuthCredential)> {
+        let (stream, options, credential) = self.parse_target(raw, true)?;
+        Ok((PlayIntent { stream, options }, credential))
     }
 
     pub fn write_reconnect_request(
@@ -248,4 +204,9 @@ impl RtmpSessionEngine {
         self.flush_writer_to_out_buf(now);
         Ok(())
     }
+}
+
+fn split_target(raw: &str) -> (&str, Option<&str>) {
+    raw.split_once('?')
+        .map_or((raw, None), |(name, query)| (name, Some(query)))
 }

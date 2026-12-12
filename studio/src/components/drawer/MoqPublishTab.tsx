@@ -133,7 +133,6 @@ export function MoqPublishTab({
         stream,
         stateLabel: 'MoQ 推流中',
         sessionId: null,
-        etag: null,
         previewStream: rawStream,
         localStats: null,
         setMaxBitrateFn: null,
@@ -206,7 +205,7 @@ export function MoqPublishTab({
               {audioCodec !== 'none' ? `/${audioCodec.toUpperCase()}` : ''} → LOC + MSF Catalog)
             </div>
             <div className="text-[11px] text-violet-300 mono-num truncate">
-              WT {webtransportUrl}/{app}/{stream}
+              WT {webtransportUrl} · yams/{app}/{stream}
             </div>
             {certHashPreview && (
               <div className="text-[10px] text-zinc-500 mono-num">

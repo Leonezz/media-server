@@ -81,7 +81,6 @@ pub enum RtspTrackDirectionSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RtspTrackSnapshot {
-    pub control_uri: String,
     pub media_type: String,
     pub codec: String,
     pub payload_type: u8,

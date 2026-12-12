@@ -5,6 +5,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum MoqClientError {
+    #[error("expected a non-empty native MOQT USE_VALUE credential")]
+    InvalidCredential,
+
     #[error("invalid MoQ URL: {0}")]
     InvalidUrl(String),
 
@@ -26,17 +29,14 @@ pub enum MoqClientError {
     #[error("moq protocol error: {0}")]
     Proto(#[from] moq_proto::errors::MoqProtoError),
 
-    #[error("MOQT request rejected ({code:?}): {reason}")]
-    RequestRejected {
-        code: RequestErrorCode,
-        reason: String,
-    },
+    #[error("MOQT request rejected ({code:?})")]
+    RequestRejected { code: RequestErrorCode },
 
     #[error("MoQ operation timed out during {0}")]
     Timeout(&'static str),
 
-    #[error("MoQ connection closed: {0}")]
-    ConnectionClosed(String),
+    #[error("MoQ connection closed")]
+    ConnectionClosed,
 }
 
 pub type MoqClientResult<T> = Result<T, MoqClientError>;

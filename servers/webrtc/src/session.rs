@@ -52,7 +52,6 @@ pub struct IncomingPacket {
 }
 
 /// Control messages sent from `WebRtcServer` to a running `WebRtcSession`.
-#[derive(Debug)]
 pub enum SessionCommand {
     Packet(IncomingPacket),
     Patch {
@@ -65,6 +64,18 @@ pub enum SessionCommand {
         responder: oneshot::Sender<Result<WebRtcSelectLayerResponse, WebRtcSignalingError>>,
     },
     Close,
+}
+
+// Command data can include a client-supplied If-Match value or a full packet.
+impl std::fmt::Debug for SessionCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Packet(_) => "Packet(..)",
+            Self::Patch { .. } => "Patch { .. }",
+            Self::SelectLayer { .. } => "SelectLayer { .. }",
+            Self::Close => "Close",
+        })
+    }
 }
 
 /// Notification sent by `WebRtcSession` back to `WebRtcServer` for routing table maintenance.

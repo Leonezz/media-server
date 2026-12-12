@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use stream_types::EndpointInfo;
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use observability::StallStats;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    events::{EndpointInfo, SubscriptionId},
+    events::SubscriptionId,
     metadata::StreamMetadata,
     stream_source::{PlayProtocol, PublishProtocol, SubscribeHandler},
 };

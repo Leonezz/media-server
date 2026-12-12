@@ -3,15 +3,16 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
 
 use observability::{NodeGuard, ObservabilityHub};
 
 use crate::{
-    events::{EndpointInfo, SubscriptionId},
+    events::SubscriptionId,
     gop::{GopQueue, MediaFrame},
     metadata::StreamMetadata,
     mix_queue::MixQueue,
-    stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier, SubscribeHandler},
+    stream_source::{PlayProtocol, PublishProtocol, SubscribeHandler},
 };
 
 use super::{

@@ -59,8 +59,6 @@ pub struct WebRtcSignalingSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_msid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub video_fmtp: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_mid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<String>,
@@ -70,8 +68,6 @@ pub struct WebRtcSignalingSnapshot {
     pub audio_ssrc: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_msid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_fmtp: Option<String>,
     pub candidate_ips: Vec<String>,
 }
 
@@ -81,7 +77,6 @@ pub struct IceLiteSnapshot {
     pub role: String,
     pub state: String,
     pub local_ufrag: String,
-    pub remote_ufrag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

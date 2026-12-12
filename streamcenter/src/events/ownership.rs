@@ -1,12 +1,13 @@
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
 };
+use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
 
+use super::NegotiationSnapshot;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -14,12 +15,12 @@ use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     gop::MediaFrame,
     stream_center::{StreamCenterEvent, request},
-    stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
+    stream_source::{PlayProtocol, PublishProtocol},
 };
 
 use super::{
-    EndpointInfo, LayerSelectionResult, PublicationId, PublicationKey, StreamTrackIds,
-    SubscribeCondition, SubscriptionId, TrackSnapshot, TrackState,
+    LayerSelectionResult, PublicationId, PublicationKey, StreamTrackIds, SubscribeCondition,
+    SubscriptionId, TrackSnapshot, TrackState,
 };
 
 type Center = mpsc::WeakUnboundedSender<StreamCenterEvent>;
@@ -30,6 +31,7 @@ pub struct PublishRequest {
     pub stream_id: StreamIdentifier,
     pub endpoint: EndpointInfo,
     pub track_ids: StreamTrackIds,
+    pub attributes: PublicAttributes,
 }
 
 impl PublishRequest {
@@ -39,27 +41,56 @@ impl PublishRequest {
             stream_id,
             endpoint: Default::default(),
             track_ids: Default::default(),
+            attributes: Default::default(),
         }
     }
 }
 
 #[derive(Debug)]
 pub struct SubscribeRequest {
-    pub protocol: PlayProtocol,
-    pub stream_id: StreamIdentifier,
+    pub(crate) protocol: PlayProtocol,
     pub endpoint: EndpointInfo,
-    pub context: HashMap<String, String>,
-    pub condition: SubscribeCondition,
+    pub attributes: PublicAttributes,
+    pub(crate) condition: SubscribeCondition,
 }
 
 impl SubscribeRequest {
-    pub fn new(protocol: PlayProtocol, stream_id: StreamIdentifier) -> Self {
+    fn bind(protocol: PlayProtocol, condition: SubscribeCondition) -> Self {
         Self {
             protocol,
-            stream_id,
+            condition,
             endpoint: Default::default(),
-            context: Default::default(),
-            condition: SubscribeCondition::Current,
+            attributes: Default::default(),
+        }
+    }
+    pub fn current(
+        protocol: PlayProtocol,
+        stream: StreamIdentifier,
+        options: PlaybackOptions,
+    ) -> Self {
+        Self::bind(protocol, SubscribeCondition::Current(stream, options))
+    }
+    pub fn same_publication(
+        protocol: PlayProtocol,
+        key: PublicationKey,
+        options: PlaybackOptions,
+    ) -> Self {
+        Self::bind(protocol, SubscribeCondition::SamePublication(key, options))
+    }
+    pub fn negotiated(
+        protocol: PlayProtocol,
+        snapshot: NegotiationSnapshot,
+        options: PlaybackOptions,
+        audio: bool,
+        video: bool,
+    ) -> StreamCenterResult<Self> {
+        Ok(Self::bind(protocol, snapshot.bind(options, audio, video)?))
+    }
+    pub fn stream_id(&self) -> &StreamIdentifier {
+        match &self.condition {
+            SubscribeCondition::Current(id, _) => id,
+            SubscribeCondition::SamePublication(key, _) => &key.stream_id,
+            SubscribeCondition::Negotiated(snapshot, _) => &snapshot.key.stream_id,
         }
     }
 }

@@ -13,6 +13,7 @@ use moq_formats::{
     },
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
+use server_utils::auth::Grant;
 use stream_center::{
     errors::StreamCenterResult,
     events::{Subscription, TryRecvError},
@@ -41,6 +42,7 @@ impl SubscriberTrack {
 }
 
 pub(super) struct Egress {
+    pub(super) grant: Grant,
     pub(super) subscription: Subscription,
     packager: MoqEgressEngine,
     tracks: Vec<SubscriberTrack>,
@@ -50,8 +52,10 @@ impl Egress {
     pub(super) async fn new(
         subscription: Subscription,
         moqt: &mut MoqtSessionEngine,
+        grant: Grant,
     ) -> StreamCenterResult<Self> {
         let mut out = Self {
+            grant,
             subscription,
             packager: MoqEgressEngine::default(),
             tracks: Vec::new(),

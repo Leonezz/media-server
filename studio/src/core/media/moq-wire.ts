@@ -4,7 +4,8 @@
  * byte-for-byte aligned with YAMS `formats/moq`.
  */
 
-import type { ServerProtocolsInfo } from '@/types/observability';
+import { YamsApiClient } from '../api-client';
+import { moqTransportUrl, validHttpBase } from './media-request';
 
 export const MSG_SUBSCRIBE = 0x03;
 export const MSG_SUBSCRIBE_OK = 0x04;
@@ -506,13 +507,11 @@ export function encodeUtf8(s: string): Uint8Array {
 }
 
 /**
- * Connect to YAMS MoQ server over WebTransport (`https://<host>:<moqPort>/moq/<app>/<stream>`)
+ * Connect to YAMS MoQ server over WebTransport (`https://<host>:<moqPort>/moq`)
  * using dynamic SHA-256 certificate hashes from `/rest/v1/server-info` and complete MOQT `SETUP`.
  */
 export async function connectMoqSession(
   httpBaseUrl: string,
-  app: string,
-  stream: string,
 ): Promise<{
   wt: WebTransportSession;
   controlStream: WebTransportBidiStream;
@@ -523,27 +522,22 @@ export async function connectMoqSession(
     throw new Error('当前浏览器环境不支持 WebTransport API（请使用 Chrome / Edge / Firefox HTTPS 或 localhost）');
   }
 
-  const base = httpBaseUrl.replace(/\/+$/, '');
-  const infoRes = await fetch(`${base}/rest/v1/server-info`);
-  if (!infoRes.ok) {
-    throw new Error(`获取服务信息失败: HTTP ${infoRes.status}`);
-  }
-  const info = (await infoRes.json()) as ServerProtocolsInfo;
+  if (!validHttpBase(httpBaseUrl)) throw new Error('HTTP 服务地址无效');
+  const info = await new YamsApiClient(httpBaseUrl).fetchServerInfo(AbortSignal.timeout(12000));
   if (!info.moq) {
     throw new Error(
-      `当前连接的服务端 (${base}) 未启用或不包含 MoQ 模块，请确认右上角服务器地址指向最新的 yam_server 端口`,
+      `当前连接的服务端 未启用或不包含 MoQ 模块，请确认右上角服务器地址指向最新的 yam_server 端口`,
     );
   }
   if (!info.moq.enabled) {
     throw new Error('服务端未启用 moq_server（请在配置文件中设置 [moq_server] enable = true）');
   }
 
-  const parsedBase = new URL(base);
-  const host = parsedBase.hostname || '127.0.0.1';
+  const host = new URL(httpBaseUrl).hostname;
   const moqPort = info.moq?.port || 4443;
-  const moqPrefix = (info.moq?.webtransport_path || '/moq').replace(/\/+$/, '');
-  const fullPath = `${moqPrefix}/${encodeURIComponent(app)}/${encodeURIComponent(stream)}`;
-  const wtUrl = `https://${host}:${moqPort}${fullPath}`;
+  // The transport path routes the connection. Tracks use their MOQT namespace.
+  const wtUrl = moqTransportUrl(host, moqPort, info.moq.webtransport_path || '/moq');
+  if (!wtUrl) throw new Error('服务端 MoQ 地址无效');
 
   const hashes = (info.moq?.cert_sha256_hashes ?? [])
     .filter((h) => h.length >= 64)
@@ -552,12 +546,12 @@ export async function connectMoqSession(
       value: hexToBytes(h) as BufferSource,
     }));
 
-  const wt = new WTCtor(wtUrl, hashes.length > 0 ? { serverCertificateHashes: hashes } : undefined);
+  const wt = new WTCtor(wtUrl.href, hashes.length > 0 ? { serverCertificateHashes: hashes } : undefined);
   await wt.ready;
 
   const controlStream = await wt.createBidirectionalStream();
   const ctrlWriter = controlStream.writable.getWriter();
-  await ctrlWriter.write(encodeSetupMessage(fullPath));
+  await ctrlWriter.write(encodeSetupMessage(wtUrl.pathname));
   ctrlWriter.releaseLock();
 
   const controlReader = new MoqStreamReader(controlStream.readable);

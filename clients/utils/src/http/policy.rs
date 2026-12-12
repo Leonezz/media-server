@@ -1,5 +1,5 @@
 use tokio_util::bytes::Bytes;
-use url::Url;
+use url::{Origin, Url};
 
 use crate::{
     auth::WwwAuthenticateChallenge,
@@ -7,6 +7,45 @@ use crate::{
 };
 
 use super::{HttpClientConfig, HttpEndpoint, HttpMethod, HttpRequest, HttpResponseHead};
+
+/// Authorization and permission to submit media or control requests are both
+/// pinned to the original HTTP origin. A response cannot extend this scope.
+#[derive(Clone, Debug)]
+pub struct CredentialScope(Origin);
+
+impl CredentialScope {
+    pub(super) fn new(initial: &Url) -> ClientUtilsResult<Self> {
+        let scope = Self(initial.origin());
+        scope.validate(initial)?;
+        Ok(scope)
+    }
+
+    fn validate(&self, url: &Url) -> ClientUtilsResult<()> {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.origin() != self.0
+        {
+            return Err(ClientUtilsError::InvalidUrl(
+                "HTTP target is outside the authorized scope".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve a Location or Link against the effective response URL. Validate
+    /// the base and result before they can be used for any I/O or cleanup.
+    pub fn resolve(&self, base: &Url, reference: &str) -> ClientUtilsResult<Url> {
+        self.validate(base)?;
+        if reference.trim().is_empty() {
+            return Err(ClientUtilsError::InvalidUrl("empty HTTP reference".into()));
+        }
+        let url = base.join(reference)?;
+        self.validate(&url)?;
+        Ok(url)
+    }
+}
 
 pub(super) enum Next {
     Finish,
@@ -16,7 +55,7 @@ pub(super) enum Next {
 /// Per-exchange redirect and credential policy, independent of backend and socket state.
 pub(super) struct RequestPolicy<'a> {
     config: &'a HttpClientConfig,
-    initial_origin: HttpEndpoint,
+    scope: &'a CredentialScope,
     pub(super) url: Url,
     pub(super) endpoint: HttpEndpoint,
     method: HttpMethod,
@@ -31,15 +70,33 @@ pub(super) struct RequestPolicy<'a> {
 impl<'a> RequestPolicy<'a> {
     pub(super) fn new(
         config: &'a HttpClientConfig,
+        scope: &'a CredentialScope,
         url: &Url,
         method: HttpMethod,
         extra_headers: Vec<(String, String)>,
         body: Bytes,
     ) -> ClientUtilsResult<Self> {
+        scope.validate(url)?;
+        let mut has_auth = config.auth.is_some();
+        for (name, value) in &extra_headers {
+            if name.eq_ignore_ascii_case("host") {
+                return Err(ClientUtilsError::HttpProtocol(
+                    "Host is derived from the HTTP target".into(),
+                ));
+            }
+            if name.eq_ignore_ascii_case("authorization") {
+                if has_auth || value.trim().is_empty() {
+                    return Err(ClientUtilsError::HttpProtocol(
+                        "invalid or conflicting Authorization".into(),
+                    ));
+                }
+                has_auth = true;
+            }
+        }
         let endpoint = HttpEndpoint::from_url(url)?;
         Ok(Self {
             config,
-            initial_origin: endpoint.clone(),
+            scope,
             url: url.clone(),
             endpoint,
             method,
@@ -52,51 +109,52 @@ impl<'a> RequestPolicy<'a> {
         })
     }
 
-    pub(super) fn request(&self) -> HttpRequest {
-        let same_origin = self.endpoint.same_origin(&self.initial_origin);
+    pub(super) fn request(&self) -> ClientUtilsResult<HttpRequest> {
         let mut req = HttpRequest::new(self.method, self.endpoint.path_and_query.clone())
             .with_header("Host", self.endpoint.host_header.clone())
             .with_header("User-Agent", self.config.user_agent.clone())
             .with_body(self.body.clone());
         for (name, value) in &self.extra_headers {
-            if same_origin || !is_sensitive_auth_header(name) {
-                req.set_header(name, value.clone());
-            }
+            req.set_header(name, value.clone());
         }
-        if same_origin {
-            if let Some(header) = self.digest.as_ref().or(self.basic.as_ref()) {
-                req.set_header("Authorization", header.clone());
-            } else if !req.has_header("Authorization")
-                && let Some(auth) = &self.config.auth
-                && let Some(header) = auth.preemptive_header()
+        if let Some(header) = self.digest.as_ref().or(self.basic.as_ref()) {
+            req.set_header("Authorization", header.clone());
+        } else if let Some(auth) = &self.config.auth
+            && let Some(header) = auth.preemptive_header()
+        {
+            req.set_header("Authorization", header);
+        }
+        // Both backends must reject injected fields before encoding any credentials.
+        for (name, value) in &req.headers {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
             {
-                req.set_header("Authorization", header);
+                return Err(ClientUtilsError::HttpProtocol("invalid HTTP header".into()));
             }
         }
-        req
+        Ok(req)
     }
 
     pub(super) fn on_response(&mut self, head: &HttpResponseHead) -> ClientUtilsResult<Next> {
-        let same_origin = if head.status == 401 && self.answer_challenge(head) {
-            true
-        } else if head.is_redirect()
-            && let Some(location) = head.header("Location")
+        if head.is_redirect()
+            && let Some(location) = head.location()?
         {
-            self.redirect(head.status, location)?
-        } else {
+            self.redirect(head.status, location)?;
+        } else if head.status != 401 || !self.answer_challenge(head) {
             return Ok(Next::Finish);
-        };
+        }
 
         let close = head
             .header("Connection")
             .is_some_and(|v| v.eq_ignore_ascii_case("close"));
-        Ok(Next::Retry {
-            reuse: same_origin && !close,
-        })
+        Ok(Next::Retry { reuse: !close })
     }
 
     fn answer_challenge(&mut self, head: &HttpResponseHead) -> bool {
-        if self.auth_retried || !self.endpoint.same_origin(&self.initial_origin) {
+        if self.auth_retried {
             return false;
         }
         let Some((user, pass)) = self
@@ -130,16 +188,14 @@ impl<'a> RequestPolicy<'a> {
         true
     }
 
-    /// Update the target and report whether the current connection still matches.
-    fn redirect(&mut self, status: u16, location: &str) -> ClientUtilsResult<bool> {
+    fn redirect(&mut self, status: u16, location: &str) -> ClientUtilsResult<()> {
         if self.redirects >= self.config.max_redirects {
             return Err(ClientUtilsError::RedirectLimitExceeded(
                 self.config.max_redirects,
             ));
         }
-        let url = self.url.join(location)?;
+        let url = self.scope.resolve(&self.url, location)?;
         let endpoint = HttpEndpoint::from_url(&url)?;
-        let same_origin = endpoint.same_origin(&self.endpoint);
         if status == 303 || (matches!(status, 301 | 302) && self.method == HttpMethod::Post) {
             self.method = HttpMethod::Get;
             self.body = Bytes::new();
@@ -148,18 +204,9 @@ impl<'a> RequestPolicy<'a> {
         // Digest is bound to the request URI. Only Basic can follow a same-origin redirect.
         self.auth_retried = false;
         self.digest = None;
-        if !endpoint.same_origin(&self.initial_origin) {
-            self.basic = None;
-        }
         self.url = url;
         self.endpoint = endpoint;
         self.redirects += 1;
-        Ok(same_origin)
+        Ok(())
     }
-}
-
-fn is_sensitive_auth_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("cookie")
 }

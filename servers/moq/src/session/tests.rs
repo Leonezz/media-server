@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -17,20 +17,25 @@ use moq_formats::{
             ControlStreamMessage, FetchMode, FetchRequest, PublishNamespaceRequest, PublishRequest,
             RequestStreamMessage as Message, SetupMessage, SubscribeRequest,
         },
-        params::GroupOrder,
+        params::{AuthToken, GroupOrder, MessageParameter, SetupOption},
     },
 };
 use moq_proto::moqt_engine::{
-    MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction as Action, OutboundUniContext,
+    MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction as Action,
+    OutboundUniContext,
 };
 use quinn_proto::{Dir, Side, StreamId};
-use server_utils::auth::noop_auth_middleware;
+use server_utils::auth::{
+    Action as AuthAction, AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthProtocol,
+    AuthRequest, Grant, SharedAuthMiddleware, noop_auth_middleware,
+};
 use stream_center::{
     events::PublishRequest as CenterPublish,
     gop::MediaFrame,
     stream_center::{StreamCenter, StreamCenterHandle},
-    stream_source::{PublishProtocol, StreamIdentifier},
+    stream_source::PublishProtocol,
 };
+use stream_types::StreamIdentifier;
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode, WireEncode};
 
@@ -44,17 +49,24 @@ struct Session {
 
 impl Session {
     async fn new() -> Self {
+        Self::with_auth(noop_auth_middleware(), vec![]).await
+    }
+
+    async fn with_auth(auth: SharedAuthMiddleware, options: Vec<SetupOption>) -> Self {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         tokio::spawn(async move { center.run().await.unwrap() });
-        let mut bindings = SessionBindings::new(
-            "127.0.0.1:55000".parse().unwrap(),
-            handle.clone(),
-            noop_auth_middleware(),
+        let mut bindings =
+            SessionBindings::new("127.0.0.1:55000".parse().unwrap(), handle.clone(), auth);
+        let mut engine = MoqtSessionEngine::new(
+            Instant::now(),
+            MoqtVersion::V1,
+            MoqtEngineConfig {
+                max_auth_token_cache_size: 1024,
+                ..Default::default()
+            },
         );
-        let mut engine =
-            MoqtSessionEngine::new(Instant::now(), MoqtVersion::V1, None, Default::default());
-        let setup = ControlStreamMessage::Setup(SetupMessage { options: vec![] });
+        let setup = ControlStreamMessage::Setup(SetupMessage { options });
         engine.handle_bi_stream_data(
             StreamId::new(Side::Client, Dir::Bi, 0),
             &setup.encode_to_bytes().unwrap(),
@@ -388,4 +400,258 @@ async fn aliases_and_fetch_share_the_original_publication_after_one_alias_is_can
     assert!(desc.subscribers.contains_key(&first));
     session.bindings.close().await;
     assert!(session.center.describe(&key.stream_id).await.is_err());
+}
+
+#[derive(Debug)]
+struct RequireNativeToken;
+
+impl AuthMiddleware for RequireNativeToken {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(request.meta.protocol, AuthProtocol::Moq);
+            assert!(request.meta.session_id.is_some());
+            assert_eq!(request.meta.peer_addr.unwrap().port(), 55000);
+            match request.action {
+                AuthAction::Play(play) => {
+                    assert_eq!(play.stream.stream_name, "a");
+                    assert_eq!(play.options.replay(), stream_types::ReplayPolicy::from(1));
+                }
+                AuthAction::Publish(publish) => assert_eq!(publish.stream.stream_name, "a"),
+                _ => panic!("unexpected action"),
+            }
+            let subject = match request.credential {
+                AuthCredential::Moq {
+                    token_type: 7,
+                    value,
+                } if value == b"\xffPRIVATE" => "owner",
+                AuthCredential::Moq {
+                    token_type: 7,
+                    value,
+                } if value == b"other" => "other",
+                AuthCredential::None => return Err(AuthError::unauthorized("PRIVATE")),
+                _ => panic!("unexpected credential"),
+            };
+            Ok(Grant {
+                subject: Some(subject.to_owned()),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+fn authenticated(mut message: Message, token: AuthToken) -> Message {
+    let params = match &mut message {
+        Message::Subscribe(request) => &mut request.parameters,
+        Message::PublishNamespace(request) => &mut request.parameters,
+        Message::Fetch(request) => &mut request.parameters,
+        Message::Publish(request) => &mut request.parameters,
+        _ => panic!("unsupported test message"),
+    };
+    params.push(MessageParameter::AuthorizationToken(token));
+    message
+}
+
+fn register(alias: u64) -> AuthToken {
+    AuthToken::Register {
+        alias,
+        token_type: 7,
+        token_value: Bytes::from_static(b"\xffPRIVATE"),
+    }
+}
+
+async fn rejected(session: &mut Session, message: Message, code: RequestErrorCode) {
+    let (reply, actions) = session.request(message).await;
+    let Message::RequestError(err) = reply else {
+        panic!("unexpected response {reply:?}")
+    };
+    assert_eq!(err.error_code, code);
+    assert!(!err.reason_phrase.contains("PRIVATE"));
+    assert!(actions.is_empty(), "unauthorized request dispatched data");
+}
+
+#[tokio::test]
+async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
+    let mut session = Session::with_auth(
+        Arc::new(RequireNativeToken),
+        vec![
+            SetupOption::Path("/moq/live/other?token=PRIVATE".into()),
+            SetupOption::AuthorizationToken(register(1)),
+        ],
+    )
+    .await;
+    let mut invalid = announce(0, "a");
+    let Message::PublishNamespace(request) = &mut invalid else {
+        unreachable!()
+    };
+    request.namespace = TrackNamespace::new(vec!["bad".to_owned()]).unwrap();
+    rejected(&mut session, invalid, RequestErrorCode::NotSupported).await;
+    rejected(
+        &mut session,
+        announce(2, "a"),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    let alias = AuthToken::UseAlias { alias: 1 };
+    assert!(matches!(
+        session
+            .request(authenticated(announce(4, "a"), alias.clone()))
+            .await
+            .0,
+        Message::RequestOk(_)
+    ));
+    rejected(
+        &mut session,
+        authenticated(subscribe(6, "a", "video"), alias.clone()),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    rejected(
+        &mut session,
+        authenticated(fetch(8, "a"), AuthToken::Delete { alias: 1 }),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    // The out-of-scope DELETE did not consume the publisher's alias.
+    assert!(matches!(
+        session
+            .request(authenticated(publish(10, "a"), alias.clone()))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    let mut other = Session::new().await;
+    rejected(
+        &mut other,
+        authenticated(announce(0, "a"), alias),
+        RequestErrorCode::UnknownAuthTokenAlias,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn shared_playback_and_joining_fetch_reauthorize_the_active_subscription() {
+    let mut session = Session::with_auth(Arc::new(RequireNativeToken), vec![]).await;
+    assert!(matches!(
+        session
+            .request(authenticated(announce(0, "a"), register(1)))
+            .await
+            .0,
+        Message::RequestOk(_)
+    ));
+    assert!(matches!(
+        session
+            .request(authenticated(subscribe(2, "a", "video"), register(2)))
+            .await
+            .0,
+        Message::SubscribeOk(_)
+    ));
+    let alias = AuthToken::UseAlias { alias: 2 };
+    let id = session.bindings.egress().unwrap().subscription.id();
+    rejected(
+        &mut session,
+        subscribe(4, "a", "audio"),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    let other = AuthToken::UseValue {
+        token_type: 7,
+        token_value: Bytes::from_static(b"other"),
+    };
+    rejected(
+        &mut session,
+        authenticated(fetch(6, "a"), other),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    let join = |id, mode| {
+        Message::Fetch(FetchRequest {
+            request_id: RequestId(id),
+            subscriber_priority: Default::default(),
+            group_order: GroupOrder::Ascending,
+            mode,
+            parameters: vec![],
+        })
+    };
+    let relative = FetchMode::RelativeJoining {
+        joining_request_id: RequestId(2),
+        joining_start_offset: 0,
+    };
+    let absolute = FetchMode::AbsoluteJoining {
+        joining_request_id: RequestId(2),
+        joining_start_group: GroupId(0),
+    };
+    rejected(
+        &mut session,
+        join(8, relative.clone()),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    assert!(matches!(
+        session
+            .request(authenticated(join(10, absolute), alias.clone()))
+            .await
+            .0,
+        Message::FetchOk(_)
+    ));
+    assert_eq!(session.bindings.egress().unwrap().subscription.id(), id);
+    session
+        .bindings
+        .handle_event(
+            &mut session.engine,
+            Instant::now(),
+            MoqtSessionEvent::RequestCancelled {
+                request_id: RequestId(2),
+            },
+        )
+        .await;
+    rejected(
+        &mut session,
+        authenticated(join(12, relative), alias.clone()),
+        RequestErrorCode::InvalidJoiningRequestId,
+    )
+    .await;
+    rejected(
+        &mut session,
+        authenticated(fetch(14, "a"), AuthToken::Delete { alias: 2 }),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    rejected(
+        &mut session,
+        authenticated(fetch(16, "a"), alias),
+        RequestErrorCode::UnknownAuthTokenAlias,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_target_registration_cannot_cross_streams_or_be_deleted_elsewhere() {
+    let mut session = Session::new().await;
+    rejected(
+        &mut session,
+        authenticated(fetch(0, "missing"), register(9)),
+        RequestErrorCode::TrackDoesNotExist,
+    )
+    .await;
+    let alias = AuthToken::UseAlias { alias: 9 };
+    rejected(
+        &mut session,
+        authenticated(fetch(2, "a"), alias.clone()),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    rejected(
+        &mut session,
+        authenticated(fetch(4, "a"), AuthToken::Delete { alias: 9 }),
+        RequestErrorCode::Unauthorized,
+    )
+    .await;
+    rejected(
+        &mut session,
+        authenticated(fetch(6, "missing"), alias),
+        RequestErrorCode::TrackDoesNotExist,
+    )
+    .await;
+    let repeated = authenticated(authenticated(announce(8, "a"), register(2)), register(3));
+    rejected(&mut session, repeated, RequestErrorCode::MalformedAuthToken).await;
 }

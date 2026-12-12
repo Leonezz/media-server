@@ -42,8 +42,8 @@ impl HttpFlvSessionObs {
     }
 
     #[inline]
-    pub fn on_request_status(status: &'static str) {
-        observability::counter!("yams.httpflv.requests_total", "status" => status).increment(1);
+    pub fn on_request_status(status: axum::http::StatusCode) {
+        observability::counter!("yams.httpflv.requests_total", "status" => status.as_str().to_owned()).increment(1);
     }
 
     #[inline]

@@ -26,8 +26,6 @@ pub struct MoqSessionObs {
     alpn: String,
     negotiated_version: String,
     peer_addr: String,
-    path: Option<String>,
-    peer_impl: Option<String>,
     setup_ms: Option<f64>,
     current_role: MoqSessionRole,
 }
@@ -78,26 +76,16 @@ impl MoqSessionObs {
             alpn,
             negotiated_version,
             peer_addr: peer_str,
-            path: None,
-            peer_impl: None,
             setup_ms: None,
             current_role: MoqSessionRole::Connecting,
         }
     }
 
-    pub fn on_setup_completed(
-        &mut self,
-        now: Instant,
-        version: String,
-        path: Option<String>,
-        peer_impl: Option<String>,
-    ) {
+    pub fn on_setup_completed(&mut self, now: Instant, version: String) {
         let elapsed_ms = (now.saturating_duration_since(self.created_at).as_secs_f64() * 10_000.0)
             .round()
             / 10.0;
         self.negotiated_version = version;
-        self.path = path;
-        self.peer_impl = peer_impl;
         self.setup_ms = Some(elapsed_ms);
         observability::obs_event!(
             info,
@@ -167,8 +155,6 @@ impl MoqSessionObs {
             alpn: self.alpn.clone(),
             negotiated_version: self.negotiated_version.clone(),
             peer_addr: self.peer_addr.clone(),
-            path: self.path.clone(),
-            peer_implementation: self.peer_impl.clone(),
             rtt_ms: (rtt.as_secs_f64() * 10_000.0).round() / 10.0,
             cwnd_bytes: stats.path.cwnd,
             lost_packets: stats.path.lost_packets,

@@ -9,6 +9,7 @@ use std::{
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::Rng;
 use server_utils::{
+    auth::AuthProtocol,
     contracts::webrtc::{
         IceMode, WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse, WhipPublishRequest,
         WhipPublishResponse,
@@ -17,11 +18,11 @@ use server_utils::{
 };
 use stream_center::{
     events::{
-        EndpointInfo, NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds,
-        SubscribeCondition, SubscribeRequest,
+        NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds, SubscribeRequest,
     },
-    stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
+    stream_source::{PlayProtocol, PublishProtocol},
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{sync::mpsc, time};
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::rfc8830::Msid;
@@ -45,6 +46,7 @@ const SESSION_QUEUE_CAPACITY: usize = 512;
 
 pub(super) struct ReadySession {
     pub session_id: String,
+    pub subject: Option<String>,
     pub local_ufrag: String,
     pub cmd_tx: mpsc::Sender<SessionCommand>,
     pub session: WebRtcSession,
@@ -158,6 +160,7 @@ impl SessionFactory<'_> {
         &self,
         session_id: String,
         stream_id: StreamIdentifier,
+        subject: Option<String>,
         mut ice: IceAgent,
         negotiated: NegotiatedSession,
         handle: StreamHandle,
@@ -192,6 +195,7 @@ impl SessionFactory<'_> {
         )?;
         Ok(Box::new(ReadySession {
             session_id,
+            subject,
             local_ufrag,
             cmd_tx,
             session,
@@ -203,10 +207,11 @@ impl SessionFactory<'_> {
         req: WhipPublishRequest,
         tag: u32,
     ) -> WebRtcServerResult<(Box<ReadySession>, WhipPublishResponse)> {
-        let stream_id = StreamIdentifier {
-            app: req.app,
-            stream_name: req.stream_name,
-        };
+        let (meta, intent, grant) = req.authorization.into_parts();
+        if meta.protocol != AuthProtocol::Whip || grant.is_expired() {
+            return Err(WebRtcServerError::Forbidden);
+        }
+        let stream_id = intent.stream;
 
         let ice = self.new_session_ice(Some(&req.offer_sdp), tag);
 
@@ -269,7 +274,8 @@ impl SessionFactory<'_> {
             .publish(PublishRequest {
                 protocol: PublishProtocol::WebRTC,
                 stream_id: stream_id.clone(),
-                endpoint: EndpointInfo::new(Some(session_id.clone()), None),
+                endpoint: EndpointInfo::new(Some(session_id.clone()), meta.peer_addr),
+                attributes: grant.attributes,
                 track_ids,
             })
             .await?;
@@ -282,6 +288,7 @@ impl SessionFactory<'_> {
         let ready = self.build(
             session_id,
             stream_id,
+            grant.subject,
             ice,
             negotiated,
             StreamHandle::Publish(publication),
@@ -294,16 +301,17 @@ impl SessionFactory<'_> {
         req: WhepPlayRequest,
         tag: u32,
     ) -> WebRtcServerResult<(Box<ReadySession>, WhepPlayResponse)> {
-        let stream_id = StreamIdentifier {
-            app: req.app,
-            stream_name: req.stream_name,
-        };
+        let (meta, intent, grant) = req.authorization.into_parts();
+        if meta.protocol != AuthProtocol::Whep || grant.is_expired() {
+            return Err(WebRtcServerError::Forbidden);
+        }
+        let stream_id = intent.stream;
 
-        let options = stream_center::stream_source::ParsedContext::from(&req.query_params);
+        let options = intent.options;
         let desc = self
             .server
             .center
-            .describe_layer(&stream_id, options.preferred_layer.as_deref())
+            .describe_layer(&stream_id, options.preferred_layer())
             .await?;
 
         let session_id = Uuid::new_v4().to_string();
@@ -314,13 +322,13 @@ impl SessionFactory<'_> {
         let audio = desc.snapshot.audio;
         // WHEP cannot change the advertised codecs after the offer. Restrict the
         // plan to observed or signaled tracks and let an early caller retry.
-        let has_video = !options.audio_only
+        let has_video = options.tracks().video()
             && video.codec().is_some_and(|codec| {
                 rtp_formats::payload_types::RtpVideoCodec::try_from(codec).is_ok()
             });
-        let has_audio = !options.video_only
+        let has_audio = options.tracks().audio()
             && audio.codec() == Some(codec_common::audio::AudioCodecCommon::OPUS);
-        if !has_video && !has_audio {
+        if !has_video && (!has_audio || options.preferred_layer().is_some()) {
             return Err(WebRtcServerError::Negotiation(
                 "no compatible source tracks available".into(),
             ));
@@ -328,7 +336,7 @@ impl SessionFactory<'_> {
 
         let plan =
             NegotiationSnapshot::from_description(&desc, RevisionPolicy::ConfirmAnnouncedCodec)
-                .with_preferred_layer(options.preferred_layer);
+                .with_preferred_layer(options.preferred_layer().map(str::to_owned));
         let whep_msid = WhepMsidConfig {
             default_stream_id: Some(format!("{}-{}", stream_id.app, stream_id.stream_name)),
             video_msids: desc
@@ -377,30 +385,33 @@ impl SessionFactory<'_> {
 
         // The source checks this condition against the selected layer before replay
         // and registration, so a rejected offer cannot trigger a keyframe request.
-        let condition = SubscribeCondition::Negotiated(
-            plan.restrict(negotiated.audio.is_some(), negotiated.video.is_some()),
-        );
-        let subscription = self
-            .server
-            .center
-            .subscribe(SubscribeRequest {
-                stream_id: stream_id.clone(),
-                protocol: PlayProtocol::WebRTC,
-                endpoint: EndpointInfo::new(Some(session_id.clone()), None),
-                context: req.query_params,
-                condition,
-            })
-            .await?;
+        if options.preferred_layer().is_some() && negotiated.video.is_none() {
+            return Err(WebRtcServerError::Negotiation(
+                "requested layer needs a video track".into(),
+            ));
+        }
+        let mut request = SubscribeRequest::negotiated(
+            PlayProtocol::WebRTC,
+            plan,
+            options,
+            negotiated.audio.is_some(),
+            negotiated.video.is_some(),
+        )?;
+        request.endpoint = EndpointInfo::new(Some(session_id.clone()), meta.peer_addr);
+        request.attributes = grant.attributes;
+        let subscription = self.server.center.subscribe(request).await?;
 
         let reply = WhepPlayResponse {
             session_id: session_id.clone(),
             sdp: negotiated.answer_sdp.clone(),
             etag: ice.local_ufrag().to_owned(),
-            has_simulcast: !subscription.available_layers().is_empty(),
+            has_simulcast: negotiated.video.is_some()
+                && !subscription.available_layers().is_empty(),
         };
         let ready = self.build(
             session_id,
             stream_id,
+            grant.subject,
             ice,
             negotiated,
             StreamHandle::Subscribe(Box::new(subscription)),
@@ -415,12 +426,14 @@ fn sdp_contains_ice_lite(sdp: &str) -> bool {
 
 fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError {
     match err {
+        WebRtcServerError::Forbidden => WebRtcSignalingError::Forbidden,
         WebRtcServerError::StreamCenter(err) => signaling_error(err),
         WebRtcServerError::SessionNotFound(id) => {
             WebRtcSignalingError::NotFound(format!("session not found: {id}"))
         }
-        WebRtcServerError::Negotiation(msg) => WebRtcSignalingError::BadRequest(msg),
-        WebRtcServerError::Sdp(err) => WebRtcSignalingError::BadRequest(err.to_string()),
-        other => WebRtcSignalingError::Internal(other.to_string()),
+        WebRtcServerError::Negotiation(_) | WebRtcServerError::Sdp(_) => {
+            WebRtcSignalingError::BadRequest("invalid or incompatible SDP".into())
+        }
+        _ => WebRtcSignalingError::Internal("session setup failed".into()),
     }
 }

@@ -62,7 +62,6 @@ pub enum UnderlayEvent {
     SessionReady {
         kind: MoqUnderlayKind,
         version: MoqtVersion,
-        path: Option<String>,
     },
     AppBiStreamData {
         stream_id: StreamId,
@@ -204,18 +203,10 @@ impl UnderlayFramingEngine {
     pub fn on_connection_established(&mut self) -> UnderlayPoll {
         let mut poll = UnderlayPoll::default();
         match (self.role, self.kind) {
-            (MoqEndpointRole::Server, MoqUnderlayKind::RawQuic) => {
+            (_, MoqUnderlayKind::RawQuic) => {
                 poll.events.push(UnderlayEvent::SessionReady {
                     kind: MoqUnderlayKind::RawQuic,
                     version: self.negotiated_version,
-                    path: None,
-                });
-            }
-            (MoqEndpointRole::Client, MoqUnderlayKind::RawQuic) => {
-                poll.events.push(UnderlayEvent::SessionReady {
-                    kind: MoqUnderlayKind::RawQuic,
-                    version: self.negotiated_version,
-                    path: Some(self.client_path.clone()),
                 });
             }
             (MoqEndpointRole::Server, MoqUnderlayKind::WebTransport) => {
@@ -548,7 +539,7 @@ impl UnderlayFramingEngine {
                         if !req.path.starts_with(&self.expected_wt_path_prefix) && req.path != "/" {
                             poll.actions.push(UnderlayAction::CloseConnection {
                                 code: 0x0101,
-                                reason: format!("invalid WebTransport path '{}'", req.path),
+                                reason: "invalid WebTransport path".to_owned(),
                             });
                             return;
                         }
@@ -572,7 +563,6 @@ impl UnderlayFramingEngine {
                         poll.events.push(UnderlayEvent::SessionReady {
                             kind: MoqUnderlayKind::WebTransport,
                             version: ver,
-                            path: Some(req.path),
                         });
                         // Flush any buffered out-of-order WebTransport child streams
                         self.flush_early_wt_streams(poll);
@@ -619,7 +609,6 @@ impl UnderlayFramingEngine {
                             poll.events.push(UnderlayEvent::SessionReady {
                                 kind: MoqUnderlayKind::WebTransport,
                                 version: self.negotiated_version,
-                                path: Some(self.client_path.clone()),
                             });
                             self.flush_early_wt_streams(poll);
                             break;

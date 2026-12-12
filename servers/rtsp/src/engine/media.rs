@@ -91,7 +91,6 @@ impl RtspTrackState {
         )
         .with_codec(plan.rtpmap.payload_type, plan.rtpmap.encoding_name.clone());
         let track_obs = Arc::new(RtspTrackObs::new(
-            plan.control_uri.clone(),
             format!("{:?}", plan.media_sdp.media_line.media_type),
             plan.rtpmap.encoding_name.clone(),
             plan.rtpmap.payload_type,
@@ -380,7 +379,7 @@ impl RtspServerEngine {
                 Err(err) => {
                     tracing::debug!(
                         "ignoring malformed RTCP packet on RTSP track {}: {}",
-                        track.control_uri,
+                        track_index,
                         err
                     );
                 }
@@ -398,7 +397,7 @@ impl RtspServerEngine {
             Err(err) => {
                 tracing::debug!(
                     "ignoring malformed RTP packet on RTSP track {}: {}",
-                    track.control_uri,
+                    track_index,
                     err
                 );
                 return Ok(());

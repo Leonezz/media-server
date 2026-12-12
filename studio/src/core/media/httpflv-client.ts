@@ -1,36 +1,17 @@
 import mpegts from 'mpegts.js';
+import { mediaUrl, type PlaybackOptions, type StreamTarget } from './media-request';
 
 export interface HttpFlvPlayerHandle {
   url: string;
   stop: () => void;
 }
 
-export function startHttpFlvPlay(opts: {
-  httpBaseUrl: string;
-  app: string;
-  stream: string;
+export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
   videoElement: HTMLVideoElement;
-  backtrackGopCnt?: number;
-  videoOnly?: boolean;
-  audioOnly?: boolean;
   onError?: (err: string) => void;
 }): HttpFlvPlayerHandle {
-  const {
-    httpBaseUrl,
-    app,
-    stream,
-    videoElement,
-    backtrackGopCnt = 1,
-    videoOnly = false,
-    audioOnly = false,
-    onError,
-  } = opts;
-
-  const q = new URLSearchParams();
-  q.set('backtrackGopCnt', String(backtrackGopCnt));
-  if (videoOnly) q.set('videoOnly', 'true');
-  if (audioOnly) q.set('audioOnly', 'true');
-  const url = `${httpBaseUrl.replace(/\/+$/, '')}/live_stream/v1/${encodeURIComponent(app)}/${encodeURIComponent(stream)}.flv?${q.toString()}`;
+  const { tracks, videoElement, onError } = opts;
+  const url = mediaUrl('httpflv', opts, opts);
 
   if (!mpegts.isSupported()) {
     onError?.('当前浏览器不支持 MSE / HTTP-FLV 播放');
@@ -42,8 +23,8 @@ export function startHttpFlvPlay(opts: {
     isLive: true,
     url,
   };
-  if (audioOnly) mediaDataSource.hasVideo = false;
-  if (videoOnly) mediaDataSource.hasAudio = false;
+  if (tracks === 'audio') mediaDataSource.hasVideo = false;
+  if (tracks === 'video') mediaDataSource.hasAudio = false;
 
   const player = mpegts.createPlayer(mediaDataSource, {
     enableWorker: false,

@@ -52,14 +52,12 @@ publication.send(frame).await?;
 publication.close().await?;
 ```
 
-需要协商的播放会话从描述中生成订阅条件。以下以 RTSP 为例，`audio` 和 `video` 来自已成功 SETUP 的轨道，`preferred_layer` 来自 DESCRIBE 的选层偏好。订阅跟随播放会话释放。
+需要协商的播放会话从描述中生成订阅条件。以下以 RTSP 为例，`audio` 和 `video` 来自已成功 SETUP 的轨道，`options` 是 [Topic 02](02-request-context.md) 的播放选项。订阅跟随播放会话释放。
 
 ```rust
-let description = center.describe_layer(&stream_id, preferred_layer.as_deref()).await?;
-let plan = NegotiationSnapshot::from_description(&description, RevisionPolicy::Exact)
-    .restrict(audio, video);
-let mut request = SubscribeRequest::new(PlayProtocol::RTSP, stream_id);
-request.condition = SubscribeCondition::Negotiated(plan);
+let description = center.describe_layer(&stream_id, options.preferred_layer()).await?;
+let snapshot = NegotiationSnapshot::from_description(&description, RevisionPolicy::Exact);
+let request = SubscribeRequest::negotiated(PlayProtocol::RTSP, snapshot, options, audio, video)?;
 let mut subscription = center.subscribe(request).await?;
 while let Some(frame) = subscription.recv().await? {
     consume(frame).await?;
@@ -99,9 +97,9 @@ while let Some(frame) = subscription.recv().await? {
 
 ```rust
 enum SubscribeCondition {
-    Current,
-    SamePublication(PublicationKey),
-    Negotiated(NegotiationSnapshot),
+    Current(StreamIdentifier, PlaybackOptions),
+    SamePublication(PublicationKey, PlaybackOptions),
+    Negotiated(Box<NegotiationSnapshot>, PlaybackPlan),
 }
 
 enum RevisionPolicy {

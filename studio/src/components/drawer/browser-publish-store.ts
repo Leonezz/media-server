@@ -26,7 +26,6 @@ export interface ActiveBrowserPublishState {
   stream: string;
   stateLabel: string;
   sessionId: string | null;
-  etag: string | null;
   previewStream: MediaStream | null;
   localStats: LocalWhipStatsSnapshot | null;
   setMaxBitrateFn: ((kbps: number) => Promise<void>) | null;
@@ -41,7 +40,6 @@ export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, ge
   stream: 'camera_01',
   stateLabel: '待命',
   sessionId: null,
-  etag: null,
   previewStream: null,
   localStats: null,
   setMaxBitrateFn: null,
@@ -53,7 +51,6 @@ export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, ge
       active: false,
       stateLabel: '待命',
       sessionId: null,
-      etag: null,
       previewStream: null,
       localStats: null,
       setMaxBitrateFn: null,

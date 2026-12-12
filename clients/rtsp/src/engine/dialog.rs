@@ -213,7 +213,6 @@ impl RtspClientEngine {
             return Err(RtspClientError::UnexpectedStatus {
                 method: method_str,
                 status: response.status(),
-                detail: response.body().clone().unwrap_or_default(),
             });
         }
 

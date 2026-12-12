@@ -124,15 +124,13 @@ pub enum RtmpClientEvent {
     },
     MediaFrame(SequencedMediaFrame),
     ReconnectRequested {
-        tc_url: Option<String>,
-        description: String,
+        tc_url: Option<crate::url::ReconnectTarget>,
     },
     StreamEnded {
         reason: String,
     },
 }
 
-#[derive(Debug)]
 pub struct RtmpClientEngine {
     target: RtmpTargetUrl,
     mode: RtmpClientMode,

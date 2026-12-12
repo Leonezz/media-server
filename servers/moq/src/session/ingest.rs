@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use moq_adapter::ingest::MoqIngestEngine;
+use moq_adapter::{egress::MoqStandardTrackKind, ingest::MoqIngestEngine};
 use moq_formats::{
+    codec_id::WebCodecsCodec,
     loc::LocProperty,
     primitives::{
         FullTrackName, GroupId, ObjectId, SubscriberPriority, TrackAlias, TrackNamespace,
@@ -11,6 +12,7 @@ use moq_formats::{
     transport::messages::PublishRequest,
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
+use server_utils::auth::Grant;
 use stream_center::events::Publication;
 use tokio_util::bytes::Bytes;
 
@@ -28,6 +30,7 @@ struct IngestTrackStats {
 
 pub(super) struct Ingest {
     pub(super) namespace: TrackNamespace,
+    pub(super) grant: Grant,
     pub(super) publication: Publication,
     depackager: MoqIngestEngine,
     subscribed_track_names: HashSet<String>,
@@ -35,9 +38,10 @@ pub(super) struct Ingest {
 }
 
 impl Ingest {
-    pub(super) fn new(namespace: TrackNamespace, publication: Publication) -> Self {
+    pub(super) fn new(namespace: TrackNamespace, publication: Publication, grant: Grant) -> Self {
         Self {
             namespace,
+            grant,
             publication,
             depackager: MoqIngestEngine::new(),
             subscribed_track_names: HashSet::new(),
@@ -105,15 +109,18 @@ impl Ingest {
             payload,
         ) {
             Ok(frames) => frames,
-            Err(error) => {
-                tracing::warn!(%track, %error, "failed to depackage inbound MoQ object");
+            Err(_) => {
+                tracing::warn!("failed to depackage inbound MoQ object");
                 return;
             }
         };
         if let Some(catalog) = self.depackager.catalog() {
             for entry in &catalog.tracks {
                 if let Some(stat) = self.track_stats.get_mut(&entry.name) {
-                    stat.codec = entry.codec.as_ref().map(ToString::to_string);
+                    stat.codec = entry.codec.as_ref().map(|codec| match codec {
+                        WebCodecsCodec::Custom(_) => "other".to_owned(),
+                        known => known.to_string(),
+                    });
                 }
             }
         }
@@ -134,7 +141,9 @@ impl Ingest {
         self.track_stats
             .iter()
             .map(|(name, stat)| MoqTrackSnapshot {
-                name: name.clone(),
+                name: MoqStandardTrackKind::from_track_name(name)
+                    .map_or("other", MoqStandardTrackKind::track_name)
+                    .to_owned(),
                 direction: "inbound".to_owned(),
                 alias: stat.alias,
                 codec: stat.codec.clone(),

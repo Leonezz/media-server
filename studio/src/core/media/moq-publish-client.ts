@@ -1,3 +1,4 @@
+import { moqNamespace, type StreamTarget } from './media-request';
 import {
   LOC_MICROSECOND_TIMESCALE,
   LOC_PROP_TIMESCALE,
@@ -120,10 +121,7 @@ export async function probeSupportedMoqCodecs(
   return { video, audio };
 }
 
-export interface MoqPublishOptions {
-  httpBaseUrl: string;
-  app: string;
-  stream: string;
+export interface MoqPublishOptions extends StreamTarget {
   mediaStream: MediaStream;
   width: number;
   height: number;
@@ -209,8 +207,8 @@ export async function startMoqPublish(opts: MoqPublishOptions): Promise<MoqPubli
   }
 
   opts.onStateChange?.('WebTransport 握手中...');
-  const { wt } = await connectMoqSession(opts.httpBaseUrl, opts.app, opts.stream);
-  const namespace = ['yams', opts.app, opts.stream];
+  const namespace = moqNamespace(opts);
+  const { wt } = await connectMoqSession(opts.httpBaseUrl);
   let stopped = false;
 
   const announceTrack = async (reqId: number, trackName: string, alias: number) => {

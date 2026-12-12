@@ -33,8 +33,8 @@ use stream_center::{
     events::StreamDescription,
     gop::MediaFrame,
     stream_center::{StreamCenter, StreamCenterHandle},
-    stream_source::StreamIdentifier,
 };
+use stream_types::StreamIdentifier;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 
 #[path = "rtsp_server_e2e/auth.rs"]

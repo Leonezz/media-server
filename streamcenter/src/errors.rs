@@ -1,6 +1,5 @@
+use stream_types::StreamIdentifier;
 use thiserror::Error;
-
-use crate::stream_source::StreamIdentifier;
 
 #[derive(Debug, Error)]
 pub enum StreamCenterError {

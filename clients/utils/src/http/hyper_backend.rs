@@ -26,7 +26,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, transport::MaybeTlsStream,
+        HttpResponseHead, message::response_header_value, transport::MaybeTlsStream,
     },
     tap::{TapHttpHeadIo, WireTap},
     tls::ClientTlsConfig,
@@ -223,9 +223,11 @@ impl<T: WireTap> HttpClientConnection for HyperHttpConnection<T> {
         let reason = parts.status.canonical_reason().unwrap_or("").to_owned();
         let mut headers = Vec::with_capacity(parts.headers.len());
         for (name, val) in &parts.headers {
-            if let Ok(s) = val.to_str() {
-                headers.push((name.as_str().to_owned(), s.to_owned()));
-            }
+            let name = name.as_str();
+            headers.push((
+                name.to_owned(),
+                response_header_value(name, val.as_bytes())?,
+            ));
         }
 
         if !body.is_end_stream() {

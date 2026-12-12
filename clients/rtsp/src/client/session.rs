@@ -91,6 +91,11 @@ impl<T: WireTap> RtspClient<T> {
         if self.config.engine.base_local_ssrc == RtspClientEngineConfig::default().base_local_ssrc {
             self.config.engine.base_local_ssrc = rand::rng().random();
         }
+        if target.url_credentials.is_some() && self.config.engine.auth.is_some() {
+            return Err(RtspClientError::InvalidUrl(
+                "conflicting credentials".into(),
+            ));
+        }
         let mut forced_tcp = false;
         loop {
             let mut session =
@@ -102,9 +107,8 @@ impl<T: WireTap> RtspClient<T> {
                 Exit::Complete => return Ok(session.report(target, forced_tcp)),
                 Exit::RetryOverTcp => {
                     tracing::warn!(
-                        "no UDP RTP packets arrived within {:?} on {}, falling back to TCP Interleaved",
-                        self.config.udp_media_fallback_timeout,
-                        target.request_uri
+                        "no UDP RTP packets arrived within {:?}, falling back to TCP Interleaved",
+                        self.config.udp_media_fallback_timeout
                     );
                     forced_tcp = true;
                     self.config.engine.transport = RtspTransportPreference::TcpInterleaved;
@@ -153,7 +157,10 @@ impl Session {
         })
     }
 
-    fn report(self, target: RtspTargetUrl, forced_tcp: bool) -> RtspSessionReport {
+    fn report(self, mut target: RtspTargetUrl, forced_tcp: bool) -> RtspSessionReport {
+        target.url_credentials = None;
+        target.request_uri.set_query(None);
+        target.request_uri.set_fragment(None);
         let engine = self.engine;
         RtspSessionReport {
             target,

@@ -16,6 +16,7 @@ cpu-profiling = ["cpu-stats", "observability/cpu-profiling"]
 otlp = ["observability/otlp"]
 
 [dependencies]
+stream-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
@@ -39,6 +40,7 @@ server-utils = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+tower = { workspace = true, features = ["util"] }
 codec-aac = { workspace = true }
 codec-vp8 = { workspace = true }
 tracing-subscriber = { workspace = true }

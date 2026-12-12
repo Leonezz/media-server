@@ -28,7 +28,6 @@ const OUT_BUF_HIGH_WATERMARK: usize = 512 * 1024;
 const EGRESS_BATCH_CAP: usize = 64;
 
 /// Async Tokio TCP I/O & `StreamCenter` driver around the pure Sans-I/O [`RtmpSessionEngine`].
-#[derive(Debug)]
 pub struct RtmpSession {
     peer_addr: Option<SocketAddr>,
     io: TcpStream,

@@ -1,27 +1,47 @@
 //! Pure Sans-I/O HTTP-FLV / Enhanced FLV stream muxing engine (`FlvStreamMuxEngine`).
 //!
-//! Encapsulates FLV file header generation, track filtering (`audioOnly`, `videoOnly`,
-//! `?legacy=1` MSE compatibility), `onMetaData` pruning, sequence-header startup gating,
+//! Encapsulates FLV file header generation, mode-specific track filtering,
+//! `onMetaData` pruning, sequence-header startup gating,
 //! first-video-frame low-latency flush, and `chunk_size` byte coalescing with zero async
 //! dependencies or internal clock syscalls.
 
 use std::time::Instant;
 
-use codec_common::audio::{AudioCodecCommon, AudioConfig};
-use flv_formats::header::FLVHeader;
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use flv_formats::{
+    header::FLVHeader,
+    tag::{
+        audio_tag_header::SoundFormat,
+        enhanced::{
+            ex_audio::ex_audio_header::AudioFourCC, ex_video::ex_video_header::VideoFourCC,
+        },
+    },
+};
+use server_utils::params::FlvMode;
 use stream_center::gop::MediaFrame;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::{errors::HttpFlvSessionResult, obs::HttpFlvSessionObs};
 
+// Use the same codec conversions as the FLV adapter for the header, metadata,
+// and every subsequent packet. The adapter writes only AVC as legacy video.
+pub(super) fn supports_audio(mode: FlvMode, codec: AudioCodecCommon) -> bool {
+    TryInto::<SoundFormat>::try_into(codec).is_ok()
+        || (mode != FlvMode::Standard && TryInto::<AudioFourCC>::try_into(codec).is_ok())
+}
+
+pub(super) fn supports_video(mode: FlvMode, codec: VideoCodecCommon) -> bool {
+    codec == VideoCodecCommon::AVC
+        || (mode != FlvMode::Standard && TryInto::<VideoFourCC>::try_into(codec).is_ok())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FlvStreamMuxConfig {
     pub chunk_size: usize,
     pub has_video: bool,
     pub has_audio: bool,
-    pub emit_mod_ex: bool,
-    pub legacy_compat: bool,
+    pub mode: FlvMode,
 }
 
 impl Default for FlvStreamMuxConfig {
@@ -30,8 +50,7 @@ impl Default for FlvStreamMuxConfig {
             chunk_size: 4096,
             has_video: true,
             has_audio: true,
-            emit_mod_ex: false,
-            legacy_compat: false,
+            mode: FlvMode::Enhanced,
         }
     }
 }
@@ -44,14 +63,13 @@ pub struct FlvStreamMuxEngine {
     has_video_sequence_header: bool,
     has_audio_sequence_header: bool,
     first_video_frame_flushed: bool,
-    audio_suppressed_by_legacy: bool,
 }
 
 impl FlvStreamMuxEngine {
     pub fn new(mut config: FlvStreamMuxConfig) -> HttpFlvSessionResult<Self> {
         config.chunk_size = config.chunk_size.max(1);
-        if config.legacy_compat {
-            config.emit_mod_ex = false;
+        if !config.has_audio && !config.has_video {
+            return Err(super::errors::HttpFlvSessionError::NoCompatibleTracks);
         }
 
         let mut buf = BytesMut::with_capacity(config.chunk_size.saturating_mul(2).max(64));
@@ -70,7 +88,6 @@ impl FlvStreamMuxEngine {
             has_video_sequence_header: !config.has_video,
             has_audio_sequence_header: !config.has_audio,
             first_video_frame_flushed: false,
-            audio_suppressed_by_legacy: false,
         })
     }
 
@@ -92,50 +109,29 @@ impl FlvStreamMuxEngine {
         obs: &HttpFlvSessionObs,
         now: Instant,
     ) -> HttpFlvSessionResult<Option<Bytes>> {
+        // Recheck codecs here too. A publisher can replace a decoder after
+        // the immutable FLV header was sent.
+        let audio = |codec| self.config.has_audio && supports_audio(self.config.mode, codec);
+        let video = |codec| self.config.has_video && supports_video(self.config.mode, codec);
         match &mut frame {
-            MediaFrame::VideoConfig { .. } if !self.config.has_video => {
-                self.has_video_sequence_header = true;
+            MediaFrame::VideoConfig { config, .. } if !video(config.as_ref().into()) => {
                 return Ok(None);
             }
-            MediaFrame::Video { .. } if !self.config.has_video => {
+            MediaFrame::Video { frame_info, .. } if !video(frame_info.codec_id) => return Ok(None),
+            MediaFrame::AudioConfig { config, .. } if !audio(config.as_ref().into()) => {
                 return Ok(None);
             }
-            MediaFrame::AudioConfig { config, .. } => {
-                self.audio_suppressed_by_legacy = false;
-                if !self.config.has_audio {
-                    self.has_audio_sequence_header = true;
-                    return Ok(None);
-                }
-                if self.config.legacy_compat && !matches!(config.as_ref(), AudioConfig::AAC(_)) {
-                    self.audio_suppressed_by_legacy = true;
-                    self.has_audio_sequence_header = true;
-                    return Ok(None);
-                }
-            }
-            MediaFrame::Audio { frame_info, .. } => {
-                if !self.config.has_audio {
-                    return Ok(None);
-                }
-                if self.config.legacy_compat && frame_info.codec_id != AudioCodecCommon::AAC {
-                    self.audio_suppressed_by_legacy = true;
-                    self.has_audio_sequence_header = true;
-                    return Ok(None);
-                }
-            }
+            MediaFrame::Audio { frame_info, .. } if !audio(frame_info.codec_id) => return Ok(None),
             MediaFrame::Metadata { metadata, .. } => {
-                if !self.config.has_video {
+                if !self.config.has_video || metadata.video_codec.is_some_and(|codec| !video(codec))
+                {
                     metadata.video_codec = None;
                     metadata.width = None;
                     metadata.height = None;
                     metadata.frame_rate = None;
                     metadata.video_data_rate = None;
                 }
-                if !self.config.has_audio
-                    || self.audio_suppressed_by_legacy
-                    || (self.config.legacy_compat
-                        && metadata
-                            .audio_codec
-                            .is_some_and(|id| id != AudioCodecCommon::AAC))
+                if !self.config.has_audio || metadata.audio_codec.is_some_and(|codec| !audio(codec))
                 {
                     metadata.audio_codec = None;
                     metadata.audio_sample_rate = None;
@@ -199,7 +195,7 @@ impl FlvStreamMuxEngine {
         let tag = flv_adapter::media_frame_to_flv_tag_with_options(
             &frame,
             self.nalu_length_size.unwrap_or(4),
-            self.config.emit_mod_ex,
+            self.config.mode == FlvMode::EnhancedModex,
         )?;
         let mut writer = ByteWriter::new(&mut self.buf);
         let tag_start = writer.len();
@@ -214,7 +210,7 @@ impl FlvStreamMuxEngine {
 mod tests {
     use codec_common::{
         FrameType, MediaFrameTimestamp,
-        audio::{AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
+        audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
         video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
     };
     use codec_vp8::vpcc::VpCodecConfigurationRecord;
@@ -260,8 +256,7 @@ mod tests {
             chunk_size: 4096,
             has_video: true,
             has_audio: true,
-            emit_mod_ex: false,
-            legacy_compat: false,
+            mode: FlvMode::Enhanced,
         })
         .unwrap();
 
@@ -309,18 +304,28 @@ mod tests {
     }
 
     #[test]
-    fn legacy_compat_filters_enhanced_opus_audio_and_disables_mod_ex() {
+    fn standard_flv_drops_enhanced_video_and_audio_after_decoder_changes() {
         let t0 = Instant::now();
         let obs = HttpFlvSessionObs::noop();
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
             chunk_size: 4096,
             has_video: true,
             has_audio: true,
-            emit_mod_ex: true,
-            legacy_compat: true,
+            mode: FlvMode::Standard,
         })
         .unwrap();
-        assert!(!engine.config().emit_mod_ex);
+        assert!(
+            engine
+                .push_frame(make_vp8_config_frame(), &obs, t0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            engine
+                .push_frame(make_vp8_video_frame(0, true), &obs, t0)
+                .unwrap()
+                .is_none()
+        );
 
         let opus_cfg = MediaFrame::AudioConfig {
             timestamp_nano: 0,

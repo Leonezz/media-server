@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use client_utils::{
-    http::native::NativeHttp1Backend,
+    auth::ClientAuth,
+    errors::ClientUtilsError,
+    http::{HttpClient, native::NativeHttp1Backend},
     tap::{TapDir, TapEvent, TapSignalingEvent},
 };
 use tokio::{
@@ -109,7 +111,14 @@ async fn request(listener: &TcpListener, reply: &str) -> String {
     request.lines().next().unwrap().to_owned()
 }
 
-const BAD_SDP: &str = "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nConnection: close\r\nContent-Length: 3\r\n\r\nbad";
+const PRIVATE_SDP_MARKER: &str = "PRIVATE_REMOTE_SDP_MARKER";
+fn malformed_sdp_response() -> String {
+    let body = format!("v=0\r\na=ice-pwd:{PRIVATE_SDP_MARKER}\r\n");
+    format!(
+        "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
 const DELETE_REPLY: &str = "HTTP/1.1 500 Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const NO_CONTENT: &str = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
 
@@ -161,6 +170,195 @@ impl WireTap for RequestLog {
     }
 }
 
+const LAYER_REL: &str = "urn:ietf:params:whep:ext:core:layer";
+
+fn assert_scope_rejection<V>(result: WebRtcClientResult<V>) {
+    assert!(matches!(
+        result,
+        Err(WebRtcClientError::ClientUtils(
+            ClientUtilsError::InvalidUrl(_)
+        ))
+    ));
+}
+
+async fn rejected_targets<B: HttpClientBackend>() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Url::parse(&format!(
+        "http://{}/service/whep",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let external = format!("http://{}/foreign", foreign.local_addr().unwrap());
+    let client = WebRtcClient::<B>::with_backend(WebRtcClientConfig {
+        http: HttpClientConfig {
+            auth: Some(ClientAuth::Bearer {
+                token: "marker".into(),
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .with_tap(RequestLog::default());
+    let scoped = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+    let send = async {
+        // A foreign Location must never become a cleanup target.
+        assert_scope_rejection(client.post_sdp_offer(scoped.clone(), &target, None).await);
+        // A second field with non-ASCII bytes must not disappear in Hyper.
+        // Neither of the competing resources should receive a DELETE.
+        assert!(matches!(
+            client.post_sdp_offer(scoped.clone(), &target, None).await,
+            Err(WebRtcClientError::ClientUtils(
+                ClientUtilsError::HttpProtocol(_)
+            ))
+        ));
+        // A valid Location with an invalid Link already has an owner, even
+        // when the server withholds the SDP body.
+        assert_scope_rejection(client.post_sdp_offer(scoped, &target, None).await);
+    };
+    let serve = async {
+        for fields in [
+            format!("Location: {external}"),
+            "Location: ./session/2\r\nLocation: ./session/另一条".into(),
+            format!(
+                "Location: ./session/1\r\nLink: <{external}>; rel=\"{LAYER_REL}\"; title=\"选层\""
+            ),
+        ] {
+            let (mut post, raw) = read_request(&listener).await;
+            assert!(raw.starts_with("POST /service/whep "));
+            assert!(raw.contains("Bearer marker"));
+            post.write_all(
+                format!("HTTP/1.1 201 Created\r\n{fields}\r\nContent-Length: 100\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(post.read(&mut [0; 1]).await.unwrap(), 0);
+        }
+        let (mut delete, raw) = read_request(&listener).await;
+        assert!(raw.starts_with("DELETE /service/session/1 "));
+        assert!(raw.contains("Bearer marker"));
+        delete.write_all(NO_CONTENT.as_bytes()).await.unwrap();
+    };
+    tokio::select! {
+        biased;
+        _ = foreign.accept() => panic!("foreign resource was contacted"),
+        _ = async { tokio::join!(send, serve) } => {}
+    }
+    assert_eq!(
+        client.shared_tap().lock().unwrap().methods,
+        ["POST", "POST", "POST", "DELETE"]
+    );
+}
+
+async fn redirected_resources<B: HttpClientBackend>() {
+    const CHALLENGE: &str = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Url::parse(&format!(
+        "http://{}/service/whep",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let cross_origin = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/unsafe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        foreign.local_addr().unwrap()
+    );
+    let client = WebRtcClient::<B>::with_backend(WebRtcClientConfig {
+        http: HttpClientConfig {
+            auth: Some(ClientAuth::UsernamePassword {
+                username: "viewer".into(),
+                password: "secret".into(),
+            }),
+            ..Default::default()
+        },
+        preflight_options: true,
+        ..Default::default()
+    });
+    let scoped = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+    let send = async {
+        client.discover_ice_servers(&scoped, &target).await.unwrap();
+        let created = client
+            .post_sdp_offer(scoped, &target, Some("offer"))
+            .await
+            .unwrap();
+        let resource = created.resource;
+        assert_scope_rejection(client.patch_sdp_answer(&resource, "answer").await);
+        assert!(client.select_whep_layer(&resource, Some("")).await.is_err());
+        client
+            .select_whep_layer(&resource, Some("auto"))
+            .await
+            .unwrap();
+        client
+            .select_whep_layer(&resource, Some("LoW"))
+            .await
+            .unwrap();
+        client.select_whep_layer(&resource, None).await.unwrap();
+        resource.close().await;
+    };
+    let serve = async {
+        assert_eq!(
+            request(&listener, NO_CONTENT).await,
+            "OPTIONS /service/whep HTTP/1.1"
+        );
+        let redirect = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /v2/offer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert_eq!(
+            request(&listener, redirect).await,
+            "POST /service/whep HTTP/1.1"
+        );
+        let created = format!(
+            "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nLink: <./control>; rel=\"{LAYER_REL}\"\r\nETag: \"tag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        for (path, payload, reply) in [
+            ("POST /v2/offer", "offer", created.as_str()),
+            ("PATCH /v2/session/1", "answer", cross_origin.as_str()),
+            ("PATCH /v2/control", r#"{"layer":"auto"}"#, NO_CONTENT),
+            ("PATCH /v2/control", r#"{"layer":"LoW"}"#, NO_CONTENT),
+            ("DELETE /v2/control", "", NO_CONTENT),
+            ("DELETE /v2/session/1", "", cross_origin.as_str()),
+        ] {
+            assert_eq!(
+                request(&listener, CHALLENGE).await,
+                format!("{path} HTTP/1.1")
+            );
+            let (mut conn, raw) = read_request(&listener).await;
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            assert_eq!(head.lines().next().unwrap(), format!("{path} HTTP/1.1"));
+            assert!(head.contains("Basic "));
+            if payload == "answer" {
+                assert!(head.to_ascii_lowercase().contains("if-match: \"tag\""));
+            }
+            assert_eq!(body, payload);
+            conn.write_all(reply.as_bytes()).await.unwrap();
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = foreign.accept() => panic!("follow-up redirect escaped the initial scope"),
+        _ = async { tokio::join!(send, serve) } => {}
+    }
+}
+
+async fn check_resource_scope<B: HttpClientBackend>() {
+    timeout(Duration::from_secs(5), async {
+        rejected_targets::<B>().await;
+        redirected_resources::<B>().await;
+    })
+    .await
+    .expect("signaling did not finish");
+}
+
+#[tokio::test]
+async fn native_signaling_pins_resource_origin_across_exchanges() {
+    check_resource_scope::<NativeHttp1Backend>().await;
+}
+
+#[cfg(feature = "hyper-client")]
+#[tokio::test]
+async fn hyper_signaling_pins_resource_origin_across_exchanges() {
+    check_resource_scope::<client_utils::http::hyper_backend::HyperHttpBackend>().await;
+}
+
 #[tokio::test]
 async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_control() {
     for (publish, mode) in [
@@ -195,7 +393,7 @@ async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_c
         };
         let http = async {
             assert_eq!(
-                request(&listener, BAD_SDP).await,
+                request(&listener, &malformed_sdp_response()).await,
                 "POST /live/stream HTTP/1.1"
             );
             assert_eq!(
@@ -208,13 +406,9 @@ async fn malformed_offer_or_answer_deletes_the_allocated_resource_and_releases_c
         })
         .await
         .expect("missing resource cleanup");
-        assert!(
-            matches!(
-                result,
-                Err(WebRtcClientError::Sdp(_) | WebRtcClientError::Proto(_))
-            ),
-            "{result:?}"
-        );
+        let error = result.unwrap_err();
+        assert!(matches!(error, WebRtcClientError::InvalidRemoteSdp));
+        assert!(!format!("{error:?} {error}").contains(PRIVATE_SDP_MARKER));
         assert!(
             ctrl.is_closed(),
             "a forwarding task kept the caller's control channel open"
@@ -247,14 +441,15 @@ async fn cancelling_after_location_before_body_collection_still_deletes() {
     let client = WebRtcClient::default();
     let (started, ready) = tokio::sync::oneshot::channel();
     let session = tokio::spawn(async move {
-        let created = client.post_sdp_offer(&target, None).await.unwrap();
+        let http = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+        let created = client.post_sdp_offer(http, &target, None).await.unwrap();
         started.send(()).unwrap();
         std::future::pending::<()>().await;
         drop(created);
     });
     timeout(Duration::from_secs(2), async {
         assert_eq!(
-            request(&listener, BAD_SDP).await,
+            request(&listener, &malformed_sdp_response()).await,
             "POST /live/stream HTTP/1.1"
         );
         ready.await.unwrap();

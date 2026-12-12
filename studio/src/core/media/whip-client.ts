@@ -1,6 +1,8 @@
+import { mediaUrl } from './media-request';
 import type { LocalWhipStatsSnapshot } from '@/types/observability';
 import {
   applyVideoCodecPreference,
+  openWebRtcResource,
   tuneOpusOfferSdp,
   waitIceGatheringComplete,
   type WebRtcAudioMode,
@@ -9,9 +11,7 @@ import {
 
 export interface WhipSessionHandle {
   pc: RTCPeerConnection;
-  resourceUrl: string | null;
-  sessionId: string | null;
-  etag: string | null;
+  sessionId: string;
   setMaxBitrateKbps: (kbps: number) => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -29,9 +29,6 @@ export async function startWhipPublish(opts: {
   onStats?: (stats: LocalWhipStatsSnapshot) => void;
 }): Promise<WhipSessionHandle> {
   const {
-    httpBaseUrl,
-    app,
-    stream,
     mediaStream,
     maxBitrateKbps = 1500,
     simulcast = false,
@@ -41,6 +38,7 @@ export async function startWhipPublish(opts: {
     onStats,
   } = opts;
   let configuredMaxKbps = maxBitrateKbps;
+  const endpoint = mediaUrl('whip', opts);
   const pc = new RTCPeerConnection();
 
   pc.addEventListener('connectionstatechange', () => {
@@ -48,79 +46,58 @@ export async function startWhipPublish(opts: {
   });
 
   let videoSender: RTCRtpSender | null = null;
-  for (const track of mediaStream.getTracks()) {
-    if (track.kind === 'video') {
-      const sendEncodings: RTCRtpEncodingParameters[] = simulcast
-        ? [
-            { rid: 'h', maxBitrate: configuredMaxKbps * 1000, scaleResolutionDownBy: 1 },
-            {
-              rid: 'm',
-              maxBitrate: Math.max(250_000, Math.round(configuredMaxKbps * 450)),
-              scaleResolutionDownBy: 2,
-            },
-            {
-              rid: 'l',
-              maxBitrate: Math.max(120_000, Math.round(configuredMaxKbps * 180)),
-              scaleResolutionDownBy: 4,
-            },
-          ]
-        : [{ maxBitrate: configuredMaxKbps * 1000 }];
-      const transceiver = pc.addTransceiver(track, {
-        direction: 'sendonly',
-        streams: [mediaStream],
-        sendEncodings,
-      });
-      videoSender = transceiver.sender;
-      applyVideoCodecPreference(transceiver, videoCodec, 'send');
-    } else if (track.kind === 'audio' && audioMode !== 'none') {
-      const aTrans = pc.addTransceiver(track, {
-        direction: 'sendonly',
-        streams: [mediaStream],
-        sendEncodings: [
-          { maxBitrate: audioMode === 'opus_64k_mono' ? 64_000 : 128_000 },
-        ],
-      });
-      void aTrans;
-    }
-  }
-
   onStateChange?.('offering');
-  const offer = await pc.createOffer();
-  const tunedOfferSdp = offer.sdp ? tuneOpusOfferSdp(offer.sdp, audioMode) : offer.sdp;
-  try {
-    await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
-  } catch {
-    await pc.setLocalDescription(offer);
-  }
-  await waitIceGatheringComplete(pc, 1800);
+  const resource = await openWebRtcResource(pc, endpoint, async () => {
+    for (const track of mediaStream.getTracks()) {
+      if (track.kind === 'video') {
+        const sendEncodings: RTCRtpEncodingParameters[] = simulcast
+          ? [
+              { rid: 'h', maxBitrate: configuredMaxKbps * 1000, scaleResolutionDownBy: 1 },
+              {
+                rid: 'm',
+                maxBitrate: Math.max(250_000, Math.round(configuredMaxKbps * 450)),
+                scaleResolutionDownBy: 2,
+              },
+              {
+                rid: 'l',
+                maxBitrate: Math.max(120_000, Math.round(configuredMaxKbps * 180)),
+                scaleResolutionDownBy: 4,
+              },
+            ]
+          : [{ maxBitrate: configuredMaxKbps * 1000 }];
+        const transceiver = pc.addTransceiver(track, {
+          direction: 'sendonly',
+          streams: [mediaStream],
+          sendEncodings,
+        });
+        videoSender = transceiver.sender;
+        applyVideoCodecPreference(transceiver, videoCodec, 'send');
+      } else if (track.kind === 'audio' && audioMode !== 'none') {
+        const aTrans = pc.addTransceiver(track, {
+          direction: 'sendonly',
+          streams: [mediaStream],
+          sendEncodings: [
+            { maxBitrate: audioMode === 'opus_64k_mono' ? 64_000 : 128_000 },
+          ],
+        });
+        void aTrans;
+      }
+    }
 
-  const offerSdpText = tuneOpusOfferSdp(
-    pc.localDescription?.sdp ?? tunedOfferSdp ?? offer.sdp ?? '',
-    audioMode,
-  );
-  const endpoint = `${httpBaseUrl.replace(/\/+$/, '')}/webrtc/v1/whip/${encodeURIComponent(app)}/${encodeURIComponent(stream)}`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/sdp' },
-    body: offerSdpText,
+    const offer = await pc.createOffer();
+    const tunedOfferSdp = offer.sdp ? tuneOpusOfferSdp(offer.sdp, audioMode) : offer.sdp;
+    try {
+      await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
+    } catch {
+      await pc.setLocalDescription(offer);
+    }
+    await waitIceGatheringComplete(pc, 1800);
+
+    return tuneOpusOfferSdp(
+      pc.localDescription?.sdp ?? tunedOfferSdp ?? offer.sdp ?? '',
+      audioMode,
+    );
   });
-
-  if (!res.ok) {
-    pc.close();
-    throw new Error(`WHIP ${res.status}: ${await res.text()}`);
-  }
-
-  const answerSdp = await res.text();
-  const locationHdr = res.headers.get('Location');
-  const etag = res.headers.get('ETag')?.replace(/"/g, '') ?? null;
-  const resourceUrl = locationHdr
-    ? locationHdr.startsWith('http')
-      ? locationHdr
-      : `${httpBaseUrl.replace(/\/+$/, '')}${locationHdr}`
-    : null;
-  const sessionId = locationHdr ? locationHdr.split('/').pop() ?? null : null;
-
-  await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
   const applyVideoMaxBitrate = async (kbps: number) => {
     configuredMaxKbps = kbps;
@@ -145,9 +122,7 @@ export async function startWhipPublish(opts: {
 
   onStateChange?.(pc.connectionState || 'connecting');
 
-  const negotiatedTwcc =
-    answerSdp.includes('transport-cc') ||
-    answerSdp.includes('draft-holmer-rmcat-transport-wide-cc-extensions-01');
+  const negotiatedTwcc = resource.transportCc;
 
   let statsTimer: number | undefined;
   if (onStats) {
@@ -271,8 +246,6 @@ export async function startWhipPublish(opts: {
           audioBitrateKbps,
           audioPacketsSent: Number(aOut?.packetsSent ?? 0),
           negotiatedTwcc,
-          offerSdp: offerSdpText,
-          answerSdp,
         });
       } catch {
         // ignore transient stats errors during teardown
@@ -286,22 +259,13 @@ export async function startWhipPublish(opts: {
   let stopped = false;
   return {
     pc,
-    resourceUrl,
-    sessionId,
-    etag,
+    sessionId: resource.sessionId,
     setMaxBitrateKbps: applyVideoMaxBitrate,
     stop: async () => {
       if (stopped) return;
       stopped = true;
       if (statsTimer !== undefined) window.clearInterval(statsTimer);
-      if (resourceUrl) {
-        try {
-          await fetch(resourceUrl, { method: 'DELETE' });
-        } catch {
-          // ignore network teardown errors
-        }
-      }
-      pc.close();
+      await resource.close();
     },
   };
 }

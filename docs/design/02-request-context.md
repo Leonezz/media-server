@@ -1,17 +1,17 @@
 # Topic 02 · 请求上下文、参数模型与凭据隔离
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。资源生命周期遵循 [Topic 01](01-stream-ownership.md)。
+**状态**　02-A 至 02-H 已在工作分支实现，待评审。第 1 节记录重构前的基线 `f6c3332`，链接指向当前实现。资源生命周期遵循 [Topic 01](01-stream-ownership.md)。
 
 **决策**　每个输入只解析一次。协议入口确定目标和参数，鉴权服务消费凭据，媒体中心只接收类型化命令。一个业务概念只提供一种对外写法。没有历史兼容要求，允许直接修改接口、配置、调用方和测试。协议固有的差异在适配器内处理。
 
 ## 1. 问题与边界
 
-| 当前路径 | 风险与目标 |
+| 重构前的路径 | 风险与目标 |
 | --- | --- |
 | [HTTP-FLV 入口](../../servers/http/src/routes/httpflv.rs) 将解析好的布尔值重新写成空字符串，[ParsedContext](../../streamcenter/src/stream_source/subscriber.rs) 再判断键是否存在 | `videoOnly=false` 在不同入口产生不同结果，两个独立开关还能同时排除所有轨道。用单个枚举消除歧义 |
 | [WHEP 入口](../../servers/http/src/routes/whep.rs) 和 [ServiceBus 契约](../../servers/utils/src/contracts/webrtc.rs) 传递原始 Query，[建会代码](../../servers/webrtc/src/server/opening.rs) 修改后再次传给中心 | 参数被多次解释，凭据可能随长期订阅保留。传递播放意图和最终计划 |
 | [AuthRequest](../../servers/utils/src/auth/mod.rs) 同时携带可选流名、资源 ID、Header、Query 和凭据 | 操作与目标可能不匹配。用带数据的操作枚举和短期鉴权输入 |
-| [EndpointInfo](../../streamcenter/src/events.rs) 既能显式创建，又能从普通 Map 恢复 | 可信端点信息只来自连接和本地会话。删除从请求参数推导端点的入口 |
+| [EndpointInfo](../../stream-types/src/lib.rs) 既能显式创建，又能从普通 Map 恢复 | 可信端点信息只来自连接和本地会话。删除从请求参数推导端点的入口 |
 | [RTMP Connect 观测](../../servers/rtmp/src/obs/probe.rs)、[RTSP URI](../../servers/rtsp/src/obs/probes.rs)、[MoQ Path](../../servers/moq/src/obs/probes.rs) 和 [中心事件日志](../../streamcenter/src/stream_center.rs) 可包含原始输入 | 日志、事件和快照按用途投影，禁止直接输出原始请求 |
 
 ## 2. 参数从哪里来，到哪里结束
@@ -36,25 +36,25 @@ flowchart TD
 | --- | --- | --- |
 | `RequestMeta` | 入口生成请求 ID，连接提供协议和实际对端，既有会话提供可选 Session ID | 贯穿一次操作。长期对象只取必要的 `EndpointInfo`。新建 WebRTC 会话时由建会方分配 Session ID |
 | `Action` | 路由或协议命令解析出的规范目标与操作范围 | 同一目标用于鉴权、协商和业务执行。更换目标或扩大范围必须重新鉴权 |
-| `Credential`、`AuthAttributes` | 对应协议的提取器 | 借给鉴权调用。签名若需要原始字节，单独借用原始请求目标。连接级凭据由协议持有，不进入通用业务对象 |
+| `AuthCredential` 或 `StunCredential` | 对应协议的提取器 | 借给鉴权调用。签名若需要原始字节，单独借用原始请求目标。连接级凭据由协议持有，不进入通用业务对象 |
 | `PlaybackOptions` | 协议适配器 | 表示客户端需求，直到形成实际计划。HTTP 参数名到此为止 |
-| `Grant` | 准入服务 | 携带主体、授权范围、期限与明确批准的属性。中心不需要完整主体或授权策略 |
+| `Grant` | 准入服务 | 携带主体、期限与明确批准的属性。授权范围由 `AuthorizedRequest<T>` 绑定的协议和意图确定。中心不需要完整主体或授权策略 |
 | SDP、RTSP Transport、FLV 输出配置 | 对应协议 | 可随专用信令命令移动，止于协议引擎。不得混入中心的播放参数或普通日志 |
 
 ### 2.1 用类型约束操作
 
 ```rust
-enum MediaAction {
-    Publish(PublishIntent),
-    Describe(DescribeIntent),
-    Play(PlayIntent),
+enum Action<'a> {
+    Publish(&'a PublishIntent),
+    Describe(&'a DescribeIntent),
+    Play(&'a PlayIntent),
+    Resource(&'a ResourceIntent),
 }
 
 struct AuthRequest<'a> {
     meta: &'a RequestMeta,
-    action: &'a Action,
-    credential: &'a Credential,
-    attributes: &'a AuthAttributes,
+    action: Action<'a>,
+    credential: &'a AuthCredential,
 }
 
 struct AuthorizedRequest<T> {
@@ -98,12 +98,12 @@ struct PlaybackPlan {
 
 ### 3.1 唯一的应用参数格式
 
-以下是 YAMS 自定义请求参数的目标格式。各协议只开放其能兑现的选项。协议标准字段、SDP 和 MoQ 原生参数由相应协议解析。
+[协议参数解析](../../servers/utils/src/params.rs) 统一处理 YAMS 的自定义参数。各协议只开放其能兑现的选项。协议标准字段、SDP 和 MoQ 原生参数由相应协议解析。
 
 | 参数 | 允许值与默认行为 | 约束 |
 | --- | --- | --- |
 | `tracks` | `auto`（默认）、`audio`、`video` | 删除 `audioOnly`、`videoOnly` 及所有拼写变体 |
-| `replayGops` | 未指定取 1。0 表示仅直播，正整数表示最近 N 个 GOP | 只接受十进制无符号整数，拒绝溢出和超过服务端上限的请求。仅直播仍发送解码所需配置并等待合适的关键帧 |
+| `replayGops` | 未指定取 1。0 表示仅直播，1 至 100 表示请求最近 N 个 GOP，实际数量取决于源缓存 | 只接受十进制无符号整数，拒绝溢出和超过服务端上限的请求。仅直播仍发送解码所需配置并等待合适的关键帧 |
 | `layer` | 省略表示自动选择，提供值表示精确 RID | 拒绝空值。RID 按原值匹配，不保留有特殊含义的字符串。运行时切层用 PATCH 和单个 `layer` 字段，DELETE 恢复自动选择 |
 | `flv` | 仅 HTTP-FLV，`enhanced`（默认）、`standard`、`enhanced-modex` | 用一个输出模式表示实际封装能力。标准模式限制可封装轨道，不发 ModEx。没有可输出的轨道时，在提交成功响应前拒绝 |
 
@@ -117,7 +117,7 @@ HTTP 只使用路径定位流。WHIP/WHEP 使用 `/webrtc/v1/{whip|whep}/{app}/{
 
 **按作用域保存。** 凭据类型不实现输出原文的 Debug、Display 或通用序列化。可用敏感字符串包装，并将读取原文的入口限制在授权与协议编码路径。将凭据销毁与普通请求结束解耦的唯一理由是后续协议操作仍需它，例如 RTMP 连接凭据或客户端认证重试。凭据不会进入 `PublicAttributes`。
 
-**扩展由可信侧生成。** 鉴权专用属性只供策略使用。业务扩展由已授权插件或可信内部调用方按登记的键、值类型、长度和数量限制产生。禁止覆盖目标、会话身份、对端、轨道选项或凭据。是否可记录还需单独批准。[现有 WHEP 测试](../../servers/webrtc/tests/subscription.rs) 依赖自定义属性透传，应改为验证明确批准的业务属性可达、原始未授权参数不可达。
+**扩展由可信侧生成。** 鉴权专用属性只供策略使用。目前 `PublicAttributes` 只接受一个由策略批准的公开标签，长度为 1 到 64 字节，允许 ASCII 字母、数字、点、下划线和连字符。禁止覆盖目标、会话身份、对端、轨道选项或凭据。是否可记录还需单独批准。[WHEP 测试](../../servers/webrtc/tests/subscription.rs) 验证明确批准的业务属性可达、原始未授权参数不可达。
 
 **错误按责任分类。** 无效目标、重复字段、参数不完整等在边界报错。HTTP 中，语法错误用 400，需要认证用 401 并提供对应挑战，已认证但禁止访问用 403。协商过期沿用 Topic 01 的领域错误。错误信息不得嵌入完整 URI、原始凭据或请求体。
 
@@ -150,17 +150,17 @@ Metrics 只使用协议、操作和结果等低基数字段。日志、Trace、�
 
 | 模块 | 责任 |
 | --- | --- |
-| `stream-types`（拟新增） | 两侧共同使用的流身份、端点、轨道选择、回放、选层和批准属性。仅放有跨模块消费者的值类型，不依赖运行时、HTTP、编解码或中心 |
+| [stream-types](../../stream-types/src/lib.rs) | 两侧共同使用的流身份、端点、轨道选择、回放、选层和批准属性。仅放有跨模块消费者的值类型，不依赖运行时、HTTP、编解码或中心 |
 | [server-utils](../../servers/utils/Cargo.toml) | 可信请求元信息、授权操作、鉴权输入和参数规范化函数。协议输入解析在各自入口完成 |
-| `webrtc-signaling`（拟新增） | HTTP 与 WebRTC 共用的类型化信令句柄、请求、结果和交付契约，见 [Topic 08](08-typed-command-services.md) |
+| [信令契约](../../servers/utils/src/contracts/webrtc.rs)（Topic 08 再提取 `webrtc-signaling`） | HTTP 与 WebRTC 共用的类型化信令句柄、请求、结果和交付契约，见 [Topic 08](08-typed-command-services.md) |
 | [stream-center](../../streamcenter/Cargo.toml) | 发布与订阅对象、源状态、回放与转发、协商版本检查。私有的版本和生命周期类型留在此处 |
 | 协议服务和客户端 | 协议适配器、协商、封装和本协议的凭据作用域。使用各自的原生寻址和认证机制 |
 
-依赖方向为 `webrtc-signaling → server-utils → stream-types ← stream-center`。信令契约也可直接使用 `stream-types`。保持 [CI 中的依赖隔离](../../.github/workflows/ci.yml)，尤其不能通过通用鉴权代码将媒体中心或 codec 引入独立 STUN 服务。
+当前依赖方向为 `server-utils → stream-types ← stream-center`。信令契约也可直接使用 `stream-types`。保持 [CI 中的依赖隔离](../../.github/workflows/ci.yml)，尤其不能通过通用鉴权代码将媒体中心或 codec 引入独立 STUN 服务。
 
 ## 6. 实施顺序与验收
 
-接口变更连同所有仓库内调用方、示例和测试一起提交。旧 API、别名、适配包装和只证明旧拼写可用的断言随之删除。下表是目标行为，现有测试尚未覆盖全部场景。
+接口变更连同所有仓库内调用方、示例和测试一起提交。旧 API、别名、适配包装和只证明旧拼写可用的断言随之删除。下表列出各阶段的验收范围。
 
 | 阶段 | 变更与验收 |
 | --- | --- |
