@@ -39,14 +39,14 @@ const WEBRTC_MTU: usize = 1200;
 fn create_webrtc_video_packetizer(
     codec: RtpVideoCodec,
     ssrc: u32,
-    payload_type: u8,
+    payload_type: rtp_formats::header::PayloadType,
 ) -> Box<dyn RtpTrivialPacketPacketizer + Send + Sync> {
     match codec {
         RtpVideoCodec::H264 => {
             let mut pkt =
                 RtpH264PacketPacketizer::new(WEBRTC_MTU, PacketizationMode::NonInterleaved, ssrc);
             let mut hdr = pkt.rtp_header().clone();
-            hdr.payload_type = payload_type;
+            hdr.set_payload_type(payload_type);
             pkt.set_rtp_header(hdr);
             Box::new(pkt)
         }
@@ -74,16 +74,16 @@ impl WhepEgress {
         negotiated: &NegotiatedSession,
         initial_layers: (Vec<String>, Option<String>),
         obs: &WebRtcSessionObs,
-    ) -> Self {
+    ) -> WebRtcServerResult<Self> {
         if negotiated.role != SessionRole::WhepPlay {
-            return Self::default();
+            return Ok(Self::default());
         }
         let mut egress = Self::default();
         if let Some(v) = &negotiated.video {
             egress.video_packetizer = Some(create_webrtc_video_packetizer(
                 v.codec,
                 v.ssrc,
-                v.payload_type,
+                v.payload_type.try_into()?,
             ));
             (egress.available_layers, egress.target_layer) = initial_layers;
             if !egress.available_layers.is_empty() {
@@ -91,14 +91,12 @@ impl WhepEgress {
             }
         }
         if let Some(a) = &negotiated.audio {
-            let header = RtpHeaderBuilder::new()
-                .version(2)
-                .payload_type(a.payload_type)
+            let header = RtpHeaderBuilder::new(a.payload_type.try_into()?)
                 .ssrc(a.ssrc)
                 .build();
             egress.audio_packetizer = Some(RtpOpusPacketizer::new(header));
         }
-        egress
+        Ok(egress)
     }
 
     /// Keep any codec configuration delivered by StreamCenter while the offer

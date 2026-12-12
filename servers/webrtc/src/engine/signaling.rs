@@ -155,6 +155,8 @@ impl WebRtcPeerEngine {
         now: Instant,
         accepted: NegotiatedSession,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
+        let outbound_rtx = tracks::outbound_rtx(&accepted)
+            .map_err(|_| WebRtcSignalingError::BadRequest("invalid RTX payload type".into()))?;
         let replacement = if accepted.dtls_setup == SetupRole::Active && self.is_dtls_server() {
             Some(
                 DtlsSession::new_client(self.cert_for_reinit.clone(), now)
@@ -167,7 +169,7 @@ impl WebRtcPeerEngine {
             .set_answer(accepted.remote_fingerprint.clone(), replacement)
             .map_err(|e| WebRtcSignalingError::Internal(e.to_string()))?;
         self.negotiated = accepted;
-        tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated);
+        tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated, outbound_rtx);
         self.egress.retain_accepted(&self.negotiated, &self.obs);
         self.obs
             .on_signaling_updated(self.transport.ice().local_ufrag(), &self.negotiated);

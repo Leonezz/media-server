@@ -357,8 +357,7 @@ mod tests {
         let t0 = Instant::now();
         let mut p = RtpParticipant::new_at(0x1122_3344, Some("test".into()), 90_000, t0);
         for seq in 1..=5u16 {
-            let hdr = RtpHeaderBuilder::new()
-                .payload_type(96)
+            let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
                 .sequence_number(seq)
                 .timestamp(u32::from(seq) * 3000)
                 .ssrc(0x1122_3344)
@@ -373,8 +372,7 @@ mod tests {
 
         p.commit_report_interval();
         for seq in [6u16, 7, 8, 9, 12, 13, 14, 15] {
-            let hdr = RtpHeaderBuilder::new()
-                .payload_type(96)
+            let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
                 .sequence_number(seq)
                 .timestamp(u32::from(seq) * 3000)
                 .ssrc(0x1122_3344)
@@ -387,8 +385,7 @@ mod tests {
 
         p.commit_report_interval();
         for seq in 16..=20u16 {
-            let hdr = RtpHeaderBuilder::new()
-                .payload_type(96)
+            let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
                 .sequence_number(seq)
                 .timestamp(u32::from(seq) * 3000)
                 .ssrc(0x1122_3344)

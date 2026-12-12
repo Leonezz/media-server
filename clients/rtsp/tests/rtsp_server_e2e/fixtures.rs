@@ -47,7 +47,7 @@ pub(super) fn build_h264_aac_fua_sequence() -> Vec<MediaFrame> {
         NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&sps, &pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
     let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
 
     // 9,000-byte IDR NALU (> 6 * 1400 MTU -> spans 7 RTP FU-A fragments!)

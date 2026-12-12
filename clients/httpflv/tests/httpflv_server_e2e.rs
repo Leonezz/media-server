@@ -6,11 +6,7 @@
 //! - `ClientControl::Stop` graceful mid-stream cancellation
 //! - HTTP `404` error handling and full `WireTap` (`TcpConnected`, `HttpRawHead`, `FlvTag`, `FrameLineage`) verification.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
-    time::Duration,
-};
+use std::{net::SocketAddr, num::NonZeroU32, time::Duration};
 
 use client_utils::{
     http::{HttpClientBackend, native::NativeHttp1Backend},
@@ -53,7 +49,7 @@ use codec_vp9::header::{
     Vp9IntraFrameInfo, Vp9Profile,
 };
 use futures::StreamExt;
-use http_server::{config::HttpServerConfig, server::HttpServer};
+use http_server::server::HttpServer;
 use httpflv_client::{
     client::{HttpFlvClient, HttpFlvClientConfig},
     errors::HttpFlvClientError,
@@ -88,17 +84,9 @@ impl TestHttpFlvEnv {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv = HttpServer::new(
-            HttpServerConfig {
-                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: addr.port(),
-                workers: 1,
-            },
-            center.clone(),
-            ServiceBus::default(),
-        );
+        let srv = HttpServer::try_new(listener, center.clone(), ServiceBus::default()).unwrap();
         tokio::spawn(async move {
-            let _ = srv.serve_with_listener(listener).await;
+            let _ = srv.run_until(Default::default()).await;
         });
 
         Self { addr, center }
@@ -141,7 +129,7 @@ fn build_h264_aac_live_sequence() -> Vec<MediaFrame> {
         NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&sps, &pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
     let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
     let idr =
         NalUnit::decode_from_bytes(Bytes::from_static(&[0x65, 0x88, 0x84, 0x00, 0x33])).unwrap();

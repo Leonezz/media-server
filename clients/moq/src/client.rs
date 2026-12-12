@@ -6,6 +6,7 @@
 use std::{
     future::pending,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -94,7 +95,7 @@ pub struct MoqClientConfig {
     pub setup_timeout: Duration,
     pub idle_timeout: Duration,
     pub keep_alive_interval: Option<Duration>,
-    pub max_pending_video_groups: usize,
+    pub max_pending_video_groups: NonZeroUsize,
     pub want_video: bool,
     pub want_audio: bool,
     pub subscription_filter: SubscriptionFilter,
@@ -114,7 +115,7 @@ impl Default for MoqClientConfig {
             setup_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(30),
             keep_alive_interval: Some(Duration::from_secs(10)),
-            max_pending_video_groups: 2,
+            max_pending_video_groups: moq_proto::moqt_engine::DEFAULT_PENDING_VIDEO_GROUPS,
             want_video: true,
             want_audio: true,
             subscription_filter: SubscriptionFilter::LatestObject,
@@ -311,7 +312,9 @@ impl<T: WireTap> MoqClient<T> {
         let (udp, mut engine) = self.bind_and_connect(url, mode).await?;
         let mut tx_buf = Vec::with_capacity(65536);
         let mut rx_buf = vec![0u8; 65536];
-        let overall_deadline = Instant::now() + self.config.idle_timeout;
+        let overall_deadline = Instant::now()
+            .checked_add(self.config.idle_timeout)
+            .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("idle"))?;
 
         loop {
             flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
@@ -506,6 +509,22 @@ impl<T: WireTap> MoqClient<T> {
         mode: MoqSessionMode,
     ) -> MoqClientResult<(UdpSocket, MoqClientEngine<Arc<Mutex<T>>>)> {
         let target = MoqTargetUrl::parse(url)?;
+        Instant::now()
+            .checked_add(self.config.setup_timeout)
+            .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("setup"))?;
+        let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
+        let alpns = match resolved_underlay {
+            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],
+            MoqUnderlayKind::WebTransport => vec![ALPN_H3.to_vec()],
+        };
+
+        let quic_cfg = build_quic_client_config(
+            &alpns,
+            self.config.cert_verification.clone(),
+            self.config.idle_timeout,
+            self.config.keep_alive_interval,
+        )?;
+
         let resolved: Vec<SocketAddr> = lookup_host(target.socket_lookup_target())
             .await
             .map_err(|e| MoqClientError::DnsResolution(format!("{}: {e}", target.authority)))?
@@ -533,19 +552,6 @@ impl<T: WireTap> MoqClient<T> {
 
         let udp = UdpSocket::bind(bind_addr).await?;
         let local_addr = udp.local_addr()?;
-
-        let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
-        let alpns = match resolved_underlay {
-            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],
-            MoqUnderlayKind::WebTransport => vec![ALPN_H3.to_vec()],
-        };
-
-        let quic_cfg = build_quic_client_config(
-            &alpns,
-            self.config.cert_verification.clone(),
-            self.config.idle_timeout,
-            self.config.keep_alive_interval,
-        )?;
 
         let server_name = self
             .config

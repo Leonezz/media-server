@@ -44,11 +44,14 @@ impl Default for RtpH264PacketPacketizer {
     fn default() -> Self {
         Self {
             packetization_mode: PacketizationMode::SingleNalu,
-            header: RtpHeaderBuilder::new()
-                .version(2)
-                .payload_type(get_video_rtp_payload_type(VideoCodecCommon::AVC).unwrap())
-                .sequence_number(random_u16())
-                .build(),
+            header: RtpHeaderBuilder::new(
+                get_video_rtp_payload_type(VideoCodecCommon::AVC)
+                    .unwrap()
+                    .try_into()
+                    .expect("static RTP payload type"),
+            )
+            .sequence_number(random_u16())
+            .build(),
             mtu: DEFAULT_MTU,
             nal_units: Default::default(),
             sps_nalu: Default::default(),
@@ -310,12 +313,9 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
         ) as u32;
         let mut result = vec![];
         for (idx, item) in packets.into_iter().enumerate() {
-            let marker = idx == packets_cnt - 1;
+            header.marker = idx == packets_cnt - 1;
             let trivial_packet: RtpTrivialPacket = RtpH264Packet {
-                header: RtpHeader {
-                    marker,
-                    ..header.clone()
-                },
+                header: header.clone(),
                 payload: item,
             }
             .try_into()

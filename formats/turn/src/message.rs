@@ -185,15 +185,14 @@ mod tests {
 
     #[test]
     fn test_single_impl_udp_and_tcp_byte_by_byte_framing() {
+        use stun_formats::{
+            builder::Signing, message::Message as StunMessage, methods::StunMethod,
+        };
         let stun_msg = Message::Stun(
-            stun_formats::message::Message::builder()
-                .request()
-                .binding()
-                .transaction_id(TransactionId::new([0x11; 12]))
+            StunMessage::request(StunMethod::BINDING, TransactionId::new([0x11; 12]))
                 .attr(&Software("yams-wire".to_string()))
                 .unwrap()
-                .with_fingerprint()
-                .build()
+                .finish(Signing::fingerprint())
                 .unwrap(),
         );
         // Odd 5-byte payload: unpadded 9 bytes on UDP, 12 bytes (3 zero pad bytes) on TCP!

@@ -159,11 +159,9 @@ pub(crate) async fn process_stun_packet(
             engine.handle_binding_with_integrity(raw, peer_addr, &integrity)
         }
         Err(decision) => {
-            let (kind, bytes) = StunServerEngine::build_auth_rejection(
-                msg.message_method(),
-                *msg.transaction_id(),
-                &decision,
-            );
+            let Ok((kind, bytes)) = StunServerEngine::build_auth_rejection(&msg, &decision) else {
+                return StunDatagramAction::Discard(crate::engine::StunDiscardReason::Malformed);
+            };
             StunDatagramAction::Reply {
                 bytes,
                 error: Some(kind),
@@ -213,9 +211,10 @@ mod tests {
     };
     use stun_formats::{
         attributes::rfc8489::{ErrorCode, Nonce, Realm, Username, XorMappedAddress},
-        builder::MessageBuilder,
+        builder::Signing,
         error_codes::{ERROR_CODE_FORBIDDEN, ERROR_CODE_UNAUTHENTICATED},
         header::TransactionId,
+        methods::StunMethod,
     };
 
     #[derive(Debug)]
@@ -249,12 +248,8 @@ mod tests {
         let peer: SocketAddr = "198.51.100.42:50000".parse().unwrap();
 
         // 1. Unauthenticated Binding request -> 401 with REALM + NONCE challenge
-        let unauth_req = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
-            .with_fingerprint()
-            .build()
+        let unauth_req = Message::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::fingerprint())
             .unwrap()
             .encode()
             .unwrap();
@@ -276,14 +271,10 @@ mod tests {
         assert_eq!(resp_401.get_attr::<Nonce>().unwrap().unwrap().0, "nonce-1");
 
         // 2. Banned user -> 403 Forbidden
-        let banned_req = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let banned_req = Message::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username("banned".into()))
             .unwrap()
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint())
             .unwrap()
             .encode()
             .unwrap();
@@ -299,19 +290,18 @@ mod tests {
         );
 
         // 3. Valid long-term credential -> signed 200 Success + XOR-MAPPED-ADDRESS
-        let ok_req = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let ok_req = Message::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username("alice".into()))
             .unwrap()
             .attr(&Realm("yams.local".into()))
             .unwrap()
             .attr(&Nonce("nonce-1".into()))
             .unwrap()
-            .with_long_term_integrity("alice", "yams.local", "s3cr3t")
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_long_term_integrity(
+                "alice",
+                "yams.local",
+                "s3cr3t",
+            ))
             .unwrap()
             .encode()
             .unwrap();

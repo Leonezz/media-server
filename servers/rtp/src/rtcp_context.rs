@@ -70,11 +70,11 @@ impl RtcpObserver for RtcpContext {
             match item {
                 RtcpPacket::SenderReport(sr) => {
                     self.sr_rx_count = self.sr_rx_count.saturating_add(1);
-                    self.observe_incoming_report_blocks(&sr.report_blocks, now);
+                    self.observe_incoming_report_blocks(sr.report_blocks(), now);
                 }
                 RtcpPacket::ReceiverReport(rr) => {
                     self.rr_rx_count = self.rr_rx_count.saturating_add(1);
-                    self.observe_incoming_report_blocks(&rr.report_blocks, now);
+                    self.observe_incoming_report_blocks(rr.report_blocks(), now);
                 }
                 _ => {}
             }
@@ -103,13 +103,13 @@ impl RtpObserver for RtcpContext {
         now: Instant,
     ) {
         self.add_participant(packet.header.ssrc, None, now);
-        for csrc in &packet.header.csrc_list {
+        for csrc in packet.header.csrcs() {
             self.add_participant(*csrc, None, now);
         }
         self.participants.entry(packet.header.ssrc).and_modify(|p| {
             p.on_rtp_packet_sent(packet, now);
         });
-        for csrc in &packet.header.csrc_list {
+        for csrc in packet.header.csrcs() {
             self.participants
                 .entry(*csrc)
                 .and_modify(|p| p.on_rtp_packet_sent(packet, now));
@@ -470,31 +470,30 @@ impl RtcpContext {
             .sender_packet_count(pkt_count)
             .sender_octet_count(byte_count)
             .report_blocks(self.generate_report_blocks(now))
-            .build()
+            .map(|builder| builder.build())
             .map_err(RtpSessionError::RtpFormatError)
     }
 
     fn generate_receiver_report(&self, now: Instant) -> RtpSessionResult<RtcpReceiverReport> {
-        let mut rr = RtcpReceiverReport::builder()
+        RtcpReceiverReport::builder()
+            .ssrc(self.ssrc)
             .report_blocks(self.generate_report_blocks(now))
-            .build()
-            .map_err(RtpSessionError::RtpFormatError)?;
-        rr.sender_ssrc = self.ssrc;
-        Ok(rr)
+            .map(|builder| builder.build())
+            .map_err(RtpSessionError::RtpFormatError)
     }
 
     fn generate_sdes(&self) -> RtpSessionResult<RtcpSourceDescriptionPacket> {
-        let cname = self.participants.get(&self.ssrc).and_then(|p| p.cname());
-        let builder = RtcpSourceDescriptionPacket::builder();
-        if let Some(cname) = cname {
-            builder
-                .cname(self.ssrc, cname.clone())
-                .map_err(RtpSessionError::RtpFormatError)?
-                .build()
-                .map_err(RtpSessionError::RtpFormatError)
-        } else {
-            builder.build().map_err(RtpSessionError::RtpFormatError)
-        }
+        let cname = self
+            .participants
+            .get(&self.ssrc)
+            .and_then(|p| p.cname())
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("yams-{:08x}", self.ssrc));
+        RtcpSourceDescriptionPacket::builder()
+            .cname(self.ssrc, cname)
+            .and_then(|builder| builder.build())
+            .map_err(RtpSessionError::RtpFormatError)
     }
 
     pub fn generate_rtcp_compound_packet(

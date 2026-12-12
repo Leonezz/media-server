@@ -2,11 +2,15 @@ pub mod header_names;
 pub mod transport;
 use std::{fmt, str::FromStr};
 
-use tokio_util::bytes::Buf;
+use tokio_util::bytes::{Buf, Bytes};
 use transport::TransportHeader;
 use wire_codec::{ByteReader, WireDecode};
 
-use crate::{consts::common::CRLF_STR, errors::RtspMessageError, util::try_read_line};
+use crate::{
+    consts::common::CRLF_STR,
+    errors::{RtspMessageError, RtspMessageResult},
+    util::try_read_line,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtspHeader {
@@ -253,26 +257,95 @@ impl FromStr for RtspHeader {
 
             header_names::WWW_AUTHENTICATE => Ok(Self::WWWAuthenticate),
 
-            _ => Err(RtspMessageError::UnknownHeader(Some(s.into()))),
+            _ => Err(RtspMessageError::UnknownHeader(s.into())),
         }
     }
 }
 
 impl wire_codec::InspectLabel for RtspHeader {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentType {
+    Sdp,
+    Parameters,
+    Other(String),
+}
+
+fn validate_header(key: RtspHeader, value: &str) -> RtspMessageResult<()> {
+    if matches!(key, RtspHeader::ContentLength | RtspHeader::ContentType) {
+        return Err(RtspMessageError::ReservedHeader(key));
+    }
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(RtspMessageError::InvalidHeaderValue(key));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RtspHeaders(Vec<(RtspHeader, String)>);
 
 impl RtspHeaders {
-    pub fn new(items: Vec<(RtspHeader, String)>) -> Self {
+    pub(crate) fn new(items: Vec<(RtspHeader, String)>) -> Self {
         Self(items)
     }
-    pub fn push<S: Into<String>>(&mut self, key: RtspHeader, value: S) {
-        self.0.push((key, value.into()));
+
+    pub(crate) fn append_header(
+        &mut self,
+        key: RtspHeader,
+        value: String,
+    ) -> RtspMessageResult<()> {
+        validate_header(key, &value)?;
+        self.0.push((key, value));
+        Ok(())
     }
 
-    pub fn append(&mut self, mut items: Vec<(RtspHeader, String)>) {
-        self.0.append(&mut items);
+    pub(crate) fn set_header(&mut self, key: RtspHeader, value: String) -> RtspMessageResult<()> {
+        validate_header(key, &value)?;
+        self.0.retain(|(k, _)| *k != key);
+        self.0.push((key, value));
+        Ok(())
+    }
+
+    /// Generate the two entity headers together. An empty entity has no wire body.
+    pub(crate) fn finish_body(
+        &mut self,
+        body: Option<(ContentType, Bytes)>,
+    ) -> RtspMessageResult<Option<Bytes>> {
+        let Some((kind, bytes)) = body.filter(|(_, bytes)| !bytes.is_empty()) else {
+            return Ok(None);
+        };
+        let value = match kind {
+            ContentType::Sdp => "application/sdp".to_owned(),
+            ContentType::Parameters => "text/parameters".to_owned(),
+            ContentType::Other(value) => value,
+        };
+        if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) {
+            return Err(RtspMessageError::InvalidHeaderValue(
+                RtspHeader::ContentType,
+            ));
+        }
+        self.0.push((RtspHeader::ContentType, value));
+        self.0
+            .push((RtspHeader::ContentLength, bytes.len().to_string()));
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn content_length(&self) -> RtspMessageResult<usize> {
+        let mut lengths = self
+            .0
+            .iter()
+            .filter(|(k, _)| *k == RtspHeader::ContentLength);
+        let Some((_, value)) = lengths.next() else {
+            return Ok(0);
+        };
+        if lengths.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RtspMessageError::InvalidHeaderValue(
+                RtspHeader::ContentLength,
+            ));
+        }
+        value
+            .parse()
+            .map_err(|_| RtspMessageError::InvalidHeaderValue(RtspHeader::ContentLength))
     }
 
     pub fn get(&self, key: RtspHeader) -> Vec<&String> {
@@ -291,21 +364,8 @@ impl RtspHeaders {
         self.0.iter().any(|(k, _)| k.eq(&key))
     }
 
-    pub fn remove(&mut self, key: RtspHeader) {
-        self.0.retain(|(k, _)| k.ne(&key));
-    }
-
-    pub fn entries(&self) -> &Vec<(RtspHeader, String)> {
+    pub fn entries(&self) -> &[(RtspHeader, String)] {
         &self.0
-    }
-
-    pub fn entries_mut(&mut self) -> &mut Vec<(RtspHeader, String)> {
-        &mut self.0
-    }
-
-    pub fn set<S: Into<String>>(&mut self, key: RtspHeader, value: S) {
-        self.remove(key);
-        self.push(key, value.into());
     }
 
     pub fn cseq(&self) -> Option<u32> {

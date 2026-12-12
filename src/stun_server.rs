@@ -1,12 +1,9 @@
-use crate::logger::parse_log_level;
 use std::net::IpAddr;
 use stun_server::config::AppConfig;
 use time::macros::format_description;
 use tracing_subscriber::{
     EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
 };
-mod errors;
-mod logger;
 mod signal;
 #[tokio::main]
 async fn main() {
@@ -76,7 +73,7 @@ async fn main() {
         if level.eq("none") {
             None
         } else {
-            parse_log_level(level).ok()
+            level.parse::<tracing::Level>().ok()
         }
     } else {
         None

@@ -575,7 +575,7 @@ impl RtspClientEngine {
                     kind: TapTransportKind::Rtp {
                         transport: wire_transport,
                         ssrc: pkt.header.ssrc,
-                        payload_type: pkt.header.payload_type,
+                        payload_type: pkt.header.payload_type(),
                         seq,
                         timestamp: pkt.header.timestamp,
                         marker: pkt.header.marker,
@@ -654,7 +654,7 @@ impl RtspClientEngine {
                 (false, Some(hdr)) => TapTransportKind::Rtp {
                     transport: wire_transport,
                     ssrc: hdr.ssrc,
-                    payload_type: hdr.payload_type,
+                    payload_type: hdr.payload_type(),
                     seq: hdr.sequence_number,
                     timestamp: hdr.timestamp,
                     marker: hdr.marker,
@@ -686,10 +686,7 @@ impl RtspClientEngine {
                 let channel_id = if is_rtcp { rtcp_channel } else { rtp_channel };
                 let was_empty = self.out_buf.is_empty();
                 self.codec.encode(
-                    RtspMessage::Interleaved(RtspInterleavedPacket {
-                        channel_id,
-                        payload,
-                    }),
+                    RtspMessage::Interleaved(RtspInterleavedPacket::try_new(channel_id, payload)?),
                     &mut self.out_buf,
                 )?;
                 if was_empty && !self.out_buf.is_empty() {

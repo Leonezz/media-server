@@ -2,15 +2,33 @@
 
 use std::fmt;
 
+use crate::errors::StunMessageError;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct StunMethod(pub u16);
+pub struct StunMethod(u16);
 
 impl StunMethod {
     /// RFC 8489 Binding method (0x0001).
     pub const BINDING: Self = Self(0x0001);
 
-    pub const fn new(raw: u16) -> Self {
-        Self(raw & 0x0FFF)
+    pub const fn try_new(raw: u16) -> Result<Self, StunMessageError> {
+        if raw <= 0x0FFF {
+            Ok(Self(raw))
+        } else {
+            Err(StunMessageError::InvalidMethod(raw))
+        }
+    }
+
+    /// Protocol constants are checked at compile time.
+    pub const fn from_code<const CODE: u16>() -> Self {
+        const {
+            assert!(CODE <= 0x0FFF);
+        }
+        Self(CODE)
+    }
+
+    pub(crate) const fn from_wire(bits: u16) -> Self {
+        Self(bits & 0x0FFF)
     }
 
     pub const fn as_u16(self) -> u16 {
@@ -18,9 +36,11 @@ impl StunMethod {
     }
 }
 
-impl From<u16> for StunMethod {
-    fn from(value: u16) -> Self {
-        Self::new(value)
+impl TryFrom<u16> for StunMethod {
+    type Error = StunMessageError;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::try_new(value)
     }
 }
 

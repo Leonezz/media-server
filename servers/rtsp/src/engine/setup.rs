@@ -11,12 +11,11 @@ use rtsp_formats::{
     },
     request::RtspRequest,
     response::RtspResponse,
-    sdp_extension::control::RtspSDPControl,
+    sdp_extension::{control::RtspSDPControl, presentation_sdp},
 };
 use sdp_formats::{
     attributes::{SDPAttribute, rtpmap::RtpMap},
-    builder::SdpBuilder,
-    session::{SDPAddrType, SDPAttrManager, SDPMediaDescription, SDPMediaType, SDPNetType, Sdp},
+    session::{SDPAttrManager, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use stream_center::events::StreamDescription;
 use url::{Position, Url};
@@ -162,7 +161,10 @@ impl RtspServerEngine {
             let Some(control) = extract_media_control(media) else {
                 continue;
             };
-            if !presentation.control_matches(&control, request.uri()) {
+            if !request
+                .uri()
+                .is_ok_and(|url| presentation.control_matches(&control, url))
+            {
                 continue;
             }
             let Some(rtpmap) = media.get_rtp_map() else {
@@ -247,15 +249,14 @@ impl<'a> RtspSetupPlan<'a> {
         )?;
         let sid = self.engine.session_id.as_deref().unwrap_or(&new_session_id);
         let timeout_secs = self.engine.timeout_ms / 1000;
-        let response = RtspResponse::builder()
-            .header(RtspHeader::Transport, format!("{}", server_transport))
-            .header(RtspHeader::Session, format!("{};timeout={}", sid, timeout_secs))
-            .header(RtspHeader::AcceptRanges, "npt")
+        let response = RtspResponse::builder(RtspStatus::OK)
+            .header(RtspHeader::Transport, format!("{}", server_transport))?
+            .header(RtspHeader::Session, format!("{};timeout={}", sid, timeout_secs))?
+            .header(RtspHeader::AcceptRanges, "npt")?
             .header(
                 RtspHeader::MediaProperties,
                 "Random Access: No-Seeking, Content Modifications: TimeProgressing, Retention: Time-Duration=0.0",
-            )
-            .ok()
+            )?
             .build()?;
 
         Ok(StagedSetup {
@@ -302,25 +303,14 @@ impl StagedSetup<'_> {
 /// Pure function building an RFC 8866 / RFC 2326 `DESCRIBE` SDP across all 7 supported codecs
 /// (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`, `AAC`, `Opus`).
 pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerResult<Sdp> {
-    let mut sdp_builder = SdpBuilder::new()
-        .version(0)
-        .origin_user_name("-".to_owned())
-        .origin_session_id(0)
-        .origin_session_version(0)
-        .origin_net_type(SDPNetType::IN)
-        .origin_addr_type(SDPAddrType::IP4)
-        .origin_unicast_address("0.0.0.0".to_owned())
-        .session_name(format!("{}", media_description.stream_id))
-        .attribute_extension(RtspSDPControl::Asterisk)
-        .time_info(0, 0, vec![]);
+    let mut sdp_builder = presentation_sdp(media_description.stream_id.to_string());
 
     if media_description.has_audio
         && let Some(ref audio_config) = media_description.audio_config
     {
         let audio = RtpMediaParameters::from_audio_config(audio_config)?
             .into_rtp_avp_media()
-            .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()))
-            .build();
+            .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()));
         sdp_builder = sdp_builder.media_description(audio);
     }
 
@@ -329,12 +319,11 @@ pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerRe
     {
         let video = RtpMediaParameters::from_video_config(video_config)?
             .into_rtp_avp_media()
-            .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()))
-            .build();
+            .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()));
         sdp_builder = sdp_builder.media_description(video);
     }
 
-    Ok(sdp_builder.build())
+    Ok(sdp_builder.build()?)
 }
 
 fn extract_media_control(media: &SDPMediaDescription) -> Option<RtspSDPControl> {

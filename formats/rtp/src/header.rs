@@ -11,7 +11,44 @@ use wire_codec::{
 
 use crate::errors::{RtpError, RtpResult};
 
-// @see: RFC 3550 5.1 RTP Fixed Header Fields
+/// RFC 3550 §5.1 assigns seven bits to the payload type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PayloadType(u8);
+
+impl TryFrom<u8> for PayloadType {
+    type Error = RtpError;
+
+    fn try_from(value: u8) -> RtpResult<Self> {
+        match value {
+            0..=127 => Ok(Self(value)),
+            _ => Err(RtpError::InvalidPayloadType(value)),
+        }
+    }
+}
+
+impl From<PayloadType> for u8 {
+    fn from(value: PayloadType) -> Self {
+        value.0
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct CsrcList(Vec<u32>);
+
+impl CsrcList {
+    fn push(&mut self, id: u32) -> RtpResult<()> {
+        if self.0.len() == 15 {
+            return Err(RtpError::TooManyCSRC);
+        }
+        self.0.push(id);
+        Ok(())
+    }
+
+    fn count(&self) -> u8 {
+        u8::try_from(self.0.len()).expect("a CSRC list has at most 15 entries")
+    }
+}
+
 /// RFC 3550 §5.1 RTP fixed header with optional CSRC list and RFC 8285 header extension.
 ///
 ///  0                   1                   2                   3
@@ -26,43 +63,24 @@ use crate::errors::{RtpError, RtpResult};
 /// |             contributing source (CSRC) identifiers            |
 /// |                               ....                            |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtp_header")]
 #[wire_scope(flags)]
+#[wire_transient(version, doc = "RTP protocol version (RFC 3550 §5.1, expected 2).")]
+#[wire_transient(padding)]
+#[wire_transient(extension)]
+#[wire_transient(csrc_count)]
 pub struct RtpHeader {
-    /// RTP protocol version (RFC 3550 §5.1, expected 2).
-    pub version: u8,
-    pub padding: bool,
-    pub extension: bool,
-    pub csrc_count: u8,
     pub marker: bool,
-    pub payload_type: u8,
+    payload_type: PayloadType,
     pub sequence_number: u16,
     #[wire(unit = "90kHz ticks")]
     pub timestamp: u32,
     #[wire(hex)]
     pub ssrc: u32,
     #[wire(rename = "csrc", hex)]
-    pub csrc_list: Vec<u32>,
-    pub header_extension: Option<RtpHeaderExtension>,
-}
-
-impl Default for RtpHeader {
-    fn default() -> Self {
-        Self {
-            version: 2,
-            padding: false,
-            extension: false,
-            csrc_count: 0,
-            marker: false,
-            payload_type: 0,
-            sequence_number: 0,
-            timestamp: 0,
-            ssrc: 0,
-            csrc_list: Vec::new(),
-            header_extension: None,
-        }
-    }
+    csrc_list: CsrcList,
+    header_extension: Option<RtpHeaderExtension>,
 }
 
 pub const ONE_BYTE_EXTENSION_PROFILE: u16 = 0xBEDE;
@@ -79,6 +97,7 @@ pub struct RtpHeaderExtensionEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtp_header_extension")]
+#[wire_transient(length, unit = "words")]
 #[wire_scope(extension_data)]
 #[wire_scope(entry)]
 #[wire_transient(padding_zero)]
@@ -87,14 +106,47 @@ pub struct RtpHeaderExtensionEntry {
 #[wire_transient(opaque_bytes)]
 pub struct RtpHeaderExtension {
     #[wire(hex)]
-    pub profile_defined: u16,
-    /// Length in 32-bit words (RFC 3550 Section 5.3.1).
-    #[wire(unit = "words")]
-    pub length: u16,
-    pub bytes: Bytes,
+    profile_defined: u16,
+    bytes: Bytes,
 }
 
 impl RtpHeaderExtension {
+    /// The profile-specific bytes must include their word alignment (RFC 3550 §5.3.1).
+    pub fn try_new(profile_defined: u16, bytes: Bytes) -> RtpResult<Self> {
+        if !bytes.len().is_multiple_of(4) || bytes.len() / 4 > usize::from(u16::MAX) {
+            return Err(RtpError::InvalidHeaderExtension(
+                "expected a whole number of 32-bit words fitting in 16 bits".into(),
+            ));
+        }
+        Ok(Self {
+            profile_defined,
+            bytes,
+        })
+    }
+
+    pub fn profile_defined(&self) -> u16 {
+        self.profile_defined
+    }
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+    pub fn length_words(&self) -> u16 {
+        u16::try_from(self.bytes.len() / 4).expect("validated RTP extension length")
+    }
+
+    fn check_entry_size(len: usize, header_len: usize, payload_len: usize) -> RtpResult<()> {
+        if len
+            .checked_add(header_len)
+            .and_then(|n| n.checked_add(payload_len))
+            .is_none_or(|n| n > usize::from(u16::MAX) * 4)
+        {
+            return Err(RtpError::InvalidHeaderExtension(
+                "extension too long".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Encode entries into an RFC 8285 One-Byte header extension (`0xBEDE`).
     pub fn from_one_byte_entries(entries: &[RtpHeaderExtensionEntry]) -> RtpResult<Self> {
         let mut buf = Vec::new();
@@ -111,20 +163,16 @@ impl RtpHeaderExtension {
                     entry.payload.len()
                 )));
             }
-            let len_minus_one = (entry.payload.len() - 1) as u8;
-            buf.push((entry.id << 4) | (len_minus_one & 0x0F));
+            Self::check_entry_size(buf.len(), 1, entry.payload.len())?;
+            let len_minus_one =
+                u8::try_from(entry.payload.len() - 1).expect("validated one-byte payload");
+            buf.push((entry.id << 4) | len_minus_one);
             buf.extend_from_slice(&entry.payload);
         }
         while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
-        let words =
-            u16::try_from(buf.len() / 4).map_err(|_| RtpError::PayloadTooLarge(buf.len()))?;
-        Ok(Self {
-            profile_defined: ONE_BYTE_EXTENSION_PROFILE,
-            length: words,
-            bytes: Bytes::from(buf),
-        })
+        Self::try_new(ONE_BYTE_EXTENSION_PROFILE, Bytes::from(buf))
     }
 
     /// Encode entries into an RFC 8285 Two-Byte header extension (`0x1000`).
@@ -142,20 +190,15 @@ impl RtpHeaderExtension {
                     entry.payload.len()
                 )));
             }
+            Self::check_entry_size(buf.len(), 2, entry.payload.len())?;
             buf.push(entry.id);
-            buf.push(entry.payload.len() as u8);
+            buf.push(u8::try_from(entry.payload.len()).expect("validated two-byte payload"));
             buf.extend_from_slice(&entry.payload);
         }
         while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
-        let words =
-            u16::try_from(buf.len() / 4).map_err(|_| RtpError::PayloadTooLarge(buf.len()))?;
-        Ok(Self {
-            profile_defined: TWO_BYTE_EXTENSION_PROFILE,
-            length: words,
-            bytes: Bytes::from(buf),
-        })
+        Self::try_new(TWO_BYTE_EXTENSION_PROFILE, Bytes::from(buf))
     }
 
     /// Encode entries using RFC 8285 One-Byte (`0xBEDE`) when all entries fit (id 1..=14,
@@ -270,6 +313,22 @@ pub fn decode_transport_wide_cc(payload: &[u8]) -> Option<u16> {
 }
 
 impl RtpHeader {
+    pub fn payload_type(&self) -> u8 {
+        self.payload_type.into()
+    }
+    pub fn set_payload_type(&mut self, payload_type: PayloadType) {
+        self.payload_type = payload_type;
+    }
+    pub fn csrcs(&self) -> &[u32] {
+        &self.csrc_list.0
+    }
+    pub fn extension(&self) -> Option<&RtpHeaderExtension> {
+        self.header_extension.as_ref()
+    }
+    pub fn clear_extension(&mut self) {
+        self.header_extension = None;
+    }
+
     /// Look up the payload of an RFC 8285 header extension entry by local `id`.
     pub fn get_extension_payload(&self, id: u8) -> Option<Bytes> {
         let ext = self.header_extension.as_ref()?;
@@ -279,7 +338,6 @@ impl RtpHeader {
 
     /// Attach an RFC 8285 header extension and set the `X` header bit.
     pub fn set_extension(&mut self, ext: RtpHeaderExtension) {
-        self.extension = true;
         self.header_extension = Some(ext);
     }
 
@@ -288,7 +346,7 @@ impl RtpHeader {
     #[inline]
     pub fn encoded_len(&self) -> usize {
         Self::MIN_LEN
-            + self.csrc_list.len() * 4
+            + self.csrcs().len() * 4
             + self
                 .header_extension
                 .as_ref()
@@ -357,7 +415,6 @@ impl WireInspect for RtpHeaderExtension {
             let bytes = c.bytes(f.bytes, byte_len)?;
             return Ok(Self {
                 profile_defined,
-                length,
                 bytes,
             });
         }
@@ -431,7 +488,6 @@ impl WireInspect for RtpHeaderExtension {
 
         Ok(Self {
             profile_defined,
-            length,
             bytes,
         })
     }
@@ -451,7 +507,7 @@ impl WireEncode for RtpHeaderExtension {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.write_u16_be(self.profile_defined);
-        writer.write_u16_be(self.length);
+        writer.write_u16_be(self.length_words());
         writer.write_slice(&self.bytes);
         Ok(())
     }
@@ -467,6 +523,12 @@ impl WireInspect for RtpHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_parts(c).map(|(header, _)| header)
+    }
+}
+
+impl RtpHeader {
+    pub(crate) fn decode_parts<C: ByteCursor>(c: &mut C) -> RtpResult<(Self, bool)> {
         let f = &Self::F;
         let (version, padding, extension, csrc_count, marker, payload_type) = c
             .msb_fields::<2, _, _, RtpError, _>(f.flags, |b| {
@@ -480,6 +542,9 @@ impl WireInspect for RtpHeader {
                 ))
             })?;
 
+        if version != 2 {
+            return Err(RtpError::InvalidVersion(version));
+        }
         let sequence_number = c.u16_be(f.sequence_number)?;
         let timestamp = c.u32_be(f.timestamp)?;
         let ssrc = c.u32_be(f.ssrc)?;
@@ -495,19 +560,18 @@ impl WireInspect for RtpHeader {
             None
         };
 
-        Ok(Self {
-            version,
+        Ok((
+            Self {
+                marker,
+                payload_type: PayloadType(payload_type),
+                sequence_number,
+                timestamp,
+                ssrc,
+                csrc_list: CsrcList(csrc_list),
+                header_extension,
+            },
             padding,
-            extension,
-            csrc_count,
-            marker,
-            payload_type,
-            sequence_number,
-            timestamp,
-            ssrc,
-            csrc_list,
-            header_extension,
-        })
+        ))
     }
 }
 
@@ -524,16 +588,26 @@ impl WireEncode for RtpHeader {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let first_byte = ((self.version & 0b11) << 6)
-            | ((self.padding as u8) << 5)
-            | ((self.extension as u8) << 4)
-            | (self.csrc_count & 0b1111);
+        self.encode_parts(writer, false)
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len()
+    }
+}
+
+impl RtpHeader {
+    pub(crate) fn encode_parts(&self, writer: &mut ByteWriter<'_>, padding: bool) -> RtpResult<()> {
+        let first_byte = (2 << 6)
+            | (u8::from(padding) << 5)
+            | (u8::from(self.header_extension.is_some()) << 4)
+            | self.csrc_list.count();
         writer.write_u8(first_byte);
-        writer.write_u8(((self.marker as u8) << 7) | (self.payload_type & 0b0111_1111));
+        writer.write_u8((u8::from(self.marker) << 7) | self.payload_type());
         writer.write_u16_be(self.sequence_number);
         writer.write_u32_be(self.timestamp);
         writer.write_u32_be(self.ssrc);
-        for &csrc in &self.csrc_list {
+        for &csrc in self.csrcs() {
             writer.write_u32_be(csrc);
         }
         if let Some(header_extension) = &self.header_extension {
@@ -541,79 +615,55 @@ impl WireEncode for RtpHeader {
         }
         Ok(())
     }
-
-    #[inline]
-    fn encoded_size_hint(&self) -> usize {
-        self.encoded_len()
-    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RtpHeaderBuilder {
-    pub header: RtpHeader,
+    header: RtpHeader,
 }
 
 impl RtpHeaderBuilder {
-    pub fn new() -> Self {
-        Default::default()
-    }
-
-    pub fn version(&mut self, version: u8) -> &mut Self {
-        self.header.version = version;
-        self
-    }
-
-    pub fn csrc(&mut self, csrc: u32) -> RtpResult<&mut Self> {
-        if self.header.csrc_list.len() > 30 {
-            return Err(RtpError::TooManyCSRC);
+    pub fn new(payload_type: PayloadType) -> Self {
+        Self {
+            header: RtpHeader {
+                payload_type,
+                ..Default::default()
+            },
         }
-        self.header.csrc_list.push(csrc);
-        self.header.csrc_count = self.header.csrc_list.len() as u8;
+    }
+
+    pub fn csrc(mut self, csrc: u32) -> RtpResult<Self> {
+        self.header.csrc_list.push(csrc)?;
         Ok(self)
     }
 
-    pub fn marker(&mut self, marker: bool) -> &mut Self {
+    pub fn marker(mut self, marker: bool) -> Self {
         self.header.marker = marker;
         self
     }
 
-    pub fn payload_type(&mut self, payload_type: u8) -> &mut Self {
-        self.header.payload_type = payload_type;
-        self
-    }
-
-    pub fn sequence_number(&mut self, number: u16) -> &mut Self {
+    pub fn sequence_number(mut self, number: u16) -> Self {
         self.header.sequence_number = number;
         self
     }
 
-    pub fn timestamp(&mut self, timestamp: u32) -> &mut Self {
+    pub fn timestamp(mut self, timestamp: u32) -> Self {
         self.header.timestamp = timestamp;
         self
     }
 
-    /// Compatibility helper for callers using millisecond timestamps.
-    #[deprecated(note = "pass an explicit RTP clock value to timestamp")]
-    pub fn timestamp_now(&mut self) -> &mut Self {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        self.timestamp(elapsed.as_millis() as u32)
-    }
-
-    pub fn ssrc(&mut self, ssrc: u32) -> &mut Self {
+    pub fn ssrc(mut self, ssrc: u32) -> Self {
         self.header.ssrc = ssrc;
         self
     }
 
-    pub fn extension(&mut self, extension: RtpHeaderExtension) -> &mut Self {
-        self.header.extension = true;
-        self.header.header_extension = Some(extension);
+    pub fn extension(mut self, extension: RtpHeaderExtension) -> Self {
+        self.header.set_extension(extension);
         self
     }
 
-    pub fn build(&self) -> RtpHeader {
-        self.header.clone()
+    pub fn build(self) -> RtpHeader {
+        self.header
     }
 }
 
@@ -635,10 +685,9 @@ mod tests {
         ];
         let ext = RtpHeaderExtension::from_one_byte_entries(&entries).unwrap();
         assert_eq!(ext.profile_defined, ONE_BYTE_EXTENSION_PROFILE);
-        assert_eq!(ext.bytes.len(), (ext.length as usize) * 4);
+        assert_eq!(ext.bytes.len(), (ext.length_words() as usize) * 4);
 
-        let header = RtpHeaderBuilder::new()
-            .payload_type(96)
+        let header = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .marker(true)
             .sequence_number(1024)
             .timestamp(90_000)
@@ -651,9 +700,9 @@ mod tests {
         assert_eq!(RtpHeader::peek_header_len(&buf), Some(buf.len()));
 
         let parsed = RtpHeader::decode_from_bytes(buf).unwrap();
-        assert_eq!(parsed.payload_type, 96);
+        assert_eq!(parsed.payload_type(), 96);
         assert!(parsed.marker);
-        assert!(parsed.extension);
+        assert!(parsed.extension().is_some());
         assert_eq!(parsed.sequence_number, 1024);
         assert_eq!(parsed.timestamp, 90_000);
         assert_eq!(parsed.ssrc, 0xDEAD_BEEF);
@@ -691,8 +740,7 @@ mod tests {
         let ext = RtpHeaderExtension::from_entries(&entries).unwrap();
         assert_eq!(ext.profile_defined, TWO_BYTE_EXTENSION_PROFILE);
 
-        let mut header = RtpHeaderBuilder::new()
-            .payload_type(102)
+        let mut header = RtpHeaderBuilder::new(102u8.try_into().unwrap())
             .sequence_number(7)
             .ssrc(0x1122_3344)
             .build();
@@ -732,9 +780,7 @@ mod tests {
         ])
         .unwrap();
 
-        let mut builder = RtpHeaderBuilder::new();
-        builder
-            .payload_type(96)
+        let builder = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .marker(true)
             .sequence_number(4096)
             .timestamp(180_000)
@@ -754,7 +800,7 @@ mod tests {
         assert_eq!(ver.span.end, BitPos::new(0, 2));
         assert_eq!(ver.span.bit_order, BitOrder::Msb0);
         assert_eq!(ver.value, SyntaxValue::UInt(2));
-        assert_eq!(ver.role(), wire_codec::FieldRole::Stored);
+        assert_eq!(ver.role(), wire_codec::FieldRole::Transient);
         assert_eq!(
             ver.doc(),
             Some("RTP protocol version (RFC 3550 §5.1, expected 2).")

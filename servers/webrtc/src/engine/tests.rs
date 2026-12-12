@@ -16,9 +16,10 @@ use stun_formats::{
         rfc8445::{IceControlling, Priority, UseCandidate},
         rfc8489::Username,
     },
-    builder::MessageBuilder,
+    builder::Signing,
     header::{MessageClass, TransactionId},
     message::Message as StunMessage,
+    methods::StunMethod,
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
@@ -35,10 +36,7 @@ use crate::{
 };
 
 fn make_stun_binding_request(local_ufrag: &str, remote_ufrag: &str, local_pwd: &str) -> Vec<u8> {
-    MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!("{local_ufrag}:{remote_ufrag}")))
         .unwrap()
         .attr(&Priority(0x6e00_1eff))
@@ -47,9 +45,7 @@ fn make_stun_binding_request(local_ufrag: &str, remote_ufrag: &str, local_pwd: &
         .unwrap()
         .attr(&UseCandidate)
         .unwrap()
-        .with_short_term_integrity(local_pwd)
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(local_pwd))
         .unwrap()
         .encode()
         .unwrap()
@@ -176,8 +172,7 @@ a=rtpmap:96 VP8/90000\r\n"
 
     // Send SRTP-encrypted VP8 keyframe from simulated WHIP client
     let vp8_rtp = RtpTrivialPacket::new(
-        RtpHeaderBuilder::new()
-            .payload_type(96)
+        RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .marker(true)
             .sequence_number(10)
             .timestamp(90_000)

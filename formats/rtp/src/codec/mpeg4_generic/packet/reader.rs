@@ -36,10 +36,7 @@ impl WireInspectWith<(&RtpMpeg4Fmtp, &RtpHeader)> for RtpMpeg4GenericPacket {
         };
 
         let in_fragment_mode = !rtp_header.marker;
-        let au_headers_slice = au_header
-            .as_ref()
-            .map(|item| item.au_headers.as_slice())
-            .unwrap_or(&[]);
+        let au_headers_slice = au_header.as_ref().map(|item| item.headers()).unwrap_or(&[]);
 
         let au_section = cursor.scope(f.au_section, |c| {
             AccessUnitSection::decode_wire_with(

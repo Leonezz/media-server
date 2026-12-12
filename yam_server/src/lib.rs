@@ -1,10 +1,7 @@
-use std::{error::Error, io, net::IpAddr, sync::Arc, time::Duration};
+use std::{error::Error, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use http_server::{
-    config::{
-        HttpServerConfig, MonitoringEndpointsInfo, MoqEndpointInfo, ProtocolEndpointInfo,
-        ServerProtocolsInfo,
-    },
+    config::{MonitoringEndpointsInfo, MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
 use observability::ObservabilityHub;
@@ -33,10 +30,15 @@ pub async fn app_run_with_observability(
     config: AppConfig,
     obs_hub: ObservabilityHub,
 ) -> AppResult<()> {
-    Application::start(config, obs_hub)
-        .await?
-        .run_until(shutdown_signal())
-        .await
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    // Dropping the startup future releases any resources acquired so far.
+    let app = tokio::select! {
+        biased;
+        signal = &mut shutdown => return signal.map_err(AppError::Signal),
+        prepared = Application::start(config, obs_hub) => prepared?,
+    };
+    app.run_until(shutdown).await
 }
 
 async fn shutdown_signal() -> io::Result<()> {
@@ -65,14 +67,19 @@ struct Application {
 
 async fn bind_tcp(
     name: &'static str,
-    enabled: bool,
-    address: IpAddr,
-    port: u16,
+    endpoint: &config::Service<SocketAddr>,
 ) -> AppResult<(Option<TcpListener>, ProtocolEndpointInfo)> {
+    let enabled = endpoint.enable;
     if !enabled {
-        return Ok((None, ProtocolEndpointInfo { enabled, port }));
+        return Ok((
+            None,
+            ProtocolEndpointInfo {
+                enabled,
+                port: endpoint.config.port(),
+            },
+        ));
     }
-    let listener = TcpListener::bind((address, port))
+    let listener = TcpListener::bind(endpoint.config)
         .await
         .map_err(AppError::service(name))?;
     let port = listener
@@ -102,75 +109,39 @@ impl Application {
 
         // Every explicitly enabled endpoint is required. Keep the bound handles local until
         // preparation succeeds, so any early return rolls the whole startup back.
-        let (rtmp_listener, rtmp) = bind_tcp(
-            "RTMP",
-            config.rtmp_server.enable,
-            config.rtmp_server.address,
-            config.rtmp_server.port,
-        )
-        .await?;
-        let (rtsp_listener, rtsp) = bind_tcp(
-            "RTSP",
-            config.rtsp_server.enable,
-            config.rtsp_server.address,
-            config.rtsp_server.port,
-        )
-        .await?;
-        let (http_listener, http) = bind_tcp(
-            "HTTP",
-            config.http_server.enable,
-            config.http_server.address,
-            config.http_server.port,
-        )
-        .await?;
+        let (rtmp_listener, rtmp) = bind_tcp("RTMP", &config.rtmp_server).await?;
+        let (rtsp_listener, rtsp) = bind_tcp("RTSP", &config.rtsp_server).await?;
+        let (http_listener, http) = bind_tcp("HTTP", &config.http_server).await?;
 
-        let moq = if config.moq_server.enable {
-            let moq = &config.moq_server;
-            let cfg = moq_server::config::MoqServerConfig {
-                enable: true,
-                address: moq.address,
-                port: moq.port,
-                webtransport_path: moq.webtransport_path.clone(),
-                cert_path: moq.cert_path.clone(),
-                key_path: moq.key_path.clone(),
-                max_concurrent_sessions: moq.max_concurrent_sessions,
-                max_pending_video_groups: moq.max_pending_video_groups,
-                setup_timeout_ms: moq.setup_timeout_ms,
-                idle_timeout_ms: moq.idle_timeout_ms,
-            };
-            let mut server = moq_server::server::MoqServer::new(cfg, tx.clone())
-                .map_err(AppError::service("MoQ"))?
-                .with_observability(obs_hub.clone())
-                .with_auth(auth.clone());
-            server.bind().map_err(AppError::service("MoQ"))?;
-            Some(server)
+        let moq = if let Some(cfg) = config.moq() {
+            let startup = CancellationToken::new();
+            Some(
+                moq_server::server::MoqServer::new(cfg.clone(), tx.clone())
+                    .with_observability(obs_hub.clone())
+                    .with_auth(auth.clone())
+                    .prepare(&startup)
+                    .await
+                    .map_err(AppError::service("MoQ"))?,
+            )
         } else {
             None
         };
 
-        let ice_servers = config.webrtc_server.parsed_ice_servers();
+        let ice_servers = config
+            .webrtc()
+            .map(|cfg| cfg.ice_servers.as_slice().to_vec())
+            .unwrap_or_default();
         let webrtc = if config.webrtc_server.enable {
-            let rtc = &config.webrtc_server;
-            let cfg = webrtc_server::config::WebRtcServerConfig {
-                enable: true,
-                address: rtc.address.to_string(),
-                port: rtc.port,
-                candidate_ips: rtc.parsed_candidate_ips(),
-                announced_ips: rtc.parsed_announced_ips(),
-                ice_mode: rtc.parsed_ice_mode(),
-                // HTTP is already bound. The ICE driver can fall back to an ephemeral TCP
-                // port on an actual collision, including when either side requested port 0.
-                enable_tcp: rtc.enable_tcp,
-                ice_servers: ice_servers.clone(),
-                ice_timeout_ms: rtc.ice_timeout_ms,
-            };
             Some(
-                webrtc_server::server::WebRtcServer::new(cfg, tx.clone(), service_bus.clone())
-                    .map_err(AppError::service("WebRTC"))?
-                    .with_observability(obs_hub.clone())
-                    .prepare()
-                    .await
-                    .map_err(AppError::service("WebRTC"))?,
+                webrtc_server::server::WebRtcServer::new(
+                    config.webrtc_server.config.clone(),
+                    tx.clone(),
+                    service_bus.clone(),
+                )
+                .with_observability(obs_hub.clone())
+                .prepare()
+                .await
+                .map_err(AppError::service("WebRTC"))?,
             )
         } else {
             None
@@ -186,22 +157,22 @@ impl Application {
                 enabled: webrtc.is_some(),
                 port: webrtc
                     .as_ref()
-                    .map_or(config.webrtc_server.port, |s| s.bound_port()),
+                    .map_or(config.webrtc_server.config.port, |s| s.bound_port()),
             },
             moq: MoqEndpointInfo {
                 enabled: moq.is_some(),
                 port: moq
                     .as_ref()
-                    .map_or(config.moq_server.port, |s| s.bound_port()),
-                webtransport_path: config.moq_server.webtransport_path,
+                    .map_or(config.moq_server.config.port, |s| s.bound_port()),
+                webtransport_path: config.moq_server.config.webtransport_path,
                 cert_sha256_hashes: hashes
                     .as_ref()
                     .map_or_else(Vec::new, |h| h.current_sha256_hashes()),
             },
             monitoring: Some(MonitoringEndpointsInfo {
-                service_name: config.observability.service_name,
-                otlp_enable: config.observability.otlp_enable,
-                otlp_endpoint: config.observability.otlp_endpoint,
+                service_name: config.observability.otlp.service_name,
+                otlp_enable: config.observability.otlp.enabled,
+                otlp_endpoint: config.observability.otlp.endpoint.public_url().to_owned(),
                 prometheus_url: config.observability.prometheus_url,
                 grafana_url: config.observability.grafana_url,
                 grafana_embed_url: config.observability.grafana_embed_url,
@@ -209,6 +180,12 @@ impl Application {
             }),
         };
         let (discovery, endpoints) = watch::channel(info);
+        let http_server = http_listener
+            .map(|listener| {
+                HttpServer::try_new(listener, tx.clone(), service_bus)
+                    .map_err(AppError::service("HTTP"))
+            })
+            .transpose()?;
         let mut app = Self {
             protocols: JoinSet::new(),
             center: JoinSet::new(),
@@ -223,37 +200,25 @@ impl Application {
         });
 
         if let Some(listener) = rtmp_listener {
-            let server = rtmp_server::server::RtmpServer::new(
-                rtmp_server::config::RtmpServerConfig {
-                    address: config.rtmp_server.address,
-                    port: rtmp.port,
-                    chunk_size: config.rtmp_server.chunk_size,
-                    write_timeout_ms: config.rtmp_server.write_timeout_ms,
-                    read_timeout_ms: config.rtmp_server.read_timeout_ms,
-                },
-                tx.clone(),
-            )
-            .with_observability(obs_hub.clone())
-            .with_auth(auth.clone());
-            let stop = app.stop_protocols.clone();
-            spawn_service(&mut app.protocols, "RTMP", async move {
-                server.serve_until(listener, stop).await
-            });
+            let server =
+                rtmp_server::server::RtmpServer::new(listener, config.rtmp_session, tx.clone())
+                    .with_observability(obs_hub.clone())
+                    .with_auth(auth.clone());
+            spawn_service(
+                &mut app.protocols,
+                "RTMP",
+                server.run_until(app.stop_protocols.clone()),
+            );
         }
         if let Some(listener) = rtsp_listener {
-            let server = RtspServer::new(
-                tx.clone(),
-                rtsp_server::config::RtspServerConfig {
-                    address: config.rtsp_server.address,
-                    port: rtsp.port,
-                },
-            )
-            .with_observability(obs_hub.clone())
-            .with_auth(auth.clone());
-            let stop = app.stop_protocols.clone();
-            spawn_service(&mut app.protocols, "RTSP", async move {
-                server.serve_until(listener, stop).await
-            });
+            let server = RtspServer::new(listener, tx)
+                .with_observability(obs_hub.clone())
+                .with_auth(auth.clone());
+            spawn_service(
+                &mut app.protocols,
+                "RTSP",
+                server.run_until(app.stop_protocols.clone()),
+            );
         }
         if let Some(server) = moq {
             spawn_service(
@@ -269,28 +234,21 @@ impl Application {
                 server.run_until(app.stop_protocols.clone()),
             );
         }
-        if let Some(listener) = http_listener {
-            let mut server = HttpServer::new(
-                HttpServerConfig {
-                    address: config.http_server.address,
-                    port: http.port,
-                    workers: config.http_server.workers,
-                },
-                tx,
-                service_bus,
-            )
-            .with_protocols_watch(endpoints)
-            .with_observability(obs_hub)
-            .with_auth(auth)
-            .with_ice_servers(ice_servers);
+        if let Some(server) = http_server {
+            let mut server = server
+                .with_protocols_watch(endpoints)
+                .with_observability(obs_hub)
+                .with_auth(auth)
+                .with_ice_servers(ice_servers);
             if let Some(handle) = hashes {
                 server = server
                     .with_moq_cert_hashes_getter(Arc::new(move || handle.current_sha256_hashes()));
             }
-            let stop = app.stop_protocols.clone();
-            spawn_service(&mut app.protocols, "HTTP", async move {
-                server.serve_until(listener, stop).await
-            });
+            spawn_service(
+                &mut app.protocols,
+                "HTTP",
+                server.run_until(app.stop_protocols.clone()),
+            );
         }
         let endpoints = {
             let info = app.discovery.borrow();
@@ -374,14 +332,14 @@ mod tests {
     const LOCAL: &str = "127.0.0.1";
 
     fn local_config() -> AppConfig {
-        serde_json::from_value(serde_json::json!({
-            "rtmp_server": { "enable": true, "address": LOCAL, "port": 0, "chunk_size": 4096,
-                "write_timeout_ms": 30000, "read_timeout_ms": 30000 },
-            "rtsp_server": { "enable": true, "address": LOCAL, "port": 0 },
-            "http_server": { "enable": true, "address": LOCAL, "port": 0, "workers": 1 },
-            "webrtc_server": { "enable": true, "address": LOCAL, "port": 0, "candidate_ips": LOCAL },
-            "moq_server": { "enable": true, "address": LOCAL, "port": 0 }
-        })).unwrap()
+        AppConfig::load_with_env(Default::default(), |key| match key {
+            "YAM_MOQ_ENABLE" | "YAM_WEBRTC_ENABLE" => Some("true".to_owned()),
+            "YAM_WEBRTC_CANDIDATE_IPS" => Some(LOCAL.to_owned()),
+            _ if key.ends_with("_ADDRESS") => Some(LOCAL.to_owned()),
+            _ if key.ends_with("_PORT") => Some("0".to_owned()),
+            _ => None,
+        })
+        .unwrap()
     }
 
     async fn request(port: u16, request_line: &str) -> String {
@@ -457,10 +415,13 @@ mod tests {
     async fn failed_bind_rolls_back_previously_prepared_listeners() {
         let reserved = TcpListener::bind((LOCAL, 0)).await.unwrap();
         let mut config = local_config();
-        config.http_server.port = reserved.local_addr().unwrap().port();
+        config
+            .http_server
+            .config
+            .set_port(reserved.local_addr().unwrap().port());
         let first = TcpListener::bind((LOCAL, 0)).await.unwrap();
         let rtmp_port = first.local_addr().unwrap().port();
-        config.rtmp_server.port = rtmp_port;
+        config.rtmp_server.config.set_port(rtmp_port);
         drop(first);
         let result = Application::start(config, ObservabilityHub::noop()).await;
         assert!(matches!(
@@ -468,6 +429,27 @@ mod tests {
             Err(AppError::Service { name: "HTTP", .. })
         ));
         TcpListener::bind((LOCAL, rtmp_port)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_webrtc_preparation_releases_moq_and_tcp_endpoints() {
+        let occupied = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let moq = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let http = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let moq_addr = moq.local_addr().unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let mut config = local_config();
+        config.webrtc_server.config.port = occupied.local_addr().unwrap().port();
+        config.moq_server.config.port = moq_addr.port();
+        config.http_server.config = http_addr;
+        drop((moq, http));
+
+        assert!(matches!(
+            Application::start(config, ObservabilityHub::noop()).await,
+            Err(AppError::Service { name: "WebRTC", .. })
+        ));
+        UdpSocket::bind(moq_addr).await.unwrap();
+        TcpListener::bind(http_addr).await.unwrap();
     }
 
     #[tokio::test]
@@ -501,15 +483,14 @@ mod tests {
         let build = || {
             webrtc_server::server::WebRtcServer::new(
                 webrtc_server::config::WebRtcServerConfig {
-                    address: LOCAL.into(),
-                    candidate_ips: vec![LOCAL.parse().unwrap()],
+                    address: "127.0.0.1".parse().unwrap(),
+                    candidate_ips: "127.0.0.1".parse().unwrap(),
                     port: 0,
                     ..Default::default()
                 },
                 tx.clone(),
                 bus.clone(),
             )
-            .unwrap()
         };
         assert!(build().prepare().await.is_err());
         assert!(!bus.has_service::<WhipPublishRequest>().await);

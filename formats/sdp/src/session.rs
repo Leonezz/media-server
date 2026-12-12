@@ -1,6 +1,7 @@
 //! @see: RFC 8866 SDP: Session Description Protocol
 use std::{
     fmt::{self, Write as _},
+    net::IpAddr,
     str::FromStr,
 };
 
@@ -181,6 +182,24 @@ pub struct SDPConnectionInformation {
     pub connection_address: SDPAddress,
 }
 
+impl SDPConnectionInformation {
+    pub fn unicast(ip: IpAddr) -> Self {
+        Self {
+            net_type: SDPNetType::IN,
+            addr_type: if ip.is_ipv4() {
+                SDPAddrType::IP4
+            } else {
+                SDPAddrType::IP6
+            },
+            connection_address: SDPAddress {
+                address: ip.to_string(),
+                ttl: None,
+                range: None,
+            },
+        }
+    }
+}
+
 impl fmt::Display for SDPConnectionInformation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -276,6 +295,16 @@ pub struct SDPTimeInformation {
     pub start_time: u64,
     pub stop_time: u64,
     pub repeat_times: Vec<SDPRepeatTime>,
+}
+
+impl SDPTimeInformation {
+    pub fn permanent() -> Self {
+        Self {
+            start_time: 0,
+            stop_time: 0,
+            repeat_times: Vec::new(),
+        }
+    }
 }
 
 impl fmt::Display for SDPTimeInformation {

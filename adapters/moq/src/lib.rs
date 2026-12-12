@@ -54,7 +54,7 @@ mod tests {
         let pps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_PPS_NALU)).unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
         let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-        VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)))
+        VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap())
     }
 
     #[test]

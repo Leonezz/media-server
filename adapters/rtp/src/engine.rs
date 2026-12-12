@@ -479,7 +479,7 @@ impl RtpEgressTrackEngine {
         mtu: usize,
     ) -> RtpAdapterResult<Self> {
         let mtu = mtu.max(256);
-        let payload_type = rtpmap.payload_type;
+        let payload_type = rtp_formats::header::PayloadType::try_from(rtpmap.payload_type)?;
         let clock_rate = if rtpmap.clock_rate > 0 {
             rtpmap.clock_rate
         } else {
@@ -500,7 +500,7 @@ impl RtpEgressTrackEngine {
                 };
                 let mut p = RtpH264PacketPacketizer::new(mtu, mode, ssrc);
                 let mut hdr = p.rtp_header().clone();
-                hdr.payload_type = payload_type;
+                hdr.set_payload_type(payload_type);
                 p.set_rtp_header(hdr);
                 Box::new(p)
             }
@@ -552,7 +552,7 @@ impl RtpEgressTrackEngine {
         Ok(Self {
             packetizer,
             ssrc,
-            payload_type,
+            payload_type: payload_type.into(),
             clock_rate,
         })
     }
@@ -643,7 +643,7 @@ mod tests {
 
         let pkts = egress.packetize_frame(keyframe).unwrap();
         assert_eq!(pkts.len(), 3);
-        assert!(pkts.iter().all(|p| p.header.payload_type == 98));
+        assert!(pkts.iter().all(|p| p.header.payload_type() == 98));
 
         // Deliver packet 0, then packet 2 out-of-order (creating a gap at packet 1), then packet 1!
         let out0 = ingest.push_rtp(t0, pkts[0].clone()).unwrap();

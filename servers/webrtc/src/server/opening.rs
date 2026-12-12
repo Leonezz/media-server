@@ -124,6 +124,8 @@ impl<'a> PendingOpens<'a> {
 
 pub(super) struct SessionFactory<'a> {
     pub server: &'a WebRtcServer,
+    pub cert: &'a super::ServerCertificate,
+    pub resolved_ice_servers: &'a [super::ResolvedIceServer],
     pub candidate_ips: &'a [IpAddr],
     pub udp_sockets: &'a BoundUdpSockets,
     pub tcp_port: Option<u16>,
@@ -149,7 +151,7 @@ impl SessionFactory<'_> {
                 session_tag,
                 establish_timeout: consent_timeout.min(Duration::from_secs(15)),
                 consent_timeout,
-                ice_servers: self.server.resolved_ice_servers.clone(),
+                ice_servers: self.resolved_ice_servers.to_vec(),
             },
         );
         ice.add_local_host_candidates(self.candidate_ips, self.udp_sockets.port, self.tcp_port);
@@ -185,7 +187,7 @@ impl SessionFactory<'_> {
         let session = WebRtcSession::new(
             session_id.clone(),
             ice,
-            self.server.cert.dtls_cert.clone(),
+            self.cert.dtls_cert.clone(),
             negotiated,
             self.udp_sockets.clone(),
             self.notify_tx.clone(),
@@ -220,7 +222,7 @@ impl SessionFactory<'_> {
             offer_sdp: &req.offer_sdp,
             local_ufrag: ice.local_ufrag(),
             local_pwd: ice.local_pwd(),
-            cert_fingerprint: &self.server.cert.sha256_fingerprint,
+            cert_fingerprint: &self.cert.sha256_fingerprint,
             candidate_ips: self.candidate_ips,
             udp_port: self.udp_sockets.port,
             tcp_port: self.tcp_port,
@@ -360,7 +362,7 @@ impl SessionFactory<'_> {
                 offer_sdp,
                 local_ufrag: ice.local_ufrag(),
                 local_pwd: ice.local_pwd(),
-                cert_fingerprint: &self.server.cert.sha256_fingerprint,
+                cert_fingerprint: &self.cert.sha256_fingerprint,
                 candidate_ips: self.candidate_ips,
                 udp_port: self.udp_sockets.port,
                 tcp_port: self.tcp_port,
@@ -372,7 +374,7 @@ impl SessionFactory<'_> {
             None => generate_whep_offer(WhepOfferParams {
                 local_ufrag: ice.local_ufrag(),
                 local_pwd: ice.local_pwd(),
-                cert_fingerprint: &self.server.cert.sha256_fingerprint,
+                cert_fingerprint: &self.cert.sha256_fingerprint,
                 candidate_ips: self.candidate_ips,
                 udp_port: self.udp_sockets.port,
                 tcp_port: self.tcp_port,

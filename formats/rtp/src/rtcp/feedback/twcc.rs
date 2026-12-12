@@ -59,6 +59,16 @@ pub struct RtcpTwccPacket {
 }
 
 impl RtcpTwccPacket {
+    pub(super) fn checked_status_count(&self) -> Result<u16, RtpError> {
+        if !(-8_388_608..=8_388_607).contains(&self.reference_time) {
+            return Err(RtpError::InvalidRtcpFeedback(
+                "TWCC reference time exceeds 24 bits".into(),
+            ));
+        }
+        u16::try_from(self.statuses.len())
+            .map_err(|_| RtpError::InvalidRtcpFeedback("TWCC exceeds 65535 packet statuses".into()))
+    }
+
     pub fn new(
         sender_ssrc: u32,
         media_ssrc: u32,
@@ -229,11 +239,12 @@ impl WireEncode for RtcpTwccPacket {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let count = self.checked_status_count()?;
         let chunks = Self::encode_chunks(&self.statuses);
         let raw = Self::packet_len(&self.statuses, chunks.len());
         write_prefix(writer, TWCC.header(raw), self.sender_ssrc, self.media_ssrc)?;
         writer.write_u16_be(self.base_sequence_number);
-        writer.write_u16_be(self.statuses.len() as u16);
+        writer.write_u16_be(count);
         writer.write_i24_be(self.reference_time)?;
         writer.write_u8(self.feedback_packet_count);
 

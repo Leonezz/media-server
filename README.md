@@ -371,7 +371,9 @@ cargo run --release --bin turn_server
 
 ## 6. 配置文件参考
 
-`yam_server` 支持 `.ini` 或 `.toml` 格式配置文件（参见 [config.example.ini](config/config.example.ini)），且所有关键端口与开关均可通过命令行参数或 `YAM_*` / `OTEL_*` 环境变量覆盖：
+未指定文件时，`yam_server` 默认开启 RTMP、RTSP 和 HTTP，关闭 WebRTC 与 MoQ。通过 `--config` 或 `YAM_CONFIG` 指定的 `.ini` 或 `.toml` 文件必须可读。未知配置项和非法值会阻止启动。
+
+显式命令行参数优先于环境变量，环境变量优先于文件，缺省字段采用内置默认值。协议环境变量使用 `YAM_<协议>_<字段>`，例如 `YAM_RTMP_PORT=0` 让系统分配端口。MoQ 的会话数和待发送视频组数必须大于零。下方[示例配置](config/config.example.ini)启用了所有协议。
 
 ```ini
 [logger]
@@ -390,7 +392,6 @@ read_timeout_ms = 10000
 enable = true
 address = 0.0.0.0
 port = 8000
-workers = 16
 
 [rtsp_server]
 enable = true

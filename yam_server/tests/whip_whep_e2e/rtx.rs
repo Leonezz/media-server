@@ -133,14 +133,11 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
 
     // 2. Send a pure-padding BWE probe packet on `pub_rtx_ssrc` (PT=103, P=1, mid="0", twcc=1)
     {
-        let mut probe_hdr = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(103)
+        let mut probe_hdr = RtpHeaderBuilder::new(103u8.try_into().unwrap())
             .sequence_number(100)
             .timestamp(90_000)
             .ssrc(pub_rtx_ssrc)
             .build();
-        probe_hdr.padding = true;
         probe_hdr.set_extension(
             RtpHeaderExtension::from_entries(&[
                 RtpHeaderExtensionEntry {
@@ -154,11 +151,10 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             ])
             .unwrap(),
         );
-        let mut raw_probe = probe_hdr.encode_to_vec().unwrap();
-        // 16 bytes of RTP padding ending in `16` (`0x10`) -> 0 media payload bytes!
-        let mut pad = [0u8; 16];
-        pad[15] = 16;
-        raw_probe.extend_from_slice(&pad);
+        let raw_probe = RtpTrivialPacket::new(probe_hdr, Bytes::new())
+            .with_padding(16)
+            .encode_to_vec()
+            .unwrap();
         let protected = whip_srtp.outbound.protect_rtp(&raw_probe).unwrap();
         whip_sock.send(&protected).await.unwrap();
     }
@@ -176,7 +172,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     let mut packetizer =
         RtpH264PacketPacketizer::new(1100, PacketizationMode::NonInterleaved, pub_video_ssrc);
     let mut base_hdr = packetizer.rtp_header().clone();
-    base_hdr.payload_type = 102;
+    base_hdr.set_payload_type(102u8.try_into().unwrap());
     base_hdr.sequence_number = 10;
     packetizer.set_rtp_header(base_hdr);
     packetizer.set_frame_timestamp(0);
@@ -255,7 +251,8 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     );
 
     // Retransmit `dropped_pkt` wrapped as RFC 4588 RTX (`PT=103`, `SSRC=pub_rtx_ssrc`, `rtx_seq=101`)!
-    let mut rtx_repair = wrap_rtx_packet(&dropped_pkt, 103, pub_rtx_ssrc, 101);
+    let mut rtx_repair =
+        wrap_rtx_packet(&dropped_pkt, 103u8.try_into().unwrap(), pub_rtx_ssrc, 101);
     rtx_repair.header.set_extension(
         RtpHeaderExtension::from_entries(&[
             RtpHeaderExtensionEntry {
@@ -322,7 +319,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
         let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
         assert_eq!(pkt.header.ssrc, srv_video_ssrc);
-        assert_eq!(pkt.header.payload_type, 102);
+        assert_eq!(pkt.header.payload_type(), 102);
         whep_primary_pkts.push(pkt);
         if whep_primary_pkts.len() >= 3 {
             break;
@@ -350,7 +347,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
                 NackEntry::from_sequence_numbers(&[target_seq]),
             ),
         )))
-        .build()
+        .build_reduced()
         .unwrap();
     let raw_whep_nack = whep_nack.encode_to_bytes().unwrap();
     whep_sock
@@ -373,7 +370,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
         let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
-        if pkt.header.payload_type == 103 {
+        if pkt.header.payload_type() == 103 {
             received_rtx = Some(pkt);
             break;
         }

@@ -4,14 +4,10 @@
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use rtp_adapter::sdp::RtpMediaParameters;
 use rtp_formats::payload_types::RtpCodec;
-use rtsp_formats::sdp_extension::control::RtspSDPControl;
+use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
     attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
-    builder::SdpBuilder,
-    session::{
-        SDPAddrType, SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType,
-        SDPNetType, Sdp,
-    },
+    session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use url::Url;
 
@@ -136,25 +132,7 @@ pub fn build_announce_presentation(
         session_name
     };
 
-    let mut sdp_builder = SdpBuilder::new()
-        .version(0)
-        .origin_user_name("-".to_owned())
-        .origin_session_id(0)
-        .origin_session_version(0)
-        .origin_net_type(SDPNetType::IN)
-        .origin_addr_type(SDPAddrType::IP4)
-        .origin_unicast_address("0.0.0.0".to_owned())
-        .session_name(session_name)
-        .connection_info(
-            SDPNetType::IN,
-            SDPAddrType::IP4,
-            "0.0.0.0".to_owned(),
-            None,
-            None,
-        )
-        .attribute_extension(RtspSDPControl::Asterisk)
-        .time_info(0, 0, Vec::new());
-
+    let mut sdp_builder = presentation_sdp(session_name);
     let tracks = [
         tracks_spec
             .audio
@@ -168,12 +146,13 @@ pub fn build_announce_presentation(
     for (idx, params) in tracks.into_iter().flatten().enumerate() {
         let media = params?
             .into_rtp_avp_media()
-            .attribute_extension(RtspSDPControl::Relative(format!("streamid={idx}")))
-            .build();
+            .attribute_extension(RtspSDPControl::Relative(format!("streamid={idx}")));
         sdp_builder = sdp_builder.media_description(media);
     }
 
-    let sdp = sdp_builder.build();
+    let sdp = sdp_builder
+        .build()
+        .map_err(|_| RtspClientError::InvalidSdp)?;
     let sdp_text = sdp.to_string();
     parse_describe_presentation(&sdp_text, base_url)
 }
@@ -323,15 +302,15 @@ mod tests {
             server
                 .set_presentation(sdp, url.clone(), RtspDirection::Play)
                 .unwrap();
-            let setup = RtspRequest::builder()
-                .method(RtspMethod::Setup)
-                .uri(b.setup_url.clone())
+            let setup = RtspRequest::builder(RtspMethod::Setup, b.setup_url.clone())
                 .version(RtspVersion::V1)
                 .header(RtspHeader::CSeq, "2")
+                .unwrap()
                 .header(
                     RtspHeader::Transport,
                     "RTP/AVP;unicast;client_port=50000-50001",
                 )
+                .unwrap()
                 .build()
                 .unwrap();
             let plan = server.prepare_setup(&setup).unwrap();
@@ -366,7 +345,7 @@ mod tests {
                     RtpTrivialPacket::decode_from_bytes(server.pop_outbound_udp().unwrap().payload)
                         .unwrap();
                 let ts = packet.header.timestamp;
-                assert_eq!(packet.header.payload_type, a.rtpmap.payload_type);
+                assert_eq!(packet.header.payload_type(), a.rtpmap.payload_type);
                 let output = ingest.push_rtp(now, packet).unwrap();
                 let Some(MediaFrame::Audio {
                     frame_info,

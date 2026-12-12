@@ -16,6 +16,7 @@ pub mod event_layer;
 pub mod hub;
 pub mod introspect;
 mod macros;
+#[cfg(feature = "otlp-config")]
 pub mod otlp;
 pub mod window;
 
@@ -36,7 +37,8 @@ pub use event_layer::{
 pub use hub::snapshot_json_schema;
 pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport};
 pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeReport};
-pub use otlp::{OtlpConfig, OtlpTraceLayer, normalize_otlp_traces_endpoint};
+#[cfg(feature = "otlp-config")]
+pub use otlp::{OtlpConfig, OtlpEndpoint, OtlpTraceLayer};
 pub use window::{
     Counter, LatencyStats, LatencyWindow, RateStats, RateWindow, StallStats, StallTracker,
 };

@@ -13,7 +13,7 @@ use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
     errors::RtpError,
-    header::{RtpHeader, RtpHeaderBuilder},
+    header::{PayloadType, RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
         packetizer::{
@@ -58,10 +58,8 @@ pub struct RtpVp9Packetizer {
 }
 
 impl RtpVp9Packetizer {
-    pub fn new(mtu: usize, ssrc: u32, payload_type: u8) -> Self {
-        let header = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(payload_type)
+    pub fn new(mtu: usize, ssrc: u32, payload_type: PayloadType) -> Self {
+        let header = RtpHeaderBuilder::new(payload_type)
             .sequence_number(random_u16())
             .timestamp(random_u32())
             .ssrc(ssrc)
@@ -79,7 +77,11 @@ impl RtpVp9Packetizer {
     }
 
     pub fn with_mtu_and_ssrc(mtu: usize, ssrc: u32) -> Self {
-        Self::new(mtu, ssrc, VP9_VIDEO)
+        Self::new(
+            mtu,
+            ssrc,
+            VP9_VIDEO.try_into().expect("static RTP payload type"),
+        )
     }
 }
 
@@ -397,7 +399,7 @@ mod tests {
         let tail: Vec<u8> = (0..500u16).map(|i| (i & 0xFF) as u8).collect();
         let kf_bytes = Bytes::from(kf_hdr.encode_prefix_with_tail(&tail).unwrap());
 
-        let mut packetizer = RtpVp9Packetizer::new(200, 0x9988_7766, 100);
+        let mut packetizer = RtpVp9Packetizer::new(200, 0x9988_7766, 100u8.try_into().unwrap());
         packetizer.set_frame_timestamp(500);
         packetizer
             .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::Vp9(

@@ -47,7 +47,7 @@ fn build_h264_sps_pps_320x192() -> (NalUnit, NalUnit, AvcDecoderConfigurationRec
         NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let parsed_sps = Sps::try_from(&sps).unwrap();
     let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();
     (sps, pps, avcc)
 }
 

@@ -182,7 +182,7 @@ impl Answerer<'_> {
                 sections.push(local.media(&track, direction, &caps, bundle_mids.is_empty()));
                 bundle_mids.push(mid);
             } else {
-                sections.push(build_rejected_media(media, &mid));
+                sections.push(build_rejected_media(media, &mid)?);
             }
         }
         if video.is_none() && audio.is_none() {
@@ -201,7 +201,7 @@ impl Answerer<'_> {
             ),
         };
         Ok(Response {
-            sdp: local.session(bundle_mids, sections, &local_semantic),
+            sdp: local.session(bundle_mids, sections, &local_semantic)?,
             extensions,
             video,
             audio,

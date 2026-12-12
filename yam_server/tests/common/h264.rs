@@ -23,6 +23,6 @@ pub(super) fn make_test_video_config() -> (NalUnit, NalUnit, NalUnit, NalUnit, V
     let p_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-    let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)));
+    let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap());
     (sps_nalu, pps_nalu, idr_nalu, p_nalu, vcfg)
 }

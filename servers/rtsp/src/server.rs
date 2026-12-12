@@ -6,24 +6,21 @@ use server_utils::{
 use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    config::RtspServerConfig, errors::RtspServerResult, middleware, obs::RtspSessionObs,
-    session::RtspSession,
-};
+use crate::{errors::RtspServerResult, middleware, obs::RtspSessionObs, session::RtspSession};
 
 #[derive(Debug)]
 pub struct RtspServer {
     center: StreamCenterHandle,
-    config: RtspServerConfig,
+    listener: tokio::net::TcpListener,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
 }
 
 impl RtspServer {
-    pub fn new(center: StreamCenterHandle, config: RtspServerConfig) -> Self {
+    pub fn new(listener: tokio::net::TcpListener, center: StreamCenterHandle) -> Self {
         Self {
             center,
-            config,
+            listener,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
         }
@@ -39,25 +36,8 @@ impl RtspServer {
         self
     }
 
-    pub async fn run(&self) -> RtspServerResult<()> {
-        tracing::info!("rtsp server is starting with config: {:?}", self.config);
-        let listener =
-            tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
-        self.serve_with_listener(listener).await
-    }
-
-    pub async fn serve_with_listener(
-        &self,
-        listener: tokio::net::TcpListener,
-    ) -> RtspServerResult<()> {
-        self.serve_until(listener, CancellationToken::new()).await
-    }
-
-    pub async fn serve_until(
-        &self,
-        listener: tokio::net::TcpListener,
-        shutdown: CancellationToken,
-    ) -> RtspServerResult<()> {
+    pub async fn run_until(self, shutdown: CancellationToken) -> RtspServerResult<()> {
+        let listener = self.listener;
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
             let _ = tcp_stream.set_nodelay(true);
             tracing::info!("got new rtsp connection, peer addr: {}", addr);

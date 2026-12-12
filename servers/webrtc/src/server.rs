@@ -47,8 +47,6 @@ use tcp::{TcpMuxEvent, accept_tcp_opt, ice_tcp_connection};
 
 pub struct WebRtcServer {
     config: WebRtcServerConfig,
-    resolved_ice_servers: Vec<ResolvedIceServer>,
-    cert: ServerCertificate,
     center: StreamCenterHandle,
     service_bus: ServiceBus,
     obs_hub: ObservabilityHub,
@@ -61,6 +59,8 @@ pub struct PreparedWebRtcServer {
 }
 
 struct WebRtcBindings {
+    resolved_ice_servers: Vec<ResolvedIceServer>,
+    cert: ServerCertificate,
     udp_sockets: BoundUdpSockets,
     tcp_v4: Option<TcpListener>,
     tcp_v6: Option<TcpListener>,
@@ -88,17 +88,13 @@ impl WebRtcServer {
         config: WebRtcServerConfig,
         center: StreamCenterHandle,
         service_bus: ServiceBus,
-    ) -> WebRtcServerResult<Self> {
-        let cert = ServerCertificate::generate()?;
-        tracing::info!("WebRtcServer initialized");
-        Ok(Self {
+    ) -> Self {
+        Self {
             config,
-            resolved_ice_servers: Vec::new(),
-            cert,
             center,
             service_bus,
             obs_hub: ObservabilityHub::noop(),
-        })
+        }
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -106,23 +102,16 @@ impl WebRtcServer {
         self
     }
 
-    pub async fn run(self) -> WebRtcServerResult<()> {
-        self.prepare()
-            .await?
-            .run_until(CancellationToken::new())
-            .await
-    }
-
-    pub async fn prepare(mut self) -> WebRtcServerResult<PreparedWebRtcServer> {
-        // The signaling and UDP dispatch loop must never wait on a per-session DNS lookup.
-        self.resolved_ice_servers =
-            resolve_ice_servers(self.config.ice_mode, &self.config.ice_servers).await;
-        let udp_sockets = bind_dual_stack_udp(&self.config.address, self.config.port)?;
+    pub async fn prepare(self) -> WebRtcServerResult<PreparedWebRtcServer> {
+        let cert = ServerCertificate::generate()?;
+        let resolved_ice_servers =
+            resolve_ice_servers(self.config.ice_mode, self.config.ice_servers.as_slice()).await;
+        let udp_sockets = bind_dual_stack_udp(self.config.address, self.config.port)?;
         let udp_port = udp_sockets.port;
 
         let (tcp_v4, tcp_v6, tcp_port) = if self.config.enable_tcp {
-            match bind_dual_stack_tcp(&self.config.address, udp_port)
-                .or_else(|_| bind_dual_stack_tcp(&self.config.address, 0))
+            match bind_dual_stack_tcp(self.config.address, udp_port)
+                .or_else(|_| bind_dual_stack_tcp(self.config.address, 0))
             {
                 Ok((l4, l6, port)) => (l4, l6, port),
                 Err(err) => {
@@ -136,16 +125,22 @@ impl WebRtcServer {
 
         let active_candidate_ips: Vec<IpAddr> = self
             .config
-            .effective_candidate_ips()
-            .iter()
-            .copied()
+            .resolve_candidate_ips()
+            .into_iter()
             .filter(|ip| {
                 (ip.is_ipv4() && udp_sockets.v4.is_some())
                     || (ip.is_ipv6() && udp_sockets.v6.is_some())
             })
             .collect();
 
+        if active_candidate_ips.is_empty() {
+            return Err(crate::errors::WebRtcServerError::Ice(
+                "no candidate IP matches the bound sockets".into(),
+            ));
+        }
         let bindings = WebRtcBindings {
+            cert,
+            resolved_ice_servers,
             udp_sockets,
             tcp_v4,
             tcp_v6,
@@ -169,6 +164,8 @@ impl WebRtcServer {
         shutdown: CancellationToken,
     ) -> WebRtcServerResult<()> {
         let WebRtcBindings {
+            cert,
+            resolved_ice_servers,
             udp_sockets,
             tcp_v4,
             tcp_v6,
@@ -188,6 +185,8 @@ impl WebRtcServer {
 
         let factory = SessionFactory {
             server: &self,
+            cert: &cert,
+            resolved_ice_servers: &resolved_ice_servers,
             candidate_ips: &active_candidate_ips,
             udp_sockets: &udp_sockets,
             tcp_port,

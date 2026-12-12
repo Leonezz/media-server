@@ -7,10 +7,7 @@ use wire_codec::{
 
 use crate::{
     errors::{RtpError, RtpResult},
-    util::{
-        RtpPaddedPacketTrait,
-        padding::{rtp_get_padding_size, rtp_need_padding, rtp_write_padding},
-    },
+    util::padding::{rtp_get_padding_size, rtp_need_padding, rtp_write_padding},
 };
 
 use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
@@ -137,9 +134,6 @@ impl WireInspect for SDESItem {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let item_type: SDESItemType = cursor.try_map_u8(f.item_type, SDESItemType::try_from)?;
-        if item_type == SDESItemType::PRIV {
-            todo!()
-        }
         let item_body = cursor.scope(f.item_body, SDESBody::decode_wire)?;
         Ok(Self {
             item_type,
@@ -194,7 +188,7 @@ impl SDESChunk {
     }
 }
 
-impl RtpPaddedPacketTrait for SDESChunk {
+impl SDESChunk {
     fn raw_encoded_len(&self) -> usize {
         4 + self.items.iter().map(|v| v.encoded_len()).sum::<usize>()
     }
@@ -221,9 +215,6 @@ impl WireInspect for SDESChunk {
                 break;
             }
             let item_type: SDESItemType = raw_type.try_into()?;
-            if item_type == SDESItemType::PRIV {
-                todo!()
-            }
             let item_body = cursor.scope_indexed(f.item_body, idx as u32, SDESBody::decode_wire)?;
             bytes_read += item_body.encoded_len();
             items.push(SDESItem {
@@ -290,10 +281,8 @@ impl WireEncode for SDESChunk {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtcp_sdes_packet")]
 pub struct RtcpSourceDescriptionPacket {
-    #[wire(skip)]
-    pub header: RtcpCommonHeader,
     #[wire(rename = "chunk")]
-    pub chunks: Vec<SDESChunk>,
+    chunks: Vec<SDESChunk>,
 }
 
 impl RtcpPacketSizeTrait for RtcpSourceDescriptionPacket {
@@ -306,9 +295,9 @@ impl RtcpPacketSizeTrait for RtcpSourceDescriptionPacket {
         RtcpCommonHeader {
             version: 2,
             padding: rtp_need_padding(raw_size),
-            count: self.chunks.len() as u8,
+            count: u8::try_from(self.chunks.len()).expect("validated SDES chunk count"),
             payload_type: RtcpPayloadType::SourceDescription,
-            length: (self.encoded_len() / 4 - 1) as u16,
+            length: RtcpCommonHeader::checked_length(raw_size).expect("validated SDES length"),
         }
     }
 }
@@ -334,7 +323,9 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
             chunks.push(cursor.scope_indexed(f.chunks, i as u32, SDESChunk::decode_wire)?);
         }
 
-        Ok(Self { header, chunks })
+        let packet = Self { chunks };
+        RtcpCommonHeader::checked_length(packet.raw_encoded_len())?;
+        Ok(packet)
     }
 }
 
@@ -373,13 +364,17 @@ impl RtcpSourceDescriptionPacket {
         RtcpSourceDescriptionPacketBuilder::new()
     }
 
-    pub fn get_cname(&self) -> Option<String> {
+    pub fn chunks(&self) -> &[SDESChunk] {
+        &self.chunks
+    }
+
+    pub fn get_cname(&self) -> Option<&str> {
         self.chunks.iter().find_map(|v| {
             v.items.iter().find_map(|item| {
                 if !matches!(item.item_type, SDESItemType::CNAME) {
                     return None;
                 }
-                Some(item.item_body.value.clone())
+                Some(item.item_body.value.as_str())
             })
         })
     }
@@ -407,29 +402,29 @@ impl RtcpSourceDescriptionPacketBuilder {
         Default::default()
     }
 
-    pub fn build(mut self) -> RtpResult<RtcpSourceDescriptionPacket> {
-        if self.0.chunks.len() > 31 {
-            return Err(RtpError::SDESTooManyChunks);
-        }
-        self.0.header = self.0.get_header();
+    pub fn build(self) -> RtpResult<RtcpSourceDescriptionPacket> {
+        RtcpCommonHeader::checked_length(self.0.raw_encoded_len())?;
         Ok(self.0)
     }
 
-    pub fn item(mut self, ssrc: u32, item: SDESItem) -> Self {
+    pub fn item(mut self, ssrc: u32, item: SDESItem) -> RtpResult<Self> {
         if let Some(chunk) = self.0.chunks.iter_mut().find(|v| v.ssrc == ssrc) {
             chunk.items.push(item);
         } else {
+            if self.0.chunks.len() == 31 {
+                return Err(RtpError::SDESTooManyChunks);
+            }
             self.0.chunks.push(SDESChunk {
                 ssrc,
                 items: vec![item],
             });
         }
-        self
+        Ok(self)
     }
 
     fn item_from_parts(self, ssrc: u32, item_type: SDESItemType, value: String) -> RtpResult<Self> {
         let item_body = SDESBody::try_from(value);
-        item_body.map(|v| {
+        item_body.and_then(|v| {
             self.item(
                 ssrc,
                 SDESItem {

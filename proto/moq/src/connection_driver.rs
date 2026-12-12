@@ -3,7 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use moq_formats::{primitives::MoqtVersion, transport::params::AuthToken};
+use moq_formats::{
+    primitives::MoqtVersion,
+    transport::{error_codes::SessionErrorCode, params::AuthToken},
+};
 use quinn_proto::{
     Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError, StreamEvent,
     StreamId, Transmit, VarInt, WriteError,
@@ -471,9 +474,9 @@ impl QuicMoqConnectionDriver {
                     if self.moqt.is_none() {
                         let engine = match self.role {
                             MoqEndpointRole::Server => {
-                                MoqtSessionEngine::new(now, version, self.moqt_cfg.clone())
+                                MoqtSessionEngine::try_new(now, version, self.moqt_cfg.clone())
                             }
-                            MoqEndpointRole::Client => MoqtSessionEngine::new_client(
+                            MoqEndpointRole::Client => MoqtSessionEngine::try_new_client(
                                 now,
                                 kind,
                                 version,
@@ -484,7 +487,17 @@ impl QuicMoqConnectionDriver {
                                 self.moqt_cfg.clone(),
                             ),
                         };
-                        self.moqt = Some(engine);
+                        match engine {
+                            Ok(engine) => self.moqt = Some(engine),
+                            Err(_) => {
+                                self.close(
+                                    now,
+                                    SessionErrorCode::InternalError.to_code(),
+                                    "invalid MoQ setup timeout",
+                                );
+                                return;
+                            }
+                        }
                     }
                 }
                 UnderlayEvent::AppBiStreamData {

@@ -1,7 +1,7 @@
 //! Bind sockets and register all signaling handlers before starting a client.
 use std::net::Ipv4Addr;
 
-use http_server::{config::HttpServerConfig, server::HttpServer};
+use http_server::server::HttpServer;
 use observability::ObservabilityHub;
 use server_utils::service_bus::ServiceBus;
 use stream_center::stream_center::StreamCenter;
@@ -11,10 +11,9 @@ use webrtc_server::{config::WebRtcServerConfig, server::WebRtcServer};
 
 pub(super) fn config() -> WebRtcServerConfig {
     WebRtcServerConfig {
-        enable: true,
-        address: Ipv4Addr::LOCALHOST.to_string(),
+        address: "127.0.0.1".parse().unwrap(),
         port: 0,
-        candidate_ips: vec![Ipv4Addr::LOCALHOST.into()],
+        candidate_ips: "127.0.0.1".parse().unwrap(),
         enable_tcp: true,
         ice_timeout_ms: 10_000,
         ..Default::default()
@@ -36,7 +35,6 @@ pub(super) async fn start_with(
     tokio::spawn(async move { center.run().await.unwrap() });
     let bus = ServiceBus::new();
     let server = WebRtcServer::new(config, sc_tx.clone(), bus.clone())
-        .unwrap()
         .with_observability(hub.clone())
         .prepare()
         .await
@@ -45,17 +43,10 @@ pub(super) async fn start_with(
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let http = HttpServer::new(
-        HttpServerConfig {
-            address: Ipv4Addr::LOCALHOST.into(),
-            port,
-            workers: 2,
-        },
-        sc_tx,
-        bus,
-    )
-    .with_observability(hub);
+    let http = HttpServer::try_new(listener, sc_tx, bus)
+        .unwrap()
+        .with_observability(hub);
     let http = configure_http(http);
-    tokio::spawn(async move { http.serve_with_listener(listener).await.unwrap() });
+    tokio::spawn(async move { http.run_until(Default::default()).await.unwrap() });
     port
 }

@@ -302,9 +302,10 @@ pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u
         .unwrap_or(codec_h264::sps::chroma_format_idc::ChromaFormatIdc::Chroma420);
     let pps = codec_h264::pps::Pps::try_from((chroma, pps_nalu)).ok()?;
     let avc_record =
-        codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::from((
+        codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::try_from((
             &sps, &pps,
-        ));
+        ))
+        .ok()?;
 
     let sps_bytes = sps_nalu.encode_to_vec().ok()?;
     let pps_bytes = pps_nalu.encode_to_vec().ok()?;

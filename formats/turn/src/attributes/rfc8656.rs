@@ -528,7 +528,7 @@ impl StunAttributeExt for Icmp {
 
 #[cfg(test)]
 mod tests {
-    use stun_formats::{builder::MessageBuilder, message::Message as StunMessage};
+    use stun_formats::{builder::Signing, message::Message as StunMessage};
 
     use super::*;
     use crate::{channel_data::ChannelData, message::Message as TurnMessage, methods};
@@ -539,10 +539,7 @@ mod tests {
         let peer: SocketAddr = "198.51.100.7:54321".parse().unwrap();
         let relayed: SocketAddr = "203.0.113.10:49152".parse().unwrap();
 
-        let msg = MessageBuilder::new()
-            .method(methods::ALLOCATE)
-            .request()
-            .transaction_id(tid)
+        let msg = StunMessage::request(methods::ALLOCATE, tid)
             .attr(&RequestedTransport::new(Protocol::UDP))
             .unwrap()
             .attr(&Lifetime::new(600))
@@ -571,7 +568,7 @@ mod tests {
             .unwrap()
             .attr(&Icmp::new(3, 1, 0x0102_0304))
             .unwrap()
-            .build()
+            .finish(Signing::default())
             .unwrap();
 
         let wire = TurnMessage::Stun(msg).encode().unwrap();

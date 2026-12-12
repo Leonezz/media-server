@@ -103,21 +103,25 @@ impl TestMoqEnv {
 
         let mut moq_srv = MoqServer::new(
             MoqServerConfig {
-                enable: true,
                 address: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: 0,
                 ..Default::default()
             },
             center.clone(),
-        )
-        .unwrap();
+        );
         if let Some(auth_mw) = auth {
             moq_srv = moq_srv.with_auth(auth_mw);
         }
-        let port = moq_srv.bind().unwrap();
+        let moq_srv = moq_srv
+            .prepare(&tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        let port = moq_srv.bound_port();
         let cert_hashes = moq_srv.cert_hashes_handle().current_sha256_hashes();
         tokio::spawn(async move {
-            let _ = moq_srv.run().await;
+            let _ = moq_srv
+                .run_until(tokio_util::sync::CancellationToken::new())
+                .await;
         });
 
         Self {
@@ -166,7 +170,7 @@ fn build_h264_sps_pps_320x192() -> (NalUnit, NalUnit, AvcDecoderConfigurationRec
         NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let parsed_sps = Sps::try_from(&sps).unwrap();
     let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();
     (sps, pps, avcc)
 }
 

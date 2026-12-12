@@ -3,11 +3,10 @@
 use std::{
     fmt,
     mem::MaybeUninit,
-    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
-use iana_formats::{address_family::AddressFamilyStatic, protocol_numbers::ProtocolNumberStatic};
 use pnet::packet::{
     Packet,
     icmp::{IcmpTypes, destination_unreachable::IcmpCodes},
@@ -17,7 +16,6 @@ use pnet::packet::{
     ipv6::Ipv6Packet,
     udp::UdpPacket,
 };
-use socket2::{Domain, Type};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -26,14 +24,9 @@ use tokio_util::bytes::BytesMut;
 use turn_formats::channel_data::ChannelData;
 
 use crate::{
-    allocation_engine::{DEFAULT_ALLOCATION_LIFETIME, TurnAllocationEngine},
-    authenticate_info::AuthenticateInfo,
-    errors::{TurnSessionError, TurnSessionResult},
-    five_tuple::FiveTuple,
+    allocation_engine::TurnAllocationEngine, errors::TurnSessionResult, five_tuple::FiveTuple,
     obs::TurnAllocationObs,
 };
-
-pub const ALLOCATION_LIFETIME: Duration = DEFAULT_ALLOCATION_LIFETIME;
 
 #[derive(Debug)]
 pub enum AllocationCommond {
@@ -115,27 +108,24 @@ pub struct Allocation {
     engine: TurnAllocationEngine,
     relay_endpoint: UdpSocket,
     relay_icmp_endpoint: Option<socket2::Socket>,
-    authenticate_info: AuthenticateInfo,
     obs: TurnAllocationObs,
 }
 
 type IcmpErrorTuple = (SocketAddr, SocketAddr, u8, u8, Option<u32>);
 
 impl Allocation {
-    pub fn new(
+    pub(crate) fn new(
         five_tuple: FiveTuple,
+        relay_address: SocketAddr,
         relay_endpoint: UdpSocket,
         relay_icmp_endpoint: Option<socket2::Socket>,
         time_to_expiry: Instant,
-        authenticate_info: AuthenticateInfo,
     ) -> Self {
-        let relayed_address = relay_endpoint.local_addr().expect("relay local_addr");
         Self {
             fivetuple: five_tuple,
-            engine: TurnAllocationEngine::new(relayed_address, time_to_expiry),
+            engine: TurnAllocationEngine::new(relay_address, time_to_expiry),
             relay_endpoint,
             relay_icmp_endpoint,
-            authenticate_info,
             obs: TurnAllocationObs::noop(),
         }
     }
@@ -149,16 +139,8 @@ impl Allocation {
         &self.fivetuple
     }
 
-    pub fn username(&self) -> &str {
-        self.authenticate_info.username()
-    }
-
     pub fn current_expiry(&self) -> Instant {
         self.engine.expiry()
-    }
-
-    pub fn builder() -> AllocationBuilder {
-        AllocationBuilder::new()
     }
 
     pub fn relayed_transport_address(&self) -> SocketAddr {
@@ -425,216 +407,5 @@ impl Allocation {
             return Ok(None);
         };
         Ok(Some((udp.get_source(), udp.get_destination())))
-    }
-}
-
-pub struct AllocationBuilder {
-    protocol: iana_formats::protocol_numbers::Protocol,
-    local_addr: Option<SocketAddr>,
-    local_ipv4_address: Option<SocketAddrV4>,
-    local_ipv6_address: Option<SocketAddrV6>,
-    remote_addr: Option<SocketAddr>,
-    requested_address_family: iana_formats::address_family::AddressFamily,
-    lifetime: Duration,
-    username: Option<String>,
-    realm: Option<String>,
-    nonce: Option<String>,
-    key_hash: Option<String>,
-    require_even_port: bool,
-    reservation: Option<UdpSocket>,
-}
-
-impl Default for AllocationBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AllocationBuilder {
-    pub fn new() -> Self {
-        Self {
-            protocol: iana_formats::protocol_numbers::UDP::PROTOCOL,
-            local_addr: None,
-            local_ipv4_address: None,
-            local_ipv6_address: None,
-            remote_addr: None,
-            requested_address_family: iana_formats::address_family::IPv4::ADDRESS_FAMILY,
-            lifetime: ALLOCATION_LIFETIME,
-            username: None,
-            realm: None,
-            nonce: None,
-            key_hash: None,
-            require_even_port: false,
-            reservation: None,
-        }
-    }
-
-    pub fn protocol(
-        mut self,
-        protocol: iana_formats::protocol_numbers::Protocol,
-    ) -> TurnSessionResult<Self> {
-        if protocol != iana_formats::protocol_numbers::UDP::PROTOCOL {
-            return Err(TurnSessionError::UnsupportedProtocol(protocol));
-        }
-        self.protocol = protocol;
-        Ok(self)
-    }
-
-    pub fn local_addr(mut self, addr: SocketAddr) -> Self {
-        self.local_addr = Some(addr);
-        self
-    }
-
-    pub fn local_ipv4_addr(mut self, addr: SocketAddrV4) -> Self {
-        self.local_ipv4_address = Some(addr);
-        self
-    }
-
-    pub fn local_ipv6_addr(mut self, addr: SocketAddrV6) -> Self {
-        self.local_ipv6_address = Some(addr);
-        self
-    }
-
-    pub fn remote_addr(mut self, addr: SocketAddr) -> Self {
-        self.remote_addr = Some(addr);
-        self
-    }
-
-    pub fn username(mut self, username: Option<String>) -> Self {
-        self.username = username;
-        self
-    }
-
-    pub fn relay_address_family(
-        mut self,
-        family: Option<iana_formats::address_family::AddressFamily>,
-    ) -> TurnSessionResult<Self> {
-        if let Some(f) = family {
-            if f != iana_formats::address_family::IPv4::ADDRESS_FAMILY
-                && f != iana_formats::address_family::IPv6::ADDRESS_FAMILY
-            {
-                return Err(TurnSessionError::UnsupportedAddressFamily(f));
-            }
-            self.requested_address_family = f;
-        }
-        Ok(self)
-    }
-
-    pub fn require_even_port(mut self, require: bool) -> Self {
-        self.require_even_port = require;
-        self
-    }
-
-    pub fn with_reservation(mut self, reservation: Option<UdpSocket>) -> Self {
-        self.reservation = reservation;
-        self
-    }
-
-    fn make_endpoint(
-        address: SocketAddr,
-        require_even_port: bool,
-    ) -> TurnSessionResult<(UdpSocket, Option<socket2::Socket>)> {
-        let mut count = 0;
-        let mut socket;
-        loop {
-            socket = socket2::Socket::new(
-                Domain::for_address(address),
-                Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )?;
-            socket.set_reuse_address(true)?;
-            socket.set_reuse_port(true)?;
-            socket.set_nonblocking(true)?;
-            socket.bind(&address.into())?;
-            if !require_even_port {
-                break;
-            }
-            let port = socket.local_addr()?.as_socket().unwrap().port();
-            if port.is_multiple_of(2) {
-                break;
-            }
-            count += 1;
-            if count == 10 {
-                return Err(TurnSessionError::NoEvenPortAvaliable);
-            }
-        }
-        let std_socket: std::net::UdpSocket = socket.into();
-        let udp_socket = UdpSocket::from_std(std_socket)?;
-        let icmp_socket = Self::make_icmp_endpoint(address).ok();
-        Ok((udp_socket, icmp_socket))
-    }
-
-    fn make_icmp_endpoint(address: SocketAddr) -> TurnSessionResult<socket2::Socket> {
-        let ip_protocol = match address {
-            SocketAddr::V4(_) => socket2::Protocol::ICMPV4,
-            SocketAddr::V6(_) => socket2::Protocol::ICMPV6,
-        };
-        let icmp_socket =
-            socket2::Socket::new(Domain::for_address(address), Type::RAW, Some(ip_protocol))?;
-        icmp_socket.set_nonblocking(true)?;
-        icmp_socket.bind(&address.into())?;
-        Ok(icmp_socket)
-    }
-
-    pub async fn build(mut self) -> TurnSessionResult<Allocation> {
-        let local_addr = self.local_addr.ok_or_else(|| {
-            TurnSessionError::BuildAllocationError("local addr must be set".to_owned())
-        })?;
-        let remote_addr = self.remote_addr.ok_or_else(|| {
-            TurnSessionError::BuildAllocationError("remote addr must be set".to_owned())
-        })?;
-        let five_tuple = FiveTuple::new(self.protocol, local_addr, remote_addr);
-
-        let (udp_endpoint, icmp_endpoint) = if let Some(socket) = self.reservation.take() {
-            let relay_address = socket.local_addr()?;
-            self.requested_address_family =
-                iana_formats::address_family::for_address(&relay_address);
-            let icmp = Self::make_icmp_endpoint(relay_address).ok();
-            (socket, icmp)
-        } else if self.requested_address_family
-            == iana_formats::address_family::IPv4::ADDRESS_FAMILY
-        {
-            let v4 = self
-                .local_ipv4_address
-                .ok_or(TurnSessionError::UnsupportedAddressFamily(
-                    iana_formats::address_family::IPv4::ADDRESS_FAMILY,
-                ))?;
-            Self::make_endpoint(
-                SocketAddr::new(IpAddr::V4(*v4.ip()), 0),
-                self.require_even_port,
-            )?
-        } else if self.requested_address_family
-            == iana_formats::address_family::IPv6::ADDRESS_FAMILY
-        {
-            let v6 = self
-                .local_ipv6_address
-                .ok_or(TurnSessionError::UnsupportedAddressFamily(
-                    iana_formats::address_family::IPv6::ADDRESS_FAMILY,
-                ))?;
-            Self::make_endpoint(
-                SocketAddr::new(IpAddr::V6(*v6.ip()), 0),
-                self.require_even_port,
-            )?
-        } else {
-            return Err(TurnSessionError::UnsupportedAddressFamily(
-                self.requested_address_family,
-            ));
-        };
-
-        let time_to_expiry = Instant::now() + self.lifetime;
-        let auth_info = AuthenticateInfo {
-            username: self.username.unwrap_or_default(),
-            realm: self.realm.unwrap_or_default(),
-            nonce: self.nonce.unwrap_or_default(),
-            key_hash: self.key_hash.unwrap_or_default(),
-        };
-
-        Ok(Allocation::new(
-            five_tuple,
-            udp_endpoint,
-            icmp_endpoint,
-            time_to_expiry,
-            auth_info,
-        ))
     }
 }

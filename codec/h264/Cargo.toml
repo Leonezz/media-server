@@ -12,6 +12,4 @@ crate-type = ["lib"]
 [dependencies]
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }
-num = { workspace = true }
-
 wire-codec = { workspace = true }

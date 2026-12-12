@@ -104,7 +104,7 @@ impl<T: WireTap> TurnClientSession<T> {
         let mut engine = TurnClientEngine::new(config);
         let seq = TapSequencer::new();
 
-        let initial_pkt = engine.start_allocate(Instant::now());
+        let initial_pkt = engine.start_allocate(Instant::now())?;
         socket.send_to(&initial_pkt, server_addr).await?;
         if T::ENABLED {
             tap.on_event(
@@ -208,7 +208,7 @@ impl<T: WireTap> TurnClientSession<T> {
                         Some(TurnSessionCommand::SendToPeer { peer_addr, payload }) => {
                             let now = Instant::now();
                             let ch = self.engine.confirmed_channel_for_peer(peer_addr);
-                            let pkts = self.engine.send_to_peer(now, peer_addr, &payload);
+                            let pkts = self.engine.send_to_peer(now, peer_addr, &payload)?;
                             for pkt in &pkts {
                                 self.socket.send_to(pkt, server_addr).await?;
                             }
@@ -230,7 +230,7 @@ impl<T: WireTap> TurnClientSession<T> {
                         }
                         Some(TurnSessionCommand::Deallocate) | None => {
                             let now = Instant::now();
-                            if let Some(pkt) = self.engine.start_deallocate(now) {
+                            if let Some(pkt) = self.engine.start_deallocate(now)? {
                                 let _ = self.socket.send_to(&pkt, server_addr).await;
                             }
                             if T::ENABLED {
@@ -334,7 +334,7 @@ mod tests {
     use client_utils::tap::MemoryTap;
     use stun_formats::{
         attributes::rfc8489::{Nonce, Realm, XorMappedAddress},
-        builder::MessageBuilder,
+        builder::Signing,
         message::Message as StunMessage,
     };
     use turn_formats::{
@@ -356,10 +356,7 @@ mod tests {
             // 1. Unauthed ALLOCATE -> 401
             let (n1, client_addr) = server_sock.recv_from(&mut buf).await.unwrap();
             let req1 = StunMessage::decode(&buf[..n1]).unwrap();
-            let err401 = MessageBuilder::new()
-                .method(methods::ALLOCATE)
-                .error()
-                .transaction_id(*req1.transaction_id())
+            let err401 = StunMessage::error_response(&req1)
                 .attr(&stun_formats::attributes::rfc8489::ErrorCode::new(
                     stun_formats::error_codes::ERROR_CODE_UNAUTHENTICATED,
                 ))
@@ -368,8 +365,7 @@ mod tests {
                 .unwrap()
                 .attr(&Nonce("n1".into()))
                 .unwrap()
-                .with_fingerprint()
-                .build()
+                .finish(Signing::fingerprint())
                 .unwrap()
                 .encode()
                 .unwrap();
@@ -378,19 +374,14 @@ mod tests {
             // 2. Authed ALLOCATE -> 200 OK
             let (n2, _) = server_sock.recv_from(&mut buf).await.unwrap();
             let req2 = StunMessage::decode(&buf[..n2]).unwrap();
-            let ok200 = MessageBuilder::new()
-                .method(methods::ALLOCATE)
-                .success()
-                .transaction_id(*req2.transaction_id())
+            let ok200 = StunMessage::success_response(&req2)
                 .attr(&XorRelayedAddress::new(relay_addr))
                 .unwrap()
                 .attr(&XorMappedAddress(client_addr))
                 .unwrap()
                 .attr(&Lifetime::new(600))
                 .unwrap()
-                .with_integrity_key(key.to_vec())
-                .with_fingerprint()
-                .build()
+                .finish(Signing::fingerprint().with_integrity_key(&key))
                 .unwrap()
                 .encode()
                 .unwrap();
@@ -402,30 +393,25 @@ mod tests {
             assert_eq!(ch_req.message_method(), methods::CHANNEL_BIND);
             let (_n4, _) = server_sock.recv_from(&mut buf).await.unwrap();
 
-            let ch_ok = MessageBuilder::new()
-                .method(methods::CHANNEL_BIND)
-                .success()
-                .transaction_id(*ch_req.transaction_id())
-                .with_integrity_key(key.to_vec())
-                .with_fingerprint()
-                .build()
+            let ch_ok = StunMessage::success_response(&ch_req)
+                .finish(Signing::fingerprint().with_integrity_key(&key))
                 .unwrap()
                 .encode()
                 .unwrap();
             server_sock.send_to(&ch_ok, client_addr).await.unwrap();
 
-            let data_ind = MessageBuilder::new()
-                .method(methods::DATA)
-                .indication()
-                .transaction_id(stun_formats::header::TransactionId::new_random())
-                .attr(&XorPeerAddress::new(peer_addr))
-                .unwrap()
-                .attr(&Data::new(b"pong-from-peer".to_vec()))
-                .unwrap()
-                .build()
-                .unwrap()
-                .encode()
-                .unwrap();
+            let data_ind = StunMessage::indication(
+                methods::DATA,
+                stun_formats::header::TransactionId::new_random(),
+            )
+            .attr(&XorPeerAddress::new(peer_addr))
+            .unwrap()
+            .attr(&Data::new(b"pong-from-peer".to_vec()))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap()
+            .encode()
+            .unwrap();
             server_sock.send_to(&data_ind, client_addr).await.unwrap();
         });
 

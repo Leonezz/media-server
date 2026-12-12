@@ -15,7 +15,7 @@ mod layer;
 #[cfg(feature = "otlp")]
 mod model;
 
-pub use config::{OtlpConfig, normalize_otlp_traces_endpoint};
+pub use config::{OtlpConfig, OtlpEndpoint};
 
 #[cfg(feature = "otlp")]
 pub use layer::OtlpTraceLayer;

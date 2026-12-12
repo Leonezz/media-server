@@ -12,8 +12,10 @@ use stun_formats::{
         rfc8445::{IceControlling, Priority, UseCandidate},
         rfc8489::Username,
     },
-    builder::MessageBuilder,
+    builder::Signing,
     header::TransactionId,
+    message::Message as StunMessage,
+    methods::StunMethod,
 };
 use tokio_util::task::AbortOnDropHandle;
 use webrtc_formats::sdp_extension::rfc8122::SetupRole;
@@ -33,10 +35,7 @@ fn make_stun_binding(
     local_pwd: &str,
     nominate: bool,
 ) -> Vec<u8> {
-    let request = MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    let request = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!("{local_ufrag}:{remote_ufrag}")))
         .unwrap()
         .attr(&Priority(0x6e00_1eff))
@@ -49,9 +48,7 @@ fn make_stun_binding(
         request
     };
     request
-        .with_short_term_integrity(local_pwd)
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(local_pwd))
         .unwrap()
         .encode()
         .unwrap()

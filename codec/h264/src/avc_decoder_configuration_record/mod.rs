@@ -1,7 +1,7 @@
-use num::ToPrimitive;
 use wire_codec::WireSchema;
 
 use crate::{
+    errors::{H264CodecError, H264CodecResult},
     nalu::NalUnit,
     pps::Pps,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
@@ -14,8 +14,22 @@ pub mod writer;
 #[derive(Debug, Clone)]
 pub struct ParameterSetInAvcDecoderConfigurationRecord<T> {
     pub sequence_parameter_set_length: u16, // u(16)
-    // pub nalu: NalUnit,
     pub parameter_set: T,
+}
+
+impl<T: Clone> ParameterSetInAvcDecoderConfigurationRecord<T> {
+    fn try_new<'a>(parameter_set: &'a T) -> H264CodecResult<Self>
+    where
+        NalUnit: From<&'a T>,
+    {
+        let length = NalUnit::from(parameter_set).encoded_len();
+        let sequence_parameter_set_length = u16::try_from(length)
+            .map_err(|_| H264CodecError::SyntaxError("parameter set exceeds 65535 bytes".into()))?;
+        Ok(Self {
+            sequence_parameter_set_length,
+            parameter_set: parameter_set.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, WireSchema)]
@@ -23,75 +37,56 @@ pub struct ParameterSetInAvcDecoderConfigurationRecord<T> {
 #[wire_scope(chroma_format_byte)]
 #[wire_scope(bit_depth_luma_byte)]
 #[wire_scope(bit_depth_chroma_byte)]
+#[wire_transient(reserved_6_bits_1)]
+#[wire_transient(reserved_5_bits_1)]
+#[wire_transient(reserved_5_bits_1_chroma)]
+#[wire_transient(num_of_sequence_parameter_ext)]
 #[wire_transient(nalu_length, unit = "bytes")]
 #[wire_transient(nalu_bytes)]
 pub struct SpsExtRelated {
-    #[allow(unused)]
-    reserved_6_bits_1: u8, // u(6), equal to 1
-    pub chroma_format_idc: ChromaFormatIdc, // u(2)
-    #[allow(unused)]
-    reserved_5_bits_1: u8, // u(5), equal to 1
-    pub bit_depth_luma_minus8: u8,          // u(3)
-    #[wire(rename = "reserved_5_bits_1_chroma")]
-    _reserved_5_bits_1: u8, // u(5), equal to 1
-    pub bit_depth_chroma_minus8: u8,        // u(3)
-    #[allow(unused)]
-    num_of_sequence_parameter_ext: u8, // u(8)
-    pub sequence_parameter_set_ext: Vec<ParameterSetInAvcDecoderConfigurationRecord<SpsExt>>,
+    pub chroma_format_idc: ChromaFormatIdc,
+    bit_depth_luma_minus8: u8,
+    bit_depth_chroma_minus8: u8,
+    sequence_parameter_set_ext: Vec<SpsExt>,
 }
 
 impl SpsExtRelated {
-    pub fn builder() -> SpsExtRelatedBuilder {
-        SpsExtRelatedBuilder::default()
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct SpsExtRelatedBuilder {
-    chroma_format_idc: Option<ChromaFormatIdc>,
-    bit_depth_luma_minus8: Option<u8>,
-    bit_depth_chroma_minus8: Option<u8>,
-    sequence_parameter_set_ext: Vec<ParameterSetInAvcDecoderConfigurationRecord<SpsExt>>,
-}
-
-impl SpsExtRelatedBuilder {
-    pub fn chroma_format_idc(mut self, chroma_format_idc: ChromaFormatIdc) -> Self {
-        self.chroma_format_idc = Some(chroma_format_idc);
-        self
-    }
-
-    pub fn bit_depth_luma_minus8(mut self, bit_depth_luma_minus8: u8) -> Self {
-        self.bit_depth_luma_minus8 = Some(bit_depth_luma_minus8);
-        self
-    }
-
-    pub fn bit_depth_chroma_minus8(mut self, bit_depth_chroma_minus8: u8) -> Self {
-        self.bit_depth_chroma_minus8 = Some(bit_depth_chroma_minus8);
-        self
-    }
-
-    pub fn sequence_parameter_set_ext(
-        mut self,
-        sequence_parameter_set_ext: ParameterSetInAvcDecoderConfigurationRecord<SpsExt>,
-    ) -> Self {
-        self.sequence_parameter_set_ext
-            .push(sequence_parameter_set_ext);
-        self
-    }
-
-    pub fn build(self) -> SpsExtRelated {
-        SpsExtRelated {
-            reserved_6_bits_1: 1,
-            chroma_format_idc: self
-                .chroma_format_idc
-                .unwrap_or(ChromaFormatIdc::Monochrome),
-            reserved_5_bits_1: 1,
-            bit_depth_luma_minus8: self.bit_depth_luma_minus8.unwrap_or(0),
-            _reserved_5_bits_1: 1,
-            bit_depth_chroma_minus8: self.bit_depth_chroma_minus8.unwrap_or(0),
-            num_of_sequence_parameter_ext: self.sequence_parameter_set_ext.len() as u8,
-            sequence_parameter_set_ext: self.sequence_parameter_set_ext,
+    pub fn try_new(
+        chroma_format_idc: ChromaFormatIdc,
+        bit_depth_luma_minus8: u64,
+        bit_depth_chroma_minus8: u64,
+        sequence_parameter_set_ext: Vec<SpsExt>,
+    ) -> H264CodecResult<Self> {
+        fn depth(field: &str, value: u64) -> H264CodecResult<u8> {
+            u8::try_from(value).ok().filter(|&n| n <= 7).ok_or_else(|| {
+                H264CodecError::SyntaxError(format!("{field} exceeds 3 bits: {value}"))
+            })
         }
+        let ext = Self {
+            chroma_format_idc,
+            bit_depth_luma_minus8: depth("bit_depth_luma_minus8", bit_depth_luma_minus8)?,
+            bit_depth_chroma_minus8: depth("bit_depth_chroma_minus8", bit_depth_chroma_minus8)?,
+            sequence_parameter_set_ext,
+        };
+        ext.extension_count()?;
+        Ok(ext)
+    }
+
+    fn extension_count(&self) -> H264CodecResult<u8> {
+        u8::try_from(self.sequence_parameter_set_ext.len())
+            .map_err(|_| H264CodecError::SyntaxError("too many SPS extensions in AvcC".into()))
+    }
+
+    pub fn bit_depth_luma_minus8(&self) -> u8 {
+        self.bit_depth_luma_minus8
+    }
+
+    pub fn bit_depth_chroma_minus8(&self) -> u8 {
+        self.bit_depth_chroma_minus8
+    }
+
+    pub fn extensions(&self) -> &[SpsExt] {
+        &self.sequence_parameter_set_ext
     }
 }
 
@@ -128,60 +123,72 @@ pub struct AvcDecoderConfigurationRecord {
     pub sps_ext_related: Option<SpsExtRelated>,
 }
 
-impl From<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
-    fn from((sps, pps): (&Sps, &Pps)) -> Self {
-        let profile_idc = sps.profile_idc;
-        let sps_ext_related = match profile_idc {
-            100 | 110 | 122 | 144 => Some(
-                SpsExtRelated::builder()
-                    .chroma_format_idc(
-                        sps.get_chroma_format_idc()
-                            .unwrap_or(ChromaFormatIdc::Chroma420),
-                    )
-                    .bit_depth_chroma_minus8(
-                        sps.get_bit_depth_chroma_minus8()
-                            .and_then(|v| v.to_u8())
-                            .unwrap_or(0),
-                    )
-                    .bit_depth_luma_minus8(
-                        sps.get_bit_depth_luma_minus8()
-                            .and_then(|v| v.to_u8())
-                            .unwrap_or(0),
-                    )
-                    .build(),
-            ),
+impl AvcDecoderConfigurationRecord {
+    /// Construct avcC from the advertised profile, compatibility and level bytes.
+    /// The parameter sets can be absent when signalled out of band.
+    pub fn try_from_parameter_sets(
+        [profile, compatibility, level]: [u8; 3],
+        sps: Option<&Sps>,
+        pps: Option<&Pps>,
+    ) -> H264CodecResult<Self> {
+        let sps_ext_related = match profile {
+            100 | 110 | 122 | 144 => {
+                let fields = sps
+                    .and_then(|s| s.profile_idc_related.as_ref())
+                    .ok_or_else(|| {
+                        H264CodecError::SyntaxError("missing high-profile SPS fields".into())
+                    })?;
+                Some(SpsExtRelated::try_new(
+                    fields.chroma_format_idc,
+                    fields.bit_depth_luma_minus8,
+                    fields.bit_depth_chroma_minus8,
+                    Vec::new(),
+                )?)
+            }
             _ => None,
         };
 
-        let sps_nalu = NalUnit::from(sps);
-        let pps_nalu = NalUnit::from(pps);
-        let compat = ((sps.constraint_set0_flag as u8) << 7)
-            | ((sps.constraint_set1_flag as u8) << 6)
-            | ((sps.constraint_set2_flag as u8) << 5)
-            | ((sps.constraint_set3_flag as u8) << 4)
-            | ((sps.constraint_set4_flag as u8) << 3)
-            | ((sps.constraint_set5_flag as u8) << 2);
-
-        Self {
+        Ok(Self {
             configuration_version: 1,
-            avc_profile_indication: profile_idc,
-            avc_level_indication: sps.level_idc,
-            profile_compatibility: compat,
+            avc_profile_indication: profile,
+            avc_level_indication: level,
+            profile_compatibility: compatibility,
             length_size_minus_one: 3,
             reserved_3_bits_1: 0b111,
             reserved_6_bits_1: 0b111_111,
-            num_of_sequence_parameter_sets: 1,
-            sequence_parameter_sets: vec![ParameterSetInAvcDecoderConfigurationRecord {
-                sequence_parameter_set_length: sps_nalu.encoded_len() as u16,
-                parameter_set: sps.clone(),
-            }],
-            num_of_picture_parameter_sets: 1,
-            picture_parameter_sets: vec![ParameterSetInAvcDecoderConfigurationRecord {
-                sequence_parameter_set_length: pps_nalu.encoded_len() as u16,
-                parameter_set: pps.clone(),
-            }],
+            num_of_sequence_parameter_sets: u8::from(sps.is_some()),
+            sequence_parameter_sets: sps
+                .map(ParameterSetInAvcDecoderConfigurationRecord::try_new)
+                .transpose()?
+                .into_iter()
+                .collect(),
+            num_of_picture_parameter_sets: u8::from(pps.is_some()),
+            picture_parameter_sets: pps
+                .map(ParameterSetInAvcDecoderConfigurationRecord::try_new)
+                .transpose()?
+                .into_iter()
+                .collect(),
             sps_ext_related,
-        }
+        })
+    }
+}
+
+impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
+    type Error = H264CodecError;
+
+    fn try_from((sps, pps): (&Sps, &Pps)) -> H264CodecResult<Self> {
+        let compat = (u8::from(sps.constraint_set0_flag) << 7)
+            | (u8::from(sps.constraint_set1_flag) << 6)
+            | (u8::from(sps.constraint_set2_flag) << 5)
+            | (u8::from(sps.constraint_set3_flag) << 4)
+            | (u8::from(sps.constraint_set4_flag) << 3)
+            | (u8::from(sps.constraint_set5_flag) << 2);
+
+        Self::try_from_parameter_sets(
+            [sps.profile_idc, compat, sps.level_idc],
+            Some(sps),
+            Some(pps),
+        )
     }
 }
 
@@ -191,6 +198,40 @@ mod tests {
     use wire_codec::{WireDecode, WireEncode};
 
     use super::*;
+
+    #[test]
+    fn sps_extension_count_and_bit_depth_are_checked_before_encoding() {
+        let ext = SpsExt {
+            seq_parameter_set_id: 0,
+            aux_format_idc: 0,
+            aux_format_idc_related: None,
+            additional_extension_flag: false,
+        };
+        let make = |luma, chroma, count| {
+            SpsExtRelated::try_new(
+                ChromaFormatIdc::Chroma444,
+                luma,
+                chroma,
+                vec![ext.clone(); count],
+            )
+        };
+        for count in [0, 1, 255] {
+            let record = make(7, 6, count).unwrap();
+            let encoded = record.encode_to_bytes().unwrap();
+            assert_eq!(&encoded[..3], &[0xff, 0xff, 0xfe]);
+            assert_eq!(usize::from(encoded[3]), count);
+            let decoded = SpsExtRelated::decode_from_bytes(encoded.clone()).unwrap();
+            assert_eq!(decoded.bit_depth_luma_minus8(), 7);
+            assert_eq!(decoded.bit_depth_chroma_minus8(), 6);
+            assert_eq!(decoded.extensions().len(), count);
+            assert_eq!(decoded.encode_to_bytes().unwrap(), encoded);
+        }
+        assert!(make(0, 0, 256).is_err());
+        for value in [8, 256, u64::MAX] {
+            assert!(make(value, 0, 0).is_err());
+            assert!(make(0, value, 0).is_err());
+        }
+    }
 
     #[test]
     fn test_avcc_high_profile_and_zero_copy_ebsp_roundtrip() {
@@ -218,7 +259,7 @@ mod tests {
         assert_eq!(sps.get_video_height(), 720);
         assert!(pps.more_data.is_some());
 
-        let record = AvcDecoderConfigurationRecord::from((&sps, &pps));
+        let record = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
         let wire = record.encode_to_bytes().unwrap();
         let decoded = AvcDecoderConfigurationRecord::decode_from_bytes(wire.clone()).unwrap();
         assert_eq!(decoded.avc_profile_indication, 100);
@@ -226,5 +267,13 @@ mod tests {
         assert_eq!(decoded.picture_parameter_sets.len(), 1);
         assert!(decoded.sps_ext_related.is_some());
         assert_eq!(decoded.encode_to_bytes().unwrap(), wire);
+
+        let mut invalid = sps;
+        invalid
+            .profile_idc_related
+            .as_mut()
+            .unwrap()
+            .bit_depth_luma_minus8 = 256;
+        assert!(AvcDecoderConfigurationRecord::try_from((&invalid, &pps)).is_err());
     }
 }

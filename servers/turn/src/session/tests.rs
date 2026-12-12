@@ -1,0 +1,364 @@
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    time::Instant,
+};
+
+use iana_formats::{
+    address_family::{AddressFamilyStatic, IPv4, IPv6},
+    protocol_numbers::{ProtocolNumberStatic, UDP},
+};
+use stun_formats::{
+    attributes::rfc8489::{ErrorCode, XorMappedAddress},
+    header::{MessageClass, TransactionId},
+};
+use turn_formats::{
+    attributes::rfc8656::{
+        AdditionalAddressFamily, AddressErrorCode, Data, EvenPort, Lifetime,
+        RequestedAddressFamily, RequestedTransport, ReservationToken, XorRelayedAddress,
+    },
+    error_codes::INSUFFICIENT_CAPACITY,
+};
+
+use super::*;
+
+fn session(port: u16, pool: &Reservations) -> Session {
+    let tuple = FiveTuple::new_tcp(
+        "127.0.0.1:3478".parse().unwrap(),
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+    );
+    let addresses = RelayAddresses {
+        ipv4: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        ipv6: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+    };
+    Session::new(
+        tuple,
+        addresses,
+        pool.clone(),
+        mpsc::channel(1).0,
+        mpsc::channel(1).1,
+    )
+    .with_observability(ObservabilityHub::with_defaults().0)
+}
+
+fn allocate() -> MessageBuilder {
+    StunMessage::request(methods::ALLOCATE, TransactionId::new_random())
+        .attr(&RequestedTransport::new(UDP::PROTOCOL))
+        .unwrap()
+}
+
+fn assert_installed(session: &Session, expected: &[SocketAddr]) {
+    let observations = session.obs_hub.list_nodes(Some("turn_allocation"), true);
+    assert_eq!(observations.len(), expected.len());
+    assert_eq!(session.allocations.len(), expected.len());
+    assert_eq!(session.engine.has_allocations(), !expected.is_empty());
+    for addr in expected {
+        let family = iana_formats::address_family::for_address(addr);
+        assert!(session.engine.has_family(family));
+        assert!(!session.allocations[&family].is_closed());
+        assert!(
+            observations
+                .iter()
+                .any(|n| n.snapshot["relayed_addr"] == addr.to_string())
+        );
+        assert!(std::net::UdpSocket::bind(addr).is_err());
+    }
+    if expected.is_empty() {
+        assert!(session.engine.authenticated_username().is_none());
+    }
+}
+
+fn response_addresses(message: &StunMessage) -> Vec<SocketAddr> {
+    message
+        .get_all_attrs::<XorRelayedAddress>()
+        .into_iter()
+        .map(|r| r.unwrap().address())
+        .collect()
+}
+
+#[tokio::test]
+async fn dual_stack_signs_and_installs_only_the_relays_that_bound() {
+    for (v4, v6) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = session(5000, &Reservations::default());
+        let message = allocate()
+            .attr(&AdditionalAddressFamily::new(IPv6::ADDRESS_FAMILY))
+            .unwrap()
+            .attr(&Lifetime::new(1200))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap();
+
+        let AllocateDecision::Prepare(plan) = s.engine.prepare_allocate(&message).unwrap() else {
+            panic!("first Allocate returned a cached response");
+        };
+        let mut attempts = Vec::new();
+        let prepared = PendingAllocations::prepare(plan, s.addresses, &s.reservations, |addr| {
+            attempts.push(addr.is_ipv4());
+            if (addr.is_ipv4() && v4) || (addr.is_ipv6() && v6) {
+                Relay::bind(addr)
+            } else {
+                Err(io::ErrorKind::AddrInUse.into())
+            }
+        });
+        assert_eq!(attempts, [true, false]);
+        assert_installed(&s, &[]);
+
+        let signing = Signing::fingerprint().with_integrity_key(b"test-key");
+        let reply = match prepared {
+            Ok(pending) => s
+                .commit_allocate(
+                    pending,
+                    StunMessage::success_response(&message),
+                    signing,
+                    Some("alice".into()),
+                )
+                .unwrap(),
+            Err(e) => e.into_error_response(&message, signing).unwrap(),
+        };
+        assert!(reply.check_integrity(b"test-key"));
+        assert!(reply.check_fingerprint());
+        assert_eq!(reply.transaction_id(), message.transaction_id());
+        let addresses = response_addresses(&reply);
+        assert_eq!(addresses.iter().any(SocketAddr::is_ipv4), v4);
+        assert_eq!(addresses.iter().any(SocketAddr::is_ipv6), v6);
+        assert_installed(&s, &addresses);
+        if !v4 && !v6 {
+            assert_eq!(reply.message_class(), MessageClass::ErrorResponse);
+            assert_eq!(
+                reply.get_attr::<ErrorCode>().unwrap().unwrap().code,
+                INSUFFICIENT_CAPACITY
+            );
+            continue;
+        }
+        assert_eq!(reply.message_class(), MessageClass::SuccessResponse);
+        assert_eq!(
+            reply.get_attr::<Lifetime>().unwrap().unwrap().lifetime(),
+            1200
+        );
+        assert_eq!(
+            reply.get_attr::<XorMappedAddress>().unwrap().unwrap().0,
+            s.engine.five_tuple().remote_addr()
+        );
+        assert_eq!(s.engine.authenticated_username(), Some("alice"));
+        let error = reply.get_attr::<AddressErrorCode>().transpose().unwrap();
+        if v4 && v6 {
+            assert!(error.is_none());
+        } else {
+            let error = error.unwrap();
+            assert_eq!(
+                error.family,
+                if v4 {
+                    IPv6::ADDRESS_FAMILY
+                } else {
+                    IPv4::ADDRESS_FAMILY
+                }
+            );
+            assert_eq!(error.code, INSUFFICIENT_CAPACITY);
+        }
+    }
+}
+
+async fn reserve(pool: &Reservations) -> (Session, ReservationToken, SocketAddr) {
+    let mut owner = session(5001, pool);
+    let request = allocate()
+        .attr(&EvenPort::new(true))
+        .unwrap()
+        .finish(Signing::default())
+        .unwrap();
+    let reply = owner.process_message(&request).await.unwrap().unwrap();
+    let token = reply.get_attr::<ReservationToken>().unwrap().unwrap();
+    let mut addr = response_addresses(&reply)[0];
+    assert!(addr.port().is_multiple_of(2));
+    assert_installed(&owner, &[addr]);
+    addr.set_port(addr.port().checked_add(1).unwrap());
+    assert!(std::net::UdpSocket::bind(addr).is_err());
+    (owner, token, addr)
+}
+
+fn redeem(token: ReservationToken) -> StunMessage {
+    allocate()
+        .attr(&token)
+        .unwrap()
+        .finish(Signing::default())
+        .unwrap()
+}
+
+fn prepare(s: &Session, request: &StunMessage) -> TurnSessionResult<PendingAllocations> {
+    let AllocateDecision::Prepare(plan) = s.engine.prepare_allocate(request)? else {
+        panic!("unexpected retransmission");
+    };
+    PendingAllocations::prepare(plan, s.addresses, &s.reservations, Relay::bind)
+}
+
+#[tokio::test]
+async fn signing_failure_and_cancellation_restore_an_exclusive_cross_tuple_lease() {
+    let pool = Reservations::default();
+    let (owner, token, reserved) = reserve(&pool).await;
+    let mut contender = session(5002, &pool);
+    let mut winner = session(5003, &pool);
+    let request = redeem(token);
+    assert!(prepare(&owner, &request).is_err());
+    drop(owner);
+
+    // Cancellation after checkout must restore the unexpired lease.
+    let pending = prepare(&contender, &request).unwrap();
+    assert!(matches!(
+        prepare(&winner, &request),
+        Err(TurnSessionError::InsufficientCapacity)
+    ));
+    drop(pending);
+    assert_installed(&contender, &[]);
+
+    // The regular attributes fit, but the integrity and fingerprint trailer does not.
+    let pending = prepare(&contender, &request).unwrap();
+    let large_response = StunMessage::success_response(&request)
+        .attr(&Data::new(vec![0u8; 65_480]))
+        .unwrap();
+    let err = contender
+        .commit_allocate(
+            pending,
+            large_response,
+            Signing::fingerprint().with_integrity_key(b"test-key"),
+            Some("alice".into()),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        TurnSessionError::StunFormatError(stun_formats::errors::StunMessageError::MessageTooLong)
+    ));
+    assert_installed(&contender, &[]);
+
+    let reply = winner.process_message(&request).await.unwrap().unwrap();
+    assert_eq!(response_addresses(&reply), [reserved]);
+    assert!(!reply.has_attr::<ReservationToken>());
+    assert_installed(&winner, &[reserved]);
+
+    let replay = contender.process_message(&request).await.unwrap().unwrap();
+    assert_eq!(
+        replay.get_attr::<ErrorCode>().unwrap().unwrap().code,
+        INSUFFICIENT_CAPACITY
+    );
+    assert_installed(&contender, &[]);
+}
+
+#[tokio::test]
+async fn expiring_a_reservation_releases_the_socket_without_another_allocate() {
+    let pool = Reservations::default();
+    let (_owner, token, reserved) = reserve(&pool).await;
+    pool.expire(Instant::now() + Duration::from_secs(60));
+    assert!(std::net::UdpSocket::bind(reserved).is_ok());
+    assert!(prepare(&session(5002, &pool), &redeem(token)).is_err());
+}
+
+#[tokio::test]
+async fn rejected_attribute_combinations_never_consume_the_token() {
+    let pool = Reservations::default();
+    let (_owner, token, _reserved) = reserve(&pool).await;
+    let mut s = session(5002, &pool);
+    let dual = AdditionalAddressFamily::new(IPv6::ADDRESS_FAMILY);
+    let single = RequestedAddressFamily::new(IPv4::ADDRESS_FAMILY);
+    for request in [
+        allocate().attr(&token).unwrap().attr(&single).unwrap(),
+        allocate().attr(&token).unwrap().attr(&dual).unwrap(),
+        allocate()
+            .attr(&token)
+            .unwrap()
+            .attr(&EvenPort::new(false))
+            .unwrap(),
+        allocate().attr(&dual).unwrap().attr(&single).unwrap(),
+        allocate()
+            .attr(&dual)
+            .unwrap()
+            .attr(&EvenPort::new(true))
+            .unwrap(),
+        allocate()
+            .attr(&AdditionalAddressFamily::new(IPv4::ADDRESS_FAMILY))
+            .unwrap(),
+    ] {
+        let request = request.finish(Signing::default()).unwrap();
+        let err = s.process_message(&request).await.unwrap().unwrap();
+        assert_eq!(err.get_attr::<ErrorCode>().unwrap().unwrap().code, 400);
+        assert_installed(&s, &[]);
+    }
+    assert!(prepare(&s, &redeem(token)).is_ok());
+}
+
+#[tokio::test]
+async fn authenticated_retransmit_reuses_one_signed_reply_and_one_reservation() {
+    use server_utils::auth::{AuthMiddleware, StunAuthFuture, StunAuthRequest, StunSecret};
+    use std::sync::Arc;
+    use stun_formats::attributes::rfc8489::Username;
+
+    #[derive(Debug)]
+    struct RequireIntegrity;
+    impl AuthMiddleware for RequireIntegrity {
+        fn authenticate_stun<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+            Box::pin(async { Ok(Some(StunSecret::short_term(b"test-key"))) })
+        }
+    }
+    let pool = Reservations::default();
+    let mut s = session(5004, &pool).with_auth(Arc::new(RequireIntegrity));
+    let sign = || Signing::fingerprint().with_integrity_key(b"test-key");
+    let request = || {
+        allocate()
+            .attr(&EvenPort::new(true))
+            .unwrap()
+            .attr(&Username("alice".into()))
+            .unwrap()
+            .finish(sign())
+            .unwrap()
+    };
+
+    let original = request();
+    let reply = s.process_message(&original).await.unwrap().unwrap();
+    assert!(reply.check_integrity(b"test-key"));
+    assert!(reply.check_fingerprint());
+    assert!(reply.has_attr::<ReservationToken>());
+    let relays = response_addresses(&reply);
+    let task = s.allocations[&IPv4::ADDRESS_FAMILY].clone();
+
+    // Even the original transaction ID cannot bypass authentication.
+    let unsigned = StunMessage::request(methods::ALLOCATE, *original.transaction_id())
+        .attr(&RequestedTransport::new(UDP::PROTOCOL))
+        .unwrap()
+        .attr(&Username("alice".into()))
+        .unwrap()
+        .finish(Signing::default())
+        .unwrap();
+    let rejected = s.process_message(&unsigned).await.unwrap().unwrap();
+    assert_eq!(rejected.message_class(), MessageClass::ErrorResponse);
+    assert!(!rejected.has_attr::<ReservationToken>());
+
+    let retry = s.process_message(&original).await.unwrap().unwrap();
+    assert_eq!(retry.encode().unwrap(), reply.encode().unwrap());
+    let conflict = s.process_message(&request()).await.unwrap().unwrap();
+    assert_eq!(
+        conflict.get_attr::<ErrorCode>().unwrap().unwrap().code,
+        turn_formats::error_codes::ALLOCATION_MISMATCH
+    );
+    assert!(conflict.check_integrity(b"test-key"));
+    assert_eq!(pool.len(), 1);
+    assert!(task.same_channel(&s.allocations[&IPv4::ADDRESS_FAMILY]));
+    assert_installed(&s, &relays);
+
+    let release = StunMessage::request(methods::REFRESH, TransactionId::new_random())
+        .attr(&Username("alice".into()))
+        .unwrap()
+        .attr(&Lifetime::new(0))
+        .unwrap()
+        .finish(sign())
+        .unwrap();
+    let released = s.process_message(&release).await.unwrap().unwrap();
+    assert_eq!(released.message_class(), MessageClass::SuccessResponse);
+    assert!(matches!(
+        s.engine.prepare_allocate(&original),
+        Err(TurnSessionError::AllocationMismatch { .. })
+    ));
+    let family = s.alloc_exit_rx.recv().await.unwrap();
+    s.allocations.remove(&family);
+    assert!(s.engine.on_allocation_exited(family));
+    assert!(matches!(
+        s.engine.prepare_allocate(&original),
+        Ok(AllocateDecision::Prepare(_))
+    ));
+}

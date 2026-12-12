@@ -97,7 +97,7 @@ mod media {
 
     #[test]
     fn h264_offsets_wrap_at_the_rtp_timestamp_boundary() {
-        let header = crate::header::RtpHeaderBuilder::new()
+        let header = crate::header::RtpHeaderBuilder::new(Default::default())
             .timestamp(u32::MAX - 1)
             .build();
         let frame = RtpH264BufferItem::new(Vec::new(), header, None, Some(3), None, None);
@@ -375,7 +375,7 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     fn pkt(seq: u16) -> RtpTrivialPacket {
-        let hdr = RtpHeaderBuilder::new()
+        let hdr = RtpHeaderBuilder::new(Default::default())
             .sequence_number(seq)
             .timestamp(seq as u32 * 3000)
             .build();

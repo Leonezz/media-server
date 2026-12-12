@@ -1,87 +1,69 @@
-use url::Url;
+use tokio_util::bytes::Bytes;
 
 use crate::{
     consts::{methods::RtspMethod, version::RtspVersion},
-    errors::{RtspMessageError, RtspMessageResult},
-    header::{RtspHeader, RtspHeaders},
+    errors::RtspMessageResult,
+    header::{ContentType, RtspHeader, RtspHeaders},
 };
 
-use super::RtspRequest;
+use super::{RtspRequest, RtspTarget};
 
-#[derive(Debug, Default)]
+#[must_use]
+#[derive(Debug)]
 pub struct RtspRequestBuilder {
-    method: Option<RtspMethod>,
-    uri: Option<Url>,
-    version: Option<RtspVersion>,
+    method: RtspMethod,
+    target: RtspTarget,
+    version: RtspVersion,
     headers: RtspHeaders,
-    body: Option<String>,
+    body: Option<(ContentType, Bytes)>,
 }
 
 impl RtspRequestBuilder {
-    pub fn new() -> Self {
-        Default::default()
-    }
-
-    pub fn method(mut self, method: RtspMethod) -> Self {
-        self.method = Some(method);
-        self
-    }
-
-    pub fn uri(mut self, uri: Url) -> Self {
-        self.uri = Some(uri);
-        self
+    pub(super) fn new(method: RtspMethod, target: RtspTarget) -> Self {
+        Self {
+            method,
+            target,
+            version: RtspVersion::default(),
+            headers: RtspHeaders::default(),
+            body: None,
+        }
     }
 
     pub fn version(mut self, version: RtspVersion) -> Self {
-        self.version = Some(version);
+        self.version = version;
         self
     }
 
-    pub fn header<S: Into<String>>(mut self, key: RtspHeader, value: S) -> Self {
-        self.headers.push(key, value.into());
-        self
+    pub fn header(mut self, key: RtspHeader, value: impl Into<String>) -> RtspMessageResult<Self> {
+        self.headers.append_header(key, value.into())?;
+        Ok(self)
     }
 
-    pub fn headers(mut self, headers: Vec<(RtspHeader, String)>) -> Self {
-        self.headers.append(headers);
-        self
+    pub fn headers(
+        mut self,
+        headers: impl IntoIterator<Item = (RtspHeader, String)>,
+    ) -> RtspMessageResult<Self> {
+        for (key, value) in headers {
+            self.headers.append_header(key, value)?;
+        }
+        Ok(self)
     }
 
-    pub fn body(mut self, body: String) -> Self {
-        self.body = Some(body);
+    pub fn body(mut self, content_type: ContentType, body: impl Into<Bytes>) -> Self {
+        self.body = Some((content_type, body.into()));
         self
     }
 
     pub fn build(mut self) -> RtspMessageResult<RtspRequest> {
-        if self.method.is_none() {
-            return Err(RtspMessageError::UnknownMethod(None));
-        }
-
-        if self.uri.is_none() {
-            return Err(RtspMessageError::UnknownUri(None));
-        }
-
-        if !self.uri.as_ref().unwrap().scheme().starts_with("rtsp") {
-            return Err(RtspMessageError::UnknownUri(self.uri));
-        }
-
-        if let Some(body) = &self.body {
-            // TODO: check weather the method allows a body
-            if !self.headers.contains(RtspHeader::ContentType) {
-                return Err(RtspMessageError::MissingContentType);
-            }
-
-            self.headers.remove(RtspHeader::ContentLength);
-            self.headers
-                .push(RtspHeader::ContentLength, format!("{}", body.len()));
-        }
-
+        self.target.validate(self.method)?;
+        self.version.validate()?;
+        let body = self.headers.finish_body(self.body)?;
         Ok(RtspRequest {
-            method: self.method.unwrap(),
-            uri: self.uri.unwrap(),
-            version: self.version.unwrap_or_default(),
+            method: self.method,
+            uri: self.target,
+            version: self.version,
             headers: self.headers,
-            body: self.body,
+            body,
         })
     }
 }

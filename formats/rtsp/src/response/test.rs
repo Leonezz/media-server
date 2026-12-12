@@ -8,19 +8,22 @@ mod tests {
 
     #[test]
     fn options() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(crate::consts::status::RtspStatus::OK)
             .version(crate::consts::version::RtspVersion::V2)
-            .status(crate::consts::status::RtspStatus::OK)
             .header(RtspHeader::CSeq, "1")
+            .unwrap()
             .header(
                 RtspHeader::Public,
                 "DESCRIBE, SETUP, TEARDOWN, PLAY, PAUSE, OPTIONS",
             )
+            .unwrap()
             .header(
                 RtspHeader::Supported,
                 "play.basic, setup.rtp.rtcp.mux, play.scale",
             )
+            .unwrap()
             .header(RtspHeader::Server, "PhonyServer/1.1")
+            .unwrap()
             .build();
         assert!(response.is_ok());
         let text = "RTSP/2.0 200 OK\r\n\
@@ -50,18 +53,20 @@ a=control:audio\r\n\
 m=video 2232 RTP/AVP 31\r\n\
 a=control:video";
 
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(crate::consts::status::RtspStatus::OK)
             .version(crate::consts::version::RtspVersion::V2)
-            .status(crate::consts::status::RtspStatus::OK)
             .header(RtspHeader::CSeq, "312")
+            .unwrap()
             .header(RtspHeader::Date, "Thu, 23 Jan 1997 15:35:06 GMT")
+            .unwrap()
             .header(RtspHeader::Server, "PhonyServer/1.1")
+            .unwrap()
             .header(
                 RtspHeader::ContentBase,
                 "rtsp://server.example.com/fizzle/foo/",
             )
-            .header(RtspHeader::ContentType, "application/sdp")
-            .body(body.to_owned())
+            .unwrap()
+            .body(crate::header::ContentType::Sdp, body.to_owned())
             .build();
 
         assert!(response.is_ok());
@@ -79,29 +84,27 @@ Content-Length: 343\r\n",
             body
         );
         assert_eq!(text.trim_end(), format!("{}", response).trim_end());
-        assert_eq!(response.body().clone().unwrap(), body);
+        assert_eq!(response.body_text().unwrap().unwrap(), body);
 
         let parsed = RtspResponse::parse(&text);
         assert!(parsed.is_ok());
         let parsed = parsed.unwrap();
         assert_eq!(text.trim_end(), format!("{}", parsed).trim_end());
         assert!(parsed.body().is_some());
-        assert_eq!(parsed.body().clone().unwrap().trim_end(), body);
+        assert_eq!(parsed.body_text().unwrap().unwrap().trim_end(), body);
     }
 
     #[test]
     fn setup() {
-        let response = RtspResponse::builder()
-        .version(RtspVersion::V2)
-        .status(RtspStatus::OK)
-        .header(RtspHeader::CSeq, "302")
-        .header(RtspHeader::Date, "Thu, 23 Jan 1997 15:35:06 GMT")
-        .header(RtspHeader::Server, "PhonyServer/1.1")
-        .header(RtspHeader::Session, "QKyjN8nt2WqbWw4tIYof52;timeout=60")
-        .header(RtspHeader::Transport, "RTP/AVP;unicast;dest_addr=\"192.0.2.53:4588\"/\"192.0.2.53:4589\"; src_addr=\"198.51.100.241:6256\"/\"198.51.100.241:6257\"; ssrc=2A3F93ED")
-        .header(RtspHeader::AcceptRanges, "npt")
-        .header(RtspHeader::MediaProperties, "Random-Access=3.2, Time-Progressing, Time-Duration=3600.0")
-        .header(RtspHeader::MediaRange, "npt=0-2893.23")
+        let response = RtspResponse::builder(RtspStatus::OK).version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "302").unwrap()
+        .header(RtspHeader::Date, "Thu, 23 Jan 1997 15:35:06 GMT").unwrap()
+        .header(RtspHeader::Server, "PhonyServer/1.1").unwrap()
+        .header(RtspHeader::Session, "QKyjN8nt2WqbWw4tIYof52;timeout=60").unwrap()
+        .header(RtspHeader::Transport, "RTP/AVP;unicast;dest_addr=\"192.0.2.53:4588\"/\"192.0.2.53:4589\"; src_addr=\"198.51.100.241:6256\"/\"198.51.100.241:6257\"; ssrc=2A3F93ED").unwrap()
+        .header(RtspHeader::AcceptRanges, "npt").unwrap()
+        .header(RtspHeader::MediaProperties, "Random-Access=3.2, Time-Progressing, Time-Duration=3600.0").unwrap()
+        .header(RtspHeader::MediaRange, "npt=0-2893.23").unwrap()
         .build();
         assert!(response.is_ok());
         let response = response.unwrap();
@@ -122,19 +125,25 @@ Media-Range: npt=0-2893.23\r\n\r\n";
 
     #[test]
     fn play() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(RtspStatus::OK)
             .version(RtspVersion::V2)
-            .status(RtspStatus::OK)
             .header(RtspHeader::CSeq, "836")
+            .unwrap()
             .header(RtspHeader::Date, "Thu, 23 Jan 1997 15:35:06 GMT")
+            .unwrap()
             .header(RtspHeader::Server, "PhonyServer/1.0")
+            .unwrap()
             .header(RtspHeader::Range, "npt=3.51-324.39")
+            .unwrap()
             .header(RtspHeader::SeekStyle, "First-Prior")
+            .unwrap()
             .header(RtspHeader::Session, "ULExwZCXh2pd0xuFgkgZJW")
+            .unwrap()
             .header(
                 RtspHeader::RtpInfo,
                 "url=\"rtsp://example.com/audio\" ssrc=0D12F123:seq=14783;rtptime=2345962545",
             )
+            .unwrap()
             .build();
         assert!(response.is_ok());
         let response = response.unwrap();
@@ -154,12 +163,14 @@ RTP-Info: url=\"rtsp://example.com/audio\" ssrc=0D12F123:seq=14783;rtptime=23459
 
     #[test]
     fn play_notify() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(RtspStatus::OK)
             .version(RtspVersion::V2)
-            .status(RtspStatus::OK)
             .header(RtspHeader::CSeq, "854")
+            .unwrap()
             .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+            .unwrap()
             .header(RtspHeader::Session, "CDtUJfDQXJWtJ7Iqua2xOi")
+            .unwrap()
             .build();
         assert!(response.is_ok());
         let text = "RTSP/2.0 200 OK\r\n\
@@ -175,13 +186,16 @@ Session: CDtUJfDQXJWtJ7Iqua2xOi\r\n\r\n";
 
     #[test]
     fn pause() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(RtspStatus::OK)
             .version(RtspVersion::V2)
-            .status(RtspStatus::OK)
             .header(RtspHeader::CSeq, "834")
+            .unwrap()
             .header(RtspHeader::Date, "Thu, 23 Jan 1997 15:35:06 GMT")
+            .unwrap()
             .header(RtspHeader::Session, "OoOUPyUwt0VeY9fFRHuZ6L")
+            .unwrap()
             .header(RtspHeader::Range, "npt=45.76-75.00")
+            .unwrap()
             .build();
         assert!(response.is_ok());
         let text = "RTSP/2.0 200 OK\r\n\
@@ -198,11 +212,12 @@ Range: npt=45.76-75.00\r\n\r\n";
 
     #[test]
     fn teardown() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(RtspStatus::OK)
             .version(RtspVersion::V2)
-            .status(RtspStatus::OK)
             .header(RtspHeader::CSeq, "892")
+            .unwrap()
             .header(RtspHeader::Server, "PhonyServer/1.0")
+            .unwrap()
             .build();
         assert!(response.is_ok());
         let text = "RTSP/2.0 200 OK\r\n\
@@ -217,16 +232,20 @@ Server: PhonyServer/1.0\r\n\r\n";
 
     #[test]
     fn get_parameter() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(RtspStatus::OK)
             .version(RtspVersion::V2)
-            .status(RtspStatus::OK)
             .header(RtspHeader::CSeq, "431")
+            .unwrap()
             .header(RtspHeader::Session, "OccldOFFq23KwjYpAnBbUr")
+            .unwrap()
             .header(RtspHeader::Server, "PhonyServer/1.1")
+            .unwrap()
             .header(RtspHeader::Date, "Mon, 08 Mar 2010 13:43:23 GMT")
-            .header(RtspHeader::ContentLength, "36")
-            .header(RtspHeader::ContentType, "text/parameters")
-            .body("packets_received: 10\r\njitter: 0.3838".to_owned())
+            .unwrap()
+            .body(
+                crate::header::ContentType::Parameters,
+                "packets_received: 10\r\njitter: 0.3838".to_owned(),
+            )
             .build();
         assert!(response.is_ok());
         let text = "RTSP/2.0 200 OK\r\n\
@@ -241,7 +260,7 @@ Content-Length: 36\r\n";
         let response = response.unwrap();
         assert_eq!(text.trim_end(), format!("{}", response).trim_end());
         assert!(response.body().is_some());
-        assert_eq!(response.body().clone().unwrap(), body);
+        assert_eq!(response.body_text().unwrap().unwrap(), body);
 
         let parsed = RtspResponse::parse(&text);
         assert!(parsed.is_ok());
@@ -267,15 +286,20 @@ Content-Length: 36\r\n";
 
     #[test]
     fn set_parameter() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(RtspStatus::ParameterNotUnderstood)
             .version(RtspVersion::V2)
-            .status(RtspStatus::ParameterNotUnderstood)
             .header(RtspHeader::CSeq, "421")
+            .unwrap()
             .header(RtspHeader::Session, "iixT43KLc")
+            .unwrap()
             .header(RtspHeader::Server, "PhonyServer/1.0")
+            .unwrap()
             .header(RtspHeader::Date, "Mon, 08 Mar 2010 14:44:56 GMT")
-            .header(RtspHeader::ContentType, "text/parameters")
-            .body("barparam: barstuff".to_owned())
+            .unwrap()
+            .body(
+                crate::header::ContentType::Parameters,
+                "barparam: barstuff".to_owned(),
+            )
             .build();
         assert!(response.is_ok());
         let text = "RTSP/2.0 451 Parameter Not Understood\r\n\
@@ -290,24 +314,26 @@ Content-Length: 18\r\n";
         let response = response.unwrap();
         assert_eq!(text.trim_end(), format!("{}", response).trim_end());
         assert!(response.body().is_some());
-        assert_eq!(body, response.body().clone().unwrap());
+        assert_eq!(body, response.body_text().unwrap().unwrap());
 
         let parsed = RtspResponse::parse(&text);
         assert!(parsed.is_ok());
         let parsed = parsed.unwrap();
         assert_eq!(text.trim_end(), format!("{}", parsed).trim_end());
         assert!(parsed.body().is_some());
-        assert_eq!(body, parsed.body().clone().unwrap());
+        assert_eq!(body, parsed.body_text().unwrap().unwrap());
     }
 
     #[test]
     fn redirect() {
-        let response = RtspResponse::builder()
+        let response = RtspResponse::builder(RtspStatus::OK)
             .version(RtspVersion::V2)
-            .status(RtspStatus::OK)
             .header(RtspHeader::CSeq, "732")
+            .unwrap()
             .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+            .unwrap()
             .header(RtspHeader::Session, "uZ3ci0K+Ld-M")
+            .unwrap()
             .build();
         assert!(response.is_ok());
         let text = "RTSP/2.0 200 OK\r\n\

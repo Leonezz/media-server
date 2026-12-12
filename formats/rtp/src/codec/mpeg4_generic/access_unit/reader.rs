@@ -1,4 +1,3 @@
-use num::ToPrimitive;
 use tokio_util::{
     bytes::{Buf, BytesMut},
     either::Either,
@@ -19,45 +18,27 @@ impl WireInspectWith<(&AuHeader, u32, &RtpMpeg4Fmtp)> for AccessUnit {
         cursor: &mut C,
         (au_header, timestamp, param): (&AuHeader, u32, &RtpMpeg4Fmtp),
     ) -> Result<Self, Self::Error> {
-        let bytes_cnt: usize = au_header
-            .au_size
-            .unwrap_or(param.constant_size.unwrap_or(0))
-            .to_usize()
-            .expect("integer overflow usize");
+        let bytes_cnt = match au_header.au_size.or(param.constant_size) {
+            Some(size) => usize::try_from(size)
+                .map_err(|_| RtpMpeg4Error::SyntaxError("AU size overflow".into()))?,
+            None => cursor.remaining(),
+        };
         if bytes_cnt == 0 {
             return Err(RtpMpeg4Error::AccessUnitEmpty);
         }
 
         let body = cursor.bytes(Self::F.body, bytes_cnt)?;
+        let delta = au_header
+            .au_index_delta
+            .unwrap_or(0)
+            .checked_mul(param.constant_duration.unwrap_or(0))
+            .and_then(|index| index.checked_add(au_header.cts_delta.unwrap_or(0)))
+            .and_then(|ticks| u32::try_from(ticks).ok())
+            .ok_or_else(|| RtpMpeg4Error::SyntaxError("AU timestamp delta overflow".into()))?;
         Ok(Self {
             header: au_header.clone(),
             body,
-            presentation_timestamp_ms: timestamp
-                .checked_add(
-                    au_header
-                        .cts_delta
-                        .unwrap_or(0)
-                        .to_u32()
-                        .expect("integer overflow u32"),
-                )
-                .and_then(|v| {
-                    v.checked_add(
-                        au_header
-                            .au_index_delta
-                            .unwrap_or(0)
-                            .to_u32()
-                            .unwrap()
-                            .checked_mul(
-                                param
-                                    .constant_duration
-                                    .unwrap_or(0)
-                                    .to_u32()
-                                    .expect("integer overflow u32"),
-                            )
-                            .unwrap(),
-                    )
-                })
-                .expect("timestamp overflow"),
+            presentation_timestamp_ms: timestamp.wrapping_add(delta),
         })
     }
 }
@@ -87,15 +68,11 @@ impl WireInspectWith<(u32, &AuHeader)> for AccessUnitFragment {
         Ok(Self {
             header: au_header.clone(),
             body,
-            timestamp: timestamp
-                .checked_add(
-                    au_header
-                        .cts_delta
-                        .unwrap_or(0)
-                        .to_u32()
-                        .expect("cts_delta overflow u32"),
-                )
-                .expect("timestamp overflow"),
+            timestamp: timestamp.wrapping_add(
+                u32::try_from(au_header.cts_delta.unwrap_or(0)).map_err(|_| {
+                    RtpMpeg4Error::SyntaxError("AU timestamp delta overflow".into())
+                })?,
+            ),
         })
     }
 }
@@ -124,12 +101,8 @@ impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSect
         }
 
         let f = &Self::F;
-        let first_au_size = au_headers[0]
-            .au_size
-            .unwrap_or(0)
-            .to_usize()
-            .expect("au_size overflow usize");
-        let truncated = !is_fragment && first_au_size > 0 && cursor.remaining() < first_au_size;
+        let first_au_size = au_headers[0].au_size.or(params.constant_size).unwrap_or(0);
+        let truncated = (cursor.remaining() as u64) < first_au_size;
 
         if is_fragment || truncated {
             return Ok(AccessUnitSection {
@@ -167,25 +140,30 @@ impl WireDecodeWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSecti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::mpeg4_generic::au_header::{AuHeaderLayout, AuPosition};
     use wire_codec::WireDecodeWith;
 
     #[test]
     fn huge_au_size_on_small_buffer_does_not_oom() {
-        let au_header = AuHeader {
-            au_size: Some(1 << 28),
+        let params = RtpMpeg4Fmtp {
+            size_length: Some(64),
             ..Default::default()
         };
-        let params = RtpMpeg4Fmtp::default();
+        let layout = AuHeaderLayout::try_from(&params).unwrap();
+        let au_header = layout
+            .builder(AuPosition::First, 1 << 28, 0)
+            .unwrap()
+            .build();
         let mut reader = ByteReader::from_slice(&[0x11, 0x22, 0x33]);
         let section =
             AccessUnitSection::decode_with(&mut reader, (&[au_header], 1000, false, &params))
                 .unwrap();
         assert!(matches!(section.access_units_or_fragment, Either::Right(_)));
 
-        let max_au_header = AuHeader {
-            au_size: Some(u64::MAX),
-            ..Default::default()
-        };
+        let max_au_header = layout
+            .builder(AuPosition::First, u64::MAX, 0)
+            .unwrap()
+            .build();
         let mut tiny = ByteReader::from_slice(&[0x42]);
         let max_section =
             AccessUnitSection::decode_with(&mut tiny, (&[max_au_header], 1000, false, &params))

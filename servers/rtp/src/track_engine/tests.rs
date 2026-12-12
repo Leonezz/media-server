@@ -31,8 +31,7 @@ fn receiver_track_emits_periodic_rtcp_rr_even_when_publisher_sends_zero_rtcp() {
 
     // Feed 10 RTP packets (drop seq=5 to verify loss accounting in Receiver Report!)
     for seq in [1u16, 2, 3, 4, 6, 7, 8, 9, 10] {
-        let hdr = RtpHeaderBuilder::new()
-            .payload_type(96)
+        let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .sequence_number(seq)
             .timestamp(u32::from(seq) * 3000)
             .ssrc(0xBBBB_0002)
@@ -65,9 +64,9 @@ fn receiver_track_emits_periodic_rtcp_rr_even_when_publisher_sends_zero_rtcp() {
         })
         .expect("compound must contain ReceiverReport");
     assert_eq!(rr.sender_ssrc, 0xAAAA_0001);
-    assert_eq!(rr.report_blocks.len(), 1);
-    assert_eq!(rr.report_blocks[0].ssrc, 0xBBBB_0002);
-    assert_eq!(rr.report_blocks[0].cumulative_packet_lost, 1);
+    assert_eq!(rr.report_blocks().len(), 1);
+    assert_eq!(rr.report_blocks()[0].ssrc, 0xBBBB_0002);
+    assert_eq!(rr.report_blocks()[0].cumulative_packet_lost, 1);
 
     // Subsequent non-initial RTCP deadline advances by 5000ms (at jitter=1.0)
     assert!(track.poll_timeout() >= first_deadline + Duration::from_millis(5000));
@@ -94,8 +93,7 @@ fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
     .with_codec(96, "VP9");
 
     for seq in 1..=5u16 {
-        let hdr = RtpHeaderBuilder::new()
-            .payload_type(96)
+        let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .sequence_number(seq)
             .timestamp(u32::from(seq) * 3000)
             .ssrc(0x1111_2222)
@@ -128,11 +126,11 @@ fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
         .last_sr(lsr)
         .delay_since_last_sr(dlsr)
         .build();
-    let mut rr = RtcpReceiverReport::builder()
-        .report_blocks(vec![rb])
-        .build()
-        .unwrap();
-    rr.sender_ssrc = 0x3333_4444;
+    let rr = RtcpReceiverReport::builder()
+        .ssrc(0x3333_4444)
+        .report_block(rb)
+        .unwrap()
+        .build();
     let sdes = RtcpSourceDescriptionPacket::builder()
         .cname(0x3333_4444, "viewer".to_owned())
         .unwrap()

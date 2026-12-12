@@ -584,7 +584,7 @@ mod tests {
                 .unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
         let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-        let mut avcc = AvcDecoderConfigurationRecord::from((&sps, &pps));
+        let mut avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
         avcc.length_size_minus_one = 1; // 2-byte NALU length prefix on track 0!
         let avcc_bytes = avcc.encode_to_bytes().unwrap();
         let vpcc_bytes = VpCodecConfigurationRecord::vp8_default()

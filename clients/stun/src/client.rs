@@ -262,7 +262,8 @@ mod tests {
     use super::*;
     use client_utils::tap::MemoryTap;
     use stun_formats::{
-        attributes::rfc8489::XorMappedAddress, builder::MessageBuilder, header::TransactionId,
+        attributes::rfc8489::XorMappedAddress, builder::Signing, header::TransactionId,
+        methods::StunMethod,
     };
 
     #[tokio::test]
@@ -276,14 +277,10 @@ mod tests {
             let (_n1, _peer1) = server_sock.recv_from(&mut buf).await.unwrap();
             let (n2, peer2) = server_sock.recv_from(&mut buf).await.unwrap();
             let req = Message::decode(&buf[..n2]).unwrap();
-            let resp = MessageBuilder::new()
-                .binding()
-                .success()
-                .transaction_id(*req.transaction_id())
+            let resp = Message::success_response(&req)
                 .attr(&XorMappedAddress(peer2))
                 .unwrap()
-                .with_fingerprint()
-                .build()
+                .finish(Signing::fingerprint())
                 .unwrap()
                 .encode()
                 .unwrap();
@@ -300,12 +297,8 @@ mod tests {
             })
             .with_tap(tap.clone());
 
-        let req = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
-            .with_fingerprint()
-            .build()
+        let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::fingerprint())
             .unwrap();
         let done = client.request(server_addr, req).await.unwrap();
         // Karn's algorithm: 2 transmissions -> rtt is None

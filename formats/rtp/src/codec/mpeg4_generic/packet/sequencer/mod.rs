@@ -105,8 +105,9 @@ impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
 
         let au_headers = packet
             .au_header_section
-            .map(|item| item.au_headers)
-            .unwrap_or(vec![]);
+            .as_ref()
+            .map(|item| item.headers())
+            .unwrap_or_default();
         if au_headers.is_empty() {
             return Err(RtpError::Mpeg4SequenceFailed(
                 "invalid mpeg4 rtp packet: no au header found".to_owned(),

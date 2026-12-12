@@ -2,7 +2,6 @@
 //! `serverCertificateHashes` spec) and lock-free hot-reloading `ResolvesServerCert` manager.
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
     sync::Arc,
@@ -24,13 +23,13 @@ use rcgen::{
 use rustls::{
     ServerConfig as RustlsServerConfig,
     crypto::CryptoProvider,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
 
 use crate::{
-    config::MoqServerConfig,
+    config::{CertificateSource, MoqServerConfig},
     errors::{MoqServerError, MoqServerResult},
 };
 
@@ -141,43 +140,37 @@ impl DynamicMoqCertResolver {
         }))
     }
 
-    pub fn from_pem_files(
+    async fn from_pem_files(
         cert_path: &Path,
         key_path: &Path,
         provider: Arc<CryptoProvider>,
     ) -> MoqServerResult<Arc<Self>> {
-        let cert_pem = fs::read_to_string(cert_path).map_err(|e| {
-            MoqServerError::Tls(format!("failed to read cert_path {:?}: {e}", cert_path))
-        })?;
-        let key_pem = fs::read_to_string(key_path).map_err(|e| {
-            MoqServerError::Tls(format!("failed to read key_path {:?}: {e}", key_path))
-        })?;
+        let cert_pem = tokio::fs::read(cert_path)
+            .await
+            .map_err(|_| MoqServerError::Tls("cannot read certificate chain".into()))?;
+        let key_pem = tokio::fs::read(key_path)
+            .await
+            .map_err(|_| MoqServerError::Tls("cannot read private key".into()))?;
 
-        let certs = parse_pem_blocks(&cert_pem, "CERTIFICATE")
-            .into_iter()
-            .map(CertificateDer::from)
-            .collect::<Vec<_>>();
-        if certs.is_empty() {
-            return Err(MoqServerError::Tls(
-                "no PEM CERTIFICATE block found".to_owned(),
-            ));
-        }
-
-        let key_der = parse_pem_blocks(&key_pem, "PRIVATE KEY")
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                MoqServerError::Tls("no PKCS#8 PRIVATE KEY block found in key_path".to_owned())
-            })?;
-
-        let leaf_der = certs[0].as_ref().to_vec();
-        let sha256_hex = sha256_lower_hex(&leaf_der);
+        let certs = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MoqServerError::Tls("invalid PEM certificate chain".into()))?;
+        let leaf_der = certs
+            .first()
+            .ok_or_else(|| MoqServerError::Tls("empty PEM certificate chain".into()))?
+            .as_ref()
+            .to_vec();
+        let key_der = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+            .map_err(|_| MoqServerError::Tls("expected a PKCS#8 PEM private key".into()))?;
         let signing_key = provider
             .key_provider
-            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
-            .map_err(|e| MoqServerError::Tls(format!("load private key failed: {e}")))?;
-
+            .load_private_key(PrivateKeyDer::Pkcs8(key_der))
+            .map_err(|_| MoqServerError::Tls("invalid PKCS#8 private key".into()))?;
+        let sha256_hex = sha256_lower_hex(&leaf_der);
         let certified_key = Arc::new(CertifiedKey::new(certs, signing_key));
+        certified_key
+            .keys_match()
+            .map_err(|_| MoqServerError::Tls("certificate does not match private key".into()))?;
         Ok(Arc::new(Self {
             active: Arc::new(ArcSwap::from_pointee(ActiveCertBundle {
                 certified_key,
@@ -271,14 +264,18 @@ fn build_ephemeral_bundle(provider: &CryptoProvider) -> MoqServerResult<ActiveCe
 }
 
 #[allow(deprecated)]
-pub fn build_quic_server_config(
+pub async fn build_quic_server_config(
     cfg: &MoqServerConfig,
 ) -> MoqServerResult<(quinn_proto::ServerConfig, Arc<DynamicMoqCertResolver>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let resolver = if let (Some(cert_p), Some(key_p)) = (&cfg.cert_path, &cfg.key_path) {
-        DynamicMoqCertResolver::from_pem_files(cert_p, key_p, provider.clone())?
-    } else {
-        DynamicMoqCertResolver::generate_ephemeral(provider.clone())?
+    let resolver = match &cfg.certificate {
+        CertificateSource::Pem(paths) => {
+            DynamicMoqCertResolver::from_pem_files(&paths.cert, &paths.key, provider.clone())
+                .await?
+        }
+        CertificateSource::Ephemeral => {
+            DynamicMoqCertResolver::generate_ephemeral(provider.clone())?
+        }
     };
 
     let mut tls_cfg = RustlsServerConfig::builder_with_provider(provider)
@@ -306,9 +303,7 @@ pub fn build_quic_server_config(
     transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
     transport.datagram_receive_buffer_size(Some(1_048_576));
     transport.datagram_send_buffer_size(1_048_576);
-    if let Ok(idle) = Duration::from_millis(cfg.idle_timeout_ms).try_into() {
-        transport.max_idle_timeout(Some(idle));
-    }
+    transport.max_idle_timeout(Some(cfg.idle_timeout));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     server_cfg.transport = Arc::new(transport);
 
@@ -323,29 +318,4 @@ fn sha256_lower_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
-}
-
-fn parse_pem_blocks(pem: &str, label_suffix: &str) -> Vec<Vec<u8>> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let mut out = Vec::new();
-    let mut in_block = false;
-    let mut b64 = String::new();
-    for line in pem.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with(&format!("{label_suffix}-----"))
-        {
-            in_block = true;
-            b64.clear();
-        } else if trimmed.starts_with("-----END ")
-            && trimmed.ends_with(&format!("{label_suffix}-----"))
-        {
-            in_block = false;
-            if let Ok(der) = STANDARD.decode(&b64) {
-                out.push(der);
-            }
-        } else if in_block {
-            b64.push_str(trimmed);
-        }
-    }
-    out
 }

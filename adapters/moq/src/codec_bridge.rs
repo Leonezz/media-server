@@ -43,7 +43,7 @@ pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264
     let record = if let Some(rec) = &cfg.avc_decoder_configuration_record {
         rec.clone()
     } else if let (Some(sps), Some(pps)) = (&cfg.sps, &cfg.pps) {
-        AvcDecoderConfigurationRecord::from((sps, pps))
+        AvcDecoderConfigurationRecord::try_from((sps, pps))?
     } else {
         return Err(MoqAdapterError::UnsupportedCodec(
             "H264VideoConfig lacks both AvcDecoderConfigurationRecord and SPS/PPS".to_owned(),
@@ -496,7 +496,7 @@ pub fn parse_h264_payload_auto(
                     .get_chroma_format_idc()
                     .unwrap_or(ChromaFormatIdc::Chroma420);
                 if let Ok(pps) = Pps::try_from((chroma, &pps_nalu)) {
-                    let avcc = AvcDecoderConfigurationRecord::from((&sps, &pps));
+                    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps))?;
                     Some((sps_raw, pps_raw, VideoConfig::from(avcc)))
                 } else {
                     None

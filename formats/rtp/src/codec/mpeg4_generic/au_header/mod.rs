@@ -1,4 +1,5 @@
-use builder::AuHeaderBuilder;
+use super::errors::{RtpMpeg4Error, RtpMpeg4Result};
+pub use builder::{AuHeaderBuilder, AuHeaderLayout, AuPosition};
 use wire_codec::WireSchema;
 
 pub mod builder;
@@ -23,21 +24,40 @@ pub mod writer;
 /// +---------------------------------------+
 /// |            Stream-state               |
 /// +---------------------------------------+
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuHeader {
-    pub bits_cnt: u64,
-    pub au_size: Option<u64>,
-    pub au_index: Option<u64>,
-    pub au_index_delta: Option<u64>,
-    pub cts_delta: Option<u64>,
-    pub dts_delta: Option<u64>,
-    pub rap_flag: Option<bool>,
-    pub stream_state: Option<u64>,
+    layout: AuHeaderLayout,
+    position: AuPosition,
+    pub(super) au_size: Option<u64>,
+    pub(super) au_index: Option<u64>,
+    pub(super) au_index_delta: Option<u64>,
+    pub(super) cts_delta: Option<u64>,
+    dts_delta: Option<u64>,
+    rap_flag: Option<bool>,
+    stream_state: Option<u64>,
 }
 
 impl AuHeader {
-    pub fn builder() -> AuHeaderBuilder {
-        AuHeaderBuilder::new()
+    pub fn au_size(&self) -> Option<u64> {
+        self.au_size
+    }
+    pub fn au_index(&self) -> Option<u64> {
+        self.au_index
+    }
+    pub fn au_index_delta(&self) -> Option<u64> {
+        self.au_index_delta
+    }
+    pub fn cts_delta(&self) -> Option<u64> {
+        self.cts_delta
+    }
+    pub fn dts_delta(&self) -> Option<u64> {
+        self.dts_delta
+    }
+    pub fn rap_flag(&self) -> Option<bool> {
+        self.rap_flag
+    }
+    pub fn stream_state(&self) -> Option<u64> {
+        self.stream_state
     }
 }
 
@@ -48,6 +68,126 @@ impl AuHeader {
 #[derive(Debug, WireSchema)]
 #[wire(name = "au_header_section")]
 pub struct AuHeaderSection {
-    pub au_headers_length: u64,
-    pub au_headers: Vec<AuHeader>,
+    au_headers_length: u16,
+    au_headers: Vec<AuHeader>,
+}
+
+impl AuHeaderSection {
+    pub fn try_new(au_headers: Vec<AuHeader>) -> RtpMpeg4Result<Self> {
+        let first = au_headers.first().ok_or(RtpMpeg4Error::AccessUnitEmpty)?;
+        let mut bits = 0u16;
+        for (i, header) in au_headers.iter().enumerate() {
+            let valid_position = match header.position {
+                AuPosition::First => i == 0,
+                AuPosition::Following => i != 0,
+                AuPosition::Fragment { .. } => au_headers.len() == 1,
+            };
+            if !valid_position || header.layout != first.layout {
+                return Err(RtpMpeg4Error::SyntaxError(
+                    "inconsistent AU header layout or position".into(),
+                ));
+            }
+            bits = bits
+                .checked_add(header.bits_len())
+                .ok_or_else(|| RtpMpeg4Error::SyntaxError("AU headers exceed 65535 bits".into()))?;
+        }
+        Ok(Self {
+            au_headers_length: bits,
+            au_headers,
+        })
+    }
+
+    pub fn headers(&self) -> &[AuHeader] {
+        &self.au_headers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::mpeg4_generic::parameters::{mode::Mode, rfc3640::RtpMpeg4Fmtp};
+    use tokio_util::bytes::BytesMut;
+    use wire_codec::{ByteWriter, WireDecodeWith, WireEncodeWith};
+
+    #[test]
+    fn size_zero_keeps_index_and_following_uses_delta() {
+        let params = RtpMpeg4Fmtp {
+            mode: Mode::Generic,
+            size_length: Some(0),
+            index_length: Some(3),
+            index_delta_length: Some(2),
+            cts_delta_length: Some(4),
+            dts_delta_length: Some(3),
+            random_access_indication: Some(true),
+            stream_state_indication: Some(2),
+            ..Default::default()
+        };
+        let layout = AuHeaderLayout::try_from(&params).unwrap();
+        let first = layout
+            .builder(AuPosition::First, 42, 7)
+            .unwrap()
+            .rap_flag(true)
+            .build();
+        assert_eq!(
+            (first.au_size(), first.au_index(), first.au_index_delta()),
+            (None, Some(7), None)
+        );
+        let next = layout
+            .builder(AuPosition::Following, 42, 3)
+            .unwrap()
+            .cts_delta(15)
+            .unwrap()
+            .dts_delta(7)
+            .unwrap()
+            .stream_state(3)
+            .unwrap()
+            .build();
+        assert_eq!((next.au_index(), next.au_index_delta()), (None, Some(3)));
+        let section = AuHeaderSection::try_new(vec![first, next]).unwrap();
+        let bytes = section.encode_with_to_bytes(&params).unwrap();
+        assert_eq!(bytes.len(), section.encoded_len());
+        let decoded = AuHeaderSection::decode_with_from_bytes(bytes, &params).unwrap();
+        assert_eq!(decoded.headers(), section.headers());
+        assert!(layout.builder(AuPosition::First, 1, 8).is_err());
+        assert!(layout.builder(AuPosition::Following, 1, 4).is_err());
+        assert!(
+            layout
+                .builder(AuPosition::First, 1, 0)
+                .unwrap()
+                .cts_delta(1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_layout_or_section_cannot_overread_or_partially_write() {
+        let params = RtpMpeg4Fmtp::default();
+        let layout = AuHeaderLayout::try_from(&params).unwrap();
+        assert!(layout.builder(AuPosition::First, 8192, 0).is_err());
+        let first = layout.builder(AuPosition::First, 8191, 0).unwrap().build();
+        let next = layout.builder(AuPosition::Following, 1, 1).unwrap().build();
+        let mut too_many = vec![first.clone()];
+        too_many.extend(vec![next; 4095]);
+        assert!(AuHeaderSection::try_new(too_many).is_err());
+        let section = AuHeaderSection::try_new(vec![first]).unwrap();
+        let mut output = BytesMut::new();
+        let invalid = RtpMpeg4Fmtp {
+            size_length: Some(u64::MAX),
+            ..params.clone()
+        };
+        assert!(
+            section
+                .encode_with(&mut ByteWriter::new(&mut output), &invalid)
+                .is_err()
+        );
+        assert!(output.is_empty());
+        assert!(AuHeaderSection::decode_with_from_slice(&[0, 15, 0, 0], &params).is_err());
+        let empty = RtpMpeg4Fmtp {
+            size_length: None,
+            index_length: None,
+            index_delta_length: None,
+            ..params
+        };
+        assert!(AuHeaderSection::decode_with_from_slice(&[0, 1, 0], &empty).is_err());
+    }
 }

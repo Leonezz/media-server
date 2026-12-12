@@ -17,7 +17,6 @@ use crate::{
         RawAttribute, StunAttributeExt, padded_len,
         rfc8489::{FINGERPRINT_XOR_MASK, Fingerprint, MessageIntegrity, MessageIntegritySha256},
     },
-    builder::MessageBuilder,
     errors::{StunMessageError, StunMessageResult},
     header::{MessageClass, MessageHeader, TransactionId},
     methods::StunMethod,
@@ -50,24 +49,23 @@ impl fmt::Debug for Message {
 }
 
 impl Message {
-    pub fn builder() -> MessageBuilder {
-        MessageBuilder::new()
+    pub(crate) fn empty(header: MessageHeader) -> Self {
+        Self {
+            header,
+            attributes: Vec::new(),
+        }
     }
 
-    pub fn new(mut header: MessageHeader, attributes: Vec<RawAttribute>) -> Self {
-        let body_len: usize = attributes.iter().map(RawAttribute::wire_len).sum();
-        header.message_length = body_len as u16;
-        Self { header, attributes }
+    pub(crate) fn push(&mut self, attr: RawAttribute) -> StunMessageResult<()> {
+        self.header.message_length =
+            RawAttribute::extend_body_len(self.header.message_length, attr.value.len())?;
+        self.attributes.push(attr);
+        Ok(())
     }
 
     #[inline]
     pub fn wire_len(&self) -> usize {
-        MessageHeader::LEN
-            + self
-                .attributes
-                .iter()
-                .map(RawAttribute::wire_len)
-                .sum::<usize>()
+        MessageHeader::LEN + usize::from(self.header.message_length)
     }
 
     pub fn header(&self) -> &MessageHeader {
@@ -182,7 +180,9 @@ impl Message {
             return false;
         };
 
-        let adjusted_len = (mi_pos + 24 - MessageHeader::LEN) as u16;
+        let Ok(adjusted_len) = u16::try_from(mi_pos + 24 - MessageHeader::LEN) else {
+            return false;
+        };
         let mut signed = raw[..mi_pos].to_vec();
         signed[2..4].copy_from_slice(&adjusted_len.to_be_bytes());
         let computed = utils::crypto::hmac::sha1_hmac(key, &signed);
@@ -241,19 +241,20 @@ impl WireEncode for Message {
     }
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u16_be(u16::from(self.header.stun_message_type));
-        let len_slot = writer.reserve_u16_be();
-        writer.write_u32_be(self.header.magic_cookie);
-        writer.write_slice(&self.header.transaction_id.0);
-        let body_start = writer.len();
+        // Both decoding and construction maintain this invariant. Validate the full
+        // layout before touching a caller-owned destination.
+        let len = self.attributes.iter().try_fold(0, |len, attr| {
+            RawAttribute::extend_body_len(len, attr.value.len())
+        })?;
+        if len != self.header.message_length {
+            return Err(StunMessageError::InvalidMessage(
+                "inconsistent body length".into(),
+            ));
+        }
+        self.header.encode(writer)?;
         for attr in &self.attributes {
             attr.encode(writer)?;
         }
-        let body_len_usize = writer.len() - body_start;
-        let body_len = u16::try_from(body_len_usize).map_err(|_| {
-            StunMessageError::InvalidMessage(format!("stun body too large: {}", body_len_usize))
-        })?;
-        writer.patch_u16_be(len_slot, body_len);
         Ok(())
     }
 }
@@ -282,5 +283,33 @@ impl Decoder for MessageFramed {
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         FramedWireCodec::<Message>::new().decode(src)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inconsistent_length_is_rejected_before_writing() {
+        let mut msg = Message::request(StunMethod::BINDING, TransactionId::new([0; 12]))
+            .finish(crate::builder::Signing::default())
+            .unwrap();
+        msg.attributes.push(RawAttribute {
+            attr_type: 1,
+            value: vec![0; 65532],
+        });
+        let mut buf = BytesMut::from(&b"prefix"[..]);
+        assert!(matches!(
+            WireEncode::encode(&msg, &mut ByteWriter::new(&mut buf)),
+            Err(StunMessageError::MessageTooLong)
+        ));
+        assert_eq!(buf.as_ref(), b"prefix");
+        msg.attributes[0].value.clear();
+        assert!(matches!(
+            WireEncode::encode(&msg, &mut ByteWriter::new(&mut buf)),
+            Err(StunMessageError::InvalidMessage(_))
+        ));
+        assert_eq!(buf.as_ref(), b"prefix");
     }
 }

@@ -1,10 +1,7 @@
 use tokio_util::bytes::Buf;
 use wire_codec::ByteReader;
 
-use crate::{
-    consts::common::{CR, LF},
-    errors::RtspMessageError,
-};
+use crate::{consts::common::LF, errors::RtspMessageError};
 
 /// Non-destructively scan `reader` for `\n` (`0x0A`) and consume through `\n`,
 /// returning `Ok(None)` without mutating `reader` if a complete line has not arrived yet.
@@ -30,13 +27,4 @@ pub(crate) fn try_read_line<B: Buf + Clone>(
     }
     let bytes = reader.read_bytes(line_len)?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-pub(crate) fn skip_empty_lines<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-) -> Result<(), RtspMessageError> {
-    while matches!(reader.peek_u8(), Ok(CR | LF)) {
-        reader.advance(1)?;
-    }
-    Ok(())
 }

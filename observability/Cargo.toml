@@ -36,10 +36,13 @@ cpu-stats = ["enabled", "dep:libc"]
 # Optional on-demand SIGPROF CPU stack sampling & Flamegraph generation
 cpu-profiling = ["cpu-stats", "dep:pprof", "dep:fxprof-processed-profile", "tokio/time", "tokio/rt"]
 
+# Parse endpoints in the application even when export is disabled.
+otlp-config = ["dep:url"]
+
 # Optional OpenTelemetry OTLP/HTTP v1 trace exporter (Jaeger / Grafana Tempo / Collector)
 otlp = [
     "enabled",
-    "dep:url",
+    "otlp-config",
     "dep:sha2",
     "dep:rand",
     "tokio/macros",

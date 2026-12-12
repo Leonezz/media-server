@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use futures::{SinkExt, StreamExt};
@@ -19,14 +20,16 @@ use turn_formats::message::{Message, MessageFramed};
 
 use crate::{
     errors::{TurnSessionError, TurnSessionResult},
+    five_tuple::FiveTuple,
+    pending::{RelayAddresses, Reservations},
     session::Session,
 };
 
 pub struct TurnServer {
     protocol: iana_formats::protocol_numbers::Protocol,
     address: SocketAddr,
-    ipv4_address: SocketAddrV4,
-    ipv6_address: SocketAddrV6,
+    relays: RelayAddresses,
+    reservations: Reservations,
     auth: SharedAuthMiddleware,
     obs_hub: ObservabilityHub,
 }
@@ -49,8 +52,11 @@ impl TurnServer {
         Ok(Self {
             protocol,
             address,
-            ipv4_address,
-            ipv6_address,
+            relays: RelayAddresses {
+                ipv4: ipv4_address,
+                ipv6: ipv6_address,
+            },
+            reservations: Reservations::default(),
             auth: noop_auth_middleware(),
             obs_hub: ObservabilityHub::noop(),
         })
@@ -87,9 +93,11 @@ impl TurnServer {
         let mut sessions: HashMap<SocketAddr, mpsc::Sender<Message>> = HashMap::new();
         let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<SocketAddr>();
         let mut recv_buf = vec![0u8; 65536];
+        let mut cleanup = tokio::time::interval(Duration::from_secs(1));
 
         loop {
             tokio::select! {
+                _ = cleanup.tick() => self.reservations.expire(Instant::now()),
                 recv = socket.recv_from(&mut recv_buf) => {
                     let (n, remote_addr) = recv?;
                     let Ok(msg) = Message::decode(&recv_buf[..n]) else {
@@ -130,11 +138,9 @@ impl TurnServer {
                     });
 
                     let session = Session::new(
-                        self.protocol,
-                        local_addr,
-                        remote_addr,
-                        self.ipv4_address,
-                        self.ipv6_address,
+                        FiveTuple::new(self.protocol, local_addr, remote_addr),
+                        self.relays,
+                        self.reservations.clone(),
                         out_tx,
                         in_rx,
                     )
@@ -161,46 +167,40 @@ impl TurnServer {
         let local_addr = listener.local_addr()?;
         tracing::info!("TURN server listening on tcp://{}", local_addr);
 
+        let mut cleanup = tokio::time::interval(Duration::from_secs(1));
         loop {
-            let (stream, remote_addr) = listener.accept().await?;
+            let (stream, remote_addr) = tokio::select! {
+                _ = cleanup.tick() => {
+                    self.reservations.expire(Instant::now());
+                    continue;
+                }
+                connection = listener.accept() => connection?,
+            };
             let _ = stream.set_nodelay(true);
-            let auth = Arc::clone(&self.auth);
-            let obs_hub = self.obs_hub.clone();
-            let protocol = self.protocol;
-            let ipv4 = self.ipv4_address;
-            let ipv6 = self.ipv6_address;
-            tokio::spawn(async move {
-                handle_tcp_session(
-                    stream,
-                    protocol,
-                    local_addr,
-                    remote_addr,
-                    ipv4,
-                    ipv6,
-                    auth,
-                    obs_hub,
-                )
-                .await;
-            });
+            tokio::spawn(handle_tcp_session(
+                stream,
+                FiveTuple::new(self.protocol, local_addr, remote_addr),
+                self.relays,
+                self.reservations.clone(),
+                Arc::clone(&self.auth),
+                self.obs_hub.clone(),
+            ));
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_tcp_session(
     stream: TcpStream,
-    protocol: iana_formats::protocol_numbers::Protocol,
-    local_addr: SocketAddr,
-    remote_addr: SocketAddr,
-    ipv4: SocketAddrV4,
-    ipv6: SocketAddrV6,
+    tuple: FiveTuple,
+    addresses: RelayAddresses,
+    reservations: Reservations,
     auth: SharedAuthMiddleware,
     obs_hub: ObservabilityHub,
 ) {
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
 
-    let session = Session::new(protocol, local_addr, remote_addr, ipv4, ipv6, out_tx, in_rx)
+    let session = Session::new(tuple, addresses, reservations, out_tx, in_rx)
         .with_auth(auth)
         .with_observability(obs_hub);
 

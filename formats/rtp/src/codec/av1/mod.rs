@@ -17,7 +17,7 @@ use wire_codec::{ByteReader, ByteWriter, WireDecode};
 
 use crate::{
     errors::RtpError,
-    header::{RtpHeader, RtpHeaderBuilder},
+    header::{PayloadType, RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
         packetizer::{
@@ -285,10 +285,8 @@ pub struct RtpAv1Packetizer {
 }
 
 impl RtpAv1Packetizer {
-    pub fn new(mtu: usize, ssrc: u32, payload_type: u8) -> Self {
-        let header = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(payload_type)
+    pub fn new(mtu: usize, ssrc: u32, payload_type: PayloadType) -> Self {
+        let header = RtpHeaderBuilder::new(payload_type)
             .sequence_number(random_u16())
             .timestamp(random_u32())
             .ssrc(ssrc)
@@ -306,7 +304,11 @@ impl RtpAv1Packetizer {
     }
 
     pub fn with_mtu_and_ssrc(mtu: usize, ssrc: u32) -> Self {
-        Self::new(mtu, ssrc, AV1_VIDEO)
+        Self::new(
+            mtu,
+            ssrc,
+            AV1_VIDEO.try_into().expect("static RTP payload type"),
+        )
     }
 
     fn packed_elements_wire_len(elements: &[Bytes]) -> usize {

@@ -45,7 +45,7 @@ pub trait RtcpPacketTrait {
     fn csrc_list(&self) -> Vec<u32>;
     fn payload_type(&self) -> RtcpPayloadType;
     fn sender_info(&self) -> Option<SenderInfo>;
-    fn report_blocks(&self) -> Option<Vec<ReportBlock>>;
+    fn report_blocks(&self) -> Option<&[ReportBlock]>;
     fn sde_chunks(&self) -> Option<Vec<sdes::SDESChunk>>;
 }
 
@@ -124,14 +124,18 @@ impl RtcpPacketTrait for RtcpPacket {
 
     fn csrc_list(&self) -> Vec<u32> {
         match self {
-            RtcpPacket::ReceiverReport(packet) => {
-                packet.report_blocks.iter().map(|item| item.ssrc).collect()
-            }
-            RtcpPacket::SenderReport(packet) => {
-                packet.report_blocks.iter().map(|item| item.ssrc).collect()
-            }
+            RtcpPacket::ReceiverReport(packet) => packet
+                .report_blocks()
+                .iter()
+                .map(|item| item.ssrc)
+                .collect(),
+            RtcpPacket::SenderReport(packet) => packet
+                .report_blocks()
+                .iter()
+                .map(|item| item.ssrc)
+                .collect(),
             RtcpPacket::SourceDescription(packet) => {
-                packet.chunks.iter().map(|item| item.ssrc).collect()
+                packet.chunks().iter().map(|item| item.ssrc).collect()
             }
             RtcpPacket::Bye(packet) => packet.ssrc_list.clone(),
             RtcpPacket::App(_) => vec![],
@@ -141,10 +145,10 @@ impl RtcpPacketTrait for RtcpPacket {
         }
     }
 
-    fn report_blocks(&self) -> Option<Vec<ReportBlock>> {
+    fn report_blocks(&self) -> Option<&[ReportBlock]> {
         match self {
-            RtcpPacket::ReceiverReport(packet) => Some(packet.report_blocks.clone()),
-            RtcpPacket::SenderReport(packet) => Some(packet.report_blocks.clone()),
+            RtcpPacket::ReceiverReport(packet) => Some(packet.report_blocks()),
+            RtcpPacket::SenderReport(packet) => Some(packet.report_blocks()),
             _ => None,
         }
     }
@@ -158,7 +162,7 @@ impl RtcpPacketTrait for RtcpPacket {
 
     fn sde_chunks(&self) -> Option<Vec<sdes::SDESChunk>> {
         match self {
-            RtcpPacket::SourceDescription(packet) => Some(packet.chunks.clone()),
+            RtcpPacket::SourceDescription(packet) => Some(packet.chunks().to_vec()),
             _ => None,
         }
     }

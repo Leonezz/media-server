@@ -37,7 +37,7 @@ impl FromStr for IceMode {
 }
 
 /// ICE server advertisement & Full-ICE gatherer entry (`stun:` or `turn:` URI).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IceServerConfig {
     pub url: String,
     #[serde(default)]
@@ -46,6 +46,12 @@ pub struct IceServerConfig {
     pub credential: Option<String>,
     #[serde(default)]
     pub credential_type: Option<String>,
+}
+
+impl std::fmt::Debug for IceServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceServerConfig").finish_non_exhaustive()
+    }
 }
 
 impl IceServerConfig {

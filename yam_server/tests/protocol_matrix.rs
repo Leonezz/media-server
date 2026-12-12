@@ -14,13 +14,13 @@ use codec_common::{
     video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
 };
 use futures::{StreamExt, future::join_all};
-use http_server::{config::HttpServerConfig, server::HttpServer};
+use http_server::server::HttpServer;
 use httpflv_client::client::HttpFlvClient;
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_formats::{codec_id::WebCodecsCodec, msf::MsfCatalogDocument};
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use rtsp_client::client::RtspClient;
-use rtsp_server::{config::RtspServerConfig, server::RtspServer};
+use rtsp_server::server::RtspServer;
 use server_utils::service_bus::ServiceBus;
 use stream_center::{
     events::PublishRequest,
@@ -57,16 +57,15 @@ impl Services {
         let bus = ServiceBus::new();
         let server = WebRtcServer::new(
             WebRtcServerConfig {
-                address: ip.to_string(),
+                address: "127.0.0.1".parse().unwrap(),
                 port: 0,
-                candidate_ips: vec![ip.into()],
+                candidate_ips: "127.0.0.1".parse().unwrap(),
                 enable_tcp: false,
                 ..Default::default()
             },
             tx.clone(),
             bus.clone(),
         )
-        .unwrap()
         .prepare()
         .await
         .unwrap();
@@ -75,41 +74,29 @@ impl Services {
 
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let http = listener.local_addr().unwrap().port();
-        let server = HttpServer::new(
-            HttpServerConfig {
-                address: ip.into(),
-                port: http,
-                workers: 2,
-            },
-            tx.clone(),
-            bus,
-        );
+        let server = HttpServer::try_new(listener, tx.clone(), bus).unwrap();
         let stop = shutdown.clone();
-        tasks.spawn(async move { server.serve_until(listener, stop).await.unwrap() });
+        tasks.spawn(async move { server.run_until(stop).await.unwrap() });
 
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let rtsp = listener.local_addr().unwrap().port();
-        let server = RtspServer::new(
-            tx.clone(),
-            RtspServerConfig {
-                address: ip.into(),
-                port: rtsp,
-            },
-        );
+        let server = RtspServer::new(listener, tx.clone());
         let stop = shutdown.clone();
-        tasks.spawn(async move { server.serve_until(listener, stop).await.unwrap() });
+        tasks.spawn(async move { server.run_until(stop).await.unwrap() });
 
-        let mut server = MoqServer::new(
+        let server = MoqServer::new(
             MoqServerConfig {
-                enable: true,
                 address: ip.into(),
                 port: 0,
                 ..Default::default()
             },
             tx,
-        )
-        .unwrap();
-        let moq = server.bind().unwrap();
+        );
+        let server = server
+            .prepare(&tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        let moq = server.bound_port();
         let pins = server.cert_hashes_handle().current_sha256_hashes();
         let stop = shutdown.clone();
         tasks.spawn(async move { server.run_until(stop).await.unwrap() });

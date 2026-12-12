@@ -18,16 +18,17 @@ mod tests {
 
     use stun_formats::{
         attributes::{
-            RawAttribute,
+            StunAttributeExt,
             rfc8445::{IceControlled, IceControlling, Priority, UseCandidate},
             rfc8489::{ErrorCode, UnknownAttributes, Username, XorMappedAddress},
         },
-        builder::MessageBuilder,
+        builder::Signing,
         error_codes::{
             ERROR_CODE_BAD_REQUEST, ERROR_CODE_ROLE_CONFLICT, ERROR_CODE_UNKNOWN_ATTRIBUTE,
         },
         header::{MessageClass, TransactionId},
         message::Message as StunMessage,
+        methods::StunMethod,
     };
     use stun_proto::tx_pool::extract_transaction_tag;
     use webrtc_formats::sdp_extension::rfc8445::Candidate;
@@ -35,6 +36,23 @@ mod tests {
     use crate::{transport::TransportId, types::IceMode};
 
     use super::*;
+
+    struct UnknownRequired;
+    impl StunAttributeExt for UnknownRequired {
+        const ATTR_TYPE: u16 = 0x0077;
+        fn encode_value(
+            &self,
+            _: &TransactionId,
+        ) -> stun_formats::errors::StunMessageResult<Vec<u8>> {
+            Ok(vec![0; 4])
+        }
+        fn decode_value(
+            _: &[u8],
+            _: &TransactionId,
+        ) -> stun_formats::errors::StunMessageResult<Self> {
+            Ok(Self)
+        }
+    }
 
     #[test]
     fn test_ice_lite_compliance_400_420_487_consent_and_zero_downtime_restart() {
@@ -52,12 +70,8 @@ mod tests {
         let client_b: SocketAddr = "192.168.1.42:59999".parse().unwrap();
 
         // 1. Missing USERNAME/MESSAGE-INTEGRITY -> 400 Bad Request
-        let req_400 = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
-            .with_fingerprint()
-            .build()
+        let req_400 = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::fingerprint())
             .unwrap()
             .encode()
             .unwrap();
@@ -69,16 +83,12 @@ mod tests {
         );
 
         // 2. Unknown comprehension-required attribute 0x0077 -> 420 Unknown Attribute
-        let req_420 = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let req_420 = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username(format!("{}:remUfrag", agent.local_ufrag())))
             .unwrap()
-            .raw_attr(RawAttribute::new(0x0077, vec![0; 4]))
-            .with_short_term_integrity(agent.local_pwd())
-            .with_fingerprint()
-            .build()
+            .attr(&UnknownRequired)
+            .unwrap()
+            .finish(Signing::fingerprint().with_short_term_integrity(agent.local_pwd()))
             .unwrap()
             .encode()
             .unwrap();
@@ -94,17 +104,12 @@ mod tests {
         );
 
         // 3. Peer sends ICE-CONTROLLED -> 487 Role Conflict
-        let req_487 = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let req_487 = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username(format!("{}:remUfrag", agent.local_ufrag())))
             .unwrap()
             .attr(&IceControlled(999))
             .unwrap()
-            .with_short_term_integrity(agent.local_pwd())
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_short_term_integrity(agent.local_pwd()))
             .unwrap()
             .encode()
             .unwrap();
@@ -116,10 +121,7 @@ mod tests {
         );
 
         // 4. Nominated check on client_a -> state Completed, un-nominated check from client_b does NOT hijack peer_addr!
-        let req_nom = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let req_nom = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username(format!("{}:remUfrag", agent.local_ufrag())))
             .unwrap()
             .attr(&Priority(0x6e00_1eff))
@@ -128,9 +130,7 @@ mod tests {
             .unwrap()
             .attr(&UseCandidate)
             .unwrap()
-            .with_short_term_integrity(agent.local_pwd())
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_short_term_integrity(agent.local_pwd()))
             .unwrap()
             .encode()
             .unwrap();
@@ -144,17 +144,12 @@ mod tests {
         assert_eq!(agent.peer_addr(), Some(client_a));
         assert_eq!(agent.state(), IceState::Completed);
 
-        let req_unnom_b = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let req_unnom_b = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username(format!("{}:remUfrag", agent.local_ufrag())))
             .unwrap()
             .attr(&IceControlling(12345))
             .unwrap()
-            .with_short_term_integrity(agent.local_pwd())
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_short_term_integrity(agent.local_pwd()))
             .unwrap()
             .encode()
             .unwrap();
@@ -178,17 +173,12 @@ mod tests {
         assert_ne!(new_creds.ufrag, old_ufrag);
         assert_eq!(agent.peer_addr(), Some(client_a));
 
-        let req_old_grace = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let req_old_grace = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username(format!("{}:remUfrag", old_ufrag)))
             .unwrap()
             .attr(&IceControlling(12345))
             .unwrap()
-            .with_short_term_integrity(&old_pwd)
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_short_term_integrity(&old_pwd))
             .unwrap()
             .encode()
             .unwrap();

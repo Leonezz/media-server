@@ -1,500 +1,250 @@
-use std::{env, net::IpAddr, path::PathBuf};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
-use config::{Config, ConfigError, Environment, File};
-use observability::normalize_otlp_traces_endpoint;
-use serde::Deserialize;
-use server_utils::contracts::webrtc::{IceMode, IceServerConfig};
+use moq_server::config::{CertificateSource, MoqServerConfig};
+use observability::{OtlpConfig, OtlpEndpoint};
+use rtmp_server::config::RtmpSessionConfig;
+use webrtc_server::config::WebRtcServerConfig;
 
 use crate::{
     cli::AppCli,
     errors::{AppError, AppResult},
 };
 
-#[derive(Debug, Clone, Deserialize)]
+mod input;
+#[cfg(test)]
+mod tests;
+use input::RawAppConfig;
+
 pub struct LoggerSection {
-    #[serde(default = "default_log_level")]
-    pub level: String,
-    #[serde(default = "default_log_dir")]
+    pub level: tracing::Level,
     pub dir: PathBuf,
 }
 
-fn default_log_level() -> String {
-    "info".to_owned()
-}
-
-fn default_log_dir() -> PathBuf {
-    PathBuf::from("./logs/")
-}
-
-impl Default for LoggerSection {
-    fn default() -> Self {
-        Self {
-            level: default_log_level(),
-            dir: default_log_dir(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(unused)]
-pub(crate) struct RtmpServer {
-    pub(crate) enable: bool,
-    pub(crate) address: IpAddr,
-    pub(crate) port: u16,
-    pub(crate) chunk_size: u32,
-    pub(crate) write_timeout_ms: u64,
-    pub(crate) read_timeout_ms: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(unused)]
-pub(crate) struct HttpServer {
-    pub(crate) enable: bool,
-    pub(crate) address: IpAddr,
-    pub(crate) port: u16,
-    pub(crate) workers: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(unused)]
-pub(crate) struct RtspServer {
-    pub(crate) enable: bool,
-    pub(crate) address: IpAddr,
-    pub(crate) port: u16,
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(unused)]
-pub(crate) struct WebRtcServer {
-    #[serde(default)]
-    pub(crate) enable: bool,
-    #[serde(default = "default_webrtc_address")]
-    pub(crate) address: IpAddr,
-    #[serde(default = "default_webrtc_port")]
-    pub(crate) port: u16,
-    #[serde(default = "default_webrtc_candidate_ips")]
-    pub(crate) candidate_ips: String,
-    #[serde(default)]
-    pub(crate) announced_ips: String,
-    #[serde(default = "default_webrtc_ice_mode")]
-    pub(crate) ice_mode: String,
-    #[serde(default = "default_webrtc_enable_tcp")]
-    pub(crate) enable_tcp: bool,
-    #[serde(default = "default_webrtc_ice_timeout_ms")]
-    pub(crate) ice_timeout_ms: u64,
-    #[serde(default)]
-    pub(crate) ice_servers: String,
-}
-
-fn default_webrtc_address() -> IpAddr {
-    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-}
-
-fn default_webrtc_port() -> u16 {
-    8000
-}
-
-fn default_webrtc_candidate_ips() -> String {
-    "auto".to_string()
-}
-
-fn default_webrtc_ice_mode() -> String {
-    "lite".to_string()
-}
-
-fn default_webrtc_enable_tcp() -> bool {
-    true
-}
-
-fn default_webrtc_ice_timeout_ms() -> u64 {
-    30_000
-}
-
-impl Default for WebRtcServer {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            address: default_webrtc_address(),
-            port: default_webrtc_port(),
-            candidate_ips: default_webrtc_candidate_ips(),
-            announced_ips: String::new(),
-            ice_mode: default_webrtc_ice_mode(),
-            enable_tcp: default_webrtc_enable_tcp(),
-            ice_timeout_ms: default_webrtc_ice_timeout_ms(),
-            ice_servers: String::new(),
-        }
-    }
-}
-
-impl WebRtcServer {
-    pub(crate) fn parsed_ice_servers(&self) -> Vec<IceServerConfig> {
-        self.ice_servers
-            .split(',')
-            .filter_map(IceServerConfig::parse_entry)
-            .collect()
-    }
-    pub(crate) fn parsed_announced_ips(&self) -> Vec<IpAddr> {
-        self.announced_ips
-            .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect()
-    }
-    pub(crate) fn parsed_ice_mode(&self) -> IceMode {
-        self.ice_mode.parse::<IceMode>().unwrap_or_default()
-    }
-    pub(crate) fn parsed_candidate_ips(&self) -> Vec<IpAddr> {
-        let trimmed = self.candidate_ips.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-            return webrtc_server::config::detect_default_candidate_ips();
-        }
-        let ips: Vec<IpAddr> = trimmed
-            .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect();
-        if ips.is_empty() {
-            webrtc_server::config::detect_default_candidate_ips()
-        } else {
-            ips
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(unused)]
-pub(crate) struct MoqServer {
-    #[serde(default)]
-    pub(crate) enable: bool,
-    #[serde(default = "default_moq_address")]
-    pub(crate) address: IpAddr,
-    #[serde(default = "default_moq_port")]
-    pub(crate) port: u16,
-    #[serde(default = "default_moq_webtransport_path")]
-    pub(crate) webtransport_path: String,
-    #[serde(default)]
-    pub(crate) cert_path: Option<PathBuf>,
-    #[serde(default)]
-    pub(crate) key_path: Option<PathBuf>,
-    #[serde(default = "default_moq_max_sessions")]
-    pub(crate) max_concurrent_sessions: usize,
-    #[serde(default = "default_moq_max_pending_video_groups")]
-    pub(crate) max_pending_video_groups: usize,
-    #[serde(default = "default_moq_setup_timeout_ms")]
-    pub(crate) setup_timeout_ms: u64,
-    #[serde(default = "default_moq_idle_timeout_ms")]
-    pub(crate) idle_timeout_ms: u64,
-}
-
-fn default_moq_address() -> IpAddr {
-    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-}
-
-fn default_moq_port() -> u16 {
-    4443
-}
-
-fn default_moq_webtransport_path() -> String {
-    "/moq".to_owned()
-}
-
-fn default_moq_max_sessions() -> usize {
-    2048
-}
-
-fn default_moq_max_pending_video_groups() -> usize {
-    2
-}
-
-fn default_moq_setup_timeout_ms() -> u64 {
-    5_000
-}
-
-fn default_moq_idle_timeout_ms() -> u64 {
-    30_000
-}
-
-impl Default for MoqServer {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            address: default_moq_address(),
-            port: default_moq_port(),
-            webtransport_path: default_moq_webtransport_path(),
-            cert_path: None,
-            key_path: None,
-            max_concurrent_sessions: default_moq_max_sessions(),
-            max_pending_video_groups: default_moq_max_pending_video_groups(),
-            setup_timeout_ms: default_moq_setup_timeout_ms(),
-            idle_timeout_ms: default_moq_idle_timeout_ms(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct ObservabilitySection {
-    #[serde(default = "default_otlp_enable")]
-    pub otlp_enable: bool,
-    #[serde(default = "default_otlp_endpoint")]
-    pub otlp_endpoint: String,
-    #[serde(default = "default_service_name")]
-    pub service_name: String,
-    #[serde(default = "default_prometheus_url")]
+    pub otlp: OtlpConfig,
     pub prometheus_url: String,
-    #[serde(default = "default_grafana_url")]
     pub grafana_url: String,
-    #[serde(default = "default_grafana_embed_url")]
     pub grafana_embed_url: String,
-    #[serde(default = "default_jaeger_url")]
     pub jaeger_url: String,
 }
 
-fn default_otlp_enable() -> bool {
-    true
+pub(crate) struct Service<T> {
+    pub enable: bool,
+    pub config: T,
 }
 
-fn default_otlp_endpoint() -> String {
-    "http://127.0.0.1:4318/v1/traces".to_owned()
-}
-
-fn default_service_name() -> String {
-    "yam_server".to_owned()
-}
-
-fn default_prometheus_url() -> String {
-    "http://127.0.0.1:9090".to_owned()
-}
-
-fn default_grafana_url() -> String {
-    "http://127.0.0.1:3000".to_owned()
-}
-
-fn default_grafana_embed_url() -> String {
-    "http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk".to_owned()
-}
-
-fn default_jaeger_url() -> String {
-    "http://127.0.0.1:16686".to_owned()
-}
-
-impl Default for ObservabilitySection {
-    fn default() -> Self {
-        Self {
-            otlp_enable: default_otlp_enable(),
-            otlp_endpoint: default_otlp_endpoint(),
-            service_name: default_service_name(),
-            prometheus_url: default_prometheus_url(),
-            grafana_url: default_grafana_url(),
-            grafana_embed_url: default_grafana_embed_url(),
-            jaeger_url: default_jaeger_url(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(unused)]
 pub struct AppConfig {
-    #[serde(default)]
-    pub logger: LoggerSection,
-    pub(crate) rtmp_server: RtmpServer,
-    pub(crate) http_server: HttpServer,
-    pub(crate) rtsp_server: RtspServer,
-    #[serde(default)]
-    pub(crate) webrtc_server: WebRtcServer,
-    #[serde(default)]
-    pub(crate) moq_server: MoqServer,
-    #[serde(default)]
-    pub observability: ObservabilitySection,
+    logger: LoggerSection,
+    pub(crate) rtmp_server: Service<SocketAddr>,
+    pub(crate) rtmp_session: RtmpSessionConfig,
+    pub(crate) http_server: Service<SocketAddr>,
+    pub(crate) rtsp_server: Service<SocketAddr>,
+    pub(crate) webrtc_server: Service<WebRtcServerConfig>,
+    pub(crate) moq_server: Service<MoqServerConfig>,
+    pub(crate) observability: ObservabilitySection,
 }
 
 impl AppConfig {
-    pub fn new(config_path: Option<String>) -> AppResult<Self> {
-        let config_path_composed = config_path.or_else(|| env::var("YAM_CONFIG").ok());
-        let Some(cfg_file) = config_path_composed else {
-            return Err(AppError::ConfigError(ConfigError::NotFound(
-                "no config file is provided (pass `--config <FILE>` or set `YAM_CONFIG`)"
-                    .to_owned(),
-            )));
-        };
-        let result = Config::builder()
-            .add_source(File::with_name(cfg_file.as_str()))
-            .add_source(
-                Environment::with_prefix("YAM")
-                    .prefix_separator("_")
-                    .separator("__"),
-            )
-            .build()?;
-        let mut config: Self = result.try_deserialize()?;
-        config.observability.otlp_endpoint =
-            normalize_otlp_traces_endpoint(&config.observability.otlp_endpoint);
-        Ok(config)
+    pub fn load(cli: AppCli) -> AppResult<Self> {
+        Self::load_with_env(cli, |key| std::env::var(key).ok())
     }
 
-    pub fn apply(&mut self, cli_args: AppCli) -> AppResult<()> {
-        if let Some(level) = cli_args.log_level.filter(|s| !s.trim().is_empty()) {
-            self.logger.level = level;
-        }
-        if let Some(dir) = cli_args.log_dir {
-            self.logger.dir = dir;
-        }
-
-        if let Some(port) = cli_args.rtmp_port {
-            self.rtmp_server.port = port;
-        }
-        if let Some(port) = cli_args.http_port {
-            self.http_server.port = port;
-        }
-        if let Some(port) = cli_args.rtsp_port {
-            self.rtsp_server.port = port;
-        }
-        if let Some(port) = cli_args.webrtc_port {
-            self.webrtc_server.port = port;
-        }
-        if let Some(ips) = cli_args
-            .webrtc_candidate_ips
-            .filter(|s| !s.trim().is_empty())
-        {
-            self.webrtc_server.candidate_ips = ips;
-        }
-        if let Some(ips) = cli_args.webrtc_announced_ips {
-            self.webrtc_server.announced_ips = ips;
-        }
-        if let Some(mode) = cli_args.webrtc_ice_mode.filter(|s| !s.trim().is_empty()) {
-            self.webrtc_server.ice_mode = mode;
-        }
-        if let Some(enable_tcp) = cli_args.webrtc_enable_tcp {
-            self.webrtc_server.enable_tcp = enable_tcp;
-        }
-        if let Some(servers) = cli_args.webrtc_ice_servers {
-            self.webrtc_server.ice_servers = servers;
-        }
-        if let Some(enable) = cli_args.moq_enable {
-            self.moq_server.enable = enable;
-        }
-        if let Some(port) = cli_args.moq_port {
-            self.moq_server.port = port;
-        }
-        if let Some(cert_path) = cli_args.moq_cert_path {
-            self.moq_server.cert_path = Some(cert_path);
-        }
-        if let Some(key_path) = cli_args.moq_key_path {
-            self.moq_server.key_path = Some(key_path);
-        }
-
-        if let Some(enable) = cli_args.otlp_enable {
-            self.observability.otlp_enable = enable;
-        } else if let Some(disabled) = cli_args.otlp_sdk_disabled
-            && disabled
-        {
-            self.observability.otlp_enable = false;
-        }
-
-        if let Some(ep) = cli_args.otlp_endpoint.filter(|s| !s.trim().is_empty()) {
-            self.observability.otlp_endpoint = normalize_otlp_traces_endpoint(&ep);
-        } else if let Some(base) = cli_args.otlp_base_endpoint.filter(|s| !s.trim().is_empty()) {
-            self.observability.otlp_endpoint = normalize_otlp_traces_endpoint(&base);
-        }
-
-        if let Some(svc) = cli_args.otlp_service_name.filter(|s| !s.trim().is_empty()) {
-            self.observability.service_name = svc;
-        }
-        if let Some(url) = cli_args.prometheus_url.filter(|s| !s.trim().is_empty()) {
-            self.observability.prometheus_url = url;
-        }
-        if let Some(url) = cli_args.grafana_url.filter(|s| !s.trim().is_empty()) {
-            self.observability.grafana_url = url;
-        }
-        if let Some(url) = cli_args.grafana_embed_url {
-            self.observability.grafana_embed_url = url;
-        }
-        if let Some(url) = cli_args.jaeger_url.filter(|s| !s.trim().is_empty()) {
-            self.observability.jaeger_url = url;
-        }
-
-        Ok(())
+    pub(crate) fn load_with_env(
+        cli: AppCli,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> AppResult<Self> {
+        RawAppConfig::load(cli, env)?.try_into()
     }
 
-    pub fn validate(&self) -> AppResult<()> {
+    pub fn logger(&self) -> &LoggerSection {
+        &self.logger
+    }
+
+    pub fn otlp(&self) -> &OtlpConfig {
+        &self.observability.otlp
+    }
+
+    pub fn moq(&self) -> Option<&MoqServerConfig> {
+        self.moq_server.enable.then_some(&self.moq_server.config)
+    }
+
+    pub fn webrtc(&self) -> Option<&WebRtcServerConfig> {
         self.webrtc_server
-            .ice_mode
-            .parse::<IceMode>()
-            .map_err(|msg| AppError::ConfigError(ConfigError::Message(msg)))?;
-        Ok(())
+            .enable
+            .then_some(&self.webrtc_server.config)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
+impl TryFrom<RawAppConfig> for AppConfig {
+    type Error = AppError;
 
-    #[test]
-    fn cli_and_observability_overrides_apply_cleanly() {
-        let mut cfg = AppConfig {
-            logger: LoggerSection::default(),
-            rtmp_server: RtmpServer {
-                enable: true,
-                address: "0.0.0.0".parse().unwrap(),
-                port: 1935,
-                chunk_size: 60000,
-                write_timeout_ms: 10000,
-                read_timeout_ms: 10000,
+    fn try_from(raw: RawAppConfig) -> AppResult<Self> {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let chunk_size = raw.get("rtmp_server.chunk_size", 60_000)?;
+        if !(1..=0x7fff_ffff).contains(&chunk_size) {
+            return Err(raw.error(
+                "rtmp_server.chunk_size",
+                "expected a positive 31-bit chunk size",
+            ));
+        }
+        let dir = raw.get("logger.dir", PathBuf::from("./logs/"))?;
+        if dir.as_os_str().is_empty() {
+            return Err(raw.error("logger.dir", "empty log directory"));
+        }
+        Ok(Self {
+            logger: LoggerSection {
+                level: raw.get("logger.level", tracing::Level::INFO)?,
+                dir,
             },
-            http_server: HttpServer {
-                enable: true,
-                address: "0.0.0.0".parse().unwrap(),
-                port: 8000,
-                workers: 4,
+            rtmp_server: Service {
+                enable: raw.get("rtmp_server.enable", true)?,
+                config: SocketAddr::new(
+                    raw.get("rtmp_server.address", any)?,
+                    raw.get("rtmp_server.port", 1935)?,
+                ),
             },
-            rtsp_server: RtspServer {
-                enable: true,
-                address: "0.0.0.0".parse().unwrap(),
-                port: 8554,
+            rtmp_session: RtmpSessionConfig {
+                chunk_size,
+                write_timeout_ms: raw.get("rtmp_server.write_timeout_ms", 10_000)?,
+                read_timeout_ms: raw.get("rtmp_server.read_timeout_ms", 10_000)?,
             },
-            webrtc_server: WebRtcServer::default(),
-            moq_server: MoqServer::default(),
-            observability: ObservabilitySection::default(),
+            http_server: Service {
+                enable: raw.get("http_server.enable", true)?,
+                config: SocketAddr::new(
+                    raw.get("http_server.address", any)?,
+                    raw.get("http_server.port", 8000)?,
+                ),
+            },
+            rtsp_server: Service {
+                enable: raw.get("rtsp_server.enable", true)?,
+                config: SocketAddr::new(
+                    raw.get("rtsp_server.address", any)?,
+                    raw.get("rtsp_server.port", 8554)?,
+                ),
+            },
+            webrtc_server: Service {
+                enable: raw.get("webrtc_server.enable", false)?,
+                config: raw.webrtc()?,
+            },
+            moq_server: Service {
+                enable: raw.get("moq_server.enable", false)?,
+                config: raw.moq()?,
+            },
+            observability: raw.observability()?,
+        })
+    }
+}
+
+impl RawAppConfig {
+    fn webrtc(&self) -> AppResult<WebRtcServerConfig> {
+        let defaults = WebRtcServerConfig::default();
+        let announced_ips = self
+            .value("webrtc_server.announced_ips")
+            .filter(|v| !v.is_empty())
+            .map(|raw| raw.parse())
+            .transpose()
+            .map_err(|reason| self.error("webrtc_server.announced_ips", reason))?;
+        Ok(WebRtcServerConfig {
+            address: self.get("webrtc_server.address", defaults.address)?,
+            port: self.get("webrtc_server.port", defaults.port)?,
+            candidate_ips: self.get("webrtc_server.candidate_ips", defaults.candidate_ips)?,
+            announced_ips,
+            ice_mode: self.get("webrtc_server.ice_mode", defaults.ice_mode)?,
+            enable_tcp: self.get("webrtc_server.enable_tcp", defaults.enable_tcp)?,
+            ice_timeout_ms: self.get("webrtc_server.ice_timeout_ms", defaults.ice_timeout_ms)?,
+            ice_servers: self.get("webrtc_server.ice_servers", defaults.ice_servers)?,
+        })
+    }
+
+    fn moq(&self) -> AppResult<MoqServerConfig> {
+        let defaults = MoqServerConfig::default();
+        let cert = self.value("moq_server.cert_path");
+        let key = self.value("moq_server.key_path");
+        let certificate = CertificateSource::try_from((cert.map(Into::into), key.map(Into::into)))
+            .map_err(|_| {
+                let field = if cert.is_none() || key == Some("") {
+                    "moq_server.key_path"
+                } else {
+                    "moq_server.cert_path"
+                };
+                self.error(
+                    field,
+                    "specify both certificate and private key paths or neither",
+                )
+            })?;
+        let idle_timeout = match self.value("moq_server.idle_timeout_ms") {
+            None => defaults.idle_timeout,
+            Some(value) => value
+                .parse()
+                .ok()
+                .map(Duration::from_millis)
+                .and_then(|d| d.try_into().ok())
+                .ok_or_else(|| {
+                    self.error("moq_server.idle_timeout_ms", "invalid QUIC idle timeout")
+                })?,
         };
+        Ok(MoqServerConfig {
+            address: self.get("moq_server.address", defaults.address)?,
+            port: self.get("moq_server.port", defaults.port)?,
+            webtransport_path: self
+                .get("moq_server.webtransport_path", defaults.webtransport_path)?,
+            certificate,
+            max_concurrent_sessions: self.get(
+                "moq_server.max_concurrent_sessions",
+                defaults.max_concurrent_sessions,
+            )?,
+            max_pending_video_groups: self.get(
+                "moq_server.max_pending_video_groups",
+                defaults.max_pending_video_groups,
+            )?,
+            setup_timeout: match self.value("moq_server.setup_timeout_ms") {
+                None => defaults.setup_timeout,
+                Some(raw) => raw
+                    .parse()
+                    .map(Duration::from_millis)
+                    .map_err(|_| self.error("moq_server.setup_timeout_ms", "invalid timeout"))?,
+            },
+            idle_timeout,
+        })
+    }
 
-        let cli = AppCli::try_parse_from([
-            "yam_server",
-            "--log-level",
-            "debug",
-            "--http-port",
-            "8080",
-            "--webrtc-candidate-ips",
-            "10.0.0.5",
-            "--otlp-base-endpoint",
-            "http://otel-collector:4318",
-            "--otlp-service-name",
-            "yams-edge-01",
-            "--otlp-sdk-disabled",
-            "true",
-            "--prometheus-url",
-            "http://prom.internal:9090",
-            "--grafana-url",
-            "http://grafana.internal:3000",
-            "--jaeger-url",
-            "http://jaeger.internal:16686",
-        ])
-        .unwrap();
-
-        cfg.apply(cli).unwrap();
-        assert_eq!(cfg.logger.level, "debug");
-        assert_eq!(cfg.http_server.port, 8080);
-        assert_eq!(cfg.webrtc_server.candidate_ips, "10.0.0.5");
-        assert!(!cfg.observability.otlp_enable);
-        assert_eq!(
-            cfg.observability.otlp_endpoint,
-            "http://otel-collector:4318/v1/traces"
-        );
-        assert_eq!(cfg.observability.service_name, "yams-edge-01");
-        assert_eq!(
-            cfg.observability.prometheus_url,
-            "http://prom.internal:9090"
-        );
-        assert_eq!(
-            cfg.observability.grafana_url,
-            "http://grafana.internal:3000"
-        );
-        assert_eq!(cfg.observability.jaeger_url, "http://jaeger.internal:16686");
+    fn observability(&self) -> AppResult<ObservabilitySection> {
+        let defaults = OtlpConfig::default();
+        let endpoint = if let Some(url) = self.value("observability.otlp_endpoint") {
+            if self.otlp_base {
+                OtlpEndpoint::from_base(url)
+            } else {
+                OtlpEndpoint::from_traces(url)
+            }
+            .map_err(|_| {
+                self.error(
+                    "observability.otlp_endpoint",
+                    "expected a valid HTTP collector URL without credentials or fragment",
+                )
+            })?
+        } else {
+            defaults.endpoint
+        };
+        Ok(ObservabilitySection {
+            otlp: OtlpConfig {
+                enabled: self.get("observability.otlp_enable", defaults.enabled)?,
+                endpoint,
+                service_name: self.get("observability.service_name", defaults.service_name)?,
+            },
+            prometheus_url: self.get(
+                "observability.prometheus_url",
+                "http://127.0.0.1:9090".into(),
+            )?,
+            grafana_url: self.get("observability.grafana_url", "http://127.0.0.1:3000".into())?,
+            grafana_embed_url: self.get(
+                "observability.grafana_embed_url",
+                "http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk".into(),
+            )?,
+            jaeger_url: self.get("observability.jaeger_url", "http://127.0.0.1:16686".into())?,
+        })
     }
 }

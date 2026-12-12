@@ -48,6 +48,7 @@ impl WireEncode for RtcpPliPacket {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        RtcpCommonHeader::checked_length(self.raw_encoded_len())?;
         write_prefix(writer, self.get_header(), self.sender_ssrc, self.media_ssrc)
     }
 
@@ -112,6 +113,7 @@ impl WireEncode for RtcpFirPacket {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        RtcpCommonHeader::checked_length(self.raw_encoded_len())?;
         write_prefix(writer, self.get_header(), self.sender_ssrc, self.media_ssrc)?;
         for entry in &self.entries {
             writer.write_u32_be(entry.ssrc);

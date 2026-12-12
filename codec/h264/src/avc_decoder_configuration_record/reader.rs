@@ -19,25 +19,22 @@ impl WireInspect for SpsExtRelated {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let (reserved_6_bits_1, chroma_format_idc) =
+        let chroma_format_idc =
             c.msb_fields::<1, _, _, H264CodecError, _>(f.chroma_format_byte, |b| {
-                let reserved = b.u8_bits(f.reserved_6_bits_1, 6)?;
-                let chroma = b.try_map_bits(f.chroma_format_idc, 2, |v| {
+                b.u8_bits(f.reserved_6_bits_1, 6)?;
+                b.try_map_bits(f.chroma_format_idc, 2, |v| {
                     ChromaFormatIdc::try_from(v as u8)
-                })?;
-                Ok((reserved, chroma))
+                })
             })?;
-        let (reserved_5_bits_1, bit_depth_luma_minus8) = c
-            .msb_fields::<1, _, _, H264CodecError, _>(f.bit_depth_luma_byte, |b| {
-                let reserved = b.u8_bits(f.reserved_5_bits_1, 5)?;
-                let luma = b.u8_bits(f.bit_depth_luma_minus8, 3)?;
-                Ok((reserved, luma))
+        let bit_depth_luma_minus8 =
+            c.msb_fields::<1, _, _, H264CodecError, _>(f.bit_depth_luma_byte, |b| {
+                b.u8_bits(f.reserved_5_bits_1, 5)?;
+                Ok(b.u8_bits(f.bit_depth_luma_minus8, 3)?)
             })?;
-        let (_reserved_5_bits_1, bit_depth_chroma_minus8) = c
-            .msb_fields::<1, _, _, H264CodecError, _>(f.bit_depth_chroma_byte, |b| {
-                let reserved = b.u8_bits(f._reserved_5_bits_1, 5)?;
-                let chroma = b.u8_bits(f.bit_depth_chroma_minus8, 3)?;
-                Ok((reserved, chroma))
+        let bit_depth_chroma_minus8 =
+            c.msb_fields::<1, _, _, H264CodecError, _>(f.bit_depth_chroma_byte, |b| {
+                b.u8_bits(f.reserved_5_bits_1_chroma, 5)?;
+                Ok(b.u8_bits(f.bit_depth_chroma_minus8, 3)?)
             })?;
         let num_of_sequence_parameter_ext = c.u8(f.num_of_sequence_parameter_ext)?;
         let mut sequence_parameter_set_ext =
@@ -47,24 +44,16 @@ impl WireInspect for SpsExtRelated {
                 let len = ec.u16_be(f.nalu_length)?;
                 let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
                 let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
-                let sps_ext = SpsExt::try_from(&nalu)?;
-                Ok::<_, H264CodecError>(ParameterSetInAvcDecoderConfigurationRecord {
-                    sequence_parameter_set_length: len,
-                    parameter_set: sps_ext,
-                })
+                SpsExt::try_from(&nalu)
             })?;
             sequence_parameter_set_ext.push(entry);
         }
-        Ok(Self {
-            reserved_6_bits_1,
+        Self::try_new(
             chroma_format_idc,
-            reserved_5_bits_1,
-            bit_depth_luma_minus8,
-            _reserved_5_bits_1,
-            bit_depth_chroma_minus8,
-            num_of_sequence_parameter_ext,
+            u64::from(bit_depth_luma_minus8),
+            u64::from(bit_depth_chroma_minus8),
             sequence_parameter_set_ext,
-        })
+        )
     }
 }
 

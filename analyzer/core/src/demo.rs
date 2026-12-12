@@ -104,8 +104,8 @@ pub fn build_demo_flv_bytes() -> Bytes {
         .get_chroma_format_idc()
         .unwrap_or(ChromaFormatIdc::Chroma420);
     let pps = Pps::try_from((chroma, &pps_nalu)).expect("demo PPS parse");
-    let avcc = AvcDecoderConfigurationRecord::from((&sps, &pps))
-        .encode_to_bytes()
+    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps))
+        .and_then(|record| record.encode_to_bytes())
         .expect("demo avcC");
 
     // 1. onMetaData script tag
@@ -280,7 +280,9 @@ pub fn build_demo_flv_from_h264_annexb(gop1_annexb: &[Bytes], gop2_annexb: &[Byt
     let Ok(pps) = Pps::try_from((chroma, &pps_nalu)) else {
         return build_demo_flv_bytes();
     };
-    let Ok(avcc) = AvcDecoderConfigurationRecord::from((&sps, &pps)).encode_to_bytes() else {
+    let Ok(avcc) = AvcDecoderConfigurationRecord::try_from((&sps, &pps))
+        .and_then(|record| record.encode_to_bytes())
+    else {
         return build_demo_flv_bytes();
     };
 

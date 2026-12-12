@@ -109,9 +109,13 @@ impl WebRtcPeerEngine {
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
 
         let mut events = VecDeque::new();
-        tracks::register_local_tracks(&mut mux_engine, &negotiated);
+        tracks::register_local_tracks(
+            &mut mux_engine,
+            &negotiated,
+            tracks::outbound_rtx(&negotiated)?,
+        );
         let ingress = WhipIngress::new(now, &negotiated, &mut mux_engine, &mut events);
-        let egress = WhepEgress::new(&negotiated, whep_initial_layers, &obs);
+        let egress = WhepEgress::new(&negotiated, whep_initial_layers, &obs)?;
 
         Ok(Self {
             session_id,

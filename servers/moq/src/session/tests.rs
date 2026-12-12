@@ -58,14 +58,15 @@ impl Session {
         tokio::spawn(async move { center.run().await.unwrap() });
         let mut bindings =
             SessionBindings::new("127.0.0.1:55000".parse().unwrap(), handle.clone(), auth);
-        let mut engine = MoqtSessionEngine::new(
+        let mut engine = MoqtSessionEngine::try_new(
             Instant::now(),
             MoqtVersion::V1,
             MoqtEngineConfig {
                 max_auth_token_cache_size: 1024,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let setup = ControlStreamMessage::Setup(SetupMessage { options });
         engine.handle_bi_stream_data(
             StreamId::new(Side::Client, Dir::Bi, 0),

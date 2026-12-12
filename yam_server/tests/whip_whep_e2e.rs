@@ -25,8 +25,12 @@ use peer::SAMPLE_OFFER;
 fn test_example_config_parses_webrtc_section() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let path = format!("{}/../config/config.example.ini", manifest_dir);
-    let cfg = yam_server::config::AppConfig::new(Some(path)).unwrap();
-    cfg.validate().unwrap();
+    let cfg = yam_server::config::AppConfig::load(yam_server::cli::AppCli {
+        config: Some(path.into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(cfg.webrtc().is_some());
 }
 
 #[tokio::test]

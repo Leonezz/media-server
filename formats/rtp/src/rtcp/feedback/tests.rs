@@ -52,7 +52,9 @@ fn incomplete_fci_entries_retain_format_specific_errors() {
         let header = RtcpCommonHeader {
             payload_type,
             count,
-            ..Default::default()
+            version: 2,
+            padding: false,
+            length: 3,
         };
         let mut reader = ByteReader::from_slice(&[0; 11]);
         let err = RtcpFeedbackPacket::decode_with(&mut reader, header).unwrap_err();
@@ -202,5 +204,40 @@ fn test_twcc_feedback_roundtrip_all_chunk_types_and_padding() {
             assert_eq!(p.statuses, statuses);
         }
         other => panic!("expected TWCC, got {:?}", other),
+    }
+}
+
+#[test]
+fn oversized_feedback_counts_and_invalid_time_leave_output_untouched() {
+    use crate::rtcp::compound_packet::RtcpCompoundPacket;
+    use tokio_util::bytes::BytesMut;
+
+    let mut twcc = RtcpTwccPacket::new(1, 2, 3, 4, 5, Vec::new());
+    twcc.statuses = vec![TwccPacketStatus::NotReceived; usize::from(u16::MAX) + 1];
+    for packet in [
+        RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc)),
+        RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(RtcpTwccPacket::new(
+            1,
+            2,
+            3,
+            8_388_608,
+            5,
+            vec![],
+        ))),
+        RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(RtcpRembPacket::new(
+            1,
+            2000,
+            vec![2; 256],
+        ))),
+    ] {
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        assert!(packet.encode(&mut ByteWriter::new(&mut output)).is_err());
+        assert_eq!(&output[..], b"prefix");
+        assert!(
+            RtcpCompoundPacket::builder()
+                .packet(packet)
+                .build_reduced()
+                .is_err()
+        );
     }
 }

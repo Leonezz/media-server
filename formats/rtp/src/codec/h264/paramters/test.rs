@@ -42,6 +42,27 @@ mod tests {
     }
 
     #[test]
+    fn high_profile_avcc_checks_the_original_sps_bit_depth() {
+        use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
+
+        let mut fmtp: RtpH264Fmtp = "profile-level-id=64001e; sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw==".parse().unwrap();
+        let record = AvcDecoderConfigurationRecord::try_from(&fmtp).unwrap();
+        assert!(record.sps_ext_related.is_some());
+        let sps = fmtp
+            .sprop_parameter_sets
+            .as_mut()
+            .unwrap()
+            .sps
+            .as_mut()
+            .unwrap();
+        sps.profile_idc_related
+            .as_mut()
+            .unwrap()
+            .bit_depth_chroma_minus8 = 256;
+        assert!(AvcDecoderConfigurationRecord::try_from(&fmtp).is_err());
+    }
+
+    #[test]
     fn test_h264_fmtp_non_ascii_and_full_tree_inspection() {
         use wire_codec::{NodeStatus, TextInspect};
 

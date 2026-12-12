@@ -102,7 +102,7 @@ pub struct WhipPublishSpec {
 #[derive(Clone)]
 pub struct WebRtcClientConfig {
     pub http: HttpClientConfig,
-    pub bind_address: String,
+    pub bind_address: IpAddr,
     pub candidate_ips: Vec<IpAddr>,
     pub ice_servers: Vec<IceServerConfig>,
     /// Issue an RFC 9725 `OPTIONS` preflight request to discover `Link: rel="ice-server"` before Offer generation.
@@ -133,7 +133,7 @@ impl Default for WebRtcClientConfig {
     fn default() -> Self {
         Self {
             http: HttpClientConfig::default(),
-            bind_address: "127.0.0.1".to_owned(),
+            bind_address: IpAddr::from([127, 0, 0, 1]),
             candidate_ips: vec![IpAddr::from([127, 0, 0, 1])],
             ice_servers: Vec::new(),
             preflight_options: false,
@@ -153,7 +153,7 @@ impl Default for WebRtcClientConfig {
 impl WebRtcClientConfig {
     /// Populate `candidate_ips` from active host NICs via [`detect_default_candidate_ips`] and bind on `0.0.0.0`.
     pub fn with_auto_host_interfaces(mut self) -> Self {
-        self.bind_address = "0.0.0.0".to_owned();
+        self.bind_address = IpAddr::from([0; 4]);
         self.candidate_ips = detect_default_candidate_ips();
         self
     }

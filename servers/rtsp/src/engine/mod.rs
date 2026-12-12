@@ -282,7 +282,7 @@ impl RtspServerEngine {
                         request.method(),
                         RtspMethod::Record | RtspMethod::Play | RtspMethod::TearDown
                     ) && self.presentation.is_some()
-                        && !self.matches_aggregate(request.uri())
+                        && !self.matches_aggregate(request.uri()?)
                     {
                         self.encode_response_for_request(
                             &request,
@@ -292,9 +292,8 @@ impl RtspServerEngine {
                     }
                     match request.method() {
                         RtspMethod::Options => {
-                            let resp = RtspResponse::builder()
-                                .status(RtspStatus::OK)
-                                .header(RtspHeader::Public, RTSP_METHODS.join(","))
+                            let resp = RtspResponse::builder(RtspStatus::OK)
+                                .header(RtspHeader::Public, RTSP_METHODS.join(","))?
                                 .build()?;
                             self.encode_response_for_request(&request, resp)?;
                         }
@@ -319,9 +318,9 @@ impl RtspServerEngine {
                                 self.range = Some(range.to_owned());
                             }
                             self.mode = RtspEngineMode::Recording;
-                            let mut builder = RtspResponse::builder().status(RtspStatus::OK);
+                            let mut builder = RtspResponse::builder(RtspStatus::OK);
                             if let Some(ref range) = self.range {
-                                builder = builder.header(RtspHeader::Range, range);
+                                builder = builder.header(RtspHeader::Range, range)?;
                             }
                             self.encode_response_for_request(&request, builder.build()?)?;
                         }
@@ -391,7 +390,7 @@ impl RtspServerEngine {
             && !request.headers().contains(RtspHeader::Session)
             && !response.headers().contains(RtspHeader::Session)
         {
-            response.headers_mut().push(RtspHeader::Session, session_id);
+            response.set_header(RtspHeader::Session, session_id)?;
         }
         self.codec
             .encode(RtspMessage::Response(response), &mut self.out_buf)?;

@@ -1,28 +1,23 @@
-use std::{fmt::Write as _, str::FromStr};
+use std::str::FromStr;
 
 use sdp_formats::{
     attributes::extension::{NoopSdpExtensionInspector, SdpExtensionInspector},
     session::Sdp,
 };
-use tokio_util::bytes::Buf;
-use url::Url;
+use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, TextInspectWith, WireDecode,
     WireEncode, WireFrame,
 };
 
 use crate::{
-    consts::{
-        common::{CR_STR, LF_STR, SPACE_STR},
-        methods::RtspMethod,
-        version::RtspVersion,
-    },
+    consts::{common::SPACE_STR, methods::RtspMethod, version::RtspVersion},
     errors::RtspMessageError,
     header::{RtspHeader, RtspHeaders},
-    util::{skip_empty_lines, try_read_line},
+    util::try_read_line,
 };
 
-use super::RtspRequest;
+use super::{RtspRequest, RtspTarget};
 
 impl RtspRequest {
     pub(crate) fn try_decode_after_first_line<B: Buf + Clone>(
@@ -37,36 +32,19 @@ impl RtspRequest {
             ));
         }
 
-        let uri = trimmed_parts[0].parse::<Url>()?;
+        let uri = RtspTarget::parse(method, trimmed_parts[0])?;
         let version: RtspVersion = trimmed_parts[1].parse()?;
         let Some(headers) = RtspHeaders::try_decode(reader)? else {
             return Ok(None);
         };
 
-        let content_length = headers
-            .get(RtspHeader::ContentLength)
-            .first()
-            .map(|s| s.parse::<usize>().ok());
-
-        skip_empty_lines(reader)?;
-        let body = if let Some(Some(length)) = content_length
-            && length > 0
-        {
-            if reader.remaining() < length {
-                return Ok(None);
-            }
-            let body_bytes = reader.read_bytes(length)?;
-            let body_str = String::from_utf8_lossy(&body_bytes);
-            Some(
-                body_str
-                    .trim_start_matches(CR_STR)
-                    .trim_start_matches(LF_STR)
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
-
+        let length = headers.content_length()?;
+        if reader.remaining() < length {
+            return Ok(None);
+        }
+        let body = (length > 0)
+            .then(|| reader.read_bytes(length))
+            .transpose()?;
         Ok(Some(Self {
             method,
             uri,
@@ -147,15 +125,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
             if parts.len() != 2 {
                 return Err(RtspMessageError::InvalidRtspMessageFormat(rest.to_owned()));
             }
-            struct ParsedUrl(Url);
-            impl wire_codec::InspectLabel for ParsedUrl {}
-            let uri = rc
-                .try_map_str(f.uri, parts[0], |u| {
-                    u.parse::<Url>()
-                        .map(ParsedUrl)
-                        .map_err(RtspMessageError::from)
-                })?
-                .0;
+            let uri = rc.try_map_str(f.uri, parts[0], |u| RtspTarget::parse(method, u))?;
             let version = rc.parse_from_str::<RtspVersion, _, _>(f.version, parts[1], |e| e)?;
             Ok((method, uri, version))
         })?;
@@ -190,14 +160,8 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
         }
         let headers = RtspHeaders::new(entries);
 
-        let content_length = headers
-            .get(RtspHeader::ContentLength)
-            .first()
-            .map(|s| s.parse::<usize>().ok());
-
-        let body = if let Some(Some(length)) = content_length
-            && length > 0
-        {
+        let length = headers.content_length()?;
+        let body = if length > 0 {
             let raw_body = c.take_bytes(length).map_err(|err| match err {
                 wire_codec::WireCodecError::InvalidData(msg) => {
                     RtspMessageError::InvalidRtspMessageFormat(msg.into())
@@ -222,7 +186,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
                     let _ = c.record_str(f.body, raw_body);
                 }
             }
-            Some(raw_body.to_owned())
+            Some(Bytes::copy_from_slice(raw_body.as_bytes()))
         } else {
             None
         };
@@ -268,7 +232,10 @@ impl WireEncode for RtspRequest {
     type Error = RtspMessageError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        write!(writer.inner_mut(), "{self}")?;
+        self.write_head(writer.inner_mut())?;
+        if let Some(body) = self.body() {
+            writer.write_slice(body);
+        }
         Ok(())
     }
 }

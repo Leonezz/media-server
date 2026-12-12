@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{DynamicCertHashesGetter, HttpServerConfig, ServerProtocolsInfo},
+    config::{DynamicCertHashesGetter, ServerProtocolsInfo},
     errors::{HttpServerError, HttpServerResult},
     routes,
     sessions::httpflv::obs::HttpFlvSessionObs,
@@ -22,7 +22,6 @@ use crate::{
 
 #[derive(Clone)]
 pub struct HttpServerContext {
-    pub config: HttpServerConfig,
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
     pub stream_center: StreamCenterHandle,
@@ -33,19 +32,20 @@ pub struct HttpServerContext {
 }
 
 pub struct HttpServer {
+    listener: tokio::net::TcpListener,
     context: HttpServerContext,
 }
 
 impl HttpServer {
-    pub fn new(
-        config: HttpServerConfig,
+    pub fn try_new(
+        listener: tokio::net::TcpListener,
         stream_center: StreamCenterHandle,
         service_bus: ServiceBus,
-    ) -> Self {
-        let protocols_info = ServerProtocolsInfo::from_http_port(config.port);
-        Self {
+    ) -> std::io::Result<Self> {
+        let protocols_info = ServerProtocolsInfo::from_http_port(listener.local_addr()?.port());
+        Ok(Self {
+            listener,
             context: HttpServerContext {
-                config,
                 protocols_info: watch::channel(protocols_info).1,
                 moq_cert_hashes_getter: None,
                 stream_center,
@@ -54,7 +54,7 @@ impl HttpServer {
                 auth: noop_auth_middleware(),
                 ice_servers: Vec::new(),
             },
-        }
+        })
     }
 
     pub fn with_observability(mut self, observability: ObservabilityHub) -> Self {
@@ -175,35 +175,15 @@ impl HttpServer {
             .with_state(context)
     }
 
-    pub async fn run(&mut self) -> HttpServerResult<()> {
-        let listener =
-            tokio::net::TcpListener::bind((self.context.config.address, self.context.config.port))
-                .await
-                .map_err(|err| {
-                    HttpServerError::InternalError(format!("HTTP bind failed: {err}"))
-                })?;
-        self.serve_with_listener(listener).await
-    }
-
-    pub async fn serve_with_listener(
-        &self,
-        listener: tokio::net::TcpListener,
-    ) -> HttpServerResult<()> {
-        self.serve_until(listener, CancellationToken::new()).await
-    }
-
-    pub async fn serve_until(
-        &self,
-        listener: tokio::net::TcpListener,
-        shutdown: CancellationToken,
-    ) -> HttpServerResult<()> {
+    pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
+        let listener = self.listener;
         // Axum spawns its own connection tasks. Wake them even if this future is aborted,
         // without cancelling sibling services that share the parent token.
         let shutdown = shutdown.child_token();
         let _cancel_on_drop = shutdown.clone().drop_guard();
         let stop_streams = shutdown.clone();
         // Graceful HTTP shutdown otherwise waits forever for live FLV and SSE responses.
-        let app = Self::build_router(self.context.clone()).layer(axum::middleware::from_fn(
+        let app = Self::build_router(self.context).layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let stop = stop_streams.clone();
                 async move {
@@ -310,19 +290,19 @@ mod tests {
     async fn aborting_http_closes_active_sse_without_cancelling_siblings() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = HttpServerConfig {
-            address: addr.ip(),
-            port: addr.port(),
-            workers: 1,
-        };
         let center = stream_center::stream_center::StreamCenter::new();
         // Keep the event source open independently of the HTTP server.
         let (hub, _layer) = ObservabilityHub::with_defaults();
-        let server = HttpServer::new(config, center.handle(), ServiceBus::new())
+        let server = HttpServer::try_new(listener, center.handle(), ServiceBus::new())
+            .unwrap()
             .with_observability(hub.clone());
+        assert_eq!(
+            server.context.protocols_info.borrow().http.port,
+            addr.port()
+        );
         let parent = CancellationToken::new();
         let stop = parent.clone();
-        let task = tokio::spawn(async move { server.serve_until(listener, stop).await });
+        let task = tokio::spawn(async move { server.run_until(stop).await });
 
         let mut sse = TcpStream::connect(addr).await.unwrap();
         sse.write_all(b"GET /rest/v1/events/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")

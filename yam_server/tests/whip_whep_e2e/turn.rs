@@ -69,7 +69,7 @@ pub(super) async fn relay_only() {
     let config = WebRtcServerConfig {
         ice_mode: IceMode::Full,
         enable_tcp: false,
-        ice_servers: vec![turn_cfg.clone()],
+        ice_servers: vec![turn_cfg.clone()].try_into().unwrap(),
         ..services::config()
     };
     let http_port =

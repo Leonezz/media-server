@@ -2,18 +2,18 @@
 //!
 //! Encapsulates 5-tuple STUN/TURN request validation, long-term credential & pinned-`USERNAME`
 //! enforcement (RFC 8656 §6.2 `441 Wrong Credentials`), duplicate-allocation guard (`437`),
-//! `EVEN-PORT` / `RESERVATION-TOKEN` 60-second lifecycle, and response/indication construction
+//! `EVEN-PORT` / `RESERVATION-TOKEN` constraints, and response/indication construction
 //! with zero async or socket dependencies.
 
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use iana_formats::{
     address_family::{AddressFamily, AddressFamilyStatic, IPv4, IPv6},
-    protocol_numbers::{Protocol, ProtocolNumberStatic, UDP},
+    protocol_numbers::{ProtocolNumberStatic, UDP},
 };
 use server_utils::auth::{
     AuthProtocol, RequestMeta, StunAction, StunAuthError, StunAuthRequest, StunSecret,
@@ -23,8 +23,9 @@ use stun_formats::{
         StunAttributeExt,
         rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
     },
-    builder::MessageBuilder,
+    builder::Signing,
     header::{MessageClass, TransactionId},
+    message::Message as StunMessage,
 };
 use stun_server::engine::{StunServerEngine, StunValidationError};
 use tokio_util::bytes::BytesMut;
@@ -32,7 +33,6 @@ use turn_formats::{
     attributes::rfc8656::{
         AdditionalAddressFamily, ChannelNumber, Data, DontFragment, EvenPort, Icmp, Lifetime,
         RequestedAddressFamily, RequestedTransport, ReservationToken, XorPeerAddress,
-        XorRelayedAddress,
     },
     channel_data::ChannelData,
     message::Message,
@@ -40,12 +40,10 @@ use turn_formats::{
 };
 
 use crate::{
-    allocation::ALLOCATION_LIFETIME,
+    allocation_engine::{DEFAULT_ALLOCATION_LIFETIME, MAX_ALLOCATION_LIFETIME},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
 };
-
-pub const RESERVATION_LIFETIME: Duration = Duration::from_secs(60);
 
 pub const TURN_KNOWN_REQUIRED_ATTRS: &[u16] = &[
     ChannelNumber::ATTR_TYPE,
@@ -59,27 +57,43 @@ pub const TURN_KNOWN_REQUIRED_ATTRS: &[u16] = &[
     ReservationToken::ATTR_TYPE,
 ];
 
-#[derive(Debug)]
 pub enum TurnAuthVerdict {
     Authorized {
         signing_key: Option<Vec<u8>>,
         username: Option<String>,
     },
-    Reject(stun_formats::message::Message),
+    Reject(StunMessage),
     SilentDrop,
 }
 
-#[derive(Debug)]
-pub enum TurnAllocatePlan<R> {
-    FromReservation {
-        reserved: R,
-    },
-    Fresh {
-        protocol: Protocol,
-        families: Vec<AddressFamily>,
-        require_even_port: bool,
-        reserve_next_higher_port: bool,
-    },
+pub(crate) fn lifetime_attribute(duration: Duration) -> TurnSessionResult<Lifetime> {
+    let seconds = u32::try_from(duration.as_secs()).map_err(|_| {
+        stun_formats::errors::StunMessageError::InvalidAttribute("LIFETIME exceeds 32 bits".into())
+    })?;
+    Ok(Lifetime::new(seconds))
+}
+
+pub(crate) enum AllocateDecision {
+    Prepare(TurnAllocatePlan),
+    Replay(StunMessage),
+}
+
+pub(crate) struct TurnAllocatePlan {
+    pub target: AllocationTarget,
+    pub lifetime: Duration,
+}
+
+pub(crate) enum AllocationTarget {
+    Reserved(ReservationToken),
+    Single(AddressFamily, PortPolicy),
+    Dual { even: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PortPolicy {
+    Any,
+    Even,
+    EvenAndNext,
 }
 
 #[derive(Debug, Clone)]
@@ -110,23 +124,22 @@ pub struct TurnSendPlan {
     pub dont_fragment: bool,
 }
 
-/// Pure Sans-I/O 5-tuple TURN server control state machine, parameterized over the
-/// reserved-port handle `R` (e.g. `tokio::net::UdpSocket` in production, `u16` in unit tests).
-#[derive(Debug)]
-pub struct TurnServerSessionEngine<R> {
+/// Only committed allocations affect the five-tuple. Reserved ports belong to the server.
+pub struct TurnServerSessionEngine {
     fivetuple: FiveTuple,
     allocated_families: HashSet<AddressFamily>,
+    // One successful Allocate per five-tuple. Keep the signed reply, never the key.
+    allocate_reply: Option<StunMessage>,
     authenticated_username: Option<String>,
-    reservation: Option<(ReservationToken, R, Instant)>,
 }
 
-impl<R> TurnServerSessionEngine<R> {
+impl TurnServerSessionEngine {
     pub fn new(fivetuple: FiveTuple) -> Self {
         Self {
             fivetuple,
             allocated_families: HashSet::new(),
+            allocate_reply: None,
             authenticated_username: None,
-            reservation: None,
         }
     }
 
@@ -150,47 +163,36 @@ impl<R> TurnServerSessionEngine<R> {
         self.authenticated_username.as_deref()
     }
 
-    /// Return the next monotonic deadline when a pending `EVEN-PORT` reservation expires.
-    #[inline]
-    pub fn poll_timeout(&self) -> Option<Instant> {
-        self.reservation.as_ref().map(|(_, _, exp)| *exp)
-    }
-
-    /// Purge any expired `EVEN-PORT` reservation token at `now`.
-    pub fn handle_timeout(&mut self, now: Instant) {
-        if let Some((_, _, deadline)) = self.reservation
-            && now >= deadline
-        {
-            self.reservation.take();
-        }
+    pub(crate) fn invalidate_allocate_reply(&mut self) {
+        self.allocate_reply = None;
     }
 
     /// Remove an exited allocation family; returns `true` when all allocations on this 5-tuple have exited.
     pub fn on_allocation_exited(&mut self, family: AddressFamily) -> bool {
-        self.allocated_families.remove(&family);
-        self.allocated_families.is_empty()
+        if self.allocated_families.remove(&family) {
+            // A dual-stack reply is stale as soon as either relay exits.
+            self.invalidate_allocate_reply();
+        }
+        if self.allocated_families.is_empty() {
+            self.authenticated_username = None;
+            return true;
+        }
+        false
     }
 
     /// Build a `200 Binding Success` response carrying `XOR-MAPPED-ADDRESS`, `MAPPED-ADDRESS`, and `FINGERPRINT`.
-    pub fn build_binding_response(
-        &self,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<stun_formats::message::Message> {
+    pub fn build_binding_response(&self, message: &StunMessage) -> TurnSessionResult<StunMessage> {
         let remote_addr = self.fivetuple.remote_addr();
-        Ok(MessageBuilder::new()
-            .binding()
-            .success()
-            .transaction_id(*message.transaction_id())
+        Ok(StunMessage::success_response(message)
             .attr(&XorMappedAddress(remote_addr))?
             .attr(&MappedAddress(remote_addr))?
-            .with_fingerprint()
-            .build()?)
+            .finish(Signing::fingerprint())?)
     }
 
     /// Extract an [`StunAuthRequest`] and candidate `USERNAME` from an incoming STUN/TURN request.
     pub fn build_auth_request(
         &self,
-        message: &stun_formats::message::Message,
+        message: &StunMessage,
         action: StunAction,
     ) -> (StunAuthRequest, Option<String>) {
         let cred = StunServerEngine::extract_stun_credential(message);
@@ -207,34 +209,26 @@ impl<R> TurnServerSessionEngine<R> {
     /// pinned-username consistency given the `AuthMiddleware::authenticate_stun` result.
     pub fn verify_authenticated_request(
         &self,
-        message: &stun_formats::message::Message,
+        message: &StunMessage,
         req_username: Option<String>,
         auth_result: Result<Option<StunSecret>, StunAuthError>,
     ) -> TurnSessionResult<TurnAuthVerdict> {
         let raw = message.encode()?;
         match auth_result {
             Err(decision) => {
-                let (_, bytes) = StunServerEngine::build_auth_rejection(
-                    message.message_method(),
-                    *message.transaction_id(),
-                    &decision,
-                );
-                let err_msg = stun_formats::message::Message::decode(&bytes)?;
+                let (_, bytes) = StunServerEngine::build_auth_rejection(message, &decision)?;
+                let err_msg = StunMessage::decode(&bytes)?;
                 Ok(TurnAuthVerdict::Reject(err_msg))
             }
             Ok(secret) => {
                 if let Some(ref alloc_user) = self.authenticated_username
                     && (secret.is_none() || req_username.as_ref() != Some(alloc_user))
                 {
-                    let err_msg = MessageBuilder::new()
-                        .method(message.message_method())
-                        .error()
-                        .transaction_id(*message.transaction_id())
+                    let err_msg = StunMessage::error_response(message)
                         .attr(&ErrorCode::new(
                             turn_formats::error_codes::WRONG_CREDENTIALS,
                         ))?
-                        .with_fingerprint()
-                        .build()?;
+                        .finish(Signing::fingerprint())?;
                     return Ok(TurnAuthVerdict::Reject(err_msg));
                 }
 
@@ -250,7 +244,7 @@ impl<R> TurnServerSessionEngine<R> {
                         username: v.username,
                     }),
                     Err(StunValidationError::ErrorResponse { response_bytes, .. }) => {
-                        let err_msg = stun_formats::message::Message::decode(&response_bytes)?;
+                        let err_msg = StunMessage::decode(&response_bytes)?;
                         Ok(TurnAuthVerdict::Reject(err_msg))
                     }
                     Err(StunValidationError::SilentDiscard(_)) => Ok(TurnAuthVerdict::SilentDrop),
@@ -259,123 +253,89 @@ impl<R> TurnServerSessionEngine<R> {
         }
     }
 
-    /// Validate and plan an `ALLOCATE` request after authentication has succeeded.
-    pub fn prepare_allocate(
-        &mut self,
-        now: Instant,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<TurnAllocatePlan<R>> {
-        self.handle_timeout(now);
-
+    /// Validate the request without claiming a reservation or changing the session.
+    pub(crate) fn prepare_allocate(
+        &self,
+        message: &StunMessage,
+    ) -> TurnSessionResult<AllocateDecision> {
         if !matches!(message.message_class(), MessageClass::Request) {
-            return Err(TurnSessionError::ExpectRequest(message.clone()));
+            return Err(TurnSessionError::ExpectRequest);
         }
-        if !self.allocated_families.is_empty() {
+        if let Some(reply) = &self.allocate_reply
+            && reply.transaction_id() == message.transaction_id()
+        {
+            return Ok(AllocateDecision::Replay(reply.clone()));
+        }
+        if self.has_allocations() {
             return Err(TurnSessionError::AllocationMismatch {
                 remote: self.fivetuple.remote_addr(),
                 local: self.fivetuple.local_addr(),
             });
         }
-
-        if let Some(token) = message.get_attr::<ReservationToken>().transpose()? {
-            let matches_stored = self
-                .reservation
-                .as_ref()
-                .is_some_and(|(stored, _, _)| stored.token() == token.token());
-            if !matches_stored {
-                return Err(TurnSessionError::InvalidReservationToken(token));
-            }
-            let (_, reserved, _) = self.reservation.take().unwrap();
-            return Ok(TurnAllocatePlan::FromReservation { reserved });
-        }
-
-        let requested_transport = message
+        let protocol = message
             .get_attr::<RequestedTransport>()
             .transpose()?
-            .ok_or_else(|| {
-                stun_formats::errors::StunMessageError::InvalidMessage(
-                    "REQUESTED-TRANSPORT attribute is required".into(),
-                )
-            })?;
-        let protocol = requested_transport.protocol();
+            .ok_or(TurnSessionError::InvalidAllocate)?
+            .protocol();
         if protocol != UDP::PROTOCOL {
             return Err(TurnSessionError::UnsupportedProtocol(protocol));
         }
 
-        let additional = message.has_attr::<AdditionalAddressFamily>();
-        let required_family = message
-            .get_attr::<RequestedAddressFamily>()
-            .transpose()?
-            .map(|item| item.family())
-            .unwrap_or(IPv4::ADDRESS_FAMILY);
-        if required_family != IPv4::ADDRESS_FAMILY && required_family != IPv6::ADDRESS_FAMILY {
-            return Err(TurnSessionError::UnsupportedAddressFamily(required_family));
-        }
-
-        let even_port = message.get_attr::<EvenPort>().transpose()?;
-        let require_even_port = even_port.is_some();
-        let reserve_next_higher_port = even_port
-            .map(|item| item.reserve_next_higher_port())
-            .unwrap_or(false);
-
-        let families = if additional {
-            vec![IPv4::ADDRESS_FAMILY, IPv6::ADDRESS_FAMILY]
-        } else {
-            vec![required_family]
+        let token = message.get_attr::<ReservationToken>().transpose()?;
+        let required = message.get_attr::<RequestedAddressFamily>().transpose()?;
+        let additional = message.get_attr::<AdditionalAddressFamily>().transpose()?;
+        let even = message.get_attr::<EvenPort>().transpose()?;
+        let target = match (token, required, additional, even) {
+            (Some(token), None, None, None) => AllocationTarget::Reserved(token),
+            (None, None, Some(extra), even)
+                if extra.family() == IPv6::ADDRESS_FAMILY
+                    && !even.is_some_and(|p| p.reserve_next_higher_port()) =>
+            {
+                AllocationTarget::Dual {
+                    even: even.is_some(),
+                }
+            }
+            (None, family, None, even) => {
+                let family = family
+                    .map(|item| item.family())
+                    .unwrap_or(IPv4::ADDRESS_FAMILY);
+                let ports = match even {
+                    Some(p) if p.reserve_next_higher_port() => PortPolicy::EvenAndNext,
+                    Some(_) => PortPolicy::Even,
+                    None => PortPolicy::Any,
+                };
+                AllocationTarget::Single(family, ports)
+            }
+            _ => return Err(TurnSessionError::InvalidAllocate),
         };
-
-        Ok(TurnAllocatePlan::Fresh {
-            protocol,
-            families,
-            require_even_port,
-            reserve_next_higher_port,
-        })
+        let lifetime = message
+            .get_attr::<Lifetime>()
+            .transpose()?
+            .map(|l| Duration::from_secs(u64::from(l.lifetime())))
+            .unwrap_or(DEFAULT_ALLOCATION_LIFETIME)
+            .clamp(DEFAULT_ALLOCATION_LIFETIME, MAX_ALLOCATION_LIFETIME);
+        Ok(AllocateDecision::Prepare(TurnAllocatePlan {
+            target,
+            lifetime,
+        }))
     }
 
-    /// Commit newly bound relay endpoint(s) for an `ALLOCATE` request and build the signed response.
-    pub fn commit_allocate(
+    pub(crate) fn commit_allocate(
         &mut self,
-        now: Instant,
-        tid: TransactionId,
-        signing_key: Option<Vec<u8>>,
         username: Option<String>,
-        relay_addresses: &[(AddressFamily, SocketAddr)],
-        new_reservation: Option<(ReservationToken, R)>,
-    ) -> TurnSessionResult<stun_formats::message::Message> {
-        for &(family, _) in relay_addresses {
-            self.allocated_families.insert(family);
-        }
+        addresses: impl Iterator<Item = SocketAddr>,
+        reply: &StunMessage,
+    ) {
+        self.allocate_reply = Some(reply.clone());
+        self.allocated_families
+            .extend(addresses.map(|a| iana_formats::address_family::for_address(&a)));
         self.authenticated_username = username;
-
-        if let Some((token, reserved)) = new_reservation {
-            self.reservation = Some((token, reserved, now + RESERVATION_LIFETIME));
-        }
-
-        let mut builder = MessageBuilder::new()
-            .method(methods::ALLOCATE)
-            .success()
-            .transaction_id(tid)
-            .attr(&Lifetime::new(ALLOCATION_LIFETIME.as_secs() as u32))?;
-        for &(_, relay_addr) in relay_addresses {
-            builder = builder.attr(&XorRelayedAddress::new(relay_addr))?;
-        }
-        if let Some((ref token, _, _)) = self.reservation {
-            builder = builder.attr(token)?;
-        }
-        builder = builder.attr(&XorMappedAddress(self.fivetuple.remote_addr()))?;
-        if let Some(key) = signing_key {
-            builder = builder.with_integrity_key(key);
-        }
-        Ok(builder.with_fingerprint().build()?)
     }
 
     /// Validate and plan a `REFRESH` request after authentication has succeeded.
-    pub fn prepare_refresh(
-        &self,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<TurnRefreshPlan> {
+    pub fn prepare_refresh(&self, message: &StunMessage) -> TurnSessionResult<TurnRefreshPlan> {
         if !matches!(message.message_class(), MessageClass::Request) {
-            return Err(TurnSessionError::ExpectRequest(message.clone()));
+            return Err(TurnSessionError::ExpectRequest);
         }
         if self.allocated_families.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
@@ -413,28 +373,22 @@ impl<R> TurnServerSessionEngine<R> {
 
     pub fn build_refresh_response(
         &self,
-        tid: TransactionId,
+        request: &StunMessage,
         signing_key: Option<Vec<u8>>,
         granted: Duration,
-    ) -> TurnSessionResult<stun_formats::message::Message> {
-        let mut builder = MessageBuilder::new()
-            .method(methods::REFRESH)
-            .success()
-            .transaction_id(tid)
-            .attr(&Lifetime::new(granted.as_secs() as u32))?;
-        if let Some(key) = signing_key {
-            builder = builder.with_integrity_key(key);
-        }
-        Ok(builder.with_fingerprint().build()?)
+    ) -> TurnSessionResult<StunMessage> {
+        Ok(StunMessage::success_response(request)
+            .attr(&lifetime_attribute(granted)?)?
+            .finish(Signing::fingerprint().with_optional_integrity_key(signing_key.as_deref()))?)
     }
 
     /// Validate and plan a `CREATE-PERMISSION` request after authentication has succeeded.
     pub fn prepare_create_permission(
         &self,
-        message: &stun_formats::message::Message,
+        message: &StunMessage,
     ) -> TurnSessionResult<TurnPermissionPlan> {
         if !matches!(message.message_class(), MessageClass::Request) {
-            return Err(TurnSessionError::ExpectRequest(message.clone()));
+            return Err(TurnSessionError::ExpectRequest);
         }
         if self.allocated_families.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
@@ -462,28 +416,13 @@ impl<R> TurnServerSessionEngine<R> {
         Ok(TurnPermissionPlan { family, peer_ips })
     }
 
-    pub fn build_create_permission_response(
-        &self,
-        tid: TransactionId,
-        signing_key: Option<Vec<u8>>,
-    ) -> TurnSessionResult<stun_formats::message::Message> {
-        let mut builder = MessageBuilder::new()
-            .method(methods::CREATE_PERMISSION)
-            .success()
-            .transaction_id(tid);
-        if let Some(key) = signing_key {
-            builder = builder.with_integrity_key(key);
-        }
-        Ok(builder.with_fingerprint().build()?)
-    }
-
     /// Validate and plan a `CHANNEL-BIND` request after authentication has succeeded.
     pub fn prepare_channel_bind(
         &self,
-        message: &stun_formats::message::Message,
+        message: &StunMessage,
     ) -> TurnSessionResult<TurnChannelBindPlan> {
         if !matches!(message.message_class(), MessageClass::Request) {
-            return Err(TurnSessionError::ExpectRequest(message.clone()));
+            return Err(TurnSessionError::ExpectRequest);
         }
         if self.allocated_families.is_empty() {
             return Err(TurnSessionError::AllocationMismatch {
@@ -521,30 +460,19 @@ impl<R> TurnServerSessionEngine<R> {
         })
     }
 
-    pub fn build_channel_bind_response(
+    pub fn build_empty_response(
         &self,
-        tid: TransactionId,
+        request: &StunMessage,
         signing_key: Option<Vec<u8>>,
-    ) -> TurnSessionResult<stun_formats::message::Message> {
-        let mut builder = MessageBuilder::new()
-            .method(methods::CHANNEL_BIND)
-            .success()
-            .transaction_id(tid);
-        if let Some(key) = signing_key {
-            builder = builder.with_integrity_key(key);
-        }
-        Ok(builder.with_fingerprint().build()?)
+    ) -> TurnSessionResult<StunMessage> {
+        Ok(StunMessage::success_response(request)
+            .finish(Signing::fingerprint().with_optional_integrity_key(signing_key.as_deref()))?)
     }
 
     /// Validate and extract a `SEND` Indication payload for relay dispatch.
-    pub fn prepare_send(
-        &mut self,
-        now: Instant,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<Option<TurnSendPlan>> {
-        self.handle_timeout(now);
+    pub fn prepare_send(&self, message: &StunMessage) -> TurnSessionResult<Option<TurnSendPlan>> {
         if !matches!(message.message_class(), MessageClass::Indication) {
-            return Err(TurnSessionError::ExpectIndication(message.clone()));
+            return Err(TurnSessionError::ExpectIndication);
         }
         if self.allocated_families.is_empty() {
             return Ok(None);
@@ -576,13 +504,10 @@ impl<R> TurnServerSessionEngine<R> {
         if let Some(ch) = channel_number {
             Ok(Message::ChannelData(ChannelData::new(ch, data.into())))
         } else {
-            let msg = MessageBuilder::new()
-                .method(methods::DATA)
-                .indication()
-                .transaction_id(TransactionId::new_random())
+            let msg = StunMessage::indication(methods::DATA, TransactionId::new_random())
                 .attr(&Data::new(data.into()))?
                 .attr(&XorPeerAddress::new(peer_addr))?
-                .build()?;
+                .finish(Signing::default())?;
             Ok(Message::Stun(msg))
         }
     }
@@ -594,13 +519,10 @@ impl<R> TurnServerSessionEngine<R> {
         icmp_code: u8,
         mtu: Option<u32>,
     ) -> TurnSessionResult<Message> {
-        let msg = MessageBuilder::new()
-            .method(methods::DATA)
-            .indication()
-            .transaction_id(TransactionId::new_random())
+        let msg = StunMessage::indication(methods::DATA, TransactionId::new_random())
             .attr(&XorPeerAddress::new(destination_addr))?
             .attr(&Icmp::new(icmp_type, icmp_code, mtu.unwrap_or(0)))?
-            .build()?;
+            .finish(Signing::default())?;
         Ok(Message::Stun(msg))
     }
 }
@@ -612,7 +534,7 @@ mod tests {
 
     use super::*;
 
-    fn make_engine() -> TurnServerSessionEngine<u16> {
+    fn make_engine() -> TurnServerSessionEngine {
         TurnServerSessionEngine::new(FiveTuple::new(
             UDP::PROTOCOL,
             "127.0.0.1:3478".parse().unwrap(),
@@ -621,18 +543,14 @@ mod tests {
     }
 
     #[test]
-    fn sans_io_5tuple_challenge_allocate_wrong_user_441_duplicate_437_and_reservation_expiry() {
-        let t0 = Instant::now();
+    fn sans_io_5tuple_challenge_allocate_wrong_user_441_duplicate_437() {
         let mut engine = make_engine();
 
         // 1. Unauthenticated ALLOCATE -> 401 challenge rejection
-        let unauth_alloc = MessageBuilder::new()
-            .method(methods::ALLOCATE)
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let unauth_alloc = StunMessage::request(methods::ALLOCATE, TransactionId::new_random())
             .attr(&RequestedTransport::new(UDP::PROTOCOL))
             .unwrap()
-            .build()
+            .finish(Signing::default())
             .unwrap();
         let (_, req_user) = engine.build_auth_request(&unauth_alloc, StunAction::Allocate);
         let verdict = engine
@@ -646,14 +564,11 @@ mod tests {
             TurnAuthVerdict::Reject(err_msg) => {
                 assert_eq!(err_msg.get_attr::<ErrorCode>().unwrap().unwrap().code, 401);
             }
-            other => panic!("expected 401 Reject, got {other:?}"),
+            _ => panic!("expected 401 Reject"),
         }
 
         // 2. Authenticated ALLOCATE with EVEN-PORT (R=1 reservation)
-        let alloc_req = MessageBuilder::new()
-            .method(methods::ALLOCATE)
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let alloc_req = StunMessage::request(methods::ALLOCATE, TransactionId::new_random())
             .attr(&RequestedTransport::new(UDP::PROTOCOL))
             .unwrap()
             .attr(&EvenPort::new(true))
@@ -664,9 +579,11 @@ mod tests {
             .unwrap()
             .attr(&Nonce("n1".into()))
             .unwrap()
-            .with_long_term_integrity("alice", "yams.local", "secret123")
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_long_term_integrity(
+                "alice",
+                "yams.local",
+                "secret123",
+            ))
             .unwrap();
 
         let (_, req_user) = engine.build_auth_request(&alloc_req, StunAction::Allocate);
@@ -689,55 +606,36 @@ mod tests {
             panic!("expected Authorized");
         };
 
-        let plan = engine.prepare_allocate(t0, &alloc_req).unwrap();
-        match plan {
-            TurnAllocatePlan::Fresh {
-                require_even_port,
-                reserve_next_higher_port,
-                ..
-            } => {
-                assert!(require_even_port);
-                assert!(reserve_next_higher_port);
-            }
-            other => panic!("expected Fresh allocate plan, got {other:?}"),
-        }
-
-        let relay_addr: SocketAddr = "127.0.0.1:49152".parse().unwrap();
-        let token = ReservationToken::generate();
-        let alloc_resp = engine
-            .commit_allocate(
-                t0,
-                *alloc_req.transaction_id(),
-                signing_key,
-                username,
-                &[(IPv4::ADDRESS_FAMILY, relay_addr)],
-                Some((token, 49154u16)),
-            )
+        let AllocateDecision::Prepare(plan) = engine.prepare_allocate(&alloc_req).unwrap() else {
+            panic!("first Allocate returned a cached response");
+        };
+        assert!(matches!(
+            plan.target,
+            AllocationTarget::Single(_, PortPolicy::EvenAndNext)
+        ));
+        assert!(signing_key.is_some());
+        assert!(!engine.has_allocations());
+        let reply = StunMessage::success_response(&alloc_req)
+            .finish(Signing::fingerprint().with_optional_integrity_key(signing_key.as_deref()))
             .unwrap();
-        assert_eq!(
-            alloc_resp
-                .get_attr::<XorRelayedAddress>()
-                .unwrap()
-                .unwrap()
-                .address(),
-            relay_addr
+        engine.commit_allocate(
+            username,
+            std::iter::once("127.0.0.1:49152".parse().unwrap()),
+            &reply,
         );
-        assert_eq!(
-            alloc_resp
-                .get_attr::<ReservationToken>()
-                .unwrap()
-                .unwrap()
-                .token(),
-            token.token()
+        assert!(
+            matches!(engine.prepare_allocate(&alloc_req), Ok(AllocateDecision::Replay(r)) if r == reply)
         );
-        assert_eq!(engine.poll_timeout(), Some(t0 + RESERVATION_LIFETIME));
 
-        // 3. Duplicate ALLOCATE on same 5-tuple -> 437 Allocation Mismatch
-        let dup_err = engine
-            .prepare_allocate(t0 + Duration::from_secs(1), &alloc_req)
-            .unwrap_err();
+        // 3. A different ALLOCATE transaction on the same 5-tuple -> 437.
+        let Err(dup_err) = engine.prepare_allocate(&unauth_alloc) else {
+            panic!("duplicate allocation was accepted");
+        };
         let err_resp = dup_err
-            .into_error_response(methods::ALLOCATE, *alloc_req.transaction_id())
+            .into_error_response(
+                &unauth_alloc,
+                Signing::fingerprint().with_optional_integrity_key(signing_key.as_deref()),
+            )
             .unwrap();
         assert_eq!(
             err_resp.get_attr::<ErrorCode>().unwrap().unwrap().code,
@@ -745,19 +643,18 @@ mod tests {
         );
 
         // 4. Subsequent REFRESH by a different user ("bob") on Alice's 5-tuple -> 441 Wrong Credentials
-        let bob_refresh = MessageBuilder::new()
-            .method(methods::REFRESH)
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let bob_refresh = StunMessage::request(methods::REFRESH, TransactionId::new_random())
             .attr(&Username("bob".into()))
             .unwrap()
             .attr(&Realm("yams.local".into()))
             .unwrap()
             .attr(&Nonce("n1".into()))
             .unwrap()
-            .with_long_term_integrity("bob", "yams.local", "bobsecret")
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_long_term_integrity(
+                "bob",
+                "yams.local",
+                "bobsecret",
+            ))
             .unwrap();
         let (_, bob_user) = engine.build_auth_request(&bob_refresh, StunAction::Manage);
         match engine
@@ -779,11 +676,7 @@ mod tests {
                     WRONG_CREDENTIALS
                 );
             }
-            other => panic!("expected 441 Wrong Credentials, got {other:?}"),
+            _ => panic!("expected 441 Wrong Credentials"),
         }
-
-        // 5. Advancing virtual clock past 60s expires reservation token deterministically
-        engine.handle_timeout(t0 + RESERVATION_LIFETIME);
-        assert!(engine.poll_timeout().is_none());
     }
 }

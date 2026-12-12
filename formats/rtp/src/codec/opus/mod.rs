@@ -7,7 +7,7 @@ use tokio_util::bytes::Bytes;
 
 use crate::{
     errors::RtpError,
-    header::{RtpHeader, RtpHeaderBuilder},
+    header::{PayloadType, RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
         packetizer::{
@@ -59,17 +59,16 @@ impl RtpOpusPacketizer {
         }
     }
 
-    pub fn with_ssrc_and_payload_type(ssrc: u32, payload_type: u8) -> Self {
-        let header = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(payload_type)
-            .ssrc(ssrc)
-            .build();
+    pub fn with_ssrc_and_payload_type(ssrc: u32, payload_type: PayloadType) -> Self {
+        let header = RtpHeaderBuilder::new(payload_type).ssrc(ssrc).build();
         Self::new(header)
     }
 
     pub fn with_ssrc(ssrc: u32) -> Self {
-        Self::with_ssrc_and_payload_type(ssrc, OPUS_AUDIO)
+        Self::with_ssrc_and_payload_type(
+            ssrc,
+            OPUS_AUDIO.try_into().expect("static RTP payload type"),
+        )
     }
 }
 
@@ -182,8 +181,7 @@ mod tests {
 
     #[test]
     fn test_opus_packetize_multi_frame_timestamp_advancement_and_sequence_roundtrip() {
-        let header = RtpHeaderBuilder::new()
-            .payload_type(111)
+        let header = RtpHeaderBuilder::new(111u8.try_into().unwrap())
             .sequence_number(10)
             .timestamp(1000)
             .ssrc(0x5566_7788)

@@ -10,15 +10,20 @@ mod tests {
 
     #[test]
     fn options() {
-        let request = RtspRequest::builder()
-            .method(crate::consts::methods::RtspMethod::Options)
-            .uri("rtsp://server.example.com".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "1")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .header(RtspHeader::ProxyRequire, "gzipped-messages")
-            .header(RtspHeader::Supported, "play.basic")
-            .build();
+        let request = RtspRequest::builder(
+            crate::consts::methods::RtspMethod::Options,
+            "rtsp://server.example.com".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .header(RtspHeader::ProxyRequire, "gzipped-messages")
+        .unwrap()
+        .header(RtspHeader::Supported, "play.basic")
+        .unwrap()
+        .build();
         assert!(request.is_ok());
 
         let text = "OPTIONS rtsp://server.example.com RTSP/2.0\r\n\
@@ -35,18 +40,20 @@ Supported: play.basic\r\n\r\n";
 
     #[test]
     fn describe() {
-        let request = RtspRequest::builder()
-            .method(crate::consts::methods::RtspMethod::Describe)
-            .uri(
-                "rtsp://server.example.com/fizzle/foo"
-                    .parse::<Url>()
-                    .unwrap(),
-            )
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "312")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .header(RtspHeader::Accept, "application/sdp, application/example")
-            .build();
+        let request = RtspRequest::builder(
+            crate::consts::methods::RtspMethod::Describe,
+            "rtsp://server.example.com/fizzle/foo"
+                .parse::<Url>()
+                .unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "312")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .header(RtspHeader::Accept, "application/sdp, application/example")
+        .unwrap()
+        .build();
         assert!(request.is_ok());
         let text = "DESCRIBE rtsp://server.example.com/fizzle/foo RTSP/2.0\r\n\
 CSeq: 312\r\n\
@@ -60,15 +67,23 @@ Accept: application/sdp, application/example\r\n\r\n";
 
     #[test]
     fn setup() {
-        let request = RtspRequest::builder()
-            .method(crate::consts::methods::RtspMethod::Setup)
-            .uri("rtsp://example.com/foo/bar/baz.rm".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "302")
-            .header(RtspHeader::Transport, "RTP/AVP;unicast;dest_addr=\":4588\"/\":4589\", RTP/AVP/TCP;unicast;interleaved=0-1")
-            .header(RtspHeader::AcceptRanges, "npt, clock")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .build();
+        let request = RtspRequest::builder(
+            crate::consts::methods::RtspMethod::Setup,
+            "rtsp://example.com/foo/bar/baz.rm".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "302")
+        .unwrap()
+        .header(
+            RtspHeader::Transport,
+            "RTP/AVP;unicast;dest_addr=\":4588\"/\":4589\", RTP/AVP/TCP;unicast;interleaved=0-1",
+        )
+        .unwrap()
+        .header(RtspHeader::AcceptRanges, "npt, clock")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .build();
 
         assert!(request.is_ok());
         let request = request.unwrap();
@@ -86,15 +101,20 @@ User-Agent: PhonyClient/1.2\r\n\r\n";
 
     #[test]
     fn play() {
-        let request = RtspRequest::builder()
-            .method(RtspMethod::Play)
-            .uri("rtsp://example.com/audio".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "836")
-            .header(RtspHeader::Session, "ULExwZCXh2pd0xuFgkgZJW")
-            .header(RtspHeader::Range, "npt=3.52-")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .build();
+        let request = RtspRequest::builder(
+            RtspMethod::Play,
+            "rtsp://example.com/audio".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "836")
+        .unwrap()
+        .header(RtspHeader::Session, "ULExwZCXh2pd0xuFgkgZJW")
+        .unwrap()
+        .header(RtspHeader::Range, "npt=3.52-")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .build();
         assert!(request.is_ok());
         let request = request.unwrap();
         let text = "PLAY rtsp://example.com/audio RTSP/2.0\r\n\
@@ -110,17 +130,15 @@ User-Agent: PhonyClient/1.2\r\n\r\n";
 
     #[test]
     fn play_notify() {
-        let request = RtspRequest::builder()
-            .method(RtspMethod::PlayNotify)
-            .uri("rtsp://example.com/fizzle/foo".parse::<Url>().unwrap())
+        let request = RtspRequest::builder(RtspMethod::PlayNotify, "rtsp://example.com/fizzle/foo".parse::<Url>().unwrap())
             .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "854")
-            .header(RtspHeader::NotifyReason, "end-of-stream")
-            .header(RtspHeader::RequestStatus, "cseq=853 status=200 reason=\"OK\"")
-            .header(RtspHeader::Range, "npt=-145")
-            .header(RtspHeader::RtpInfo, "url=\"rtsp://example.com/fizzle/foo/audio\" ssrc=0D12F123:seq=14783;rtptime=2345962545, url=\"rtsp://example.com/fizzle/video\" ssrc=789DAF12:seq=57654;rtptime=2792482193")
-            .header(RtspHeader::Session, "CDtUJfDQXJWtJ7Iqua2xOi")
-            .header(RtspHeader::Date, "Mon, 08 Mar 2010 13:37:16 GMT")
+            .header(RtspHeader::CSeq, "854").unwrap()
+            .header(RtspHeader::NotifyReason, "end-of-stream").unwrap()
+            .header(RtspHeader::RequestStatus, "cseq=853 status=200 reason=\"OK\"").unwrap()
+            .header(RtspHeader::Range, "npt=-145").unwrap()
+            .header(RtspHeader::RtpInfo, "url=\"rtsp://example.com/fizzle/foo/audio\" ssrc=0D12F123:seq=14783;rtptime=2345962545, url=\"rtsp://example.com/fizzle/video\" ssrc=789DAF12:seq=57654;rtptime=2792482193").unwrap()
+            .header(RtspHeader::Session, "CDtUJfDQXJWtJ7Iqua2xOi").unwrap()
+            .header(RtspHeader::Date, "Mon, 08 Mar 2010 13:37:16 GMT").unwrap()
             .build();
         assert!(request.is_ok());
         let text = "PLAY_NOTIFY rtsp://example.com/fizzle/foo RTSP/2.0\r\n\
@@ -140,14 +158,18 @@ Date: Mon, 08 Mar 2010 13:37:16 GMT\r\n\r\n";
 
     #[test]
     fn pause() {
-        let request = RtspRequest::builder()
-            .method(RtspMethod::Pause)
-            .uri("rtsp://example.com/fizzle/foo".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "834")
-            .header(RtspHeader::Session, "OoOUPyUwt0VeY9fFRHuZ6L")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .build();
+        let request = RtspRequest::builder(
+            RtspMethod::Pause,
+            "rtsp://example.com/fizzle/foo".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "834")
+        .unwrap()
+        .header(RtspHeader::Session, "OoOUPyUwt0VeY9fFRHuZ6L")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .build();
         assert!(request.is_ok());
         let text = "PAUSE rtsp://example.com/fizzle/foo RTSP/2.0\r\n\
 CSeq: 834\r\n\
@@ -162,14 +184,18 @@ User-Agent: PhonyClient/1.2\r\n\r\n";
 
     #[test]
     fn teardown() {
-        let request = RtspRequest::builder()
-            .method(RtspMethod::TearDown)
-            .uri("rtsp://example.com/fizzle/foo".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "892")
-            .header(RtspHeader::Session, "OccldOFFq23KwjYpAnBbUr")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .build();
+        let request = RtspRequest::builder(
+            RtspMethod::TearDown,
+            "rtsp://example.com/fizzle/foo".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "892")
+        .unwrap()
+        .header(RtspHeader::Session, "OccldOFFq23KwjYpAnBbUr")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .build();
         assert!(request.is_ok());
         let request = request.unwrap();
         let text = "TEARDOWN rtsp://example.com/fizzle/foo RTSP/2.0\r\n\
@@ -184,17 +210,22 @@ User-Agent: PhonyClient/1.2\r\n\r\n";
 
     #[test]
     fn get_parameter() {
-        let request = RtspRequest::builder()
-            .method(RtspMethod::GetParameter)
-            .uri("rtsp://example.com/fizzle/foo".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "431")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .header(RtspHeader::Session, "OccldOFFq23KwjYpAnBbUr")
-            .header(RtspHeader::ContentType, "text/parameters")
-            .header(RtspHeader::ContentLength, "24")
-            .body("packets_received\r\njitter".to_owned())
-            .build();
+        let request = RtspRequest::builder(
+            RtspMethod::GetParameter,
+            "rtsp://example.com/fizzle/foo".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "431")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .header(RtspHeader::Session, "OccldOFFq23KwjYpAnBbUr")
+        .unwrap()
+        .body(
+            crate::header::ContentType::Parameters,
+            "packets_received\r\njitter".to_owned(),
+        )
+        .build();
         assert!(request.is_ok());
         let request = request.unwrap();
         let text = "GET_PARAMETER rtsp://example.com/fizzle/foo RTSP/2.0\r\n\
@@ -208,13 +239,13 @@ Content-Length: 24\r\n";
         let text = format!("{}\r\n{}", text, body);
         assert_eq!(text.trim_end(), format!("{}", request).trim_end());
         assert!(request.body().is_some());
-        assert_eq!(request.body().unwrap(), body);
+        assert_eq!(request.body_text().unwrap().unwrap(), body);
         let parsed = RtspRequest::parse(&text);
         assert!(parsed.is_ok());
         let parsed = parsed.unwrap();
         assert_eq!(text, format!("{}", parsed));
         assert!(parsed.clone().body().is_some());
-        assert_eq!(parsed.clone().body().unwrap(), body);
+        assert_eq!(parsed.clone().body_text().unwrap().unwrap(), body);
     }
 
     #[test]
@@ -226,7 +257,7 @@ Session: OccldOFFq23KwjYpAnBbUr\r\n\
 Content-Type: text/parameters\r\n\
 Content-Length: 24\r\n\r\n";
         let body = "packets_received\r\njitt";
-        let text = format!("{}\r\n{}", text, body);
+        let text = format!("{text}{body}");
 
         let parsed = RtspRequest::try_parse_from_slice(text.as_bytes());
         assert!(parsed.is_ok());
@@ -236,17 +267,24 @@ Content-Length: 24\r\n\r\n";
 
     #[test]
     fn set_parameter() {
-        let request = RtspRequest::builder()
-            .method(RtspMethod::SetParameter)
-            .uri("rtsp://example.com/fizzle/foo".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "421")
-            .header(RtspHeader::UserAgent, "PhonyClient/1.2")
-            .header(RtspHeader::Session, "iixT43KLc")
-            .header(RtspHeader::Date, "Mon, 08 Mar 2010 14:45:04 GMT")
-            .header(RtspHeader::ContentType, "text/parameters")
-            .body("barparam: barstuff".to_owned())
-            .build();
+        let request = RtspRequest::builder(
+            RtspMethod::SetParameter,
+            "rtsp://example.com/fizzle/foo".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "421")
+        .unwrap()
+        .header(RtspHeader::UserAgent, "PhonyClient/1.2")
+        .unwrap()
+        .header(RtspHeader::Session, "iixT43KLc")
+        .unwrap()
+        .header(RtspHeader::Date, "Mon, 08 Mar 2010 14:45:04 GMT")
+        .unwrap()
+        .body(
+            crate::header::ContentType::Parameters,
+            "barparam: barstuff".to_owned(),
+        )
+        .build();
         assert!(request.is_ok());
         let request = request.unwrap();
         let text = "SET_PARAMETER rtsp://example.com/fizzle/foo RTSP/2.0\r\n\
@@ -260,33 +298,39 @@ Content-Length: 18\r\n";
         let text = format!("{}\r\n{}", text, body);
         assert_eq!(text.trim_end(), format!("{}", request).trim_end());
         assert!(request.body().is_some());
-        assert_eq!(request.body().unwrap(), body);
+        assert_eq!(request.body_text().unwrap().unwrap(), body);
 
         let parsed = RtspRequest::parse(&text);
         assert!(parsed.is_ok());
         let parsed = parsed.unwrap();
         assert_eq!(text.trim_end(), format!("{}", parsed));
-        assert_eq!(body, parsed.body().unwrap());
+        assert_eq!(body, parsed.body_text().unwrap().unwrap());
     }
 
     #[test]
     fn redirect() {
-        let request = RtspRequest::builder()
-            .method(RtspMethod::Redirect)
-            .uri("rtsp://example.com/fizzle/foo".parse::<Url>().unwrap())
-            .version(RtspVersion::V2)
-            .header(RtspHeader::CSeq, "732")
-            .header(
-                RtspHeader::Location,
-                "rtsp://s2.example.com:8001/fizzle/foo",
-            )
-            .header(
-                RtspHeader::TerminateReason,
-                "Server-Admin ;time=19960213T143205Z",
-            )
-            .header(RtspHeader::Session, "uZ3ci0K+Ld-M")
-            .header(RtspHeader::Date, "Thu, 13 Feb 1996 14:30:43 GMT")
-            .build();
+        let request = RtspRequest::builder(
+            RtspMethod::Redirect,
+            "rtsp://example.com/fizzle/foo".parse::<Url>().unwrap(),
+        )
+        .version(RtspVersion::V2)
+        .header(RtspHeader::CSeq, "732")
+        .unwrap()
+        .header(
+            RtspHeader::Location,
+            "rtsp://s2.example.com:8001/fizzle/foo",
+        )
+        .unwrap()
+        .header(
+            RtspHeader::TerminateReason,
+            "Server-Admin ;time=19960213T143205Z",
+        )
+        .unwrap()
+        .header(RtspHeader::Session, "uZ3ci0K+Ld-M")
+        .unwrap()
+        .header(RtspHeader::Date, "Thu, 13 Feb 1996 14:30:43 GMT")
+        .unwrap()
+        .build();
         assert!(request.is_ok());
         let text = "REDIRECT rtsp://example.com/fizzle/foo RTSP/2.0\r\n\
 CSeq: 732\r\n\

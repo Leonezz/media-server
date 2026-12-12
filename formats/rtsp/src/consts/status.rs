@@ -168,7 +168,7 @@ impl TryFrom<u16> for RtspStatus {
             505 => Ok(Self::RtspVersionNotSupported),
             551 => Ok(Self::OptionNotSupported),
             553 => Ok(Self::ProxyUnavailable),
-            _ => Err(RtspMessageError::UnknownStatusCode(Some(value))),
+            _ => Err(RtspMessageError::UnknownStatusCode(value)),
         }
     }
 }

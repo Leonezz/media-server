@@ -3,8 +3,10 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use stun_client_core::client::StunClient;
 use stun_formats::{
     attributes::rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
+    builder::Signing,
     header::{MessageClass, TransactionId},
     message::Message,
+    methods::StunMethod,
 };
 use tokio::select;
 
@@ -32,12 +34,8 @@ where
 
     let client = StunClient::new(config.protocol, local_addr);
     let transaction_id = TransactionId::new_random();
-    let binding_request = match Message::builder()
-        .request()
-        .binding()
-        .transaction_id(transaction_id)
-        .with_fingerprint()
-        .build()
+    let binding_request = match Message::request(StunMethod::BINDING, transaction_id)
+        .finish(Signing::fingerprint())
     {
         Ok(req) => req,
         Err(err) => {

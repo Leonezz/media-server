@@ -9,14 +9,14 @@ use server_utils::auth::{StunAuthError, StunCredential, StunSecret};
 use stun_formats::{
     attributes::rfc8489::{Fingerprint, Nonce, Realm, Username},
     error_codes::{ERROR_CODE_FORBIDDEN, ERROR_CODE_UNAUTHENTICATED},
-    header::{MessageClass, TransactionId},
+    errors::StunMessageResult,
+    header::MessageClass,
     message::Message,
-    methods::StunMethod,
 };
 pub use stun_proto::validation::{
     BASE_KNOWN_REQUIRED_ATTRS, StunDatagramAction, StunDiscardReason, StunErrorKind,
-    StunIntegrityParams, StunValidationError, ValidatedStunRequest, build_stun_error_rejection,
-    handle_stun_binding_datagram, validate_stun_request,
+    StunIntegrityParams, StunValidationError, ValidatedStunRequest, handle_stun_binding_datagram,
+    validate_stun_request,
 };
 
 /// Build wire-level integrity verification parameters from an [`AuthMiddleware`] [`StunSecret`].
@@ -112,10 +112,9 @@ impl StunServerEngine {
     /// Convert a rejected [`StunAuthError`] (`Unauthorized` or `Forbidden`) into a wire-encoded
     /// STUN Error Response (`401` with optional `REALM`/`NONCE` challenge, or `403 Forbidden`).
     pub fn build_auth_rejection(
-        method: StunMethod,
-        tx_id: TransactionId,
+        request: &Message,
         decision: &StunAuthError,
-    ) -> (StunErrorKind, Vec<u8>) {
+    ) -> StunMessageResult<(StunErrorKind, Vec<u8>)> {
         let (code, kind, realm_nonce) = match decision {
             StunAuthError::Forbidden => (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None),
             StunAuthError::Unauthorized | StunAuthError::Challenge { .. } => (
@@ -129,14 +128,9 @@ impl StunServerEngine {
                 },
             ),
         };
-        let StunValidationError::ErrorResponse {
-            kind,
-            response_bytes,
-        } = build_stun_error_rejection(method, tx_id, code, kind, None, realm_nonce, None)
-        else {
-            unreachable!("build_stun_error_rejection always returns ErrorResponse");
-        };
-        (kind, response_bytes)
+        let bytes =
+            stun_proto::validation::encode_stun_error(request, code, None, realm_nonce, None)?;
+        Ok((kind, bytes))
     }
 
     pub fn validate_request(
@@ -167,11 +161,30 @@ mod tests {
     use super::*;
     use stun_formats::{
         attributes::{
-            RawAttribute,
+            StunAttributeExt,
             rfc8489::{UnknownAttributes, XorMappedAddress},
         },
-        builder::MessageBuilder,
+        builder::Signing,
+        header::TransactionId,
+        methods::StunMethod,
     };
+
+    struct UnknownRequired;
+    impl StunAttributeExt for UnknownRequired {
+        const ATTR_TYPE: u16 = 0x0099;
+        fn encode_value(
+            &self,
+            _: &TransactionId,
+        ) -> stun_formats::errors::StunMessageResult<Vec<u8>> {
+            Ok(vec![0; 4])
+        }
+        fn decode_value(
+            _: &[u8],
+            _: &TransactionId,
+        ) -> stun_formats::errors::StunMessageResult<Self> {
+            Ok(Self)
+        }
+    }
 
     #[test]
     fn test_public_binding_success_ipv4_and_ipv6() {
@@ -179,12 +192,8 @@ mod tests {
         for addr_str in ["198.51.100.7:54321", "[2001:db8::42]:54321"] {
             let src: SocketAddr = addr_str.parse().unwrap();
             let tx_id = TransactionId::new_random();
-            let req = MessageBuilder::new()
-                .binding()
-                .request()
-                .transaction_id(tx_id)
-                .with_fingerprint()
-                .build()
+            let req = Message::request(StunMethod::BINDING, tx_id)
+                .finish(Signing::fingerprint())
                 .unwrap()
                 .encode()
                 .unwrap();
@@ -209,12 +218,8 @@ mod tests {
             password: b"secretpwd123456789012345".to_vec(),
         };
 
-        let req_no_auth = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
-            .with_fingerprint()
-            .build()
+        let req_no_auth = Message::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::fingerprint())
             .unwrap()
             .encode()
             .unwrap();
@@ -227,16 +232,12 @@ mod tests {
             _ => panic!("expected ErrorResponse"),
         }
 
-        let req_unknown = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
+        let req_unknown = Message::request(StunMethod::BINDING, TransactionId::new_random())
             .attr(&Username("srv:cli".into()))
             .unwrap()
-            .raw_attr(RawAttribute::new(0x0099, vec![1, 2, 3, 4]))
-            .with_short_term_integrity("secretpwd123456789012345")
-            .with_fingerprint()
-            .build()
+            .attr(&UnknownRequired)
+            .unwrap()
+            .finish(Signing::fingerprint().with_short_term_integrity("secretpwd123456789012345"))
             .unwrap()
             .encode()
             .unwrap();

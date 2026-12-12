@@ -4,6 +4,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum MoqServerError {
+    #[error("MoQ preparation cancelled")]
+    Cancelled,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("moq format error: {0}")]

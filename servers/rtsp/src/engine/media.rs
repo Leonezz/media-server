@@ -336,7 +336,7 @@ impl RtspServerEngine {
             );
             return Ok(());
         };
-        self.process_track_bytes(now, track_index, is_rtcp, &interleaved.payload)
+        self.process_track_bytes(now, track_index, is_rtcp, interleaved.payload())
     }
 
     fn process_track_bytes(
@@ -434,10 +434,7 @@ impl RtspServerEngine {
         if let Some((rtp_ch, rtcp_ch)) = track.interleaved {
             let channel_id = if is_rtcp { rtcp_ch } else { rtp_ch };
             self.codec.encode(
-                RtspMessage::Interleaved(RtspInterleavedPacket {
-                    channel_id,
-                    payload,
-                }),
+                RtspMessage::Interleaved(RtspInterleavedPacket::try_new(channel_id, payload)?),
                 &mut self.out_buf,
             )?;
         } else {

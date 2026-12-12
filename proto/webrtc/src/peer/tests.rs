@@ -5,18 +5,17 @@ use stun_formats::{
         rfc8445::{IceControlling, Priority, UseCandidate},
         rfc8489::Username,
     },
-    builder::MessageBuilder,
+    builder::Signing,
     header::TransactionId,
+    message::Message as StunMessage,
+    methods::StunMethod,
 };
 
 use super::*;
 use crate::{cert::WebRtcCertificate, ice::IceAgentConfig};
 
 fn nomination_request(transport: &TransportEngine) -> Vec<u8> {
-    MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!(
             "{}:remote",
             transport.ice().local_ufrag()
@@ -28,9 +27,7 @@ fn nomination_request(transport: &TransportEngine) -> Vec<u8> {
         .unwrap()
         .attr(&UseCandidate)
         .unwrap()
-        .with_short_term_integrity(transport.ice().local_pwd())
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(transport.ice().local_pwd()))
         .unwrap()
         .encode()
         .unwrap()

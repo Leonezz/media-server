@@ -1,33 +1,4 @@
-use super::RtpTrivialPacket;
-use crate::header::RtpHeader;
-use tokio_util::bytes::{Bytes, BytesMut};
-
-#[derive(Debug, Default)]
-pub struct RtpTrivialPacketBuilder {
-    header: RtpHeader,
-    payload: BytesMut,
-}
-
-impl RtpTrivialPacketBuilder {
-    pub fn header(mut self, header: RtpHeader) -> Self {
-        self.header = header;
-        self
-    }
-
-    pub fn version(mut self, version: u8) -> Self {
-        self.header.version = version;
-        self
-    }
-
-    pub fn payload(mut self, payload: &[u8]) -> Self {
-        self.payload.extend_from_slice(payload);
-        self
-    }
-
-    pub fn build(self) -> RtpTrivialPacket {
-        RtpTrivialPacket::new(self.header, self.payload.freeze())
-    }
-}
+use tokio_util::bytes::Bytes;
 
 /// Pure codec-level RTP payloadizer contract (for H.264 / HEVC / VP8 / VP9 / AV1 / Opus / AAC).
 ///

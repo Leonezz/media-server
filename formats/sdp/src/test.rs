@@ -604,3 +604,120 @@ a=rtpmap:99 h263-1998/90000\r\n";
         Ok(())
     }
 }
+
+mod builder_tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use crate::{
+        builder::{SdpBuilder, SdpMediaBuilder},
+        errors::SDPResult,
+        session::{
+            SDPConnectionInformation, SDPMediaProtocol, SDPMediaType, SDPOrigin,
+            SDPTimeInformation, Sdp,
+        },
+    };
+
+    fn origin() -> SDPOrigin {
+        SDPOrigin {
+            user_name: "-".into(),
+            session_id: 123,
+            session_version: 4,
+            unicast_address: "127.0.0.1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn session() -> SdpBuilder {
+        SdpBuilder::new(origin(), "直播".into(), SDPTimeInformation::permanent())
+    }
+
+    fn media(format: &str) -> SdpMediaBuilder {
+        SdpMediaBuilder::new(
+            SDPMediaType::Video,
+            0.into(),
+            SDPMediaProtocol::RtpAvp,
+            format.into(),
+        )
+    }
+
+    #[test]
+    fn session_or_media_connection_and_rejected_ports_round_trip() -> SDPResult<()> {
+        let session_connection = SDPConnectionInformation::unicast(Ipv4Addr::UNSPECIFIED.into());
+        let media_connection = SDPConnectionInformation::unicast(Ipv6Addr::LOCALHOST.into());
+
+        let shared = session()
+            .connection_info(session_connection)
+            .time_info(SDPTimeInformation {
+                start_time: 100,
+                stop_time: 200,
+                repeat_times: Vec::new(),
+            })
+            .media_description(media("96").media_format("97".into()))
+            .media_description(media("98").connection(media_connection.clone()))
+            .build()?;
+        let wire = shared.to_string();
+        let parsed = Sdp::parse(&wire)?;
+        assert_eq!(parsed.session_name, "直播");
+        assert_eq!(parsed.time_information.len(), 2);
+        assert_eq!(parsed.media_description[0].media_line.port.port, 0);
+        assert_eq!(parsed.media_description[0].media_line.format, ["96", "97"]);
+        assert_eq!(parsed.to_string(), wire);
+
+        let per_media = session()
+            .media_description(media("96").connection(media_connection.clone()))
+            .build()?;
+        assert_eq!(
+            Sdp::parse(&per_media.to_string())?.to_string(),
+            per_media.to_string()
+        );
+        assert!(
+            session()
+                .media_description(media("96").connection(media_connection))
+                .media_description(media("98"))
+                .build()
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_required_fields_and_injected_lines() {
+        let connection = SDPConnectionInformation::unicast(Ipv4Addr::LOCALHOST.into());
+        let complete = || session().connection_info(connection.clone());
+        let mut invalid = origin();
+        invalid.user_name = "two words".into();
+        assert!(
+            SdpBuilder::new(invalid, "-".into(), SDPTimeInformation::permanent())
+                .build()
+                .is_err()
+        );
+        for name in ["", " ", "test\r\na=inactive"] {
+            assert!(
+                SdpBuilder::new(origin(), name.into(), SDPTimeInformation::permanent())
+                    .build()
+                    .is_err()
+            );
+        }
+        for format in ["", "96 97", "96\nm=video"] {
+            assert!(complete().media_description(media(format)).build().is_err());
+            assert!(
+                complete()
+                    .media_description(media("96").media_format(format.into()))
+                    .build()
+                    .is_err()
+            );
+        }
+        for (name, value) in [("control", "track1\r\na=inactive"), ("rtpmap", "bad")] {
+            assert!(
+                complete()
+                    .trivial_attribute(name.into(), Some(value.into()))
+                    .build()
+                    .is_err()
+            );
+        }
+
+        let mut invalid = connection;
+        invalid.connection_address.ttl = Some(256);
+        assert!(session().connection_info(invalid).build().is_err());
+    }
+}

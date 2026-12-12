@@ -18,7 +18,7 @@ use codec_common::{
 };
 use futures::StreamExt;
 use http_server::{
-    config::{HttpServerConfig, MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
+    config::{MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
 use moq_client::client::{MoqClient, MoqClientConfig};
@@ -67,11 +67,14 @@ async fn http_get_json(port: u16, path: &str) -> serde_json::Value {
 fn test_example_config_parses_moq_section() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let path = format!("{manifest_dir}/../config/config.example.ini");
-    let cfg = yam_server::config::AppConfig::new(Some(path)).unwrap();
-    cfg.validate().unwrap();
-    let dbg = format!("{cfg:?}");
-    assert!(dbg.contains("webtransport_path: \"/moq\""));
-    assert!(dbg.contains("port: 4443"));
+    let cfg = yam_server::config::AppConfig::load(yam_server::cli::AppCli {
+        config: Some(path.into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let moq = cfg.moq().unwrap();
+    assert_eq!(moq.webtransport_path, "/moq");
+    assert_eq!(moq.port, 4443);
 }
 
 #[tokio::test]
@@ -83,56 +86,53 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         let _ = stream_center.run().await;
     });
 
-    let mut moq_srv = MoqServer::new(
+    let moq_srv = MoqServer::new(
         MoqServerConfig {
-            enable: true,
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             ..Default::default()
         },
         sc_tx.clone(),
     )
-    .unwrap()
     .with_observability(obs_hub.clone());
-    let moq_port = moq_srv.bind().unwrap();
+    let moq_srv = moq_srv
+        .prepare(&tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    let moq_port = moq_srv.bound_port();
     let cert_hashes_handle = moq_srv.cert_hashes_handle();
     let initial_hashes = cert_hashes_handle.current_sha256_hashes();
     tokio::spawn(async move {
-        let _ = moq_srv.run().await;
+        let _ = moq_srv
+            .run_until(tokio_util::sync::CancellationToken::new())
+            .await;
     });
 
     let http_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let http_port = http_listener.local_addr().unwrap().port();
-    let http_srv = HttpServer::new(
-        HttpServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: http_port,
-            workers: 1,
-        },
-        sc_tx.clone(),
-        ServiceBus::new(),
-    )
-    .with_observability(obs_hub.clone())
-    .with_protocols_info(ServerProtocolsInfo {
-        version: "0.1.0".to_owned(),
-        http: ProtocolEndpointInfo {
-            enabled: true,
-            port: http_port,
-        },
-        rtmp: Default::default(),
-        rtsp: Default::default(),
-        webrtc_udp: Default::default(),
-        moq: MoqEndpointInfo {
-            enabled: true,
-            port: moq_port,
-            webtransport_path: "/moq".to_owned(),
-            cert_sha256_hashes: initial_hashes,
-        },
-        monitoring: None,
-    })
-    .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes_handle.current_sha256_hashes()));
+    let http_srv = HttpServer::try_new(http_listener, sc_tx.clone(), ServiceBus::new())
+        .unwrap()
+        .with_observability(obs_hub.clone())
+        .with_protocols_info(ServerProtocolsInfo {
+            version: "0.1.0".to_owned(),
+            http: ProtocolEndpointInfo {
+                enabled: true,
+                port: http_port,
+            },
+            rtmp: Default::default(),
+            rtsp: Default::default(),
+            webrtc_udp: Default::default(),
+            moq: MoqEndpointInfo {
+                enabled: true,
+                port: moq_port,
+                webtransport_path: "/moq".to_owned(),
+                cert_sha256_hashes: initial_hashes,
+            },
+            monitoring: None,
+        })
+        .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes_handle.current_sha256_hashes()));
     tokio::spawn(async move {
-        let _ = http_srv.serve_with_listener(http_listener).await;
+        let _ = http_srv.run_until(Default::default()).await;
     });
 
     // 1. Verify `/rest/v1/server-info` exposes dynamic self-signed ECDSA P-256 SHA-256 cert fingerprint
@@ -461,20 +461,24 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         let _ = stream_center.run().await;
     });
 
-    let mut moq_srv = MoqServer::new(
+    let moq_srv = MoqServer::new(
         MoqServerConfig {
-            enable: true,
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             ..Default::default()
         },
         sc_tx.clone(),
-    )
-    .unwrap();
-    let moq_port = moq_srv.bind().unwrap();
+    );
+    let moq_srv = moq_srv
+        .prepare(&tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    let moq_port = moq_srv.bound_port();
     let cert_hash = moq_srv.cert_hashes_handle().current_sha256_hashes()[0].clone();
     tokio::spawn(async move {
-        let _ = moq_srv.run().await;
+        let _ = moq_srv
+            .run_until(tokio_util::sync::CancellationToken::new())
+            .await;
     });
 
     // 1. Publish into StreamCenter simulating an RTMP upstream source

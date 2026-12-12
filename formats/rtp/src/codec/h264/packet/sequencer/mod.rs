@@ -181,7 +181,7 @@ impl RtpH264Sequencer {
             "on_aggregated_packet",
             rtp_sequence_number = rtp_header.sequence_number,
             rtp_timestamp = rtp_header.timestamp,
-            rtp_payload_type = rtp_header.payload_type,
+            rtp_payload_type = rtp_header.payload_type(),
         )
         .entered();
         match packet.payload {

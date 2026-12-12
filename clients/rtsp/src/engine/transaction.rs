@@ -9,7 +9,7 @@ use client_utils::{
 use rtsp_formats::{
     RtspMessage,
     consts::{methods::RtspMethod, status::RtspStatus, version::RtspVersion},
-    header::RtspHeader,
+    header::{ContentType, RtspHeader},
     request::RtspRequest,
     response::RtspResponse,
 };
@@ -29,7 +29,7 @@ struct Request {
     method: RtspMethod,
     uri: Url,
     extra_headers: Vec<(RtspHeader, String)>,
-    body: Option<String>,
+    body: Option<(ContentType, Bytes)>,
     auth_retried: bool,
 }
 
@@ -150,7 +150,7 @@ impl RtspClientEngine {
         method: RtspMethod,
         uri: Url,
         extra_headers: Vec<(RtspHeader, String)>,
-        body: Option<String>,
+        body: Option<(ContentType, Bytes)>,
         tap: &mut T,
     ) -> RtspClientResult<()> {
         self.queue(
@@ -244,28 +244,24 @@ impl RtspClientEngine {
         let cseq = self.transactions.next_cseq()?;
         let method = request.method;
         let uri = &request.uri;
-        let mut builder = RtspRequest::builder()
-            .method(method)
-            .uri(uri.clone())
+        let mut builder = RtspRequest::builder(method, uri.clone())
             .version(RtspVersion::V1)
-            .header(RtspHeader::CSeq, cseq.to_string())
-            .header(RtspHeader::UserAgent, self.config.user_agent.clone());
+            .header(RtspHeader::CSeq, cseq.to_string())?
+            .header(RtspHeader::UserAgent, self.config.user_agent.clone())?;
 
         if let Some(ref sid) = self.session_id
             && !matches!(method, RtspMethod::Describe | RtspMethod::Announce)
         {
-            builder = builder.header(RtspHeader::Session, sid.clone());
+            builder = builder.header(RtspHeader::Session, sid.clone())?;
         }
 
         if let Some(auth_hdr) = self.transactions.build_authorization_header(method, uri) {
-            builder = builder.header(RtspHeader::Authorization, auth_hdr);
+            builder = builder.header(RtspHeader::Authorization, auth_hdr)?;
         }
 
-        for (k, v) in &request.extra_headers {
-            builder = builder.header(*k, v.clone());
-        }
-        if let Some(ref body_str) = request.body {
-            builder = builder.body(body_str.clone());
+        builder = builder.headers(request.extra_headers.iter().cloned())?;
+        if let Some((kind, body)) = &request.body {
+            builder = builder.body(kind.clone(), body.clone());
         }
 
         self.write_control(now, RtspMessage::Request(builder.build()?), tap, || {
@@ -287,14 +283,12 @@ impl RtspClientEngine {
             }
             _ => RtspStatus::MethodNotAllowed,
         };
-        let mut builder = RtspResponse::builder()
-            .version(request.version().clone())
-            .status(status);
+        let mut builder = RtspResponse::builder(status).version(request.version().clone());
         if let Some(cseq) = request.headers().cseq() {
-            builder = builder.header(RtspHeader::CSeq, cseq.to_string());
+            builder = builder.header(RtspHeader::CSeq, cseq.to_string())?;
         }
         if let Some(ref sid) = self.session_id {
-            builder = builder.header(RtspHeader::Session, sid.clone());
+            builder = builder.header(RtspHeader::Session, sid.clone())?;
         }
         self.write_control(now, RtspMessage::Response(builder.build()?), tap, || {
             format!("{status} (reply to {})", request.method())

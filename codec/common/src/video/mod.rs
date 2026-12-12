@@ -392,9 +392,8 @@ impl From<AvcDecoderConfigurationRecord> for VideoConfig {
             sps_ext: value
                 .sps_ext_related
                 .as_ref()
-                .map(|v| v.sequence_parameter_set_ext.first())
-                .unwrap_or_default()
-                .map(|v| v.parameter_set.clone()),
+                .and_then(|v| v.extensions().first())
+                .cloned(),
             avc_decoder_configuration_record: Some(value),
         })
     }

@@ -8,14 +8,14 @@ use stun_formats::{
         rfc8445::{IceControlled, IceControlling, Priority, UseCandidate},
         rfc8489::{ErrorCode, Fingerprint, Username, XorMappedAddress},
     },
-    builder::MessageBuilder,
     error_codes::ERROR_CODE_ROLE_CONFLICT,
-    header::{MessageClass, TransactionId},
+    header::MessageClass,
     message::Message as StunMessage,
     methods::StunMethod,
 };
 use stun_proto::validation::{
-    StunErrorKind, StunIntegrityParams, StunValidationError, validate_stun_request,
+    StunErrorKind, StunIntegrityParams, StunValidationError, encode_binding_success,
+    encode_stun_error, validate_stun_request,
 };
 use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::rfc8445::{
@@ -134,13 +134,22 @@ impl IceAgent {
         }
 
         // Role conflict resolution per RFC 8445 §7.3.1.1
+        let role_conflict = |agent: &mut Self, poll: &mut IcePoll| {
+            if let Ok(bytes) = encode_stun_error(
+                &msg,
+                ERROR_CODE_ROLE_CONFLICT,
+                Some(used_signing_pwd.as_bytes()),
+                None,
+                None,
+            ) {
+                agent.emit_stun(now, transport_id, src_addr, bytes, poll);
+            }
+        };
         if let Some(Ok(peer_controlled)) = msg.get_attr::<IceControlled>()
             && self.role == IceRole::Controlled
         {
             if self.mode == IceMode::Lite || self.tie_breaker < peer_controlled.0 {
-                let err_resp = build_role_conflict_error(*msg.transaction_id(), &used_signing_pwd);
-                self.emit_stun(now, transport_id, src_addr, err_resp, poll);
-                return;
+                return role_conflict(self, poll);
             } else {
                 self.set_role(IceRole::Controlling);
                 poll.events
@@ -151,9 +160,7 @@ impl IceAgent {
             && self.role == IceRole::Controlling
         {
             if self.tie_breaker >= peer_controlling.0 {
-                let err_resp = build_role_conflict_error(*msg.transaction_id(), &used_signing_pwd);
-                self.emit_stun(now, transport_id, src_addr, err_resp, poll);
-                return;
+                return role_conflict(self, poll);
             } else {
                 self.set_role(IceRole::Controlled);
                 poll.events
@@ -236,20 +243,10 @@ impl IceAgent {
             );
         }
 
-        let resp_bytes = MessageBuilder::new()
-            .binding()
-            .success()
-            .transaction_id(*msg.transaction_id())
-            .attr(&XorMappedAddress(src_addr))
-            .expect("encode XorMappedAddress")
-            .with_short_term_integrity(&used_signing_pwd)
-            .with_fingerprint()
-            .build()
-            .expect("build Binding Success")
-            .encode()
-            .expect("encode Binding Success");
-
-        self.emit_stun(now, transport_id, src_addr, resp_bytes, poll);
+        if let Ok(bytes) = encode_binding_success(&msg, src_addr, Some(used_signing_pwd.as_bytes()))
+        {
+            self.emit_stun(now, transport_id, src_addr, bytes, poll);
+        }
 
         self.drive_ta_step(now, poll);
     }
@@ -385,19 +382,4 @@ fn build_short_term_policy(
         local_ufrag_prefix: Some(creds.ufrag.clone()),
         password: creds.pwd.as_bytes().to_vec(),
     }
-}
-
-fn build_role_conflict_error(tx_id: TransactionId, signing_pwd: &str) -> Vec<u8> {
-    MessageBuilder::new()
-        .binding()
-        .error()
-        .transaction_id(tx_id)
-        .attr(&ErrorCode::new(ERROR_CODE_ROLE_CONFLICT))
-        .expect("encode 487 ErrorCode")
-        .with_short_term_integrity(signing_pwd)
-        .with_fingerprint()
-        .build()
-        .expect("build 487 response")
-        .encode()
-        .expect("encode 487 response")
 }

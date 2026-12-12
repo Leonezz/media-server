@@ -41,7 +41,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let pli = RtpMuxedEngine::build_pli(local_v_ssrc, media_ssrc);
         let compound = RtcpCompoundPacket::builder()
             .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
-            .build()?;
+            .build_reduced()?;
         self.send_rtcp_compound(now, &compound)
     }
 
@@ -154,7 +154,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
                     nack,
                 )))
-                .build()?;
+                .build_reduced()?;
             self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
@@ -198,7 +198,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
                     twcc,
                 )))
-                .build()?;
+                .build_reduced()?;
             self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())

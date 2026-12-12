@@ -1,4 +1,3 @@
-use num::ToPrimitive;
 use wire_codec::{BitWrite, ByteWriter, MsbBitWriter, WireEncodeWith};
 
 use crate::codec::mpeg4_generic::{
@@ -6,71 +5,31 @@ use crate::codec::mpeg4_generic::{
     parameters::rfc3640::RtpMpeg4Fmtp,
 };
 
-use super::{AuHeader, AuHeaderSection};
+use super::{AuHeader, AuHeaderLayout, AuHeaderSection};
 
 impl AuHeader {
-    pub fn encode_bits<W: BitWrite + ?Sized>(
-        &self,
-        writer: &mut W,
-        param: &RtpMpeg4Fmtp,
-        is_first: bool,
-    ) -> RtpMpeg4Result<()> {
-        if let Some(size_length) = param.size_length
-            && size_length > 0
-            && let Some(au_size) = self.au_size
-        {
-            writer.write_bits(size_length.to_u32().unwrap(), au_size)?;
+    fn encode_bits(&self, writer: &mut MsbBitWriter) -> RtpMpeg4Result<()> {
+        let layout = self.layout;
+        if let Some(value) = self.au_size {
+            writer.write_bits(layout.size.into(), value)?;
         }
-
-        if is_first {
-            if let Some(au_index_length) = param.index_length
-                && au_index_length > 0
-                && let Some(au_index) = self.au_index
-            {
-                writer.write_bits(au_index_length.to_u32().unwrap(), au_index)?;
-            }
-        } else if let Some(au_index_delta_length) = param.index_delta_length
-            && au_index_delta_length > 0
-            && let Some(au_index_delta) = self.au_index_delta
-        {
-            writer.write_bits(au_index_delta_length.to_u32().unwrap(), au_index_delta)?;
+        if let Some(value) = self.au_index.or(self.au_index_delta) {
+            writer.write_bits(layout.index_width(self.position).into(), value)?;
         }
-
-        if let Some(cts_delta_length) = param.cts_delta_length
-            && cts_delta_length > 0
-        {
-            if is_first {
-                writer.write_bit(false);
-            } else if let Some(cts_delta) = self.cts_delta {
-                writer.write_bit(true);
-                writer.write_bits(cts_delta_length.to_u32().unwrap(), cts_delta)?;
-            } else {
-                writer.write_bit(false);
+        for (width, delta) in [(layout.cts, self.cts_delta), (layout.dts, self.dts_delta)] {
+            if width != 0 {
+                writer.write_bit(delta.is_some());
+                if let Some(value) = delta {
+                    writer.write_bits(width.into(), value)?;
+                }
             }
         }
-
-        if let Some(dts_delta_length) = param.dts_delta_length
-            && dts_delta_length > 0
-        {
-            if let Some(dts_delta) = self.dts_delta {
-                writer.write_bit(true);
-                writer.write_bits(dts_delta_length.to_u32().unwrap(), dts_delta)?;
-            } else {
-                writer.write_bit(false);
-            }
+        if let Some(flag) = self.rap_flag {
+            writer.write_bit(flag);
         }
-
-        if param.random_access_indication.unwrap_or(false) {
-            writer.write_bit(self.rap_flag.unwrap_or(false));
+        if let Some(value) = self.stream_state {
+            writer.write_bits(layout.state.into(), value)?;
         }
-
-        if let Some(stream_state_indicator) = param.stream_state_indication
-            && stream_state_indicator > 0
-            && let Some(stream_state) = self.stream_state
-        {
-            writer.write_bits(stream_state_indicator.to_u32().unwrap(), stream_state)?;
-        }
-
         Ok(())
     }
 }
@@ -78,22 +37,23 @@ impl AuHeader {
 impl WireEncodeWith<&RtpMpeg4Fmtp> for AuHeaderSection {
     type Error = RtpMpeg4Error;
 
-    fn encode_with(
-        &self,
-        writer: &mut ByteWriter<'_>,
-        param: &RtpMpeg4Fmtp,
-    ) -> Result<(), Self::Error> {
-        writer.write_u16_be(self.au_headers_length as u16);
-        let mut bw = MsbBitWriter::with_capacity((self.au_headers_length as usize).div_ceil(8));
-        for (idx, header) in self.au_headers.iter().enumerate() {
-            header.encode_bits(&mut bw, param, idx == 0)?;
+    fn encode_with(&self, writer: &mut ByteWriter<'_>, param: &RtpMpeg4Fmtp) -> RtpMpeg4Result<()> {
+        if self.au_headers[0].layout != AuHeaderLayout::try_from(param)? {
+            return Err(RtpMpeg4Error::SyntaxError(
+                "AU section layout differs from FMTP".into(),
+            ));
         }
-        writer.write_slice(&bw.into_vec());
+        let mut bits = MsbBitWriter::with_capacity(self.encoded_len() - 2);
+        for header in &self.au_headers {
+            header.encode_bits(&mut bits)?;
+        }
+        debug_assert_eq!(bits.bits_written(), usize::from(self.au_headers_length));
+        writer.write_u16_be(self.au_headers_length);
+        writer.write_slice(&bits.into_vec());
         Ok(())
     }
 
-    #[inline]
-    fn encoded_size_hint_with(&self, ctx: &&RtpMpeg4Fmtp) -> usize {
-        self.encoded_len(ctx)
+    fn encoded_size_hint_with(&self, _: &&RtpMpeg4Fmtp) -> usize {
+        self.encoded_len()
     }
 }

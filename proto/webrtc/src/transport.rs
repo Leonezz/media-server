@@ -218,10 +218,8 @@ pub fn detect_default_candidate_ips() -> Vec<IpAddr> {
 ///
 /// Avoiding `IPV6_V6ONLY = false` prevents IPv4 peers from appearing as `::ffff:x.x.x.x`
 /// `SocketAddr::V6`, which would corrupt STUN `XOR-MAPPED-ADDRESS` address families.
-pub fn bind_dual_stack_udp(address: &str, port: u16) -> io::Result<BoundUdpSockets> {
-    let parsed_ip: IpAddr = address.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
-    match parsed_ip {
+pub fn bind_dual_stack_udp(address: IpAddr, port: u16) -> io::Result<BoundUdpSockets> {
+    match address {
         IpAddr::V4(v4) if v4.is_unspecified() => {
             let s4 = bind_udp_v4(SocketAddr::new(IpAddr::V4(v4), port))?;
             let actual_port = s4.local_addr()?.port();
@@ -306,12 +304,10 @@ fn bind_udp_v6_only(addr: SocketAddr) -> io::Result<UdpSocket> {
 
 /// Bind dual-stack TCP listeners (`tcp_v4` + `IPV6_V6ONLY` `tcp_v6`) for RFC 6544 ICE-TCP.
 pub fn bind_dual_stack_tcp(
-    address: &str,
+    address: IpAddr,
     port: u16,
 ) -> io::Result<(Option<TcpListener>, Option<TcpListener>, Option<u16>)> {
-    let parsed_ip: IpAddr = address.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
-    match parsed_ip {
+    match address {
         IpAddr::V4(v4) => {
             let l4 = bind_tcp_v4(SocketAddr::new(IpAddr::V4(v4), port))?;
             let actual_port = l4.local_addr()?.port();
@@ -369,18 +365,23 @@ mod tests {
 
     #[tokio::test]
     async fn dual_stack_udp_port_belongs_to_one_dispatcher() {
-        let bound = bind_dual_stack_udp("0.0.0.0", 0).unwrap();
+        let bound = bind_dual_stack_udp(Ipv4Addr::UNSPECIFIED.into(), 0).unwrap();
         let port = bound.port;
         for address in ["0.0.0.0", "::"] {
             if address == "::" && bound.v6.is_none() {
                 continue;
             }
             assert!(matches!(
-                bind_dual_stack_udp(address, port),
+                bind_dual_stack_udp(address.parse().unwrap(), port),
                 Err(err) if err.kind() == io::ErrorKind::AddrInUse
             ));
         }
         drop(bound);
-        assert_eq!(bind_dual_stack_udp("0.0.0.0", port).unwrap().port, port);
+        assert_eq!(
+            bind_dual_stack_udp(Ipv4Addr::UNSPECIFIED.into(), port)
+                .unwrap()
+                .port,
+            port
+        );
     }
 }

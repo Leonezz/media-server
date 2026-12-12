@@ -59,14 +59,17 @@ fn setup_and_aggregate_match_explicit_and_implicit_default_ports() {
             )
             .unwrap();
         let setup = |url: &str| {
-            RtspRequest::builder()
-                .method(RtspMethod::Setup)
-                .version(RtspVersion::V1)
-                .uri(format!("{url}/streamid=0").parse().unwrap())
-                .header(RtspHeader::CSeq, "1")
-                .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
-                .build()
-                .unwrap()
+            RtspRequest::builder(
+                RtspMethod::Setup,
+                format!("{url}/streamid=0").parse::<url::Url>().unwrap(),
+            )
+            .version(RtspVersion::V1)
+            .header(RtspHeader::CSeq, "1")
+            .unwrap()
+            .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
+            .unwrap()
+            .build()
+            .unwrap()
         };
         assert!(engine.prepare_setup(&setup(&explicit)).is_ok());
         assert!(engine.matches_aggregate(&explicit.parse().unwrap()));
@@ -83,13 +86,17 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     engine.add_middleware(Box::new(ResponseHeaderAppender));
 
     // 1. OPTIONS handled synchronously inside engine
-    let options_req = RtspRequest::builder()
-        .method(RtspMethod::Options)
-        .uri("rtsp://127.0.0.1:8554/live/vp8".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "1")
-        .build()
-        .unwrap();
+    let options_req = RtspRequest::builder(
+        RtspMethod::Options,
+        "rtsp://127.0.0.1:8554/live/vp8"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
+    .build()
+    .unwrap();
     engine.feed_inbound(&encode_client_msg(RtspMessage::Request(options_req)));
     assert!(engine.step(t0).unwrap().is_none());
     let msgs = take_all_outbound_messages(&mut engine);
@@ -100,25 +107,32 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     }
 
     // 2. ANNOUNCE -> ControlRequest -> set_presentation + send_response
-    let announce_req = RtspRequest::builder()
-        .method(RtspMethod::Announce)
-        .uri("rtsp://127.0.0.1:8554/live/vp8".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "2")
-        .header(
-            RtspHeader::ContentType,
-            iana_formats::media_types::MIME_APPLICATION_SDP,
-        )
-        .body(VP8_ANNOUNCE_SDP.to_owned())
-        .build()
-        .unwrap();
+    let announce_req = RtspRequest::builder(
+        RtspMethod::Announce,
+        "rtsp://127.0.0.1:8554/live/vp8"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "2")
+    .unwrap()
+    .body(
+        rtsp_formats::header::ContentType::Sdp,
+        VP8_ANNOUNCE_SDP.to_owned(),
+    )
+    .build()
+    .unwrap();
     engine.feed_inbound(&encode_client_msg(RtspMessage::Request(announce_req)));
     let Some(RtspEngineEvent::ControlRequest(req)) = engine.step(t0).unwrap() else {
         panic!("expected ControlRequest(ANNOUNCE)");
     };
-    let parsed_sdp: Sdp = req.body().as_ref().unwrap().parse().unwrap();
+    let parsed_sdp: Sdp = req.body_text().unwrap().unwrap().parse().unwrap();
     engine
-        .set_presentation(parsed_sdp, req.uri().clone(), RtspDirection::Record)
+        .set_presentation(
+            parsed_sdp,
+            req.uri().unwrap().clone(),
+            RtspDirection::Record,
+        )
         .unwrap();
     engine
         .send_response(&req, rtsp_server_simple_response(RtspStatus::OK))
@@ -126,14 +140,19 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     let _ = take_all_outbound_messages(&mut engine);
 
     // 3. SETUP (TCP Interleaved, mode=record)
-    let setup_req = RtspRequest::builder()
-        .method(RtspMethod::Setup)
-        .uri("rtsp://127.0.0.1:8554/live/vp8/streamid=0".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "3")
-        .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
-        .build()
-        .unwrap();
+    let setup_req = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsp://127.0.0.1:8554/live/vp8/streamid=0"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "3")
+    .unwrap()
+    .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
+    .unwrap()
+    .build()
+    .unwrap();
     engine.feed_inbound(&encode_client_msg(RtspMessage::Request(setup_req)));
     let Some(RtspEngineEvent::ControlRequest(req)) = engine.step(t0).unwrap() else {
         panic!("expected ControlRequest(SETUP)");
@@ -149,14 +168,19 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     let _ = take_all_outbound_messages(&mut engine);
 
     // 4. RECORD handled synchronously inside engine
-    let record_req = RtspRequest::builder()
-        .method(RtspMethod::Record)
-        .uri("rtsp://127.0.0.1:8554/live/vp8".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "4")
-        .header(RtspHeader::Session, "sess-1")
-        .build()
-        .unwrap();
+    let record_req = RtspRequest::builder(
+        RtspMethod::Record,
+        "rtsp://127.0.0.1:8554/live/vp8"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "4")
+    .unwrap()
+    .header(RtspHeader::Session, "sess-1")
+    .unwrap()
+    .build()
+    .unwrap();
     engine.feed_inbound(&encode_client_msg(RtspMessage::Request(record_req)));
     assert!(engine.step(t0).unwrap().is_none());
     assert_eq!(engine.mode(), RtspEngineMode::Recording);
@@ -168,8 +192,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
         0x10, 0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00, 0xAA,
     ]);
     let rtp_pkt = RtpTrivialPacket::new(
-        RtpHeaderBuilder::new()
-            .payload_type(96)
+        RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .marker(true)
             .sequence_number(1)
             .timestamp(90_000)
@@ -177,10 +200,9 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
             .build(),
         vp8_rtp_payload,
     );
-    let interleaved = RtspMessage::Interleaved(RtspInterleavedPacket {
-        channel_id: 0,
-        payload: rtp_pkt.encode_to_bytes().unwrap(),
-    });
+    let interleaved = RtspMessage::Interleaved(
+        RtspInterleavedPacket::try_new(0, rtp_pkt.encode_to_bytes().unwrap()).unwrap(),
+    );
     engine.feed_inbound(&encode_client_msg(interleaved));
     let Some(RtspEngineEvent::IngressMediaFrames(frames)) =
         engine.step(t0 + Duration::from_millis(33)).unwrap()
@@ -203,7 +225,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     match &rtcp_msgs[0] {
         RtspMessage::Interleaved(pkt) => {
             assert_eq!(pkt.channel_id, 1);
-            let compound = RtcpCompoundPacket::decode_from_slice(&pkt.payload).unwrap();
+            let compound = RtcpCompoundPacket::decode_from_slice(pkt.payload()).unwrap();
             let rr = compound
                 .packets()
                 .iter()
@@ -213,8 +235,8 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
                 })
                 .expect("expected RTCP ReceiverReport on channel 1");
             assert_eq!(rr.sender_ssrc, 0x7777_0001);
-            assert_eq!(rr.report_blocks.len(), 1);
-            assert_eq!(rr.report_blocks[0].ssrc, 0x9999_8888);
+            assert_eq!(rr.report_blocks().len(), 1);
+            assert_eq!(rr.report_blocks()[0].ssrc, 0x9999_8888);
         }
         other => panic!("expected Interleaved RTCP RR, got {other:?}"),
     }
@@ -244,21 +266,22 @@ a=control:control=video\r\n"
         )
         .unwrap();
 
-    let setup_req = RtspRequest::builder()
-        .method(RtspMethod::Setup)
-        .uri(
-            "rtsp://127.0.0.1:8554/live/play/control=video"
-                .parse()
-                .unwrap(),
-        )
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "2")
-        .header(
-            RtspHeader::Transport,
-            "RTP/AVP;unicast;client_port=50000-50001",
-        )
-        .build()
-        .unwrap();
+    let setup_req = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsp://127.0.0.1:8554/live/play/control=video"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "2")
+    .unwrap()
+    .header(
+        RtspHeader::Transport,
+        "RTP/AVP;unicast;client_port=50000-50001",
+    )
+    .unwrap()
+    .build()
+    .unwrap();
     let plan = engine.prepare_setup(&setup_req).unwrap();
     assert!(!plan.is_record && !plan.is_tcp);
     assert_eq!(plan.client_ports, Some((50000, 50001)));

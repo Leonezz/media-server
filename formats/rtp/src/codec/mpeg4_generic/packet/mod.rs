@@ -4,7 +4,7 @@ pub mod reader;
 pub mod sequencer;
 pub mod writer;
 
-use tokio_util::bytes::BytesMut;
+use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireDecodeWith, WireEncode, WireEncodeWith, WireSchema};
 
 use crate::{
@@ -44,21 +44,22 @@ impl TryFrom<(RtpMpeg4GenericPacket, &RtpMpeg4Fmtp)> for RtpTrivialPacket {
 
     fn try_from(value: (RtpMpeg4GenericPacket, &RtpMpeg4Fmtp)) -> Result<Self, Self::Error> {
         let (packet, params) = value;
-        let cap = packet.payload_encoded_len(params);
-        let mut buf = BytesMut::with_capacity(cap);
-        {
-            let mut writer = ByteWriter::new(&mut buf);
-            if let Some(au_header) = packet.au_header_section.as_ref() {
-                au_header.encode_with(&mut writer, params)?;
-            }
-            if let Some(auxiliary) = packet.auxiliary_data_section.as_ref() {
-                auxiliary.encode_with(&mut writer, params)?;
-            }
-            packet.au_section.encode(&mut writer)?;
+        let payload = packet.encode_payload(params)?;
+        Ok(Self::new(packet.header, payload))
+    }
+}
+
+impl RtpMpeg4GenericPacket {
+    fn encode_payload(&self, params: &RtpMpeg4Fmtp) -> Result<Bytes, RtpMpeg4Error> {
+        let mut buf = BytesMut::with_capacity(self.payload_encoded_len(params));
+        let mut writer = ByteWriter::new(&mut buf);
+        if let Some(au_header) = &self.au_header_section {
+            au_header.encode_with(&mut writer, params)?;
         }
-        Ok(Self {
-            header: packet.header,
-            payload: buf.freeze(),
-        })
+        if let Some(auxiliary) = &self.auxiliary_data_section {
+            auxiliary.encode_with(&mut writer, params)?;
+        }
+        self.au_section.encode(&mut writer)?;
+        Ok(buf.freeze())
     }
 }

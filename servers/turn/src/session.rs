@@ -1,39 +1,31 @@
-//! Lock-free single-loop TURN 5-tuple Session driver backed by Sans-I/O [`TurnServerSessionEngine`].
+//! Single-loop TURN 5-tuple Session driver backed by Sans-I/O [`TurnServerSessionEngine`].
 
-use std::{
-    collections::HashMap,
-    future::pending,
-    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Duration};
 
-use iana_formats::{
-    address_family::{AddressFamily, AddressFamilyStatic, IPv4},
-    protocol_numbers::Protocol,
-};
+use iana_formats::address_family::AddressFamily;
 use observability::ObservabilityHub;
 use server_utils::auth::{SharedAuthMiddleware, StunAction, noop_auth_middleware};
-use socket2::{Domain, Type};
-use stun_formats::methods::StunMethod;
-use tokio::{
-    net::UdpSocket,
-    sync::{mpsc, oneshot},
-    time,
+use stun_formats::{
+    builder::{MessageBuilder, Signing},
+    message::Message as StunMessage,
+    methods::StunMethod,
 };
-use turn_formats::{attributes::rfc8656::ReservationToken, message::Message, methods};
+use tokio::sync::{mpsc, oneshot};
+use turn_formats::{message::Message, methods};
 
 use crate::{
     allocation::{Allocation, AllocationCommond, AllocationEvent},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     obs::TurnAllocationObs,
-    session_engine::{TurnAllocatePlan, TurnAuthVerdict, TurnServerSessionEngine},
+    pending::{PendingAllocations, Relay, RelayAddresses, Reservations},
+    session_engine::{AllocateDecision, TurnAuthVerdict, TurnServerSessionEngine},
 };
 
 pub struct Session {
-    local_ipv4_address: SocketAddrV4,
-    local_ipv6_address: SocketAddrV6,
-    engine: TurnServerSessionEngine<UdpSocket>,
+    addresses: RelayAddresses,
+    reservations: Reservations,
+    engine: TurnServerSessionEngine,
     message_tx: mpsc::Sender<Message>,
     message_rx: mpsc::Receiver<Message>,
     allocations: HashMap<AddressFamily, mpsc::Sender<AllocationCommond>>,
@@ -46,21 +38,18 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(
-        protocol: Protocol,
-        local_addr: SocketAddr,
-        remote_addr: SocketAddr,
-        local_ipv4_addr: SocketAddrV4,
-        local_ipv6_addr: SocketAddrV6,
+    pub(crate) fn new(
+        fivetuple: FiveTuple,
+        addresses: RelayAddresses,
+        reservations: Reservations,
         message_tx: mpsc::Sender<Message>,
         message_rx: mpsc::Receiver<Message>,
     ) -> Self {
         let (alloc_event_tx, alloc_event_rx) = mpsc::channel(512);
         let (alloc_exit_tx, alloc_exit_rx) = mpsc::unbounded_channel();
-        let fivetuple = FiveTuple::new(protocol, local_addr, remote_addr);
         Self {
-            local_ipv4_address: local_ipv4_addr,
-            local_ipv6_address: local_ipv6_addr,
+            addresses,
+            reservations,
             engine: TurnServerSessionEngine::new(fivetuple),
             message_tx,
             message_rx,
@@ -86,15 +75,11 @@ impl Session {
 
     pub async fn run(mut self) -> TurnSessionResult<()> {
         loop {
-            let next_deadline = self.engine.poll_timeout();
-
             tokio::select! {
                 incoming = self.message_rx.recv() => {
                     let Some(incoming) = incoming else {
                         break;
                     };
-                    let now = Instant::now();
-                    self.engine.handle_timeout(now);
                     match incoming {
                         Message::ChannelData(data) => {
                             if !self.engine.has_allocations() {
@@ -105,7 +90,7 @@ impl Session {
                             }
                         }
                         Message::Stun(stun) => {
-                            let response = self.process_message(now, &stun).await?;
+                            let response = self.process_message(&stun).await?;
                             if let Some(response) = response
                                 && self.message_tx.send(response.into()).await.is_err()
                             {
@@ -121,7 +106,7 @@ impl Session {
                             relay_addr: _,
                             data,
                             channel_number,
-                        } => TurnServerSessionEngine::<UdpSocket>::wrap_relayed_packet(
+                        } => TurnServerSessionEngine::wrap_relayed_packet(
                             peer_addr,
                             data,
                             channel_number,
@@ -132,7 +117,7 @@ impl Session {
                             icmp_type,
                             icmp_code,
                             mtu,
-                        } => TurnServerSessionEngine::<UdpSocket>::wrap_icmp_indication(
+                        } => TurnServerSessionEngine::wrap_icmp_indication(
                             destination_addr,
                             icmp_type,
                             icmp_code,
@@ -149,9 +134,6 @@ impl Session {
                         break;
                     }
                 }
-                _ = sleep_until_opt(next_deadline) => {
-                    self.engine.handle_timeout(Instant::now());
-                }
             }
         }
         Ok(())
@@ -159,22 +141,21 @@ impl Session {
 
     async fn process_message(
         &mut self,
-        now: Instant,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
+        message: &StunMessage,
+    ) -> TurnSessionResult<Option<StunMessage>> {
         let method = message.message_method();
         let res = match method {
             StunMethod::BINDING => return Ok(Some(self.engine.build_binding_response(message)?)),
-            methods::ALLOCATE => self.process_allocate(now, message).await,
+            methods::ALLOCATE => self.process_allocate(message).await,
             methods::CREATE_PERMISSION => self.process_create_permission(message).await,
             methods::CHANNEL_BIND => self.process_channel_binding(message).await,
             methods::REFRESH => self.process_refresh(message).await,
-            methods::SEND => self.process_send(now, message).await,
+            methods::SEND => self.process_send(message).await,
             _ => Ok(None),
         };
         match res {
             Err(err) => {
-                let response = err.into_error_response(method, *message.transaction_id())?;
+                let response = err.into_error_response(message, Signing::fingerprint())?;
                 Ok(Some(response))
             }
             ok => ok,
@@ -183,7 +164,7 @@ impl Session {
 
     async fn authenticate_turn_request(
         &self,
-        message: &stun_formats::message::Message,
+        message: &StunMessage,
         action: StunAction,
     ) -> TurnSessionResult<TurnAuthVerdict> {
         let (auth_req, req_username) = self.engine.build_auth_request(message, action);
@@ -194,10 +175,9 @@ impl Session {
 
     async fn process_send(
         &mut self,
-        now: Instant,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
-        if let Some(plan) = self.engine.prepare_send(now, message)?
+        message: &StunMessage,
+    ) -> TurnSessionResult<Option<StunMessage>> {
+        if let Some(plan) = self.engine.prepare_send(message)?
             && let Some(tx) = self.allocations.get(&plan.family)
         {
             let _ = tx
@@ -213,8 +193,8 @@ impl Session {
 
     async fn process_refresh(
         &mut self,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
+        message: &StunMessage,
+    ) -> TurnSessionResult<Option<StunMessage>> {
         let signing_key = match self
             .authenticate_turn_request(message, StunAction::Manage)
             .await?
@@ -240,10 +220,13 @@ impl Session {
                 granted = result_rx.await.map_err(|err| {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
                 })??;
+                if granted.is_zero() {
+                    self.engine.invalidate_allocate_reply();
+                }
             }
         }
         Ok(Some(self.engine.build_refresh_response(
-            *message.transaction_id(),
+            message,
             signing_key,
             granted,
         )?))
@@ -251,8 +234,8 @@ impl Session {
 
     async fn process_channel_binding(
         &mut self,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
+        message: &StunMessage,
+    ) -> TurnSessionResult<Option<StunMessage>> {
         let signing_key = match self
             .authenticate_turn_request(message, StunAction::Manage)
             .await?
@@ -276,16 +259,15 @@ impl Session {
         result_rx.await.map_err(|err| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
         })??;
-        Ok(Some(self.engine.build_channel_bind_response(
-            *message.transaction_id(),
-            signing_key,
-        )?))
+        Ok(Some(
+            self.engine.build_empty_response(message, signing_key)?,
+        ))
     }
 
     async fn process_create_permission(
         &mut self,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
+        message: &StunMessage,
+    ) -> TurnSessionResult<Option<StunMessage>> {
         let signing_key = match self
             .authenticate_turn_request(message, StunAction::Manage)
             .await?
@@ -308,17 +290,15 @@ impl Session {
         result_rx.await.map_err(|err| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
         })??;
-        Ok(Some(self.engine.build_create_permission_response(
-            *message.transaction_id(),
-            signing_key,
-        )?))
+        Ok(Some(
+            self.engine.build_empty_response(message, signing_key)?,
+        ))
     }
 
     async fn process_allocate(
         &mut self,
-        now: Instant,
-        message: &stun_formats::message::Message,
-    ) -> TurnSessionResult<Option<stun_formats::message::Message>> {
+        message: &StunMessage,
+    ) -> TurnSessionResult<Option<StunMessage>> {
         let (signing_key, auth_username) = match self
             .authenticate_turn_request(message, StunAction::Allocate)
             .await?
@@ -331,75 +311,60 @@ impl Session {
             TurnAuthVerdict::SilentDrop => return Ok(None),
         };
 
-        let local_addr = self.engine.five_tuple().local_addr();
-        let remote_addr = self.engine.five_tuple().remote_addr();
-        let plan = self.engine.prepare_allocate(now, message)?;
-
-        match plan {
-            TurnAllocatePlan::FromReservation { reserved } => {
-                let allocation = Allocation::builder()
-                    .local_addr(local_addr)
-                    .local_ipv4_addr(self.local_ipv4_address)
-                    .local_ipv6_addr(self.local_ipv6_address)
-                    .remote_addr(remote_addr)
-                    .username(auth_username.clone())
-                    .with_reservation(Some(reserved))
-                    .build()
-                    .await?;
-                let relay_addr = allocation.relayed_transport_address();
-                let family = iana_formats::address_family::for_address(&relay_addr);
-                self.setup_allocation(allocation);
-                let resp = self.engine.commit_allocate(
-                    now,
-                    *message.transaction_id(),
-                    signing_key,
-                    auth_username,
-                    &[(family, relay_addr)],
-                    None,
-                )?;
-                Ok(Some(resp))
-            }
-            TurnAllocatePlan::Fresh {
-                protocol,
-                families,
-                require_even_port,
-                reserve_next_higher_port,
-            } => {
-                let mut relay_addresses = Vec::with_capacity(families.len());
-                let mut new_reservation = None;
-
-                for family in families {
-                    let allocation = Allocation::builder()
-                        .local_addr(local_addr)
-                        .local_ipv4_addr(self.local_ipv4_address)
-                        .local_ipv6_addr(self.local_ipv6_address)
-                        .remote_addr(remote_addr)
-                        .username(auth_username.clone())
-                        .relay_address_family(Some(family))?
-                        .protocol(protocol)?
-                        .require_even_port(require_even_port)
-                        .build()
-                        .await?;
-                    let relay_addr = allocation.relayed_transport_address();
-                    if reserve_next_higher_port {
-                        let reserved_sock = self.try_make_reservation(relay_addr.port(), family)?;
-                        new_reservation = Some((ReservationToken::generate(), reserved_sock));
-                    }
-                    relay_addresses.push((family, relay_addr));
-                    self.setup_allocation(allocation);
-                }
-
-                let resp = self.engine.commit_allocate(
-                    now,
-                    *message.transaction_id(),
-                    signing_key,
-                    auth_username,
-                    &relay_addresses,
-                    new_reservation,
-                )?;
-                Ok(Some(resp))
-            }
+        // A relay may have closed during authentication, before its exit
+        // notification has been handled by the session loop.
+        if self.allocations.values().any(mpsc::Sender::is_closed) {
+            self.engine.invalidate_allocate_reply();
         }
+        let key = signing_key.as_deref();
+        let result = self.engine.prepare_allocate(message).and_then(|decision| {
+            let plan = match decision {
+                AllocateDecision::Prepare(plan) => plan,
+                AllocateDecision::Replay(reply) => return Ok(reply),
+            };
+            let pending =
+                PendingAllocations::prepare(plan, self.addresses, &self.reservations, Relay::bind)?;
+            self.commit_allocate(
+                pending,
+                StunMessage::success_response(message),
+                Signing::fingerprint().with_optional_integrity_key(key),
+                auth_username,
+            )
+        });
+        match result {
+            Ok(response) => Ok(Some(response)),
+            Err(err) => Ok(Some(err.into_error_response(
+                message,
+                Signing::fingerprint().with_optional_integrity_key(key),
+            )?)),
+        }
+    }
+
+    // No await between finalizing the response and installing every relay.
+    fn commit_allocate(
+        &mut self,
+        pending: PendingAllocations,
+        builder: MessageBuilder,
+        signing: Signing<'_>,
+        username: Option<String>,
+    ) -> TurnSessionResult<StunMessage> {
+        let (response, allocations) = pending.finish(
+            builder,
+            signing,
+            self.engine.five_tuple(),
+            &self.reservations,
+        )?;
+        self.engine.commit_allocate(
+            username,
+            allocations
+                .iter()
+                .map(Allocation::relayed_transport_address),
+            &response,
+        );
+        for allocation in allocations {
+            self.setup_allocation(allocation);
+        }
+        Ok(response)
     }
 
     fn setup_allocation(&mut self, allocation: Allocation) {
@@ -411,7 +376,7 @@ impl Session {
             self.engine.five_tuple().remote_addr(),
             relay_address,
             allocation.five_tuple(),
-            allocation.username(),
+            self.engine.authenticated_username().unwrap_or_default(),
             initial_expiry,
         );
         let allocation = allocation.with_observability(alloc_obs);
@@ -433,39 +398,7 @@ impl Session {
             obs_guard.close(reason);
         });
     }
-
-    fn try_make_reservation(
-        &self,
-        maxport: u16,
-        family: AddressFamily,
-    ) -> TurnSessionResult<UdpSocket> {
-        let next_port = maxport + 2;
-        let addr = if family == IPv4::ADDRESS_FAMILY {
-            SocketAddr::new(IpAddr::V4(*self.local_ipv4_address.ip()), next_port)
-        } else {
-            SocketAddr::new(IpAddr::V6(*self.local_ipv6_address.ip()), next_port)
-        };
-        let socket = socket2::Socket::new(
-            Domain::for_address(addr),
-            Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )?;
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-        socket.set_nonblocking(true)?;
-        socket.bind(&addr.into())?;
-        let port = socket.local_addr()?.as_socket().unwrap().port();
-        if port != next_port {
-            return Err(TurnSessionError::MakeReservationFailed(next_port));
-        }
-        let std_socket: std::net::UdpSocket = socket.into();
-        Ok(UdpSocket::from_std(std_socket)?)
-    }
 }
 
-async fn sleep_until_opt(deadline: Option<Instant>) {
-    match deadline {
-        Some(d) => time::sleep_until(time::Instant::from_std(d)).await,
-        None => pending().await,
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -1,29 +1,52 @@
-use serde::{Deserialize, Serialize};
+use url::Url;
 
-pub fn normalize_otlp_traces_endpoint(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "http://127.0.0.1:4318/v1/traces".to_owned();
+/// The exporter uses a plain HTTP connection. Keep query parameters private to it.
+#[derive(Clone)]
+pub struct OtlpEndpoint(pub(super) Url);
+
+#[derive(Debug, thiserror::Error)]
+#[error("expected an HTTP collector URL without userinfo or fragment")]
+pub struct InvalidEndpoint;
+
+impl OtlpEndpoint {
+    pub fn from_base(raw: &str) -> Result<Self, InvalidEndpoint> {
+        let mut endpoint = Self::parse(raw)?;
+        let path = format!("{}/v1/traces", endpoint.0.path().trim_end_matches('/'));
+        endpoint.0.set_path(&path);
+        Ok(endpoint)
     }
-    let b = trimmed.trim_end_matches('/');
-    if b.ends_with("/v1/traces") {
-        return b.to_owned();
+
+    pub fn from_traces(raw: &str) -> Result<Self, InvalidEndpoint> {
+        let mut endpoint = Self::parse(raw)?;
+        if endpoint.0.path() == "/" {
+            endpoint.0.set_path("/v1/traces");
+        }
+        Ok(endpoint)
     }
-    let has_custom_path = b
-        .find("://")
-        .map(|idx| b[idx + 3..].contains('/'))
-        .unwrap_or_else(|| b.contains('/'));
-    if !has_custom_path {
-        format!("{b}/v1/traces")
-    } else {
-        b.to_owned()
+
+    fn parse(raw: &str) -> Result<Self, InvalidEndpoint> {
+        let url = Url::parse(raw).map_err(|_| InvalidEndpoint)?;
+        if url.scheme() != "http"
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.port() == Some(0)
+        {
+            return Err(InvalidEndpoint);
+        }
+        Ok(Self(url))
+    }
+
+    pub fn public_url(&self) -> &str {
+        &self.0[..url::Position::AfterPath]
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct OtlpConfig {
     pub enabled: bool,
-    pub endpoint: String,
+    pub endpoint: OtlpEndpoint,
     pub service_name: String,
 }
 
@@ -31,56 +54,8 @@ impl Default for OtlpConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            endpoint: "http://127.0.0.1:4318/v1/traces".to_owned(),
+            endpoint: OtlpEndpoint::from_traces("http://127.0.0.1:4318/v1/traces").unwrap(),
             service_name: "yam_server".to_owned(),
-        }
-    }
-}
-
-impl OtlpConfig {
-    pub fn new(
-        enabled: bool,
-        endpoint: impl Into<String>,
-        service_name: impl Into<String>,
-    ) -> Self {
-        let ep = endpoint.into();
-        let svc = service_name.into();
-        Self {
-            enabled,
-            endpoint: normalize_otlp_traces_endpoint(&ep),
-            service_name: if svc.trim().is_empty() {
-                "yam_server".to_owned()
-            } else {
-                svc
-            },
-        }
-    }
-
-    pub fn from_env() -> Self {
-        let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .map(|raw| normalize_otlp_traces_endpoint(&raw))
-            .unwrap_or_else(|| "http://127.0.0.1:4318/v1/traces".to_owned());
-
-        let service_name = std::env::var("OTEL_SERVICE_NAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "yam_server".to_owned());
-
-        let enabled = std::env::var("OTEL_SDK_DISABLED")
-            .map(|v| !v.eq_ignore_ascii_case("true") && v != "1")
-            .unwrap_or(true);
-
-        Self {
-            enabled,
-            endpoint,
-            service_name,
         }
     }
 }

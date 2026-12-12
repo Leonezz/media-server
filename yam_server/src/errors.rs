@@ -1,10 +1,13 @@
-use config::ConfigError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("config error: {0}")]
-    ConfigError(#[from] ConfigError),
+    #[error("invalid {field} ({origin}): {reason}")]
+    InvalidConfig {
+        field: String,
+        origin: &'static str,
+        reason: &'static str,
+    },
     #[error("{name} failed: {source}")]
     Service {
         name: &'static str,

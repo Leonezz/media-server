@@ -31,6 +31,15 @@ pub struct ReportBlock {
 impl ReportBlock {
     pub const LEN: usize = 24;
 
+    pub(super) fn validate(&self) -> Result<(), RtpError> {
+        if !(0.0..=1.0).contains(&self.fraction_lost)
+            || !(-8_388_608..=8_388_607).contains(&self.cumulative_packet_lost)
+        {
+            return Err(RtpError::InvalidLossReport);
+        }
+        Ok(())
+    }
+
     pub fn builder() -> RtcpReportBlockBuilder {
         Default::default()
     }
@@ -75,6 +84,7 @@ impl WireEncode for ReportBlock {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.validate()?;
         writer.write_u32_be(self.ssrc);
         writer.write_u8((self.fraction_lost * 256.0) as u8);
         writer.write_i24_be(self.cumulative_packet_lost)?;

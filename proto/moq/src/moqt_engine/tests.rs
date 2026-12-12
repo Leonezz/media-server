@@ -11,7 +11,7 @@ fn track() -> FullTrackName {
 
 fn pair() -> (MoqtSessionEngine, MoqtSessionEngine) {
     let now = Instant::now();
-    let mut client = MoqtSessionEngine::new_client(
+    let mut client = MoqtSessionEngine::try_new_client(
         now,
         MoqUnderlayKind::RawQuic,
         MoqtVersion::V1,
@@ -20,8 +20,9 @@ fn pair() -> (MoqtSessionEngine, MoqtSessionEngine) {
         None,
         true,
         Default::default(),
-    );
-    let mut server = MoqtSessionEngine::new(now, MoqtVersion::V1, Default::default());
+    )
+    .unwrap();
+    let mut server = MoqtSessionEngine::try_new(now, MoqtVersion::V1, Default::default()).unwrap();
     let ctrl = StreamId::new(Side::Client, Dir::Bi, 0);
     let MoqtTransportAction::OpenControlBiStream { initial_bytes } =
         client.poll().actions.pop().unwrap()
@@ -314,14 +315,15 @@ fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
 
 #[test]
 fn token_cache_budget_is_advertised_and_includes_each_entry_overhead() {
-    let mut server = MoqtSessionEngine::new(
+    let mut server = MoqtSessionEngine::try_new(
         Instant::now(),
         MoqtVersion::V1,
         MoqtEngineConfig {
             max_auth_token_cache_size: 17,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let register = |alias, value| AuthToken::Register {
         alias,
         token_type: 9,
@@ -405,14 +407,15 @@ fn setup_rejects_alias_references_and_duplicate_registrations() {
             SessionErrorCode::ProtocolViolation,
         ),
     ] {
-        let mut server = MoqtSessionEngine::new(
+        let mut server = MoqtSessionEngine::try_new(
             Instant::now(),
             MoqtVersion::V1,
             MoqtEngineConfig {
                 max_auth_token_cache_size: 100,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let setup = ControlStreamMessage::Setup(SetupMessage {
             options: tokens
                 .into_iter()
@@ -426,4 +429,17 @@ fn setup_rejects_alias_references_and_duplicate_registrations() {
             matches!(server.poll().actions.as_slice(), [MoqtTransportAction::CloseSession {code, ..}] if *code == expected)
         );
     }
+}
+
+#[test]
+fn setup_timeout_overflow_fails_before_initializing_the_engine() {
+    let config = MoqtEngineConfig {
+        setup_timeout: Duration::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        MoqtSessionEngine::try_new(Instant::now(), MoqtVersion::V1, config),
+        Err(crate::errors::MoqProtoError::TimeoutOverflow("setup"))
+    ));
+    assert_eq!(DEFAULT_PENDING_VIDEO_GROUPS.get(), 2);
 }

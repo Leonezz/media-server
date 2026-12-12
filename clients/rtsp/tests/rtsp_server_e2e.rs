@@ -11,10 +11,7 @@
 //! 4. `rtsps://` TLS 1.3 encrypted RTSP + interleaved RTP/RTCP push & pull over `RustlsClientStream`.
 //! 5. A 461 on the second SETUP retries only the audio track over TCP and preserves UDP video.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
 use client_utils::{
     sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
@@ -26,7 +23,7 @@ use rtsp_client::{
     client::{RtspClient, RtspSessionReport},
     errors::RtspClientResult,
 };
-use rtsp_server::{config::RtspServerConfig, server::RtspServer};
+use rtsp_server::server::RtspServer;
 use server_utils::auth::SharedAuthMiddleware;
 use stream_center::{
     errors::StreamCenterError,
@@ -65,18 +62,12 @@ impl TestRtspEnv {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut srv = RtspServer::new(
-            sc_tx.clone(),
-            RtspServerConfig {
-                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: addr.port(),
-            },
-        );
+        let mut srv = RtspServer::new(listener, sc_tx.clone());
         if let Some(auth_mw) = auth {
             srv = srv.with_auth(auth_mw);
         }
         tokio::spawn(async move {
-            let _ = srv.serve_with_listener(listener).await;
+            let _ = srv.run_until(Default::default()).await;
         });
 
         Self { addr, sc_tx }

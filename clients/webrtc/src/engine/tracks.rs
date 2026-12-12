@@ -181,16 +181,18 @@ impl TrackSetup<'_> {
             let mut add_layer =
                 |rid: Option<String>, ssrc: u32, rtx_ssrc: Option<u32>| -> WebRtcClientResult<()> {
                     self.register(ssrc, &params.map, 2_500_000, 512);
-                    let rtx_ssrc = v.rtx.zip(rtx_ssrc).map(|(rtx, id)| {
+                    let rtx_ssrc = if let Some((rtx, id)) = v.rtx.zip(rtx_ssrc) {
                         self.mux.configure_outbound_rtx(
                             ssrc,
                             id,
-                            rtx.payload_type,
+                            rtx.payload_type.try_into()?,
                             params.map.clock_rate,
                             Some(self.cname.to_owned()),
                         );
-                        id
-                    });
+                        Some(id)
+                    } else {
+                        None
+                    };
                     layers.push(VideoLayer {
                         rid,
                         rtx_ssrc,

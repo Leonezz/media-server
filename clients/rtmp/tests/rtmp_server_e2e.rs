@@ -9,12 +9,7 @@
 //!    `RtmpChunk`, `FrameLineage`), `ClientControl::Stop`, and `NetStream.Play.StreamNotFound` rejection.
 //! 4. `rtmps://` TLS 1.3 publish & play over `RustlsClientStream`.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, num::NonZeroU32, sync::Arc, time::Duration};
 
 use client_utils::{
     sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
@@ -61,7 +56,7 @@ use rtmp_client::{
     errors::RtmpClientError,
     handshake::RtmpNegotiatedHandshakeMode,
 };
-use rtmp_server::{config::RtmpServerConfig, server::RtmpServer};
+use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
 use stream_center::{gop::MediaFrame, metadata::StreamMetadata, stream_center::StreamCenter};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -86,9 +81,8 @@ impl TestRtmpEnv {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = RtmpServer::new(
-            RtmpServerConfig {
-                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: addr.port(),
+            listener,
+            RtmpSessionConfig {
                 chunk_size: 4096,
                 write_timeout_ms: 10_000,
                 read_timeout_ms: 10_000,
@@ -96,7 +90,7 @@ impl TestRtmpEnv {
             sc_tx,
         );
         tokio::spawn(async move {
-            let _ = srv.serve_with_listener(listener).await;
+            let _ = srv.run_until(Default::default()).await;
         });
 
         Self { addr }
@@ -170,7 +164,7 @@ fn build_h264_aac_multichunk_sequence() -> Vec<MediaFrame> {
         NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&sps, &pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
     let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
 
     // Build a 9,000-byte IDR NALU (> 2 * 4096 chunk_size -> spans 3 RTMP chunks!)

@@ -256,7 +256,7 @@ impl WebRtcPeerEngine {
             })
             .filter(|s| !s.is_empty());
 
-        let pt = pkt.header.payload_type;
+        let pt = pkt.header.payload_type();
         let ssrc = pkt.header.ssrc;
         let ts = pkt.header.timestamp;
 

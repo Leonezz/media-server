@@ -10,8 +10,11 @@ use stun_formats::{
         rfc8445::{IceControlled, IceControlling, Priority, UseCandidate},
         rfc8489::Username,
     },
-    builder::MessageBuilder,
+    builder::Signing,
+    errors::StunMessageResult,
     header::TransactionId,
+    message::Message as StunMessage,
+    methods::StunMethod,
 };
 use stun_proto::tx_pool::encode_tagged_transaction_id;
 use utils::random::random_fill;
@@ -262,43 +265,32 @@ impl IceAgent {
         let (Some(remote), Some(full)) = (&self.remote_creds, &mut self.full) else {
             return;
         };
-        let username = format!("{}:{}", remote.ufrag, self.local_creds.ufrag);
-        let mut builder = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(tx_id)
-            .attr(&Username(username))
-            .expect("encode Username")
-            .attr(&Priority(priority))
-            .expect("encode Priority");
-
-        builder = match self.role {
-            IceRole::Controlling => builder
-                .attr(&IceControlling(self.tie_breaker))
-                .expect("encode IceControlling"),
-            IceRole::Controlled => builder
-                .attr(&IceControlled(self.tie_breaker))
-                .expect("encode IceControlled"),
-        };
-
-        if matches!(
+        let nominate = matches!(
             tag,
             FullTxTag::ConnectivityCheck {
                 nominate: true,
                 sent_role: IceRole::Controlling,
                 ..
             }
-        ) {
-            builder = builder.attr(&UseCandidate).expect("encode UseCandidate");
-        }
-
-        let raw_req = builder
-            .with_short_term_integrity(&remote.pwd)
-            .with_fingerprint()
-            .build()
-            .expect("build ICE check")
-            .encode()
-            .expect("encode ICE check");
+        );
+        let username = format!("{}:{}", remote.ufrag, self.local_creds.ufrag);
+        let Ok(raw_req) = encode_binding_check(
+            tx_id,
+            username,
+            &remote.pwd,
+            priority,
+            self.role,
+            self.tie_breaker,
+            nominate,
+        ) else {
+            if let FullTxTag::ConnectivityCheck { pair_id, .. } = tag
+                && let Some(pair) = full.checklist.pair_mut(pair_id)
+            {
+                pair.state = PairState::Failed;
+                pair.nomination_in_flight = None;
+            }
+            return;
+        };
 
         let transport = tag.transport_id();
         let transmit = full.tx_pool.start_request(
@@ -311,6 +303,30 @@ impl IceAgent {
         );
         self.emit_stun(now, transport, remote_addr, transmit.bytes, poll);
     }
+}
+
+fn encode_binding_check(
+    tx_id: TransactionId,
+    username: String,
+    password: &str,
+    priority: u32,
+    role: IceRole,
+    tie_breaker: u64,
+    nominate: bool,
+) -> StunMessageResult<Vec<u8>> {
+    let builder = StunMessage::request(StunMethod::BINDING, tx_id)
+        .attr(&Username(username))?
+        .attr(&Priority(priority))?;
+    let mut builder = match role {
+        IceRole::Controlling => builder.attr(&IceControlling(tie_breaker))?,
+        IceRole::Controlled => builder.attr(&IceControlled(tie_breaker))?,
+    };
+    if nominate {
+        builder = builder.attr(&UseCandidate)?;
+    }
+    builder
+        .finish(Signing::fingerprint().with_short_term_integrity(password))?
+        .encode()
 }
 
 pub(super) fn new_tagged_tx_id(session_tag: u32) -> TransactionId {

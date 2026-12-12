@@ -567,7 +567,7 @@ impl RtspClientEngine {
                         now,
                         track_index,
                         is_rtcp,
-                        interleaved.payload,
+                        interleaved.into_payload(),
                         tap,
                     )?;
                 }

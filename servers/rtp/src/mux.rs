@@ -143,7 +143,7 @@ impl RtpMuxedEngine {
         &mut self,
         media_ssrc: u32,
         rtx_ssrc: u32,
-        rtx_payload_type: u8,
+        rtx_payload_type: rtp_formats::header::PayloadType,
         clock_rate: u64,
         cname: Option<String>,
     ) {
@@ -151,7 +151,7 @@ impl RtpMuxedEngine {
             track.configure_outbound_rtx(rtx_ssrc, rtx_payload_type);
         }
         self.add_track(rtx_ssrc, clock_rate, 512_000, cname, 1);
-        self.set_track_codec(rtx_ssrc, rtx_payload_type, SUBTYPE_RTX);
+        self.set_track_codec(rtx_ssrc, rtx_payload_type.into(), SUBTYPE_RTX);
     }
 
     /// Bind inbound RFC 4588 RTX metadata (`rtx_payload_type`, optional `FID` `remote_rtx_ssrc`)

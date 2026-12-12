@@ -31,17 +31,12 @@ use tokio::sync::watch;
 use tower::ServiceExt;
 
 use crate::{
-    config::{HttpServerConfig, ServerProtocolsInfo},
+    config::ServerProtocolsInfo,
     server::{HttpServer, HttpServerContext},
 };
 
 fn router(auth: SharedAuthMiddleware, bus: ServiceBus, center: &StreamCenter) -> Router {
     HttpServer::build_router(HttpServerContext {
-        config: HttpServerConfig {
-            address: "127.0.0.1".parse().unwrap(),
-            port: 0,
-            workers: 1,
-        },
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         stream_center: center.handle(),

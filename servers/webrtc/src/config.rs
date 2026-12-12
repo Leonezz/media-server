@@ -1,79 +1,129 @@
-use std::net::IpAddr;
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    str::FromStr,
+};
 
-use serde::Deserialize;
 use server_utils::contracts::webrtc::{IceMode, IceServerConfig};
-pub use webrtc_proto::transport::detect_default_candidate_ips;
+use webrtc_proto::transport::detect_default_candidate_ips;
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct WebRtcServerConfig {
-    #[serde(default = "default_enable")]
-    pub enable: bool,
-    #[serde(default = "default_address")]
-    pub address: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    #[serde(default = "detect_default_candidate_ips")]
-    pub candidate_ips: Vec<IpAddr>,
-    /// Optional NAT 1:1 public EIPs advertised in SDP `a=candidate` instead of private NIC IPs.
-    #[serde(default)]
-    pub announced_ips: Vec<IpAddr>,
-    /// Default ICE operating mode (`Lite` or `Full`).
-    #[serde(default)]
-    pub ice_mode: IceMode,
-    /// Enable RFC 6544 / RFC 4571 `ICE-TCP` (`tcptype passive`) listener on the same port.
-    #[serde(default = "default_enable_tcp")]
-    pub enable_tcp: bool,
-    /// Configured STUN/TURN servers (used for `Link` headers and Full-ICE `srflx`/`relay` gathering).
-    #[serde(default)]
-    pub ice_servers: Vec<IceServerConfig>,
-    /// RFC 7675 ICE consent freshness timeout (ms) and fallback session timeout (default 30_000ms).
-    #[serde(default = "default_ice_timeout_ms")]
-    pub ice_timeout_ms: u64,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplicitIps(Vec<IpAddr>);
+
+impl TryFrom<Vec<IpAddr>> for ExplicitIps {
+    type Error = &'static str;
+
+    fn try_from(ips: Vec<IpAddr>) -> Result<Self, Self::Error> {
+        if ips.is_empty()
+            || ips
+                .iter()
+                .any(|ip| ip.is_unspecified() || ip.is_multicast())
+        {
+            return Err("expected one or more unicast IP addresses");
+        }
+        Ok(Self(ips))
+    }
 }
 
-impl WebRtcServerConfig {
-    /// Effective candidate IPs advertised in local SDP (`announced_ips` if non-empty, else `candidate_ips`).
-    pub fn effective_candidate_ips(&self) -> &[IpAddr] {
-        if !self.announced_ips.is_empty() {
-            &self.announced_ips
+impl FromStr for ExplicitIps {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.split(',')
+            .map(|s| s.trim().parse::<IpAddr>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid IP address in list")?
+            .try_into()
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum CandidateIps {
+    #[default]
+    Auto,
+    Explicit(ExplicitIps),
+}
+
+impl FromStr for CandidateIps {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.trim().eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
         } else {
-            &self.candidate_ips
+            raw.parse().map(Self::Explicit)
         }
     }
 }
 
-fn default_enable() -> bool {
-    true
+/// Validated before DNS resolution and before advertising any TURN credentials.
+#[derive(Clone, Default)]
+pub struct IceServers(Vec<IceServerConfig>);
+
+impl IceServers {
+    pub fn as_slice(&self) -> &[IceServerConfig] {
+        &self.0
+    }
 }
 
-fn default_enable_tcp() -> bool {
-    true
+impl TryFrom<Vec<IceServerConfig>> for IceServers {
+    type Error = &'static str;
+
+    fn try_from(entries: Vec<IceServerConfig>) -> Result<Self, Self::Error> {
+        if entries.iter().any(|server| server.host_port().is_none()) {
+            return Err("invalid STUN or TURN server");
+        }
+        Ok(Self(entries))
+    }
 }
 
-fn default_address() -> String {
-    "0.0.0.0".to_string()
+impl FromStr for IceServers {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        raw.split(',')
+            .map(IceServerConfig::parse_entry)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("empty ICE server entry")?
+            .try_into()
+    }
 }
 
-fn default_port() -> u16 {
-    8000
+#[derive(Clone)]
+pub struct WebRtcServerConfig {
+    pub address: IpAddr,
+    pub port: u16,
+    pub candidate_ips: CandidateIps,
+    /// NAT 1:1 addresses advertised instead of local interfaces.
+    pub announced_ips: Option<ExplicitIps>,
+    pub ice_mode: IceMode,
+    pub enable_tcp: bool,
+    pub ice_servers: IceServers,
+    pub ice_timeout_ms: u64,
 }
 
-fn default_ice_timeout_ms() -> u64 {
-    30_000
+impl WebRtcServerConfig {
+    pub(crate) fn resolve_candidate_ips(&self) -> Vec<IpAddr> {
+        match (&self.announced_ips, &self.candidate_ips) {
+            (Some(ips), _) | (None, CandidateIps::Explicit(ips)) => ips.0.clone(),
+            (None, CandidateIps::Auto) => detect_default_candidate_ips(),
+        }
+    }
 }
 
 impl Default for WebRtcServerConfig {
     fn default() -> Self {
         Self {
-            enable: default_enable(),
-            address: default_address(),
-            port: default_port(),
-            candidate_ips: detect_default_candidate_ips(),
-            announced_ips: Vec::new(),
+            address: Ipv4Addr::UNSPECIFIED.into(),
+            port: 8000,
+            candidate_ips: CandidateIps::Auto,
+            announced_ips: None,
             ice_mode: IceMode::Lite,
-            enable_tcp: default_enable_tcp(),
-            ice_servers: Vec::new(),
-            ice_timeout_ms: default_ice_timeout_ms(),
+            enable_tcp: true,
+            ice_servers: IceServers::default(),
+            ice_timeout_ms: 30_000,
         }
     }
 }

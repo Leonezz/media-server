@@ -9,7 +9,6 @@ use tracing::{
     span::{Attributes, Id, Record},
 };
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
-use url::Url;
 
 use crate::event_layer::EVENT_TARGET;
 
@@ -38,19 +37,12 @@ impl OtlpTraceLayer {
         if !config.enabled {
             return Self { inner: None };
         }
-        let Ok(parsed_url) = Url::parse(&config.endpoint) else {
-            eprintln!(
-                "warning: invalid OTLP endpoint URL '{}', OTLP disabled",
-                config.endpoint
-            );
-            return Self { inner: None };
-        };
         if tokio::runtime::Handle::try_current().is_err() {
             return Self { inner: None };
         }
 
         let (tx, rx) = mpsc::channel::<ExportSpan>(2048);
-        tokio::spawn(run_otlp_flusher(parsed_url, config.service_name, rx));
+        tokio::spawn(run_otlp_flusher(config.endpoint.0, config.service_name, rx));
 
         Self {
             inner: Some(Arc::new(OtlpInner {

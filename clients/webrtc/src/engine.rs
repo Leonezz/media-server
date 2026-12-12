@@ -522,7 +522,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     .video
                     .as_ref()
                     .and_then(|v| v.rtx)
-                    .is_some_and(|r| rtp_pkt.header.payload_type == r.payload_type);
+                    .is_some_and(|r| rtp_pkt.header.payload_type() == r.payload_type);
 
                 let unit_id = if T::ENABLED {
                     let id = self.tap_seq.next_unit_id();
@@ -534,7 +534,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                             kind: TapTransportKind::Rtp {
                                 transport: wire_transport,
                                 ssrc: rtp_pkt.header.ssrc,
-                                payload_type: rtp_pkt.header.payload_type,
+                                payload_type: rtp_pkt.header.payload_type(),
                                 seq: rtp_pkt.header.sequence_number,
                                 timestamp: rtp_pkt.header.timestamp,
                                 marker: rtp_pkt.header.marker,
@@ -590,7 +590,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     kind: TapTransportKind::Rtp {
                         transport,
                         ssrc: pkt.header.ssrc,
-                        payload_type: pkt.header.payload_type,
+                        payload_type: pkt.header.payload_type(),
                         seq: pkt.header.sequence_number,
                         timestamp: pkt.header.timestamp,
                         marker: pkt.header.marker,

@@ -107,7 +107,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Ok(());
         };
         if let Some(twcc_id) = self.negotiated.extmap.transport_wide_cc
-            && let Some(ref ext) = rtp_pkt.header.header_extension
+            && let Some(ext) = rtp_pkt.header.extension()
             && let Ok(entries) = ext.parse_entries()
             && let Some(entry) = entries.iter().find(|e| e.id == twcc_id)
             && let Some(twcc_seq) = decode_transport_wide_cc(&entry.payload)
@@ -150,7 +150,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         }
 
         let remote = rtp_pkt.header.ssrc;
-        let pt = rtp_pkt.header.payload_type;
+        let pt = rtp_pkt.header.payload_type();
         let (local_ssrc, is_video) = if let (Some(v), Some(video)) =
             (&self.negotiated.video, &mut rx.video)
             && pt == v.payload_type

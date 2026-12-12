@@ -79,8 +79,8 @@ impl RtspClientEngine {
                     now,
                     RtspMethod::Announce,
                     uri,
-                    vec![(RtspHeader::ContentType, MIME_APPLICATION_SDP.to_owned())],
-                    Some(sdp_text),
+                    Vec::new(),
+                    Some((rtsp_formats::header::ContentType::Sdp, sdp_text.into())),
                     tap,
                 )
             }
@@ -229,7 +229,7 @@ impl RtspClientEngine {
                 self.advance_after_options(now, tap)
             }
             RtspClientPhase::WaitingDescribe => {
-                let sdp_text = response.body().clone().ok_or_else(|| {
+                let sdp_text = response.body_text()?.ok_or_else(|| {
                     RtspClientError::Protocol("DESCRIBE 200 OK missing SDP body".to_owned())
                 })?;
                 if T::ENABLED {
@@ -238,12 +238,12 @@ impl RtspClientEngine {
                         TapEvent::Signaling(TapSignalingEvent::Sdp {
                             kind: "describe",
                             direction: TapDir::Rx,
-                            sdp_text: Arc::from(sdp_text.as_str()),
+                            sdp_text: Arc::from(sdp_text),
                         }),
                     );
                 }
                 let base_url = extract_content_base(&response, &uri);
-                let plan = parse_describe_presentation(&sdp_text, &base_url)?;
+                let plan = parse_describe_presentation(sdp_text, &base_url)?;
                 self.presentation = Some(plan);
                 self.begin_track_setup(now, 0, tap)
             }

@@ -35,7 +35,7 @@ const MAX_NACK_COOLDOWN: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone)]
 struct OutboundRtxConfig {
     rtx_ssrc: u32,
-    rtx_payload_type: u8,
+    rtx_payload_type: rtp_formats::header::PayloadType,
     next_seq: u16,
     packets_tx: u64,
     bytes_tx: u64,
@@ -143,7 +143,11 @@ impl RtpTrackEngine {
         self.codec = Some(codec.into());
     }
 
-    pub fn configure_outbound_rtx(&mut self, rtx_ssrc: u32, rtx_payload_type: u8) {
+    pub fn configure_outbound_rtx(
+        &mut self,
+        rtx_ssrc: u32,
+        rtx_payload_type: rtp_formats::header::PayloadType,
+    ) {
         self.outbound_rtx = Some(OutboundRtxConfig {
             rtx_ssrc,
             rtx_payload_type,
@@ -199,7 +203,7 @@ impl RtpTrackEngine {
         let bytes = packet.encoded_len() as u64;
         self.rx_bytes.add_at(bytes, now);
         let state = self.inbound_rtx.get_or_insert_with(|| InboundRtxState {
-            rtx_payload_type: packet.header.payload_type,
+            rtx_payload_type: packet.header.payload_type(),
             ..Default::default()
         });
         state.remote_rtx_ssrc = Some(packet.header.ssrc);
@@ -458,7 +462,7 @@ impl RtpTrackEngine {
             pli_rx_count: self.pli_rx_count,
             fir_rx_count: self.fir_rx_count,
             rtx_ssrc: rtx.map(|r| r.rtx_ssrc),
-            rtx_payload_type: rtx.map(|r| r.rtx_payload_type),
+            rtx_payload_type: rtx.map(|r| r.rtx_payload_type.into()),
             rtx_packets_tx: rtx.map_or(0, |r| r.packets_tx),
             rtx_bytes_tx: rtx.map_or(0, |r| r.bytes_tx),
         }

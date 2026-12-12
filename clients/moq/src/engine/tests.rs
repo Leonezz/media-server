@@ -32,11 +32,12 @@ fn make_synthetic_vp8_keyframe() -> Bytes {
     Bytes::from(raw)
 }
 
-#[test]
-fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
+#[tokio::test]
+async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
     for alpn in [ALPN_MOQT, ALPN_H3] {
         let srv_cfg_raw = MoqServerConfig::default();
-        let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).unwrap();
+        let (quic_server_cfg, cert_resolver) =
+            build_quic_server_config(&srv_cfg_raw).await.unwrap();
         let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
 
         let quic_client_cfg = build_quic_client_config(
@@ -299,8 +300,8 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
     }
 }
 
-#[test]
-fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
+#[tokio::test]
+async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
     use codec_h264::{
         avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
         nalu::NalUnit,
@@ -320,7 +321,7 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
         NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let parsed_sps = Sps::try_from(&sps).unwrap();
     let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();
     let avcc_bytes = avcc.encode_to_bytes().unwrap();
 
     let catalog = MsfCatalog {
@@ -378,7 +379,7 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
     let cat_json = Bytes::from(MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap());
 
     let srv_cfg_raw = MoqServerConfig::default();
-    let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).unwrap();
+    let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).await.unwrap();
     let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
     let quic_client_cfg = build_quic_client_config(
         &[ALPN_MOQT.to_vec()],
@@ -567,4 +568,32 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
         MediaFrame::VideoConfig { config, .. }
             if matches!(config.as_ref(), VideoConfig::Vp9(c) if c.width == Some(1280) && c.height == Some(720))
     )));
+}
+
+#[test]
+fn invalid_quic_idle_timeout_is_not_silently_ignored() {
+    assert!(matches!(
+        build_quic_client_config(
+            &[ALPN_MOQT.to_vec()],
+            MoqCertVerification::SkipVerification,
+            Duration::MAX,
+            None
+        ),
+        Err(moq_proto::errors::MoqProtoError::TimeoutOverflow("idle"))
+    ));
+}
+
+#[test]
+fn invalid_quic_keep_alive_is_rejected_before_connect() {
+    assert!(matches!(
+        build_quic_client_config(
+            &[ALPN_MOQT.to_vec()],
+            MoqCertVerification::SkipVerification,
+            Duration::from_secs(30),
+            Some(Duration::MAX)
+        ),
+        Err(moq_proto::errors::MoqProtoError::TimeoutOverflow(
+            "keep-alive"
+        ))
+    ));
 }

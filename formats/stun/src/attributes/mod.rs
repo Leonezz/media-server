@@ -44,13 +44,6 @@ pub trait StunAttributeExt: Sized {
     fn decode_value(value: &[u8], tx_id: &TransactionId) -> StunMessageResult<Self>;
     fn encode_value(&self, tx_id: &TransactionId) -> StunMessageResult<Vec<u8>>;
 
-    fn to_raw_attr(&self, tx_id: &TransactionId) -> StunMessageResult<RawAttribute> {
-        Ok(RawAttribute {
-            attr_type: Self::ATTR_TYPE,
-            value: self.encode_value(tx_id)?,
-        })
-    }
-
     fn from_raw_attr(raw: &RawAttribute, tx_id: &TransactionId) -> StunMessageResult<Self> {
         if raw.attr_type != Self::ATTR_TYPE {
             return Err(StunMessageError::InvalidAttribute(format!(
@@ -78,8 +71,26 @@ pub struct RawAttribute {
 }
 
 impl RawAttribute {
-    pub fn new(attr_type: u16, value: Vec<u8>) -> Self {
-        Self { attr_type, value }
+    pub(crate) fn encode_typed<A: StunAttributeExt>(
+        attr: &A,
+        tx_id: &TransactionId,
+    ) -> StunMessageResult<Self> {
+        Ok(Self {
+            attr_type: A::ATTR_TYPE,
+            value: attr.encode_value(tx_id)?,
+        })
+    }
+
+    /// Account for the TLV header and padding before adding an attribute to a message.
+    pub(crate) fn extend_body_len(current: u16, value_len: usize) -> StunMessageResult<u16> {
+        let len = u16::try_from(value_len).map_err(|_| StunMessageError::MessageTooLong)?;
+        let padded = len
+            .checked_next_multiple_of(STUN_ATTRIBUTE_PADDING as u16)
+            .ok_or(StunMessageError::MessageTooLong)?;
+        current
+            .checked_add(4)
+            .and_then(|n| n.checked_add(padded))
+            .ok_or(StunMessageError::MessageTooLong)
     }
 
     pub fn is_comprehension_required(&self) -> bool {

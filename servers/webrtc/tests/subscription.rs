@@ -220,16 +220,15 @@ async fn start_server_until(
     let bus = ServiceBus::new();
     let server = WebRtcServer::new(
         WebRtcServerConfig {
-            address: "127.0.0.1".into(),
+            address: "127.0.0.1".parse().unwrap(),
             port: 0,
-            candidate_ips: vec!["127.0.0.1".parse().unwrap()],
+            candidate_ips: "127.0.0.1".parse().unwrap(),
             enable_tcp: false,
             ..Default::default()
         },
         tx,
         bus.clone(),
     )
-    .unwrap()
     .prepare()
     .await
     .unwrap();

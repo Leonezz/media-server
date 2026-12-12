@@ -3,7 +3,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use observability::ObservabilityHub;
@@ -21,61 +21,41 @@ use crate::{
     },
     config::MoqServerConfig,
     engine::moqt_engine::MoqtEngineConfig,
-    errors::MoqServerResult,
+    errors::{MoqServerError, MoqServerResult},
     session::{EndpointFeedback, MoqSessionTask, SessionInput},
 };
 
 const SESSION_CHANNEL_CAPACITY: usize = 1024;
 const UDP_SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
 
-pub struct BoundMoqSockets {
-    pub v4: Option<Arc<UdpSocket>>,
-    pub v6: Option<Arc<UdpSocket>>,
-    pub port: u16,
+struct BoundMoqSockets {
+    v4: Option<Arc<UdpSocket>>,
+    v6: Option<Arc<UdpSocket>>,
+    port: u16,
 }
 
 pub struct MoqServer {
     config: MoqServerConfig,
-    quic_server_cfg: Arc<ServerConfig>,
-    cert_resolver: Arc<DynamicMoqCertResolver>,
-    sockets: Option<BoundMoqSockets>,
     center: StreamCenterHandle,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
 }
 
+pub struct PreparedMoqServer {
+    server: MoqServer,
+    quic_server_cfg: Arc<ServerConfig>,
+    cert_resolver: Arc<DynamicMoqCertResolver>,
+    sockets: BoundMoqSockets,
+}
+
 impl MoqServer {
-    pub fn new(config: MoqServerConfig, center: StreamCenterHandle) -> MoqServerResult<Self> {
-        let (quic_cfg, cert_resolver) = build_quic_server_config(&config)?;
-        Ok(Self {
+    pub fn new(config: MoqServerConfig, center: StreamCenterHandle) -> Self {
+        Self {
             config,
-            quic_server_cfg: Arc::new(quic_cfg),
-            cert_resolver,
-            sockets: None,
             center,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
-        })
-    }
-
-    /// Pre-bind the dual-stack UDP socket(s) eagerly (useful when `port == 0` in tests so callers
-    /// can read [`Self::bound_port`] before spawning [`Self::run`]).
-    pub fn bind(&mut self) -> MoqServerResult<u16> {
-        if let Some(s) = &self.sockets {
-            return Ok(s.port);
         }
-        let bound = bind_dual_stack_udp(self.config.address, self.config.port)?;
-        let port = bound.port;
-        self.sockets = Some(bound);
-        Ok(port)
-    }
-
-    pub fn bound_port(&self) -> u16 {
-        self.sockets.as_ref().map_or(self.config.port, |s| s.port)
-    }
-
-    pub fn cert_hashes_handle(&self) -> MoqCertHashesHandle {
-        self.cert_resolver.hashes_handle()
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -88,15 +68,39 @@ impl MoqServer {
         self
     }
 
-    pub async fn run(self) -> MoqServerResult<()> {
-        self.run_until(CancellationToken::new()).await
+    pub async fn prepare(self, startup: &CancellationToken) -> MoqServerResult<PreparedMoqServer> {
+        let (quic, cert_resolver) = tokio::select! {
+            biased;
+            _ = startup.cancelled() => return Err(MoqServerError::Cancelled),
+            prepared = build_quic_server_config(&self.config) => prepared?,
+        };
+        Instant::now()
+            .checked_add(self.config.setup_timeout)
+            .ok_or_else(|| MoqServerError::QuicConfig("setup timeout overflow".into()))?;
+        let sockets = bind_dual_stack_udp(self.config.address, self.config.port)?;
+        if startup.is_cancelled() {
+            return Err(MoqServerError::Cancelled);
+        }
+        Ok(PreparedMoqServer {
+            server: self,
+            quic_server_cfg: Arc::new(quic),
+            cert_resolver,
+            sockets,
+        })
+    }
+}
+
+impl PreparedMoqServer {
+    pub fn bound_port(&self) -> u16 {
+        self.sockets.port
     }
 
-    pub async fn run_until(mut self, shutdown: CancellationToken) -> MoqServerResult<()> {
-        let sockets = match self.sockets.take() {
-            Some(s) => s,
-            None => bind_dual_stack_udp(self.config.address, self.config.port)?,
-        };
+    pub fn cert_hashes_handle(&self) -> MoqCertHashesHandle {
+        self.cert_resolver.hashes_handle()
+    }
+
+    pub async fn run_until(self, shutdown: CancellationToken) -> MoqServerResult<()> {
+        let sockets = &self.sockets;
 
         tracing::info!(
             "MoqServer listening on UDP port={} (ephemeral_cert={}, sha256={:?})",
@@ -140,7 +144,6 @@ impl MoqServer {
                     if let Ok((n, src_addr)) = res4 {
                         self.handle_incoming_datagram(
                             &mut endpoint,
-                            &sockets,
                             &mut sessions,
                             &mut tasks,
                             &ep_tx,
@@ -155,7 +158,6 @@ impl MoqServer {
                     if let Ok((n, src_addr)) = res6 {
                         self.handle_incoming_datagram(
                             &mut endpoint,
-                            &sockets,
                             &mut sessions,
                             &mut tasks,
                             &ep_tx,
@@ -200,7 +202,6 @@ impl MoqServer {
     async fn handle_incoming_datagram(
         &self,
         endpoint: &mut Endpoint,
-        sockets: &BoundMoqSockets,
         sessions: &mut HashMap<ConnectionHandle, mpsc::Sender<SessionInput>>,
         tasks: &mut JoinSet<()>,
         ep_tx: &mpsc::UnboundedSender<EndpointFeedback>,
@@ -209,6 +210,7 @@ impl MoqServer {
         packet: &[u8],
         resp_buf: &mut Vec<u8>,
     ) {
+        let sockets = &self.sockets;
         let now = Instant::now();
         resp_buf.clear();
         let data = BytesMut::from(packet);
@@ -231,7 +233,7 @@ impl MoqServer {
                 }
             }
             DatagramEvent::NewConnection(incoming) => {
-                if sessions.len() >= self.config.max_concurrent_sessions {
+                if sessions.len() >= self.server.config.max_concurrent_sessions.get() {
                     resp_buf.clear();
                     let transmit = endpoint.refuse(incoming, resp_buf);
                     send_raw_transmit(sockets, &transmit, resp_buf).await;
@@ -245,9 +247,9 @@ impl MoqServer {
                         sessions.insert(ch, tx);
 
                         let moqt_cfg = MoqtEngineConfig {
-                            setup_timeout: Duration::from_millis(self.config.setup_timeout_ms),
+                            setup_timeout: self.server.config.setup_timeout,
                             max_auth_token_cache_size: 16 * 1024,
-                            max_pending_video_groups: self.config.max_pending_video_groups,
+                            max_pending_video_groups: self.server.config.max_pending_video_groups,
                             ..Default::default()
                         };
 
@@ -255,15 +257,15 @@ impl MoqServer {
                             ch,
                             src_addr,
                             conn,
-                            self.config.webtransport_path.clone(),
+                            self.server.config.webtransport_path.clone(),
                             moqt_cfg,
                             sockets.v4.clone(),
                             sockets.v6.clone(),
                             rx,
                             ep_tx.clone(),
-                            self.center.clone(),
-                            self.auth.clone(),
-                            self.obs_hub.clone(),
+                            self.server.center.clone(),
+                            self.server.auth.clone(),
+                            self.server.obs_hub.clone(),
                         );
                         tasks.spawn(task.run());
                     }
@@ -324,7 +326,7 @@ fn bind_single_udp(addr: SocketAddr, v6_only: bool) -> io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
-pub fn bind_dual_stack_udp(address: IpAddr, port: u16) -> io::Result<BoundMoqSockets> {
+fn bind_dual_stack_udp(address: IpAddr, port: u16) -> io::Result<BoundMoqSockets> {
     match address {
         IpAddr::V4(v4) if v4.is_unspecified() => {
             let s4 = bind_single_udp(

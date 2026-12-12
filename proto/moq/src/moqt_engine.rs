@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    num::NonZeroUsize,
     time::{Duration, Instant},
 };
 
@@ -228,12 +229,14 @@ struct ActiveOutboundSubgroup {
     next_expected_obj_id: ObjectId,
 }
 
+pub const DEFAULT_PENDING_VIDEO_GROUPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
 #[derive(Debug, Clone)]
 pub struct MoqtEngineConfig {
     pub setup_timeout: Duration,
     /// Maximum inbound token cache in bytes. Zero disables alias registration.
     pub max_auth_token_cache_size: u64,
-    pub max_pending_video_groups: usize,
+    pub max_pending_video_groups: NonZeroUsize,
     pub server_implementation: String,
 }
 
@@ -242,7 +245,7 @@ impl Default for MoqtEngineConfig {
         Self {
             setup_timeout: Duration::from_secs(5),
             max_auth_token_cache_size: 0,
-            max_pending_video_groups: 2,
+            max_pending_video_groups: DEFAULT_PENDING_VIDEO_GROUPS,
             server_implementation: format!("yams/{}", env!("CARGO_PKG_VERSION")),
         }
     }
@@ -298,7 +301,11 @@ pub struct MoqtSessionEngine {
 
 impl MoqtSessionEngine {
     /// Construct a server-role MOQT session engine waiting for the client's `SETUP` message.
-    pub fn new(now: Instant, version: MoqtVersion, cfg: MoqtEngineConfig) -> Self {
+    pub fn try_new(
+        now: Instant,
+        version: MoqtVersion,
+        cfg: MoqtEngineConfig,
+    ) -> crate::errors::MoqProtoResult<Self> {
         Self::new_with_role(
             MoqEndpointRole::Server,
             now,
@@ -315,7 +322,7 @@ impl MoqtSessionEngine {
     /// Construct a client-role MOQT session engine that immediately opens the Session Control
     /// bidirectional stream and transmits `SETUP`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new_client(
+    pub fn try_new_client(
         now: Instant,
         underlay_kind: MoqUnderlayKind,
         version: MoqtVersion,
@@ -324,7 +331,7 @@ impl MoqtSessionEngine {
         setup_auth_token: Option<AuthToken>,
         record_wire_traces: bool,
         cfg: MoqtEngineConfig,
-    ) -> Self {
+    ) -> crate::errors::MoqProtoResult<Self> {
         Self::new_with_role(
             MoqEndpointRole::Client,
             now,
@@ -349,10 +356,13 @@ impl MoqtSessionEngine {
         setup_auth_token: Option<AuthToken>,
         record_wire_traces: bool,
         cfg: MoqtEngineConfig,
-    ) -> Self {
+    ) -> crate::errors::MoqProtoResult<Self> {
         let mut engine = Self {
             role,
-            setup_deadline: Some(now + cfg.setup_timeout),
+            setup_deadline: Some(
+                now.checked_add(cfg.setup_timeout)
+                    .ok_or(crate::errors::MoqProtoError::TimeoutOverflow("setup"))?,
+            ),
             cfg,
             version,
             setup_completed: false,
@@ -415,7 +425,7 @@ impl MoqtSessionEngine {
             }
         }
 
-        engine
+        Ok(engine)
     }
 
     pub const fn role(&self) -> MoqEndpointRole {

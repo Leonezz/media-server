@@ -86,7 +86,7 @@ impl FromStr for RtspMethod {
             method_names::TEARDOWN => Ok(Self::TearDown),
             method_names::ANNOUNCE => Ok(Self::Announce),
             method_names::RECORD => Ok(Self::Record),
-            _ => Err(RtspMessageError::UnknownMethod(Some(s.into()))),
+            _ => Err(RtspMessageError::UnknownMethod(s.into())),
         }
     }
 }

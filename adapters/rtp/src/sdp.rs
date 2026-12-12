@@ -104,12 +104,13 @@ impl RtpMediaParameters {
 
     /// Build a transport-neutral track description for RTP/AVP. The caller supplies control URLs.
     pub fn into_rtp_avp_media(self) -> SdpMediaBuilder {
-        let media = SdpMediaBuilder::new()
-            .media_type(self.media_type)
-            .port(0.into())
-            .protocol(SDPMediaProtocol::RtpAvp)
-            .media_format(self.rtpmap.payload_type.to_string())
-            .rtpmap(self.rtpmap);
+        let media = SdpMediaBuilder::new(
+            self.media_type,
+            0.into(),
+            SDPMediaProtocol::RtpAvp,
+            self.rtpmap.payload_type.to_string(),
+        )
+        .rtpmap(self.rtpmap);
         match self.fmtp {
             Some(fmtp) => media.fmtp(fmtp),
             None => media,

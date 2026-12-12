@@ -263,7 +263,8 @@ impl MoqtSessionEngine {
         if !self.outbound_subgroups.contains_key(&key) {
             // Congestion protection: drop oldest unfinished video group before opening a new one
             if obj.track == MoqStandardTrackKind::Video {
-                while self.active_video_group_order.len() >= self.cfg.max_pending_video_groups {
+                while self.active_video_group_order.len() >= self.cfg.max_pending_video_groups.get()
+                {
                     if let Some(oldest_key) = self.active_video_group_order.pop_front()
                         && let Some(stale) = self.outbound_subgroups.remove(&oldest_key)
                     {

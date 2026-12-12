@@ -55,7 +55,6 @@ pub(crate) async fn cors_preflight() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
 
     use observability::ObservabilityHub;
     use server_utils::service_bus::ServiceBus;
@@ -66,7 +65,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use crate::{
-        config::{HttpServerConfig, ProtocolEndpointInfo, ServerProtocolsInfo},
+        config::{ProtocolEndpointInfo, ServerProtocolsInfo},
         server::HttpServer,
     };
 
@@ -77,16 +76,13 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let center = stream_center::stream_center::StreamCenter::new();
-        let cfg = HttpServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            workers: 1,
-        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let info = ServerProtocolsInfo {
             version: "0.1.0".to_owned(),
             http: ProtocolEndpointInfo {
                 enabled: true,
-                port: 8000,
+                port: addr.port(),
             },
             rtmp: ProtocolEndpointInfo {
                 enabled: true,
@@ -103,14 +99,13 @@ mod tests {
             moq: Default::default(),
             monitoring: None,
         };
-        let server = HttpServer::new(cfg, center.handle(), ServiceBus::new())
+        let server = HttpServer::try_new(listener, center.handle(), ServiceBus::new())
+            .unwrap()
             .with_protocols_info(info)
             .with_observability(hub);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = server.serve_with_listener(listener).await;
+            let _ = server.run_until(Default::default()).await;
         });
 
         // 1. Verify GET /rest/v1/server-info

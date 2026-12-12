@@ -1,4 +1,3 @@
-use num::ToPrimitive;
 use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspectWith,
@@ -31,14 +30,24 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 #[wire_transient(reason_length)]
 #[wire_transient(padding)]
 pub struct RtcpByePacket {
-    #[wire(skip)]
-    pub header: RtcpCommonHeader,
     #[wire(rename = "ssrc", hex)]
     pub ssrc_list: Vec<u32>,
     pub leave_reason: Option<String>,
 }
 
 impl RtcpByePacket {
+    pub(super) fn validate(&self) -> RtpResult<()> {
+        if self.ssrc_list.len() > 31 {
+            return Err(RtpError::InvalidRtcpCount(self.ssrc_list.len()));
+        }
+        if let Some(reason) = &self.leave_reason
+            && reason.len() > usize::from(u8::MAX)
+        {
+            return Err(RtpError::ByeReasonTooLarge(reason.clone()));
+        }
+        Ok(())
+    }
+
     pub fn builder() -> RtcpByePacketBuilder {
         RtcpByePacketBuilder::new()
     }
@@ -100,7 +109,6 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpByePacket {
         };
 
         Ok(Self {
-            header,
             ssrc_list,
             leave_reason,
         })
@@ -122,13 +130,14 @@ impl WireEncode for RtcpByePacket {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.validate()?;
         let raw_size = self.raw_encoded_len();
         self.get_header().encode(writer)?;
         for &ssrc in &self.ssrc_list {
             writer.write_u32_be(ssrc);
         }
         if let Some(buffer) = &self.leave_reason {
-            writer.write_u8(buffer.len().to_u8().unwrap());
+            writer.write_u8(u8::try_from(buffer.len()).expect("checked BYE reason length"));
             writer.write_slice(buffer.as_bytes());
         }
         rtp_write_padding(writer, raw_size);
@@ -164,16 +173,8 @@ impl RtcpByePacketBuilder {
         self
     }
 
-    pub fn build(mut self) -> RtpResult<RtcpByePacket> {
-        if self.0.ssrc_list.len() > 31 {
-            return Err(RtpError::TooManyCSRC);
-        }
-        if let Some(reason) = &self.0.leave_reason
-            && reason.len() > 255
-        {
-            return Err(RtpError::ByeReasonTooLarge(reason.clone()));
-        }
-        self.0.header = self.0.get_header();
+    pub fn build(self) -> RtpResult<RtcpByePacket> {
+        self.0.validate()?;
         Ok(self.0)
     }
 }

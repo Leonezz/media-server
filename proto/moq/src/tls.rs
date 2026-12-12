@@ -2,7 +2,10 @@
 //! W3C WebTransport `serverCertificateHashes` SHA-256 leaf fingerprint pinning, and
 //! development skip-verification mode.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use quinn_proto::{ClientConfig as QuinnClientConfig, TransportConfig, VarInt};
 use rustls::{
@@ -171,6 +174,15 @@ pub fn build_quic_client_config(
     idle_timeout: Duration,
     keep_alive: Option<Duration>,
 ) -> MoqProtoResult<QuinnClientConfig> {
+    let idle = idle_timeout
+        .try_into()
+        .map_err(|_| MoqProtoError::TimeoutOverflow("idle"))?;
+    if let Some(interval) = keep_alive {
+        Instant::now()
+            .checked_add(interval)
+            .ok_or(MoqProtoError::TimeoutOverflow("keep-alive"))?;
+    }
+
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = RustlsClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -213,9 +225,7 @@ pub fn build_quic_client_config(
     transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
     transport.datagram_receive_buffer_size(Some(1_048_576));
     transport.datagram_send_buffer_size(1_048_576);
-    if let Ok(idle) = idle_timeout.try_into() {
-        transport.max_idle_timeout(Some(idle));
-    }
+    transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(keep_alive);
     client_cfg.transport_config(Arc::new(transport));
 

@@ -175,7 +175,7 @@ struct Udp {
 
 impl Udp {
     fn bind(config: &WebRtcClientConfig) -> std::io::Result<Self> {
-        let sockets = bind_dual_stack_udp(&config.bind_address, 0)?;
+        let sockets = bind_dual_stack_udp(config.bind_address, 0)?;
         Ok(Self {
             v4: if sockets.v4.is_some() {
                 vec![0; 65536]

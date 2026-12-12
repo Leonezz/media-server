@@ -40,8 +40,10 @@ pub(super) async fn migrate_publisher() {
             rfc8445::{IceControlling, UseCandidate},
             rfc8489::Username,
         },
-        builder::MessageBuilder,
+        builder::Signing,
         header::TransactionId,
+        message::Message as StunMessage,
+        methods::StunMethod,
     };
 
     let http_port = services::start().await;
@@ -123,19 +125,14 @@ pub(super) async fn migrate_publisher() {
         .connect(format!("127.0.0.1:{udp_port}"))
         .await
         .unwrap();
-    let bind_new = MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    let bind_new = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!("{new_srv_ufrag}:restartedClientUfrag")))
         .unwrap()
         .attr(&IceControlling(777))
         .unwrap()
         .attr(&UseCandidate)
         .unwrap()
-        .with_short_term_integrity(&new_srv_pwd)
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(&new_srv_pwd))
         .unwrap()
         .encode()
         .unwrap();

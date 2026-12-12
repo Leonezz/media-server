@@ -127,14 +127,14 @@ pub(super) async fn switch_layers() {
     let mut pkt_h = RtpH264PacketPacketizer::new(1100, PacketizationMode::NonInterleaved, ssrc_h);
     {
         let mut h = pkt_h.rtp_header().clone();
-        h.payload_type = 102;
+        h.set_payload_type(102u8.try_into().unwrap());
         h.sequence_number = 100;
         pkt_h.set_rtp_header(h);
     }
     let mut pkt_l = RtpH264PacketPacketizer::new(1100, PacketizationMode::NonInterleaved, ssrc_l);
     {
         let mut h = pkt_l.rtp_header().clone();
-        h.payload_type = 102;
+        h.set_payload_type(102u8.try_into().unwrap());
         h.sequence_number = 500;
         pkt_l.set_rtp_header(h);
     }
@@ -182,9 +182,7 @@ pub(super) async fn switch_layers() {
 
     let send_audio_frame =
         async |ts_ms: u64, seq: &mut u16, srtp: &mut webrtc_server::srtp::SrtpContextPair| {
-            let mut hdr = RtpHeaderBuilder::new()
-                .version(2)
-                .payload_type(111)
+            let mut hdr = RtpHeaderBuilder::new(111u8.try_into().unwrap())
                 .sequence_number(*seq)
                 .timestamp((ts_ms * 48) as u32)
                 .ssrc(ssrc_audio)
@@ -255,14 +253,11 @@ pub(super) async fn switch_layers() {
 
     // Dynamic RTX SSRC binding via RFC 8852 `repaired-rtp-stream-id` (`ext=11`)
     {
-        let mut probe_hdr = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(103)
+        let mut probe_hdr = RtpHeaderBuilder::new(103u8.try_into().unwrap())
             .sequence_number(900)
             .timestamp(3600)
             .ssrc(rtx_ssrc_l)
             .build();
-        probe_hdr.padding = true;
         probe_hdr.set_extension(
             RtpHeaderExtension::from_entries(&[
                 RtpHeaderExtensionEntry {
@@ -281,10 +276,10 @@ pub(super) async fn switch_layers() {
             .unwrap(),
         );
         twcc_seq = twcc_seq.wrapping_add(1);
-        let mut raw_probe = probe_hdr.encode_to_vec().unwrap();
-        let mut pad = [0u8; 16];
-        pad[15] = 16;
-        raw_probe.extend_from_slice(&pad);
+        let raw_probe = RtpTrivialPacket::new(probe_hdr, Bytes::new())
+            .with_padding(16)
+            .encode_to_vec()
+            .unwrap();
         whip_sock
             .send(&whip_srtp.outbound.protect_rtp(&raw_probe).unwrap())
             .await
@@ -377,7 +372,7 @@ pub(super) async fn switch_layers() {
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
         let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
-        if pkt.header.payload_type == 111 {
+        if pkt.header.payload_type() == 111 {
             continue;
         }
         if let Some(prev_ssrc) = whep_video_ssrc {
@@ -558,7 +553,7 @@ pub(super) async fn switch_layers() {
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
         let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
-        if pkt.header.payload_type == 111 {
+        if pkt.header.payload_type() == 111 {
             continue;
         }
         // Seamless single-SSRC continuity across layer switch!

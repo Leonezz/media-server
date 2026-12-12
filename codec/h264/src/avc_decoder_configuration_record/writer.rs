@@ -8,15 +8,13 @@ impl WireEncode for SpsExtRelated {
     type Error = H264CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let count = self.extension_count()?;
         writer.write_u8(u8::from(self.chroma_format_idc) | 0b1111_1100);
-        writer.write_u8((self.bit_depth_luma_minus8 & 0b111) | 0b1111_1000);
-        writer.write_u8((self.bit_depth_chroma_minus8 & 0b111) | 0b1111_1000);
-        let ext_cnt = u8::try_from(self.sequence_parameter_set_ext.len()).map_err(|_| {
-            H264CodecError::SyntaxError("too many sequence_parameter_set_ext".into())
-        })?;
-        writer.write_u8(ext_cnt);
-        for item in &self.sequence_parameter_set_ext {
-            let nalu = NalUnit::from(&item.parameter_set);
+        writer.write_u8(self.bit_depth_luma_minus8 | 0b1111_1000);
+        writer.write_u8(self.bit_depth_chroma_minus8 | 0b1111_1000);
+        writer.write_u8(count);
+        for item in self.extensions() {
+            let nalu = NalUnit::from(item);
             writer.try_with_u16_be_len(|w| nalu.encode(w))?;
         }
         Ok(())
