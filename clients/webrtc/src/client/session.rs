@@ -3,12 +3,12 @@
 use std::{
     future::pending,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use client_utils::{
     http::{HttpClientBackend, HttpClientConnection},
-    sink::{ClientControl, MediaSink},
+    sink::ClientControl,
     tap::{TapDir, WireTap},
 };
 use media_core::MediaFrame;
@@ -27,14 +27,20 @@ use webrtc_proto::{
 };
 
 use super::{
-    IceTransportPolicy, WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
-    signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource, build_trickle_sdpfrag},
-    transport::Transport,
+    WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
+    control::{ControlQueue, Inbox, Request},
+    signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource},
+    transport::{Transport, selected_path},
 };
 use crate::{
     engine::{WebRtcClientEngine, WebRtcClientEvent},
     errors::{WebRtcClientError, WebRtcClientResult},
 };
+
+pub(super) enum MediaAction {
+    Continue,
+    RequestKeyFrame,
+}
 
 pub(super) trait Media: Send {
     fn spec(&self) -> Option<&WhipPublishSpec> {
@@ -48,26 +54,17 @@ pub(super) trait Media: Send {
         Ok(())
     }
 
-    async fn next_frame(&mut self) -> Option<MediaFrame> {
-        pending().await
-    }
+    /// Feed a publisher or advance queued sink writes. The driver may drop
+    /// this future on any I/O event, so the endpoint owns any pending write.
+    fn drive_media(&mut self) -> impl Future<Output = Option<MediaFrame>> + Send;
 
-    async fn on_event(&mut self, event: WebRtcClientEvent) -> bool;
-}
-
-impl<S: MediaSink> Media for &mut S {
-    async fn on_event(&mut self, event: WebRtcClientEvent) -> bool {
-        if let WebRtcClientEvent::MediaFrame(frame) = event {
-            return self.send_frame(*frame).await.is_ok();
-        }
-        true
-    }
+    fn on_event(&mut self, event: WebRtcClientEvent) -> MediaAction;
 }
 
 struct Session<T: WireTap, M, C> {
     transport: Transport,
     engine: WebRtcClientEngine<Arc<Mutex<T>>>,
-    controls: Option<mpsc::Receiver<C>>,
+    controls: Inbox<C>,
     media: M,
 }
 
@@ -124,7 +121,13 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         controls: Option<mpsc::Receiver<C>>,
     ) -> WebRtcClientResult<()> {
         let target = Url::parse(url)?;
-        let options_servers = self.discover_ice_servers(&target).await?;
+        let mut controls = Inbox::new(controls);
+        let Some(options_servers) = controls
+            .during_setup(self.discover_ice_servers(&target))
+            .await?
+        else {
+            return Ok(());
+        };
         let cert = WebRtcCertificate::generate()?;
         let transport = Transport::bind(&self.config)?;
         let ips = self.effective_ips_for_sockets(transport.sockets());
@@ -136,22 +139,28 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         );
         let candidates = self.build_initial_sdp_candidates(&ips, transport.sockets());
         let offer = self.local_offer(media.spec(), &ice, &cert, &candidates)?;
-        let Created {
+        let Some(Created {
             mut resource,
             ice_servers,
             mut response,
-        } = self
-            .post_sdp_offer(&target, offer.as_ref().map(|s| s.local_sdp.as_str()))
-            .await?;
+        }) = controls
+            .during_setup(
+                self.post_sdp_offer(&target, offer.as_ref().map(|s| s.local_sdp.as_str())),
+            )
+            .await?
+        else {
+            return Ok(());
+        };
 
         // All fallible work after POST shares one teardown path, including
         // response decoding, server-offer PATCH, transport setup and media I/O.
-        let result = async {
+        let publishing = media.spec().is_some();
+        let negotiation = async {
             let body = response.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
             drop(response);
             let remote_sdp = String::from_utf8_lossy(&body);
             let negotiated = if let Some(mut offer) = offer {
-                let kind = if media.spec().is_some() {
+                let kind = if publishing {
                     "whip-answer"
                 } else {
                     "whep-answer"
@@ -186,7 +195,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             }
             self.configure_ice_servers(&mut ice, options_servers, ice_servers)
                 .await;
-            let engine = WebRtcClientEngine::new(
+            WebRtcClientEngine::new(
                 Instant::now(),
                 ClockAnchor::now(),
                 ice,
@@ -194,17 +203,22 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 negotiated,
                 self.config.mtu,
                 self.tap.clone(),
-            )?;
-            Session {
-                transport,
-                engine,
-                controls,
-                media,
+            )
+        };
+        let result = match controls.during_setup(negotiation).await {
+            Ok(Some(engine)) => {
+                Session {
+                    transport,
+                    engine,
+                    controls,
+                    media,
+                }
+                .drive(self, &mut resource)
+                .await
             }
-            .drive(self, &mut resource)
-            .await
-        }
-        .await;
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
         resource.close().await;
         result
     }
@@ -218,99 +232,101 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     ) -> WebRtcClientResult<()> {
         self.media.prefeed(&mut self.engine)?;
         self.transport.configure_tcp(&client.config, &self.engine);
+        let mut queue = ControlQueue::default();
         loop {
-            self.transport.flush(&mut self.engine).await;
-            let mut trickle = Vec::new();
-            while let Some(event) = self.engine.pop_event() {
-                match event {
-                    WebRtcClientEvent::TrickleLocalCandidate(candidate) => {
-                        if client.config.trickle_ice {
-                            trickle.push(candidate);
+            // One HTTP request owns the ETag until completion. Re-entering the
+            // inner loop must never recreate a pending PATCH or rebind twice.
+            let request = queue.take_next(client, &mut self.transport, &mut self.engine)?;
+            let idle = request.is_none();
+            let exchange = Request::execute(request, client, resource);
+            tokio::pin!(exchange);
+            loop {
+                while let Some(event) = self.engine.pop_event() {
+                    match event {
+                        WebRtcClientEvent::TrickleLocalCandidate(candidate) => {
+                            if client.config.trickle_ice {
+                                queue.trickle(candidate);
+                            }
                         }
-                    }
-                    WebRtcClientEvent::Closed(_) => return Ok(()),
-                    event => {
-                        if !self.media.on_event(event).await {
-                            return Ok(());
+                        WebRtcClientEvent::Closed(_) => return Ok(()),
+                        event => {
+                            if let MediaAction::RequestKeyFrame = self.media.on_event(event) {
+                                self.engine.request_keyframe(Instant::now())?;
+                            }
                         }
                     }
                 }
-            }
-            if self.engine.is_closed() {
-                return Ok(());
-            }
-            if !trickle.is_empty() {
-                let body = build_trickle_sdpfrag(&self.engine, trickle);
-                client.send_trickle_sdpfrag(resource, &body).await;
-            }
-
-            let deadline = self.engine.poll_timeout();
-            let ready = self.engine.can_send_media();
-            tokio::select! {
-                command = recv_control(&mut self.controls) => match command {
-                    WebRtcControl::Client(ClientControl::Stop) => return Ok(()),
-                    WebRtcControl::Client(ClientControl::RequestKeyFrame) => {
-                        if self.media.spec().is_none() {
-                            self.engine.request_keyframe(Instant::now())?;
-                        }
-                    }
-                    WebRtcControl::Client(ClientControl::SelectLayer(rid)) => {
-                        if self.media.spec().is_none() {
-                            client.select_whep_layer(resource, &rid).await?;
-                        }
-                    }
-                    WebRtcControl::IceRestart | WebRtcControl::RebindUdpAndRestart => {
-                        self.restart(client, resource, command == WebRtcControl::RebindUdpAndRestart).await?;
-                    }
-                },
-                result = self.transport.receive(&mut self.engine) => result?,
-                frame = self.media.next_frame(), if ready => {
-                    let Some(frame) = frame else { return Ok(()) };
-                    self.engine.push_media_frame(Instant::now(), frame)?;
+                self.transport.flush(&mut self.engine)?;
+                if self.engine.is_closed() {
+                    return Ok(());
                 }
-                () = sleep_until_opt(deadline) => self.engine.handle_timeout(Instant::now())?,
+                if idle && !queue.is_empty() {
+                    break;
+                }
+                let deadline = self.engine.poll_timeout();
+                let playback = self.media.spec().is_none();
+                let ready = playback || self.engine.can_send_media();
+                tokio::select! {
+                    command = self.controls.next() => match command {
+                        WebRtcControl::Client(ClientControl::Stop) => return Ok(()),
+                        WebRtcControl::Client(ClientControl::RequestKeyFrame) => {
+                            if playback {
+                                self.engine.request_keyframe(Instant::now())?;
+                            }
+                        }
+                        WebRtcControl::Client(ClientControl::SelectLayer(rid)) => {
+                            if playback {
+                                queue.select_layer(rid)?;
+                            }
+                        }
+                        WebRtcControl::IceRestart => queue.restart(false)?,
+                        WebRtcControl::RebindUdpAndRestart => {
+                            if self.transport.sockets().is_some() {
+                                queue.restart(true)?;
+                            }
+                        }
+                    },
+                    response = &mut exchange, if !idle => {
+                        if let Some(answer) = response? {
+                            self.engine.apply_ice_restart_response(Instant::now(), &answer)?;
+                            self.transport.configure_tcp(&client.config, &self.engine);
+                        }
+                        break;
+                    }
+                    result = self.transport.receive(&mut self.engine) => result?,
+                    frame = self.media.drive_media(), if ready => {
+                        let Some(frame) = frame else {
+                            if playback {
+                                return Ok(());
+                            }
+                            return finish_publication(
+                                &mut self.controls,
+                                self.transport.finish(selected_path(&self.engine)),
+                            ).await;
+                        };
+                        self.engine.push_media_frame(Instant::now(), frame)?;
+                    }
+                    () = sleep_until_opt(deadline) => self.engine.handle_timeout(Instant::now())?,
+                }
             }
         }
     }
-
-    async fn restart<B: HttpClientBackend>(
-        &mut self,
-        client: &WebRtcClient<B, T>,
-        resource: &mut Resource,
-        rebind: bool,
-    ) -> WebRtcClientResult<()> {
-        let request = if rebind {
-            if client.config.transport_policy == IceTransportPolicy::TcpOnly {
-                return Ok(());
-            }
-            let rebound = self.transport.rebind(&client.config)?;
-            let ips = client.effective_ips_for_sockets(Some(rebound));
-            let port = rebound.port;
-            self.engine
-                .prepare_ice_restart(Instant::now(), Some((&ips, port)))
-        } else {
-            self.engine.prepare_ice_restart(Instant::now(), None)
-        };
-        let answer = client
-            .exchange_ice_restart_http(resource, request.to_sdpfrag_string())
-            .await?;
-        self.engine
-            .apply_ice_restart_response(Instant::now(), &answer)?;
-        self.transport.configure_tcp(&client.config, &self.engine);
-        Ok(())
-    }
 }
 
-async fn recv_control<C: Into<WebRtcControl>>(
-    controls: &mut Option<mpsc::Receiver<C>>,
-) -> WebRtcControl {
-    match controls {
-        Some(rx) => rx
-            .recv()
-            .await
-            .map(Into::into)
-            .unwrap_or(WebRtcControl::Client(ClientControl::Stop)),
-        None => pending().await,
+/// At WHIP EOF the last frame may still live in the socket retry queue or
+/// the TCP worker. Bound the entire drain and keep explicit Stop responsive.
+async fn finish_publication<C: Into<WebRtcControl> + Send>(
+    controls: &mut Inbox<C>,
+    drain: impl Future<Output = WebRtcClientResult<()>>,
+) -> WebRtcClientResult<()> {
+    tokio::select! {
+        biased;
+        () = async {
+            while controls.next().await != WebRtcControl::Client(ClientControl::Stop) {}
+        } => Ok(()),
+        result = time::timeout(Duration::from_secs(5), drain) => {
+            result.map_err(|_| WebRtcClientError::Timeout("WHIP transport drain"))?
+        }
     }
 }
 
@@ -318,5 +334,27 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(t) => time::sleep_until(time::Instant::from_std(t)).await,
         None => pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_interrupts_a_blocked_publication_drain() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut controls = Inbox::new(Some(rx));
+        let drain = async {
+            tx.send(ClientControl::Stop).await.unwrap();
+            pending().await
+        };
+        time::timeout(
+            Duration::from_secs(1),
+            finish_publication(&mut controls, drain),
+        )
+        .await
+        .expect("Stop waited for the writer deadline")
+        .unwrap();
     }
 }

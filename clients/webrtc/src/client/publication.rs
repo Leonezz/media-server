@@ -8,7 +8,10 @@ use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use tokio::{sync::mpsc, time};
 use webrtc_proto::negotiate::WhipSimulcastLayerSpec;
 
-use super::{WhipPublishSpec, session::Media};
+use super::{
+    WhipPublishSpec,
+    session::{Media, MediaAction},
+};
 use crate::{
     engine::{WebRtcClientEngine, WebRtcClientEvent},
     errors::{WebRtcClientError, WebRtcClientResult},
@@ -55,20 +58,20 @@ impl Media for Publication {
         Ok(())
     }
 
-    async fn next_frame(&mut self) -> Option<MediaFrame> {
+    async fn drive_media(&mut self) -> Option<MediaFrame> {
         if let Some(frame) = self.pending.pop() {
             return Some(frame);
         }
         self.input.recv().await
     }
 
-    async fn on_event(&mut self, event: WebRtcClientEvent) -> bool {
+    fn on_event(&mut self, event: WebRtcClientEvent) -> MediaAction {
         if let WebRtcClientEvent::KeyframeRequested { rid, .. } = event
             && let Some(tx) = &self.spec.keyframe_request_tx
         {
             let _ = tx.send(rid);
         }
-        true
+        MediaAction::Continue
     }
 }
 

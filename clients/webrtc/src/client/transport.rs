@@ -12,8 +12,8 @@ use webrtc_proto::{
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::build_client_local_candidates,
     transport::{
-        BoundUdpSockets, TransportId, bind_dual_stack_udp, detect_default_candidate_ips,
-        resolve_ice_servers,
+        BoundUdpSockets, TransportId, WriteError, WriteQueue, bind_dual_stack_udp,
+        detect_default_candidate_ips, resolve_ice_servers,
     },
     types::{IceMode, IceServerConfig},
 };
@@ -21,13 +21,14 @@ use webrtc_proto::{
 use super::{IceTransportPolicy, WebRtcClient, WebRtcClientConfig, tcp::Tcp};
 use crate::{
     engine::{ClientTransmit, WebRtcClientEngine},
-    errors::WebRtcClientResult,
+    errors::{WebRtcClientError, WebRtcClientResult},
 };
 
 pub(super) struct Transport {
     current: Option<Udp>,
     previous: Option<Udp>,
     tcp: Tcp,
+    outbound: WriteQueue,
 }
 
 impl Transport {
@@ -39,6 +40,7 @@ impl Transport {
             current,
             previous: None,
             tcp: Tcp::new(),
+            outbound: WriteQueue::default(),
         })
     }
 
@@ -75,29 +77,94 @@ impl Transport {
         let (transport, peer, data) = tokio::select! {
             packet = Udp::receive(&mut self.current) => packet?,
             packet = Udp::receive(&mut self.previous) => packet?,
-            result = self.tcp.receive(engine) => return result,
+            result = self.tcp.receive(engine) => {
+                result?;
+                return self.check_tcp(selected_path(engine));
+            }
+            result = self.outbound.flush_one() => return self.check_write(result, selected_path(engine)),
         };
         engine.handle_packet(Instant::now(), transport, peer, data)
     }
 
-    pub(super) async fn flush<T: WireTap>(&mut self, engine: &mut WebRtcClientEngine<T>) {
-        while let Some(ClientTransmit {
+    pub(super) fn flush<T: WireTap>(
+        &mut self,
+        engine: &mut WebRtcClientEngine<T>,
+    ) -> WebRtcClientResult<()> {
+        while let Some(packet) = engine.pop_transmit() {
+            self.send(packet, selected_path(engine))?;
+        }
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        packet: ClientTransmit,
+        selected: Option<TransportId>,
+    ) -> WebRtcClientResult<()> {
+        let ClientTransmit {
             transport_id,
             dst,
             is_media,
             bytes,
-        }) = engine.pop_transmit()
-        {
-            match transport_id {
-                TransportId::UdpV4 | TransportId::UdpV6 | TransportId::TurnRelay(_) => {
-                    if let Some(sock) = self.sockets().and_then(|s| s.socket_for(dst)) {
-                        let _ = sock.send_to(&bytes, dst).await;
-                    }
+        } = packet;
+        match transport_id {
+            TransportId::UdpV4 | TransportId::UdpV6 | TransportId::TurnRelay(_) => {
+                if let Some(sock) = self
+                    .current
+                    .as_ref()
+                    .and_then(|u| u.sockets.socket_for(dst))
+                {
+                    self.outbound
+                        .send_udp(sock, dst, bytes, is_media)
+                        .map_err(write_error)?;
                 }
-                TransportId::Tcp(conn_id) => self.tcp.send(conn_id, bytes, is_media).await,
+            }
+            TransportId::Tcp(conn_id) => {
+                let result = self
+                    .tcp
+                    .sender(conn_id)
+                    .ok_or(WriteError::Closed)
+                    .and_then(|sender| self.outbound.send_tcp(sender, bytes, is_media))
+                    .map(|_| ());
+                self.check_write(result, selected)?;
             }
         }
+        Ok(())
     }
+
+    fn check_write(
+        &mut self,
+        result: Result<(), WriteError>,
+        selected: Option<TransportId>,
+    ) -> WebRtcClientResult<()> {
+        match result {
+            Err(WriteError::Closed) => self.check_tcp(selected),
+            other => other.map_err(write_error),
+        }
+    }
+
+    fn check_tcp(&mut self, selected: Option<TransportId>) -> WebRtcClientResult<()> {
+        self.outbound
+            .reconcile_tcp(selected, |id| self.tcp.sender(id).is_some())
+            .map_err(write_error)
+    }
+
+    pub(super) async fn finish(&mut self, selected: Option<TransportId>) -> WebRtcClientResult<()> {
+        self.tcp.stop_reading();
+        while !self.outbound.is_empty() {
+            let result = self.outbound.flush_one().await;
+            self.check_write(result, selected)?;
+        }
+        self.tcp.finish(selected).await.map_err(write_error)
+    }
+}
+
+pub(super) fn selected_path<T: WireTap>(engine: &WebRtcClientEngine<T>) -> Option<TransportId> {
+    engine.ice().selected_pair().map(|pair| pair.transport_id)
+}
+
+fn write_error(error: WriteError) -> WebRtcClientError {
+    WebRtcClientError::Protocol(error.to_string())
 }
 
 struct Udp {
@@ -238,7 +305,55 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc;
+    use tokio_util::bytes::Bytes;
+
     use super::*;
+
+    #[tokio::test]
+    async fn late_tcp_checks_only_fail_if_the_closed_route_is_selected() {
+        let mut transport = Transport::bind(&WebRtcClientConfig::default()).unwrap();
+        let check = || ClientTransmit {
+            transport_id: TransportId::Tcp(7),
+            dst: "127.0.0.1:8000".parse().unwrap(),
+            is_media: false,
+            bytes: Bytes::from_static(b"check"),
+        };
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(Bytes::new()).unwrap();
+        transport
+            .outbound
+            .send_tcp(&tx, check().bytes, false)
+            .unwrap();
+        drop(rx);
+        assert!(!transport.outbound.is_empty());
+        transport.send(check(), Some(TransportId::UdpV4)).unwrap();
+        assert!(transport.outbound.is_empty());
+        transport.send(check(), None).unwrap();
+        assert!(matches!(
+            transport.send(check(), Some(TransportId::Tcp(7))),
+            Err(WebRtcClientError::Protocol(reason)) if reason == "tcp_writer_closed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn publication_drain_skips_closed_candidates_and_flushes_remaining_writes() {
+        let mut transport = Transport::bind(&WebRtcClientConfig::default()).unwrap();
+        let (old, closed) = mpsc::channel(1);
+        let (live, mut rx) = mpsc::channel(1);
+        for sender in [&old, &live] {
+            sender.try_send(Bytes::new()).unwrap();
+            transport
+                .outbound
+                .send_tcp(sender, Bytes::from_static(b"tail"), false)
+                .unwrap();
+        }
+        drop(closed);
+        rx.recv().await.unwrap();
+        transport.finish(Some(TransportId::UdpV4)).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"tail"));
+        assert!(transport.outbound.is_empty());
+    }
 
     #[tokio::test]
     async fn rebinding_keeps_both_previous_udp_families_readable() {

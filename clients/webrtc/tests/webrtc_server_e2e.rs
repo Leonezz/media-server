@@ -14,7 +14,10 @@
 //! 5. 3-layer H.264 Simulcast WHIP (`h`/`m`/`l`) + targeted RTCP `PLI` callback + WHEP
 //!    `ClientControl::SelectLayer` (`POST /layer` & `DELETE /layer`) switching.
 //! 6. Live zero-downtime client UDP port rebind + RFC 9725 `PATCH` (`If-Match: <etag>`) ICE Restart.
+//! 7. Ordered WHEP delivery and prompt cancellation while a media sink is blocked.
 
+#[path = "webrtc_server_e2e/backpressure.rs"]
+mod backpressure;
 #[path = "webrtc_server_e2e/codecs.rs"]
 mod codecs;
 #[path = "webrtc_server_e2e/environment.rs"]
@@ -61,4 +64,9 @@ async fn test_whip_simulcast_layer_switch_and_zero_downtime_udp_rebind_ice_resta
 #[tokio::test]
 async fn test_webrtc_default_udp_and_tcp_falls_back_to_tcp_when_udp_blocked() {
     fallback::udp_blocked().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_whep_stop_cancels_a_blocked_sink_without_reordering_frames() {
+    backpressure::stop_during_delivery().await;
 }

@@ -31,6 +31,8 @@ use webrtc_proto::{
 use crate::errors::WebRtcClientResult;
 use publication::Publication;
 
+mod control;
+mod playback;
 mod publication;
 mod session;
 mod signaling;
@@ -207,7 +209,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         sink: &mut S,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
     ) -> WebRtcClientResult<()> {
-        self.run_session(url, sink, control_rx).await
+        self.run_session(url, playback::new(sink), control_rx).await
     }
 
     /// Pull media from a WHEP endpoint with full [`WebRtcControl`] support (including live ICE Restart).
@@ -217,7 +219,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         sink: &mut S,
         control_rx: Option<mpsc::Receiver<WebRtcControl>>,
     ) -> WebRtcClientResult<()> {
-        self.run_session(url, sink, control_rx).await
+        self.run_session(url, playback::new(sink), control_rx).await
     }
 
     /// Push live `MediaFrame`s to a WHIP endpoint, automatically probing initial frames to discover
