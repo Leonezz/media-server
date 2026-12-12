@@ -1,0 +1,908 @@
+use std::ops::Range;
+
+use flv_formats::{
+    header::FLVHeader,
+    tag::{
+        FLVTag,
+        audio_tag_header::{AudioTagHeader, SoundFormat},
+        enhanced::{
+            ex_audio::ex_audio_header::{AudioFourCC, AudioPacketType},
+            ex_video::ex_video_header::{VideoFourCC, VideoPacketType},
+        },
+        flv_tag_body::FLVTagBody,
+        flv_tag_header::{FLVTagHeader, FLVTagType},
+        video_tag_header::{AVCPacketType, CodecID, FrameTypeFLV, VideoTagHeader},
+    },
+};
+use tokio_util::bytes::Bytes;
+use wire_codec::WireDecode;
+
+use crate::{
+    errors::{AnalyzerError, AnalyzerResult},
+    ingest::IngestDraft,
+    model::{
+        CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
+        PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
+        TrackKind,
+    },
+    source::ByteSource,
+};
+
+pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    let bytes = source.as_slice();
+    if bytes.len() < 13 {
+        return Err(AnalyzerError::ParseFailed {
+            context: "FLV header".to_owned(),
+            detail: format!("file too small ({} bytes < 13)", bytes.len()),
+        });
+    }
+
+    let _header = FLVHeader::decode_from_bytes(source.slice_bytes(0..9)?).map_err(|err| {
+        AnalyzerError::ParseFailed {
+            context: "FLV header".to_owned(),
+            detail: err.to_string(),
+        }
+    })?;
+
+    let mut draft = IngestDraft {
+        container_header_range: Some(0..9),
+        ..Default::default()
+    };
+
+    let mut video_track_idx: Option<usize> = None;
+    let mut audio_track_idx: Option<usize> = None;
+    let mut script_track_idx: Option<usize> = None;
+
+    let mut avcc_len_size: u8 = 4;
+    let mut hvcc_len_size: u8 = 4;
+    let mut current_gop_index: u32 = 0;
+
+    // Offset 9..13 is PreviousTagSize0 (4 bytes).
+    let mut offset = 13usize;
+
+    while offset + FLVTagHeader::LEN <= bytes.len() {
+        let tag_start = offset;
+        let header_slice = source.slice_bytes(tag_start..tag_start + FLVTagHeader::LEN)?;
+        let tag_hdr = match FLVTagHeader::decode_from_bytes(header_slice) {
+            Ok(h) => h,
+            Err(err) => {
+                // Record a trailing corrupted frame/tag entry if the remaining bytes fail header decode.
+                let track_id = ensure_track(
+                    &mut draft.tracks,
+                    &mut script_track_idx,
+                    TrackKind::Script,
+                    CodecKind::Unknown("Raw".to_owned()),
+                    "Container Diagnostics",
+                );
+                let frame_id = FrameId(draft.frames.len() as u32);
+                draft.frames.push(MediaFrame {
+                    id: frame_id,
+                    track_id,
+                    index: draft.frames.len(),
+                    kind: FrameKind::Script,
+                    codec: CodecKind::Unknown("Corrupted".to_owned()),
+                    dts_ms: draft.frames.last().map(|f| f.dts_ms).unwrap_or(0),
+                    pts_ms: draft.frames.last().map(|f| f.pts_ms).unwrap_or(0),
+                    cts_ms: 0,
+                    duration_ms: None,
+                    byte_range: tag_start..bytes.len(),
+                    payload_range: tag_start..bytes.len(),
+                    gop_index: current_gop_index,
+                    sub_units: Vec::new(),
+                    packet_ids: Vec::new(),
+                    is_corrupted: true,
+                    is_error_propagated: false,
+                    summary: format!("Corrupted FLV tag header: {err}"),
+                });
+                break;
+            }
+        };
+
+        let tag_len = FLVTagHeader::LEN + tag_hdr.data_size as usize;
+        let tag_end = tag_start.saturating_add(tag_len);
+        let truncated = tag_end > bytes.len();
+        let clamped_end = tag_end.min(bytes.len());
+        let tag_range = tag_start..clamped_end;
+
+        let dts_ms = tag_hdr.timestamp as i64;
+        let frame_id = FrameId(draft.frames.len() as u32);
+        let packet_id = PacketId(draft.packets.len() as u32);
+
+        if truncated {
+            let track_id = match tag_hdr.tag_type {
+                FLVTagType::Video => ensure_track(
+                    &mut draft.tracks,
+                    &mut video_track_idx,
+                    TrackKind::Video,
+                    CodecKind::H264,
+                    "Video Track #0",
+                ),
+                FLVTagType::Audio => ensure_track(
+                    &mut draft.tracks,
+                    &mut audio_track_idx,
+                    TrackKind::Audio,
+                    CodecKind::Aac,
+                    "Audio Track #1",
+                ),
+                FLVTagType::Script => ensure_track(
+                    &mut draft.tracks,
+                    &mut script_track_idx,
+                    TrackKind::Script,
+                    CodecKind::Unknown("AMF0".to_owned()),
+                    "Script / Metadata",
+                ),
+            };
+            draft.packets.push(PacketRecord {
+                id: packet_id,
+                index: draft.packets.len(),
+                arrival_us: dts_ms.saturating_mul(1000),
+                protocol: "FLV-Tag".to_owned(),
+                seq: Some(draft.packets.len() as u32),
+                byte_range: tag_range.clone(),
+                frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
+                inspect_target: InspectTarget::FlvTag,
+                summary: format!(
+                    "Truncated FLV {:?} tag ({} / {} bytes)",
+                    tag_hdr.tag_type,
+                    clamped_end - tag_start,
+                    tag_len
+                ),
+            });
+            draft.frames.push(MediaFrame {
+                id: frame_id,
+                track_id,
+                index: draft.frames.len(),
+                kind: match tag_hdr.tag_type {
+                    FLVTagType::Video => FrameKind::VideoDelta,
+                    FLVTagType::Audio => FrameKind::Audio,
+                    FLVTagType::Script => FrameKind::Script,
+                },
+                codec: CodecKind::Unknown("Truncated".to_owned()),
+                dts_ms,
+                pts_ms: dts_ms,
+                cts_ms: 0,
+                duration_ms: None,
+                byte_range: tag_range.clone(),
+                payload_range: tag_start + FLVTagHeader::LEN..clamped_end,
+                gop_index: current_gop_index,
+                sub_units: Vec::new(),
+                packet_ids: vec![packet_id],
+                is_corrupted: true,
+                is_error_propagated: false,
+                summary: format!(
+                    "Truncated FLV tag (declared {tag_len}B, got {}B)",
+                    clamped_end - tag_start
+                ),
+            });
+            break;
+        }
+
+        let tag_bytes = source.slice_bytes(tag_range.clone())?;
+        let decoded = FLVTag::decode_from_bytes(tag_bytes.clone());
+
+        match decoded {
+            Ok(tag) => {
+                process_decoded_flv_tag(
+                    &tag,
+                    &tag_bytes,
+                    tag_range.clone(),
+                    frame_id,
+                    packet_id,
+                    dts_ms,
+                    &mut draft,
+                    &mut video_track_idx,
+                    &mut audio_track_idx,
+                    &mut script_track_idx,
+                    &mut avcc_len_size,
+                    &mut hvcc_len_size,
+                    &mut current_gop_index,
+                );
+            }
+            Err(err) => {
+                let (track_id, kind) = match tag_hdr.tag_type {
+                    FLVTagType::Video => (
+                        ensure_track(
+                            &mut draft.tracks,
+                            &mut video_track_idx,
+                            TrackKind::Video,
+                            CodecKind::H264,
+                            "Video Track #0",
+                        ),
+                        FrameKind::VideoDelta,
+                    ),
+                    FLVTagType::Audio => (
+                        ensure_track(
+                            &mut draft.tracks,
+                            &mut audio_track_idx,
+                            TrackKind::Audio,
+                            CodecKind::Aac,
+                            "Audio Track #1",
+                        ),
+                        FrameKind::Audio,
+                    ),
+                    FLVTagType::Script => (
+                        ensure_track(
+                            &mut draft.tracks,
+                            &mut script_track_idx,
+                            TrackKind::Script,
+                            CodecKind::Unknown("AMF0".to_owned()),
+                            "Script / Metadata",
+                        ),
+                        FrameKind::Script,
+                    ),
+                };
+                draft.packets.push(PacketRecord {
+                    id: packet_id,
+                    index: draft.packets.len(),
+                    arrival_us: dts_ms.saturating_mul(1000),
+                    protocol: "FLV-Tag".to_owned(),
+                    seq: Some(draft.packets.len() as u32),
+                    byte_range: tag_range.clone(),
+                    frame_id: Some(frame_id),
+                    extra_frame_ids: Vec::new(),
+                    inspect_target: InspectTarget::FlvTag,
+                    summary: format!("Corrupted {:?} tag: {err}", tag_hdr.tag_type),
+                });
+                draft.frames.push(MediaFrame {
+                    id: frame_id,
+                    track_id,
+                    index: draft.frames.len(),
+                    kind,
+                    codec: CodecKind::Unknown("Malformed".to_owned()),
+                    dts_ms,
+                    pts_ms: dts_ms,
+                    cts_ms: 0,
+                    duration_ms: None,
+                    byte_range: tag_range,
+                    payload_range: tag_start + FLVTagHeader::LEN..clamped_end,
+                    gop_index: current_gop_index,
+                    sub_units: Vec::new(),
+                    packet_ids: vec![packet_id],
+                    is_corrupted: true,
+                    is_error_propagated: false,
+                    summary: format!("Tag decode error: {err}"),
+                });
+            }
+        }
+
+        // Advance past FLV tag + 4-byte PreviousTagSize if present.
+        offset = if tag_end + 4 <= bytes.len() {
+            tag_end + 4
+        } else {
+            tag_end
+        };
+    }
+
+    Ok(draft)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_decoded_flv_tag(
+    tag: &FLVTag,
+    tag_bytes: &Bytes,
+    tag_range: Range<usize>,
+    frame_id: FrameId,
+    packet_id: PacketId,
+    dts_ms: i64,
+    draft: &mut IngestDraft,
+    video_track_idx: &mut Option<usize>,
+    audio_track_idx: &mut Option<usize>,
+    script_track_idx: &mut Option<usize>,
+    avcc_len_size: &mut u8,
+    hvcc_len_size: &mut u8,
+    current_gop_index: &mut u32,
+) {
+    let base_ptr = tag_bytes.as_ptr() as usize;
+    let body_start_default = tag_range.start + FLVTagHeader::LEN;
+
+    match &tag.body_with_filter.body {
+        FLVTagBody::Video { header, body } => {
+            let (codec, frame_kind, cts_ms, is_seq_hdr, summary) = classify_video_header(header);
+            let track_id = ensure_track(
+                &mut draft.tracks,
+                video_track_idx,
+                TrackKind::Video,
+                codec.clone(),
+                &format!("Video ({})", codec.short_name()),
+            );
+
+            if frame_kind == FrameKind::VideoKey {
+                *current_gop_index = current_gop_index.saturating_add(1);
+            }
+
+            let payload_range = subslice_file_range(tag_range.start, base_ptr, body, tag_range.end);
+            let mut sub_unit_ids = Vec::new();
+            let mut frame_corrupted = false;
+
+            if !body.is_empty() {
+                if is_seq_hdr {
+                    match codec {
+                        CodecKind::H264 => {
+                            if let Ok(avcc) = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::decode_from_bytes(body.clone()) {
+                                *avcc_len_size = avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
+                                if let Some(sps) = avcc.sequence_parameter_sets.first() {
+                                    let track = &mut draft.tracks[track_id.0 as usize];
+                                    track.width = Some(sps.parameter_set.get_video_width() as u32);
+                                    track.height = Some(sps.parameter_set.get_video_height() as u32);
+                                    track.decoder_config = Some(body.clone());
+                                }
+                            } else {
+                                frame_corrupted = true;
+                            }
+                            let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                            draft.sub_units.push(SubUnit {
+                                id: sub_id,
+                                frame_id,
+                                kind: SubUnitKind::AvcDecoderConfig,
+                                label: "AVCDecoderConfigurationRecord (avcC)".to_owned(),
+                                byte_range: payload_range.clone(),
+                                inspect_target: InspectTarget::H264AvccConfig,
+                            });
+                            sub_unit_ids.push(sub_id);
+
+                            extract_avcc_ps_subunits(
+                                payload_range.start,
+                                body,
+                                frame_id,
+                                &mut draft.sub_units,
+                                &mut sub_unit_ids,
+                            );
+                        }
+                        CodecKind::Hevc => {
+                            if let Ok(hvcc) =
+                                codec_hevc::hvcc::HevcDecoderConfigurationRecord::decode_from_bytes(
+                                    body.clone(),
+                                )
+                            {
+                                *hvcc_len_size = hvcc.length_size.byte_len().clamp(1, 4);
+                                draft.tracks[track_id.0 as usize].decoder_config =
+                                    Some(body.clone());
+                            } else {
+                                frame_corrupted = true;
+                            }
+                            let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                            draft.sub_units.push(SubUnit {
+                                id: sub_id,
+                                frame_id,
+                                kind: SubUnitKind::HevcDecoderConfig,
+                                label: "HEVCDecoderConfigurationRecord (hvcC)".to_owned(),
+                                byte_range: payload_range.clone(),
+                                inspect_target: InspectTarget::HevcHvccConfig,
+                            });
+                            sub_unit_ids.push(sub_id);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match codec {
+                        CodecKind::H264 => {
+                            let len_size = *avcc_len_size;
+                            split_length_prefixed_sub_units(
+                                payload_range.start,
+                                body,
+                                len_size,
+                                false,
+                                frame_id,
+                                &mut draft.sub_units,
+                                &mut sub_unit_ids,
+                                &mut frame_corrupted,
+                            );
+                        }
+                        CodecKind::Hevc => {
+                            let len_size = *hvcc_len_size;
+                            split_length_prefixed_sub_units(
+                                payload_range.start,
+                                body,
+                                len_size,
+                                true,
+                                frame_id,
+                                &mut draft.sub_units,
+                                &mut sub_unit_ids,
+                                &mut frame_corrupted,
+                            );
+                        }
+                        CodecKind::Av1 => {
+                            let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                            draft.sub_units.push(SubUnit {
+                                id: sub_id,
+                                frame_id,
+                                kind: SubUnitKind::Av1Obu { obu_type: 0 },
+                                label: "AV1 OBU Payload".to_owned(),
+                                byte_range: payload_range.clone(),
+                                inspect_target: InspectTarget::Av1Obu,
+                            });
+                            sub_unit_ids.push(sub_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let pts_ms = dts_ms + cts_ms;
+            draft.packets.push(PacketRecord {
+                id: packet_id,
+                index: draft.packets.len(),
+                arrival_us: dts_ms.saturating_mul(1000),
+                protocol: "FLV-Video".to_owned(),
+                seq: Some(draft.packets.len() as u32),
+                byte_range: tag_range.clone(),
+                frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
+                inspect_target: InspectTarget::FlvTag,
+                summary: summary.clone(),
+            });
+            draft.frames.push(MediaFrame {
+                id: frame_id,
+                track_id,
+                index: draft.frames.len(),
+                kind: frame_kind,
+                codec,
+                dts_ms,
+                pts_ms,
+                cts_ms,
+                duration_ms: None,
+                byte_range: tag_range,
+                payload_range,
+                gop_index: *current_gop_index,
+                sub_units: sub_unit_ids,
+                packet_ids: vec![packet_id],
+                is_corrupted: frame_corrupted,
+                is_error_propagated: false,
+                summary,
+            });
+        }
+        FLVTagBody::Audio { header, body } => {
+            let (codec, is_seq_hdr, sample_rate, channels, summary) = classify_audio_header(header);
+            let track_id = ensure_track(
+                &mut draft.tracks,
+                audio_track_idx,
+                TrackKind::Audio,
+                codec.clone(),
+                &format!("Audio ({})", codec.short_name()),
+            );
+            {
+                let track = &mut draft.tracks[track_id.0 as usize];
+                if track.sample_rate.is_none() {
+                    track.sample_rate = sample_rate;
+                }
+                if track.channels.is_none() {
+                    track.channels = channels;
+                }
+            }
+
+            let payload_range =
+                subslice_file_range(tag_range.start, base_ptr, body, body_start_default);
+            let mut sub_unit_ids = Vec::new();
+            let mut frame_corrupted = false;
+
+            if is_seq_hdr && codec == CodecKind::Aac && !body.is_empty() {
+                if let Ok(asc) = codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(body) {
+                    let track = &mut draft.tracks[track_id.0 as usize];
+                    track.sample_rate = asc
+                        .sampling_frequency
+                        .or_else(|| asc.sampling_frequency_index.get_sampling_frequency());
+                    track.channels = Some(asc.channel_configuration as u16);
+                    track.decoder_config = Some(body.clone());
+                } else {
+                    frame_corrupted = true;
+                }
+                let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                draft.sub_units.push(SubUnit {
+                    id: sub_id,
+                    frame_id,
+                    kind: SubUnitKind::AudioSpecificConfig,
+                    label: "AAC AudioSpecificConfig".to_owned(),
+                    byte_range: payload_range.clone(),
+                    inspect_target: InspectTarget::AacAudioSpecificConfig,
+                });
+                sub_unit_ids.push(sub_id);
+            }
+
+            let kind = if is_seq_hdr {
+                FrameKind::Config
+            } else {
+                FrameKind::Audio
+            };
+            draft.packets.push(PacketRecord {
+                id: packet_id,
+                index: draft.packets.len(),
+                arrival_us: dts_ms.saturating_mul(1000),
+                protocol: "FLV-Audio".to_owned(),
+                seq: Some(draft.packets.len() as u32),
+                byte_range: tag_range.clone(),
+                frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
+                inspect_target: InspectTarget::FlvTag,
+                summary: summary.clone(),
+            });
+            draft.frames.push(MediaFrame {
+                id: frame_id,
+                track_id,
+                index: draft.frames.len(),
+                kind,
+                codec,
+                dts_ms,
+                pts_ms: dts_ms,
+                cts_ms: 0,
+                duration_ms: None,
+                byte_range: tag_range,
+                payload_range,
+                gop_index: *current_gop_index,
+                sub_units: sub_unit_ids,
+                packet_ids: vec![packet_id],
+                is_corrupted: frame_corrupted,
+                is_error_propagated: false,
+                summary,
+            });
+        }
+        FLVTagBody::Script { value } => {
+            let track_id = ensure_track(
+                &mut draft.tracks,
+                script_track_idx,
+                TrackKind::Script,
+                CodecKind::Unknown("AMF0".to_owned()),
+                "Script / Metadata",
+            );
+            let event_name = value
+                .first()
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_else(|| "ScriptData".to_owned());
+            let summary = format!("Script {event_name}");
+
+            let sig_id = SignalingId(draft.signaling.len() as u32);
+            draft.signaling.push(SignalingEvent {
+                id: sig_id,
+                index: draft.signaling.len(),
+                timestamp_us: dts_ms.saturating_mul(1000),
+                direction: "STREAM".to_owned(),
+                protocol: "FLV-AMF0".to_owned(),
+                summary: summary.clone(),
+                byte_range: tag_range.clone(),
+                frame_id: Some(frame_id),
+                inspect_target: InspectTarget::FlvTag,
+                raw_text: Some(format!("{value:#?}")),
+            });
+            draft.packets.push(PacketRecord {
+                id: packet_id,
+                index: draft.packets.len(),
+                arrival_us: dts_ms.saturating_mul(1000),
+                protocol: "FLV-Script".to_owned(),
+                seq: Some(draft.packets.len() as u32),
+                byte_range: tag_range.clone(),
+                frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
+                inspect_target: InspectTarget::FlvTag,
+                summary: summary.clone(),
+            });
+            draft.frames.push(MediaFrame {
+                id: frame_id,
+                track_id,
+                index: draft.frames.len(),
+                kind: FrameKind::Script,
+                codec: CodecKind::Unknown("AMF0".to_owned()),
+                dts_ms,
+                pts_ms: dts_ms,
+                cts_ms: 0,
+                duration_ms: None,
+                payload_range: body_start_default.min(tag_range.end)..tag_range.end,
+                byte_range: tag_range,
+                gop_index: *current_gop_index,
+                sub_units: Vec::new(),
+                packet_ids: vec![packet_id],
+                is_corrupted: false,
+                is_error_propagated: false,
+                summary,
+            });
+        }
+    }
+}
+
+fn ensure_track(
+    tracks: &mut Vec<MediaTrack>,
+    slot: &mut Option<usize>,
+    kind: TrackKind,
+    codec: CodecKind,
+    label: &str,
+) -> TrackId {
+    if let Some(idx) = *slot {
+        return tracks[idx].id;
+    }
+    let idx = tracks.len();
+    let id = TrackId(idx as u32);
+    tracks.push(MediaTrack {
+        id,
+        kind,
+        codec,
+        label: label.to_owned(),
+        timescale: 1000,
+        decoder_config: None,
+        width: None,
+        height: None,
+        sample_rate: None,
+        channels: None,
+    });
+    *slot = Some(idx);
+    id
+}
+
+fn subslice_file_range(
+    tag_file_start: usize,
+    tag_base_ptr: usize,
+    sub: &Bytes,
+    fallback_start: usize,
+) -> Range<usize> {
+    if sub.is_empty() {
+        return fallback_start..fallback_start;
+    }
+    let sub_ptr = sub.as_ptr() as usize;
+    if sub_ptr >= tag_base_ptr {
+        let start = tag_file_start + (sub_ptr - tag_base_ptr);
+        start..(start + sub.len())
+    } else {
+        fallback_start..fallback_start
+    }
+}
+
+fn classify_video_header(header: &VideoTagHeader) -> (CodecKind, FrameKind, i64, bool, String) {
+    match header {
+        VideoTagHeader::Legacy(leg) => {
+            let codec = match leg.codec_id {
+                CodecID::AVC => CodecKind::H264,
+                CodecID::HEVC => CodecKind::Hevc,
+                CodecID::AV1 => CodecKind::Av1,
+                CodecID::On2VP6 | CodecID::On2VP6WithAlpha => CodecKind::Vp8,
+                other => CodecKind::Unknown(format!("{other:?}")),
+            };
+            let cts_ms = leg.composition_time.unwrap_or(0) as i64;
+            let is_seq_hdr = matches!(leg.avc_packet_type, Some(AVCPacketType::SequenceHeader));
+            let kind = if is_seq_hdr {
+                FrameKind::Config
+            } else if leg.frame_type == FrameTypeFLV::KeyFrame {
+                FrameKind::VideoKey
+            } else {
+                FrameKind::VideoDelta
+            };
+            let summary = match leg.avc_packet_type {
+                Some(AVCPacketType::SequenceHeader) => {
+                    format!("{} Sequence Header", codec.short_name())
+                }
+                Some(AVCPacketType::EndOfSequence) => {
+                    format!("{} End of Sequence", codec.short_name())
+                }
+                _ if kind == FrameKind::VideoKey => {
+                    format!("{} Keyframe (IDR)", codec.short_name())
+                }
+                _ => format!("{} Coded Frame", codec.short_name()),
+            };
+            (codec, kind, cts_ms, is_seq_hdr, summary)
+        }
+        VideoTagHeader::Enhanced(ex) => {
+            let track_info = ex.tracks.values().next();
+            let codec = match track_info.map(|t| t.codec) {
+                Some(VideoFourCC::AVC) => CodecKind::H264,
+                Some(VideoFourCC::HEVC) => CodecKind::Hevc,
+                Some(VideoFourCC::AV1) => CodecKind::Av1,
+                Some(VideoFourCC::VP8) => CodecKind::Vp8,
+                Some(VideoFourCC::VP9) => CodecKind::Vp9,
+                None => CodecKind::Unknown("Enhanced".to_owned()),
+            };
+            let cts_ms = track_info.and_then(|t| t.composition_time).unwrap_or(0) as i64;
+            let is_seq_hdr = matches!(ex.packet_type, VideoPacketType::SequenceStart);
+            let kind = if is_seq_hdr {
+                FrameKind::Config
+            } else if ex.frame_type == FrameTypeFLV::KeyFrame {
+                FrameKind::VideoKey
+            } else {
+                FrameKind::VideoDelta
+            };
+            let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
+            (codec, kind, cts_ms, is_seq_hdr, summary)
+        }
+    }
+}
+
+fn classify_audio_header(
+    header: &AudioTagHeader,
+) -> (CodecKind, bool, Option<u32>, Option<u16>, String) {
+    match header {
+        AudioTagHeader::Legacy(leg) => {
+            let codec = match leg.sound_format {
+                SoundFormat::AAC => CodecKind::Aac,
+                other => CodecKind::Unknown(format!("{other:?}")),
+            };
+            let is_seq_hdr = leg.is_aac_sequence_header();
+            let sample_rate = match leg.sound_rate {
+                flv_formats::tag::audio_tag_header::SoundRate::KHZ5D5 => Some(5500),
+                flv_formats::tag::audio_tag_header::SoundRate::KHZ11 => Some(11025),
+                flv_formats::tag::audio_tag_header::SoundRate::KHZ22 => Some(22050),
+                flv_formats::tag::audio_tag_header::SoundRate::KHZ44 => Some(44100),
+            };
+            let channels = match leg.sound_type {
+                flv_formats::tag::audio_tag_header::SoundType::Mono => Some(1),
+                flv_formats::tag::audio_tag_header::SoundType::Stereo => Some(2),
+            };
+            let summary = if is_seq_hdr {
+                "AAC Sequence Header (ASC)".to_owned()
+            } else {
+                format!("{} Audio Frame", codec.short_name())
+            };
+            (codec, is_seq_hdr, sample_rate, channels, summary)
+        }
+        AudioTagHeader::Enhanced(ex) => {
+            let fourcc = ex.tracks.values().next().map(|t| t.codec);
+            let codec = match fourcc {
+                Some(AudioFourCC::AAC) => CodecKind::Aac,
+                Some(AudioFourCC::OPUS) => CodecKind::Opus,
+                Some(other) => CodecKind::Unknown(format!("{other:?}")),
+                None => CodecKind::Unknown("EnhancedAudio".to_owned()),
+            };
+            let is_seq_hdr = matches!(ex.packet_type, AudioPacketType::SequenceStart);
+            let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
+            (codec, is_seq_hdr, None, None, summary)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_length_prefixed_sub_units(
+    payload_file_start: usize,
+    payload: &Bytes,
+    len_size: u8,
+    is_hevc: bool,
+    frame_id: FrameId,
+    sub_units: &mut Vec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+    frame_corrupted: &mut bool,
+) {
+    let width = len_size as usize;
+    let slice = &payload[..];
+    let mut pos = 0usize;
+
+    while pos < slice.len() {
+        if pos + width > slice.len() {
+            *frame_corrupted = true;
+            break;
+        }
+        let mut nalu_len = 0usize;
+        for &b in &slice[pos..pos + width] {
+            nalu_len = (nalu_len << 8) | b as usize;
+        }
+        pos += width;
+        if nalu_len == 0 {
+            continue;
+        }
+        if pos + nalu_len > slice.len() {
+            *frame_corrupted = true;
+            let clamped = pos..slice.len();
+            if !clamped.is_empty() {
+                push_nalu_subunit(
+                    payload_file_start + clamped.start,
+                    &slice[clamped],
+                    is_hevc,
+                    frame_id,
+                    sub_units,
+                    out_ids,
+                );
+            }
+            break;
+        }
+        let nalu_bytes = &slice[pos..pos + nalu_len];
+        push_nalu_subunit(
+            payload_file_start + pos,
+            nalu_bytes,
+            is_hevc,
+            frame_id,
+            sub_units,
+            out_ids,
+        );
+        pos += nalu_len;
+    }
+}
+
+pub(crate) fn extract_avcc_ps_subunits(
+    payload_file_start: usize,
+    avcc: &[u8],
+    frame_id: FrameId,
+    sub_units: &mut Vec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+) {
+    if avcc.len() < 7 {
+        return;
+    }
+    let num_sps = (avcc[5] & 0x1f) as usize;
+    let mut pos = 6usize;
+    for idx in 0..num_sps {
+        if pos + 2 > avcc.len() {
+            return;
+        }
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        if len == 0 || pos + len > avcc.len() {
+            return;
+        }
+        let sub_id = SubUnitId(sub_units.len() as u32);
+        sub_units.push(SubUnit {
+            id: sub_id,
+            frame_id,
+            kind: SubUnitKind::H264Nalu { nal_type: 7 },
+            label: format!("H.264 SPS #{idx} ({len}B)"),
+            byte_range: (payload_file_start + pos)..(payload_file_start + pos + len),
+            inspect_target: InspectTarget::H264Sps,
+        });
+        out_ids.push(sub_id);
+        pos += len;
+    }
+    if pos >= avcc.len() {
+        return;
+    }
+    let num_pps = avcc[pos] as usize;
+    pos += 1;
+    for idx in 0..num_pps {
+        if pos + 2 > avcc.len() {
+            return;
+        }
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        if len == 0 || pos + len > avcc.len() {
+            return;
+        }
+        let sub_id = SubUnitId(sub_units.len() as u32);
+        sub_units.push(SubUnit {
+            id: sub_id,
+            frame_id,
+            kind: SubUnitKind::H264Nalu { nal_type: 8 },
+            label: format!("H.264 PPS #{idx} ({len}B)"),
+            byte_range: (payload_file_start + pos)..(payload_file_start + pos + len),
+            inspect_target: InspectTarget::H264Pps,
+        });
+        out_ids.push(sub_id);
+        pos += len;
+    }
+}
+
+pub(crate) fn push_nalu_subunit(
+    file_start: usize,
+    nalu_bytes: &[u8],
+    is_hevc: bool,
+    frame_id: FrameId,
+    sub_units: &mut Vec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+) {
+    let range = file_start..(file_start + nalu_bytes.len());
+    let sub_id = SubUnitId(sub_units.len() as u32);
+    let first = nalu_bytes.first().copied().unwrap_or(0);
+
+    if is_hevc {
+        let nal_type = (first & 0x7e) >> 1;
+        let label = format!("HEVC NALU type {nal_type} ({}B)", nalu_bytes.len());
+        sub_units.push(SubUnit {
+            id: sub_id,
+            frame_id,
+            kind: SubUnitKind::HevcNalu { nal_type },
+            label,
+            byte_range: range,
+            inspect_target: InspectTarget::HevcNalu,
+        });
+    } else {
+        let nal_type = first & 0x1f;
+        let (target, kind_name) = match nal_type {
+            7 => (InspectTarget::H264Sps, "SPS"),
+            8 => (InspectTarget::H264Pps, "PPS"),
+            5 => (InspectTarget::H264Nalu, "IDR Slice"),
+            1 => (InspectTarget::H264Nalu, "Non-IDR Slice"),
+            6 => (InspectTarget::H264Nalu, "SEI"),
+            9 => (InspectTarget::H264Nalu, "AUD"),
+            _ => (InspectTarget::H264Nalu, "NALU"),
+        };
+        sub_units.push(SubUnit {
+            id: sub_id,
+            frame_id,
+            kind: SubUnitKind::H264Nalu { nal_type },
+            label: format!("H.264 {kind_name} (type {nal_type}, {}B)", nalu_bytes.len()),
+            byte_range: range,
+            inspect_target: target,
+        });
+    }
+    out_ids.push(sub_id);
+}

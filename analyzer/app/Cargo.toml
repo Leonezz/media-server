@@ -1,0 +1,10 @@
+[package]
+name = "analyzer-app"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+analyzer-core.workspace = true
+wire-codec.workspace = true
+serde.workspace = true
+tracing.workspace = true

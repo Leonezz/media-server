@@ -3,7 +3,14 @@ use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireInspect, WireInspectWith,
 };
 
-use crate::{errors::H264CodecError, nalu::NalUnit, nalu_header::NaluHeader};
+use crate::{
+    errors::H264CodecError,
+    nalu::NalUnit,
+    nalu_header::NaluHeader,
+    nalu_type::NALUType,
+    pps::Pps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
 
 impl WireInspect for NalUnit {
     type Error = H264CodecError;
@@ -13,7 +20,21 @@ impl WireInspect for NalUnit {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let header = cursor.scope(f.header, NaluHeader::decode_wire)?;
+        let body_start = cursor.current_byte_offset();
         let body = cursor.remaining_bytes(f.body);
+        if C::TRACING && !body.is_empty() {
+            match header.nal_unit_type {
+                NALUType::SPS => {
+                    let rep = Sps::inspect_bytes(body.clone());
+                    cursor.mount_subtree_here(body_start as u32, rep.tree);
+                }
+                NALUType::PPS => {
+                    let rep = Pps::inspect_bytes_with(body.clone(), ChromaFormatIdc::Chroma420);
+                    cursor.mount_subtree_here(body_start as u32, rep.tree);
+                }
+                _ => {}
+            }
+        }
         Ok(Self { header, body })
     }
 }

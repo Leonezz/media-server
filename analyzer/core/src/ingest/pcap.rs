@@ -1,0 +1,878 @@
+use std::{collections::HashMap, ops::Range};
+
+use rtp_formats::header::RtpHeader;
+use wire_codec::WireDecode;
+
+use crate::{
+    errors::{AnalyzerError, AnalyzerResult},
+    ingest::{IngestDraft, signaling::find_body_start_in_slice},
+    model::{
+        CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
+        PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
+        TrackKind,
+    },
+    source::ByteSource,
+};
+
+#[derive(Debug, Clone)]
+struct CapturedFrame {
+    timestamp_us: i64,
+    link_type: u32,
+    link_range: Range<usize>,
+}
+
+#[derive(Debug, Default)]
+struct RtpStreamState {
+    track_id: TrackId,
+    first_timestamp: Option<u32>,
+    clock_hz: u32,
+    gop_index: u32,
+    last_au: Option<(u32, FrameId)>,
+}
+
+/// Ingest Classic PCAP (`µs` / `ns`, LE/BE) captures, extracting L7 media frames, packets, and signaling.
+pub fn ingest_pcap(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    let bytes = source.as_slice();
+    if bytes.len() < 24 {
+        return Err(AnalyzerError::ParseFailed {
+            context: "PCAP global header".to_owned(),
+            detail: format!("file too small ({}B < 24B)", bytes.len()),
+        });
+    }
+
+    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    let (little_endian, is_ns) = match magic {
+        [0xd4, 0xc3, 0xb2, 0xa1] => (true, false),
+        [0xa1, 0xb2, 0xc3, 0xd4] => (false, false),
+        [0x4d, 0x3c, 0xb2, 0xa1] => (true, true),
+        [0xa1, 0xb2, 0x3c, 0x4d] => (false, true),
+        _ => {
+            return Err(AnalyzerError::ParseFailed {
+                context: "PCAP magic".to_owned(),
+                detail: format!("unrecognized PCAP magic {:02x?}", magic),
+            });
+        }
+    };
+
+    let link_type = read_u32(&bytes[20..24], little_endian);
+    let mut captured = Vec::new();
+    let mut offset = 24usize;
+
+    while offset + 16 <= bytes.len() {
+        let ts_sec = read_u32(&bytes[offset..offset + 4], little_endian) as i64;
+        let ts_frac = read_u32(&bytes[offset + 4..offset + 8], little_endian) as i64;
+        let incl_len = read_u32(&bytes[offset + 8..offset + 12], little_endian) as usize;
+        let data_start = offset + 16;
+        let data_end = data_start.saturating_add(incl_len).min(bytes.len());
+
+        let timestamp_us = if is_ns {
+            ts_sec * 1_000_000 + (ts_frac / 1000)
+        } else {
+            ts_sec * 1_000_000 + ts_frac
+        };
+
+        if data_start < data_end {
+            captured.push(CapturedFrame {
+                timestamp_us,
+                link_type,
+                link_range: data_start..data_end,
+            });
+        }
+        if data_start + incl_len > bytes.len() {
+            break;
+        }
+        offset = data_start + incl_len;
+    }
+
+    process_captured_packets(source, Some(0..24), &captured)
+}
+
+/// Ingest PCAPNG (`0x0A0D0D0A` Section Header, IDB, Enhanced Packet Block) captures.
+pub fn ingest_pcapng(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    let bytes = source.as_slice();
+    if bytes.len() < 12 || bytes[..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
+        return Err(AnalyzerError::ParseFailed {
+            context: "PCAPNG".to_owned(),
+            detail: "missing Section Header Block magic".to_owned(),
+        });
+    }
+
+    let mut little_endian = true;
+    let mut interfaces: Vec<(u32, u64)> = Vec::new(); // (link_type, ts_unit_denom)
+    let mut captured = Vec::new();
+    let mut offset = 0usize;
+
+    while offset + 12 <= bytes.len() {
+        let block_type_le = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        if block_type_le == 0x0a0d_0d0a && offset + 12 <= bytes.len() {
+            // Byte-order magic at +8..+12 in SHB
+            if bytes[offset + 8..offset + 12] == [0x4d, 0x3c, 0x2b, 0x1a] {
+                little_endian = true;
+            } else if bytes[offset + 8..offset + 12] == [0x1a, 0x2b, 0x3c, 0x4d] {
+                little_endian = false;
+            }
+        }
+
+        let block_type = read_u32(&bytes[offset..offset + 4], little_endian);
+        let block_len = read_u32(&bytes[offset + 4..offset + 8], little_endian) as usize;
+        if block_len < 12 || offset + block_len > bytes.len() {
+            break;
+        }
+
+        match block_type {
+            // Section Header Block resets interface list per section
+            0x0a0d_0d0a => {
+                interfaces.clear();
+            }
+            // Interface Description Block
+            0x0000_0001 if block_len >= 20 => {
+                let link_type = read_u16(&bytes[offset + 8..offset + 10], little_endian) as u32;
+                let ts_denom =
+                    parse_idb_ts_denom(&bytes[offset + 16..offset + block_len - 4], little_endian);
+                interfaces.push((link_type, ts_denom));
+            }
+            // Enhanced Packet Block
+            0x0000_0006 if block_len >= 32 => {
+                let iface_id = read_u32(&bytes[offset + 8..offset + 12], little_endian) as usize;
+                let ts_high = read_u32(&bytes[offset + 12..offset + 16], little_endian) as u64;
+                let ts_low = read_u32(&bytes[offset + 16..offset + 20], little_endian) as u64;
+                let cap_len = read_u32(&bytes[offset + 20..offset + 24], little_endian) as usize;
+                let pkt_start = offset + 28;
+                let pkt_end = pkt_start
+                    .saturating_add(cap_len)
+                    .min(offset + block_len - 4);
+                let (link_type, ts_denom) =
+                    interfaces.get(iface_id).copied().unwrap_or((1, 1_000_000));
+                let raw_ticks = ((ts_high as u128) << 32) | (ts_low as u128);
+                let timestamp_us = ((raw_ticks * 1_000_000) / (ts_denom as u128).max(1)) as i64;
+                if pkt_start < pkt_end {
+                    captured.push(CapturedFrame {
+                        timestamp_us,
+                        link_type,
+                        link_range: pkt_start..pkt_end,
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        offset += block_len;
+    }
+
+    process_captured_packets(source, None, &captured)
+}
+
+fn parse_idb_ts_denom(opts: &[u8], little_endian: bool) -> u64 {
+    let mut pos = 0usize;
+    while pos + 4 <= opts.len() {
+        let code = read_u16(&opts[pos..pos + 2], little_endian);
+        let len = read_u16(&opts[pos + 2..pos + 4], little_endian) as usize;
+        pos += 4;
+        if code == 0 {
+            break;
+        }
+        if code == 9 && len >= 1 && pos < opts.len() {
+            let v = opts[pos];
+            if (v & 0x80) == 0 {
+                return 10u64.saturating_pow((v & 0x7f) as u32).max(1);
+            }
+            return 2u64.saturating_pow((v & 0x7f) as u32).max(1);
+        }
+        let padded = (len + 3) & !3;
+        pos = pos.saturating_add(padded);
+    }
+    1_000_000
+}
+
+fn process_captured_packets(
+    source: &ByteSource,
+    header_range: Option<Range<usize>>,
+    captured: &[CapturedFrame],
+) -> AnalyzerResult<IngestDraft> {
+    let bytes = source.as_slice();
+    let mut draft = IngestDraft {
+        container_header_range: header_range,
+        ..Default::default()
+    };
+
+    let mut sig_track_idx: Option<usize> = None;
+    let mut rtp_streams: HashMap<u32, RtpStreamState> = HashMap::new();
+    let base_ts_us = captured.first().map(|c| c.timestamp_us).unwrap_or(0);
+
+    for cap in captured {
+        let rel_us = cap.timestamp_us.saturating_sub(base_ts_us);
+        let rel_ms = rel_us / 1000;
+        let Some(l7_range) = unwrap_l7_payload_range(bytes, cap.link_type, cap.link_range.clone())
+        else {
+            continue;
+        };
+        if l7_range.is_empty() {
+            continue;
+        }
+
+        let payload = &bytes[l7_range.clone()];
+
+        // 1. STUN Message
+        if is_stun_packet(payload) {
+            let track_id = ensure_sig_track(&mut draft.tracks, &mut sig_track_idx);
+            let frame_id = FrameId(draft.frames.len() as u32);
+            let pkt_id = PacketId(draft.packets.len() as u32);
+            let sig_id = SignalingId(draft.signaling.len() as u32);
+            let sub_id = SubUnitId(draft.sub_units.len() as u32);
+            let msg_type = u16::from_be_bytes([payload[0], payload[1]]);
+            let summary = format!("STUN msg 0x{msg_type:04x} ({}B)", payload.len());
+
+            draft.sub_units.push(SubUnit {
+                id: sub_id,
+                frame_id,
+                kind: SubUnitKind::StunMessage,
+                label: summary.clone(),
+                byte_range: l7_range.clone(),
+                inspect_target: InspectTarget::StunMessage,
+            });
+            draft.packets.push(PacketRecord {
+                id: pkt_id,
+                index: draft.packets.len(),
+                arrival_us: rel_us,
+                protocol: "STUN".to_owned(),
+                seq: None,
+                byte_range: l7_range.clone(),
+                frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
+                inspect_target: InspectTarget::StunMessage,
+                summary: summary.clone(),
+            });
+            draft.signaling.push(SignalingEvent {
+                id: sig_id,
+                index: draft.signaling.len(),
+                timestamp_us: rel_us,
+                direction: "UDP".to_owned(),
+                protocol: "STUN".to_owned(),
+                summary: summary.clone(),
+                byte_range: l7_range.clone(),
+                frame_id: Some(frame_id),
+                inspect_target: InspectTarget::StunMessage,
+                raw_text: None,
+            });
+            draft.frames.push(MediaFrame {
+                id: frame_id,
+                track_id,
+                index: draft.frames.len(),
+                kind: FrameKind::Signaling,
+                codec: CodecKind::Unknown("STUN".to_owned()),
+                dts_ms: rel_ms,
+                pts_ms: rel_ms,
+                cts_ms: 0,
+                duration_ms: None,
+                byte_range: l7_range.clone(),
+                payload_range: l7_range,
+                gop_index: 0,
+                sub_units: vec![sub_id],
+                packet_ids: vec![pkt_id],
+                is_corrupted: false,
+                is_error_propagated: false,
+                summary,
+            });
+            continue;
+        }
+
+        // 2. TURN ChannelData (0x4000..=0x4FFF): record outer ChannelData, plus unwrap inner RTP/RTCP if applicable
+        if is_turn_channel_data(payload) {
+            let ch_len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+            let outer_end = (l7_range.start + 4 + ch_len).min(l7_range.end);
+            let outer_range = l7_range.start..outer_end;
+            let inner_range = (l7_range.start + 4)..outer_end;
+
+            let pkt_id = PacketId(draft.packets.len() as u32);
+            let ch_num = u16::from_be_bytes([payload[0], payload[1]]);
+            draft.packets.push(PacketRecord {
+                id: pkt_id,
+                index: draft.packets.len(),
+                arrival_us: rel_us,
+                protocol: "TURN".to_owned(),
+                seq: None,
+                byte_range: outer_range,
+                frame_id: None,
+                extra_frame_ids: Vec::new(),
+                inspect_target: InspectTarget::TurnChannelData,
+                summary: format!("TURN ChannelData 0x{ch_num:04x} ({ch_len}B)"),
+            });
+
+            if !inner_range.is_empty() {
+                classify_media_or_rtsp_payload(
+                    source,
+                    bytes,
+                    inner_range,
+                    rel_us,
+                    rel_ms,
+                    &mut draft,
+                    &mut sig_track_idx,
+                    &mut rtp_streams,
+                );
+            }
+            continue;
+        }
+
+        classify_media_or_rtsp_payload(
+            source,
+            bytes,
+            l7_range,
+            rel_us,
+            rel_ms,
+            &mut draft,
+            &mut sig_track_idx,
+            &mut rtp_streams,
+        );
+    }
+
+    Ok(draft)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_media_or_rtsp_payload(
+    source: &ByteSource,
+    bytes: &[u8],
+    l7_range: Range<usize>,
+    rel_us: i64,
+    rel_ms: i64,
+    draft: &mut IngestDraft,
+    sig_track_idx: &mut Option<usize>,
+    rtp_streams: &mut HashMap<u32, RtpStreamState>,
+) {
+    let payload = &bytes[l7_range.clone()];
+
+    // RTCP Compound Packet (version=2, PT in 200..=209)
+    if payload.len() >= 8 && (payload[0] >> 6) == 2 && (200..=209).contains(&payload[1]) {
+        let track_id = ensure_sig_track(&mut draft.tracks, sig_track_idx);
+        let frame_id = FrameId(draft.frames.len() as u32);
+        let pkt_id = PacketId(draft.packets.len() as u32);
+        let sig_id = SignalingId(draft.signaling.len() as u32);
+        let sub_id = SubUnitId(draft.sub_units.len() as u32);
+        let pt = payload[1];
+        let summary = format!("RTCP PT={pt} ({}B)", payload.len());
+
+        draft.sub_units.push(SubUnit {
+            id: sub_id,
+            frame_id,
+            kind: SubUnitKind::RtcpCompound,
+            label: summary.clone(),
+            byte_range: l7_range.clone(),
+            inspect_target: InspectTarget::RtcpCompound,
+        });
+        draft.packets.push(PacketRecord {
+            id: pkt_id,
+            index: draft.packets.len(),
+            arrival_us: rel_us,
+            protocol: "RTCP".to_owned(),
+            seq: None,
+            byte_range: l7_range.clone(),
+            frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
+            inspect_target: InspectTarget::RtcpCompound,
+            summary: summary.clone(),
+        });
+        draft.signaling.push(SignalingEvent {
+            id: sig_id,
+            index: draft.signaling.len(),
+            timestamp_us: rel_us,
+            direction: "RTCP".to_owned(),
+            protocol: "RTCP".to_owned(),
+            summary: summary.clone(),
+            byte_range: l7_range.clone(),
+            frame_id: Some(frame_id),
+            inspect_target: InspectTarget::RtcpCompound,
+            raw_text: None,
+        });
+        draft.frames.push(MediaFrame {
+            id: frame_id,
+            track_id,
+            index: draft.frames.len(),
+            kind: FrameKind::Signaling,
+            codec: CodecKind::Unknown("RTCP".to_owned()),
+            dts_ms: rel_ms,
+            pts_ms: rel_ms,
+            cts_ms: 0,
+            duration_ms: None,
+            byte_range: l7_range.clone(),
+            payload_range: l7_range,
+            gop_index: 0,
+            sub_units: vec![sub_id],
+            packet_ids: vec![pkt_id],
+            is_corrupted: false,
+            is_error_propagated: false,
+            summary,
+        });
+        return;
+    }
+
+    // RTP Media Packet (version=2, len >= 12)
+    if payload.len() >= 12
+        && (payload[0] >> 6) == 2
+        && let Ok(pkt_slice) = source.slice_bytes(l7_range.clone())
+        && let Ok(rtp_hdr) = RtpHeader::decode_from_bytes(pkt_slice)
+    {
+        let hdr_len = rtp_hdr.encoded_len();
+        if hdr_len <= payload.len() {
+            let rtp_body = &payload[hdr_len..];
+            let ssrc = rtp_hdr.ssrc;
+            let pt = rtp_hdr.payload_type;
+            let seq = rtp_hdr.sequence_number;
+            let ts = rtp_hdr.timestamp;
+
+            let (is_audio, codec, is_h264_key, pkt_inspect_target) =
+                classify_rtp_media(pt, rtp_body);
+
+            let tracks_len = draft.tracks.len() as u32;
+            let state = rtp_streams.entry(ssrc).or_insert_with(|| {
+                let tid = TrackId(tracks_len);
+                let (kind, clock_hz, label) = if is_audio {
+                    (
+                        TrackKind::Audio,
+                        48_000,
+                        format!("RTP Audio SSRC 0x{ssrc:08x}"),
+                    )
+                } else {
+                    (
+                        TrackKind::Video,
+                        90_000,
+                        format!("RTP Video SSRC 0x{ssrc:08x}"),
+                    )
+                };
+                draft.tracks.push(MediaTrack {
+                    id: tid,
+                    kind,
+                    codec: codec.clone(),
+                    label,
+                    timescale: clock_hz,
+                    decoder_config: None,
+                    width: None,
+                    height: None,
+                    sample_rate: if is_audio { Some(48_000) } else { None },
+                    channels: None,
+                });
+                RtpStreamState {
+                    track_id: tid,
+                    first_timestamp: Some(ts),
+                    clock_hz,
+                    gop_index: 0,
+                    last_au: None,
+                }
+            });
+
+            let base_ts = *state.first_timestamp.get_or_insert(ts);
+            let rtp_pts_ms =
+                ((ts.wrapping_sub(base_ts) as u64 * 1000) / state.clock_hz as u64) as i64;
+
+            let pkt_id = PacketId(draft.packets.len() as u32);
+            let pkt_summary = format!(
+                "RTP PT={pt} seq={seq} ts={ts}{}",
+                if rtp_hdr.marker { " [M]" } else { "" }
+            );
+
+            // Reassemble packets sharing `(ssrc, rtp_timestamp)` into one `MediaFrame`
+            let frame_id = match state.last_au {
+                Some((prev_ts, existing_fid)) if prev_ts == ts => {
+                    let frame = &mut draft.frames[existing_fid.0 as usize];
+                    frame.byte_range.end = l7_range.end;
+                    frame.payload_range.end = l7_range.end;
+                    frame.packet_ids.push(pkt_id);
+                    if is_h264_key && frame.kind == FrameKind::VideoDelta {
+                        frame.kind = FrameKind::VideoKey;
+                        state.gop_index = state.gop_index.saturating_add(1);
+                        frame.gop_index = state.gop_index;
+                    }
+                    let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                    draft.sub_units.push(SubUnit {
+                        id: sub_id,
+                        frame_id: existing_fid,
+                        kind: SubUnitKind::RtpPacket { seq, pt },
+                        label: pkt_summary.clone(),
+                        byte_range: l7_range.clone(),
+                        inspect_target: pkt_inspect_target,
+                    });
+                    frame.sub_units.push(sub_id);
+                    frame.summary = format!(
+                        "{} AU ({} RTP pkts)",
+                        frame.codec.short_name(),
+                        frame.packet_ids.len()
+                    );
+                    existing_fid
+                }
+                _ => {
+                    let fid = FrameId(draft.frames.len() as u32);
+                    let kind = if is_audio {
+                        FrameKind::Audio
+                    } else if is_h264_key {
+                        state.gop_index = state.gop_index.saturating_add(1);
+                        FrameKind::VideoKey
+                    } else {
+                        FrameKind::VideoDelta
+                    };
+                    let sub_id = SubUnitId(draft.sub_units.len() as u32);
+                    draft.sub_units.push(SubUnit {
+                        id: sub_id,
+                        frame_id: fid,
+                        kind: SubUnitKind::RtpPacket { seq, pt },
+                        label: pkt_summary.clone(),
+                        byte_range: l7_range.clone(),
+                        inspect_target: pkt_inspect_target,
+                    });
+                    draft.frames.push(MediaFrame {
+                        id: fid,
+                        track_id: state.track_id,
+                        index: draft.frames.len(),
+                        kind,
+                        codec,
+                        dts_ms: rtp_pts_ms,
+                        pts_ms: rtp_pts_ms,
+                        cts_ms: 0,
+                        duration_ms: None,
+                        byte_range: l7_range.clone(),
+                        payload_range: (l7_range.start + hdr_len)..l7_range.end,
+                        gop_index: state.gop_index,
+                        sub_units: vec![sub_id],
+                        packet_ids: vec![pkt_id],
+                        is_corrupted: false,
+                        is_error_propagated: false,
+                        summary: format!("RTP seq={seq} PT={pt}"),
+                    });
+                    state.last_au = Some((ts, fid));
+                    fid
+                }
+            };
+
+            draft.packets.push(PacketRecord {
+                id: pkt_id,
+                index: draft.packets.len(),
+                arrival_us: rel_us,
+                protocol: format!("RTP({ssrc:08x})"),
+                seq: Some(seq as u32),
+                byte_range: l7_range,
+                frame_id: Some(frame_id),
+                extra_frame_ids: Vec::new(),
+                inspect_target: pkt_inspect_target,
+                summary: pkt_summary,
+            });
+            return;
+        }
+    }
+
+    // RTSP over TCP
+    if let Ok(text) = std::str::from_utf8(payload)
+        && (text.starts_with("RTSP/1.0")
+            || text.starts_with("OPTIONS ")
+            || text.starts_with("DESCRIBE ")
+            || text.starts_with("SETUP ")
+            || text.starts_with("PLAY ")
+            || text.starts_with("ANNOUNCE "))
+    {
+        let target = if text.starts_with("RTSP/1.0") {
+            InspectTarget::RtspResponse
+        } else {
+            InspectTarget::RtspRequest
+        };
+        let track_id = ensure_sig_track(&mut draft.tracks, sig_track_idx);
+        let frame_id = FrameId(draft.frames.len() as u32);
+        let pkt_id = PacketId(draft.packets.len() as u32);
+        let sig_id = SignalingId(draft.signaling.len() as u32);
+        let first_line = text.lines().next().unwrap_or("RTSP").trim().to_owned();
+        let mut sub_units = Vec::new();
+        let sub_id = SubUnitId(draft.sub_units.len() as u32);
+        draft.sub_units.push(SubUnit {
+            id: sub_id,
+            frame_id,
+            kind: SubUnitKind::RtspMessage,
+            label: first_line.clone(),
+            byte_range: l7_range.clone(),
+            inspect_target: target,
+        });
+        sub_units.push(sub_id);
+
+        if text.contains("v=0")
+            && let Some(sep) = find_body_start_in_slice(payload)
+        {
+            let sdp_id = SubUnitId(draft.sub_units.len() as u32);
+            draft.sub_units.push(SubUnit {
+                id: sdp_id,
+                frame_id,
+                kind: SubUnitKind::SdpSession,
+                label: "Embedded SDP".to_owned(),
+                byte_range: (l7_range.start + sep)..l7_range.end,
+                inspect_target: InspectTarget::SdpSession,
+            });
+            sub_units.push(sdp_id);
+        }
+
+        draft.packets.push(PacketRecord {
+            id: pkt_id,
+            index: draft.packets.len(),
+            arrival_us: rel_us,
+            protocol: "RTSP".to_owned(),
+            seq: None,
+            byte_range: l7_range.clone(),
+            frame_id: Some(frame_id),
+            extra_frame_ids: Vec::new(),
+            inspect_target: target,
+            summary: first_line.clone(),
+        });
+        draft.signaling.push(SignalingEvent {
+            id: sig_id,
+            index: draft.signaling.len(),
+            timestamp_us: rel_us,
+            direction: "TCP".to_owned(),
+            protocol: "RTSP".to_owned(),
+            summary: first_line.clone(),
+            byte_range: l7_range.clone(),
+            frame_id: Some(frame_id),
+            inspect_target: target,
+            raw_text: Some(text.to_owned()),
+        });
+        draft.frames.push(MediaFrame {
+            id: frame_id,
+            track_id,
+            index: draft.frames.len(),
+            kind: FrameKind::Signaling,
+            codec: CodecKind::Unknown("RTSP".to_owned()),
+            dts_ms: rel_ms,
+            pts_ms: rel_ms,
+            cts_ms: 0,
+            duration_ms: None,
+            byte_range: l7_range.clone(),
+            payload_range: l7_range,
+            gop_index: 0,
+            sub_units,
+            packet_ids: vec![pkt_id],
+            is_corrupted: false,
+            is_error_propagated: false,
+            summary: first_line,
+        });
+        return;
+    }
+
+    // Fallback: record unparsed L4 payload as PacketRecord for complete trace visibility
+    let pkt_id = PacketId(draft.packets.len() as u32);
+    draft.packets.push(PacketRecord {
+        id: pkt_id,
+        index: draft.packets.len(),
+        arrival_us: rel_us,
+        protocol: "RAW-L7".to_owned(),
+        seq: None,
+        byte_range: l7_range.clone(),
+        frame_id: None,
+        extra_frame_ids: Vec::new(),
+        inspect_target: InspectTarget::RawBytes,
+        summary: format!("Opaque L7 payload ({}B)", l7_range.len()),
+    });
+}
+
+fn ensure_sig_track(tracks: &mut Vec<MediaTrack>, slot: &mut Option<usize>) -> TrackId {
+    if let Some(idx) = *slot {
+        return tracks[idx].id;
+    }
+    let idx = tracks.len();
+    let id = TrackId(idx as u32);
+    tracks.push(MediaTrack {
+        id,
+        kind: TrackKind::Signaling,
+        codec: CodecKind::Unknown("CTRL".to_owned()),
+        label: "Control & Signaling".to_owned(),
+        timescale: 1000,
+        decoder_config: None,
+        width: None,
+        height: None,
+        sample_rate: None,
+        channels: None,
+    });
+    *slot = Some(idx);
+    id
+}
+
+fn classify_rtp_media(pt: u8, rtp_body: &[u8]) -> (bool, CodecKind, bool, InspectTarget) {
+    // Static audio PTs (0=PCMU, 8=PCMA) or common dynamic Opus/AAC PT=111
+    if matches!(pt, 0 | 8 | 111 | 97) && rtp_body.len() < 400 {
+        // Heuristic: check if H.264 NAL type looks cleanly non-audio when PT=97 vs 96
+        if pt != 97 {
+            return (true, CodecKind::Opus, false, InspectTarget::RtpPacket);
+        }
+    }
+
+    if let Some(&b0) = rtp_body.first() {
+        let nal_type = b0 & 0x1f;
+        let is_key = match nal_type {
+            5 | 7 | 8 => true, // IDR / SPS / PPS single NAL
+            24 => true,        // STAP-A (often carries SPS/PPS/IDR)
+            28 if rtp_body.len() >= 2 => {
+                // FU-A: check start bit + inner NAL type == 5 (IDR)
+                let fu_hdr = rtp_body[1];
+                (fu_hdr & 0x80) != 0 && (fu_hdr & 0x1f) == 5
+            }
+            _ => false,
+        };
+        if (b0 & 0x80) == 0 && (matches!(nal_type, 1..=12 | 24 | 28)) {
+            return (false, CodecKind::H264, is_key, InspectTarget::RtpH264Packet);
+        }
+    }
+
+    (
+        false,
+        CodecKind::Unknown(format!("PT-{pt}")),
+        false,
+        InspectTarget::RtpPacket,
+    )
+}
+
+fn is_stun_packet(payload: &[u8]) -> bool {
+    payload.len() >= 20 && (payload[0] & 0xc0) == 0 && payload[4..8] == [0x21, 0x12, 0xa4, 0x42]
+}
+
+fn is_turn_channel_data(payload: &[u8]) -> bool {
+    if payload.len() < 4 || !(0x40..=0x7f).contains(&payload[0]) {
+        return false;
+    }
+    let ch_len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+    4 + ch_len <= payload.len()
+}
+
+fn unwrap_l7_payload_range(
+    bytes: &[u8],
+    link_type: u32,
+    pkt_range: Range<usize>,
+) -> Option<Range<usize>> {
+    let mut pos = pkt_range.start;
+    let end = pkt_range.end.min(bytes.len());
+    if pos >= end {
+        return None;
+    }
+
+    // L2 -> ethertype
+    let ethertype: u16 = match link_type {
+        // LINKTYPE_ETHERNET (1)
+        1 => {
+            if pos + 14 > end {
+                return None;
+            }
+            let mut et = u16::from_be_bytes([bytes[pos + 12], bytes[pos + 13]]);
+            pos += 14;
+            if et == 0x8100 || et == 0x88a8 {
+                if pos + 4 > end {
+                    return None;
+                }
+                et = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]);
+                pos += 4;
+            }
+            et
+        }
+        // LINKTYPE_NULL (0): 4-byte AF header (2 = IPv4, 24/30 = IPv6)
+        0 => {
+            if pos + 4 > end {
+                return None;
+            }
+            pos += 4;
+            match bytes.get(pos).map(|b| b >> 4) {
+                Some(4) => 0x0800,
+                Some(6) => 0x86dd,
+                _ => return None,
+            }
+        }
+        // LINKTYPE_RAW (101)
+        101 => match bytes[pos] >> 4 {
+            4 => 0x0800,
+            6 => 0x86dd,
+            _ => return None,
+        },
+        // LINKTYPE_LINUX_SLL (113)
+        113 => {
+            if pos + 16 > end {
+                return None;
+            }
+            let et = u16::from_be_bytes([bytes[pos + 14], bytes[pos + 15]]);
+            pos += 16;
+            et
+        }
+        _ => return None,
+    };
+
+    // L3 (IPv4 or IPv6) -> L4 protocol + trimmed payload end
+    let (proto, l3_end) = match ethertype {
+        0x0800 => {
+            if pos + 20 > end {
+                return None;
+            }
+            let ihl = ((bytes[pos] & 0x0f) as usize) * 4;
+            if ihl < 20 || pos + ihl > end {
+                return None;
+            }
+            let total_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            let ip_end = if total_len >= ihl && pos + total_len <= end {
+                pos + total_len
+            } else {
+                end
+            };
+            let proto = bytes[pos + 9];
+            pos += ihl;
+            (proto, ip_end)
+        }
+        0x86dd => {
+            if pos + 40 > end {
+                return None;
+            }
+            let plen = u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
+            let proto = bytes[pos + 6];
+            pos += 40;
+            let ip_end = if pos + plen <= end { pos + plen } else { end };
+            (proto, ip_end)
+        }
+        _ => return None,
+    };
+
+    // L4 (UDP=17, TCP=6)
+    match proto {
+        17 => {
+            if pos + 8 > l3_end {
+                return None;
+            }
+            let udp_len = u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
+            let payload_start = pos + 8;
+            let payload_end = if udp_len >= 8 && pos + udp_len <= l3_end {
+                pos + udp_len
+            } else {
+                l3_end
+            };
+            (payload_start <= payload_end).then_some(payload_start..payload_end)
+        }
+        6 => {
+            if pos + 20 > l3_end {
+                return None;
+            }
+            let data_off = ((bytes[pos + 12] >> 4) as usize) * 4;
+            if data_off < 20 || pos + data_off > l3_end {
+                return None;
+            }
+            Some((pos + data_off)..l3_end)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn read_u16(b: &[u8], little_endian: bool) -> u16 {
+    if little_endian {
+        u16::from_le_bytes([b[0], b[1]])
+    } else {
+        u16::from_be_bytes([b[0], b[1]])
+    }
+}
+
+#[inline]
+fn read_u32(b: &[u8], little_endian: bool) -> u32 {
+    if little_endian {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    }
+}

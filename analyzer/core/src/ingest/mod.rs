@@ -1,0 +1,43 @@
+use std::ops::Range;
+
+use crate::{
+    detect::InputFormat,
+    errors::{AnalyzerError, AnalyzerResult},
+    model::{MediaFrame, MediaTrack, PacketRecord, SignalingEvent, SubUnit},
+    source::ByteSource,
+};
+
+pub mod adts;
+pub mod annexb;
+pub mod av1;
+pub mod flv;
+pub mod pcap;
+pub mod signaling;
+
+#[derive(Debug, Default)]
+pub struct IngestDraft {
+    pub container_header_range: Option<Range<usize>>,
+    pub tracks: Vec<MediaTrack>,
+    pub frames: Vec<MediaFrame>,
+    pub sub_units: Vec<SubUnit>,
+    pub packets: Vec<PacketRecord>,
+    pub signaling: Vec<SignalingEvent>,
+}
+
+pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult<IngestDraft> {
+    match format {
+        InputFormat::Flv => flv::ingest_flv(source),
+        InputFormat::AnnexBH264 => annexb::ingest_annexb(source, false),
+        InputFormat::AnnexBHevc => annexb::ingest_annexb(source, true),
+        InputFormat::Ivf => av1::ingest_ivf(source),
+        InputFormat::Av1Obu => av1::ingest_av1_obu(source),
+        InputFormat::AacAdts => adts::ingest_aac_adts(source),
+        InputFormat::Pcap => pcap::ingest_pcap(source),
+        InputFormat::PcapNg => pcap::ingest_pcapng(source),
+        InputFormat::Rtsp => signaling::ingest_rtsp(source),
+        InputFormat::Sdp => signaling::ingest_sdp(source),
+        InputFormat::Unknown => Err(AnalyzerError::UnsupportedFormat(
+            "unrecognized input format".to_owned(),
+        )),
+    }
+}

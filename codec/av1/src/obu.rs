@@ -456,7 +456,7 @@ impl WireInspect for Av1Obu {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
-        let payload = if header.has_size_field {
+        let (payload_start, payload) = if header.has_size_field {
             let raw = c.uleb128(f.obu_size)?;
             let size = u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))?
                 as usize;
@@ -466,10 +466,16 @@ impl WireInspect for Av1Obu {
                     remaining: c.remaining(),
                 });
             }
-            c.bytes(f.payload, size)?
+            let ps = c.current_byte_offset();
+            (ps, c.bytes(f.payload, size)?)
         } else {
-            c.remaining_bytes(f.payload)
+            let ps = c.current_byte_offset();
+            (ps, c.remaining_bytes(f.payload))
         };
+        if C::TRACING && header.obu_type == Av1ObuType::SequenceHeader && !payload.is_empty() {
+            let rep = crate::seq::Av1SequenceHeader::inspect_bytes(payload.clone());
+            c.mount_subtree_here(payload_start as u32, rep.tree);
+        }
         Ok(Self { header, payload })
     }
 }

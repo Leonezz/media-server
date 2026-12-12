@@ -1,0 +1,28 @@
+[package]
+name = "analyzer-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "yams-analyzer"
+path = "src/main.rs"
+
+[features]
+default = []
+linux-desktop = ["gpui-kit/x11"]
+
+[dependencies]
+gpui-kit.workspace = true
+image.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
+
+analyzer-core.workspace = true
+analyzer-app.workspace = true
+analyzer-decode.workspace = true
+analyzer-live.workspace = true
+wire-codec.workspace = true

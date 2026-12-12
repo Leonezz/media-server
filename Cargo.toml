@@ -27,6 +27,7 @@ path = "src/turn_server.rs"
 members = [
     ".",
     "adapters/*",
+    "analyzer/*",
     "clients/*",
     "codec/*",
     "formats/*",
@@ -107,6 +108,15 @@ http-body-util = "0.1"
 hyper = "1.13"
 hyper-util = "0.1"
 smallvec = "1.16"
+memmap2 = "0.9"
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+image = { version = "0.25", default-features = false }
+openh264 = "0.9.10"
+
+analyzer-core = { path = "analyzer/core" }
+analyzer-app = { path = "analyzer/app" }
+analyzer-decode = { path = "analyzer/decode" }
+analyzer-live = { path = "analyzer/live" }
 
 observability = { path = "observability" }
 
@@ -136,7 +146,10 @@ stun-proto = { path = "proto/stun" }
 webrtc-proto = { path = "proto/webrtc" }
 
 client-utils = { path = "clients/utils" }
+httpflv-client = { path = "clients/httpflv" }
 moq-client = { path = "clients/moq" }
+rtmp-client = { path = "clients/rtmp" }
+rtsp-client = { path = "clients/rtsp" }
 stun_client_core = { package = "stun-client", path = "clients/stun" }
 turn-client = { path = "clients/turn" }
 webrtc-client = { path = "clients/webrtc" }
