@@ -1,6 +1,6 @@
 use analyzer_core::{
-    AnalysisSession, CodecKind, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord,
-    InspectTarget, SubUnitId, TrackId, TransportId,
+    AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
+    SubUnitId, TrackId, TransportId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,20 +14,6 @@ pub struct SummaryRow {
 pub struct SummarySection {
     pub title: String,
     pub rows: Vec<SummaryRow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AudioEnvelopeBar {
-    pub frame_id: FrameId,
-    pub dts_ms: i64,
-    pub energy: f32,
-    pub is_dtx: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AudioEnvelopeWindow {
-    pub bars: Vec<AudioEnvelopeBar>,
-    pub current_pos: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +38,6 @@ pub struct AudioMetaSummary {
     pub duration_ms: Option<i64>,
     pub byte_len: usize,
     pub approx_kbps: Option<u32>,
-    pub is_dtx: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,7 +93,6 @@ pub enum StageDataKind {
         frame_id: FrameId,
         params: AudioMetaSummary,
         av_offset_ms: Option<i64>,
-        envelope_window: AudioEnvelopeWindow,
     },
     Config {
         title: String,
@@ -491,15 +475,12 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             },
         },
         FrameKind::Audio => {
-            let is_dtx = session.frame_byte_len(frame.id) <= 4
-                || (frame.codec == CodecKind::Opus && session.frame_byte_len(frame.id) <= 8);
             let approx_kbps = frame
                 .duration_ms
                 .filter(|&d| d > 0)
                 .map(|d| ((session.frame_byte_len(frame.id) as u64 * 8) / d as u64) as u32);
             let av_offset_ms = nearest_video_pts(session, frame.pts_ms)
                 .map(|v_pts| frame.pts_ms.saturating_sub(v_pts));
-            let envelope_window = build_audio_envelope_window(session, frame_id, 18);
 
             StageDataKind::Audio {
                 frame_id,
@@ -512,10 +493,8 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                     duration_ms: frame.duration_ms,
                     byte_len: session.frame_byte_len(frame.id),
                     approx_kbps,
-                    is_dtx,
                 },
                 av_offset_ms,
-                envelope_window,
             }
         }
         FrameKind::Config => {
@@ -696,52 +675,4 @@ fn nearest_video_pts(session: &AnalysisSession, audio_pts: i64) -> Option<i64> {
         .filter_map(|track| session.frame(session.nearest_presentation(track.id, audio_pts)?))
         .min_by_key(|frame| frame.pts_ms.abs_diff(audio_pts))
         .map(|frame| frame.pts_ms)
-}
-
-fn build_audio_envelope_window(
-    session: &AnalysisSession,
-    current_id: FrameId,
-    half_span: usize,
-) -> AudioEnvelopeWindow {
-    let Some(current) = session.frame(current_id) else {
-        return AudioEnvelopeWindow {
-            bars: Vec::new(),
-            current_pos: 0,
-        };
-    };
-    let ids = session.track_frames(current.track_id);
-    let center = ids.partition_point(|id| *id < current_id);
-    let start = center.saturating_sub(half_span);
-    let end = (center + half_span + 1).min(ids.len());
-    let slice: Vec<_> = ids
-        .range(start..end)
-        .filter_map(|id| session.frame(*id))
-        .filter(|f| f.kind == FrameKind::Audio)
-        .collect();
-    let pos = slice.partition_point(|f| f.id < current_id);
-    let max_bytes = slice
-        .iter()
-        .map(|f| session.frame_byte_len(f.id))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-
-    let bars = slice
-        .iter()
-        .map(|f| {
-            let len = session.frame_byte_len(f.id);
-            let is_dtx = len <= 4 || (f.codec == CodecKind::Opus && len <= 8);
-            AudioEnvelopeBar {
-                frame_id: f.id,
-                dts_ms: f.dts_ms,
-                energy: (len as f32 / max_bytes as f32).clamp(0.08, 1.0),
-                is_dtx,
-            }
-        })
-        .collect();
-
-    AudioEnvelopeWindow {
-        bars,
-        current_pos: pos,
-    }
 }

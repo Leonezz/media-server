@@ -8,7 +8,10 @@ use std::{
 
 use analyzer_app::{DecodeGen, DecodeSummary, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
-use analyzer_decode::{ChannelView, DecodeState, HybridVideoDecoder, YuvHistogram};
+use analyzer_decode::{
+    AacDecoder, AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder,
+    YuvHistogram,
+};
 use image::RgbaImage;
 
 // Keep one worker available for the primary and one for the comparison tab.
@@ -16,11 +19,17 @@ use image::RgbaImage;
 const MAX_IN_FLIGHT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeMode {
+    Video(ChannelView),
+    Audio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeKey {
     pub session_id: SessionId,
     pub frame_id: FrameId,
     pub decode_gen: DecodeGen,
-    pub channel: ChannelView,
+    pub mode: DecodeMode,
 }
 
 #[derive(Clone)]
@@ -56,26 +65,42 @@ impl RenderedPicture {
     }
 }
 
+pub struct AnalyzedAudio {
+    pub key: DecodeKey,
+    pub analysis: Result<AudioAnalysis, String>,
+}
+
+pub enum DecodeOutput {
+    Video(RenderedPicture),
+    Audio(AnalyzedAudio),
+}
+
 struct Request {
     key: DecodeKey,
     session: Arc<AnalysisSession>,
     cached: Option<DecodedPicture>,
 }
 
+#[derive(Default)]
+struct SessionDecoders {
+    video: HybridVideoDecoder,
+    audio: AacDecoder,
+}
+
 pub struct DecodeJob {
     request: Request,
-    decoder: HybridVideoDecoder,
+    decoders: SessionDecoders,
     cancelled: Arc<AtomicBool>,
 }
 
 pub struct Completion {
     session_id: SessionId,
-    decoder: HybridVideoDecoder,
-    result: Option<RenderedPicture>,
+    decoders: SessionDecoders,
+    result: Option<DecodeOutput>,
 }
 
 impl DecodeJob {
-    /// Runs on a background executor. No workspace or GUI locks are held during GOP replay.
+    /// Runs on a background executor. Neither decoding nor PCM analysis holds UI locks.
     pub fn run(mut self) -> Completion {
         let Request {
             key,
@@ -87,12 +112,23 @@ impl DecodeJob {
             if cancelled() {
                 return None;
             }
+            let DecodeMode::Video(channel) = key.mode else {
+                let chunk = self.decoders.audio.decode_audio(&session, key.frame_id);
+                if cancelled() {
+                    return None;
+                }
+                let analysis = chunk
+                    .map(|chunk| chunk.analysis())
+                    .map_err(|err| err.to_string());
+                return Some(DecodeOutput::Audio(AnalyzedAudio { key, analysis }));
+            };
             let picture = if let Some(picture) = cached {
                 picture
             } else {
-                let state = self
-                    .decoder
-                    .decode_cancellable(&session, key.frame_id, cancelled);
+                let state =
+                    self.decoders
+                        .video
+                        .decode_cancellable(&session, key.frame_id, cancelled);
                 if cancelled() {
                     return None;
                 }
@@ -108,13 +144,13 @@ impl DecodeJob {
                 return None;
             }
             let bgra = picture.state.frame().and_then(|frame| {
-                RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra(key.channel))
+                RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra(channel))
             });
-            Some(RenderedPicture { key, picture, bgra })
+            Some(DecodeOutput::Video(RenderedPicture { key, picture, bgra }))
         })();
         Completion {
             session_id: key.session_id,
-            decoder: self.decoder,
+            decoders: self.decoders,
             result,
         }
     }
@@ -126,7 +162,7 @@ impl DecodeJob {
 pub struct DecodeQueue {
     pending: VecDeque<Request>,
     running: HashMap<SessionId, (DecodeKey, Arc<AtomicBool>)>,
-    idle: HashMap<SessionId, HybridVideoDecoder>,
+    idle: HashMap<SessionId, SessionDecoders>,
 }
 
 impl DecodeQueue {
@@ -143,7 +179,8 @@ impl DecodeQueue {
         // A channel switch can reuse the planes, but never a different source,
         // tab, seek generation or frame (including coincident frame numbers).
         let cached = cached.filter(|picture| {
-            picture.source == session.source_id
+            matches!(key.mode, DecodeMode::Video(_))
+                && picture.source == session.source_id
                 && picture.decoded_for.session_id == key.session_id
                 && picture.decoded_for.decode_gen == key.decode_gen
                 && picture.decoded_for.frame_id == key.frame_id
@@ -172,20 +209,20 @@ impl DecodeQueue {
         self.running.insert(id, (request.key, cancelled.clone()));
         Some(DecodeJob {
             request,
-            decoder: self.idle.remove(&id).unwrap_or_default(),
+            decoders: self.idle.remove(&id).unwrap_or_default(),
             cancelled,
         })
     }
 
     /// Recheck cancellation here too: the user may have moved while a worker's
     /// completion was waiting for the foreground executor.
-    pub fn finish(&mut self, completion: Completion) -> Option<RenderedPicture> {
+    pub fn finish(&mut self, completion: Completion) -> Option<DecodeOutput> {
         let id = completion.session_id;
         let (_, flag) = self.running.remove(&id)?;
         if flag.load(Ordering::Relaxed) {
             return None;
         }
-        self.idle.insert(id, completion.decoder);
+        self.idle.insert(id, completion.decoders);
         completion.result
     }
 
@@ -234,9 +271,16 @@ mod tests {
                 session_id: SessionId(1),
                 frame_id,
                 decode_gen: DecodeGen(1),
-                channel: ChannelView::Rgb,
+                mode: DecodeMode::Video(ChannelView::Rgb),
             },
         )
+    }
+
+    fn finish_video(queue: &mut DecodeQueue, done: Completion) -> RenderedPicture {
+        let Some(DecodeOutput::Video(rendered)) = queue.finish(done) else {
+            panic!("expected video output");
+        };
+        rendered
     }
 
     #[test]
@@ -253,18 +297,71 @@ mod tests {
         assert!(queue.next_job(key.session_id).is_none());
         assert!(queue.finish(done).is_none());
         let done = queue.next_job(key.session_id).unwrap().run();
-        let rendered = queue.finish(done).unwrap();
+        let rendered = finish_video(&mut queue, done);
         assert_eq!(rendered.key, key);
         assert!(rendered.picture.histogram.is_some());
         assert!(rendered.bgra.is_some());
-        key.channel = ChannelView::LumaY;
+        key.mode = DecodeMode::Video(ChannelView::LumaY);
         queue.enqueue(key, session, Some(rendered.picture.clone()));
         let done = queue.next_job(key.session_id).unwrap().run();
-        let gray = queue.finish(done).unwrap();
+        let gray = finish_video(&mut queue, done);
         assert!(Arc::ptr_eq(&rendered.picture.state, &gray.picture.state));
         assert_ne!(rendered.bgra, gray.bgra);
         queue.close(key.session_id);
         assert!(queue.idle.is_empty());
+    }
+
+    #[test]
+    fn audio_analysis_is_session_local_and_superseded_by_video() {
+        let (session, mut video) = fixture();
+        let audio = DecodeKey {
+            mode: DecodeMode::Audio,
+            frame_id: session
+                .frames
+                .iter()
+                .find(|frame| frame.kind == FrameKind::Audio)
+                .unwrap()
+                .id,
+            ..video
+        };
+        let other = DecodeKey {
+            session_id: SessionId(2),
+            ..audio
+        };
+        let mut queue = DecodeQueue::default();
+        queue.enqueue(audio, session.clone(), None);
+        queue.enqueue(other, session.clone(), None);
+        let stale = queue.next_job(audio.session_id).unwrap().run();
+        let current = queue.next_job(other.session_id).unwrap().run();
+        video.decode_gen = audio.decode_gen.next();
+        queue.enqueue(video, session.clone(), None);
+        assert!(queue.finish(stale).is_none());
+        let Some(DecodeOutput::Audio(result)) = queue.finish(current) else {
+            panic!("expected audio for the other session");
+        };
+        assert_eq!(result.key, other);
+        let analysis = result.analysis.unwrap();
+        assert_eq!(analysis.sample_rate, 48_000);
+        assert_eq!(analysis.channels.len(), 2);
+        assert_eq!(analysis.samples_per_channel, 1024);
+        assert!(analysis.channels.iter().all(|c| c.peak > 0.0));
+        let done = queue.next_job(video.session_id).unwrap().run();
+        assert_eq!(finish_video(&mut queue, done).key, video);
+
+        // The second session can reuse its decoder until it closes.
+        queue.enqueue(
+            DecodeKey {
+                decode_gen: other.decode_gen.next(),
+                ..other
+            },
+            session,
+            None,
+        );
+        assert!(queue.idle.contains_key(&other.session_id));
+        let job = queue.next_job(other.session_id).unwrap();
+        queue.close(other.session_id);
+        assert!(queue.finish(job.run()).is_none());
+        assert!(!queue.idle.contains_key(&other.session_id));
     }
 
     #[test]
@@ -273,7 +370,7 @@ mod tests {
         let mut queue = DecodeQueue::default();
         queue.enqueue(key, session.clone(), None);
         let done = queue.next_job(key.session_id).unwrap().run();
-        let picture = queue.finish(done).unwrap().picture;
+        let picture = finish_video(&mut queue, done).picture;
         let (other_source, _) = fixture();
         for (request, source) in [
             (key, other_source),
@@ -325,7 +422,10 @@ mod tests {
         assert!(queue.next_job(SessionId(1)).is_none());
         queue.close(SessionId(3));
         assert!(queue.finish(a.run()).is_none());
-        assert_eq!(queue.finish(b.run()).unwrap().key.session_id, SessionId(2));
+        assert_eq!(
+            finish_video(&mut queue, b.run()).key.session_id,
+            SessionId(2)
+        );
         assert!(queue.next_job(SessionId(1)).is_some());
     }
 }

@@ -1,3 +1,4 @@
+mod aac;
 pub mod demo;
 #[cfg(test)]
 mod diagnostic;
@@ -6,10 +7,12 @@ pub mod frame;
 pub mod openh264_backend;
 pub mod traits;
 
+pub use aac::AacDecoder;
 pub use demo::build_decodable_demo_flv_bytes;
 pub use errors::{DecodeError, DecodeResult};
 pub use frame::{
-    ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample, YuvHistogram, yuv_bt709_to_rgb,
+    AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
+    YuvHistogram, yuv_bt709_to_rgb,
 };
 pub use openh264_backend::HybridVideoDecoder;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
@@ -89,7 +92,9 @@ mod tests {
             other => panic!("expected Undecodable for audio frame on video canvas, got {other:?}"),
         }
 
-        let chunk = decoder.decode_audio(&session, audio_frame.id).unwrap();
+        let chunk = AacDecoder::default()
+            .decode_audio(&session, audio_frame.id)
+            .unwrap();
         assert_eq!(chunk.peak_envelope(16).len(), 16);
     }
 
@@ -338,10 +343,15 @@ mod tests {
         assert!(missing_prereq.contains("VP9"));
         let audio = session
             .frames
-            .iter()
+            .iter_mut()
             .find(|f| f.kind == FrameKind::Audio)
             .unwrap();
-        assert!(decoder.decode_audio(&session, audio.id).is_err());
+        audio.codec = analyzer_core::CodecKind::Opus;
+        let id = audio.id;
+        assert!(matches!(
+            AacDecoder::default().decode_audio(&session, id),
+            Err(DecodeError::UnsupportedTrack(_))
+        ));
     }
 
     #[test]

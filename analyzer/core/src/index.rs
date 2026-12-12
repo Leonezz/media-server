@@ -130,7 +130,12 @@ impl SessionIndex {
                     .by_pts
                     .insert((frame.track_id, frame.pts_ms, frame.id));
             }
-            if frame.kind == FrameKind::Config {
+            // Keep an empty FLV AAC placeholder in the frame list, but don't let
+            // it supersede a real AudioSpecificConfig for decoding or export.
+            let placeholder = format == InputFormat::Flv
+                && frame.codec == crate::CodecKind::Aac
+                && frame.payload_range.is_empty();
+            if frame.kind == FrameKind::Config && !placeholder {
                 index
                     .configs
                     .entry(frame.track_id)

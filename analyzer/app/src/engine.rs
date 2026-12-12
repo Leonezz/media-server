@@ -732,6 +732,15 @@ impl WorkspaceEngine {
                     tab.apply_decode_summary(summary);
                 }
             }
+            AppEvent::AudioDecoded {
+                session_id,
+                frame_id,
+                decode_gen,
+            } => {
+                if let Some(tab) = self.tab_by_id_mut(session_id) {
+                    tab.apply_audio_decoded(frame_id, decode_gen);
+                }
+            }
             AppEvent::FilesOpened {
                 task_id,
                 sessions,

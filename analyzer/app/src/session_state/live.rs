@@ -181,7 +181,7 @@ impl SessionState {
                 || previous.track_configs(id).first() != current.track_configs(id).first());
         if !frame_changed && !packet_changed && !issue_changed && !header_changed && !config_changed
         {
-            // A pinned audio window includes future samples and the nearest video PTS.
+            // New video samples can change the A/V offset for pinned audio.
             // The container summary also describes the entire capture so far.
             if selection.anchor == EntityAnchor::ContainerHeader
                 || matches!(self.stage_data, StageDataKind::Audio { .. })
@@ -225,10 +225,16 @@ impl SessionState {
                 self.selection.selected_node_id = Some(node.id);
             }
         }
-        if frame_changed && matches!(self.stage_data, StageDataKind::Video { .. }) {
-            // Even a decode already in flight must not publish a pre-loss Ready result.
+        if frame_changed
+            && matches!(
+                self.stage_data,
+                StageDataKind::Video { .. } | StageDataKind::Audio { .. }
+            )
+        {
+            // Even a decode already in flight must not publish a pre-loss result.
             self.pending_decode_frame = None;
             self.decode_summary = None;
+            self.decoded_audio_frame = None;
         }
         self.request_selected_decode()
     }
@@ -628,6 +634,8 @@ mod tests {
         );
 
         tab.select_anchor(EntityAnchor::Frame(FrameId(0)), true);
+        let generation = tab.decode_gen;
+        tab.apply_audio_decoded(FrameId(0), generation);
         let view = tab.inspect_view.clone().unwrap();
         live.push(FrameKind::Audio, 20, None, 20_000);
         live.push(FrameKind::VideoKey, 17, None, 21_000);
@@ -637,15 +645,12 @@ mod tests {
             tab.stage_data,
             project_stage_data(&tab.session, tab.selection.anchor)
         );
-        let StageDataKind::Audio {
-            envelope_window,
-            av_offset_ms,
-            ..
-        } = &tab.stage_data
-        else {
+        let StageDataKind::Audio { av_offset_ms, .. } = &tab.stage_data else {
             panic!()
         };
-        assert_eq!(envelope_window.bars.len(), 2);
+        assert_eq!(tab.decode_gen, generation);
+        assert_eq!(tab.decoded_audio_frame, Some(FrameId(0)));
+        assert!(tab.pending_decode_frame.is_none());
         assert_eq!(
             *av_offset_ms,
             Some(tab.session.frames[0].pts_ms - tab.session.frames[2].pts_ms)

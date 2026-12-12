@@ -148,6 +148,12 @@ pub enum AppEffect {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     FrameDecoded(DecodeSummary),
+    /// The adapter caches the PCM analysis or its error for this generation.
+    AudioDecoded {
+        session_id: SessionId,
+        frame_id: FrameId,
+        decode_gen: DecodeGen,
+    },
     FilesOpened {
         task_id: TaskId,
         sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,

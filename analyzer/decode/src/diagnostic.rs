@@ -1,9 +1,8 @@
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackKind};
 
 use crate::{
-    errors::{DecodeError, DecodeResult},
-    frame::{DecodedAudioChunk, DecodedVideoFrame},
-    traits::{AudioDecoder, DecodeState, VideoDecoder},
+    frame::DecodedVideoFrame,
+    traits::{DecodeState, VideoDecoder},
 };
 
 /// Pure-Rust deterministic diagnostic decoder used during Phase 1 before hardware/FFmpeg FFI
@@ -88,43 +87,6 @@ impl VideoDecoder for DiagnosticSoftwareDecoder {
         } else {
             DecodeState::Ready(yuv)
         }
-    }
-}
-
-impl AudioDecoder for DiagnosticSoftwareDecoder {
-    fn decode_audio(
-        &mut self,
-        session: &AnalysisSession,
-        frame_id: FrameId,
-    ) -> DecodeResult<DecodedAudioChunk> {
-        let frame = session
-            .frame(frame_id)
-            .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
-        let track = session.track(frame.track_id);
-        if track.map(|t| t.kind != TrackKind::Audio).unwrap_or(true) {
-            return Err(DecodeError::UnsupportedTrack(format!(
-                "frame #{} is not audio",
-                frame.index
-            )));
-        }
-
-        let sample_rate = track.and_then(|t| t.sample_rate).unwrap_or(48_000);
-        let channels = track.and_then(|t| t.channels).unwrap_or(2);
-        let num_samples = 512usize;
-        let phase = (frame.index as f32) * 0.7;
-        let samples = (0..num_samples)
-            .map(|i| {
-                let t = i as f32 / sample_rate as f32;
-                let amp = if frame.is_corrupted { 0.98 } else { 0.45 };
-                ((440.0 * std::f32::consts::TAU * t) + phase).sin() * amp
-            })
-            .collect();
-
-        Ok(DecodedAudioChunk {
-            sample_rate,
-            channels,
-            samples,
-        })
     }
 }
 

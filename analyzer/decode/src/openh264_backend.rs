@@ -5,9 +5,8 @@ use analyzer_core::{
 use openh264::{decoder::Decoder, formats::YUVSource};
 
 use crate::{
-    errors::{DecodeError, DecodeResult},
-    frame::{DecodedAudioChunk, DecodedVideoFrame},
-    traits::{AudioDecoder, DecodeState, VideoDecoder},
+    frame::DecodedVideoFrame,
+    traits::{DecodeState, VideoDecoder},
 };
 
 /// Incremental H.264 decoder. Only a picture produced for the requested access unit
@@ -199,22 +198,6 @@ impl HybridVideoDecoder {
 impl VideoDecoder for HybridVideoDecoder {
     fn decode_frame(&mut self, session: &AnalysisSession, frame_id: FrameId) -> DecodeState {
         self.decode_cancellable(session, frame_id, || false)
-    }
-}
-
-impl AudioDecoder for HybridVideoDecoder {
-    fn decode_audio(
-        &mut self,
-        session: &AnalysisSession,
-        frame_id: FrameId,
-    ) -> DecodeResult<DecodedAudioChunk> {
-        let frame = session
-            .frame(frame_id)
-            .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
-        Err(DecodeError::UnsupportedTrack(format!(
-            "No audio decoder for {}",
-            frame.codec.short_name()
-        )))
     }
 }
 

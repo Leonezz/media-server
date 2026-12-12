@@ -861,6 +861,65 @@ mod tests {
     }
 
     #[test]
+    fn audio_and_video_share_one_selection_generation_but_not_results() {
+        let mut engine = make_demo_engine();
+        let tab = engine.active_tab();
+        let session_id = tab.id;
+        let video = tab.selection.selected_frame.unwrap();
+        let audio = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .id;
+        let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(id));
+        let effects = engine.reduce(select(audio));
+        let decode_gen = engine.active_tab().decode_gen;
+        assert!(effects.contains(&AppEffect::DecodeFrame {
+            session_id,
+            frame_id: audio,
+            decode_gen
+        }));
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(audio));
+        // Even a matching ID and generation cannot attach a video error to audio.
+        engine.apply_event(AppEvent::FrameDecoded(DecodeSummary {
+            session_id,
+            frame_id: audio,
+            decode_gen,
+            width: 0,
+            height: 0,
+            corrupted: true,
+            error: Some("wrong decoder".into()),
+        }));
+        assert!(engine.active_tab().decode_summary.is_none());
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(audio));
+
+        let ready = |decode_gen| AppEvent::AudioDecoded {
+            session_id,
+            frame_id: audio,
+            decode_gen,
+        };
+        engine.reduce(select(video));
+        engine.apply_event(ready(decode_gen));
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(video));
+        engine.reduce(select(audio));
+        engine.apply_event(ready(decode_gen));
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(audio));
+        let current = engine.active_tab().decode_gen;
+        engine.apply_event(ready(current));
+        assert!(engine.active_tab().pending_decode_frame.is_none());
+        assert!(
+            !engine
+                .reduce(select(audio))
+                .iter()
+                .any(|e| matches!(e, AppEffect::DecodeFrame { .. }))
+        );
+        assert!(engine.active_tab().decode_summary.is_none());
+        assert_eq!(engine.active_tab().decode_gen, current);
+    }
+
+    #[test]
     fn header_selection_drops_stale_entity_ids_and_inflight_pixels() {
         let mut engine = make_demo_engine();
         let frame_id = engine.active_tab().pending_decode_frame.unwrap();

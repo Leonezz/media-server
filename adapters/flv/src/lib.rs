@@ -723,6 +723,11 @@ pub fn flv_tag_to_media_frames(
         }
         FLVTagBody::Audio { header, body } => match header {
             AudioTagHeader::Legacy(legacy) => {
+                // FFmpeg can emit AF 00 before the ADTS filter supplies the ASC.
+                // Keep the raw tag on the tap without replacing the current config.
+                if legacy.is_aac() && legacy.is_aac_sequence_header() && body.is_empty() {
+                    return Ok(SmallVec::new());
+                }
                 let info: AudioTagHeaderWithoutMultiTrack = (&legacy).into();
                 let legacy_fmt = info.legacy_info.map(|l| {
                     (

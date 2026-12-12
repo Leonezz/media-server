@@ -429,6 +429,31 @@ mod tests {
     }
 
     #[test]
+    fn http_flv_keeps_empty_aac_tag_and_uses_the_following_config() {
+        // FFmpeg remuxing ADTS can send a placeholder before the real ASC.
+        let mut flv = sample_flv().to_vec();
+        let empty_tag = [8, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0xaf, 0, 0, 0, 0, 13];
+        flv.splice(13..13, empty_tag);
+        let handle = LiveCaptureHandle::start(serve_http(chunked_response(&flv).into())).unwrap();
+        wait_for_eof(&handle);
+        handle.stop_and_wait(Duration::from_secs(1)).unwrap();
+        let live = handle.snapshot();
+        assert_eq!(live.source.as_slice(), flv);
+        let placeholder = &live.frames[0];
+        assert_eq!(placeholder.kind, analyzer_core::FrameKind::Config);
+        assert_eq!(placeholder.payload_range, 26..26);
+        let track = placeholder.track_id;
+        let configs = live.track_configs(track);
+        assert_eq!(configs.len(), 1);
+        let asc = live.frame(configs[0]).unwrap();
+        assert_eq!(&flv[asc.payload_range.clone()], &[0x11, 0x90]);
+        assert_eq!(live.track(track).unwrap().sample_rate, Some(48_000));
+        assert!(live.frames.iter().any(|f| {
+            f.track_id == track && f.kind == analyzer_core::FrameKind::Audio && f.id > asc.id
+        }));
+    }
+
+    #[test]
     fn chunked_http_is_lossless_in_wire_order_even_across_flv_tag_boundaries() {
         let flv = sample_flv();
         let wire = chunked_response(&flv);

@@ -31,7 +31,6 @@ struct DrawItem {
     height_frac: f32,
     category: TimelineItemCategory,
     is_keyframe: bool,
-    is_dtx: bool,
     is_corrupted: bool,
     is_error_propagated: bool,
     has_issue: bool,
@@ -117,11 +116,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 let in_mark =
                     mark_range.is_some_and(|range| in_marked_range(&tab.session, item, range));
 
-                let height_frac = if item.is_dtx {
-                    0.12
-                } else {
-                    (item.byte_len as f32 / max_bytes as f32).clamp(0.18, 1.0)
-                };
+                // Timeline bars represent encoded size. Audio levels come from decoded PCM.
+                let height_frac = (item.byte_len as f32 / max_bytes as f32).clamp(0.18, 1.0);
 
                 let curve_val = match curve_mode {
                     TimelineCurveOverlay::None => None,
@@ -149,7 +145,6 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     height_frac,
                     category: item.category,
                     is_keyframe: item.is_keyframe,
-                    is_dtx: item.is_dtx,
                     is_corrupted: item.is_corrupted,
                     is_error_propagated: item.is_error_propagated,
                     has_issue: item.has_issue,
@@ -250,8 +245,6 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     TimelineItemCategory::Audio => {
                         let color = if d.is_corrupted || d.has_issue {
                             colors::error_crimson()
-                        } else if d.is_dtx {
-                            colors::text_muted()
                         } else {
                             colors::audio_emerald()
                         };
@@ -265,7 +258,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                     .text_size(px(9.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(color)
-                                    .child(if d.is_dtx { "DTX" } else { "AUD" }),
+                                    .child("AUD"),
                             )
                             .into_any_element()
                     }
@@ -630,11 +623,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                     let bar_w = (card_w * 0.42).clamp(6.0, 26.0);
                                     let bar_x = card_x + (card_w - bar_w) * 0.5;
                                     let max_bar_h = (media_h - 22.0).max(6.0);
-                                    let bar_h = if d.is_dtx {
-                                        3.0
-                                    } else {
-                                        (d.height_frac * max_bar_h).clamp(4.0, max_bar_h)
-                                    };
+                                    let bar_h = (d.height_frac * max_bar_h).clamp(4.0, max_bar_h);
                                     window.paint_quad(fill(
                                         gpui::Bounds::new(
                                             point(px(bar_x), px(card_y + media_h - bar_h - 2.0)),

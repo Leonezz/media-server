@@ -23,6 +23,35 @@ use flv_formats::{
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 
+/// Eight 48 kHz stereo AAC-LC frames in ADTS. The left sine is 375 Hz at
+/// amplitude 0.65 and the right sine is 1125 Hz at 0.28. Keep packets 3..11
+/// to skip encoder priming and startup transients. Generated with FFmpeg 7.1.1
+/// from the repository root:
+///
+/// ```sh
+/// ffmpeg -hide_banner -loglevel error -f lavfi \
+///   -i 'aevalsrc=0.65*sin(2*PI*375*t)|0.28*sin(2*PI*1125*t):s=48000:d=0.3' \
+///   -c:a aac -profile:a aac_low -b:a 128k -aac_pns 0 -aac_ms 0 \
+///   -bsf:a 'noise=drop=lt(n\,3)+gte(n\,11)' -f adts analyzer/core/src/demo_stereo.aac
+/// ```
+pub const DEMO_AAC_ADTS: &[u8] = include_bytes!("demo_stereo.aac");
+
+// FLV carries raw access units after the AudioSpecificConfig header. Reuse
+// the ADTS ingester to strip each transport header, cycling for longer GOPs.
+fn demo_aac_tags() -> impl FnMut(u32) -> FLVTag {
+    let bytes = Bytes::from_static(DEMO_AAC_ADTS);
+    let source = crate::ByteSource::from_bytes("demo_stereo.aac", bytes.clone());
+    let frames = crate::ingest::adts::ingest_aac_adts(&source)
+        .expect("embedded AAC-LC frames")
+        .frames;
+    let mut index = 0usize;
+    move |timestamp| {
+        let range = frames[index].payload_range.clone();
+        index = (index + 1) % frames.len();
+        audio_tag(timestamp, AACPacketType::AACRaw, bytes.slice(range))
+    }
+}
+
 /// Build a self-contained FLV byte stream for demos and unit tests.
 ///
 /// Includes:
@@ -118,14 +147,8 @@ pub fn build_demo_flv_bytes() -> Bytes {
             idr_payload.clone(),
         ),
     );
-    push_flv_tag(
-        &mut out,
-        audio_tag(
-            0,
-            AACPacketType::AACRaw,
-            Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
-        ),
-    );
+    let mut next_aac_tag = demo_aac_tags();
+    push_flv_tag(&mut out, next_aac_tag(0));
 
     for i in 1..=3u32 {
         let dts = i * 33;
@@ -140,14 +163,7 @@ pub fn build_demo_flv_bytes() -> Bytes {
                 p_payload,
             ),
         );
-        push_flv_tag(
-            &mut out,
-            audio_tag(
-                dts + 5,
-                AACPacketType::AACRaw,
-                Bytes::from_static(&[0x21, 0x10, 0x05, 0x61]),
-            ),
-        );
+        push_flv_tag(&mut out, next_aac_tag(dts + 5));
     }
 
     // 5. Intentional anomaly #1: DTS rollback (110ms instead of 132ms -> triggers DTS_ROLLBACK)
@@ -190,14 +206,7 @@ pub fn build_demo_flv_bytes() -> Bytes {
             idr_payload,
         ),
     );
-    push_flv_tag(
-        &mut out,
-        audio_tag(
-            235,
-            AACPacketType::AACRaw,
-            Bytes::from_static(&[0x21, 0x10, 0x06, 0x70]),
-        ),
-    );
+    push_flv_tag(&mut out, next_aac_tag(235));
     push_flv_tag(
         &mut out,
         video_tag(
@@ -310,6 +319,7 @@ pub fn build_demo_flv_from_h264_annexb(gop1_annexb: &[Bytes], gop2_annexb: &[Byt
     };
 
     // 3. GOP 1 clean prefix
+    let mut next_aac_tag = demo_aac_tags();
     let split_at = gop1_annexb.len().saturating_sub(2).max(1);
     for (idx, au) in gop1_annexb.iter().take(split_at).enumerate() {
         let dts = (idx as u32) * 33;
@@ -322,14 +332,7 @@ pub fn build_demo_flv_from_h264_annexb(gop1_annexb: &[Bytes], gop2_annexb: &[Byt
             &mut out,
             video_tag(dts, 0, frame_type, AVCPacketType::NALU, au_to_avcc(au)),
         );
-        push_flv_tag(
-            &mut out,
-            audio_tag(
-                dts + 5,
-                AACPacketType::AACRaw,
-                Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
-            ),
-        );
+        push_flv_tag(&mut out, next_aac_tag(dts + 5));
     }
 
     // 4. Intentional mid-GOP anomaly: DTS rollback + truncated AVCC length prefix
@@ -374,14 +377,7 @@ pub fn build_demo_flv_from_h264_annexb(gop1_annexb: &[Bytes], gop2_annexb: &[Byt
             &mut out,
             video_tag(dts, 0, frame_type, AVCPacketType::NALU, au_to_avcc(au)),
         );
-        push_flv_tag(
-            &mut out,
-            audio_tag(
-                dts + 5,
-                AACPacketType::AACRaw,
-                Bytes::from_static(&[0x21, 0x10, 0x06, 0x70]),
-            ),
-        );
+        push_flv_tag(&mut out, next_aac_tag(dts + 5));
     }
 
     out.freeze()

@@ -504,8 +504,12 @@ fn process_decoded_flv_tag(
                 }
             }
 
-            let payload_range =
-                subslice_file_range(tag_range.start, base_ptr, body, body_start_default);
+            let payload_range = subslice_file_range(tag_range.start, base_ptr, body, tag_range.end);
+            let summary = if is_seq_hdr && codec == CodecKind::Aac && body.is_empty() {
+                "AAC Sequence Header (empty)".to_owned()
+            } else {
+                summary
+            };
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
 
