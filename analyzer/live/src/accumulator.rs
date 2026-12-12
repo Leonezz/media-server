@@ -206,6 +206,11 @@ impl HttpProgress {
     }
 }
 
+struct VideoTrack {
+    id: TrackId,
+    gop_index: u32,
+}
+
 /// Incrementally index a single capture. The client supplies actual FLV tags for
 /// HTTP-FLV. Other transports retain packets and reconstructed media separately.
 pub struct LiveSessionAccumulator {
@@ -220,6 +225,7 @@ pub struct LiveSessionAccumulator {
     pending_http_req_sig: Option<HttpSignalingKind>,
     lineage: Lineage,
     video_track_idx: Option<usize>,
+    rtsp_video_tracks: HashMap<String, VideoTrack>,
     audio_track_idx: Option<usize>,
     opus_multistream: bool,
     sig_track_idx: Option<usize>,
@@ -259,6 +265,7 @@ impl LiveSessionAccumulator {
             pending_http_req_sig: None,
             lineage: Lineage::default(),
             video_track_idx: None,
+            rtsp_video_tracks: HashMap::new(),
             audio_track_idx: None,
             opus_multistream: false,
             sig_track_idx: None,
@@ -360,13 +367,23 @@ impl LiveSessionAccumulator {
         {
             return self.draft.tracks[idx].id;
         }
-        let idx = self.draft.tracks.len();
-        let id = TrackId(idx as u32);
-        self.draft.tracks.push(MediaTrack {
+        let id = Self::add_track(&mut self.draft.tracks, slot_kind, codec, label.to_owned());
+        *slot = Some(id.0 as usize);
+        id
+    }
+
+    fn add_track(
+        tracks: &mut Vec<MediaTrack>,
+        kind: TrackKind,
+        codec: CodecKind,
+        label: String,
+    ) -> TrackId {
+        let id = TrackId(tracks.len() as u32);
+        tracks.push(MediaTrack {
             id,
-            kind: slot_kind,
+            kind,
             codec,
-            label: label.to_owned(),
+            label,
             timescale: 1000,
             decoder_config: None,
             width: None,
@@ -374,8 +391,45 @@ impl LiveSessionAccumulator {
             sample_rate: None,
             channels: None,
         });
-        *slot = Some(idx);
         id
+    }
+
+    fn video_track(
+        &mut self,
+        codec: &CodecKind,
+        layer: Option<String>,
+        is_key: bool,
+    ) -> (TrackId, u32) {
+        // RTSP assigns a layer only to multi-video presentations. Never infer a
+        // track from codec, timestamps or packet lineage (SDP configs have none).
+        let (id, gop) = if self.format == InputFormat::Rtsp
+            && let Some(layer) = layer
+        {
+            let track = self
+                .rtsp_video_tracks
+                .entry(layer)
+                .or_insert_with_key(|layer| VideoTrack {
+                    id: Self::add_track(
+                        &mut self.draft.tracks,
+                        TrackKind::Video,
+                        codec.clone(),
+                        format!("Live Video ({}, {layer})", codec.short_name()),
+                    ),
+                    gop_index: 0,
+                });
+            (track.id, &mut track.gop_index)
+        } else {
+            let id = self.ensure_track(
+                TrackKind::Video,
+                codec.clone(),
+                &format!("Live Video ({})", codec.short_name()),
+            );
+            (id, &mut self.gop_index)
+        };
+        if is_key {
+            *gop = gop.saturating_add(1);
+        }
+        (id, *gop)
     }
 
     pub fn push_tap_event(&mut self, now: Instant, event: TapEvent) {
@@ -1020,13 +1074,11 @@ impl LiveSessionAccumulator {
         );
 
         match item.frame {
-            StreamMediaFrame::VideoConfig { config, .. } => {
+            StreamMediaFrame::VideoConfig {
+                config, layer_id, ..
+            } => {
                 let codec = map_video_codec((&*config).into());
-                let tid = self.ensure_track(
-                    TrackKind::Video,
-                    codec.clone(),
-                    &format!("Live Video ({})", codec.short_name()),
-                );
+                let (tid, gop_index) = self.video_track(&codec, layer_id, false);
                 if let Some((w, h)) = config.dimensions() {
                     let trk = &mut self.draft.tracks[tid.0 as usize];
                     trk.width = Some(w);
@@ -1034,20 +1086,46 @@ impl LiveSessionAccumulator {
                 }
                 let mut sub_units = Vec::new();
                 let mut range = 0..0;
-                if let VideoConfig::H264(h264) = &*config
-                    && let Some(avcc) = &h264.avc_decoder_configuration_record
-                    && let Ok(bytes) = avcc.encode_to_bytes()
-                {
+                // Preserve supplied configuration records. A synthesized hvcC
+                // would imply fields that did not come from the source.
+                let record = match &*config {
+                    VideoConfig::H264(h264) => h264
+                        .avc_decoder_configuration_record
+                        .as_ref()
+                        .and_then(|avcc| avcc.encode_to_bytes().ok())
+                        .map(|bytes| {
+                            (
+                                bytes,
+                                SubUnitKind::AvcDecoderConfig,
+                                InspectTarget::H264AvccConfig,
+                                "Live avcC",
+                            )
+                        }),
+                    VideoConfig::Hevc(hevc) => hevc
+                        .hvcc
+                        .as_ref()
+                        .and_then(|hvcc| hvcc.encode_to_bytes().ok())
+                        .map(|bytes| {
+                            (
+                                bytes,
+                                SubUnitKind::HevcDecoderConfig,
+                                InspectTarget::HevcHvccConfig,
+                                "Live hvcC",
+                            )
+                        }),
+                    _ => None,
+                };
+                if let Some((bytes, kind, inspect_target, label)) = record {
                     self.draft.tracks[tid.0 as usize].decoder_config = Some(bytes.clone());
                     range = self.wire_buf.append(&bytes);
                     let su_id = SubUnitId(self.draft.sub_units.len() as u32);
                     self.draft.sub_units.push(SubUnit {
                         id: su_id,
                         frame_id,
-                        kind: SubUnitKind::AvcDecoderConfig,
-                        label: "Live avcC".to_owned(),
+                        kind,
+                        label: label.to_owned(),
                         byte_range: range.clone(),
-                        inspect_target: InspectTarget::H264AvccConfig,
+                        inspect_target,
                     });
                     sub_units.push(su_id);
                 }
@@ -1064,7 +1142,7 @@ impl LiveSessionAccumulator {
                     duration_ms: None,
                     byte_range: range.clone(),
                     payload_range: range,
-                    gop_index: self.gop_index,
+                    gop_index,
                     sub_units,
                     packet_ids: Vec::new(),
                     is_corrupted: false,
@@ -1077,16 +1155,9 @@ impl LiveSessionAccumulator {
                 payload,
             } => {
                 let codec = map_video_codec(frame_info.codec_id);
-                let tid = self.ensure_track(
-                    TrackKind::Video,
-                    codec.clone(),
-                    &format!("Live Video ({})", codec.short_name()),
-                );
                 let is_key =
                     matches!(frame_info.frame_type, FrameType::KeyFrame) || payload.has_idr();
-                if is_key {
-                    self.gop_index = self.gop_index.saturating_add(1);
-                }
+                let (tid, gop_index) = self.video_track(&codec, frame_info.layer_id, is_key);
                 let mut sub_units = Vec::new();
                 let frame_start = self.wire_buf.len();
                 let mut is_corrupted = false;
@@ -1185,7 +1256,7 @@ impl LiveSessionAccumulator {
                     duration_ms: None,
                     byte_range: frame_range.clone(),
                     payload_range: frame_range,
-                    gop_index: self.gop_index,
+                    gop_index,
                     sub_units,
                     packet_ids: Vec::new(),
                     is_corrupted,

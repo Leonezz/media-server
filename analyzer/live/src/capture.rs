@@ -177,13 +177,20 @@ impl Input {
                         (item.frame.payload_bytes_len(), 1 + payload.units_cnt())
                     }
                     MediaFrame::VideoConfig { config, .. } => {
-                        // The generic payload counter excludes decoder configuration.
-                        if let VideoConfig::H264(h264) = &**config
-                            && let Some(avcc) = &h264.avc_decoder_configuration_record
-                        {
-                            (avcc.encode_to_bytes().map_or(0, |bytes| bytes.len()), 2)
-                        } else {
-                            (0, 1)
+                        // The accumulator retains an extra sub-unit only for a
+                        // supplied avcC/hvcC. Do not synthesize one for budgeting.
+                        match &**config {
+                            VideoConfig::H264(h264) => h264
+                                .avc_decoder_configuration_record
+                                .as_ref()
+                                .map_or((0, 1), |avcc| {
+                                    (avcc.encode_to_bytes().map_or(0, |bytes| bytes.len()), 2)
+                                }),
+                            VideoConfig::Hevc(hevc) => hevc
+                                .hvcc
+                                .as_ref()
+                                .map_or((0, 1), |hvcc| (hvcc.encoded_len(), 2)),
+                            _ => (0, 1),
                         }
                     }
                     _ => (item.frame.payload_bytes_len(), 1),
@@ -854,6 +861,50 @@ fn redact_error(mut error: String, url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplied_hvcc_consumes_bytes_and_a_subunit_in_the_capture_budget() {
+        use codec_common::video::HevcVideoConfig;
+        use wire_codec::WireDecode;
+
+        // A 23-byte configuration header followed by one PPS array.
+        let raw = [
+            1, 1, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f,
+            1, 0xa2, 0, 1, 0, 3, 0x44, 1, 0xc0,
+        ];
+        let frame = |hvcc| SequencedMediaFrame {
+            frame_seq: 0,
+            received_at: Instant::now(),
+            frame: MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Hevc(Box::new(HevcVideoConfig {
+                    hvcc,
+                    ..Default::default()
+                }))),
+                layer_id: None,
+            },
+        };
+        assert_eq!(Input::Frame(frame(None)).cost(), (0, 1));
+        let config = || frame(Some(WireDecode::decode_from_slice(&raw).unwrap()));
+        assert_eq!(Input::Frame(config()).cost(), (raw.len(), 2));
+        for (max_bytes, max_records) in [(raw.len() - 1, 2), (raw.len(), 1)] {
+            let feed = Feed::new(
+                false,
+                CaptureLimits {
+                    max_bytes,
+                    max_records,
+                },
+                0,
+            );
+            assert!(feed.push(Input::Frame(config())).is_err());
+            assert!(feed.inbox.lock().unwrap().pending.is_empty());
+        }
+        let mut live = LiveSessionAccumulator::new("hevc", InputFormat::Rtsp);
+        live.push_media_frame(config());
+        let session = live.snapshot();
+        assert_eq!(session.source.as_slice(), &raw);
+        assert_eq!(session.frames.len() + session.sub_units.len(), 2);
+    }
 
     #[test]
     fn strip_transport_discards_tls_and_http_before_the_inbox() {
