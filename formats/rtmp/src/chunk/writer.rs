@@ -27,8 +27,8 @@ use crate::{
 };
 
 use super::{
-    ChunkBasicHeader, ChunkBasicHeaderType, ChunkMessage, ChunkMessageCommonHeader,
-    ChunkMessageHeader, Csid, RtmpChunkMessageBody,
+    ChunkBasicHeader, ChunkBasicHeaderType, ChunkMessage, ChunkMessageCommonHeader, Csid,
+    RtmpChunkMessageBody,
     consts::{MAX_TIMESTAMP, csid},
     errors::ChunkMessageResult,
 };
@@ -48,11 +48,10 @@ pub struct RawOutboundChunk {
 struct WriteContext {
     timestamp: u32,
     timestamp_delta: u32,
-    extended_timestamp_enabled: bool,
+    extended_timestamp: Option<u32>,
     message_length: u32,
     message_stream_id: u32,
     message_type_id: u8,
-    previous_message_header: Option<ChunkMessageHeader>,
 }
 
 type ChunkMessageWriteContext = HashMap<Csid, WriteContext>;
@@ -61,7 +60,7 @@ type ChunkMessageWriteContext = HashMap<Csid, WriteContext>;
 pub struct Writer {
     inner: BytesMut,
     context: ChunkMessageWriteContext,
-    chunk_size: Option<u32>,
+    chunk_size: usize,
     bytes_written: u64,
 }
 
@@ -70,7 +69,7 @@ impl Writer {
         Self {
             inner: BytesMut::with_capacity(4096),
             context: ChunkMessageWriteContext::new(),
-            chunk_size: Some(128),
+            chunk_size: 128,
             bytes_written: 0,
         }
     }
@@ -140,98 +139,60 @@ impl Writer {
             },
         };
 
+        if bytes.len() > 0xFF_FFFF {
+            return Err(super::errors::ChunkMessageError::InvalidMessage(
+                "message exceeds 24-bit RTMP length".into(),
+            ));
+        }
         value.header.message_length = bytes.len() as u32;
-        let msid = value.header.message_stream_id;
-        let msg_type_id = value.header.message_type_id;
-        let ts = value.header.timestamp;
-        let (basic_header, message_header) = self.justify_message_type(&value.header);
-        let csid = basic_header.chunk_stream_id;
-
-        match self.chunk_size {
-            None => {
-                let hdr_start = self.inner.len();
-                self.write_basic_header(&basic_header)?;
-                self.write_message_header(&message_header, csid)?;
-                let hdr_end = self.inner.len();
-                if let Some(ref mut cb) = observer {
-                    cb(RawOutboundChunk {
-                        csid,
-                        msid,
-                        msg_type_id,
-                        timestamp: ts,
-                        fmt: basic_header.fmt,
-                        raw_header: Bytes::copy_from_slice(&self.inner[hdr_start..hdr_end]),
-                        raw_chunk_data: bytes.clone(),
-                    });
-                }
-
-                self.inner.extend_from_slice(&bytes);
-
-                self.bytes_written += (bytes.len() + (hdr_end - hdr_start)) as u64;
+        let mut basic = value.header.basic_header.clone();
+        let csid = basic.chunk_stream_id;
+        let mut offset = 0;
+        // Empty messages still need one header. Continuations repeat exactly
+        // the extended field of the initial header (absolute or delta).
+        let mut extended = None;
+        loop {
+            let start = self.inner.len();
+            if offset == 0 {
+                extended = self.write_first_header(&mut basic, &value.header)?;
+            } else {
+                basic.fmt = 3;
+                self.write_basic_header(&basic);
             }
-            Some(len) => {
-                let chunk_len = (len as usize).max(1);
-                let first_len = min(bytes.len(), chunk_len);
-                let hdr_start = self.inner.len();
-                self.write_basic_header(&basic_header)?;
-                self.write_message_header(&message_header, csid)?;
-                let hdr_end = self.inner.len();
-                let first_slice = bytes.slice(..first_len);
-                if let Some(ref mut cb) = observer {
-                    cb(RawOutboundChunk {
-                        csid,
-                        msid,
-                        msg_type_id,
-                        timestamp: ts,
-                        fmt: basic_header.fmt,
-                        raw_header: Bytes::copy_from_slice(&self.inner[hdr_start..hdr_end]),
-                        raw_chunk_data: first_slice,
-                    });
-                }
-
-                self.inner.extend_from_slice(&bytes[..first_len]);
-
-                self.bytes_written += (first_len + (hdr_end - hdr_start)) as u64;
-
-                let mut offset = first_len;
-                while offset < bytes.len() {
-                    let end = min(offset + chunk_len, bytes.len());
-                    let cont_hdr = ChunkBasicHeader {
-                        fmt: 3,
-                        header_type: basic_header.header_type.clone(),
-                        chunk_stream_id: csid,
-                    };
-                    let cont_hdr_start = self.inner.len();
-                    self.write_basic_header(&cont_hdr)?;
-                    if ts >= MAX_TIMESTAMP {
-                        ByteWriter::new(&mut self.inner).write_u32_be(ts);
-                    }
-                    let cont_hdr_end = self.inner.len();
-                    if let Some(ref mut cb) = observer {
-                        cb(RawOutboundChunk {
-                            csid,
-                            msid,
-                            msg_type_id,
-                            timestamp: ts,
-                            fmt: 3,
-                            raw_header: Bytes::copy_from_slice(
-                                &self.inner[cont_hdr_start..cont_hdr_end],
-                            ),
-                            raw_chunk_data: bytes.slice(offset..end),
-                        });
-                    }
-                    self.inner.extend_from_slice(&bytes[offset..end]);
-                    self.bytes_written += ((end - offset) + (cont_hdr_end - cont_hdr_start)) as u64;
-                    offset = end;
-                }
+            if let Some(timestamp) = extended {
+                ByteWriter::new(&mut self.inner).write_u32_be(timestamp);
             }
+
+            let end = min(offset + self.chunk_size, bytes.len());
+            if let Some(cb) = &mut observer {
+                cb(RawOutboundChunk {
+                    csid,
+                    msid: value.header.message_stream_id,
+                    msg_type_id: value.header.message_type_id,
+                    timestamp: value.header.timestamp,
+                    fmt: basic.fmt,
+                    raw_header: Bytes::copy_from_slice(&self.inner[start..]),
+                    raw_chunk_data: bytes.slice(offset..end),
+                });
+            }
+            self.inner.extend_from_slice(&bytes[offset..end]);
+            self.bytes_written += (self.inner.len() - start) as u64;
+            if end == bytes.len() {
+                break;
+            }
+            offset = end;
         }
         Ok(bytes)
     }
 
     pub fn write_set_chunk_size(&mut self, chunk_size: u32) -> ChunkMessageResult<()> {
-        self.chunk_size = Some(chunk_size);
-
+        let chunk_size =
+            (chunk_size & 0x7FFF_FFFF).min(crate::protocol_control::consts::MAX_CHUNK_SIZE);
+        if chunk_size == 0 {
+            return Err(super::errors::ChunkMessageError::InvalidMessage(
+                "invalid zero chunk size".into(),
+            ));
+        }
         self.write(
             ChunkMessage {
                 header: Self::make_protocol_control_common_header(
@@ -239,13 +200,12 @@ impl Writer {
                     ProtocolControlMessageType::SetChunkSize,
                 )?,
                 chunk_message_body: RtmpChunkMessageBody::ProtocolControl(
-                    ProtocolControlMessage::SetChunkSize(SetChunkSize {
-                        chunk_size: chunk_size & 0x7FFF_FFFF,
-                    }),
+                    ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
                 ),
             },
             amf_formats::Version::Amf0,
         )?;
+        self.chunk_size = chunk_size as usize;
         Ok(())
     }
 
@@ -846,119 +806,67 @@ impl Writer {
         )
     }
 
-    fn justify_message_type(
+    fn write_first_header(
         &mut self,
-        value: &ChunkMessageCommonHeader,
-    ) -> (ChunkBasicHeader, ChunkMessageHeader) {
-        let basic_header = value.basic_header.clone();
+        basic: &mut ChunkBasicHeader,
+        message: &ChunkMessageCommonHeader,
+    ) -> ChunkMessageResult<Option<u32>> {
+        let csid = basic.chunk_stream_id;
+        let previous = self.context.get(&csid).filter(|ctx| {
+            ctx.message_stream_id == message.message_stream_id && message.timestamp >= ctx.timestamp
+        });
 
-        // no context at all, this must be the first message of this chunk stream
-        if !self.context.contains_key(&basic_header.chunk_stream_id) {
-            return (
-                basic_header,
-                ChunkMessageHeader::Type0(super::ChunkMessageHeaderType0 {
-                    timestamp: value.timestamp,
-                    message_length: value.message_length,
-                    message_type_id: value.message_type_id,
-                    message_stream_id: value.message_stream_id,
-                }),
-            );
-        }
-
-        let Some(ctx) = self.context.get_mut(&basic_header.chunk_stream_id) else {
-            return (
-                basic_header,
-                ChunkMessageHeader::Type0(super::ChunkMessageHeaderType0 {
-                    timestamp: value.timestamp,
-                    message_length: value.message_length,
-                    message_type_id: value.message_type_id,
-                    message_stream_id: value.message_stream_id,
-                }),
-            );
+        // A new stream or a timestamp rollback requires an absolute header.
+        let delta = previous.map_or(0, |ctx| message.timestamp - ctx.timestamp);
+        basic.fmt = match previous {
+            None => 0,
+            Some(ctx)
+                if ctx.message_type_id != message.message_type_id
+                    || ctx.message_length != message.message_length =>
+            {
+                1
+            }
+            Some(ctx) if ctx.timestamp_delta != delta => 2,
+            Some(_) => 3,
         };
-
-        let Some(previous_message_header) = ctx.previous_message_header.as_ref() else {
-            return (
-                basic_header,
-                ChunkMessageHeader::Type0(super::ChunkMessageHeaderType0 {
-                    timestamp: value.timestamp,
-                    message_length: value.message_length,
-                    message_type_id: value.message_type_id,
-                    message_stream_id: value.message_stream_id,
-                }),
-            );
-        };
-
-        // Non-monotonic timestamp rollback MUST emit an absolute Type 0 header rather than underflowing delta!
-        if value.timestamp < ctx.timestamp || ctx.message_stream_id != value.message_stream_id {
-            return (
-                basic_header,
-                ChunkMessageHeader::Type0(super::ChunkMessageHeaderType0 {
-                    timestamp: value.timestamp,
-                    message_length: value.message_length,
-                    message_type_id: value.message_type_id,
-                    message_stream_id: value.message_stream_id,
-                }),
-            );
-        }
-
-        let delta = value.timestamp - ctx.timestamp;
-
-        if let ChunkMessageHeader::Type0(_) = previous_message_header
-            && ctx.message_length == value.message_length
-            && ctx.message_type_id == value.message_type_id
-            && delta == 0
-        {
-            ctx.timestamp_delta = 0;
-            return (
-                ChunkBasicHeader {
-                    fmt: 3,
-                    ..basic_header
-                },
-                ChunkMessageHeader::Type3(super::ChunkMessageHeaderType3 {}),
-            );
-        }
-
-        if ctx.message_length == value.message_length
-            && ctx.message_type_id == value.message_type_id
-            && !matches!(previous_message_header, ChunkMessageHeader::Type0(_))
-            && ctx.timestamp_delta == delta
-        {
-            (
-                ChunkBasicHeader {
-                    fmt: 3,
-                    ..basic_header
-                },
-                ChunkMessageHeader::Type3(super::ChunkMessageHeaderType3 {}),
-            )
-        } else if ctx.message_length == value.message_length
-            && ctx.message_type_id == value.message_type_id
-        {
-            (
-                ChunkBasicHeader {
-                    fmt: 2,
-                    ..basic_header
-                },
-                ChunkMessageHeader::Type2(super::ChunkMessageHeaderType2 {
-                    timestamp_delta: delta,
-                }),
-            )
+        let field = if basic.fmt == 0 {
+            message.timestamp
         } else {
-            (
-                ChunkBasicHeader {
-                    fmt: 1,
-                    ..basic_header
-                },
-                ChunkMessageHeader::Type1(super::ChunkMessageHeaderType1 {
-                    timestamp_delta: delta,
-                    message_length: value.message_length,
-                    message_type_id: value.message_type_id,
-                }),
-            )
+            delta
+        };
+        let extended = if basic.fmt == 3 {
+            previous.and_then(|ctx| ctx.extended_timestamp)
+        } else {
+            (field >= MAX_TIMESTAMP).then_some(field)
+        };
+        self.write_basic_header(basic);
+        let mut writer = ByteWriter::new(&mut self.inner);
+        if basic.fmt < 3 {
+            writer.write_u24_be(field.min(MAX_TIMESTAMP))?;
         }
+        if basic.fmt < 2 {
+            writer.write_u24_be(message.message_length)?;
+            writer.write_u8(message.message_type_id);
+        }
+        if basic.fmt == 0 {
+            writer.write_u32_le(message.message_stream_id);
+        }
+
+        self.context.insert(
+            csid,
+            WriteContext {
+                timestamp: message.timestamp,
+                timestamp_delta: delta,
+                extended_timestamp: extended,
+                message_length: message.message_length,
+                message_stream_id: message.message_stream_id,
+                message_type_id: message.message_type_id,
+            },
+        );
+        Ok(extended)
     }
 
-    fn write_basic_header(&mut self, header: &ChunkBasicHeader) -> ChunkMessageResult<()> {
+    fn write_basic_header(&mut self, header: &ChunkBasicHeader) {
         self.inner.reserve(20);
         let mut w = ByteWriter::new(&mut self.inner);
         match header.header_type {
@@ -972,119 +880,11 @@ impl Writer {
                 w.write_u8((header.chunk_stream_id - 64) as u8);
             }
             ChunkBasicHeaderType::Type3 => {
-                let first_byte = (header.fmt << 6) | 0b0011_1111;
+                let first_byte = (header.fmt << 6) | 1;
                 w.write_u8(first_byte);
-                w.write_u16_be((header.chunk_stream_id - 64) as u16);
+                w.write_u16_le((header.chunk_stream_id - 64) as u16);
             }
         }
-        Ok(())
-    }
-
-    fn write_message_header(
-        &mut self,
-        header: &ChunkMessageHeader,
-        csid: Csid,
-    ) -> ChunkMessageResult<()> {
-        self.inner.reserve(20);
-        match header {
-            ChunkMessageHeader::Type0(header) => {
-                let extended_timestamp_enabled = header.timestamp >= MAX_TIMESTAMP;
-                let timestamp_field = header.timestamp.min(MAX_TIMESTAMP);
-                {
-                    let mut w = ByteWriter::new(&mut self.inner);
-                    w.write_u24_be(timestamp_field)?;
-                    w.write_u24_be(header.message_length)?;
-                    w.write_u8(header.message_type_id);
-                    w.write_u32_le(header.message_stream_id);
-                    if extended_timestamp_enabled {
-                        w.write_u32_be(header.timestamp);
-                    }
-                }
-
-                let ctx = self.context.entry(csid).or_default();
-                ctx.extended_timestamp_enabled = extended_timestamp_enabled;
-                ctx.timestamp = header.timestamp;
-                ctx.message_length = header.message_length;
-                ctx.message_stream_id = header.message_stream_id;
-                ctx.message_type_id = header.message_type_id;
-                ctx.timestamp_delta = 0;
-                ctx.previous_message_header = Some(ChunkMessageHeader::Type0(header.clone()));
-            }
-            ChunkMessageHeader::Type1(header) => {
-                if !self.context.contains_key(&csid) {
-                    return Err(super::errors::ChunkMessageError::InvalidMessageHead(
-                        format!(
-                            "invalid message header, got a type 1 header: {:?} while no context found for csid: {}",
-                            header, csid
-                        ),
-                    ));
-                }
-
-                let extended_timestamp_enabled = header.timestamp_delta >= MAX_TIMESTAMP;
-                let timestamp_delta_field = header.timestamp_delta.min(MAX_TIMESTAMP);
-                {
-                    let mut w = ByteWriter::new(&mut self.inner);
-                    w.write_u24_be(timestamp_delta_field)?;
-                    w.write_u24_be(header.message_length)?;
-                    w.write_u8(header.message_type_id);
-                    if extended_timestamp_enabled {
-                        w.write_u32_be(header.timestamp_delta);
-                    }
-                }
-
-                let ctx = self.context.get_mut(&csid).expect("checked contains_key");
-                ctx.extended_timestamp_enabled = extended_timestamp_enabled;
-                ctx.timestamp_delta = header.timestamp_delta;
-                ctx.timestamp = ctx.timestamp.wrapping_add(header.timestamp_delta);
-                ctx.message_length = header.message_length;
-                ctx.message_type_id = header.message_type_id;
-                ctx.previous_message_header = Some(ChunkMessageHeader::Type1(header.clone()));
-            }
-            ChunkMessageHeader::Type2(header) => {
-                if !self.context.contains_key(&csid) {
-                    return Err(super::errors::ChunkMessageError::InvalidMessageHead(
-                        format!(
-                            "invalid message header, got a type 2 header: {:?} while no context found for csid: {}",
-                            header, csid
-                        ),
-                    ));
-                }
-
-                let extended_timestamp_enabled = header.timestamp_delta >= MAX_TIMESTAMP;
-                let timestamp_delta_field = header.timestamp_delta.min(MAX_TIMESTAMP);
-                {
-                    let mut w = ByteWriter::new(&mut self.inner);
-                    w.write_u24_be(timestamp_delta_field)?;
-                    if extended_timestamp_enabled {
-                        w.write_u32_be(header.timestamp_delta);
-                    }
-                }
-
-                let ctx = self.context.get_mut(&csid).expect("checked contains_key");
-                ctx.extended_timestamp_enabled = extended_timestamp_enabled;
-                ctx.timestamp_delta = header.timestamp_delta;
-                ctx.timestamp = ctx.timestamp.wrapping_add(header.timestamp_delta);
-                ctx.previous_message_header = Some(ChunkMessageHeader::Type2(header.clone()));
-            }
-            ChunkMessageHeader::Type3(header) => {
-                if let Some(ctx) = self.context.get_mut(&csid) {
-                    if ctx.extended_timestamp_enabled {
-                        let ts_delta = ctx.timestamp_delta;
-                        ByteWriter::new(&mut self.inner).write_u32_be(ts_delta);
-                    }
-                    ctx.timestamp = ctx.timestamp.wrapping_add(ctx.timestamp_delta);
-                    ctx.previous_message_header = Some(ChunkMessageHeader::Type3(header.clone()));
-                } else {
-                    return Err(super::errors::ChunkMessageError::InvalidMessageHead(
-                        format!(
-                            "invalid message header, got a type 3 header: {:?} while no context found for csid: {}",
-                            header, csid
-                        ),
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1155,5 +955,129 @@ mod tests {
         }
         assert!(wire.is_empty());
         assert_eq!(decoded_ts, vec![50, 100, 133, 167, 201, 50]);
+    }
+
+    #[test]
+    fn continuations_use_the_timestamp_field_of_their_message_header() {
+        let mut writer = Writer::new();
+        let mut reader = Reader::new();
+        writer.write_set_chunk_size(4).unwrap();
+        let mut wire = writer.take_bytes();
+        assert!(reader.read(&mut wire, false).unwrap().is_some());
+        reader.set_chunk_size(4);
+
+        // Absolute, repeated absolute, short delta above the 24-bit limit, long delta.
+        for (index, ts) in [
+            MAX_TIMESTAMP,
+            MAX_TIMESTAMP,
+            MAX_TIMESTAMP + 33,
+            2 * MAX_TIMESTAMP + 33,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = Bytes::from(vec![index as u8; 9]);
+            writer
+                .write_video_on_stream(7, payload.clone(), ts)
+                .unwrap();
+            let mut wire = writer.take_bytes();
+            let mut captured = BytesMut::new();
+            let mut count = 0;
+            loop {
+                let step = reader
+                    .read_s2c_step(&mut wire, &HashMap::new(), true)
+                    .unwrap()
+                    .unwrap();
+                let chunk = step.raw_chunk.unwrap();
+                assert_eq!(chunk.timestamp, ts);
+                assert_eq!(chunk.msid, 7);
+                if count > 0 {
+                    assert_eq!(chunk.fmt, 3);
+                    if index == 2 {
+                        assert_eq!(chunk.raw_header.len(), 1);
+                    } else {
+                        assert_eq!(&chunk.raw_header[1..], &MAX_TIMESTAMP.to_be_bytes());
+                    }
+                }
+                count += 1;
+                captured.extend_from_slice(&chunk.raw_chunk_data);
+                if let Some((message, raw)) = step.completed {
+                    assert_eq!(message.header.timestamp, ts);
+                    assert_eq!(raw.as_ref(), Some(&payload));
+                    break;
+                }
+            }
+            assert_eq!(count, 3);
+            assert_eq!(captured.freeze(), payload);
+            assert!(wire.is_empty());
+        }
+    }
+
+    #[test]
+    fn chunk_size_changes_take_effect_after_the_control_message() {
+        let mut writer = Writer::new();
+        let mut reader = Reader::new();
+        for size in [1, 8] {
+            writer.write_set_chunk_size(size).unwrap();
+            let mut wire = writer.take_bytes();
+            loop {
+                match reader.read(&mut wire, false) {
+                    Err(ChunkMessageError::IncompleteChunk) => continue,
+                    Ok(Some(msg)) => {
+                        assert!(
+                            matches!(msg.chunk_message_body, RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(value)) if value.chunk_size == size)
+                        );
+                        reader.set_chunk_size(size as usize);
+                        break;
+                    }
+                    result => panic!("unexpected chunk size result {result:?}"),
+                }
+            }
+            assert!(wire.is_empty());
+        }
+    }
+
+    #[test]
+    fn observed_wire_matches_reader_at_chunk_stream_id_boundaries() {
+        for csid in [2, 63, 64, 319, 320, 321, 65599] {
+            let mut writer = Writer::new();
+            let mut captured = BytesMut::new();
+            let message = ChunkMessage {
+                header: ChunkMessageCommonHeader {
+                    basic_header: ChunkBasicHeader::new(0, csid).unwrap(),
+                    timestamp: 42,
+                    message_length: 0,
+                    message_type_id: RtmpMessageType::Video.into(),
+                    message_stream_id: 1,
+                    extended_timestamp_enabled: false,
+                },
+                chunk_message_body: RtmpChunkMessageBody::RtmpUserMessage(Box::new(
+                    RtmpUserMessageBody::Video {
+                        payload: Bytes::from(vec![0x18; 130]),
+                    },
+                )),
+            };
+            writer
+                .write_observed(
+                    message,
+                    amf_formats::Version::Amf0,
+                    Some(|chunk: RawOutboundChunk| {
+                        assert_eq!(chunk.csid, csid);
+                        captured.extend_from_slice(&chunk.raw_header);
+                        captured.extend_from_slice(&chunk.raw_chunk_data);
+                    }),
+                )
+                .unwrap();
+            assert_eq!(captured, writer.take_bytes());
+            let mut reader = Reader::new();
+            assert!(matches!(
+                reader.read(&mut captured, false),
+                Err(ChunkMessageError::IncompleteChunk)
+            ));
+            let decoded = reader.read(&mut captured, false).unwrap().unwrap();
+            assert_eq!(decoded.header.basic_header.chunk_stream_id(), csid);
+            assert_eq!(decoded.header.message_length, 130);
+            assert!(captured.is_empty());
+        }
     }
 }
