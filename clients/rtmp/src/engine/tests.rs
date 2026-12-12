@@ -1,0 +1,105 @@
+use client_utils::tap::{MemoryTap, NoopTap, TapEvent, TapQosEvent};
+use media_core::MediaFrame;
+use rtmp_formats::message::RtmpUserMessageBody;
+use tokio_util::bytes::Bytes;
+
+use super::*;
+
+#[test]
+fn pull_keeps_enhanced_aac_format_across_tags() {
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/aac").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    for (ts, body) in [
+        (0, b"\x90mp4a\x12\x08".as_slice()),
+        (20, b"\x97\x02\x07\xa1\x20\x01mp4a\x01\x02\x03"),
+    ] {
+        engine
+            .handle_inbound_media(
+                now,
+                ts,
+                RtmpUserMessageBody::Audio {
+                    payload: Bytes::from_static(body),
+                },
+                &ChunkUnits::new(),
+                &mut NoopTap,
+            )
+            .unwrap();
+    }
+    let Some(RtmpClientEvent::MediaFrame(item)) = engine.events.pop_back() else {
+        panic!("expected media")
+    };
+    let MediaFrame::Audio {
+        frame_info,
+        payload,
+    } = item.frame
+    else {
+        panic!("expected AAC")
+    };
+    assert_eq!(frame_info.format.sample_rate.as_hz(), 44_100);
+    assert_eq!(frame_info.format.channels.count(), 1);
+    assert_eq!(frame_info.timestamp_nano, 20_500_000);
+    assert_eq!(payload.as_ref(), &[1, 2, 3]);
+}
+
+#[test]
+fn aggregate_frames_retain_their_shared_chunk_lineage_and_relative_time() {
+    use flv_formats::tag::flv_tag_header::{FLVTagHeader, FLVTagType};
+    use wire_codec::{ByteWriter, WireEncode};
+
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/aac").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::Playing { stream_id: 7 };
+    let mut aggregate = BytesMut::new();
+    for (timestamp, tag) in [(400, b"\xaf\x00\x12\x08"), (420, b"\xaf\x01\x01\x02")] {
+        FLVTagHeader {
+            tag_type: FLVTagType::Audio,
+            data_size: tag.len() as u32,
+            timestamp,
+            filter_enabled: false,
+        }
+        .encode(&mut ByteWriter::new(&mut aggregate))
+        .unwrap();
+        aggregate.extend_from_slice(tag);
+        ByteWriter::new(&mut aggregate).write_u32_be(11 + tag.len() as u32);
+    }
+    let mut tap = MemoryTap::new();
+    let units = ChunkUnits::from_slice(&[TapUnitId(1), TapUnitId(3)]);
+    engine
+        .handle_inbound_media(
+            now,
+            120,
+            RtmpUserMessageBody::Aggregate {
+                payload: aggregate.freeze(),
+            },
+            &units,
+            &mut tap,
+        )
+        .unwrap();
+    assert_eq!(engine.frames_received(), 2);
+    let events = tap.snapshot();
+    assert_eq!(events.len(), 2);
+    for ((_, event), timestamp) in events.into_iter().zip([120, 140]) {
+        let Some(RtmpClientEvent::MediaFrame(item)) = engine.events.pop_front() else {
+            panic!("missing demuxed frame");
+        };
+        assert_eq!(
+            item.frame.get_presentation_timestamp_ns(),
+            timestamp * 1_000_000
+        );
+        assert!(
+            matches!(event, TapEvent::Qos(TapQosEvent::FrameLineage {units: ids, frame_seq, ..})
+            if ids == units && frame_seq == item.frame_seq)
+        );
+    }
+}
