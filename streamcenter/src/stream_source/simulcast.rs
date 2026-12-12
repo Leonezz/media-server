@@ -1,0 +1,275 @@
+//! Per-RID caches and subscriber switching at decoder boundaries.
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    errors::{StreamCenterError, StreamCenterResult},
+    events::LayerSelectionResult,
+    gop::{CacheUpdate, GopQueue, MediaFrame},
+    obs::StreamSourceObs,
+};
+
+use super::{
+    StreamIdentifier, SubscribeHandler, SubscriberLayerState,
+    timeline::{FrameUpdate, Timeline, VideoContinuity},
+};
+
+const LAYER_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Debug)]
+struct Layer {
+    cache: GopQueue,
+    video: VideoContinuity,
+    pixel_area: u64,
+    order: usize,
+}
+
+impl Layer {
+    fn active(&self, now: Instant) -> bool {
+        self.cache.video_config.is_some()
+            && self
+                .video
+                .last_frame_at
+                .is_some_and(|last| now.saturating_duration_since(last) < LAYER_STALL_TIMEOUT)
+    }
+
+    fn rank(&self) -> (Reverse<u64>, usize) {
+        (Reverse(self.pixel_area), self.order)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Layers(HashMap<String, Layer>);
+
+impl Layers {
+    pub(super) fn declare(&mut self, rids: Vec<String>) {
+        for rid in rids {
+            self.get_or_insert(&rid);
+        }
+    }
+
+    fn get_or_insert(&mut self, rid: &str) -> &mut Layer {
+        if !self.0.contains_key(rid) {
+            self.0.insert(
+                rid.to_owned(),
+                Layer {
+                    cache: GopQueue::new(60_000, 4000),
+                    video: VideoContinuity::default(),
+                    pixel_area: 0,
+                    order: self.0.len(),
+                },
+            );
+        }
+        self.0.get_mut(rid).unwrap()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn id(&self, rid: &str) -> Option<&str> {
+        self.0.get_key_value(rid).map(|(key, _)| key.as_str())
+    }
+
+    pub(super) fn cache(&self, rid: &str) -> Option<&GopQueue> {
+        self.0.get(rid).map(|layer| &layer.cache)
+    }
+
+    pub(super) fn record(
+        &mut self,
+        rid: &str,
+        frame: &MediaFrame,
+        now: Instant,
+    ) -> Option<CacheUpdate> {
+        let layer = self.get_or_insert(rid);
+        if let MediaFrame::VideoConfig { config, .. } = frame {
+            layer.pixel_area = config
+                .dimensions()
+                .map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+        }
+        let update = layer.cache.append_frame(frame.clone());
+        layer.video.observe(frame, update, now).then_some(update)
+    }
+
+    fn ordered(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.0.keys().cloned().collect();
+        ids.sort_by_key(|rid| self.0[rid].rank());
+        ids
+    }
+
+    pub(super) fn best(&self, now: Instant) -> Option<&str> {
+        self.0
+            .iter()
+            .min_by_key(|(_, layer)| {
+                let unseen =
+                    layer.video.last_frame_at.is_none() && layer.cache.video_config.is_none();
+                (!layer.active(now), unseen, layer.rank())
+            })
+            .map(|(rid, _)| rid.as_str())
+    }
+}
+
+impl SubscriberLayerState {
+    pub(super) fn select(
+        &mut self,
+        timeline: &Timeline,
+        preferred: Option<String>,
+        now: Instant,
+    ) -> StreamCenterResult<LayerSelectionResult> {
+        let mut available = timeline.layers.ordered();
+        if let Some(codec) = self.codec {
+            available.retain(|rid| {
+                timeline
+                    .snapshot
+                    .for_layer(Some(rid))
+                    .codec()
+                    .is_none_or(|other| codec == other)
+            });
+        }
+        if let Some(rid) = &preferred
+            && !available.contains(rid)
+        {
+            return Err(StreamCenterError::InvalidLayer(rid.clone()));
+        }
+        let target = preferred.clone().or_else(|| {
+            timeline
+                .layers
+                .best(now)
+                .map(str::to_owned)
+                .filter(|rid| available.contains(rid))
+                .or_else(|| available.first().cloned())
+        });
+        self.pending_layer = target.filter(|rid| Some(rid) != self.active_layer.as_ref());
+        self.preferred_layer = preferred.clone();
+        Ok(LayerSelectionResult {
+            active_layer: self.active_layer.clone(),
+            target_layer: preferred,
+            available_layers: available,
+            switch_count: self.switch_count,
+        })
+    }
+}
+
+impl SubscribeHandler {
+    /// Skip ineligible frames without treating them as a send failure.
+    pub(super) fn forward(
+        &mut self,
+        stream: &StreamIdentifier,
+        frame: &MediaFrame,
+        timeline: &Timeline,
+        update: &FrameUpdate,
+        now: Instant,
+        requests: &mut Vec<String>,
+    ) -> bool {
+        if (self.parsed_context.audio_only && frame.is_video())
+            || (self.parsed_context.video_only && frame.is_audio())
+        {
+            return true;
+        }
+        if let Some(rid) = frame.video_layer() {
+            let state = &mut self.layer_state;
+            if let Some(codec) = state.codec
+                && timeline
+                    .snapshot
+                    .for_layer(Some(rid))
+                    .codec()
+                    .is_some_and(|actual| actual != codec)
+            {
+                return true;
+            }
+
+            if state.active_layer.is_none() {
+                // A source can reveal or activate a new RID after a viewer joins.
+                state.pending_layer = state
+                    .preferred_layer
+                    .clone()
+                    .or_else(|| update.best.clone());
+            } else if state.pending_layer.is_none()
+                && let Some(active) = &state.active_layer
+            {
+                if !timeline
+                    .layers
+                    .0
+                    .get(active)
+                    .is_some_and(|layer| layer.active(now))
+                    && let Some(best) = &update.best
+                    && best != active
+                    && state.codec.is_none_or(|codec| {
+                        timeline.snapshot.for_layer(Some(best)).codec() == Some(codec)
+                    })
+                {
+                    state.pending_layer = Some(best.clone());
+                    if !requests.contains(best) {
+                        requests.push(best.clone());
+                    }
+                } else if state.preferred_layer.is_none()
+                    && update.primary
+                    && active != rid
+                    && frame.is_video_key_frame()
+                {
+                    state.pending_layer = Some(rid.to_owned());
+                }
+            }
+            if frame.is_video_key_frame() && state.pending_layer.as_deref() == Some(rid) {
+                return self.activate(stream, timeline, rid, frame, now);
+            }
+            if state.active_layer.as_deref() != Some(rid) {
+                return true;
+            }
+        }
+        if frame.is_metadata()
+            && let Some(rid) = self
+                .layer_state
+                .active_layer
+                .as_deref()
+                .or(self.layer_state.pending_layer.as_deref())
+            && let Some(metadata) = timeline.view(Some(rid)).metadata()
+        {
+            return self.deliver(stream, &metadata, now);
+        }
+        self.deliver(stream, frame, now)
+    }
+
+    fn activate(
+        &mut self,
+        stream: &StreamIdentifier,
+        timeline: &Timeline,
+        rid: &str,
+        frame: &MediaFrame,
+        now: Instant,
+    ) -> bool {
+        let Some(config) = timeline
+            .layers
+            .cache(rid)
+            .and_then(|cache| cache.video_config.as_ref())
+        else {
+            return true;
+        };
+        if self.data_sender.capacity() < 2 {
+            StreamSourceObs::on_subscriber_send_fail();
+            return false;
+        }
+        let header = MediaFrame::VideoConfig {
+            timestamp_nano: frame.get_presentation_timestamp_ns(),
+            config: Box::new(config.clone()),
+            layer_id: Some(rid.to_owned()),
+        };
+        if !self.deliver(stream, &header, now) || !self.deliver(stream, frame, now) {
+            return false;
+        }
+        let state = &mut self.layer_state;
+        if state
+            .active_layer
+            .as_deref()
+            .is_some_and(|prev| prev != rid)
+        {
+            state.switch_count += 1;
+        }
+        state.codec = Some(config.into());
+        state.active_layer = state.pending_layer.take();
+        true
+    }
+}
