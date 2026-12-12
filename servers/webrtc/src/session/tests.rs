@@ -1,6 +1,11 @@
 use std::time::Duration;
 
 use server_utils::contracts::webrtc::IceMode;
+use stream_center::{
+    events::PublishRequest,
+    stream_center::{StreamCenter, StreamCenterHandle},
+    stream_source::{PublishProtocol, StreamIdentifier},
+};
 use stun_formats::{
     attributes::{
         rfc8445::{IceControlling, Priority, UseCandidate},
@@ -9,6 +14,7 @@ use stun_formats::{
     builder::MessageBuilder,
     header::TransactionId,
 };
+use tokio_util::task::AbortOnDropHandle;
 use webrtc_formats::sdp_extension::rfc8122::SetupRole;
 
 use super::*;
@@ -51,7 +57,22 @@ fn make_stun_binding(
         .to_vec()
 }
 
-fn build_test_session(
+pub(super) fn spawn_center() -> (StreamCenterHandle, AbortOnDropHandle<()>) {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = AbortOnDropHandle::new(tokio::spawn(async move { center.run().await.unwrap() }));
+    (handle, task)
+}
+
+fn stream_id() -> StreamIdentifier {
+    StreamIdentifier {
+        app: "live".into(),
+        stream_name: "test".into(),
+    }
+}
+
+async fn build_test_session(
+    center: &StreamCenterHandle,
     t0: Instant,
     server_cert: &ServerCertificate,
     remote_fingerprint: Option<String>,
@@ -85,11 +106,12 @@ fn build_test_session(
         answer_sdp: String::new(),
     };
 
-    let (sc_tx, _sc_rx) = mpsc::unbounded_channel();
+    let publication = center
+        .publish(PublishRequest::new(PublishProtocol::WebRTC, stream_id()))
+        .await
+        .unwrap();
     let (notify_tx, notify_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
-    let (frame_tx, _frame_rx) = mpsc::channel(8);
-    let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
 
     let (hub, _layer) =
         observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
@@ -107,10 +129,6 @@ fn build_test_session(
 
     let session = WebRtcSession::new(
         "test-session".into(),
-        StreamIdentifier {
-            app: "live".into(),
-            stream_name: "test".into(),
-        },
         ice,
         server_cert.dtls_cert.clone(),
         negotiated,
@@ -119,13 +137,9 @@ fn build_test_session(
             v6: None,
             port: 0,
         },
-        sc_tx,
         notify_tx,
         cmd_rx,
-        StreamHandle::Publish(PublishResponse {
-            frame_sender: frame_tx,
-            control_receiver: ctrl_rx,
-        }),
+        StreamHandle::Publish(publication),
         obs,
     )
     .unwrap();
@@ -161,57 +175,50 @@ pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand
 
 #[tokio::test]
 async fn closing_whip_releases_only_its_own_publication() {
-    use stream_center::{
-        errors::StreamCenterError, stream_center::StreamCenter, stream_source::PublishProtocol,
-    };
+    use stream_center::test_support::{StreamCenterEvent, forward};
 
-    let mut center = StreamCenter::new();
-    let tx = center.get_event_sender();
-    let _task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        center.run().await.unwrap()
-    }));
+    let (center, _task) = spawn_center();
     let cert = ServerCertificate::generate().unwrap();
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "test".into(),
-    };
-    let context = HashMap::new();
-    let publish = || StreamCenter::publish(&tx, PublishProtocol::WebRTC, &id, &context);
-    let close = |source| {
-        let (mut session, _, _, _, commands, _notify) =
-            build_test_session(Instant::now(), &cert, None, SetupRole::Passive);
-        session.stream_id = id.clone();
-        session.stream_center_tx = tx.clone();
-        session.stream_handle = StreamHandle::Publish(source);
-        commands.try_send(SessionCommand::Close).unwrap();
-        session.run()
-    };
+    let (session, _, _, _, commands, _notify) =
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
+    let initial = center.describe(&stream_id()).await.unwrap().key();
+    commands.try_send(SessionCommand::Close).unwrap();
+    time::timeout(Duration::from_secs(1), session.run())
+        .await
+        .expect("WHIP close stalled");
 
-    close(publish().await.unwrap()).await;
-    let previous = time::timeout(Duration::from_secs(1), async {
-        loop {
-            match publish().await {
-                Ok(publisher) => break publisher,
-                Err(StreamCenterError::DuplicateStream(_)) => tokio::task::yield_now().await,
-                Err(err) => panic!("unexpected publish error: {err}"),
-            }
-        }
-    })
-    .await
-    .expect("WHIP publication was not released");
+    // No retry loop: normal close confirms the old source has finished.
+    let replacement = center
+        .publish(PublishRequest::new(PublishProtocol::WebRTC, stream_id()))
+        .await
+        .unwrap();
+    assert_ne!(replacement.key(), &initial);
 
-    StreamCenter::unpublish(&tx, &id).await.unwrap();
-    let replacement = publish().await.unwrap();
-    close(previous).await;
-    assert!(StreamCenter::describe(&tx, &id).await.is_ok());
-    assert!(!replacement.frame_sender.is_closed());
+    // A duplicate close delivered after the name is reused only acknowledges
+    // the old publication. The replacement must still accept frames.
+    let (result_sender, reply) = oneshot::channel();
+    forward(
+        &center,
+        StreamCenterEvent::Unpublish {
+            key: initial,
+            result_sender,
+        },
+    )
+    .unwrap();
+    reply.await.unwrap().unwrap();
+    assert_eq!(
+        center.describe(&stream_id()).await.unwrap().key(),
+        *replacement.key()
+    );
+    assert!(!replacement.is_closed());
 }
 
 #[tokio::test]
 async fn full_tcp_queue_does_not_block_patch_and_retries_stun() {
+    let (center, _task) = spawn_center();
     let cert = ServerCertificate::generate().unwrap();
     let (session, src_addr, ufrag, pwd, commands, _notify) =
-        build_test_session(Instant::now(), &cert, None, SetupRole::Passive);
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
     let (tcp, mut outbound) = mpsc::channel(1);
     tcp.try_send(Bytes::from_static(b"busy")).unwrap();
     let run = tokio::spawn(session.run());
@@ -242,9 +249,10 @@ async fn full_tcp_queue_does_not_block_patch_and_retries_stun() {
 
 #[tokio::test]
 async fn closed_tcp_candidate_cannot_tear_down_nominated_udp() {
+    let (center, _task) = spawn_center();
     let cert = ServerCertificate::generate().unwrap();
     let (session, src_addr, ufrag, pwd, commands, _notify) =
-        build_test_session(Instant::now(), &cert, None, SetupRole::Passive);
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
     let run = tokio::spawn(session.run());
     let (tcp, writer) = mpsc::channel(1);
     drop(writer);
@@ -269,19 +277,22 @@ async fn closed_tcp_candidate_cannot_tear_down_nominated_udp() {
         .unwrap();
 }
 
-#[test]
-fn test_dtls_fingerprint_mismatch_aborts_session() {
+#[tokio::test]
+async fn test_dtls_fingerprint_mismatch_aborts_session() {
+    let (center, _task) = spawn_center();
     let t0 = Instant::now();
     let server_cert = ServerCertificate::generate().unwrap();
     let client_cert = ServerCertificate::generate().unwrap();
     let wrong_cert = ServerCertificate::generate().unwrap();
 
     let (mut session, peer_addr, _ufrag, _pwd, _cmd_tx, _notify_rx) = build_test_session(
+        &center,
         t0,
         &server_cert,
         Some(wrong_cert.sha256_fingerprint.clone()),
         SetupRole::Passive,
-    );
+    )
+    .await;
 
     let mut peer_dtls = DtlsSession::new_client(client_cert.dtls_cert.clone(), t0).unwrap();
     let mut to_server = peer_dtls.handle_timeout(t0).unwrap().outgoing_packets;
@@ -324,10 +335,11 @@ fn test_dtls_fingerprint_mismatch_aborts_session() {
 
 #[tokio::test]
 async fn test_session_close_command_emits_closed_notify() {
+    let (center, _task) = spawn_center();
     let t0 = Instant::now();
     let server_cert = ServerCertificate::generate().unwrap();
     let (session, _peer_addr, _ufrag, _pwd, cmd_tx, mut notify_rx) =
-        build_test_session(t0, &server_cert, None, SetupRole::Passive);
+        build_test_session(&center, t0, &server_cert, None, SetupRole::Passive).await;
 
     let handle = tokio::spawn(session.run());
     cmd_tx.send(SessionCommand::Close).await.unwrap();
@@ -339,18 +351,21 @@ async fn test_session_close_command_emits_closed_notify() {
     handle.await.unwrap();
 }
 
-#[test]
-fn test_dtls_active_role_for_passive_offer() {
+#[tokio::test]
+async fn test_dtls_active_role_for_passive_offer() {
+    let (center, _task) = spawn_center();
     let t0 = Instant::now();
     let server_cert = ServerCertificate::generate().unwrap();
     let peer_cert = ServerCertificate::generate().unwrap();
 
     let (mut session, peer_addr, local_ufrag, local_pwd, _cmd_tx, _notify_rx) = build_test_session(
+        &center,
         t0,
         &server_cert,
         Some(peer_cert.sha256_fingerprint.clone()),
         SetupRole::Active,
-    );
+    )
+    .await;
     assert!(!session.engine.is_dtls_server());
 
     // Feed STUN Binding -> nominates pair and automatically initiates active DTLS ClientHello!

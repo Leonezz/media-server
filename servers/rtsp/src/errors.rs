@@ -13,6 +13,8 @@ pub enum RtspServerError {
     ),
     #[error("stream center error: {0}")]
     StreamCenterError(#[from] stream_center::errors::StreamCenterError),
+    #[error("media publication failed: {0}")]
+    Publish(#[from] stream_center::events::PublishError),
     #[error("sdp error: {0}")]
     SdpError(#[from] sdp_formats::errors::SDPError),
     #[error("rtp session error: {0}")]

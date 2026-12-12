@@ -1,12 +1,10 @@
 //! Pull-driven HTTP-FLV session & body stream (`HttpFlvBodyStream`) wrapping [`FlvStreamMuxEngine`].
 //!
-//! Eliminates the intermediate `UnboundedSender<BytesMut>` and spawned relay task so Axum/Hyper
-//! drives `StreamCenter`'s bounded `mpsc::Receiver<MediaFrame>` directly with natural TCP
-//! backpressure and deterministic RAII unsubscribe/observability teardown on client disconnect.
+//! Axum polls the subscription directly. Its HTTP body owns the registration and
+//! releases it on EOF, mux failure or disconnect, even if never polled.
 
 use std::{
     collections::VecDeque,
-    convert::Infallible,
     pin::Pin,
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -16,13 +14,11 @@ use codec_common::audio::AudioCodecCommon;
 use futures::Stream;
 use server_utils::stream_properities::StreamProperties;
 use stream_center::{
-    control::StreamControl,
-    events::{EndpointInfo, MediaReceiver, StreamCenterEvent, SubscribeResponse, TrackState},
+    events::{EndpointInfo, SubscribeRequest, Subscription, TrackState},
     gop::MediaFrame,
-    stream_center::StreamCenter,
+    stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, StreamIdentifier},
 };
-use tokio::sync::mpsc;
 use tokio_util::bytes::Bytes;
 
 use crate::routes::params::{AUDIO_ONLY_KEY, LEGACY_KEY, MOD_EX_KEY, VIDEO_ONLY_KEY};
@@ -41,7 +37,7 @@ pub struct HttpFlvSessionConfig {
 #[derive(Debug)]
 pub struct HttpFlvSession {
     config: HttpFlvSessionConfig,
-    stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     stream_properties: StreamProperties,
     obs: HttpFlvSessionObs,
 }
@@ -49,12 +45,12 @@ pub struct HttpFlvSession {
 impl HttpFlvSession {
     pub fn new(
         config: HttpFlvSessionConfig,
-        stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+        center: StreamCenterHandle,
         stream_properties: StreamProperties,
     ) -> Self {
         Self {
             config,
-            stream_center_event_sender,
+            center,
             stream_properties,
             obs: HttpFlvSessionObs::noop(),
         }
@@ -65,58 +61,46 @@ impl HttpFlvSession {
         self
     }
 
-    pub fn session_id(&self) -> &str {
-        self.obs.session_id()
-    }
-
-    pub async fn subscribe_from_stream_center(&self) -> HttpFlvSessionResult<SubscribeResponse> {
-        StreamCenter::subscribe_with_endpoint(
-            &self.stream_center_event_sender,
-            PlayProtocol::HTTPFLV,
-            &StreamIdentifier {
-                stream_name: self.stream_properties.stream_name.clone(),
-                app: self.stream_properties.app.clone(),
-            },
-            EndpointInfo::new(Some(self.obs.session_id().to_owned()), None),
-            &self.stream_properties.stream_context,
-        )
-        .await
-        .map_err(|err| err.into())
-    }
-
-    /// Convert this subscribed HTTP-FLV session into a pull-driven HTTP response body `Stream`.
-    pub async fn into_body_stream(
-        self,
-        mut response: SubscribeResponse,
-    ) -> HttpFlvSessionResult<HttpFlvBodyStream> {
-        let stream_key = format!(
-            "{}/{}",
-            self.stream_properties.app, self.stream_properties.stream_name
-        );
-        let _ = response
-            .control_sender
-            .try_send(StreamControl::RequestKeyFrame);
-        let query = &self.stream_properties.stream_context;
+    pub async fn into_body_stream(self) -> HttpFlvSessionResult<HttpFlvBodyStream> {
+        let id = StreamIdentifier {
+            stream_name: self.stream_properties.stream_name,
+            app: self.stream_properties.app,
+        };
+        let query = self.stream_properties.stream_context;
         let enabled = |key| {
             query
                 .get(key)
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         };
         let legacy_compat = enabled(LEGACY_KEY);
-        let allow_audio = !query.contains_key(VIDEO_ONLY_KEY) && response.has_audio;
-        let mut audio_codec = response.snapshot.audio.codec();
+        let emit_mod_ex = !legacy_compat && enabled(MOD_EX_KEY);
+        let video_requested = !query.contains_key(AUDIO_ONLY_KEY);
+        let audio_requested = !query.contains_key(VIDEO_ONLY_KEY);
+        let mut subscription = self
+            .center
+            .subscribe(SubscribeRequest {
+                endpoint: EndpointInfo::new(Some(self.obs.session_id().to_owned()), None),
+                context: query,
+                ..SubscribeRequest::new(PlayProtocol::HTTPFLV, id)
+            })
+            .await?;
+        let stream_key = subscription.publication().stream_id.to_string();
+        if let Err(error) = subscription.request_keyframe() {
+            tracing::debug!(%error, "HTTP-FLV keyframe request was not delivered");
+        }
+        let allow_audio = audio_requested && subscription.has_audio();
+        let mut audio_codec = subscription.snapshot().audio.codec();
         let mut pending = VecDeque::new();
 
         // A legacy FLV header is immutable. Wait briefly for the first audio declaration
         // when a publisher has just connected. Preserve ordering and bound the lookahead.
-        if legacy_compat && allow_audio && response.snapshot.audio == TrackState::Unknown {
+        if legacy_compat && allow_audio && subscription.snapshot().audio == TrackState::Unknown {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
             while pending.len() < 32 && audio_codec.is_none() {
-                let Ok(Some(frame)) =
-                    tokio::time::timeout_at(deadline, response.media_receiver.recv()).await
-                else {
+                let Ok(next) = tokio::time::timeout_at(deadline, subscription.recv()).await else {
                     break;
                 };
+                let Some(frame) = next? else { break };
                 audio_codec = match &frame {
                     MediaFrame::AudioConfig { config, .. } => Some(config.as_ref().into()),
                     MediaFrame::Audio { frame_info, .. } => Some(frame_info.codec_id),
@@ -127,16 +111,16 @@ impl HttpFlvSession {
         }
         let plan = FlvStreamMuxConfig {
             chunk_size: self.config.chunk_size as usize,
-            has_video: !query.contains_key(AUDIO_ONLY_KEY) && response.has_video,
+            has_video: video_requested && subscription.has_video(),
             has_audio: allow_audio
                 && (!legacy_compat || audio_codec == Some(AudioCodecCommon::AAC)),
-            emit_mod_ex: !legacy_compat && enabled(MOD_EX_KEY),
+            emit_mod_ex,
             legacy_compat,
         };
         let engine = FlvStreamMuxEngine::new(plan)?;
         self.obs.on_connected(
             &stream_key,
-            response.subscribe_id,
+            subscription.id(),
             plan.has_video,
             plan.has_audio,
             plan.emit_mod_ex,
@@ -145,50 +129,46 @@ impl HttpFlvSession {
         Ok(HttpFlvBodyStream {
             engine,
             pending,
-            media_receiver: response.media_receiver,
+            subscription: Some(subscription),
             stream_key,
             obs: self.obs,
-            closed: false,
         })
     }
 }
 
 pub struct HttpFlvBodyStream {
     engine: FlvStreamMuxEngine,
-    media_receiver: MediaReceiver,
+    subscription: Option<Subscription>,
     pending: VecDeque<MediaFrame>,
     stream_key: String,
     obs: HttpFlvSessionObs,
-    closed: bool,
 }
 
 impl HttpFlvBodyStream {
     fn teardown(&mut self, reason: &'static str) {
-        if self.closed {
-            return;
+        if self.subscription.take().is_some() {
+            self.obs.close(&self.stream_key, reason);
         }
-        self.closed = true;
-        self.obs.close(&self.stream_key, reason);
     }
 }
 
 impl Stream for HttpFlvBodyStream {
-    type Item = Result<Bytes, Infallible>;
+    type Item = HttpFlvSessionResult<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
-        if this.closed {
+        let Some(subscription) = &mut this.subscription else {
             return Poll::Ready(None);
-        }
+        };
 
         loop {
             let next = match this.pending.pop_front() {
-                Some(frame) => Poll::Ready(Some(frame)),
-                None => this.media_receiver.poll_recv(cx),
+                Some(frame) => Poll::Ready(Ok(Some(frame))),
+                None => subscription.poll_recv(cx),
             };
             match next {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(frame)) => {
+                Poll::Ready(Ok(Some(frame))) => {
                     match this.engine.push_frame(frame, &this.obs, Instant::now()) {
                         Ok(Some(chunk)) => return Poll::Ready(Some(Ok(chunk))),
                         Ok(None) => continue,
@@ -199,11 +179,15 @@ impl Stream for HttpFlvBodyStream {
                                 err
                             );
                             this.teardown("mux_error");
-                            return Poll::Ready(None);
+                            return Poll::Ready(Some(Err(err)));
                         }
                     }
                 }
-                Poll::Ready(None) => {
+                Poll::Ready(Err(err)) => {
+                    this.teardown("subscription_failed");
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+                Poll::Ready(Ok(None)) => {
                     let trailing = this.engine.flush_trailing(&this.obs, Instant::now());
                     this.teardown("stream_closed");
                     return match trailing {
@@ -218,7 +202,7 @@ impl Stream for HttpFlvBodyStream {
 
 impl Drop for HttpFlvBodyStream {
     fn drop(&mut self) {
-        if !self.closed {
+        if self.subscription.is_some() {
             self.obs.on_channel_closed();
             self.teardown("client_disconnected");
         }
@@ -238,14 +222,91 @@ mod tests {
         tag::{FLVTag, flv_tag_header::FLVTagType},
     };
     use futures::StreamExt;
-    use stream_center::metadata::StreamMetadata;
-    use stream_center::stream_source::PublishProtocol;
+    use stream_center::control::StreamControl;
+    use stream_center::{
+        events::PublishRequest, metadata::StreamMetadata, stream_center::StreamCenter,
+        stream_source::PublishProtocol,
+    };
     use wire_codec::{WireDecode, WireFrame};
+
+    fn session(
+        handle: &StreamCenterHandle,
+        id: &StreamIdentifier,
+        option: Option<&str>,
+    ) -> HttpFlvSession {
+        HttpFlvSession::new(
+            HttpFlvSessionConfig { chunk_size: 4096 },
+            handle.clone(),
+            StreamProperties {
+                app: id.app.clone(),
+                stream_name: id.stream_name.clone(),
+                stream_context: option
+                    .into_iter()
+                    .map(|key| (key.into(), "1".into()))
+                    .collect(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unpolled_http_body_unregisters_only_its_own_subscription() {
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await.unwrap() });
+        let id = StreamIdentifier {
+            app: "live".into(),
+            stream_name: "quiet".into(),
+        };
+        let open = || handle.publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()));
+        let body = || session(&handle, &id, None).into_body_stream();
+
+        let original = open().await.unwrap();
+        let old_body = axum::body::Body::from_stream(body().await.unwrap());
+        assert_eq!(handle.describe(&id).await.unwrap().subscribers.len(), 1);
+        original.close().await.unwrap();
+        let replacement = open().await.unwrap();
+        let current_body = axum::body::Body::from_stream(body().await.unwrap());
+        drop(old_body);
+        let description = handle.describe(&id).await.unwrap();
+        assert_eq!(description.snapshot.publication_id, replacement.id());
+        assert_eq!(description.subscribers.len(), 1);
+        drop(current_body);
+        assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
+        replacement.close().await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_legacy_audio_lookahead_releases_the_quiet_subscription() {
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await.unwrap() });
+        let id = StreamIdentifier {
+            app: "live".into(),
+            stream_name: "legacy".into(),
+        };
+        let mut publisher = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+            .await
+            .unwrap();
+
+        // The stream is silent. Cancel immediately after the subscription asks for a keyframe.
+        tokio::select! {
+            biased;
+            Some(StreamControl::RequestKeyFrame) = publisher.recv_control() => {}
+            _ = session(&handle, &id, Some(LEGACY_KEY)).into_body_stream() => {
+                panic!("legacy body should still be waiting for audio");
+            }
+        }
+        assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
+        publisher.close().await.unwrap();
+        task.abort();
+    }
 
     #[tokio::test]
     async fn announced_flv_tracks_match_config_tags_for_early_and_late_joins() {
         let mut center = StreamCenter::new();
-        let tx = center.get_event_sender();
+        let handle = center.handle();
         let task = tokio::spawn(async move { center.run().await.unwrap() });
         for aac in [true, false] {
             for option in [
@@ -262,27 +323,18 @@ mod tests {
                     app: "live".into(),
                     stream_name: "test".into(),
                 };
-                let publisher =
-                    StreamCenter::publish(&tx, PublishProtocol::RTMP, &id, &Default::default())
+                let mut publisher = handle
+                    .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+                    .await
+                    .unwrap();
+                let make_session = || session(&handle, &id, option);
+                let early = tokio::spawn(make_session().into_body_stream());
+                // The keyframe request is emitted only once the early view is registered.
+                let control =
+                    tokio::time::timeout(Duration::from_secs(1), publisher.recv_control())
                         .await
                         .unwrap();
-                let make_session = || {
-                    let mut stream_context = std::collections::HashMap::new();
-                    if let Some(key) = option {
-                        stream_context.insert(key.into(), "1".into());
-                    }
-                    HttpFlvSession::new(
-                        HttpFlvSessionConfig { chunk_size: 4096 },
-                        tx.clone(),
-                        StreamProperties {
-                            app: id.app.clone(),
-                            stream_name: id.stream_name.clone(),
-                            stream_context,
-                        },
-                    )
-                };
-                let early = make_session();
-                let early_sub = early.subscribe_from_stream_center().await.unwrap();
+                assert!(matches!(control, Some(StreamControl::RequestKeyFrame)));
                 let config = if aac {
                     AudioConfig::from(AudioSpecificConfig::parse(&[0x12, 0x08]).unwrap())
                 } else {
@@ -290,7 +342,6 @@ mod tests {
                 };
                 let format = config.audio_format().unwrap();
                 publisher
-                    .frame_sender
                     .send(MediaFrame::Metadata {
                         timestamp_nano: 0,
                         metadata: Box::new(StreamMetadata {
@@ -306,7 +357,6 @@ mod tests {
                     .await
                     .unwrap();
                 publisher
-                    .frame_sender
                     .send(MediaFrame::VideoConfig {
                         timestamp_nano: 0,
                         layer_id: None,
@@ -319,7 +369,6 @@ mod tests {
                     .await
                     .unwrap();
                 publisher
-                    .frame_sender
                     .send(MediaFrame::AudioConfig {
                         timestamp_nano: 0,
                         audio_format: format,
@@ -328,22 +377,15 @@ mod tests {
                     .await
                     .unwrap();
                 tokio::time::timeout(Duration::from_secs(1), async {
-                    while StreamCenter::describe(&tx, &id)
-                        .await
-                        .unwrap()
-                        .audio_config
-                        .is_none()
-                    {
+                    while handle.describe(&id).await.unwrap().audio_config.is_none() {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
                 .unwrap();
-                let late = make_session();
-                let late_sub = late.subscribe_from_stream_center().await.unwrap();
-                let early = early.into_body_stream(early_sub).await.unwrap();
-                let late = late.into_body_stream(late_sub).await.unwrap();
-                StreamCenter::unpublish(&tx, &id).await.unwrap();
+                let early = early.await.unwrap().unwrap();
+                let late = make_session().into_body_stream().await.unwrap();
+                publisher.close().await.unwrap();
                 for mut body in [early, late] {
                     let data = body.next().await.unwrap().unwrap();
                     let header = FLVHeader::decode_from_slice(&data[..FLVHeader::LEN]).unwrap();

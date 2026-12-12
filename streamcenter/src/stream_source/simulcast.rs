@@ -66,10 +66,6 @@ impl Layers {
         self.0.get_mut(rid).unwrap()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(super) fn id(&self, rid: &str) -> Option<&str> {
         self.0.get_key_value(rid).map(|(key, _)| key.as_str())
     }
@@ -190,11 +186,12 @@ impl SubscribeHandler {
             } else if state.pending_layer.is_none()
                 && let Some(active) = &state.active_layer
             {
-                if !timeline
-                    .layers
-                    .0
-                    .get(active)
-                    .is_some_and(|layer| layer.active(now))
+                if state.preferred_layer.is_none()
+                    && !timeline
+                        .layers
+                        .0
+                        .get(active)
+                        .is_some_and(|layer| layer.active(now))
                     && let Some(best) = &update.best
                     && best != active
                     && state.codec.is_none_or(|codec| {

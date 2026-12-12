@@ -30,9 +30,9 @@ use rtsp_server::{config::RtspServerConfig, server::RtspServer};
 use server_utils::auth::SharedAuthMiddleware;
 use stream_center::{
     errors::StreamCenterError,
-    events::{StreamCenterEvent, StreamDescription},
+    events::StreamDescription,
     gop::MediaFrame,
-    stream_center::StreamCenter,
+    stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::StreamIdentifier,
 };
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
@@ -52,13 +52,13 @@ type SessionTask = JoinHandle<RtspClientResult<RtspSessionReport>>;
 
 struct TestRtspEnv {
     addr: SocketAddr,
-    sc_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+    sc_tx: StreamCenterHandle,
 }
 
 impl TestRtspEnv {
     async fn start_with_auth(auth: Option<SharedAuthMiddleware>) -> Self {
         let mut stream_center = StreamCenter::new();
-        let sc_tx = stream_center.get_event_sender();
+        let sc_tx = stream_center.handle();
         tokio::spawn(async move {
             let _ = stream_center.run().await;
         });
@@ -91,7 +91,7 @@ impl TestRtspEnv {
         };
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
-                match StreamCenter::describe(&self.sc_tx, &id).await {
+                match self.sc_tx.describe(&id).await {
                     Ok(description) if ready(&description) => return,
                     Ok(_) | Err(StreamCenterError::StreamNotFound(_)) => {}
                     Err(error) => panic!("failed to describe {id}: {error}"),

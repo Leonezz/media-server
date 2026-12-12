@@ -41,7 +41,7 @@ impl TestWebRtcEnv {
     ) -> Self {
         let hub = ObservabilityHub::noop();
         let mut stream_center = StreamCenter::with_observability(hub.clone());
-        let sc_tx = stream_center.get_event_sender();
+        let sc_tx = stream_center.handle();
         tokio::spawn(async move {
             let _ = stream_center.run().await;
         });

@@ -14,11 +14,10 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use stream_center::{
-    control::StreamControl,
-    events::{MediaReceiver, SubscribeResponse},
+    errors::StreamCenterResult,
+    events::{Subscription, TryRecvError},
     gop::MediaFrame,
 };
-use tokio::sync::mpsc;
 
 use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
 
@@ -42,21 +41,22 @@ impl SubscriberTrack {
 }
 
 pub(super) struct Egress {
-    pub(super) media_rx: MediaReceiver,
-    control_tx: mpsc::Sender<StreamControl>,
+    pub(super) subscription: Subscription,
     packager: MoqEgressEngine,
     tracks: Vec<SubscriberTrack>,
 }
 
 impl Egress {
-    pub(super) async fn new(response: SubscribeResponse, moqt: &mut MoqtSessionEngine) -> Self {
+    pub(super) async fn new(
+        subscription: Subscription,
+        moqt: &mut MoqtSessionEngine,
+    ) -> StreamCenterResult<Self> {
         let mut out = Self {
-            media_rx: response.media_receiver,
-            control_tx: response.control_sender,
+            subscription,
             packager: MoqEgressEngine::default(),
             tracks: Vec::new(),
         };
-        out.dispatch_pending(moqt, None);
+        out.dispatch_pending(moqt, None)?;
         // A new publication may have announced its tracks before sending its first frame.
         if out
             .packager
@@ -66,13 +66,14 @@ impl Egress {
                 .packager
                 .largest_location(MoqStandardTrackKind::Audio)
                 .is_none()
-            && let Ok(Some(first)) =
-                tokio::time::timeout(Duration::from_millis(60), out.media_rx.recv()).await
+            && let Ok(first) =
+                tokio::time::timeout(Duration::from_millis(60), out.subscription.recv()).await
+            && let Some(first) = first?
         {
             out.dispatch_frame(moqt, None, first);
-            out.dispatch_pending(moqt, None);
+            out.dispatch_pending(moqt, None)?;
         }
-        out
+        Ok(out)
     }
 
     pub(super) fn subscribe(
@@ -114,7 +115,9 @@ impl Egress {
     }
 
     pub(super) fn request_keyframe(&self) {
-        let _ = self.control_tx.try_send(StreamControl::RequestKeyFrame);
+        if let Err(error) = self.subscription.request_keyframe() {
+            tracing::debug!(%error, "MoQ keyframe request was not delivered");
+        }
     }
 
     pub(super) fn joining_range(
@@ -150,19 +153,28 @@ impl Egress {
         );
     }
 
+    fn next_pending(&mut self) -> StreamCenterResult<Option<MediaFrame>> {
+        match self.subscription.try_recv() {
+            Ok(frame) => Ok(frame),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Failed(err)) => Err(err),
+        }
+    }
+
     /// Take a queue snapshot so a continuous publisher cannot starve signaling. Even
     /// during another SUBSCRIBE or FETCH, existing aliases must see every object and FIN.
     pub(super) fn dispatch_pending(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         obs: Option<&MoqSessionObs>,
-    ) {
-        for _ in 0..self.media_rx.len() {
-            let Ok(frame) = self.media_rx.try_recv() else {
+    ) -> StreamCenterResult<()> {
+        for _ in 0..self.subscription.len() {
+            let Some(frame) = self.next_pending()? else {
                 break;
             };
             self.dispatch_frame(moqt, obs, frame);
         }
+        Ok(())
     }
 
     pub(super) fn dispatch_batch(
@@ -170,20 +182,20 @@ impl Egress {
         moqt: &mut MoqtSessionEngine,
         obs: Option<&MoqSessionObs>,
         first: MediaFrame,
-    ) {
+    ) -> StreamCenterResult<()> {
         const MAX_NORMAL_BATCH: usize = 32;
         const LAG_FAST_FORWARD_THRESHOLD: usize = 180;
 
         let mut batch = Vec::with_capacity(MAX_NORMAL_BATCH);
         batch.push(first);
-        let pending = self.media_rx.len();
+        let pending = self.subscription.len();
         let drain_limit = if pending > LAG_FAST_FORWARD_THRESHOLD {
             pending.min(2048)
         } else {
             pending.min(MAX_NORMAL_BATCH - 1)
         };
         for _ in 0..drain_limit {
-            let Ok(frame) = self.media_rx.try_recv() else {
+            let Some(frame) = self.next_pending()? else {
                 break;
             };
             batch.push(frame);
@@ -204,6 +216,7 @@ impl Egress {
         for frame in batch {
             self.dispatch_frame(moqt, obs, frame);
         }
+        Ok(())
     }
 
     fn dispatch_frame(

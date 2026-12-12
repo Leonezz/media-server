@@ -19,30 +19,40 @@ use sdp_formats::{
     session::{SDPAddrType, SDPAttrManager, SDPMediaDescription, SDPMediaType, SDPNetType, Sdp},
 };
 use stream_center::events::StreamDescription;
-use url::Url;
+use url::{Position, Url};
 
-use super::{RtspEngineMode, RtspServerEngine, RtspTrackState};
+use super::{Presentation, RtspDirection, RtspEngineMode, RtspServerEngine, RtspTrackState};
 use crate::{
     errors::{RtspServerError, RtspServerResult},
     obs::RtspTrackObs,
     rtsp_server_simple_response,
 };
 
-#[derive(Debug, Clone)]
-pub struct RtspSetupPlan {
-    pub is_record: bool,
-    pub is_tcp: bool,
-    pub client_ports: Option<(u16, u16)>,
-    pub requested_interleaved: Option<(u8, u8)>,
-    pub control_uri: String,
-    pub media_sdp: SDPMediaDescription,
-    pub rtpmap: RtpMap,
-    pub transport: TransportHeader,
+/// A validated request borrows the engine until the transaction ends.
+/// Its channel allocation can never be applied to another presentation.
+pub struct RtspSetupPlan<'a> {
+    engine: &'a mut RtspServerEngine,
+    pub(super) is_record: bool,
+    pub(super) is_tcp: bool,
+    pub(super) client_ports: Option<(u16, u16)>,
+    pub(super) requested_interleaved: Option<(u8, u8)>,
+    pub(super) control_uri: String,
+    pub(super) media_sdp: SDPMediaDescription,
+    pub(super) rtpmap: RtpMap,
+    pub(super) transport: TransportHeader,
+}
+
+#[must_use = "dropping a staged track rolls back SETUP"]
+pub struct StagedSetup<'a> {
+    engine: &'a mut RtspServerEngine,
+    track: RtspTrackState,
+    session_id: String,
+    server_transport: TransportHeader,
+    response: RtspResponse,
 }
 
 pub struct RtspSetupCommit {
     pub track_index: usize,
-    pub is_tcp: bool,
     pub server_transport: TransportHeader,
     pub track_obs: Arc<RtspTrackObs>,
     pub response: RtspResponse,
@@ -91,7 +101,10 @@ impl InterleavedChannels {
 
 impl RtspServerEngine {
     /// Validate a `SETUP` request against the current session SDP and transport profile.
-    pub fn prepare_setup(&self, request: &RtspRequest) -> Result<RtspSetupPlan, RtspResponse> {
+    pub fn prepare_setup(
+        &mut self,
+        request: &RtspRequest,
+    ) -> Result<RtspSetupPlan<'_>, RtspResponse> {
         let Some(transport) = request.headers().transport() else {
             return Err(rtsp_server_simple_response(
                 RtspStatus::UnsupportedTransport,
@@ -118,19 +131,19 @@ impl RtspServerEngine {
             }
         };
 
-        match (is_record, self.mode) {
-            (true, RtspEngineMode::PlaySetup | RtspEngineMode::Playing)
-            | (false, RtspEngineMode::PublishSetup | RtspEngineMode::Recording) => {
-                return Err(rtsp_server_simple_response(
-                    RtspStatus::MethodNotValidInThisState,
-                ));
-            }
-            _ => {}
-        }
-
-        let Some(ref sdp) = self.sdp else {
+        let Some(presentation) = &self.presentation else {
             return Err(rtsp_server_simple_response(RtspStatus::NotAcceptable));
         };
+        if is_record != (presentation.direction == RtspDirection::Record)
+            || matches!(
+                self.mode,
+                RtspEngineMode::Playing | RtspEngineMode::Recording
+            )
+        {
+            return Err(rtsp_server_simple_response(
+                RtspStatus::MethodNotValidInThisState,
+            ));
+        }
 
         let is_tcp = profile.is_tcp();
         let client_ports = if !is_tcp {
@@ -145,17 +158,17 @@ impl RtspServerEngine {
         };
 
         let mut matched: Option<(String, SDPMediaDescription, RtpMap)> = None;
-        for media in &sdp.media_description {
+        for media in &presentation.sdp.media_description {
             let Some(control) = extract_media_control(media) else {
                 continue;
             };
-            if !control_matches_uri(&control, request.uri()) {
+            if !presentation.control_matches(&control, request.uri()) {
                 continue;
             }
             let Some(rtpmap) = media.get_rtp_map() else {
                 continue;
             };
-            matched = Some((control.to_string(), media.clone(), rtpmap));
+            matched = Some((control.url_to_str().to_owned(), media.clone(), rtpmap));
             break;
         }
 
@@ -170,7 +183,14 @@ impl RtspServerEngine {
             return Err(rtsp_server_simple_response(RtspStatus::BadRequest));
         }
 
+        if self.tracks.iter().any(|t| t.control_uri() == control_uri) {
+            return Err(rtsp_server_simple_response(
+                RtspStatus::MethodNotValidInThisState,
+            ));
+        }
+
         Ok(RtspSetupPlan {
+            engine: self,
             is_record,
             is_tcp,
             client_ports,
@@ -181,29 +201,33 @@ impl RtspServerEngine {
             transport,
         })
     }
+}
 
-    /// Commit a validated [`RtspSetupPlan`], instantiating its Sans-I/O [`RtpTrackEngine`](rtp_session::track_engine::RtpTrackEngine) and
-    /// codec depacketizer/packetizer, registering interleaved channels (or UDP server ports),
-    /// and building the `200 OK` `SETUP` response.
-    pub fn commit_setup(
-        &mut self,
+impl<'a> RtspSetupPlan<'a> {
+    pub fn client_ports(&self) -> Option<(u16, u16)> {
+        self.client_ports
+    }
+
+    /// Construct the codec, packet routing and response without installing
+    /// any of them. The driver can still fail to acquire its publication.
+    pub fn stage(
+        self,
         now: Instant,
-        plan: RtspSetupPlan,
         local_ssrc: u32,
         new_session_id: String,
         udp_server_ports: Option<(u16, u16)>,
         initial_rtcp_jitter: f64,
-    ) -> RtspServerResult<RtspSetupCommit> {
-        let mut server_transport = plan.transport.clone();
+    ) -> RtspServerResult<StagedSetup<'a>> {
+        let mut server_transport = self.transport.clone();
         server_transport.cast.get_or_insert(TransportCast::Unicast);
 
-        let interleaved = if plan.is_tcp {
+        if self.is_tcp {
             let (rtp_ch, rtcp_ch) = self
+                .engine
                 .interleaved_channels
-                .select(plan.requested_interleaved)?;
+                .select(self.requested_interleaved)?;
             server_transport.interleaved = Some((rtp_ch, rtcp_ch));
             server_transport.server_port = None;
-            Some((rtp_ch, rtcp_ch))
         } else {
             let Some(ports) = udp_server_ports else {
                 return Err(RtspServerError::InvalidTransport(
@@ -211,18 +235,18 @@ impl RtspServerEngine {
                 ));
             };
             server_transport.server_port = Some(ports);
-            None
-        };
+            server_transport.interleaved = None;
+        }
 
         let track = RtspTrackState::new(
-            &plan,
+            &self,
             &server_transport,
-            self.anchor.reanchor_at(now),
+            self.engine.anchor.reanchor_at(now),
             local_ssrc,
             initial_rtcp_jitter,
         )?;
-        let sid = self.session_id.as_deref().unwrap_or(&new_session_id);
-        let timeout_secs = self.timeout_ms / 1000;
+        let sid = self.engine.session_id.as_deref().unwrap_or(&new_session_id);
+        let timeout_secs = self.engine.timeout_ms / 1000;
         let response = RtspResponse::builder()
             .header(RtspHeader::Transport, format!("{}", server_transport))
             .header(RtspHeader::Session, format!("{};timeout={}", sid, timeout_secs))
@@ -234,27 +258,44 @@ impl RtspServerEngine {
             .ok()
             .build()?;
 
+        Ok(StagedSetup {
+            engine: self.engine,
+            track,
+            session_id: new_session_id,
+            server_transport,
+            response,
+        })
+    }
+}
+
+impl StagedSetup<'_> {
+    /// All fallible work precedes this synchronous transfer of ownership.
+    pub fn commit(self) -> RtspSetupCommit {
+        let Self {
+            engine,
+            track,
+            session_id,
+            server_transport,
+            response,
+        } = self;
+        let track_index = engine.tracks.len();
+        if let Some(pair) = server_transport.interleaved {
+            engine.interleaved_channels.register(pair, track_index);
+        }
+        engine.mode = if track.is_record() {
+            RtspEngineMode::PublishSetup
+        } else {
+            RtspEngineMode::PlaySetup
+        };
         let track_obs = Arc::clone(track.observer());
-        let track_index = self.tracks.len();
-        if let Some(pair) = interleaved {
-            self.interleaved_channels.register(pair, track_index);
-        }
-        self.tracks.push(track);
-        self.session_id.get_or_insert(new_session_id);
-        if self.mode == RtspEngineMode::Idle {
-            self.mode = if plan.is_record {
-                RtspEngineMode::PublishSetup
-            } else {
-                RtspEngineMode::PlaySetup
-            };
-        }
-        Ok(RtspSetupCommit {
+        engine.tracks.push(track);
+        engine.session_id.get_or_insert(session_id);
+        RtspSetupCommit {
             track_index,
-            is_tcp: plan.is_tcp,
             server_transport,
             track_obs,
             response,
-        })
+        }
     }
 }
 
@@ -311,15 +352,48 @@ fn extract_media_control(media: &SDPMediaDescription) -> Option<RtspSDPControl> 
     })
 }
 
-fn control_matches_uri(control: &RtspSDPControl, uri: &Url) -> bool {
-    match control {
-        RtspSDPControl::Absolute(ctrl_url) => {
-            ctrl_url.path() == uri.path() || ctrl_url.as_str() == uri.as_str()
+impl Presentation {
+    fn control_matches(&self, control: &RtspSDPControl, uri: &Url) -> bool {
+        if !self.same_authority(uri) {
+            return false;
         }
-        RtspSDPControl::Relative(rel) => {
-            uri.path().contains(rel.as_str()) || uri.as_str().ends_with(rel.as_str())
+        let aggregate = self.aggregate.path().trim_end_matches('/');
+        let Some(suffix) = uri.path().strip_prefix(aggregate) else {
+            return false;
+        };
+        if !suffix.is_empty() && !suffix.starts_with('/') {
+            return false;
         }
-        RtspSDPControl::Asterisk => true,
+        match control {
+            RtspSDPControl::Absolute(expected) => {
+                self.same_authority(expected)
+                    && expected[Position::BeforePath..] == uri[Position::BeforePath..]
+            }
+            RtspSDPControl::Relative(relative) => {
+                let (path, query) = relative
+                    .split_once('?')
+                    .map_or((relative.as_str(), None), |(path, query)| {
+                        (path, Some(query))
+                    });
+                let path_matches = if path.starts_with('/') {
+                    uri.path() == path
+                } else if path.is_empty() {
+                    suffix.is_empty()
+                } else {
+                    suffix.strip_prefix('/') == Some(path)
+                };
+                path_matches
+                    && query.is_none_or(|q| {
+                        uri.query().is_some_and(|actual| {
+                            actual == q
+                                || actual
+                                    .strip_suffix(q)
+                                    .is_some_and(|head| head.ends_with('&'))
+                        })
+                    })
+            }
+            RtspSDPControl::Asterisk => suffix.is_empty(),
+        }
     }
 }
 

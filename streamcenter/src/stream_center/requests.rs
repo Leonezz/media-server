@@ -1,43 +1,28 @@
 //! Route operations into each source's FIFO before waiting for its response.
 //! The registry stays available to other publications during replay and lookup.
 use std::{
-    collections::{HashMap, VecDeque},
-    io,
+    collections::VecDeque,
     sync::{Arc, Mutex},
 };
 
 use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
+use tokio_util::sync::CancellationToken;
 
 use super::{StreamCenter, StreamSourceHandles};
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        EndpointInfo, LayerSelectionResult, MediaReceiver, StreamDescription, SubscribeResponse,
-        TrackState,
+        PublicationKey, Registration, StreamDescription, SubscribeCondition, SubscribeRequest,
+        Subscription, SubscriptionId, TrackState,
     },
     signal::StreamSignal,
-    stream_source::{
-        ParsedContext, PlayProtocol, StreamIdentifier, SubscribeHandler, SubscriberLayerState,
-    },
+    stream_source::{ParsedContext, StreamIdentifier, SubscribeHandler, SubscriberLayerState},
 };
 
 const MAX_PENDING_REPLIES: usize = 256;
 
-fn busy() -> StreamCenterError {
-    io::Error::new(io::ErrorKind::WouldBlock, "stream control queue full").into()
-}
-
-type Reply = oneshot::Sender<StreamCenterResult<()>>;
-
-#[derive(Debug)]
-struct Removal {
-    uuid: Uuid,
-    result_sender: Option<Reply>,
-}
-
 #[derive(Debug, Default, Clone)]
-pub(super) struct Removals(Arc<Mutex<VecDeque<Removal>>>);
+pub(super) struct Removals(Arc<Mutex<VecDeque<SubscriptionId>>>);
 
 impl Removals {
     fn is_empty(&self) -> bool {
@@ -48,23 +33,13 @@ impl Removals {
     // until the source accepts it so a later Describe cannot skip a removal.
     async fn drain(self, signals: mpsc::Sender<StreamSignal>) {
         loop {
-            let permit = signals.reserve().await;
+            let Ok(permit) = signals.reserve().await else {
+                self.0.lock().unwrap().clear();
+                return;
+            };
             let mut queue = self.0.lock().unwrap();
-            let Removal {
-                uuid,
-                result_sender,
-            } = queue.pop_front().expect("one removal per wait");
-            match permit {
-                Ok(permit) => permit.send(StreamSignal::Unsubscribe {
-                    uuid,
-                    result_sender,
-                }),
-                Err(_) => {
-                    if let Some(reply) = result_sender {
-                        let _ = reply.send(Ok(()));
-                    }
-                }
-            }
+            let id = queue.pop_front().expect("one removal per wait");
+            permit.send(StreamSignal::Unsubscribe(id));
             if queue.is_empty() {
                 return;
             }
@@ -79,14 +54,17 @@ impl StreamSourceHandles {
         pending: usize,
     ) -> StreamCenterResult<mpsc::Permit<'_, StreamSignal>> {
         if pending >= MAX_PENDING_REPLIES {
-            return Err(busy());
+            return Err(StreamCenterError::Busy);
         }
         self.reserve(id)
     }
 
     fn reserve(&self, id: &StreamIdentifier) -> StreamCenterResult<mpsc::Permit<'_, StreamSignal>> {
+        if !self.closing.is_empty() {
+            return Err(StreamCenterError::StreamNotFound(id.clone()));
+        }
         if !self.removals.is_empty() {
-            return Err(busy());
+            return Err(StreamCenterError::Busy);
         }
         // Leave the final slot for Unsubscribe / Stop, which cannot be shed.
         match self.signal_sender.try_reserve() {
@@ -94,80 +72,60 @@ impl StreamSourceHandles {
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 Err(StreamCenterError::StreamNotFound(id.clone()))
             }
-            _ => Err(busy()),
+            _ => Err(StreamCenterError::Busy),
         }
     }
 }
 
 impl StreamCenter {
-    pub(super) fn process_unsubscribe_event(
-        &mut self,
-        uuid: Uuid,
-        stream_id: StreamIdentifier,
-        result_sender: Option<Reply>,
-    ) {
-        let Some(stream) = self.streams.get(&stream_id) else {
-            if let Some(reply) = result_sender {
-                let _ = reply.send(Ok(()));
-            }
+    pub(super) fn process_unsubscribe_event(&mut self, id: SubscriptionId, key: PublicationKey) {
+        let Some(stream) = self
+            .streams
+            .get(&key.stream_id)
+            .filter(|s| s.publication_id == key.id && s.closing.is_empty())
+        else {
             return;
         };
         let mut queue = stream.removals.0.lock().unwrap();
         if queue.is_empty() {
             match stream.signal_sender.try_reserve() {
                 Ok(permit) => {
-                    permit.send(StreamSignal::Unsubscribe {
-                        uuid,
-                        result_sender,
-                    });
+                    permit.send(StreamSignal::Unsubscribe(id));
                     return;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    if let Some(reply) = result_sender {
-                        let _ = reply.send(Ok(()));
-                    }
-                    return;
-                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
                 Err(mpsc::error::TrySendError::Full(_)) => {}
             }
         }
-        // Automatic removals come once per live MediaReceiver. No new
-        // subscriptions are admitted to the source while its queue is backed up.
-        if queue.len() >= stream.signal_sender.max_capacity()
-            && let Some(reply) = result_sender
-        {
-            let _ = reply.send(Err(busy()));
-            return;
-        }
-        queue.push_back(Removal {
-            uuid,
-            result_sender,
-        });
+        // Each registration releases at most once. While the FIFO is
+        // nonempty no more subscriptions can be admitted on this source.
+        queue.push_back(id);
         if queue.len() == 1 {
             self.replies
                 .spawn(stream.removals.clone().drain(stream.signal_sender.clone()));
         }
     }
 
-    pub(super) fn process_select_layer_event(
+    pub(super) fn route_control<T>(
         &self,
-        stream_id: &StreamIdentifier,
-        subscribe_id: Uuid,
-        target_layer: Option<String>,
-        result_sender: oneshot::Sender<StreamCenterResult<LayerSelectionResult>>,
+        key: PublicationKey,
+        result_sender: oneshot::Sender<StreamCenterResult<T>>,
+        signal: impl FnOnce(oneshot::Sender<StreamCenterResult<T>>) -> StreamSignal,
     ) {
-        let Some(stream) = self.streams.get(stream_id) else {
-            let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id.clone())));
-            return;
-        };
-        match stream.reserve(stream_id) {
-            Ok(permit) => permit.send(StreamSignal::SelectLayer {
-                subscribe_id,
-                target_layer,
-                responder: result_sender,
-            }),
-            Err(error) => {
-                let _ = result_sender.send(Err(error));
+        let permit = self
+            .streams
+            .get(&key.stream_id)
+            .ok_or(StreamCenterError::Closed)
+            .and_then(|stream| {
+                if stream.publication_id != key.id {
+                    return Err(StreamCenterError::PublicationChanged);
+                }
+                stream.reserve(&key.stream_id)
+            });
+        match permit {
+            Ok(permit) => permit.send(signal(result_sender)),
+            Err(err) => {
+                let _ = result_sender.send(Err(err));
             }
         }
     }
@@ -175,6 +133,7 @@ impl StreamCenter {
     pub(super) fn process_describe_event(
         &mut self,
         stream_id: StreamIdentifier,
+        preferred_layer: Option<String>,
         mut result_sender: oneshot::Sender<StreamCenterResult<StreamDescription>>,
     ) {
         let Some(stream) = self.streams.get(&stream_id) else {
@@ -189,7 +148,10 @@ impl StreamCenter {
             }
         };
         let (responder, ready) = oneshot::channel();
-        permit.send(StreamSignal::Describe { responder });
+        permit.send(StreamSignal::Describe {
+            preferred_layer,
+            responder,
+        });
         let publish_protocol = stream.publish_protocol.clone();
         let publisher_endpoint = stream.publisher_endpoint.clone();
         let track_ids = stream.track_ids.clone();
@@ -200,45 +162,65 @@ impl StreamCenter {
                 result = ready => result,
             };
             let result = info
+                .unwrap_or_else(|_| Err(StreamCenterError::StreamNotFound(stream_id.clone())))
                 .map(|info| StreamDescription {
                     has_video: info.snapshot.video != TrackState::Absent,
                     has_audio: info.snapshot.audio != TrackState::Absent,
                     snapshot: info.snapshot,
+                    selected_layer: info.selected_layer,
                     publish_protocol,
                     publisher_endpoint,
                     track_ids,
-                    stream_id: stream_id.clone(),
+                    stream_id,
                     video_config: info.video_config,
                     audio_config: info.audio_config,
                     publish_start_time,
                     subscribers: info.subscribers,
-                })
-                .map_err(|_| StreamCenterError::StreamNotFound(stream_id));
+                });
             let _ = result_sender.send(result);
         });
     }
 
     pub(super) fn process_subscribe_event(
         &mut self,
-        stream_id: StreamIdentifier,
-        protocol: PlayProtocol,
-        endpoint: EndpointInfo,
-        mut result_sender: oneshot::Sender<StreamCenterResult<SubscribeResponse>>,
-        context: HashMap<String, String>,
+        request: SubscribeRequest,
+        mut result_sender: oneshot::Sender<StreamCenterResult<Subscription>>,
     ) {
+        if result_sender.is_closed() {
+            return;
+        }
+        let SubscribeRequest {
+            protocol,
+            stream_id,
+            endpoint,
+            context,
+            condition,
+        } = request;
         let Some(stream) = self.streams.get(&stream_id) else {
             let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id)));
             return;
         };
-        let parsed_context = ParsedContext::from(&context);
+        let key = PublicationKey {
+            stream_id: stream_id.clone(),
+            id: stream.publication_id,
+        };
+        let mut parsed_context = ParsedContext::from(&context);
+        let negotiation = match condition {
+            SubscribeCondition::Current => None,
+            SubscribeCondition::SamePublication(expected) if expected == key => None,
+            SubscribeCondition::Negotiated(plan) if plan.key == key => {
+                if let Err(err) = plan.configure(&mut parsed_context) {
+                    let _ = result_sender.send(Err(err));
+                    return;
+                }
+                Some(plan)
+            }
+            _ => {
+                let _ = result_sender.send(Err(StreamCenterError::PublicationChanged));
+                return;
+            }
+        };
         let available_layers = stream.track_ids.simulcast_rids.clone();
-        if let Some(layer) = &parsed_context.preferred_layer
-            && !available_layers.is_empty()
-            && !available_layers.contains(layer)
-        {
-            let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(layer.clone())));
-            return;
-        }
         let permit = match stream.reserve_reply(&stream_id, self.replies.len()) {
             Ok(permit) => permit,
             Err(error) => {
@@ -247,14 +229,17 @@ impl StreamCenter {
             }
         };
         let (tx, rx) = mpsc::channel(100_000);
-        let id = Uuid::now_v7();
-        let media_receiver = MediaReceiver {
-            inner: rx,
+        let id = SubscriptionId::new();
+        let removed = CancellationToken::new();
+        let registration = Registration {
+            removed: removed.clone(),
+            active: true,
             center: self.event_sender.downgrade(),
             id,
-            stream_id: stream_id.clone(),
+            key,
         };
         let handler = SubscribeHandler {
+            _on_remove: removed.drop_guard(),
             id,
             endpoint,
             context,
@@ -264,6 +249,7 @@ impl StreamCenter {
                 ..Default::default()
             },
             parsed_context,
+            negotiation,
             data_sender: tx,
             stat: Default::default(),
         };
@@ -272,22 +258,24 @@ impl StreamCenter {
             handler: Box::new(handler),
             responder,
         });
-        let control_sender = stream.subscriber_control_sender.clone();
+        let control = stream.subscriber_control_sender.clone();
+        let clean_exit = stream.clean_exit.clone();
         self.replies.spawn(async move {
             let result = tokio::select! {
                 // Dropping the receiver enqueues Unsubscribe behind Subscribe.
                 _ = result_sender.closed() => return,
                 reply = ready => reply.unwrap_or(Err(StreamCenterError::StreamNotFound(stream_id))),
             };
-            let response = result.map(|(snapshot, selected_layer)| SubscribeResponse {
-                subscribe_id: id,
-                has_audio: snapshot.audio != TrackState::Absent,
-                has_video: snapshot.video != TrackState::Absent,
+
+            let response = result.map(|(snapshot, selected_layer)| Subscription {
                 snapshot,
                 available_layers,
                 selected_layer,
-                media_receiver,
-                control_sender,
+                registration,
+                frames: rx,
+                control,
+                clean_exit,
+                finished: false,
             });
             let _ = result_sender.send(response);
         });

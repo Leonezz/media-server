@@ -26,10 +26,10 @@ impl RtmpSessionEngine {
         reply: RtmpPublishReply,
     ) -> RtmpServerResult<()> {
         let (stream_name, query) = Self::parse_stream_target(raw)?;
-        if self.is_publishing() && self.stream_properties.stream_name == stream_name {
+        let changed = self.apply_stream_target(&stream_name, query);
+        if self.is_publishing() && !changed {
             return self.write_publish_success(&reply);
         }
-        self.apply_stream_target(&stream_name, query);
         self.phase = RtmpEnginePhase::PendingPublish;
         self.events.push_back(RtmpEngineEvent::PublishRequested {
             app: self.stream_properties.app.clone(),
@@ -138,7 +138,7 @@ impl RtmpSessionEngine {
         Ok(())
     }
 
-    pub fn reject_play_auth(&mut self, now: Instant, reason: &str) -> RtmpServerResult<()> {
+    pub fn reject_play(&mut self, now: Instant, reason: &str) -> RtmpServerResult<()> {
         self.phase = RtmpEnginePhase::Connected;
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,

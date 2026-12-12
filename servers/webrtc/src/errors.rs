@@ -1,3 +1,5 @@
+use server_utils::contracts::webrtc::WebRtcSignalingError;
+use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 use webrtc_proto::errors::WebRtcProtoError;
 
@@ -14,7 +16,7 @@ pub enum WebRtcServerError {
     #[error("rtp session error: {0}")]
     RtpSession(#[from] rtp_session::errors::RtpSessionError),
     #[error("stream center error: {0}")]
-    StreamCenter(#[from] stream_center::errors::StreamCenterError),
+    StreamCenter(#[from] StreamCenterError),
     #[error("service bus error: {0}")]
     ServiceBus(#[from] server_utils::service_bus::errors::ServiceBusError),
     #[error("certificate generation error: {0}")]
@@ -48,3 +50,26 @@ impl From<WebRtcProtoError> for WebRtcServerError {
 }
 
 pub type WebRtcServerResult<T> = Result<T, WebRtcServerError>;
+
+pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
+    match err {
+        StreamCenterError::DuplicateStream(id) => {
+            WebRtcSignalingError::Conflict(format!("stream is already publishing: {id}"))
+        }
+        StreamCenterError::StreamNotFound(id) => {
+            WebRtcSignalingError::NotFound(format!("stream not found: {id}"))
+        }
+        StreamCenterError::SubscriberNotFound(id) => {
+            WebRtcSignalingError::NotFound(format!("subscriber not found: {id}"))
+        }
+        StreamCenterError::PublicationChanged
+        | StreamCenterError::NegotiationStale
+        | StreamCenterError::TrackUnavailable => WebRtcSignalingError::Conflict(
+            "stream changed during negotiation, retry playback".into(),
+        ),
+        StreamCenterError::InvalidLayer(layer) => {
+            WebRtcSignalingError::BadRequest(format!("invalid simulcast layer: {layer}"))
+        }
+        other => WebRtcSignalingError::Internal(other.to_string()),
+    }
+}

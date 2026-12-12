@@ -3,7 +3,7 @@ use server_utils::{
     auth::{SharedAuthMiddleware, noop_auth_middleware},
     tcp::serve_tcp,
 };
-use tokio::sync::mpsc::UnboundedSender;
+use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -13,19 +13,16 @@ use crate::{
 
 #[derive(Debug)]
 pub struct RtspServer {
-    stream_center_event_sender: UnboundedSender<stream_center::events::StreamCenterEvent>,
+    center: StreamCenterHandle,
     config: RtspServerConfig,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
 }
 
 impl RtspServer {
-    pub fn new(
-        stream_center_event_sender: UnboundedSender<stream_center::events::StreamCenterEvent>,
-        config: RtspServerConfig,
-    ) -> Self {
+    pub fn new(center: StreamCenterHandle, config: RtspServerConfig) -> Self {
         Self {
-            stream_center_event_sender,
+            center,
             config,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
@@ -67,20 +64,18 @@ impl RtspServer {
 
             let session_obs = RtspSessionObs::register(&self.obs_hub, addr);
 
-            let mut session = RtspSession::new(
-                self.stream_center_event_sender.clone(),
-                tcp_stream,
-                addr.to_owned(),
-            )
-            .with_observability(session_obs)
-            .with_auth(self.auth.clone())
-            .with_middleware(Box::new(
-                middleware::response_header_appender::ResponseHeaderAppender {},
-            ));
+            let mut session = RtspSession::new(self.center.clone(), tcp_stream, addr.to_owned())
+                .with_observability(session_obs)
+                .with_auth(self.auth.clone())
+                .with_middleware(Box::new(
+                    middleware::response_header_appender::ResponseHeaderAppender {},
+                ));
             async move {
                 let reason = tokio::select! {
                     _ = shutdown.cancelled() => {
-                        session.cleanup_stream_role().await;
+                        if let Err(error) = session.cleanup_stream_role().await {
+                            tracing::warn!(%error, %addr, "rtsp role closure was not confirmed");
+                        }
                         "server_shutdown"
                     }
                     result = session.run() => match result {

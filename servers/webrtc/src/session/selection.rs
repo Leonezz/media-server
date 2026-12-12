@@ -2,14 +2,13 @@
 
 use std::{collections::VecDeque, future::pending, time::Duration};
 
+use futures::future::BoxFuture;
 use server_utils::contracts::webrtc::{WebRtcSelectLayerResponse, WebRtcSignalingError};
-use stream_center::{
-    errors::{StreamCenterError, StreamCenterResult},
-    events::{LayerSelectionResult, StreamCenterEvent},
-};
+use stream_center::{errors::StreamCenterResult, events::LayerSelectionResult};
 use tokio::{sync::oneshot, time};
 
 use super::{StreamHandle, WebRtcSession};
+use crate::errors::signaling_error;
 
 #[cfg(test)]
 mod tests;
@@ -27,7 +26,7 @@ struct Request {
 }
 
 struct InFlight {
-    result: oneshot::Receiver<StreamCenterResult<LayerSelectionResult>>,
+    result: BoxFuture<'static, StreamCenterResult<LayerSelectionResult>>,
     responder: Option<Responder>,
     deadline: time::Instant,
 }
@@ -53,6 +52,14 @@ impl LayerSelections {
         }
         if !session.engine.has_whep_video() {
             let _ = responder.send(Err(no_video()));
+            return;
+        }
+        // The packetizer can already be warming up. A switch would change the
+        // subscription's pending RID while PATCH is still validating the offer.
+        if session.engine.expects_whep_answer() {
+            let _ = responder.send(Err(WebRtcSignalingError::Conflict(
+                "layer selection requires a committed WHEP answer".into(),
+            )));
             return;
         }
         self.waiting
@@ -92,24 +99,15 @@ impl LayerSelections {
                 let _ = request.responder.send(Err(timed_out()));
                 continue;
             }
-            let (result_sender, result) = oneshot::channel();
-            if session
-                .stream_center_tx
-                .send(StreamCenterEvent::SelectLayer {
-                    stream_id: session.stream_id.clone(),
-                    subscribe_id: sub.subscribe_id,
-                    target_layer: request.target,
-                    result_sender,
-                })
-                .is_err()
-            {
-                let _ = request.responder.send(Err(WebRtcSignalingError::Internal(
-                    "stream center channel closed".into(),
-                )));
-                continue;
-            }
+            let result = match sub.begin_select_layer(request.target) {
+                Ok(result) => result,
+                Err(err) => {
+                    let _ = request.responder.send(Err(signaling_error(err)));
+                    continue;
+                }
+            };
             self.active = Some(InFlight {
-                result,
+                result: Box::pin(result),
                 responder: Some(request.responder),
                 deadline: request.deadline,
             });
@@ -117,7 +115,7 @@ impl LayerSelections {
         }
     }
 
-    // Only borrow the receiver while waiting. Losing a select! race must neither
+    // Only borrow the pending result while waiting. Losing a select! race must neither
     // discard the request nor reset its absolute deadline.
     pub(super) async fn next(&mut self) -> Option<SelectionResult> {
         let Some(active) = &mut self.active else {
@@ -130,17 +128,12 @@ impl LayerSelections {
         } else {
             (&mut active.result).await
         };
-        Some(match reply {
-            Ok(result) => result.map_err(map_error),
-            Err(_) => Err(WebRtcSignalingError::Internal(
-                "stream center dropped response".into(),
-            )),
-        })
+        Some(reply.map_err(signaling_error))
     }
 
     pub(super) fn complete(&mut self, session: &mut WebRtcSession, reply: Option<SelectionResult>) {
         let Some(reply) = reply else {
-            // StreamCenter may still apply a timed-out change. Keep just its receiver
+            // StreamCenter may still apply a timed-out change. Keep just its future
             // so we can reconcile a late reply without piling up more events.
             self.fail_all(timed_out());
             return;
@@ -177,19 +170,4 @@ fn no_video() -> WebRtcSignalingError {
 
 fn timed_out() -> WebRtcSignalingError {
     WebRtcSignalingError::Internal("layer selection timed out".into())
-}
-
-fn map_error(err: StreamCenterError) -> WebRtcSignalingError {
-    match err {
-        StreamCenterError::InvalidLayer(l) => {
-            WebRtcSignalingError::BadRequest(format!("invalid simulcast encodingId: {l}"))
-        }
-        StreamCenterError::StreamNotFound(id) => {
-            WebRtcSignalingError::NotFound(format!("stream not found: {id}"))
-        }
-        StreamCenterError::SubscriberNotFound(id) => {
-            WebRtcSignalingError::NotFound(format!("subscriber not found: {id}"))
-        }
-        other => WebRtcSignalingError::Internal(other.to_string()),
-    }
 }

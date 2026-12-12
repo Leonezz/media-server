@@ -9,7 +9,7 @@ use rtmp_formats::{
     chunk::{RtmpChunkMessageBody, errors::ChunkMessageError, reader::Reader, writer::Writer},
     commands::{
         ConnectCommandRequest, ConnectCommandRequestObject, CreateStreamCommandRequest,
-        PlayCommand, PublishCommand,
+        OnStatusCommand, PlayCommand, PublishCommand, RtmpS2CCommands,
     },
     handshake::{C0S0Packet, C1S1Packet, Version, consts::RTMP_HANDSHAKE_SIZE},
     message::RtmpUserMessageBody,
@@ -25,6 +25,99 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::*;
+use crate::consts::response_code;
+
+fn read_status(reader: &mut Reader, bytes: &mut BytesMut) -> Option<OnStatusCommand> {
+    loop {
+        match reader.read(bytes, false) {
+            Ok(Some(msg)) => match msg.chunk_message_body {
+                RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(
+                    SetChunkSize { chunk_size },
+                )) => {
+                    reader.set_chunk_size(chunk_size as usize);
+                }
+                RtmpChunkMessageBody::RtmpUserMessage(body) => {
+                    if let RtmpUserMessageBody::S2Command(RtmpS2CCommands::OnStatus(status)) = *body
+                    {
+                        return Some(status);
+                    }
+                }
+                _ => {}
+            },
+            Ok(None) => return None,
+            Err(ChunkMessageError::IncompleteChunk) => continue,
+            Err(err) => panic!("could not decode onStatus: {err:?}"),
+        }
+    }
+}
+
+async fn expect_status(
+    socket: &mut TcpStream,
+    reader: &mut Reader,
+    bytes: &mut BytesMut,
+    code: &str,
+) {
+    loop {
+        if let Some(status) = read_status(reader, bytes) {
+            assert_eq!(status.info_object["code"].try_as_str(), Some(code));
+            return;
+        }
+        assert!(
+            socket.read_buf(bytes).await.unwrap() > 0,
+            "EOF before {code}"
+        );
+    }
+}
+
+#[test]
+fn only_a_missing_stream_returns_play_stream_not_found() {
+    use response_code::{NET_STREAM_PLAY_FAILED, NET_STREAM_PLAY_NOT_FOUND};
+    use stream_center::{errors::StreamCenterError, stream_source::StreamIdentifier};
+
+    for (error, code, description) in [
+        (
+            StreamCenterError::StreamNotFound(StreamIdentifier {
+                app: "live".into(),
+                stream_name: "missing".into(),
+            }),
+            NET_STREAM_PLAY_NOT_FOUND,
+            "stream not found",
+        ),
+        (
+            StreamCenterError::Busy,
+            NET_STREAM_PLAY_FAILED,
+            "stream service is busy",
+        ),
+        (
+            StreamCenterError::Closed,
+            NET_STREAM_PLAY_FAILED,
+            "stream service is unavailable",
+        ),
+        (
+            StreamCenterError::SourceFailed,
+            NET_STREAM_PLAY_FAILED,
+            "could not subscribe to stream",
+        ),
+    ] {
+        let now = Instant::now();
+        let mut engine = RtmpSessionEngine::new(
+            RtmpSessionConfig {
+                chunk_size: 4096,
+                write_timeout_ms: 5000,
+                read_timeout_ms: 5000,
+            },
+            now,
+        );
+        binding::reject_subscription(&mut engine, error).unwrap();
+        let status = read_status(&mut Reader::new(), &mut engine.take_outbound(now))
+            .expect("missing onStatus");
+        assert_eq!(status.info_object["code"].try_as_str(), Some(code));
+        assert_eq!(
+            status.info_object["description"].try_as_str(),
+            Some(description)
+        );
+    }
+}
 
 async fn client_simple_handshake(stream: &mut TcpStream) -> BytesMut {
     let mut c0c1 = BytesMut::new();
@@ -64,7 +157,7 @@ async fn tcp_loopback_publish_and_full_duplex_play_with_live_ping() {
 
 async fn tcp_loopback_inner() {
     let mut center = StreamCenter::default();
-    let center_tx = center.get_event_sender();
+    let center_tx = center.handle();
     let center_task = tokio::spawn(async move {
         let _ = center.run().await;
     });
@@ -115,38 +208,13 @@ async fn tcp_loopback_inner() {
         .unwrap();
     pub_sock.write_all(&pub_writer.take_bytes()).await.unwrap();
 
-    // Wait until publisher receives `onStatus(NetStream.Publish.Start)`
-    let mut publish_ready = false;
-    while !publish_ready {
-        loop {
-            match pub_reader.read(&mut pub_rx, false) {
-                Ok(Some(msg)) => {
-                    if let RtmpChunkMessageBody::ProtocolControl(
-                        ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
-                    ) = &msg.chunk_message_body
-                    {
-                        pub_reader.set_chunk_size(*chunk_size as usize);
-                    }
-                    if let RtmpChunkMessageBody::RtmpUserMessage(body) = &msg.chunk_message_body
-                        && matches!(
-                            **body,
-                            RtmpUserMessageBody::S2Command(
-                                rtmp_formats::commands::RtmpS2CCommands::OnStatus(_)
-                            )
-                        )
-                    {
-                        publish_ready = true;
-                    }
-                }
-                Ok(None) => break,
-                Err(ChunkMessageError::IncompleteChunk) => continue,
-                Err(e) => panic!("pub decode error: {e:?}"),
-            }
-        }
-        if !publish_ready {
-            pub_sock.read_buf(&mut pub_rx).await.unwrap();
-        }
-    }
+    expect_status(
+        &mut pub_sock,
+        &mut pub_reader,
+        &mut pub_rx,
+        response_code::NET_STREAM_PUBLISH_START_SUCCESS,
+    )
+    .await;
 
     // 2. Connect Player
     let mut play_sock = TcpStream::connect(addr).await.unwrap();
@@ -172,38 +240,13 @@ async fn tcp_loopback_inner() {
         .await
         .unwrap();
 
-    // Wait until player receives `NetStream.Play.Start`
-    let mut play_ready = false;
-    while !play_ready {
-        loop {
-            match play_reader.read(&mut play_rx, false) {
-                Ok(Some(msg)) => {
-                    if let RtmpChunkMessageBody::ProtocolControl(
-                        ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
-                    ) = &msg.chunk_message_body
-                    {
-                        play_reader.set_chunk_size(*chunk_size as usize);
-                    }
-                    if let RtmpChunkMessageBody::RtmpUserMessage(body) = &msg.chunk_message_body
-                        && matches!(
-                            **body,
-                            RtmpUserMessageBody::S2Command(
-                                rtmp_formats::commands::RtmpS2CCommands::OnStatus(_)
-                            )
-                        )
-                    {
-                        play_ready = true;
-                    }
-                }
-                Ok(None) => break,
-                Err(ChunkMessageError::IncompleteChunk) => continue,
-                Err(e) => panic!("play decode error: {e:?}"),
-            }
-        }
-        if !play_ready {
-            play_sock.read_buf(&mut play_rx).await.unwrap();
-        }
-    }
+    expect_status(
+        &mut play_sock,
+        &mut play_reader,
+        &mut play_rx,
+        response_code::NET_STREAM_PLAY_START,
+    )
+    .await;
 
     // 3. Publisher sends Enhanced-RTMP VP8 video + Opus audio (so MixQueue has both A+V and pops immediately!),
     // AND Player simultaneously sends PingRequest(4242)!

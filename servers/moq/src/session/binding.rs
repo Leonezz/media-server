@@ -17,12 +17,12 @@ use server_utils::auth::{
     AuthAction, AuthCredential, AuthProtocol, AuthRequest, SharedAuthMiddleware,
 };
 use stream_center::{
-    events::StreamCenterEvent,
+    errors::{StreamCenterError, StreamCenterResult},
+    events::{EndpointInfo, PublicationKey, PublishRequest, SubscribeCondition, SubscribeRequest},
     gop::MediaFrame,
-    stream_center::StreamCenter,
+    stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{egress::Egress, ingest::Ingest};
@@ -31,15 +31,15 @@ use crate::obs::{MoqSessionObs, MoqSessionRole};
 type RequestResult<T> = Result<T, (RequestErrorCode, String)>;
 
 struct BoundStream {
-    id: StreamIdentifier,
+    publication: PublicationKey,
     ingest: Option<Ingest>,
     egress: Option<Egress>,
 }
 
 impl BoundStream {
-    fn new(id: StreamIdentifier) -> Self {
+    fn new(publication: PublicationKey) -> Self {
         Self {
-            id,
+            publication,
             ingest: None,
             egress: None,
         }
@@ -51,7 +51,7 @@ pub(super) struct SessionBindings {
     pub(super) peer_addr: SocketAddr,
     pub(super) obs: Option<MoqSessionObs>,
     session_path: Option<String>,
-    stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     auth: SharedAuthMiddleware,
     bound: Option<BoundStream>,
 }
@@ -59,14 +59,14 @@ pub(super) struct SessionBindings {
 impl SessionBindings {
     pub(super) fn new(
         peer_addr: SocketAddr,
-        stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+        center: StreamCenterHandle,
         auth: SharedAuthMiddleware,
     ) -> Self {
         Self {
             session_id: format!("moq-{}", Uuid::new_v4()),
             peer_addr,
             session_path: None,
-            stream_center_tx,
+            center,
             auth,
             obs: None,
             bound: None,
@@ -88,10 +88,15 @@ impl SessionBindings {
         }
     }
 
-    pub(super) fn dispatch_batch(&mut self, moqt: &mut MoqtSessionEngine, frame: MediaFrame) {
+    pub(super) fn dispatch_batch(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        frame: MediaFrame,
+    ) -> StreamCenterResult<()> {
         if let Some(egress) = self.bound.as_mut().and_then(|b| b.egress.as_mut()) {
-            egress.dispatch_batch(moqt, self.obs.as_ref(), frame);
+            egress.dispatch_batch(moqt, self.obs.as_ref(), frame)?;
         }
+        Ok(())
     }
 
     pub(super) async fn handle_event(
@@ -234,13 +239,6 @@ impl SessionBindings {
         Ok(())
     }
 
-    fn context(session_id: &str, peer_addr: SocketAddr) -> HashMap<String, String> {
-        HashMap::from([
-            ("session_id".to_owned(), session_id.to_owned()),
-            ("peer_addr".to_owned(), peer_addr.to_string()),
-        ])
-    }
-
     async fn publisher(
         &mut self,
         namespace: &TrackNamespace,
@@ -250,27 +248,37 @@ impl SessionBindings {
             .authorized_stream(AuthAction::Publish, namespace, params)
             .await?;
         let slot = match &mut self.bound {
-            Some(BoundStream {
-                ingest: Some(ingest),
-                ..
-            }) => return Ok(ingest),
+            // A subscriber can keep draining a retired generation. A fresh publication
+            // would give its old aliases and cache a second, unrelated owner.
+            Some(bound) => {
+                return match &mut bound.ingest {
+                    Some(ingest) if !ingest.publication.is_closed() => Ok(ingest),
+                    _ => Err((
+                        RequestErrorCode::NotSupported,
+                        "session already bound to another publication".to_owned(),
+                    )),
+                };
+            }
             slot => slot,
         };
-        let response = StreamCenter::publish(
-            &self.stream_center_tx,
-            PublishProtocol::MoQ,
-            &id,
-            &Self::context(&self.session_id, self.peer_addr),
-        )
-        .await
-        .map_err(|e| (RequestErrorCode::InternalError, e.to_string()))?;
+        let publication = self
+            .center
+            .publish(PublishRequest {
+                endpoint: EndpointInfo::new(Some(self.session_id.clone()), Some(self.peer_addr)),
+                ..PublishRequest::new(PublishProtocol::MoQ, id)
+            })
+            .await
+            .map_err(|e| (RequestErrorCode::InternalError, e.to_string()))?;
         if let Some(obs) = &mut self.obs {
-            obs.on_stream_bound(MoqSessionRole::Publish, &id.to_string());
+            obs.on_stream_bound(
+                MoqSessionRole::Publish,
+                &publication.key().stream_id.to_string(),
+            );
         }
-        let stream = slot.get_or_insert_with(|| BoundStream::new(id));
+        let stream = slot.insert(BoundStream::new(publication.key().clone()));
         Ok(stream
             .ingest
-            .insert(Ingest::new(namespace.clone(), response)))
+            .insert(Ingest::new(namespace.clone(), publication)))
     }
 
     async fn subscriber(
@@ -293,22 +301,47 @@ impl SessionBindings {
                 egress: Some(egress),
                 ..
             }) => {
-                egress.dispatch_pending(moqt, self.obs.as_ref());
+                egress
+                    .dispatch_pending(moqt, self.obs.as_ref())
+                    .map_err(|err| (RequestErrorCode::InternalError, err.to_string()))?;
                 return Ok((egress, kind));
             }
             slot => slot,
         };
-        let mut context = Self::context(&self.session_id, self.peer_addr);
-        context.insert("backtraceGopCnt".to_owned(), "1".to_owned());
-        let response =
-            StreamCenter::subscribe(&self.stream_center_tx, PlayProtocol::MoQ, &id, &context)
-                .await
-                .map_err(|e| (RequestErrorCode::TrackDoesNotExist, e.to_string()))?;
-        let egress = Egress::new(response, moqt).await;
+        let condition = match slot.as_ref() {
+            Some(stream) => SubscribeCondition::SamePublication(stream.publication.clone()),
+            None => SubscribeCondition::Current,
+        };
+        let subscription = self
+            .center
+            .subscribe(SubscribeRequest {
+                endpoint: EndpointInfo::new(Some(self.session_id.clone()), Some(self.peer_addr)),
+                context: HashMap::from([("backtraceGopCnt".to_owned(), "1".to_owned())]),
+                condition,
+                ..SubscribeRequest::new(PlayProtocol::MoQ, id)
+            })
+            .await
+            .map_err(|error| {
+                let code = match error {
+                    StreamCenterError::StreamNotFound(_)
+                    | StreamCenterError::PublicationChanged
+                    | StreamCenterError::TrackUnavailable => RequestErrorCode::TrackDoesNotExist,
+                    StreamCenterError::Closed => RequestErrorCode::GoingAway,
+                    _ => RequestErrorCode::InternalError,
+                };
+                (code, error.to_string())
+            })?;
+        let egress = Egress::new(subscription, moqt)
+            .await
+            .map_err(|err| (RequestErrorCode::InternalError, err.to_string()))?;
+        let stream =
+            slot.get_or_insert_with(|| BoundStream::new(egress.subscription.publication().clone()));
         if let Some(obs) = &mut self.obs {
-            obs.on_stream_bound(MoqSessionRole::Play, &id.to_string());
+            obs.on_stream_bound(
+                MoqSessionRole::Play,
+                &stream.publication.stream_id.to_string(),
+            );
         }
-        let stream = slot.get_or_insert_with(|| BoundStream::new(id));
         Ok((stream.egress.insert(egress), kind))
     }
 
@@ -328,7 +361,11 @@ impl SessionBindings {
                 "invalid namespace".to_owned(),
             )
         })?;
-        if self.bound.as_ref().is_some_and(|bound| bound.id != id) {
+        if self
+            .bound
+            .as_ref()
+            .is_some_and(|bound| bound.publication.stream_id != id)
+        {
             return Err((
                 RequestErrorCode::NotSupported,
                 "only one stream per MoQ session is supported".to_owned(),
@@ -342,9 +379,15 @@ impl SessionBindings {
 
     pub(super) async fn close(self) {
         if let Some(bound) = self.bound {
-            drop(bound.egress);
-            if let Some(ingest) = bound.ingest {
-                ingest.close().await;
+            if let Some(egress) = bound.egress
+                && let Err(error) = egress.subscription.close().await
+            {
+                tracing::debug!(%error, "MoQ subscription close was not confirmed");
+            }
+            if let Some(ingest) = bound.ingest
+                && let Err(error) = ingest.publication.close().await
+            {
+                tracing::warn!(%error, "MoQ publication close was not confirmed");
             }
         }
     }

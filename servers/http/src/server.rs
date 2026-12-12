@@ -6,8 +6,8 @@ use server_utils::{
     contracts::webrtc::IceServerConfig,
     service_bus::ServiceBus,
 };
-use stream_center::events::StreamCenterEvent;
-use tokio::sync::{mpsc, watch};
+use stream_center::stream_center::StreamCenterHandle;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -21,7 +21,7 @@ pub struct HttpServerContext {
     pub config: HttpServerConfig,
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
-    pub stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    pub stream_center: StreamCenterHandle,
     pub service_bus: ServiceBus,
     pub observability: ObservabilityHub,
     pub auth: SharedAuthMiddleware,
@@ -35,7 +35,7 @@ pub struct HttpServer {
 impl HttpServer {
     pub fn new(
         config: HttpServerConfig,
-        stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+        stream_center: StreamCenterHandle,
         service_bus: ServiceBus,
     ) -> Self {
         let protocols_info = ServerProtocolsInfo::from_http_port(config.port);
@@ -44,7 +44,7 @@ impl HttpServer {
                 config,
                 protocols_info: watch::channel(protocols_info).1,
                 moq_cert_hashes_getter: None,
-                stream_center_event_sender,
+                stream_center,
                 service_bus,
                 observability: ObservabilityHub::noop(),
                 auth: noop_auth_middleware(),
@@ -312,10 +312,11 @@ mod tests {
             port: addr.port(),
             workers: 1,
         };
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let center = stream_center::stream_center::StreamCenter::new();
         // Keep the event source open independently of the HTTP server.
         let (hub, _layer) = ObservabilityHub::with_defaults();
-        let server = HttpServer::new(config, tx, ServiceBus::new()).with_observability(hub.clone());
+        let server = HttpServer::new(config, center.handle(), ServiceBus::new())
+            .with_observability(hub.clone());
         let parent = CancellationToken::new();
         let stop = parent.clone();
         let task = tokio::spawn(async move { server.serve_until(listener, stop).await });

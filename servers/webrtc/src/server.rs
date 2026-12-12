@@ -16,7 +16,7 @@ use server_utils::{
     },
     service_bus::{ServiceBus, ServiceReceiver},
 };
-use stream_center::events::StreamCenterEvent;
+use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::mpsc,
@@ -47,7 +47,7 @@ pub struct WebRtcServer {
     config: WebRtcServerConfig,
     resolved_ice_servers: Vec<ResolvedIceServer>,
     cert: ServerCertificate,
-    stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     service_bus: ServiceBus,
     obs_hub: ObservabilityHub,
 }
@@ -84,7 +84,7 @@ impl PreparedWebRtcServer {
 impl WebRtcServer {
     pub fn new(
         config: WebRtcServerConfig,
-        stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+        center: StreamCenterHandle,
         service_bus: ServiceBus,
     ) -> WebRtcServerResult<Self> {
         let cert = ServerCertificate::generate()?;
@@ -96,7 +96,7 @@ impl WebRtcServer {
             config,
             resolved_ice_servers: Vec::new(),
             cert,
-            stream_center_tx,
+            center,
             service_bus,
             obs_hub: ObservabilityHub::noop(),
         })

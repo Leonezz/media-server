@@ -18,10 +18,11 @@ use server_utils::{
     service_bus::ServiceBus,
 };
 use stream_center::{
-    events::{PublishResponse, StreamCenterEvent, StreamTrackIds},
+    events::{Publication, PublishRequest, StreamTrackIds},
     gop::MediaFrame,
-    stream_center::StreamCenter,
+    stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::{PublishProtocol, StreamIdentifier},
+    test_support::{StreamCenterEvent, channel, forward as forward_request},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -33,13 +34,11 @@ use webrtc_server::{
     cert::WebRtcCertificate,
     config::WebRtcServerConfig,
     negotiate::{
-        WhepClientOfferParams, WhipClientOfferParams, build_whep_client_offer,
-        build_whip_client_offer,
+        WhepClientAnswerParams, WhepClientOfferParams, WhipClientOfferParams,
+        build_whep_client_offer, build_whip_client_offer, negotiate_whep_server_offer_as_client,
     },
     server::WebRtcServer,
 };
-
-type CenterTx = mpsc::UnboundedSender<StreamCenterEvent>;
 
 fn stream_id() -> StreamIdentifier {
     StreamIdentifier {
@@ -73,21 +72,38 @@ fn client_offer(want_video: bool, want_audio: bool) -> String {
     .local_sdp
 }
 
-fn start_center() -> (CenterTx, AbortOnDropHandle<()>) {
+fn answer_request(offer: &WhepPlayResponse, want_video: bool) -> WebRtcPatchSessionRequest {
+    let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+        server_offer_sdp: &offer.sdp,
+        local_ufrag: "playerUfrag",
+        local_pwd: "playerPassword123456789012",
+        cert_fingerprint: &WebRtcCertificate::generate().unwrap().sha256_fingerprint,
+        local_candidates: &[],
+        want_audio: true,
+        want_video,
+    })
+    .unwrap();
+    WebRtcPatchSessionRequest {
+        session_id: offer.session_id.clone(),
+        if_match: Some(offer.etag.clone()),
+        payload: WebRtcPatchPayload::AnswerSdp(answer.local_sdp),
+    }
+}
+
+fn start_center() -> (StreamCenterHandle, AbortOnDropHandle<()>) {
     let mut center = StreamCenter::new();
-    let tx = center.get_event_sender();
+    let tx = center.handle();
     let task = tokio::spawn(async move { center.run().await.unwrap() });
     (tx, AbortOnDropHandle::new(task))
 }
 
 async fn publish_declared(
-    tx: &CenterTx,
+    tx: &StreamCenterHandle,
     video: Option<VideoCodecCommon>,
     audio: Option<AudioCodecCommon>,
     complete: bool,
-) -> PublishResponse {
-    let (result_sender, reply) = oneshot::channel();
-    tx.send(StreamCenterEvent::Publish {
+) -> Publication {
+    tx.publish(PublishRequest {
         stream_id: stream_id(),
         protocol: if complete {
             PublishProtocol::WebRTC
@@ -95,24 +111,22 @@ async fn publish_declared(
             PublishProtocol::RTMP
         },
         endpoint: Default::default(),
-        context: Default::default(),
-        track_ids: Box::new(StreamTrackIds {
+        track_ids: StreamTrackIds {
             announced_video_codec: video,
             announced_audio_codec: audio,
             complete,
             ..Default::default()
-        }),
-        result_sender,
+        },
     })
-    .unwrap();
-    reply.await.unwrap().unwrap()
+    .await
+    .unwrap()
 }
 
-async fn publish(tx: &CenterTx) -> PublishResponse {
-    let publisher =
-        StreamCenter::publish(tx, PublishProtocol::RTMP, &stream_id(), &Default::default())
-            .await
-            .unwrap();
+async fn publish(tx: &StreamCenterHandle) -> Publication {
+    let publisher = tx
+        .publish(PublishRequest::new(PublishProtocol::RTMP, stream_id()))
+        .await
+        .unwrap();
     let aac = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
     for frame in [
         MediaFrame::VideoConfig {
@@ -126,10 +140,10 @@ async fn publish(tx: &CenterTx) -> PublishResponse {
             config: Box::new(aac),
         },
     ] {
-        publisher.frame_sender.send(frame).await.unwrap();
+        publisher.send(frame).await.unwrap();
     }
     loop {
-        let desc = StreamCenter::describe(tx, &stream_id()).await.unwrap();
+        let desc = tx.describe(&stream_id()).await.unwrap();
         if desc.video_config.is_some() && desc.audio_config.is_some() {
             return publisher;
         }
@@ -137,12 +151,12 @@ async fn publish(tx: &CenterTx) -> PublishResponse {
     }
 }
 
-async fn start_server(tx: CenterTx) -> (ServiceBus, AbortOnDropHandle<()>) {
+async fn start_server(tx: StreamCenterHandle) -> (ServiceBus, AbortOnDropHandle<()>) {
     start_server_until(tx, CancellationToken::new()).await
 }
 
 async fn start_server_until(
-    tx: CenterTx,
+    tx: StreamCenterHandle,
     shutdown: CancellationToken,
 ) -> (ServiceBus, AbortOnDropHandle<()>) {
     let bus = ServiceBus::new();
@@ -167,9 +181,9 @@ async fn start_server_until(
     (bus, AbortOnDropHandle::new(task))
 }
 
-async fn wait_for_subscribers(tx: &CenterTx, expected: usize) {
+async fn wait_for_subscribers(tx: &StreamCenterHandle, expected: usize) {
     loop {
-        let desc = StreamCenter::describe(tx, &stream_id()).await.unwrap();
+        let desc = tx.describe(&stream_id()).await.unwrap();
         if desc.subscribers.len() == expected {
             return;
         }
@@ -182,7 +196,7 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
         let _publisher = publish(&tx).await;
-        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let (proxy_tx, mut proxy_rx) = channel();
         let shutdown = CancellationToken::new();
         let (bus, server) = start_server_until(proxy_tx, shutdown.clone()).await;
 
@@ -201,7 +215,7 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
 
         let (opened, ()) = tokio::join!(bus.request(request(None)), async {
             for _ in 0..2 {
-                tx.send(proxy_rx.recv().await.unwrap()).unwrap();
+                forward_request(&tx, proxy_rx.recv().await.unwrap()).unwrap();
             }
         });
         let session = opened.unwrap().unwrap();
@@ -240,7 +254,7 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
 #[tokio::test]
 async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source() {
     timeout(Duration::from_secs(5), async {
-        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let (proxy_tx, mut proxy_rx) = channel();
         let (bus, _server) = start_server(proxy_tx).await;
         // Reach the admission limit with deliberately unanswered calls. Each
         // Describe establishes that this request was actually admitted.
@@ -287,7 +301,7 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
                     .is_err()
             );
             assert!(
-                StreamCenter::describe(&tx, &stream_id())
+                tx.describe(&stream_id())
                     .await
                     .unwrap()
                     .subscribers
@@ -310,7 +324,7 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
             }
 
             wait_for_subscribers(&tx, 1).await;
-            let desc = StreamCenter::describe(&tx, &stream_id()).await.unwrap();
+            let desc = tx.describe(&stream_id()).await.unwrap();
             let sub = desc.subscribers.values().next().unwrap();
             assert_eq!(
                 sub.endpoint.session_id.as_deref(),
@@ -333,7 +347,7 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
 
 /// Hold the Subscribe event until the source has changed, after WHEP has built its SDP.
 async fn play_during_change<T>(
-    tx: &CenterTx,
+    tx: &StreamCenterHandle,
     bus: &ServiceBus,
     proxy: &mut mpsc::UnboundedReceiver<StreamCenterEvent>,
     change: impl Future<Output = T>,
@@ -341,11 +355,11 @@ async fn play_during_change<T>(
     let forward = async {
         let describe = proxy.recv().await.unwrap();
         assert!(matches!(describe, StreamCenterEvent::Describe { .. }));
-        tx.send(describe).unwrap();
+        forward_request(tx, describe).unwrap();
         let subscribe = proxy.recv().await.unwrap();
         assert!(matches!(subscribe, StreamCenterEvent::Subscribe { .. }));
         let result = change.await;
-        tx.send(subscribe).unwrap();
+        forward_request(tx, subscribe).unwrap();
         result
     };
     let (response, result) = tokio::join!(bus.request(request(None)), forward);
@@ -356,16 +370,16 @@ async fn play_during_change<T>(
 async fn republish_between_describe_and_subscribe_invalidates_the_sdp() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
-        let _first = publish(&tx).await;
-        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let first = publish(&tx).await;
+        let (proxy_tx, mut proxy_rx) = channel();
         let (bus, _server) = start_server(proxy_tx).await;
         let (response, _replacement) = play_during_change(&tx, &bus, &mut proxy_rx, async {
-            StreamCenter::unpublish(&tx, &stream_id()).await.unwrap();
+            first.close().await.unwrap();
             // Republish identical codecs. Only the publication identity changes.
             publish(&tx).await
         })
         .await;
-        assert!(response.is_err());
+        assert!(matches!(response, Err(WebRtcSignalingError::Conflict(_))));
         wait_for_subscribers(&tx, 0).await;
     })
     .await
@@ -383,7 +397,7 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
             true,
         )
         .await;
-        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let (proxy_tx, mut proxy_rx) = channel();
         let (bus, _server) = start_server(proxy_tx).await;
 
         for width in [320, 640] {
@@ -402,10 +416,10 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
                         layer_id: None,
                     },
                 ] {
-                    publisher.frame_sender.send(frame).await.unwrap();
+                    publisher.send(frame).await.unwrap();
                 }
                 loop {
-                    let desc = StreamCenter::describe(&tx, &stream_id()).await.unwrap();
+                    let desc = tx.describe(&stream_id()).await.unwrap();
                     if desc.audio_config.is_some() && matches!(desc.video_config,
                         Some(codec_common::video::VideoConfig::Vp8(cfg)) if cfg.width == Some(width)
                     ) {
@@ -427,7 +441,7 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
                     .deleted
                 );
             } else {
-                assert!(response.is_err());
+                assert!(matches!(response, Err(WebRtcSignalingError::Conflict(_))));
             }
             wait_for_subscribers(&tx, 0).await;
         }
@@ -437,10 +451,77 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
 }
 
 #[tokio::test]
+async fn whep_answer_validates_only_accepted_tracks_before_committing_remote_state() {
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let publisher = publish_declared(
+            &tx,
+            Some(VideoCodecCommon::VP8),
+            Some(AudioCodecCommon::OPUS),
+            true,
+        )
+        .await;
+        let configure_video = async |width| {
+            let video = Vp8VideoConfig {
+                width: Some(width),
+                ..Default::default()
+            };
+            publisher
+                .send(MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    config: Box::new(video.into()),
+                    layer_id: None,
+                })
+                .await
+                .unwrap();
+            loop {
+                let desc = tx.describe(&stream_id()).await.unwrap();
+                if matches!(desc.video_config,
+                    Some(codec_common::video::VideoConfig::Vp8(cfg)) if cfg.width == Some(width)
+                ) {
+                    break;
+                }
+                yield_now().await;
+            }
+        };
+        configure_video(320).await;
+        let (bus, _server) = start_server(tx.clone()).await;
+        let offer = bus.request(request(None)).await.unwrap().unwrap();
+        let before = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(before.len(), 1);
+        configure_video(640).await;
+
+        assert!(matches!(
+            bus.request(answer_request(&offer, true)).await.unwrap(),
+            Err(WebRtcSignalingError::Conflict(_))
+        ));
+        // The failed validation must leave the same offer and subscriber usable.
+        assert!(matches!(
+            bus.request(answer_request(&offer, false)).await.unwrap(),
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+        let after = tx.describe(&stream_id()).await.unwrap().subscribers;
+        assert_eq!(after.len(), 1);
+        assert_eq!(before.keys().next(), after.keys().next());
+        assert!(
+            bus.request(WebRtcDeleteSessionRequest {
+                session_id: offer.session_id,
+            })
+            .await
+            .unwrap()
+            .deleted
+        );
+        wait_for_subscribers(&tx, 0).await;
+    })
+    .await
+    .expect("answer revalidation did not complete");
+}
+
+#[tokio::test]
 async fn cancelled_whip_response_releases_the_publisher_name() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
-        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let (proxy_tx, mut proxy_rx) = channel();
         let (bus, _server) = start_server(proxy_tx).await;
         let id = stream_id();
         let offer_sdp = build_whip_client_offer(WhipClientOfferParams {
@@ -476,9 +557,9 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
         };
         let (sender, reply) = oneshot::channel();
         let to_server = std::mem::replace(result_sender, sender);
-        tx.send(event).unwrap();
+        forward_request(&tx, event).unwrap();
         let publisher = reply.await.unwrap().unwrap();
-        assert!(StreamCenter::describe(&tx, &stream_id()).await.is_ok());
+        assert!(tx.describe(&stream_id()).await.is_ok());
         drop(call);
         let _ = to_server.send(Ok(publisher));
         assert!(
@@ -490,11 +571,11 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
             .unwrap()
             .is_err()
         );
-        while StreamCenter::describe(&tx, &stream_id()).await.is_ok() {
+        while tx.describe(&stream_id()).await.is_ok() {
             yield_now().await;
         }
         let (replacement, ()) = tokio::join!(bus.request(publish), async {
-            tx.send(proxy_rx.recv().await.unwrap()).unwrap();
+            forward_request(&tx, proxy_rx.recv().await.unwrap()).unwrap();
         });
         let replacement = replacement.unwrap().unwrap();
         assert!(
@@ -526,7 +607,7 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
             (None, Some(AudioCodecCommon::OPUS), false),
             (None, None, false),
         ] {
-            let _publisher = publish_declared(&tx, video, audio, complete).await;
+            let publisher = publish_declared(&tx, video, audio, complete).await;
             let playable_video = video.is_some();
             let playable_audio = audio == Some(AudioCodecCommon::OPUS);
             for sdp in [None, Some(offer.clone())] {
@@ -560,7 +641,7 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
                 assert!(bus.request(request(Some(opposite))).await.unwrap().is_err());
                 wait_for_subscribers(&tx, 0).await;
             }
-            StreamCenter::unpublish(&tx, &stream_id()).await.unwrap();
+            publisher.close().await.unwrap();
         }
     })
     .await
@@ -572,26 +653,25 @@ async fn pinned_layer_uses_its_own_codec_and_cannot_switch_to_another_codec() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
         let (bus, _server) = start_server(tx.clone()).await;
-        let (result_sender, reply) = oneshot::channel();
-        tx.send(StreamCenterEvent::Publish {
-            stream_id: stream_id(),
-            protocol: PublishProtocol::WebRTC,
-            endpoint: Default::default(),
-            context: Default::default(),
-            track_ids: Box::new(StreamTrackIds {
-                simulcast_rids: vec!["high".into(), "low".into()],
-                ..Default::default()
-            }),
-            result_sender,
-        })
-        .unwrap();
-        let publisher = reply.await.unwrap().unwrap();
+        let publisher = tx
+            .publish(PublishRequest {
+                stream_id: stream_id(),
+                protocol: PublishProtocol::WebRTC,
+                endpoint: Default::default(),
+                track_ids: StreamTrackIds {
+                    simulcast_rids: vec!["high".into(), "mid".into(), "low".into()],
+                    announced_audio_codec: Some(AudioCodecCommon::OPUS),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
         for (rid, config) in [
             ("high", Vp9VideoConfig::default().into()),
+            ("mid", Vp8VideoConfig::default().into()),
             ("low", Vp8VideoConfig::default().into()),
         ] {
             publisher
-                .frame_sender
                 .send(MediaFrame::VideoConfig {
                     timestamp_nano: 0,
                     layer_id: Some(rid.into()),
@@ -601,30 +681,55 @@ async fn pinned_layer_uses_its_own_codec_and_cannot_switch_to_another_codec() {
                 .unwrap();
         }
         loop {
-            let snapshot = StreamCenter::describe(&tx, &stream_id())
-                .await
-                .unwrap()
-                .snapshot;
+            let snapshot = tx.describe(&stream_id()).await.unwrap().snapshot;
             if snapshot.for_layer(Some("low")).codec() == Some(VideoCodecCommon::VP8) {
                 assert_eq!(snapshot.video.codec(), Some(VideoCodecCommon::VP9));
                 break;
             }
             yield_now().await;
         }
+        // An available audio track cannot silently turn an unknown RID into an
+        // audio-only subscription.
+        let mut missing = request(None);
+        missing
+            .query_params
+            .insert("layer".into(), "missing".into());
+        assert!(matches!(
+            bus.request(missing).await.unwrap(),
+            Err(WebRtcSignalingError::BadRequest(_))
+        ));
+        assert!(
+            tx.describe(&stream_id())
+                .await
+                .unwrap()
+                .subscribers
+                .is_empty()
+        );
         let mut play = request(None);
         play.query_params.insert("layer".into(), "low".into());
         let response = bus.request(play).await.unwrap().unwrap();
         assert!(response.sdp.contains("VP8/90000"));
         assert!(!response.sdp.contains("VP9/90000"));
+        let select = |rid: &str| WebRtcSelectLayerRequest {
+            session_id: response.session_id.clone(),
+            encoding_id: Some(rid.into()),
+        };
+        // Both low and mid use VP8. Before the first keyframe a premature
+        // switch would replace low as the pending RID and invalidate PATCH.
         assert!(matches!(
-            bus.request(WebRtcSelectLayerRequest {
-                session_id: response.session_id.clone(),
-                encoding_id: Some("high".into())
-            })
-            .await
-            .unwrap(),
+            bus.request(select("mid")).await.unwrap(),
+            Err(WebRtcSignalingError::Conflict(_))
+        ));
+        assert!(matches!(
+            bus.request(answer_request(&response, true)).await.unwrap(),
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+        assert!(matches!(
+            bus.request(select("high")).await.unwrap(),
             Err(WebRtcSignalingError::BadRequest(_))
         ));
+        let switched = bus.request(select("mid")).await.unwrap().unwrap();
+        assert_eq!(switched.target_layer.as_deref(), Some("mid"));
         assert!(
             bus.request(WebRtcDeleteSessionRequest {
                 session_id: response.session_id

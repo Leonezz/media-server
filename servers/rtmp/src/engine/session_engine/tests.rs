@@ -492,6 +492,67 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
     assert!(engine.push_egress_frame(t0, &video_frame).unwrap());
 }
 
+fn fc_unpublish(target: Option<&str>) -> RtmpC2SCommands {
+    RtmpC2SCommands::Call(rtmp_formats::commands::CallCommandRequest {
+        procedure_name: "FCUnpublish".to_owned(),
+        transaction_id: 6.0,
+        command_object: None,
+        optional_arguments: target.map(|name| {
+            tokio_util::either::Either::Left(amf_formats::string(
+                name.to_owned(),
+                amf_formats::Version::Amf0,
+            ))
+        }),
+    })
+}
+
+#[test]
+fn fc_unpublish_must_match_the_current_authorization_after_same_name_republish() {
+    let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+    let header = test_media_header(0);
+    engine
+        .handle_c2s_command(
+            RtmpC2SCommands::Connect(sample_connect_request("live?region=eu", "rtmp://host/live")),
+            &header,
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::Connected(_))
+    ));
+    for target in ["one?token=first", "one?token=second"] {
+        let publish = RtmpC2SCommands::Publish(PublishCommand::new(target, "live"));
+        engine.handle_c2s_command(publish, &header).unwrap();
+        let Some(RtmpEngineEvent::PublishRequested { reply, .. }) = engine.events.pop_front()
+        else {
+            panic!("expected a new publication");
+        };
+        engine.accept_publish(Instant::now(), &reply).unwrap();
+    }
+
+    for stale in [
+        Some("one?token=first"),
+        Some("one?token=second&region=us"),
+        Some("one"),
+        None,
+    ] {
+        engine
+            .handle_c2s_command(fc_unpublish(stale), &header)
+            .unwrap();
+        assert!(engine.is_publishing());
+        assert!(engine.events.is_empty());
+    }
+    // Explicitly supplying the inherited region leaves the effective context unchanged.
+    engine
+        .handle_c2s_command(fc_unpublish(Some("one?region=eu&token=second")), &header)
+        .unwrap();
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::UnpublishRequested { .. })
+    ));
+    assert!(!engine.is_publishing());
+}
+
 #[test]
 fn repeated_publish_is_idempotent_only_for_the_active_target() {
     let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
@@ -519,6 +580,21 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
     assert!(engine.is_publishing());
     assert!(engine.events.is_empty());
 
+    // Confirmation is idempotent only within the same authorization scope.
+    engine
+        .handle_c2s_command(publish("one?token=second"), &test_media_header(0))
+        .unwrap();
+    let Some(RtmpEngineEvent::PublishRequested {
+        stream_context,
+        reply,
+        ..
+    }) = engine.events.pop_front()
+    else {
+        panic!("changed credentials must be authorized");
+    };
+    assert_eq!(stream_context["token"], "second");
+    engine.accept_publish(Instant::now(), &reply).unwrap();
+
     engine
         .handle_c2s_command(publish("two"), &test_media_header(0))
         .unwrap();
@@ -534,6 +610,27 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
     assert_eq!(stream_name, "two");
     assert_eq!(stream_context.get("region").map(String::as_str), Some("eu"));
     assert!(!stream_context.contains_key("token"));
+
+    engine
+        .accept_publish(
+            Instant::now(),
+            &RtmpPublishReply::Call {
+                transaction_id: 5.0,
+            },
+        )
+        .unwrap();
+    engine
+        .handle_c2s_command(fc_unpublish(Some("one")), &test_media_header(0))
+        .unwrap();
+    assert!(engine.is_publishing());
+    assert!(engine.events.is_empty());
+    engine
+        .handle_c2s_command(fc_unpublish(Some("two")), &test_media_header(0))
+        .unwrap();
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::UnpublishRequested { .. })
+    ));
 }
 
 #[test]

@@ -136,14 +136,17 @@ impl RtmpSessionEngine {
                 let raw_stream = Self::extract_call_stream_name(&request);
                 self.chunk_writer
                     .write_call_response(true, request.transaction_id, None, None)?;
-                if matches!(self.phase, RtmpEnginePhase::Publishing) {
+                // A delayed cancellation may name a previous authorization of the same stream.
+                let matches_active = raw_stream.is_some_and(|raw| {
+                    Self::parse_stream_target(&raw).is_ok_and(|(name, query)| {
+                        self.matches_stream_target(&name, &self.target_context(query))
+                    })
+                });
+                if self.is_publishing() && matches_active {
                     self.phase = RtmpEnginePhase::Connected;
-                    let stream_name = raw_stream
-                        .and_then(|s| Self::parse_stream_target(&s).ok().map(|(n, _)| n))
-                        .unwrap_or_else(|| self.stream_properties.stream_name.clone());
                     self.events.push_back(RtmpEngineEvent::UnpublishRequested {
                         app: self.stream_properties.app.clone(),
-                        stream_name,
+                        stream_name: self.stream_properties.stream_name.clone(),
                     });
                 }
             }
@@ -161,13 +164,30 @@ impl RtmpSessionEngine {
         }
     }
 
-    pub(super) fn apply_stream_target(&mut self, name: &str, query_params: Vec<(String, String)>) {
+    fn target_context(&self, query_params: Vec<(String, String)>) -> HashMap<String, String> {
+        let mut context = self.connection_context.clone();
+        context.extend(query_params);
+        context
+    }
+
+    fn matches_stream_target(&self, name: &str, context: &HashMap<String, String>) -> bool {
+        self.stream_properties.stream_name == name
+            && &self.stream_properties.stream_context == context
+    }
+
+    /// Return whether the target or its effective authorization context changed.
+    pub(super) fn apply_stream_target(
+        &mut self,
+        name: &str,
+        query_params: Vec<(String, String)>,
+    ) -> bool {
+        let context = self.target_context(query_params);
+        if self.matches_stream_target(name, &context) {
+            return false;
+        }
         self.stream_properties.stream_name = name.to_owned();
-        // Stream query parameters, including credentials, belong to this target only.
-        self.stream_properties
-            .stream_context
-            .clone_from(&self.connection_context);
-        self.stream_properties.stream_context.extend(query_params);
+        self.stream_properties.stream_context = context;
+        true
     }
 
     pub(super) fn parse_stream_target(

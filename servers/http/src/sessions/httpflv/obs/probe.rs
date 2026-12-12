@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::atomic::Ordering, time::Instant};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
-use stream_center::gop::MediaFrame;
+use stream_center::{events::SubscriptionId, gop::MediaFrame};
 use uuid::Uuid;
 
 use super::models::HttpFlvSessionNode;
@@ -54,7 +54,7 @@ impl HttpFlvSessionObs {
     pub fn on_connected(
         &self,
         stream_key: &str,
-        subscribe_id: Uuid,
+        subscribe_id: SubscriptionId,
         has_video: bool,
         has_audio: bool,
         mod_ex_enabled: bool,

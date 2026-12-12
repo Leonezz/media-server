@@ -19,6 +19,8 @@ pub enum HttpServerError {
     Forbidden(String),
     #[error("common http internal error: {0}")]
     InternalError(String),
+    #[error("media service unavailable")]
+    ServiceUnavailable,
     #[error("invalid request payload type: {0}")]
     InvalidRequestPayloadType(String),
 }
@@ -33,9 +35,7 @@ impl From<HttpFlvSessionError> for HttpServerError {
                     "stream not found, app: {}, stream: {}",
                     id.app, id.stream_name
                 )),
-                StreamCenterError::InvalidStreamType(t) => {
-                    Self::BadRequest(format!("bad stream type: {}", t))
-                }
+                StreamCenterError::Busy | StreamCenterError::Closed => Self::ServiceUnavailable,
                 _ => Self::InternalError("internal error".to_string()),
             },
             _ => Self::InternalError("internal error".to_string()),
@@ -66,6 +66,10 @@ impl IntoResponse for HttpServerError {
                 .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
                 .body(Body::from(body))
                 .unwrap(),
+            Self::ServiceUnavailable => response_builder
+                .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from("media service unavailable"))
+                .unwrap(),
             Self::NotFound(body) => response_builder
                 .status(axum::http::StatusCode::NOT_FOUND)
                 .body(Body::from(body))
@@ -74,6 +78,22 @@ impl IntoResponse for HttpServerError {
                 .status(axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
                 .body(Body::from(body))
                 .unwrap(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_center_is_not_reported_as_a_missing_stream() {
+        for error in [StreamCenterError::Busy, StreamCenterError::Closed] {
+            let error = HttpServerError::from(HttpFlvSessionError::from(error));
+            assert_eq!(
+                error.into_response().status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
         }
     }
 }

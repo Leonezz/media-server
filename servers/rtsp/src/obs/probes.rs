@@ -149,6 +149,12 @@ impl RtspSessionObs {
         })
     }
 
+    pub(crate) fn reset_presentation(&self) {
+        if let Some(node) = &self.node {
+            node.reset_presentation();
+        }
+    }
+
     pub fn on_stream_bound(&self, stream_id: &StreamIdentifier) {
         if let Some(ref node) = self.node {
             node.stream_id.set(format!("{}", stream_id));

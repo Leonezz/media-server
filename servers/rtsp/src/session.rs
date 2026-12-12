@@ -4,13 +4,15 @@ use std::{io, net::SocketAddr, time::Instant};
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use stream_center::{
-    control::StreamControl, events::StreamCenterEvent, gop::MediaFrame,
-    stream_center::StreamCenter, stream_source::StreamIdentifier,
+    control::StreamControl,
+    events::{NegotiationSnapshot, Publication, Subscription},
+    gop::MediaFrame,
+    stream_center::StreamCenterHandle,
+    stream_source::StreamIdentifier,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
-    sync::mpsc::{self, UnboundedSender},
 };
 use utils::random::uniform_random_f64;
 
@@ -33,20 +35,19 @@ const EGRESS_BATCH_CAP: usize = 64;
 #[derive(Debug)]
 enum ActiveRtspRole {
     Idle,
-    Publishing {
-        stream_id: StreamIdentifier,
-        frame_sender: mpsc::Sender<MediaFrame>,
-        control_receiver: mpsc::Receiver<StreamControl>,
+    Announced(StreamIdentifier),
+    Publishing(Publication),
+    Described {
+        negotiation: NegotiationSnapshot,
+        selected_layer: Option<String>,
+        layer_required: bool,
     },
-    Playing {
-        frame_receiver: stream_center::events::MediaReceiver,
-        control_sender: mpsc::Sender<StreamControl>,
-    },
+    Playing(Subscription),
 }
 
 /// Single-loop async Tokio TCP/UDP & `StreamCenter` driver around [`RtspServerEngine`].
 pub struct RtspSession<IO = TcpStream> {
-    stream_center_event_sender: UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     reader: ReadHalf<IO>,
     writer: WriteHalf<IO>,
     peer_addr: SocketAddr,
@@ -61,14 +62,10 @@ impl<IO> RtspSession<IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    pub fn new(
-        stream_center_event_sender: UnboundedSender<StreamCenterEvent>,
-        io: IO,
-        peer_addr: SocketAddr,
-    ) -> Self {
+    pub fn new(center: StreamCenterHandle, io: IO, peer_addr: SocketAddr) -> Self {
         let (reader, writer) = tokio::io::split(io);
         Self {
-            stream_center_event_sender,
+            center,
             reader,
             writer,
             peer_addr,
@@ -111,8 +108,7 @@ where
         let run_res = self
             .event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
             .await;
-        self.cleanup_stream_role().await;
-        run_res
+        run_res.and(self.cleanup_stream_role().await)
     }
 
     async fn event_loop(
@@ -161,7 +157,7 @@ where
                         self.handle_engine_event(event).await?;
                     }
                 }
-                outcome = poll_role_channel(&mut self.role, can_pull_play, egress_batch) => match outcome {
+                outcome = poll_role_channel(&mut self.role, can_pull_play, egress_batch) => match outcome? {
                     RolePollOutcome::PlayBatch(0) => {
                         tracing::info!("upstream stream closed for rtsp player {}", self.peer_addr);
                         break;
@@ -178,6 +174,7 @@ where
                         self.engine.request_publisher_keyframe(Instant::now(), uniform_random_f64(0.5, 1.5))?;
                     }
                     RolePollOutcome::PublisherControl(_) => {}
+                    RolePollOutcome::PublicationEnded => break,
                 },
                 _ = sleep_until_opt(next_deadline) => {}
             }
@@ -197,27 +194,17 @@ where
     async fn handle_engine_event(&mut self, event: RtspEngineEvent) -> RtspServerResult<()> {
         match event {
             RtspEngineEvent::IngressMediaFrames(frames) => {
-                if let ActiveRtspRole::Publishing {
-                    ref frame_sender, ..
-                } = self.role
-                {
+                if let ActiveRtspRole::Publishing(publication) = &self.role {
                     for frame in frames {
-                        if frame_sender.send(frame).await.is_err() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "stream center frame receiver closed",
-                            )
-                            .into());
-                        }
+                        publication.send(frame).await?;
                     }
                 }
             }
             RtspEngineEvent::KeyFrameRequested => {
-                if let ActiveRtspRole::Playing {
-                    ref control_sender, ..
-                } = self.role
+                if let ActiveRtspRole::Playing(subscription) = &self.role
+                    && let Err(error) = subscription.request_keyframe()
                 {
-                    let _ = control_sender.try_send(StreamControl::RequestKeyFrame);
+                    tracing::debug!(%error, "rtsp keyframe request was not delivered");
                 }
             }
             RtspEngineEvent::ControlRequest(request) => self.respond(request).await?,
@@ -225,19 +212,19 @@ where
         Ok(())
     }
 
-    pub(crate) async fn cleanup_stream_role(&mut self) {
+    pub(crate) async fn cleanup_stream_role(&mut self) -> RtspServerResult<()> {
         let prev_role = std::mem::replace(&mut self.role, ActiveRtspRole::Idle);
+        self.udp_tracks.clear();
+        self.engine.reset_presentation();
+        self.obs.reset_presentation();
         match prev_role {
-            ActiveRtspRole::Idle => {}
-            ActiveRtspRole::Publishing { stream_id, .. } => {
-                if let Err(err) =
-                    StreamCenter::unpublish(&self.stream_center_event_sender, &stream_id).await
-                {
-                    tracing::debug!("rtsp unpublish cleanup notice: {}", err);
-                }
-            }
-            ActiveRtspRole::Playing { .. } => {}
+            ActiveRtspRole::Publishing(publication) => publication.close().await?,
+            ActiveRtspRole::Playing(subscription) => subscription.close().await?,
+            ActiveRtspRole::Idle
+            | ActiveRtspRole::Announced(_)
+            | ActiveRtspRole::Described { .. } => {}
         }
+        Ok(())
     }
 
     async fn flush_all_tcp_outbound(&mut self) -> io::Result<()> {
@@ -255,25 +242,24 @@ where
 enum RolePollOutcome {
     PlayBatch(usize),
     PublisherControl(StreamControl),
+    PublicationEnded,
 }
 
 async fn poll_role_channel(
     role: &mut ActiveRtspRole,
     can_pull_play: bool,
     dst: &mut Vec<MediaFrame>,
-) -> RolePollOutcome {
-    match role {
-        ActiveRtspRole::Playing { frame_receiver, .. } if can_pull_play => {
-            RolePollOutcome::PlayBatch(frame_receiver.recv_many(dst, EGRESS_BATCH_CAP).await)
+) -> RtspServerResult<RolePollOutcome> {
+    Ok(match role {
+        ActiveRtspRole::Playing(subscription) if can_pull_play => {
+            RolePollOutcome::PlayBatch(subscription.recv_many(dst, EGRESS_BATCH_CAP).await?)
         }
-        ActiveRtspRole::Publishing {
-            control_receiver, ..
-        } => match control_receiver.recv().await {
+        ActiveRtspRole::Publishing(publication) => match publication.recv_control().await {
             Some(ctrl) => RolePollOutcome::PublisherControl(ctrl),
-            None => std::future::pending().await,
+            None => RolePollOutcome::PublicationEnded,
         },
         _ => std::future::pending().await,
-    }
+    })
 }
 
 async fn sleep_until_opt(deadline: Option<Instant>) {

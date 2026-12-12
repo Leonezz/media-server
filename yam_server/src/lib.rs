@@ -96,7 +96,7 @@ fn spawn_service<E: Error + Send + Sync + 'static>(
 impl Application {
     async fn start(config: AppConfig, obs_hub: ObservabilityHub) -> AppResult<Self> {
         let mut stream_center = StreamCenter::with_observability(obs_hub.clone());
-        let tx = stream_center.get_event_sender();
+        let tx = stream_center.handle();
         let service_bus = ServiceBus::new();
         let auth = noop_auth_middleware();
 
@@ -496,7 +496,8 @@ mod tests {
     async fn partial_registration_only_releases_handlers_owned_by_this_server() {
         let bus = ServiceBus::new();
         let existing = bus.register::<WhepPlayRequest>().await.unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let center = StreamCenter::new();
+        let tx = center.handle();
         let build = || {
             webrtc_server::server::WebRtcServer::new(
                 webrtc_server::config::WebRtcServerConfig {

@@ -12,12 +12,21 @@ use rtsp_formats::{
     request::RtspRequest,
     response::RtspResponse,
 };
+use stream_center::{
+    errors::StreamCenterError,
+    events::{Publication, PublishRequest},
+    stream_center::StreamCenter,
+    stream_source::{PublishProtocol, StreamIdentifier},
+    test_support::{self, StreamCenterEvent},
+};
 use tokio::io::DuplexStream;
 use tokio_util::{bytes::Bytes, codec::Framed};
 use wire_codec::{WireDecode, WireEncode};
 
 use super::*;
 use crate::middleware::response_header_appender::ResponseHeaderAppender;
+
+mod preferences;
 
 const TEST_SPS: &[u8] = &[
     0x67, 0x42, 0x00, 0x29, 0xe3, 0x50, 0x14, 0x07, 0xb6, 0x02, 0xdc, 0x04, 0x04, 0x06, 0x90, 0x78,
@@ -34,9 +43,9 @@ a=rtpmap:96 H264/90000\r\n\
 a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z0IAKeNQFAe2AtwEBAaQeJEV,aM48gA==\r\n\
 a=control:streamid=0\r\n";
 
-fn spawn_stream_center() -> UnboundedSender<StreamCenterEvent> {
+fn spawn_stream_center() -> StreamCenterHandle {
     let mut center = StreamCenter::new();
-    let tx = center.get_event_sender();
+    let tx = center.handle();
     tokio::spawn(async move {
         let _ = center.run().await;
     });
@@ -44,7 +53,7 @@ fn spawn_stream_center() -> UnboundedSender<StreamCenterEvent> {
 }
 
 fn spawn_rtsp_session(
-    stream_center_tx: UnboundedSender<StreamCenterEvent>,
+    stream_center_tx: StreamCenterHandle,
 ) -> Framed<DuplexStream, RtspMessageFramed> {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let mut session = RtspSession::new(
@@ -177,7 +186,8 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
         stream_name: "tcp_test".into(),
     };
     tokio::time::timeout(Duration::from_secs(3), async {
-        while StreamCenter::describe(&stream_center_tx, &id)
+        while stream_center_tx
+            .describe(&id)
             .await
             .unwrap()
             .video_config
@@ -305,7 +315,7 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
 async fn rtsp_observability_introspection_and_topology() {
     let (obs_hub, _layer) = observability::ObservabilityHub::with_defaults();
     let mut center = StreamCenter::with_observability(obs_hub.clone());
-    let stream_center_tx = center.get_event_sender();
+    let stream_center_tx = center.handle();
     tokio::spawn(async move {
         let _ = center.run().await;
     });
@@ -410,5 +420,347 @@ async fn rtsp_observability_introspection_and_topology() {
     assert_eq!(
         stream_report.snapshot["topology"]["publisher"]["session_id"],
         "rtsp-pub-1"
+    );
+}
+
+const RECORD_TRANSPORT: &str = "RTP/AVP/TCP;unicast;mode=record";
+const PLAY_TRANSPORT: &str = "RTP/AVP/TCP;unicast;interleaved=0-1";
+
+fn control(method: RtspMethod, path: &str) -> rtsp_formats::request::builder::RtspRequestBuilder {
+    RtspRequest::builder()
+        .method(method)
+        .version(RtspVersion::V1)
+        .uri(
+            format!("rtsp://127.0.0.1:8554/live/{path}")
+                .parse()
+                .unwrap(),
+        )
+        .header(RtspHeader::CSeq, "1")
+}
+
+fn session_id(response: &RtspResponse) -> String {
+    response
+        .headers()
+        .get_unique(RtspHeader::Session)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+fn test_id() -> StreamIdentifier {
+    StreamIdentifier {
+        app: "live".into(),
+        stream_name: "source".into(),
+    }
+}
+
+#[tokio::test]
+async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
+    let center = spawn_stream_center();
+    let mut client = spawn_rtsp_session(center.clone());
+    let record = control(RtspMethod::Record, "source").build().unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, record).await.status(),
+        RtspStatus::MethodNotValidInThisState
+    );
+    let sdp = format!(
+        "{TEST_SDP}m=audio 0 RTP/AVP 97\r\na=rtpmap:97 unsupported/48000\r\na=control:streamid=1\r\n"
+    );
+    let announce = control(RtspMethod::Announce, "source")
+        .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
+        .body(sdp)
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, announce.clone())
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+
+    let setup = |path, transport: &str| {
+        control(RtspMethod::Setup, path).header(RtspHeader::Transport, transport)
+    };
+    for (path, transport, status) in [
+        ("other/streamid=0", RECORD_TRANSPORT, RtspStatus::NotFound),
+        ("source/streamid=00", RECORD_TRANSPORT, RtspStatus::NotFound),
+        (
+            "source/streamid=0",
+            PLAY_TRANSPORT,
+            RtspStatus::MethodNotValidInThisState,
+        ),
+        (
+            "source/streamid=1",
+            RECORD_TRANSPORT,
+            RtspStatus::UnsupportedMediaType,
+        ),
+    ] {
+        let response =
+            send_and_recv_response(&mut client, setup(path, transport).build().unwrap()).await;
+        assert_eq!(response.status(), status);
+        assert!(response.headers().get_unique(RtspHeader::Session).is_none());
+        assert!(matches!(
+            center.describe(&test_id()).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+    }
+
+    // A duplicate publication fails *after* track construction. Retry must still use channels 0/1.
+    let other = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, test_id()))
+        .await
+        .unwrap();
+    let first = setup("source/streamid=0", RECORD_TRANSPORT)
+        .build()
+        .unwrap();
+    let duplicate = send_and_recv_response(&mut client, first.clone()).await;
+    assert_eq!(duplicate.status(), RtspStatus::BadRequest);
+    assert!(
+        duplicate
+            .headers()
+            .get_unique(RtspHeader::Session)
+            .is_none()
+    );
+    other.close().await.unwrap();
+
+    let response = send_and_recv_response(&mut client, first).await;
+    assert_eq!(response.status(), RtspStatus::OK);
+    assert_eq!(
+        response.headers().transport().unwrap().interleaved,
+        Some((0, 1))
+    );
+    let sid = session_id(&response);
+    let key = center.describe(&test_id()).await.unwrap().key();
+    let second = setup("source/streamid=1", RECORD_TRANSPORT)
+        .header(RtspHeader::Session, &sid)
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, second).await.status(),
+        RtspStatus::UnsupportedMediaType
+    );
+    assert_eq!(center.describe(&test_id()).await.unwrap().key(), key);
+    let announce_again = control(RtspMethod::Announce, "source")
+        .header(RtspHeader::Session, &sid)
+        .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
+        .body(TEST_SDP.to_owned())
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, announce_again)
+            .await
+            .status(),
+        RtspStatus::MethodNotValidInThisState
+    );
+    let record = |path| {
+        control(RtspMethod::Record, path)
+            .header(RtspHeader::Session, &sid)
+            .build()
+            .unwrap()
+    };
+    assert_eq!(
+        send_and_recv_response(&mut client, record("other"))
+            .await
+            .status(),
+        RtspStatus::SessionNotFound
+    );
+    assert_eq!(
+        send_and_recv_response(&mut client, record("source"))
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+    let teardown = control(RtspMethod::TearDown, "source")
+        .header(RtspHeader::Session, &sid)
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, teardown).await.status(),
+        RtspStatus::OK
+    );
+    assert!(matches!(
+        center.describe(&test_id()).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+}
+
+async fn video_source(center: &StreamCenterHandle) -> Publication {
+    use codec_common::video::{VideoConfig, Vp8VideoConfig};
+    let publication = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, test_id()))
+        .await
+        .unwrap();
+    publication
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while center
+            .describe(&test_id())
+            .await
+            .unwrap()
+            .video_config
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("source config visible to DESCRIBE");
+    publication
+}
+
+async fn setup_player(
+    client: &mut Framed<DuplexStream, RtspMessageFramed>,
+    transport: &str,
+) -> RtspResponse {
+    let describe = control(RtspMethod::Describe, "source").build().unwrap();
+    assert_eq!(
+        send_and_recv_response(client, describe).await.status(),
+        RtspStatus::OK
+    );
+    let setup = control(RtspMethod::Setup, "source/control=video")
+        .header(RtspHeader::Transport, transport)
+        .build()
+        .unwrap();
+    let reply = send_and_recv_response(client, setup).await;
+    assert_eq!(reply.status(), RtspStatus::OK);
+    reply
+}
+
+fn play(sid: &str) -> RtspRequest {
+    control(RtspMethod::Play, "source")
+        .header(RtspHeader::Session, sid)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stale_play_releases_udp_and_session_before_redescribe_on_same_connection() {
+    let center = spawn_stream_center();
+    let first = video_source(&center).await;
+    let mut client = spawn_rtsp_session(center.clone());
+    let setup = setup_player(&mut client, "RTP/AVP;unicast;client_port=52000-52001").await;
+    let first_sid = session_id(&setup);
+    let ports = setup.headers().transport().unwrap().server_port.unwrap();
+    let replace = control(RtspMethod::Describe, "source").build().unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, replace).await.status(),
+        RtspStatus::MethodNotValidInThisState
+    );
+    first.close().await.unwrap();
+    let replacement = video_source(&center).await;
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&first_sid))
+            .await
+            .status(),
+        RtspStatus::MethodNotValidInThisState
+    );
+    assert!(
+        center
+            .describe(&test_id())
+            .await
+            .unwrap()
+            .subscribers
+            .is_empty()
+    );
+    for port in [ports.0, ports.1] {
+        tokio::net::UdpSocket::bind(("0.0.0.0", port))
+            .await
+            .expect("obsolete UDP sockets released");
+    }
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&first_sid))
+            .await
+            .status(),
+        RtspStatus::SessionNotFound
+    );
+
+    let new_sid = session_id(&setup_player(&mut client, PLAY_TRANSPORT).await);
+    assert_ne!(new_sid, first_sid);
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&new_sid))
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+    assert_eq!(
+        center.describe(&test_id()).await.unwrap().subscribers.len(),
+        1
+    );
+    replacement.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn busy_play_keeps_setup_for_the_same_play_request() {
+    let center = spawn_stream_center();
+    let publication = video_source(&center).await;
+    let (handle, mut events) = test_support::channel();
+    let upstream = center.clone();
+    let proxy = tokio::spawn(async move {
+        let mut busy = true;
+        while let Some(event) = events.recv().await {
+            if busy && let StreamCenterEvent::Subscribe { result_sender, .. } = event {
+                busy = false;
+                result_sender.send(Err(StreamCenterError::Busy)).unwrap();
+            } else {
+                test_support::forward(&upstream, event).unwrap();
+            }
+        }
+    });
+    let mut client = spawn_rtsp_session(handle);
+    let sid = session_id(&setup_player(&mut client, PLAY_TRANSPORT).await);
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&sid))
+            .await
+            .status(),
+        RtspStatus::ServiceUnavailable
+    );
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&sid))
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), proxy)
+        .await
+        .expect("client disconnect closes the session")
+        .unwrap();
+    assert!(
+        center
+            .describe(&test_id())
+            .await
+            .unwrap()
+            .subscribers
+            .is_empty()
+    );
+    publication.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_source_at_play_invalidates_setup() {
+    let center = spawn_stream_center();
+    let publication = video_source(&center).await;
+    let mut client = spawn_rtsp_session(center);
+    let sid = session_id(&setup_player(&mut client, PLAY_TRANSPORT).await);
+    publication.close().await.unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&sid))
+            .await
+            .status(),
+        RtspStatus::NotFound
+    );
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&sid))
+            .await
+            .status(),
+        RtspStatus::SessionNotFound
     );
 }

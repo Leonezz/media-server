@@ -3,43 +3,55 @@ use std::{collections::HashMap, time::Instant};
 
 use server_utils::auth::{AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest};
 use stream_center::{
-    events::{EndpointInfo, MediaReceiver},
+    errors::{StreamCenterError, StreamCenterResult},
+    events::{
+        EndpointInfo, Publication, PublishRequest, SubscribeCondition, SubscribeRequest,
+        Subscription,
+    },
     gop::MediaFrame,
-    stream_center::StreamCenter,
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
-use tokio::sync::mpsc;
-use uuid::Uuid;
 
 use super::{EGRESS_BATCH_CAP, RtmpSession};
 use crate::{
-    engine::{RtmpEngineEvent, RtmpPublishReply},
+    engine::{RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine},
     errors::{RtmpServerError, RtmpServerResult},
 };
 
 #[derive(Debug)]
 pub(super) enum ActiveStreamRole {
     Idle,
-    Publishing {
-        stream_id: StreamIdentifier,
-        frame_sender: mpsc::Sender<MediaFrame>,
-    },
-    Playing {
-        play_id: Uuid,
-        frame_receiver: MediaReceiver,
-    },
+    Publishing(Publication),
+    Playing(Subscription),
 }
 
 impl ActiveStreamRole {
-    pub(super) async fn recv_play_batch(&mut self, dst: &mut Vec<MediaFrame>) -> usize {
+    pub(super) async fn recv_play_batch(
+        &mut self,
+        dst: &mut Vec<MediaFrame>,
+    ) -> StreamCenterResult<usize> {
         match self {
-            ActiveStreamRole::Playing { frame_receiver, .. } => {
+            ActiveStreamRole::Playing(subscription) => {
                 dst.clear();
-                frame_receiver.recv_many(dst, EGRESS_BATCH_CAP).await
+                subscription.recv_many(dst, EGRESS_BATCH_CAP).await
             }
             _ => std::future::pending().await,
         }
     }
+}
+
+pub(super) fn reject_subscription(
+    engine: &mut RtmpSessionEngine,
+    error: StreamCenterError,
+) -> RtmpServerResult<()> {
+    let now = Instant::now();
+    let reason = match error {
+        StreamCenterError::StreamNotFound(_) => return engine.reject_play_not_found(now),
+        StreamCenterError::Busy => "stream service is busy",
+        StreamCenterError::Closed => "stream service is unavailable",
+        _ => "could not subscribe to stream",
+    };
+    engine.reject_play(now, reason)
 }
 
 impl RtmpSession {
@@ -70,7 +82,7 @@ impl RtmpSession {
                 .await?;
             }
             RtmpEngineEvent::UnpublishRequested { .. } => {
-                let _ = self.teardown_active_role().await;
+                self.teardown_active_role().await?;
             }
             RtmpEngineEvent::PlayRequested {
                 app,
@@ -82,21 +94,16 @@ impl RtmpSession {
                     .await?;
             }
             RtmpEngineEvent::StreamDeleted { .. } => {
-                let _ = self.teardown_active_role().await;
+                self.teardown_active_role().await?;
                 self.obs.on_stream_deleted();
             }
             RtmpEngineEvent::IngressMediaFrames(frames) => {
-                let ActiveStreamRole::Publishing { frame_sender, .. } = &self.role else {
+                let ActiveStreamRole::Publishing(publication) = &self.role else {
                     return Ok(());
                 };
                 for frame in frames {
                     self.obs.on_ingress_frame(&frame);
-                    frame_sender.send(frame).await.map_err(|err| {
-                        tracing::error!("send media frame to stream center failed: {:?}", err);
-                        RtmpServerError::ChannelSendFailed {
-                            backtrace: std::backtrace::Backtrace::capture(),
-                        }
-                    })?;
+                    publication.send(frame).await?;
                 }
             }
         }
@@ -141,22 +148,19 @@ impl RtmpSession {
             return Err(RtmpServerError::AuthDenied(reason));
         }
 
-        let _ = self.teardown_active_role().await;
-        match StreamCenter::publish_with_endpoint(
-            &self.stream_center_event_sender,
-            PublishProtocol::RTMP,
-            &stream_id,
-            self.endpoint(),
-            &context,
-        )
-        .await
-        {
-            Ok(response) => {
-                self.obs.on_publish_started(&stream_id.to_string());
-                self.role = ActiveStreamRole::Publishing {
-                    stream_id,
-                    frame_sender: response.frame_sender,
-                };
+        self.teardown_active_role().await?;
+        let request = PublishRequest {
+            protocol: PublishProtocol::RTMP,
+            stream_id,
+            endpoint: self.endpoint(),
+            track_ids: Default::default(),
+        };
+        match self.center.publish(request).await {
+            Ok(mut publication) => {
+                publication.ignore_control();
+                self.obs
+                    .on_publish_started(&publication.key().stream_id.to_string());
+                self.role = ActiveStreamRole::Publishing(publication);
                 self.engine.accept_publish(Instant::now(), &reply)
             }
             Err(err) => {
@@ -180,40 +184,38 @@ impl RtmpSession {
         context: HashMap<String, String>,
     ) -> RtmpServerResult<()> {
         if let Err(reason) = self.authorize(AuthAction::Play, &stream_id, &context).await {
-            let _ = self.engine.reject_play_auth(Instant::now(), &reason);
+            let _ = self.engine.reject_play(Instant::now(), &reason);
             return Err(RtmpServerError::AuthDenied(reason));
         }
 
-        let _ = self.teardown_active_role().await;
-        match StreamCenter::subscribe_with_endpoint(
-            &self.stream_center_event_sender,
-            PlayProtocol::RTMP,
-            &stream_id,
-            self.endpoint(),
-            &context,
-        )
-        .await
-        {
-            Ok(response) => {
+        self.teardown_active_role().await?;
+        let request = SubscribeRequest {
+            protocol: PlayProtocol::RTMP,
+            stream_id: stream_id.clone(),
+            endpoint: self.endpoint(),
+            context,
+            condition: SubscribeCondition::Current,
+        };
+        match self.center.subscribe(request).await {
+            Ok(subscription) => {
                 self.obs
-                    .on_play_started(&stream_id.to_string(), response.subscribe_id);
-                self.role = ActiveStreamRole::Playing {
-                    play_id: response.subscribe_id,
-                    frame_receiver: response.media_receiver,
-                };
+                    .on_play_started(&stream_id.to_string(), subscription.id());
+                self.role = ActiveStreamRole::Playing(subscription);
                 self.engine.accept_play(Instant::now())
             }
             Err(err) => {
                 tracing::warn!(%stream_id, ?err, "rtmp subscribe failed");
-                self.engine.reject_play_not_found(Instant::now())
+                reject_subscription(&mut self.engine, err)
             }
         }
     }
 
     pub(super) async fn teardown_active_role(&mut self) -> RtmpServerResult<()> {
         let role = std::mem::replace(&mut self.role, ActiveStreamRole::Idle);
-        if let ActiveStreamRole::Publishing { stream_id, .. } = role {
-            StreamCenter::unpublish(&self.stream_center_event_sender, &stream_id).await?;
+        match role {
+            ActiveStreamRole::Publishing(publication) => publication.close().await?,
+            ActiveStreamRole::Playing(subscription) => subscription.close().await?,
+            ActiveStreamRole::Idle => {}
         }
         Ok(())
     }

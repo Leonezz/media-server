@@ -78,7 +78,7 @@ struct TestRtmpEnv {
 impl TestRtmpEnv {
     async fn start() -> Self {
         let mut stream_center = StreamCenter::new();
-        let sc_tx = stream_center.get_event_sender();
+        let sc_tx = stream_center.handle();
         tokio::spawn(async move {
             let _ = stream_center.run().await;
         });

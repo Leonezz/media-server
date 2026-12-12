@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, io};
+use std::io;
 
 use flv_adapter::errors::FlvAdapterError;
 use rtmp_formats::{chunk::errors::ChunkMessageError, handshake::errors::HandshakeError};
@@ -20,18 +20,12 @@ pub enum RtmpServerError {
     FlvDemuxError(#[from] flv_formats::errors::FLVError),
     #[error("flv adapter error: {0}")]
     FlvAdapterError(#[from] FlvAdapterError),
-    #[error("stream center operation error")]
+    #[error("stream center operation error: {0}")]
     StreamCenterError(#[from] StreamCenterError),
-    #[error("channel send data failed, {backtrace}")]
-    ChannelSendFailed { backtrace: Backtrace },
+    #[error("media publication failed: {0}")]
+    Publish(#[from] stream_center::events::PublishError),
     #[error("invalid stream param: {0}")]
     InvalidStreamParam(String),
-    #[error("stream is gone")]
-    StreamIsGone,
-    #[error("video codec demux failed: {0}")]
-    VideoCodecDemuxFailed(String),
-    #[error("video codec mux failed: {0}")]
-    VideoCodecMuxFailed(String),
     #[error("authentication denied: {0}")]
     AuthDenied(String),
 }

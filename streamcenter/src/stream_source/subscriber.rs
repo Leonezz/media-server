@@ -2,10 +2,9 @@ use std::{collections::HashMap, time::Instant};
 
 use codec_common::video::VideoCodecCommon;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 use crate::{
-    events::EndpointInfo,
+    events::{EndpointInfo, SubscriptionId},
     gop::MediaFrame,
     obs::{StreamSourceObs, play_protocol_label},
 };
@@ -63,8 +62,12 @@ pub struct SubscriberLayerState {
 }
 
 #[derive(Debug)]
-pub struct SubscribeHandler {
-    pub id: Uuid,
+pub(crate) struct SubscribeHandler {
+    // Source-side removal is the acknowledgement, including source shutdown
+    // before a queued unsubscribe signal could be handled.
+    pub(crate) _on_remove: tokio_util::sync::DropGuard,
+    pub(crate) negotiation: Option<crate::events::NegotiationSnapshot>,
+    pub id: SubscriptionId,
     pub endpoint: EndpointInfo,
     pub context: HashMap<String, String>,
     pub parsed_context: ParsedContext,

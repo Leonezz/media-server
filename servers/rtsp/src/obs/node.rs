@@ -186,6 +186,15 @@ impl RtspSessionNode {
         }
     }
 
+    pub(super) fn reset_presentation(&self) {
+        self.rtsp_session_id.clear();
+        self.stream_id.clear();
+        self.state.set(RtspStandardState::Init);
+        if let Ok(mut tracks) = self.tracks.lock() {
+            tracks.clear();
+        }
+    }
+
     pub fn add_track(&self, track: Arc<RtspTrackObs>) {
         if let Ok(mut guard) = self.tracks.lock() {
             guard.push(track);

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, net::SocketAddr, sync::atomic::Ordering, time::
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
 use rtmp_formats::commands::ConnectCommandRequestObject;
-use stream_center::gop::MediaFrame;
+use stream_center::{events::SubscriptionId, gop::MediaFrame};
 use uuid::Uuid;
 
 use crate::engine::RtmpEngineStats;
@@ -152,7 +152,7 @@ impl RtmpSessionObs {
         );
     }
 
-    pub fn on_play_started(&self, stream_key: &str, subscribe_id: Uuid) {
+    pub fn on_play_started(&self, stream_key: &str, subscribe_id: SubscriptionId) {
         if let Some(ref obs) = self.guard {
             obs.mode_role.set(RtmpModeRole::Play {
                 stream_id: stream_key.to_owned(),

@@ -75,11 +75,12 @@ use server_utils::auth::{
     AuthCredential, AuthDecision, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
 };
 use stream_center::{
-    events::StreamCenterEvent, gop::MediaFrame, stream_center::StreamCenter,
+    gop::MediaFrame,
+    stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::StreamIdentifier,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::mpsc,
     time::{Instant, interval, timeout},
 };
 use tokio_util::bytes::Bytes;
@@ -88,13 +89,13 @@ use wire_codec::WireDecode;
 struct TestMoqEnv {
     port: u16,
     cert_hashes: Vec<String>,
-    sc_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
 }
 
 impl TestMoqEnv {
     async fn start(auth: Option<SharedAuthMiddleware>) -> Self {
         let mut stream_center = StreamCenter::new();
-        let sc_tx = stream_center.get_event_sender();
+        let center = stream_center.handle();
         tokio::spawn(async move {
             let _ = stream_center.run().await;
         });
@@ -106,7 +107,7 @@ impl TestMoqEnv {
                 port: 0,
                 ..Default::default()
             },
-            sc_tx.clone(),
+            center.clone(),
         )
         .unwrap();
         if let Some(auth_mw) = auth {
@@ -121,7 +122,7 @@ impl TestMoqEnv {
         Self {
             port,
             cert_hashes,
-            sc_tx,
+            center,
         }
     }
 
@@ -135,18 +136,12 @@ impl TestMoqEnv {
 
     async fn wait_stream_ready(&self, app: &str, stream: &str) {
         let deadline = Instant::now() + Duration::from_secs(4);
+        let id = StreamIdentifier {
+            app: app.to_owned(),
+            stream_name: stream.to_owned(),
+        };
         loop {
-            let (tx, rx) = oneshot::channel();
-            self.sc_tx
-                .send(StreamCenterEvent::Describe {
-                    stream_id: StreamIdentifier {
-                        app: app.to_owned(),
-                        stream_name: stream.to_owned(),
-                    },
-                    result_sender: tx,
-                })
-                .unwrap();
-            if let Ok(Ok(desc)) = rx.await
+            if let Ok(desc) = self.center.describe(&id).await
                 && (desc.video_config.is_some() || desc.audio_config.is_some())
             {
                 return;
@@ -710,7 +705,6 @@ async fn test_moq_standalone_fetch_and_bearer_token_auth() {
         expected_token: "moq-secret-2026".to_owned(),
     });
     let env = TestMoqEnv::start(Some(auth_mw)).await;
-    let _ = &env.sc_tx;
 
     let raw_url = env.raw_quic_url("live", "auth_fetch_stream");
     let wt_url = env.webtransport_url("live", "auth_fetch_stream");

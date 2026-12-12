@@ -28,28 +28,19 @@ pub(super) struct View<'a> {
 }
 
 impl Timeline {
-    pub(super) fn primary(&self, now: Instant) -> View<'_> {
-        self.view(self.layers.best(now))
-    }
-
     pub(super) fn select(
         &self,
-        handler: &SubscribeHandler,
+        preferred_layer: Option<&str>,
         now: Instant,
     ) -> StreamCenterResult<View<'_>> {
-        if handler.parsed_context.audio_only {
-            return Ok(self.view(None));
-        }
-        if let Some(requested) = &handler.layer_state.preferred_layer
-            && !self.layers.is_empty()
-        {
+        if let Some(requested) = preferred_layer {
             let rid = self
                 .layers
                 .id(requested)
-                .ok_or_else(|| StreamCenterError::InvalidLayer(requested.clone()))?;
+                .ok_or_else(|| StreamCenterError::InvalidLayer(requested.to_owned()))?;
             return Ok(self.view(Some(rid)));
         }
-        Ok(self.primary(now))
+        Ok(self.view(self.layers.best(now)))
     }
 
     pub(super) fn view<'a>(&'a self, rid: Option<&'a str>) -> View<'a> {

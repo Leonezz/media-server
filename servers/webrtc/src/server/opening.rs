@@ -16,20 +16,19 @@ use server_utils::{
     service_bus::{ServiceCall, ServiceRequest},
 };
 use stream_center::{
-    errors::StreamCenterError,
-    events::{EndpointInfo, StreamCenterEvent, StreamTrackIds, TrackState},
+    events::{
+        EndpointInfo, NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds,
+        SubscribeCondition, SubscribeRequest,
+    },
     stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
 };
-use tokio::{
-    sync::{mpsc, oneshot},
-    time,
-};
+use tokio::{sync::mpsc, time};
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::rfc8830::Msid;
 
 use super::{WebRtcServer, routes::SessionRoutes};
 use crate::{
-    errors::{WebRtcServerError, WebRtcServerResult},
+    errors::{WebRtcServerError, WebRtcServerResult, signaling_error},
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::{
         NegotiateParams, NegotiatedSession, SessionRole, WhepMsidConfig, WhepOfferParams,
@@ -98,7 +97,7 @@ impl<'a> PendingOpens<'a> {
                 Ok(Ok((ready, reply))) => {
                     // The dispatcher polls this future and installs routes before
                     // reading another command. Dropping an orphan releases its
-                    // publisher channel or its RAII subscription.
+                    // publication or subscription.
                     let accepted = responder.send(Ok(reply)).is_ok();
                     return (tag, accepted.then_some(ready));
                 }
@@ -182,12 +181,10 @@ impl SessionFactory<'_> {
         let (cmd_tx, cmd_rx) = mpsc::channel(SESSION_QUEUE_CAPACITY);
         let session = WebRtcSession::new(
             session_id.clone(),
-            stream_id,
             ice,
             self.server.cert.dtls_cert.clone(),
             negotiated,
             self.udp_sockets.clone(),
-            self.server.stream_center_tx.clone(),
             self.notify_tx.clone(),
             cmd_rx,
             handle,
@@ -266,21 +263,16 @@ impl SessionFactory<'_> {
                 .map(|t| codec_common::video::VideoCodecCommon::from(t.codec)),
         };
 
-        let (res_tx, res_rx) = oneshot::channel();
-        self.server
-            .stream_center_tx
-            .send(StreamCenterEvent::Publish {
+        let publication = self
+            .server
+            .center
+            .publish(PublishRequest {
                 protocol: PublishProtocol::WebRTC,
                 stream_id: stream_id.clone(),
                 endpoint: EndpointInfo::new(Some(session_id.clone()), None),
-                track_ids: Box::new(track_ids),
-                context: req.query_params,
-                result_sender: res_tx,
+                track_ids,
             })
-            .map_err(|_| WebRtcServerError::Ice("stream center channel closed".into()))?;
-        let pub_resp = res_rx.await.map_err(|_| {
-            WebRtcServerError::Ice("stream center publish response dropped".into())
-        })??;
+            .await?;
 
         let reply = WhipPublishResponse {
             session_id: session_id.clone(),
@@ -292,7 +284,7 @@ impl SessionFactory<'_> {
             stream_id,
             ice,
             negotiated,
-            StreamHandle::Publish(pub_resp),
+            StreamHandle::Publish(publication),
         )?;
         Ok((ready, reply))
     }
@@ -307,24 +299,18 @@ impl SessionFactory<'_> {
             stream_name: req.stream_name,
         };
 
-        let (desc_tx, desc_rx) = oneshot::channel();
-        self.server
-            .stream_center_tx
-            .send(StreamCenterEvent::Describe {
-                stream_id: stream_id.clone(),
-                result_sender: desc_tx,
-            })
-            .map_err(|_| WebRtcServerError::Ice("stream center channel closed".into()))?;
-        let desc = desc_rx
-            .await
-            .map_err(|_| WebRtcServerError::Ice("stream center describe dropped".into()))??;
+        let options = stream_center::stream_source::ParsedContext::from(&req.query_params);
+        let desc = self
+            .server
+            .center
+            .describe_layer(&stream_id, options.preferred_layer.as_deref())
+            .await?;
 
         let session_id = Uuid::new_v4().to_string();
 
         let ice = self.new_session_ice(req.offer_sdp.as_deref(), tag);
 
-        let options = stream_center::stream_source::ParsedContext::from(&req.query_params);
-        let video = desc.snapshot.for_layer(options.preferred_layer.as_deref());
+        let video = desc.snapshot.video;
         let audio = desc.snapshot.audio;
         // WHEP cannot change the advertised codecs after the offer. Restrict the
         // plan to observed or signaled tracks and let an early caller retry.
@@ -340,6 +326,9 @@ impl SessionFactory<'_> {
             ));
         }
 
+        let plan =
+            NegotiationSnapshot::from_description(&desc, RevisionPolicy::ConfirmAnnouncedCodec)
+                .with_preferred_layer(options.preferred_layer);
         let whep_msid = WhepMsidConfig {
             default_stream_id: Some(format!("{}-{}", stream_id.app, stream_id.stream_name)),
             video_msids: desc
@@ -386,71 +375,38 @@ impl SessionFactory<'_> {
             })?,
         };
 
-        // Do not allocate a subscriber until negotiation succeeds. A change of
-        // publication or decoder during negotiation invalidates the advertised SDP.
-        let mut context = req.query_params;
-        if negotiated.audio.is_none() {
-            context.insert("videoOnly".into(), String::new());
-        }
-        if negotiated.video.is_none() {
-            context.insert("audioOnly".into(), String::new());
-        }
-        let (sub_tx, sub_rx) = oneshot::channel();
-        self.server
-            .stream_center_tx
-            .send(StreamCenterEvent::Subscribe {
+        // The source checks this condition against the selected layer before replay
+        // and registration, so a rejected offer cannot trigger a keyframe request.
+        let condition = SubscribeCondition::Negotiated(
+            plan.restrict(negotiated.audio.is_some(), negotiated.video.is_some()),
+        );
+        let subscription = self
+            .server
+            .center
+            .subscribe(SubscribeRequest {
                 stream_id: stream_id.clone(),
                 protocol: PlayProtocol::WebRTC,
                 endpoint: EndpointInfo::new(Some(session_id.clone()), None),
-                context,
-                result_sender: sub_tx,
+                context: req.query_params,
+                condition,
             })
-            .map_err(|_| WebRtcServerError::Ice("stream center channel closed".into()))?;
-        let sub_resp = sub_rx
-            .await
-            .map_err(|_| WebRtcServerError::Ice("stream center subscribe dropped".into()))??;
-
-        let selected = sub_resp.selected_layer.as_deref();
-        let latest_video = sub_resp.snapshot.for_layer(selected);
-        let described_video = desc.snapshot.for_layer(selected);
-        if sub_resp.snapshot.publication_id != desc.snapshot.publication_id
-            || (negotiated.video.is_some()
-                && (!track_matches_offer(described_video, latest_video)
-                    || video.codec() != latest_video.codec()))
-            || (negotiated.audio.is_some() && !track_matches_offer(audio, sub_resp.snapshot.audio))
-        {
-            return Err(WebRtcServerError::Negotiation(
-                "stream changed during negotiation, retry playback".into(),
-            ));
-        }
+            .await?;
 
         let reply = WhepPlayResponse {
             session_id: session_id.clone(),
             sdp: negotiated.answer_sdp.clone(),
             etag: ice.local_ufrag().to_owned(),
-            has_simulcast: !sub_resp.available_layers.is_empty(),
+            has_simulcast: !subscription.available_layers().is_empty(),
         };
         let ready = self.build(
             session_id,
             stream_id,
             ice,
             negotiated,
-            StreamHandle::Subscribe(Box::new(sub_resp)),
+            StreamHandle::Subscribe(Box::new(subscription)),
         )?;
         Ok((ready, reply))
     }
-}
-
-/// WHIP signals the codec before the first decoder config reaches the source.
-/// That first header confirms the advertised codec. Later replacements invalidate it.
-fn track_matches_offer<C: PartialEq>(offered: TrackState<C>, current: TrackState<C>) -> bool {
-    matches!(
-        (offered, current),
-        (
-            TrackState::Present { codec, revision },
-            TrackState::Present { codec: actual, revision: latest }
-        ) if codec == actual && (revision == latest || (revision == 0 && latest == 1))
-    )
 }
 
 fn sdp_contains_ice_lite(sdp: &str) -> bool {
@@ -459,15 +415,7 @@ fn sdp_contains_ice_lite(sdp: &str) -> bool {
 
 fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError {
     match err {
-        WebRtcServerError::StreamCenter(StreamCenterError::DuplicateStream(id)) => {
-            WebRtcSignalingError::Conflict(format!("stream is already publishing: {id}"))
-        }
-        WebRtcServerError::StreamCenter(StreamCenterError::StreamNotFound(id)) => {
-            WebRtcSignalingError::NotFound(format!("stream not found: {id}"))
-        }
-        WebRtcServerError::StreamCenter(StreamCenterError::InvalidLayer(layer)) => {
-            WebRtcSignalingError::BadRequest(format!("invalid simulcast layer: {layer}"))
-        }
+        WebRtcServerError::StreamCenter(err) => signaling_error(err),
         WebRtcServerError::SessionNotFound(id) => {
             WebRtcSignalingError::NotFound(format!("session not found: {id}"))
         }

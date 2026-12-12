@@ -1,20 +1,14 @@
-use std::{collections::HashMap, net::SocketAddr, time::SystemTime};
+use std::{collections::HashMap, fmt, net::SocketAddr, time::SystemTime};
 
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig},
     video::{VideoCodecCommon, VideoConfig},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::{
-    control::StreamControl,
-    errors::StreamCenterResult,
-    gop::MediaFrame,
-    stream_source::{
-        ParsedContext, PlayProtocol, PlayStat, PublishProtocol, StreamIdentifier, SubscribeHandler,
-    },
+use crate::stream_source::{
+    ParsedContext, PlayProtocol, PlayStat, PublishProtocol, StreamIdentifier, SubscribeHandler,
 };
 
 /// Lightweight session/endpoint identity attached to publishers and subscribers in `StreamCenter`
@@ -65,69 +59,53 @@ impl EndpointInfo {
             peer_addr,
         }
     }
+}
 
-    pub fn from_context(context: &HashMap<String, String>) -> Self {
-        let session_id = context.get("session_id").cloned();
-        let peer_addr = context.get("peer_addr").and_then(|s| s.parse().ok());
-        Self {
-            session_id,
-            peer_addr,
-        }
+mod negotiation;
+mod ownership;
+
+pub use negotiation::{NegotiationSnapshot, RevisionPolicy, SubscribeCondition};
+pub(crate) use ownership::Registration;
+pub use ownership::{
+    Publication, PublishError, PublishRequest, SubscribeRequest, Subscription, TryRecvError,
+};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
+pub struct PublicationId(Uuid);
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct SubscriptionId(Uuid);
+
+impl SubscriptionId {
+    pub(crate) fn new() -> Self {
+        Self(Uuid::now_v7())
     }
 }
 
-#[derive(Debug)]
-pub enum StreamCenterEvent {
-    Publish {
-        protocol: PublishProtocol,
-        stream_id: StreamIdentifier,
-        endpoint: EndpointInfo,
-        track_ids: Box<StreamTrackIds>,
-        context: HashMap<String, String>,
-        result_sender: oneshot::Sender<StreamCenterResult<PublishResponse>>,
-    },
-    /// Internal completion. Ignore this notification if a new publication owns the name.
-    SourceEnded {
-        stream_id: StreamIdentifier,
-        publication_id: Uuid,
-    },
-    Unpublish {
-        stream_id: StreamIdentifier,
-        result_sender: oneshot::Sender<StreamCenterResult<()>>,
-    },
-    Subscribe {
-        stream_id: StreamIdentifier,
-        protocol: PlayProtocol,
-        endpoint: EndpointInfo,
-        context: HashMap<String, String>,
-        result_sender: oneshot::Sender<StreamCenterResult<SubscribeResponse>>,
-    },
-    Unsubscribe {
-        stream_id: StreamIdentifier,
-        uuid: Uuid,
-        result_sender: Option<oneshot::Sender<StreamCenterResult<()>>>,
-    },
-    Describe {
-        stream_id: StreamIdentifier,
-        result_sender: oneshot::Sender<StreamCenterResult<StreamDescription>>,
-    },
-    SelectLayer {
-        stream_id: StreamIdentifier,
-        subscribe_id: Uuid,
-        target_layer: Option<String>,
-        result_sender: oneshot::Sender<StreamCenterResult<LayerSelectionResult>>,
-    },
+impl fmt::Display for SubscriptionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
-#[derive(Debug)]
-pub struct PublishResponse {
-    pub frame_sender: mpsc::Sender<MediaFrame>,
-    pub control_receiver: mpsc::Receiver<StreamControl>,
+impl fmt::Display for PublicationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PublicationKey {
+    pub stream_id: StreamIdentifier,
+    pub id: PublicationId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackRevision(pub u64);
 
 #[derive(Debug)]
 pub struct SubscriberInfo {
-    pub id: Uuid,
+    pub id: SubscriptionId,
     pub play_protocol: PlayProtocol,
     pub endpoint: EndpointInfo,
     pub context: HashMap<String, String>,
@@ -151,6 +129,7 @@ impl From<&SubscribeHandler> for SubscriberInfo {
 #[derive(Debug)]
 pub struct StreamDescription {
     pub snapshot: TrackSnapshot,
+    pub selected_layer: Option<String>,
     pub publish_protocol: PublishProtocol,
     pub publisher_endpoint: EndpointInfo,
     pub track_ids: StreamTrackIds,
@@ -160,19 +139,16 @@ pub struct StreamDescription {
     pub audio_config: Option<AudioConfig>,
     pub has_audio: bool,
     pub publish_start_time: SystemTime,
-    pub subscribers: HashMap<Uuid, SubscriberInfo>,
+    pub subscribers: HashMap<SubscriptionId, SubscriberInfo>,
 }
 
-#[derive(Debug)]
-pub struct SubscribeResponse {
-    pub snapshot: TrackSnapshot,
-    pub subscribe_id: Uuid,
-    pub has_video: bool,
-    pub has_audio: bool,
-    pub available_layers: Vec<String>,
-    pub selected_layer: Option<String>,
-    pub media_receiver: MediaReceiver,
-    pub control_sender: mpsc::Sender<StreamControl>,
+impl StreamDescription {
+    pub fn key(&self) -> PublicationKey {
+        PublicationKey {
+            stream_id: self.stream_id.clone(),
+            id: self.snapshot.publication_id,
+        }
+    }
 }
 
 /// Unknown is distinct from an explicitly absent track (e.g. a video-only offer).
@@ -183,7 +159,7 @@ pub enum TrackState<C> {
     Absent,
     Present {
         codec: C,
-        revision: u64,
+        revision: TrackRevision,
     },
 }
 
@@ -197,19 +173,19 @@ impl<C: Copy> TrackState<C> {
 
     pub(crate) fn observe(&mut self, codec: C, changed: bool) {
         let revision = match self {
-            Self::Present { revision, .. } => *revision,
+            Self::Present { revision, .. } => revision.0,
             _ => 0,
         };
         *self = Self::Present {
             codec,
-            revision: revision + u64::from(changed),
+            revision: TrackRevision(revision + u64::from(changed)),
         };
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackSnapshot {
-    pub publication_id: Uuid,
+    pub publication_id: PublicationId,
     pub audio: TrackState<AudioCodecCommon>,
     pub video: TrackState<VideoCodecCommon>,
     pub layers: HashMap<String, TrackState<VideoCodecCommon>>,
@@ -217,22 +193,26 @@ pub struct TrackSnapshot {
 
 impl TrackSnapshot {
     pub fn for_layer(&self, rid: Option<&str>) -> TrackState<VideoCodecCommon> {
-        rid.and_then(|v| self.layers.get(v))
-            .copied()
-            .unwrap_or(self.video)
+        match rid {
+            Some(rid) => self.layers.get(rid).copied().unwrap_or(TrackState::Unknown),
+            None => self.video,
+        }
     }
 
     pub(crate) fn published(ids: &StreamTrackIds) -> Self {
         fn initial<C>(codec: Option<C>, complete: bool) -> TrackState<C> {
             match codec {
-                Some(codec) => TrackState::Present { codec, revision: 0 },
+                Some(codec) => TrackState::Present {
+                    codec,
+                    revision: TrackRevision(0),
+                },
                 None if complete => TrackState::Absent,
                 None => TrackState::Unknown,
             }
         }
         let video = initial(ids.announced_video_codec, ids.complete);
         Self {
-            publication_id: Uuid::now_v7(),
+            publication_id: PublicationId(Uuid::now_v7()),
             audio: initial(ids.announced_audio_codec, ids.complete),
             video,
             layers: ids
@@ -240,52 +220,6 @@ impl TrackSnapshot {
                 .iter()
                 .map(|rid| (rid.clone(), video))
                 .collect(),
-        }
-    }
-}
-
-/// The receiver owns the registration even while the subscribe reply is in flight.
-/// Moving it into a protocol session transfers cleanup, including cancellation paths.
-#[derive(Debug)]
-pub struct MediaReceiver {
-    pub(crate) inner: mpsc::Receiver<MediaFrame>,
-    pub(crate) center: mpsc::WeakUnboundedSender<StreamCenterEvent>,
-    pub(crate) stream_id: StreamIdentifier,
-    pub(crate) id: Uuid,
-}
-
-impl MediaReceiver {
-    pub async fn recv(&mut self) -> Option<MediaFrame> {
-        self.inner.recv().await
-    }
-    pub async fn recv_many(&mut self, dst: &mut Vec<MediaFrame>, limit: usize) -> usize {
-        self.inner.recv_many(dst, limit).await
-    }
-    pub fn try_recv(&mut self) -> Result<MediaFrame, mpsc::error::TryRecvError> {
-        self.inner.try_recv()
-    }
-    pub fn poll_recv(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<MediaFrame>> {
-        self.inner.poll_recv(cx)
-    }
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-}
-
-impl Drop for MediaReceiver {
-    fn drop(&mut self) {
-        if let Some(center) = self.center.upgrade() {
-            let _ = center.send(StreamCenterEvent::Unsubscribe {
-                stream_id: self.stream_id.clone(),
-                uuid: self.id,
-                result_sender: None,
-            });
         }
     }
 }

@@ -34,6 +34,7 @@ wire-codec = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
 
 [lints.clippy]
 uninlined_format_args = "allow"

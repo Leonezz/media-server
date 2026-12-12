@@ -11,8 +11,7 @@ use moq_formats::{
     transport::messages::PublishRequest,
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
-use stream_center::{control::StreamControl, events::PublishResponse, gop::MediaFrame};
-use tokio::sync::mpsc;
+use stream_center::events::Publication;
 use tokio_util::bytes::Bytes;
 
 use crate::obs::MoqTrackSnapshot;
@@ -29,30 +28,21 @@ struct IngestTrackStats {
 
 pub(super) struct Ingest {
     pub(super) namespace: TrackNamespace,
-    pub(super) control_rx: mpsc::Receiver<StreamControl>,
-    frame_tx: mpsc::Sender<MediaFrame>,
+    pub(super) publication: Publication,
     depackager: MoqIngestEngine,
     subscribed_track_names: HashSet<String>,
     track_stats: HashMap<String, IngestTrackStats>,
 }
 
 impl Ingest {
-    pub(super) fn new(namespace: TrackNamespace, response: PublishResponse) -> Self {
+    pub(super) fn new(namespace: TrackNamespace, publication: Publication) -> Self {
         Self {
             namespace,
-            control_rx: response.control_receiver,
-            frame_tx: response.frame_sender,
+            publication,
             depackager: MoqIngestEngine::new(),
             subscribed_track_names: HashSet::new(),
             track_stats: HashMap::new(),
         }
-    }
-
-    /// EOF drains this publication and queues its generation-checked SourceEnded
-    /// before the source drops the control sender. Never unpublish a replacement by name.
-    pub(super) async fn close(mut self) {
-        drop(self.frame_tx);
-        while self.control_rx.recv().await.is_some() {}
     }
 
     pub(super) fn accept_track(&mut self, moqt: &mut MoqtSessionEngine, request: PublishRequest) {
@@ -134,7 +124,7 @@ impl Ingest {
             }
         }
         for frame in frames {
-            if self.frame_tx.send(frame).await.is_err() {
+            if self.publication.send(frame).await.is_err() {
                 break;
             }
         }

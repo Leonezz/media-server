@@ -11,6 +11,7 @@ use moq_formats::{
         TrackNamespace,
     },
     transport::{
+        data_streams::{FetchHeader, FetchObjectRecord, UniStreamHeader},
         error_codes::RequestErrorCode,
         messages::{
             ControlStreamMessage, FetchMode, FetchRequest, PublishNamespaceRequest, PublishRequest,
@@ -20,23 +21,23 @@ use moq_formats::{
     },
 };
 use moq_proto::moqt_engine::{
-    MoqtSessionEngine, MoqtTransportAction as Action, OutboundUniContext,
+    MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction as Action, OutboundUniContext,
 };
 use quinn_proto::{Dir, Side, StreamId};
 use server_utils::auth::noop_auth_middleware;
 use stream_center::{
-    events::StreamCenterEvent,
+    events::PublishRequest as CenterPublish,
     gop::MediaFrame,
-    stream_center::StreamCenter,
+    stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::{PublishProtocol, StreamIdentifier},
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::{WireDecode, WireEncode};
+use wire_codec::{ByteReader, WireDecode, WireEncode};
 
 use super::binding::SessionBindings;
 
 struct Session {
-    tx: tokio::sync::mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     engine: MoqtSessionEngine,
     bindings: SessionBindings,
 }
@@ -44,11 +45,11 @@ struct Session {
 impl Session {
     async fn new() -> Self {
         let mut center = StreamCenter::new();
-        let tx = center.get_event_sender();
+        let handle = center.handle();
         tokio::spawn(async move { center.run().await.unwrap() });
         let mut bindings = SessionBindings::new(
             "127.0.0.1:55000".parse().unwrap(),
-            tx.clone(),
+            handle.clone(),
             noop_auth_middleware(),
         );
         let mut engine =
@@ -68,7 +69,7 @@ impl Session {
         Self {
             engine,
             bindings,
-            tx,
+            center: handle,
         }
     }
 
@@ -101,6 +102,19 @@ impl Session {
 
 fn track(stream: &str, name: &str) -> FullTrackName {
     FullTrackName::new(TrackNamespace::from_yams_stream("live", stream), name)
+}
+
+fn vp8(ms: u64, payload: &'static [u8]) -> MediaFrame {
+    MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(ms),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from_static(payload),
+        },
+    }
 }
 
 fn subscribe(id: u64, stream: &str, name: &str) -> Message {
@@ -190,7 +204,7 @@ async fn first_success_pins_the_connection_for_both_directions() {
         app: "live".into(),
         stream_name: "a".into(),
     };
-    assert!(StreamCenter::describe(&session.tx, &id).await.is_err());
+    assert!(session.center.describe(&id).await.is_err());
 }
 
 #[tokio::test]
@@ -201,8 +215,9 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
             app: "live".to_owned(),
             stream_name: "a".to_owned(),
         };
-        let tx = session.tx.clone();
-        let publisher = StreamCenter::publish(&tx, PublishProtocol::RTMP, &id, &Default::default())
+        let publisher = session
+            .center
+            .publish(CenterPublish::new(PublishProtocol::RTMP, id))
             .await
             .unwrap();
         let (Message::SubscribeOk(sub), _) = session.request(subscribe(0, "a", "video")).await
@@ -210,23 +225,10 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
             panic!("expected video subscription")
         };
         for ms in [10, 20] {
-            publisher
-                .frame_sender
-                .send(MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::VP8,
-                        FrameType::KeyFrame,
-                        MediaFrameTimestamp::with_timestamp_ms(ms),
-                    ),
-                    payload: VideoFrameUnit::Vp8 {
-                        frame: Bytes::from_static(b"test"),
-                    },
-                })
-                .await
-                .unwrap();
+            publisher.send(vp8(ms, b"test")).await.unwrap();
         }
         // Force all accepted frames into the receiver before handling the next request.
-        StreamCenter::unpublish(&tx, &id).await.unwrap();
+        publisher.close().await.unwrap();
         let (reply, actions) = session.request(follow_up).await;
         assert!(matches!(
             reply,
@@ -259,28 +261,131 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
 }
 
 #[tokio::test]
-async fn closing_a_retired_publisher_keeps_its_replacement() {
+async fn retired_subscriber_cannot_publish_into_its_own_cached_generation() {
     let mut session = Session::new().await;
     let id = StreamIdentifier {
         app: "live".to_owned(),
         stream_name: "a".to_owned(),
     };
+    let publisher = session
+        .center
+        .publish(CenterPublish::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
     assert!(matches!(
-        session.request(publish(0, "a")).await.0,
-        Message::PublishOk(_)
+        session.request(subscribe(0, "a", "video")).await.0,
+        Message::SubscribeOk(_)
     ));
-    StreamCenter::unpublish(&session.tx, &id).await.unwrap();
-    let _replacement =
-        StreamCenter::publish(&session.tx, PublishProtocol::RTMP, &id, &Default::default())
-            .await
-            .unwrap();
-    session.bindings.close().await;
+    let first = publisher.key().clone();
+    publisher.send(vp8(10, b"original")).await.unwrap();
+    publisher.close().await.unwrap();
+    // The old subscription can still have queued objects. It cannot own a different source.
+    let (reply, actions) = session.request(publish(2, "a")).await;
+    assert!(matches!(reply, Message::RequestError(_)));
+    assert!(actions.is_empty());
+    let replacement = session
+        .center
+        .publish(CenterPublish::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    assert_ne!(*replacement.key(), first);
+    replacement.send(vp8(10, b"replacement")).await.unwrap();
+    let (reply, actions) = session.request(fetch(4, "a")).await;
+    assert!(matches!(reply, Message::FetchOk(_)));
+    let fetch_bytes = actions
+        .into_iter()
+        .find_map(|action| match action {
+            Action::OpenUniDataStream {
+                context:
+                    OutboundUniContext::Fetch {
+                        request_id: RequestId(4),
+                        ..
+                    },
+                initial_bytes,
+                fin: true,
+            } => Some(initial_bytes),
+            _ => None,
+        })
+        .expect("fetch stream for the original subscription");
+    let mut reader = ByteReader::new(fetch_bytes);
     assert_eq!(
-        StreamCenter::describe(&session.tx, &id)
+        UniStreamHeader::decode(&mut reader).unwrap(),
+        UniStreamHeader::Fetch(FetchHeader {
+            request_id: RequestId(4)
+        })
+    );
+    let record = FetchObjectRecord::decode(&mut reader).unwrap();
+    assert_eq!(&record.payload[..], b"original");
+    assert_eq!(reader.remaining(), 0);
+    assert_eq!(
+        session
+            .bindings
+            .egress()
+            .unwrap()
+            .subscription
+            .publication(),
+        &first
+    );
+    assert!(
+        session
+            .center
+            .describe(&id)
             .await
             .unwrap()
-            .publish_protocol,
-        PublishProtocol::RTMP
+            .subscribers
+            .is_empty()
     );
-    StreamCenter::unpublish(&session.tx, &id).await.unwrap();
+    session.bindings.close().await;
+    assert_eq!(
+        session
+            .center
+            .describe(&id)
+            .await
+            .unwrap()
+            .snapshot
+            .publication_id,
+        replacement.id()
+    );
+    replacement.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn aliases_and_fetch_share_the_original_publication_after_one_alias_is_cancelled() {
+    let mut session = Session::new().await;
+    assert!(matches!(
+        session.request(announce(0, "a")).await.0,
+        Message::RequestOk(_)
+    ));
+    let key = session.bindings.ingest().unwrap().publication.key().clone();
+    for request in [subscribe(2, "a", "video"), subscribe(4, "a", "audio")] {
+        assert!(matches!(
+            session.request(request).await.0,
+            Message::SubscribeOk(_)
+        ));
+    }
+    let first = session.bindings.egress().unwrap().subscription.id();
+    session
+        .bindings
+        .handle_event(
+            &mut session.engine,
+            Instant::now(),
+            MoqtSessionEvent::RequestCancelled {
+                request_id: RequestId(2),
+            },
+        )
+        .await;
+    assert!(matches!(
+        session.request(fetch(6, "a")).await.0,
+        Message::FetchOk(_)
+    ));
+    let egress = session.bindings.egress().unwrap();
+    assert!(!egress.is_subscribed(RequestId(2)));
+    assert!(egress.is_subscribed(RequestId(4)));
+    assert_eq!(egress.subscription.publication(), &key);
+    assert_eq!(egress.subscription.id(), first);
+    let desc = session.center.describe(&key.stream_id).await.unwrap();
+    assert_eq!(desc.subscribers.len(), 1);
+    assert!(desc.subscribers.contains_key(&first));
+    session.bindings.close().await;
+    assert!(session.center.describe(&key.stream_id).await.is_err());
 }

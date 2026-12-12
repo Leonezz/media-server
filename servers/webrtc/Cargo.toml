@@ -37,4 +37,5 @@ webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }

@@ -15,7 +15,10 @@ use std::{
 use observability::ObservabilityHub;
 use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent, Transmit};
 use server_utils::auth::SharedAuthMiddleware;
-use stream_center::{control::StreamControl, events::StreamCenterEvent, gop::MediaFrame};
+use stream_center::{
+    control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
+    stream_center::StreamCenterHandle,
+};
 use tokio::{net::UdpSocket, sync::mpsc, time};
 
 use self::{binding::SessionBindings, egress::Egress, ingest::Ingest};
@@ -57,7 +60,7 @@ impl MoqSessionTask {
         udp_v6: Option<Arc<UdpSocket>>,
         rx: mpsc::Receiver<SessionInput>,
         ep_tx: mpsc::UnboundedSender<EndpointFeedback>,
-        stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+        center: StreamCenterHandle,
         auth: SharedAuthMiddleware,
         obs_hub: ObservabilityHub,
     ) -> Self {
@@ -69,7 +72,7 @@ impl MoqSessionTask {
             rx,
             ep_tx,
             obs_hub,
-            bindings: SessionBindings::new(peer_addr, stream_center_tx, auth),
+            bindings: SessionBindings::new(peer_addr, center, auth),
         }
     }
 
@@ -112,13 +115,23 @@ impl MoqSessionTask {
                     }
                 }
                 maybe_frame = recv_egress_frame(egress) => {
-                    if let Some(frame) = maybe_frame {
-                        if let Some(moqt) = self.driver.moqt_mut() {
-                            self.bindings.dispatch_batch(moqt, frame);
+                    let frame = match maybe_frame {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            close_reason = "upstream_ended".to_owned();
+                            break;
                         }
-                    } else {
-                        // Upstream stream ended
-                        close_reason = "upstream_ended".to_owned();
+                        Err(error) => {
+                            tracing::warn!(%error, "MoQ subscription failed");
+                            close_reason = "upstream_failed".to_owned();
+                            break;
+                        }
+                    };
+                    if let Some(moqt) = self.driver.moqt_mut()
+                        && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
+                    {
+                        tracing::warn!(%error, "MoQ subscription failed");
+                        close_reason = "upstream_failed".to_owned();
                         break;
                     }
                 }
@@ -298,16 +311,16 @@ impl MoqSessionTask {
     }
 }
 
-async fn recv_egress_frame(egress: Option<&mut Egress>) -> Option<MediaFrame> {
+async fn recv_egress_frame(egress: Option<&mut Egress>) -> StreamCenterResult<Option<MediaFrame>> {
     match egress {
-        Some(eg) => eg.media_rx.recv().await,
+        Some(eg) => eg.subscription.recv().await,
         None => std::future::pending().await,
     }
 }
 
 async fn recv_ingest_control(ingest: Option<&mut Ingest>) -> Option<StreamControl> {
     match ingest {
-        Some(ing) => ing.control_rx.recv().await,
+        Some(ing) => ing.publication.recv_control().await,
         None => std::future::pending().await,
     }
 }

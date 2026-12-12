@@ -229,7 +229,7 @@ mod tests {
         header::RtspHeader,
         request::RtspRequest,
     };
-    use rtsp_server::engine::{RtspServerEngine, build_describe_sdp};
+    use rtsp_server::engine::{RtspDirection, RtspServerEngine, build_describe_sdp};
     use stream_center::{
         events::StreamDescription,
         stream_source::{PublishProtocol, StreamIdentifier},
@@ -271,6 +271,7 @@ mod tests {
     fn audio_source(config: AudioConfig) -> StreamDescription {
         StreamDescription {
             snapshot: Default::default(),
+            selected_layer: None,
             publish_protocol: PublishProtocol::RTSP,
             publisher_endpoint: Default::default(),
             track_ids: Default::default(),
@@ -313,7 +314,9 @@ mod tests {
 
             let now = Instant::now();
             let mut server = RtspServerEngine::new(ClockAnchor::new(now, SystemTime::now()));
-            server.set_sdp(sdp);
+            server
+                .set_presentation(sdp, url.clone(), RtspDirection::Play)
+                .unwrap();
             let setup = RtspRequest::builder()
                 .method(RtspMethod::Setup)
                 .uri(b.setup_url.clone())
@@ -326,10 +329,10 @@ mod tests {
                 .build()
                 .unwrap();
             let plan = server.prepare_setup(&setup).unwrap();
-            server
-                .commit_setup(now, plan, 42, "audio".into(), Some((60000, 60001)), 1.0)
-                .unwrap();
-            server.mark_playing();
+            plan.stage(now, 42, "audio".into(), Some((60000, 60001)), 1.0)
+                .unwrap()
+                .commit();
+            server.mark_playing(false);
             let mut ingest = RtpIngestTrackEngine::from_sdp(
                 SDPMediaType::Audio,
                 &a.rtpmap,

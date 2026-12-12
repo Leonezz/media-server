@@ -166,7 +166,7 @@ pub(crate) async fn serve(
 
     let session = HttpFlvSession::new(
         HttpFlvSessionConfig { chunk_size },
-        ctx.stream_center_event_sender.clone(),
+        ctx.stream_center.clone(),
         StreamProperties {
             app,
             stream_name: stream_name.to_owned(),
@@ -175,14 +175,19 @@ pub(crate) async fn serve(
     )
     .with_observability(session_obs);
 
-    let subscribe_response = match session.subscribe_from_stream_center().await {
+    let body_stream = match session.into_body_stream().await {
         Ok(resp) => resp,
         Err(err) => {
-            HttpFlvSessionObs::on_request_status("404");
-            return Err(err.into());
+            let err = HttpServerError::from(err);
+            HttpFlvSessionObs::on_request_status(match &err {
+                HttpServerError::NotFound(_) => "404",
+                HttpServerError::BadRequest(_) => "400",
+                HttpServerError::ServiceUnavailable => "503",
+                _ => "500",
+            });
+            return Err(err);
         }
     };
-    let body_stream = session.into_body_stream(subscribe_response).await?;
     HttpFlvSessionObs::on_request_status("200");
 
     Ok(axum::response::Response::builder()
