@@ -289,6 +289,42 @@ pub enum VideoConfig {
 }
 
 impl VideoConfig {
+    /// Decoder equivalence is stricter than matching dimensions and codec names.
+    pub fn same_decoder_config(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::H264(a), Self::H264(b)) => {
+                use codec_h264::nalu::NalUnit;
+                fn same<T: WireEncode>(a: Option<&T>, b: Option<&T>) -> bool {
+                    match (a, b) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            matches!((a.encode_to_bytes(), b.encode_to_bytes()), (Ok(a), Ok(b)) if a == b)
+                        }
+                        _ => false,
+                    }
+                }
+                same(
+                    a.avc_decoder_configuration_record.as_ref(),
+                    b.avc_decoder_configuration_record.as_ref(),
+                ) && same(
+                    a.sps.as_ref().map(NalUnit::from).as_ref(),
+                    b.sps.as_ref().map(NalUnit::from).as_ref(),
+                ) && same(
+                    a.pps.as_ref().map(NalUnit::from).as_ref(),
+                    b.pps.as_ref().map(NalUnit::from).as_ref(),
+                ) && same(
+                    a.sps_ext.as_ref().map(NalUnit::from).as_ref(),
+                    b.sps_ext.as_ref().map(NalUnit::from).as_ref(),
+                )
+            }
+            (Self::Hevc(a), Self::Hevc(b)) => a == b,
+            (Self::Vp8(a), Self::Vp8(b)) => a == b,
+            (Self::Vp9(a), Self::Vp9(b)) => a == b,
+            (Self::Av1(a), Self::Av1(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Extract `(width, height)` from codec sequence parameters when available.
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         match self {
@@ -483,6 +519,48 @@ impl VideoFrameUnit {
             }
             Self::Vp8 { frame } => Vp8FrameHeader::inspect(frame).is_ok_and(|h| h.is_keyframe()),
             Self::Vp9 { frame } => inspect_vp9_sample(frame).is_ok_and(|h| h.is_keyframe()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codec_h264::{
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use wire_codec::WireDecode;
+
+    use super::*;
+
+    #[test]
+    fn h264_decoder_equality_checks_inband_sps_and_pps_at_fixed_dimensions() {
+        let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+            0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
+            0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+        ]))
+        .unwrap();
+        let pps = NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20]))
+            .unwrap();
+        let config = |level, pps_id| {
+            let mut sps = Sps::try_from(&sps).unwrap();
+            let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+            sps.level_idc = level;
+            pps.pic_parameter_set_id = pps_id;
+            VideoConfig::from(H264VideoConfig {
+                sps: Some(sps),
+                pps: Some(pps),
+                sps_ext: None,
+                avc_decoder_configuration_record: None,
+            })
+        };
+        let original = config(30, 0);
+        assert!(original.dimensions().is_some());
+        assert!(original.same_decoder_config(&config(30, 0)));
+        for changed in [config(31, 0), config(30, 1)] {
+            assert_eq!(original.dimensions(), changed.dimensions());
+            assert!(!original.same_decoder_config(&changed));
         }
     }
 }

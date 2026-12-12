@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use flv_adapter::FlvDemuxState;
 use flv_formats::tag::{
     FLVTag,
-    flv_tag_body::FLVTagBodyWithFilter,
     flv_tag_header::{FLVTagHeader, FLVTagType},
 };
 use rtmp_formats::{
@@ -34,7 +34,7 @@ use tokio_util::{
     either::Either,
 };
 use url::Url;
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{ByteReader, WireDecode, WireEncode};
 
 use crate::{
     config::RtmpSessionConfig,
@@ -147,7 +147,8 @@ pub struct RtmpSessionEngine {
     phase: RtmpEnginePhase,
     connect_info: ConnectCommandRequestObject,
     stream_properties: StreamProperties,
-    video_nalu_size_length: Option<u8>,
+    ingress_demux: FlvDemuxState,
+    egress_nalu_length: Option<u8>,
     client_receive_audio: bool,
     client_receive_video: bool,
     client_buffer_length_ms: Option<u32>,
@@ -179,7 +180,8 @@ impl RtmpSessionEngine {
             phase: RtmpEnginePhase::Handshaking,
             connect_info: ConnectCommandRequestObject::default(),
             stream_properties: StreamProperties::default(),
-            video_nalu_size_length: None,
+            ingress_demux: FlvDemuxState::single_video_track(),
+            egress_nalu_length: None,
             client_receive_audio: true,
             client_receive_video: true,
             client_buffer_length_ms: None,
@@ -458,6 +460,7 @@ impl RtmpSessionEngine {
         now: Instant,
         reply: &RtmpPublishReply,
     ) -> RtmpServerResult<()> {
+        self.ingress_demux = FlvDemuxState::single_video_track();
         self.phase = RtmpEnginePhase::Publishing;
         match reply {
             RtmpPublishReply::Call { transaction_id } => {
@@ -513,6 +516,7 @@ impl RtmpSessionEngine {
             _ => (u32::from(RESPONSE_STREAM_ID), false),
         };
 
+        self.egress_nalu_length = None;
         self.phase = RtmpEnginePhase::Playing(RtmpPlayState {
             message_stream_id,
             receive_audio: self.client_receive_audio,
@@ -594,7 +598,7 @@ impl RtmpSessionEngine {
         };
 
         if let MediaFrame::VideoConfig { config, .. } = frame {
-            self.video_nalu_size_length = config.nalu_length_size();
+            self.egress_nalu_length = config.nalu_length_size();
         }
 
         match frame {
@@ -607,8 +611,7 @@ impl RtmpSessionEngine {
             _ => {}
         }
 
-        let tag =
-            flv_adapter::media_frame_to_flv_tag(frame, self.video_nalu_size_length.unwrap_or(4))?;
+        let tag = flv_adapter::media_frame_to_flv_tag(frame, self.egress_nalu_length.unwrap_or(4))?;
         self.write_flv_tag(tag)?;
         self.flush_writer_to_out_buf(now);
         Ok(true)
@@ -843,58 +846,19 @@ impl RtmpSessionEngine {
         header: &ChunkMessageCommonHeader,
         frame: RtmpUserMessageBody,
     ) -> RtmpServerResult<Vec<MediaFrame>> {
-        match frame {
-            RtmpUserMessageBody::Audio { payload } => {
-                let media =
-                    self.decode_single_flv_tag(FLVTagType::Audio, header.timestamp, payload)?;
-                Ok(vec![media])
-            }
-            RtmpUserMessageBody::Video { payload } => {
-                let media =
-                    self.decode_single_flv_tag(FLVTagType::Video, header.timestamp, payload)?;
-                Ok(vec![media])
-            }
-            RtmpUserMessageBody::MetaData { payload } => {
-                let media =
-                    self.decode_single_flv_tag(FLVTagType::Script, header.timestamp, payload)?;
-                Ok(vec![media])
-            }
+        let (kind, payload) = match frame {
+            RtmpUserMessageBody::Audio { payload } => (FLVTagType::Audio, payload),
+            RtmpUserMessageBody::Video { payload } => (FLVTagType::Video, payload),
+            RtmpUserMessageBody::MetaData { payload } => (FLVTagType::Script, payload),
             RtmpUserMessageBody::Aggregate { payload } => {
-                self.parse_aggregate_frame(header, payload)
+                return self.parse_aggregate_frame(header, payload);
             }
-            _ => Ok(Vec::new()),
-        }
-    }
-
-    fn decode_single_flv_tag(
-        &mut self,
-        tag_type: FLVTagType,
-        timestamp_ms: u32,
-        payload: Bytes,
-    ) -> RtmpServerResult<MediaFrame> {
-        let data_size = u32::try_from(payload.len()).map_err(|_| {
-            RtmpServerError::InvalidStreamParam(format!(
-                "rtmp media payload too large: {} bytes",
-                payload.len()
-            ))
-        })?;
-        let tag_header = FLVTagHeader {
-            tag_type,
-            data_size,
-            timestamp: timestamp_ms,
-            filter_enabled: false,
+            _ => return Ok(Vec::new()),
         };
-        let body_with_filter = FLVTagBodyWithFilter::decode_with_from_bytes(payload, &tag_header)?;
-        let flv_tag = FLVTag {
-            tag_header,
-            body_with_filter,
-        };
-        let media =
-            flv_adapter::flv_tag_to_media_frame(flv_tag, self.video_nalu_size_length.unwrap_or(4))?;
-        if let MediaFrame::VideoConfig { config, .. } = &media {
-            self.video_nalu_size_length = config.nalu_length_size();
-        }
-        Ok(media)
+        Ok(self
+            .ingress_demux
+            .demux_body(kind, header.timestamp, payload)?
+            .into_vec())
     }
 
     pub fn parse_aggregate_frame(
@@ -921,9 +885,11 @@ impl RtmpSessionEngine {
             let effective_ts =
                 (i64::from(sub_header.timestamp) + offset_ms).clamp(0, i64::from(u32::MAX)) as u32;
 
-            let frame =
-                self.decode_single_flv_tag(sub_header.tag_type, effective_ts, body_bytes)?;
-            result.push(frame);
+            result.extend(self.ingress_demux.demux_body(
+                sub_header.tag_type,
+                effective_ts,
+                body_bytes,
+            )?);
         }
 
         Ok(result)
@@ -1382,6 +1348,182 @@ mod tests {
             four_cc_list: Some(vec!["hvc1".to_owned(), "av01".to_owned()]),
             ..Default::default()
         })
+    }
+
+    fn test_media_header(timestamp: u32) -> ChunkMessageCommonHeader {
+        ChunkMessageCommonHeader {
+            basic_header: chunk::ChunkBasicHeader::new(0, 6).unwrap(),
+            timestamp,
+            message_length: 0,
+            message_type_id: rtmp_formats::message::RtmpMessageType::Audio.into(),
+            message_stream_id: 1,
+            extended_timestamp_enabled: false,
+        }
+    }
+
+    #[test]
+    fn enhanced_aac_uses_asc_across_ordinary_and_aggregate_tags_and_resets_on_republish() {
+        let now = Instant::now();
+        let mut engine = RtmpSessionEngine::new(test_config(), now);
+        let reply = RtmpPublishReply::PublishCommand {
+            publishing_type: "live".into(),
+        };
+        engine.accept_publish(now, &reply).unwrap();
+        let audio = |body| RtmpUserMessageBody::Audio {
+            payload: Bytes::from_static(body),
+        };
+        // 44.1 kHz mono ASC, then Enhanced AAC with a 500,000 ns ModEx offset.
+        let config = b"\x90mp4a\x12\x08";
+        let sample = b"\x97\x02\x07\xa1\x20\x01mp4a\x01\x02\x03";
+        let cfg = engine
+            .demux_rtmp_media(&test_media_header(0), audio(config))
+            .unwrap();
+        let [MediaFrame::AudioConfig { audio_format, .. }] = cfg.as_slice() else {
+            panic!("expected config")
+        };
+        assert_eq!(audio_format.sample_rate.as_hz(), 44_100);
+        assert_eq!(audio_format.channels.count(), 1);
+        let ordinary = engine
+            .demux_rtmp_media(&test_media_header(20), audio(sample))
+            .unwrap();
+        // Aggregate carries offsets relative to the first sub-tag. The empty
+        // sequence end is a control marker and emits no media frame.
+        let mut aggregate = BytesMut::new();
+        for (timestamp, bytes) in [(500, sample.as_slice()), (520, sample), (530, b"\x92mp4a")] {
+            let hdr = FLVTagHeader {
+                tag_type: FLVTagType::Audio,
+                data_size: bytes.len() as u32,
+                timestamp,
+                filter_enabled: false,
+            };
+            hdr.encode(&mut ByteWriter::new(&mut aggregate)).unwrap();
+            aggregate.extend_from_slice(bytes);
+            ByteWriter::new(&mut aggregate).write_u32_be(11 + bytes.len() as u32);
+        }
+        let batched = engine
+            .demux_rtmp_media(
+                &test_media_header(40),
+                RtmpUserMessageBody::Aggregate {
+                    payload: aggregate.freeze(),
+                },
+            )
+            .unwrap();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(batched.len(), 2);
+        for (frame, ms) in ordinary.iter().chain(&batched).zip([20, 40, 60]) {
+            let MediaFrame::Audio {
+                frame_info,
+                payload,
+            } = frame
+            else {
+                panic!("expected AAC")
+            };
+            assert_eq!(frame_info.format, *audio_format);
+            assert_eq!(payload.as_ref(), &[1, 2, 3]);
+            assert_eq!(frame_info.timestamp_nano, ms * 1_000_000 + 500_000);
+        }
+        engine
+            .handle_delete_stream(DeleteStreamCommand::new(1.0))
+            .unwrap();
+        engine.accept_publish(now, &reply).unwrap();
+        // The new stream may use another track ID on the same connection.
+        let next = engine
+            .demux_rtmp_media(&test_media_header(0), audio(b"\x95\x00mp4a\x07\x11\x90"))
+            .unwrap();
+        assert!(
+            matches!(&next[0], MediaFrame::AudioConfig {audio_format, ..}
+            if audio_format.sample_rate.as_hz() == 48_000 && audio_format.channels.count() == 2)
+        );
+    }
+
+    #[test]
+    fn legacy_aac_sequence_header_overrides_placeholder_stereo_flags() {
+        let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+        let mut decode = |body| {
+            engine
+                .demux_rtmp_media(
+                    &test_media_header(0),
+                    RtmpUserMessageBody::Audio {
+                        payload: Bytes::from_static(body),
+                    },
+                )
+                .unwrap()
+        };
+        decode(b"\xaf\x00\x12\x08");
+        let frames = decode(b"\xaf\x01\x01\x02");
+        assert!(matches!(&frames[0], MediaFrame::Audio { frame_info, .. }
+            if frame_info.format.channels.count() == 1));
+    }
+
+    #[test]
+    fn playback_encodes_the_viewed_streams_nalu_length_independently_of_ingress() {
+        let now = Instant::now();
+        let mut engine = RtmpSessionEngine::new(test_config(), now);
+        // Ingest AVC with a one-byte length prefix, then play an AVC source with two.
+        let video = |body| RtmpUserMessageBody::Video {
+            payload: Bytes::from_static(body),
+        };
+        engine
+            .demux_rtmp_media(
+                &test_media_header(0),
+                video(b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xfc\xe0\x00"),
+            )
+            .unwrap();
+        let frames = engine
+            .demux_rtmp_media(
+                &test_media_header(10),
+                video(b"\x17\x01\x00\x00\x00\x04\x65\x01\x02\x03"),
+            )
+            .unwrap();
+        let config = FlvDemuxState::default()
+            .demux_body(
+                FLVTagType::Video,
+                0,
+                Bytes::from_static(b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xfd\xe0\x00"),
+            )
+            .unwrap();
+        engine.accept_play(now).unwrap();
+        engine.push_egress_frame(now, &config[0]).unwrap();
+        engine.push_egress_frame(now, &frames[0]).unwrap();
+        assert_eq!(engine.ingress_demux.video_nalu_length_for(0), 1);
+        let messages = decode_all_s2c(&mut Reader::new(), engine.take_outbound(now));
+        assert!(messages.iter().any(|m| matches!(&m.chunk_message_body,
+            RtmpChunkMessageBody::RtmpUserMessage(body)
+                if matches!(body.as_ref(), RtmpUserMessageBody::Video { payload }
+                    if payload.as_ref() == b"\x17\x01\x00\x00\x00\x00\x04\x65\x01\x02\x03")
+        )));
+    }
+
+    #[test]
+    fn publish_rejects_distinct_tracks_in_one_tag_or_across_tags() {
+        use flv_adapter::errors::FlvAdapterError;
+
+        let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+        let video = |bytes| RtmpUserMessageBody::Video {
+            payload: Bytes::from_static(bytes),
+        };
+        let audio = |bytes| RtmpUserMessageBody::Audio {
+            payload: Bytes::from_static(bytes),
+        };
+        let mut decode = |body| engine.demux_rtmp_media(&test_media_header(0), body);
+        // ManyTracks, one pair containing ID 0 and another with no ID 0.
+        for msg in [
+            video(b"\x96\x11vp08\x00\x00\x00\x01\x11\x07\x00\x00\x01\x11"),
+            audio(b"\x95\x10mp4a\x05\x00\x00\x02\x12\x08\x07\x00\x00\x02\x11\x90"),
+        ] {
+            assert!(matches!(
+                decode(msg),
+                Err(RtmpServerError::FlvAdapterError(
+                    FlvAdapterError::MultipleTracks(_)
+                ))
+            ));
+        }
+        let frames = decode(video(b"\x96\x01vp08\x07\x11\x00\x01")).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].video_layer(), None);
+        assert!(decode(video(b"\x96\x01vp08\x06\x11\x00\x01")).is_err());
+        decode(audio(b"\x95\x00mp4a\x07\x11\x90")).unwrap();
+        assert!(decode(audio(b"\x95\x00mp4a\x06\x12\x08")).is_err());
     }
 
     #[test]

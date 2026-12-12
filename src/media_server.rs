@@ -41,7 +41,8 @@ async fn async_main() {
         process::exit(1);
     }
     if let Err(err) = config.validate() {
-        panic!("config is not valid: {err}.\nconfig is: {config:?}");
+        eprintln!("config is not valid: {err}");
+        process::exit(1);
     }
 
     let logger_config = LoggerConfig {
@@ -68,5 +69,8 @@ async fn async_main() {
         otlp_layer,
     );
 
-    yam_server::app_run_with_observability(config, obs_hub).await;
+    if let Err(err) = yam_server::app_run_with_observability(config, obs_hub).await {
+        eprintln!("media server failed: {err}");
+        process::exit(1);
+    }
 }

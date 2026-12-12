@@ -342,6 +342,46 @@ mod tests {
     }
 
     #[test]
+    fn pull_keeps_enhanced_aac_format_across_tags() {
+        let mut wire = BytesMut::new();
+        let mut writer = ByteWriter::new(&mut wire);
+        FLVHeader::new(true, false).encode(&mut writer).unwrap();
+        writer.write_u32_be(0);
+        for (timestamp, payload) in [
+            (0, b"\x90mp4a\x12\x08".as_slice()),
+            (20, b"\x97\x02\x07\xa1\x20\x01mp4a\x01\x02\x03"),
+        ] {
+            FLVTagHeader {
+                tag_type: FLVTagType::Audio,
+                timestamp,
+                data_size: payload.len() as u32,
+                filter_enabled: false,
+            }
+            .encode(&mut writer)
+            .unwrap();
+            writer.write_slice(payload);
+            writer.write_u32_be(11 + payload.len() as u32);
+        }
+        let mut engine = FlvStreamDemuxEngine::default();
+        let mut out = Vec::new();
+        engine
+            .push_bytes(&wire, Instant::now(), &mut NoopTap, &mut out)
+            .unwrap();
+        engine.finish_eof().unwrap();
+        let MediaFrame::Audio {
+            frame_info,
+            payload,
+        } = &out[1].frame
+        else {
+            panic!("expected AAC")
+        };
+        assert_eq!(frame_info.format.sample_rate.as_hz(), 44_100);
+        assert_eq!(frame_info.format.channels.count(), 1);
+        assert_eq!(frame_info.timestamp_nano, 20_500_000);
+        assert_eq!(payload.as_ref(), &[1, 2, 3]);
+    }
+
+    #[test]
     fn byte_by_byte_enhanced_multicodec_modex_and_wiretap_lineage() {
         let t0 = Instant::now();
 

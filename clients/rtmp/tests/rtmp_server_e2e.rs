@@ -740,14 +740,18 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
         pub_tx.send(f).await.unwrap();
     }
 
-    let mut saw_kf = false;
-    while let Some(item) = play_rx.next().await {
-        if item.frame.is_video_key_frame() {
-            saw_kf = true;
-            break;
+    // The first keyframe can arrive from replay before the publisher has read
+    // the trailing pair. Wait for the live keyframe released by that pair.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = play_rx.next().await {
+            if item.frame.is_video_key_frame() && item.frame.get_decode_timestamp_ms() == 80 {
+                return;
+            }
         }
-    }
-    assert!(saw_kf);
+        panic!("RTMPS playback ended before the live keyframe");
+    })
+    .await
+    .expect("RTMPS playback did not reach the live keyframe");
 
     play_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();

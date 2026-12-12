@@ -23,28 +23,49 @@ use flv_formats::tag::{
         ex_audio::ex_audio_header::{AudioFourCC, AudioPacketType, ExAudioTagHeader},
         ex_video::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoPacketType},
     },
-    flv_tag_body::FLVTagBody,
-    flv_tag_header::FLVTagType,
+    flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
+    flv_tag_header::{FLVTagHeader, FLVTagType},
     on_meta_data::OnMetaData,
     video_tag_header::{FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader},
     video_tag_header_info::VideoTagHeaderWithoutMultiTrack,
 };
+use media_core::{MediaFrame, StreamMetadata};
 use num::ToPrimitive;
 use smallvec::{SmallVec, smallvec};
 use std::collections::HashMap;
-use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::Bytes;
 use tracing::debug_span;
-use wire_codec::{NaluPackaging, WireDecode, WireEncode, WireEncodeWith};
+use wire_codec::{NaluPackaging, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith};
 
-/// Per-stream stateful codec configuration cache across FLV tags (supporting Enhanced FLV
-/// single-track and `Multitrack` streams where each `track_id` may carry distinct NALU length sizes
-/// or audio formats).
+#[derive(Debug, Clone)]
+enum VideoTracks {
+    All,
+    Single(Option<u8>),
+}
+
+impl VideoTracks {
+    fn select(&mut self, track_id: u8, multitrack: bool) -> FlvAdapterResult<Option<String>> {
+        match self {
+            Self::All => Ok(multitrack.then(|| track_id.to_string())),
+            Self::Single(selected) => {
+                if *selected.get_or_insert(track_id) != track_id {
+                    return Err(FlvAdapterError::MultipleTracks("video"));
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Per-stream decoder state. Video tracks retain independent NAL lengths. Audio
+/// frames have no track identifier, so a stream may carry only one audio track.
 #[derive(Debug, Clone)]
 pub struct FlvDemuxState {
     pub default_nalu_size_length: u8,
     video_nalu_lengths: HashMap<u8, u8>,
-    audio_formats: HashMap<u8, AudioFormat>,
+    video_tracks: VideoTracks,
+    audio_track: Option<u8>,
+    audio_format: Option<(AudioCodecCommon, AudioFormat)>,
 }
 
 impl Default for FlvDemuxState {
@@ -63,8 +84,45 @@ impl FlvDemuxState {
         Self {
             default_nalu_size_length,
             video_nalu_lengths: HashMap::new(),
-            audio_formats: HashMap::new(),
+            video_tracks: VideoTracks::All,
+            audio_track: None,
+            audio_format: None,
         }
+    }
+
+    /// A publisher cannot infer simulcast membership from a numeric FLV track ID.
+    /// Accept any one stable ID and present it as an unlayered stream.
+    pub fn single_video_track() -> Self {
+        Self {
+            video_tracks: VideoTracks::Single(None),
+            ..Self::default()
+        }
+    }
+
+    /// Decode an unfiltered FLV tag body whose type and timestamp came from
+    /// the transport header (e.g. an RTMP media message or Aggregate sub-tag).
+    pub fn demux_body(
+        &mut self,
+        tag_type: FLVTagType,
+        timestamp: u32,
+        payload: Bytes,
+    ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
+        let tag_header = FLVTagHeader {
+            tag_type,
+            data_size: payload.len().try_into().map_err(|_| {
+                FlvAdapterError::RemuxFailed(format!("oversize FLV payload: {}", payload.len()))
+            })?,
+            timestamp,
+            filter_enabled: false,
+        };
+        let body_with_filter = FLVTagBodyWithFilter::decode_with_from_bytes(payload, &tag_header)?;
+        flv_tag_to_media_frames(
+            FLVTag {
+                tag_header,
+                body_with_filter,
+            },
+            self,
+        )
     }
 
     #[inline]
@@ -529,9 +587,8 @@ fn decode_single_audio_track(
     {
         return Ok(None);
     }
-    let (sample_rate, sample_format, channels) = if let Some(fmt) = legacy_format {
-        fmt
-    } else if let Some(cached) = cached_format {
+    // Legacy AAC tag flags are placeholders. ASC describes the actual coded stream.
+    let (sample_rate, sample_format, channels) = if let Some(cached) = cached_format {
         let ch = if codec_id == AudioCodecCommon::OPUS {
             body.first().map_or(cached.channels, |&b| {
                 ChannelLayout::from_count(OpusToc::from_byte(b).channels().get())
@@ -540,6 +597,8 @@ fn decode_single_audio_track(
             cached.channels
         };
         (cached.sample_rate, cached.sample_format, ch)
+    } else if let Some(fmt) = legacy_format {
+        fmt
     } else if codec_id == AudioCodecCommon::OPUS {
         let ch = body.first().map_or(ChannelLayout::Stereo, |&b| {
             ChannelLayout::from_count(OpusToc::from_byte(b).channels().get())
@@ -570,7 +629,7 @@ fn decode_single_audio_track(
         let (audio_format, audio_config) = match frame_info.codec_id {
             AudioCodecCommon::AAC => {
                 let asc = AudioSpecificConfig::parse(&body)?;
-                let fmt = AudioFormat::try_from(&asc).unwrap_or(frame_info.format);
+                let fmt = AudioFormat::try_from(&asc)?;
                 (fmt, AudioConfig::from(asc))
             }
             AudioCodecCommon::OPUS => {
@@ -721,61 +780,57 @@ pub fn flv_tag_to_media_frames(
                 metadata: Box::new(metadata),
             }])
         }
-        FLVTagBody::Audio { header, body } => match header {
-            AudioTagHeader::Legacy(legacy) => {
-                let info: AudioTagHeaderWithoutMultiTrack = (&legacy).into();
-                let legacy_fmt = info.legacy_info.map(|l| {
-                    (
-                        l.sound_rate.into(),
-                        l.sound_size.into(),
-                        l.sound_type.into(),
-                    )
-                });
-                let mut out = SmallVec::new();
-                if let Some(frame) = decode_single_audio_track(
-                    dts_ms,
-                    info.packet_type,
-                    info.codec_id,
-                    legacy_fmt,
-                    None,
-                    body,
-                    state.audio_formats.get(&0).copied(),
-                )? {
-                    if let MediaFrame::AudioConfig { audio_format, .. } = &frame {
-                        state.audio_formats.insert(0, *audio_format);
-                    }
-                    out.push(frame);
+        FLVTagBody::Audio { header, body } => {
+            let (track_id, info, payload) = match header {
+                AudioTagHeader::Legacy(legacy) => {
+                    (0, AudioTagHeaderWithoutMultiTrack::from(&legacy), body)
                 }
-                Ok(out)
-            }
-            AudioTagHeader::Enhanced(ex) => {
-                let mut track_ids: SmallVec<[u8; 4]> = ex.tracks.keys().copied().collect();
-                track_ids.sort_unstable();
-                let mut out = SmallVec::with_capacity(track_ids.len());
-                for track_id in track_ids {
-                    let track = &ex.tracks[&track_id];
-                    let payload = track.payload.clone().unwrap_or_else(|| body.clone());
-                    if let Some(frame) = decode_single_audio_track(
-                        dts_ms,
-                        ex.packet_type,
-                        track.codec.into(),
-                        None,
-                        ex.packet_mod_ex.timestamp_nano,
-                        payload,
-                        state.audio_formats.get(&track_id).copied(),
-                    )? {
-                        if let MediaFrame::AudioConfig { audio_format, .. } = &frame {
-                            state.audio_formats.insert(track_id, *audio_format);
-                        }
-                        out.push(frame);
+                AudioTagHeader::Enhanced(ex) => {
+                    if ex.tracks.len() != 1 {
+                        return Err(FlvAdapterError::MultipleTracks("audio"));
                     }
+                    let info = AudioTagHeaderWithoutMultiTrack::try_from(&ex)?;
+                    let (id, track) = ex.tracks.into_iter().next().expect("one track");
+                    (id, info, track.payload.unwrap_or(body))
                 }
-                Ok(out)
+            };
+            if state.audio_track.is_some_and(|id| id != track_id) {
+                return Err(FlvAdapterError::MultipleTracks("audio"));
             }
-        },
+            let legacy = info.legacy_info.map(|v| {
+                (
+                    v.sound_rate.into(),
+                    v.sound_size.into(),
+                    v.sound_type.into(),
+                )
+            });
+            let cached = state
+                .audio_format
+                .filter(|(codec, _)| *codec == info.codec_id)
+                .map(|(_, format)| format);
+            let frame = decode_single_audio_track(
+                dts_ms,
+                info.packet_type,
+                info.codec_id,
+                legacy,
+                info.timestamp_nano,
+                payload,
+                cached,
+            )?;
+            if let Some(frame) = frame {
+                state.audio_track = Some(track_id);
+                if let MediaFrame::AudioConfig { audio_format, .. } = &frame {
+                    state.audio_format = Some((info.codec_id, *audio_format));
+                }
+                Ok(smallvec![frame])
+            } else {
+                Ok(SmallVec::new())
+            }
+        }
         FLVTagBody::Video { header, body } => match header {
             VideoTagHeader::Legacy(legacy) => {
                 let info: VideoTagHeaderWithoutMultiTrack = (&legacy).into();
+                state.video_tracks.select(0, false)?;
                 let nalu_len = state.video_nalu_length_for(0);
                 let mut out = SmallVec::new();
                 if let Some(frame) = decode_single_video_track(
@@ -804,6 +859,9 @@ pub fn flv_tag_to_media_frames(
                 {
                     return Ok(SmallVec::new());
                 }
+                if matches!(state.video_tracks, VideoTracks::Single(_)) && ex.tracks.len() > 1 {
+                    return Err(FlvAdapterError::MultipleTracks("video"));
+                }
                 let is_multitrack = ex.track_type.is_some();
                 let mut track_ids: SmallVec<[u8; 4]> = ex.tracks.keys().copied().collect();
                 track_ids.sort_unstable();
@@ -812,7 +870,7 @@ pub fn flv_tag_to_media_frames(
                     let track = &ex.tracks[&track_id];
                     let payload = track.payload.clone().unwrap_or_else(|| body.clone());
                     let nalu_len = state.video_nalu_length_for(track_id);
-                    let layer_id = is_multitrack.then(|| track_id.to_string());
+                    let layer_id = state.video_tracks.select(track_id, is_multitrack)?;
                     if let Some(frame) = decode_single_video_track(
                         dts_ms,
                         ex.packet_type,
@@ -838,238 +896,44 @@ pub fn flv_tag_to_media_frames(
     }
 }
 
-pub fn flv_tag_to_media_frame(tag: FLVTag, nalu_size_length: u8) -> FlvAdapterResult<MediaFrame> {
-    let span = tracing::debug_span!(
-        "flv tag to media frame",
-        packet_type=?tag.tag_header.tag_type,
-        data_size=tag.tag_header.data_size,
-        timestamp=tag.tag_header.timestamp,
-    );
-    let _enter = span.enter();
-    match tag.body_with_filter.body {
-        FLVTagBody::Audio { header, body } => {
-            let tag_header_info: AudioTagHeaderWithoutMultiTrack = (&header).try_into()?;
-            let span = tracing::debug_span!(
-                "audio",
-                packet_type=?tag_header_info.packet_type,
-                codec=?tag_header_info.codec_id,
-                timestamp_nano=tag_header_info.timestamp_nano.unwrap_or(0),
-            );
-            let _ = span.enter();
-            let (sample_rate, sample_format, channels) = match tag_header_info.legacy_info {
-                Some(legacy) => (
-                    legacy.sound_rate.into(),
-                    legacy.sound_size.into(),
-                    legacy.sound_type.into(),
-                ),
-                None if tag_header_info.codec_id == AudioCodecCommon::OPUS => {
-                    let ch = body.first().map_or(ChannelLayout::Stereo, |&b| {
-                        ChannelLayout::from_count(OpusToc::from_byte(b).channels().get())
-                    });
-                    (SampleRate::Hz48000, SampleFormat::S16, ch)
-                }
-                None => (
-                    SampleRate::Hz48000,
-                    SampleFormat::S16,
-                    ChannelLayout::Stereo,
-                ),
-            };
-            let ts_nano = tag
-                .tag_header
-                .timestamp
-                .to_u64()
-                .and_then(|v| v.checked_mul(1_000_000))
-                .and_then(|v| {
-                    v.checked_add(
-                        tag_header_info
-                            .timestamp_nano
-                            .unwrap_or(0)
-                            .to_u64()
-                            .unwrap(),
-                    )
-                })
-                .unwrap();
-            let frame_info = AudioFrameInfo::new(
-                tag_header_info.codec_id,
-                tag_header_info.packet_type.try_into()?,
-                sample_rate,
-                sample_format,
-                channels,
-                ts_nano,
-            );
-            if frame_info.frame_type == FrameType::SequenceStart {
-                let (audio_format, audio_config) = match frame_info.codec_id {
-                    AudioCodecCommon::AAC => {
-                        let asc = AudioSpecificConfig::parse(&body)?;
-                        let fmt = AudioFormat::try_from(&asc).unwrap_or(frame_info.format);
-                        (fmt, AudioConfig::from(asc))
-                    }
-                    AudioCodecCommon::OPUS => {
-                        let head = OpusHead::decode_from_bytes(body)?;
-                        let cfg = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
-                        let fmt = cfg.audio_format()?;
-                        (fmt, cfg)
-                    }
-                    other => {
-                        return Err(FlvAdapterError::RemuxFailed(format!(
-                            "unsupported audio sequence start codec in flv: {:?}",
-                            other
-                        )));
-                    }
-                };
-                tracing::debug!("got audio config: {:?}", audio_config);
-                return Ok(MediaFrame::AudioConfig {
-                    timestamp_nano: ts_nano,
-                    audio_format,
-                    config: Box::new(audio_config),
-                });
-            }
-            Ok(MediaFrame::Audio {
-                frame_info,
-                payload: body,
-            })
-        }
-        FLVTagBody::Script { ref value } => {
-            let mut map = HashMap::new();
-            for v in value {
-                let pairs = v.clone().try_into_pairs();
-                if let Ok(pairs) = pairs {
-                    for (k, v) in pairs {
-                        map.insert(k, v);
-                    }
-                }
-            }
-            let on_meta_data = OnMetaData::from(map);
-            let metadata = on_meta_data_to_stream_metadata(&on_meta_data);
-
-            Ok(MediaFrame::Metadata {
-                timestamp_nano: tag
-                    .tag_header
-                    .timestamp
-                    .to_u64()
-                    .and_then(|v| v.checked_mul(1_000_000))
-                    .unwrap(),
-                metadata: Box::new(metadata),
-            })
-        }
-        FLVTagBody::Video { header, body } => {
-            let tag_header_info: VideoTagHeaderWithoutMultiTrack = (&header).try_into()?;
-            let span = tracing::debug_span!(
-                "video",
-                packet_type=?tag_header_info.packet_type,
-                codec=?tag_header_info.codec_id,
-                frame_type=?tag_header_info.frame_type,
-                cts=tag_header_info.composition_time.unwrap_or(0),
-                timestamp_nano=tag_header_info.timestamp_nano.unwrap_or(0),
-            );
-            let _enter = span.enter();
-            match tag_header_info.packet_type {
-                VideoPacketType::SequenceStart => {
-                    let video_config = match tag_header_info.codec_id {
-                        VideoCodecCommon::AVC => {
-                            let config = AvcDecoderConfigurationRecord::decode_from_bytes(body)?;
-                            VideoConfig::from(config)
-                        }
-                        VideoCodecCommon::HEVC => {
-                            let config = HevcDecoderConfigurationRecord::decode_from_bytes(body)?;
-                            VideoConfig::from(config)
-                        }
-                        VideoCodecCommon::AV1 => {
-                            let config = Av1CodecConfigurationRecord::decode_from_bytes(body)?;
-                            VideoConfig::from(config)
-                        }
-                        VideoCodecCommon::VP8 => {
-                            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
-                            VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc))
-                        }
-                        VideoCodecCommon::VP9 => {
-                            let vpcc = VpCodecConfigurationRecord::decode_vpcc_flexible(&body)?;
-                            VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(vpcc))
-                        }
-                        other => {
-                            return Err(FlvAdapterError::RemuxFailed(format!(
-                                "unsupported video sequence start codec in flv: {:?}",
-                                other
-                            )));
-                        }
-                    };
-                    tracing::debug!("got video config: {:#?}", video_config);
-                    let ts_nano = tag
-                        .tag_header
-                        .timestamp
-                        .to_u64()
-                        .and_then(|v| v.checked_mul(1_000_000))
-                        .and_then(|v| {
-                            v.checked_add(u64::from(tag_header_info.timestamp_nano.unwrap_or(0)))
-                        })
-                        .unwrap();
-                    Ok(MediaFrame::VideoConfig {
-                        timestamp_nano: ts_nano,
-                        config: Box::new(video_config),
-                        layer_id: None,
-                    })
-                }
-                VideoPacketType::MPEG2TSSequenceStart => Err(FlvAdapterError::RemuxFailed(
-                    "mpeg2ts sequence start in flv is not supported".to_string(),
-                )),
-                _ => {
-                    let nalus = codec_common::video::reader::parse_nal_units_zero_copy(
-                        body,
-                        tag_header_info.codec_id,
-                        NaluPackaging::LengthPrefixed {
-                            len_bytes: nalu_size_length,
-                        },
-                    )
-                    .map_err(|err| {
-                        FlvAdapterError::RemuxFailed(format!(
-                            "demux video nalus for codec id: {:?} failed: {}",
-                            tag_header_info.codec_id, err
-                        ))
-                    })?;
-                    let frame_type = if tag_header_info.packet_type == VideoPacketType::SequenceEnd
-                    {
-                        FrameType::SequenceEnd
-                    } else if tag_header_info.frame_type == FrameTypeFLV::KeyFrame
-                        || nalus.has_idr()
-                    {
-                        FrameType::KeyFrame
-                    } else {
-                        FrameType::CodedFrames
-                    };
-                    let base_dts_nano = tag
-                        .tag_header
-                        .timestamp
-                        .to_u64()
-                        .and_then(|v| v.checked_mul(1_000_000))
-                        .and_then(|v| {
-                            v.checked_add(u64::from(tag_header_info.timestamp_nano.unwrap_or(0)))
-                        })
-                        .unwrap();
-                    let mut timestamp = MediaFrameTimestamp::with_timestamp_nano(base_dts_nano);
-                    timestamp
-                        .apply_offset_ms(u64::from(tag_header_info.composition_time.unwrap_or(0)));
-                    Ok(MediaFrame::Video {
-                        frame_info: VideoFrameInfo::new(
-                            tag_header_info.codec_id,
-                            frame_type,
-                            timestamp,
-                        ),
-                        payload: nalus,
-                    })
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
 
+    fn demux_one(state: &mut FlvDemuxState, tag: FLVTag) -> MediaFrame {
+        let mut frames = flv_tag_to_media_frames(tag, state).unwrap();
+        assert_eq!(frames.len(), 1);
+        frames.pop().unwrap()
+    }
+
+    #[test]
+    fn nonzero_avc_tracks_keep_independent_nalu_lengths() {
+        let mut state = FlvDemuxState::default();
+        // OneTrack sequence headers declare 1- and 2-byte NAL lengths respectively.
+        for (id, body) in [
+            (
+                "7",
+                b"\x96\x00avc1\x07\x01\x42\x00\x1e\xfc\xe0\x00".as_slice(),
+            ),
+            ("9", b"\x96\x00avc1\x09\x01\x42\x00\x1e\xfd\xe0\x00"),
+            ("7", b"\x96\x03avc1\x07\x04\x65\x01\x02\x03"),
+            ("9", b"\x96\x03avc1\x09\x00\x04\x65\x01\x02\x03"),
+        ] {
+            let frames = state
+                .demux_body(FLVTagType::Video, 0, Bytes::from_static(body))
+                .unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].video_layer(), Some(id));
+        }
+        assert_eq!(state.video_nalu_length_for(7), 1);
+        assert_eq!(state.video_nalu_length_for(9), 2);
+    }
+
     #[test]
     fn test_enhanced_flv_opus_sequence_header_and_coded_frame_wire_roundtrip() {
+        let mut state = FlvDemuxState::default();
         let opus_cfg = OpusConfig {
             sample_rate: SampleRate::Hz48000,
             channels: ChannelLayout::Channels(6),
@@ -1101,7 +965,7 @@ mod tests {
             audio_format,
             config,
             ..
-        } = flv_tag_to_media_frame(parsed_cfg_tag, 4).unwrap()
+        } = demux_one(&mut state, parsed_cfg_tag)
         else {
             panic!("expected AudioConfig");
         };
@@ -1140,7 +1004,7 @@ mod tests {
         let MediaFrame::Audio {
             frame_info,
             payload,
-        } = flv_tag_to_media_frame(parsed_aud_tag, 4).unwrap()
+        } = demux_one(&mut state, parsed_aud_tag)
         else {
             panic!("expected Audio frame");
         };
@@ -1153,6 +1017,7 @@ mod tests {
 
     #[test]
     fn test_enhanced_flv_vp8_sequence_header_and_coded_frame_wire_roundtrip() {
+        let mut state = FlvDemuxState::default();
         let mut vpcc = VpCodecConfigurationRecord::vp8_default();
         vpcc.video_full_range_flag = true;
         let cfg_frame = MediaFrame::VideoConfig {
@@ -1168,9 +1033,7 @@ mod tests {
         );
 
         let parsed_cfg_tag = FLVTag::decode_from_bytes(cfg_wire).unwrap();
-        let MediaFrame::VideoConfig { config, .. } =
-            flv_tag_to_media_frame(parsed_cfg_tag, 4).unwrap()
-        else {
+        let MediaFrame::VideoConfig { config, .. } = demux_one(&mut state, parsed_cfg_tag) else {
             panic!("expected VideoConfig");
         };
         assert!(matches!(*config, VideoConfig::Vp8(ref c) if c.vpcc == vpcc));
@@ -1201,7 +1064,7 @@ mod tests {
         let MediaFrame::Video {
             frame_info,
             payload,
-        } = flv_tag_to_media_frame(parsed_vid_tag, 4).unwrap()
+        } = demux_one(&mut state, parsed_vid_tag)
         else {
             panic!("expected Video frame");
         };
@@ -1216,6 +1079,7 @@ mod tests {
 
     #[test]
     fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
+        let mut state = FlvDemuxState::default();
         use std::num::NonZeroU32;
 
         use codec_vp9::header::{
@@ -1253,8 +1117,7 @@ mod tests {
         let flv_cfg = media_frame_to_flv_tag(&cfg_frame, 4).unwrap();
         let cfg_wire = flv_cfg.encode_to_bytes().unwrap();
         let parsed_cfg = FLVTag::decode_from_bytes(cfg_wire).unwrap();
-        let MediaFrame::VideoConfig { config, .. } = flv_tag_to_media_frame(parsed_cfg, 4).unwrap()
-        else {
+        let MediaFrame::VideoConfig { config, .. } = demux_one(&mut state, parsed_cfg) else {
             panic!("expected VP9 VideoConfig");
         };
         assert!(matches!(*config, VideoConfig::Vp9(ref c) if c.vpcc == expected_vpcc));
@@ -1276,7 +1139,7 @@ mod tests {
         let MediaFrame::Video {
             frame_info,
             payload,
-        } = flv_tag_to_media_frame(parsed_vid, 4).unwrap()
+        } = demux_one(&mut state, parsed_vid)
         else {
             panic!("expected VP9 Video");
         };
@@ -1290,6 +1153,7 @@ mod tests {
 
     #[test]
     fn test_enhanced_flv_hevc_sequence_header_and_coded_frame_wire_roundtrip() {
+        let mut state = FlvDemuxState::default();
         use std::num::NonZeroU32;
 
         use codec_common::video::{HevcVideoConfig, VideoFrameUnit};
@@ -1319,8 +1183,7 @@ mod tests {
         let flv_cfg = media_frame_to_flv_tag(&cfg_frame, 4).unwrap();
         let cfg_wire = flv_cfg.encode_to_bytes().unwrap();
         let parsed_cfg = FLVTag::decode_from_bytes(cfg_wire).unwrap();
-        let MediaFrame::VideoConfig { config, .. } = flv_tag_to_media_frame(parsed_cfg, 4).unwrap()
-        else {
+        let MediaFrame::VideoConfig { config, .. } = demux_one(&mut state, parsed_cfg) else {
             panic!("expected HEVC VideoConfig");
         };
         assert_eq!(config.dimensions(), Some((1920, 1080)));
@@ -1348,7 +1211,7 @@ mod tests {
         let MediaFrame::Video {
             frame_info: kf_info,
             payload: kf_payload,
-        } = flv_tag_to_media_frame(FLVTag::decode_from_bytes(kf_wire).unwrap(), 4).unwrap()
+        } = demux_one(&mut state, FLVTag::decode_from_bytes(kf_wire).unwrap())
         else {
             panic!("expected HEVC KeyFrame");
         };
@@ -1380,7 +1243,7 @@ mod tests {
         let MediaFrame::Video {
             frame_info: b_info,
             payload: b_payload,
-        } = flv_tag_to_media_frame(FLVTag::decode_from_bytes(b_wire).unwrap(), 4).unwrap()
+        } = demux_one(&mut state, FLVTag::decode_from_bytes(b_wire).unwrap())
         else {
             panic!("expected HEVC B-frame");
         };
@@ -1393,6 +1256,7 @@ mod tests {
 
     #[test]
     fn test_enhanced_flv_av1_sequence_header_and_coded_frame_wire_roundtrip() {
+        let mut state = FlvDemuxState::default();
         use std::num::NonZeroU32;
 
         use codec_av1::{
@@ -1426,7 +1290,7 @@ mod tests {
         .encode_to_bytes()
         .unwrap();
         let MediaFrame::VideoConfig { config, .. } =
-            flv_tag_to_media_frame(FLVTag::decode_from_bytes(cfg_wire).unwrap(), 4).unwrap()
+            demux_one(&mut state, FLVTag::decode_from_bytes(cfg_wire).unwrap())
         else {
             panic!("expected AV1 VideoConfig");
         };
@@ -1456,7 +1320,7 @@ mod tests {
         let MediaFrame::Video {
             frame_info,
             payload,
-        } = flv_tag_to_media_frame(FLVTag::decode_from_bytes(kf_wire).unwrap(), 4).unwrap()
+        } = demux_one(&mut state, FLVTag::decode_from_bytes(kf_wire).unwrap())
         else {
             panic!("expected AV1 Video");
         };

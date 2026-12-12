@@ -368,6 +368,17 @@ pub enum AudioConfig {
 }
 
 impl AudioConfig {
+    /// Compare decoder input, including AAC extensions that are absent from AudioFormat.
+    pub fn same_decoder_config(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Opus(a), Self::Opus(b)) => a == b,
+            (Self::AAC(a), Self::AAC(b)) => {
+                matches!((a.to_bytes(), b.to_bytes()), (Ok(a), Ok(b)) if a == b)
+            }
+            _ => false,
+        }
+    }
+
     pub fn audio_format(&self) -> CodecCommonResult<AudioFormat> {
         match self {
             Self::AAC(config) => config.as_ref().try_into(),

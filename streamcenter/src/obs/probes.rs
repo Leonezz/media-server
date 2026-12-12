@@ -25,13 +25,11 @@ use super::{
 
 const OBS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Domain probe owned by `StreamCenter` for a published stream's lifecycle and subscriber topology.
+/// Domain probe owned by `StreamCenter` for a published stream's lifecycle.
 #[derive(Debug)]
 pub struct StreamCenterObs {
     stream_key: String,
     publish_protocol: PublishProtocol,
-    publisher_endpoint: EndpointInfo,
-    node: Arc<StreamNode>,
     guard: NodeGuard<StreamNode>,
 }
 
@@ -73,61 +71,14 @@ impl StreamCenterObs {
             session_id = ?endpoint.session_id,
         );
 
-        let source_obs = StreamSourceObs::new(
-            Arc::clone(&node),
-            stream_key.clone(),
-            protocol.clone(),
-            endpoint.clone(),
-        );
+        let source_obs =
+            StreamSourceObs::new(node, stream_key.clone(), protocol.clone(), endpoint.clone());
         let center_obs = Self {
             stream_key,
             publish_protocol: protocol.clone(),
-            publisher_endpoint: endpoint.clone(),
-            node,
             guard,
         };
         (center_obs, source_obs)
-    }
-
-    pub fn on_subscriber_joined(
-        &self,
-        uuid: Uuid,
-        protocol: &PlayProtocol,
-        endpoint: &EndpointInfo,
-        subs: &HashMap<Uuid, SubscribeHandler>,
-    ) {
-        self.node.topology.set(StreamTopologySnapshot::build(
-            &self.publish_protocol,
-            &self.publisher_endpoint,
-            subs,
-        ));
-        let sub_proto_label = play_protocol_label(protocol);
-        observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_joined",
-            subscribe_id = %uuid,
-            protocol = %sub_proto_label,
-            session_id = ?endpoint.session_id,
-        );
-    }
-
-    pub fn on_subscriber_left(&self, uuid: Uuid, subs: &HashMap<Uuid, SubscribeHandler>) {
-        self.node.topology.set(StreamTopologySnapshot::build(
-            &self.publish_protocol,
-            &self.publisher_endpoint,
-            subs,
-        ));
-        observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_left",
-            subscribe_id = %uuid,
-        );
     }
 
     pub fn close(self, reason: &str) {
@@ -172,6 +123,39 @@ pub struct StreamSourceObs {
 }
 
 impl StreamSourceObs {
+    pub fn on_subscriber_joined(
+        &self,
+        uuid: Uuid,
+        protocol: &PlayProtocol,
+        endpoint: &EndpointInfo,
+        subs: &HashMap<Uuid, SubscribeHandler>,
+    ) {
+        self.refresh_topology(subs);
+        let sub_proto_label = play_protocol_label(protocol);
+        observability::obs_event!(
+            info,
+            node = %self.stream_key,
+            stream = %self.stream_key,
+            domain = "streamcenter",
+            kind = "stream.subscriber_joined",
+            subscribe_id = %uuid,
+            protocol = %sub_proto_label,
+            session_id = ?endpoint.session_id,
+        );
+    }
+
+    pub fn on_subscriber_left(&self, uuid: Uuid, subs: &HashMap<Uuid, SubscribeHandler>) {
+        self.refresh_topology(subs);
+        observability::obs_event!(
+            info,
+            node = %self.stream_key,
+            stream = %self.stream_key,
+            domain = "streamcenter",
+            kind = "stream.subscriber_left",
+            subscribe_id = %uuid,
+        );
+    }
+
     pub fn new(
         node: Arc<StreamNode>,
         stream_key: String,
@@ -208,11 +192,7 @@ impl StreamSourceObs {
         if total > self.prev_sync_adj_total {
             let delta = total - self.prev_sync_adj_total;
             self.prev_sync_adj_total = total;
-            observability::counter!(
-                "yams.streamcenter.frames_dropped_total",
-                "reason" => "av_sync"
-            )
-            .increment(delta);
+            observability::counter!("yams.streamcenter.av_sync_releases_total").increment(delta);
             observability::obs_event!(
                 warn,
                 node = %self.stream_key,
@@ -416,7 +396,7 @@ impl StreamSourceObs {
                 GopSyncSnapshot {
                     cached_gops: gop_cache.get_gops_cnt(),
                     buffered_video_frames: gop_cache.get_video_frame_cnt(),
-                    buffered_audio_frames: gop_cache.get_audio_frame_cut(),
+                    buffered_audio_frames: gop_cache.get_audio_frame_cnt(),
                     current_gop_duration_ms: gop_cache.current_gop_duration_ms(),
                     last_keyframe_ms_ago: last_kf
                         .map(|t| now.saturating_duration_since(t).as_millis() as u64),

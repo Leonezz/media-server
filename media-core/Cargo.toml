@@ -1,0 +1,11 @@
+[package]
+name = "media-core"
+description = "Encoded media frames and metadata shared by protocol adapters and stream distribution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+codec-common = { workspace = true }

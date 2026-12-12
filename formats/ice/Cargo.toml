@@ -1,0 +1,10 @@
+[package]
+name = "ice-formats"
+description = "ICE configuration and WHIP/WHEP Link header codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }

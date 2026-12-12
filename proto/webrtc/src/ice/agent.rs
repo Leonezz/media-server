@@ -182,6 +182,14 @@ pub struct IcePacketOutput {
     )>,
 }
 
+/// One UDP gather destination, resolved by the owner of the ICE session.
+/// The original server configuration keeps its identity and credentials intact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIceServer {
+    pub addr: SocketAddr,
+    pub config: IceServerConfig,
+}
+
 #[derive(Debug, Clone)]
 pub struct IceAgentConfig {
     pub mode: IceMode,
@@ -190,7 +198,7 @@ pub struct IceAgentConfig {
     pub establish_timeout: Duration,
     /// RFC 7675 §5.1 consent freshness timeout (30s by default).
     pub consent_timeout: Duration,
-    pub ice_servers: Vec<IceServerConfig>,
+    pub ice_servers: Vec<ResolvedIceServer>,
 }
 
 impl Default for IceAgentConfig {
@@ -261,7 +269,7 @@ pub struct IceAgent {
     consent_timeout: Duration,
     last_consent_at: Option<Instant>,
     restart_count: u64,
-    ice_servers: Vec<IceServerConfig>,
+    ice_servers: Vec<ResolvedIceServer>,
     full: Option<FullIceEngine>,
 }
 
@@ -387,7 +395,7 @@ impl IceAgent {
     }
 
     pub fn has_turn_servers(&self) -> bool {
-        self.mode == IceMode::Full && self.ice_servers.iter().any(|s| s.is_turn())
+        self.mode == IceMode::Full && self.ice_servers.iter().any(|s| s.config.is_turn())
     }
 
     pub fn is_turn_server(&self, addr: SocketAddr) -> bool {
@@ -410,12 +418,9 @@ impl IceAgent {
         self.full.as_ref().map(|f| f.checklist.snapshot())
     }
 
-    pub fn set_ice_servers(&mut self, servers: Vec<IceServerConfig>) {
-        for s in servers {
-            if !self.ice_servers.contains(&s) {
-                self.ice_servers.push(s);
-            }
-        }
+    /// Install the complete resolved set before starting candidate gathering.
+    pub fn set_ice_servers(&mut self, servers: Vec<ResolvedIceServer>) {
+        self.ice_servers = servers;
     }
 
     pub fn set_remote_credentials(&mut self, ufrag: String, pwd: String) {
@@ -556,10 +561,9 @@ impl IceAgent {
             }
         }
 
-        for server in &self.ice_servers {
-            let Some(server_addr) = server.resolve_socket_addr() else {
-                continue;
-            };
+        for endpoint in &self.ice_servers {
+            let server_addr = endpoint.addr;
+            let server = &endpoint.config;
             let Some(&(base_tid, base_addr)) = host_bases
                 .iter()
                 .find(|(_, b)| b.is_ipv4() == server_addr.is_ipv4())

@@ -11,8 +11,8 @@ use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, Ser
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::events::StreamCenterEvent;
-use tokio::{net::UdpSocket, sync::mpsc, time};
-use tokio_util::bytes::BytesMut;
+use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time};
+use tokio_util::{bytes::BytesMut, sync::CancellationToken};
 
 use crate::{
     cert::{
@@ -91,7 +91,11 @@ impl MoqServer {
         self
     }
 
-    pub async fn run(mut self) -> MoqServerResult<()> {
+    pub async fn run(self) -> MoqServerResult<()> {
+        self.run_until(CancellationToken::new()).await
+    }
+
+    pub async fn run_until(mut self, shutdown: CancellationToken) -> MoqServerResult<()> {
         let sockets = match self.sockets.take() {
             Some(s) => s,
             None => bind_dual_stack_udp(self.config.address, self.config.port)?,
@@ -113,6 +117,7 @@ impl MoqServer {
         );
 
         let (ep_tx, mut ep_rx) = mpsc::unbounded_channel::<EndpointFeedback>();
+        let mut tasks = JoinSet::new();
         let mut sessions: HashMap<ConnectionHandle, mpsc::Sender<SessionInput>> = HashMap::new();
 
         let mut recv_buf_v4 = vec![0u8; 65536];
@@ -129,12 +134,19 @@ impl MoqServer {
 
         loop {
             tokio::select! {
+                _ = shutdown.cancelled() => break,
+                Some(result) = tasks.join_next() => {
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "MoQ session task failed");
+                    }
+                }
                 res4 = recv_udp_opt(sockets.v4.as_deref(), &mut recv_buf_v4) => {
                     if let Ok((n, src_addr)) = res4 {
                         self.handle_incoming_datagram(
                             &mut endpoint,
                             &sockets,
                             &mut sessions,
+                            &mut tasks,
                             &ep_tx,
                             src_addr,
                             Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -149,6 +161,7 @@ impl MoqServer {
                             &mut endpoint,
                             &sockets,
                             &mut sessions,
+                            &mut tasks,
                             &ep_tx,
                             src_addr,
                             Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
@@ -177,6 +190,14 @@ impl MoqServer {
                 }
             }
         }
+        // Closing each session input lets its own task release stream subscriptions.
+        drop(sessions);
+        while let Some(result) = tasks.join_next().await {
+            if let Err(err) = result {
+                tracing::warn!(%err, "MoQ session shutdown failed");
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -185,6 +206,7 @@ impl MoqServer {
         endpoint: &mut Endpoint,
         sockets: &BoundMoqSockets,
         sessions: &mut HashMap<ConnectionHandle, mpsc::Sender<SessionInput>>,
+        tasks: &mut JoinSet<()>,
         ep_tx: &mpsc::UnboundedSender<EndpointFeedback>,
         src_addr: SocketAddr,
         local_ip: Option<IpAddr>,
@@ -246,7 +268,7 @@ impl MoqServer {
                             self.auth.clone(),
                             self.obs_hub.clone(),
                         );
-                        tokio::spawn(task.run());
+                        tasks.spawn(task.run());
                     }
                     Err(err) => {
                         if let Some(transmit) = err.response {

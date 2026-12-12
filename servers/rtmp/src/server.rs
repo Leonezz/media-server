@@ -1,7 +1,11 @@
 use observability::ObservabilityHub;
-use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
+use server_utils::{
+    auth::{SharedAuthMiddleware, noop_auth_middleware},
+    tcp::serve_tcp,
+};
 use stream_center::events::StreamCenterEvent;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{config::RtmpSessionConfig, obs::RtmpSessionObs};
 
@@ -39,7 +43,6 @@ impl RtmpServer {
     }
 
     pub async fn run(&mut self) -> RtmpServerResult<()> {
-        tracing::info!("rtmp server is running: {:?}", self.config);
         let listener =
             tokio::net::TcpListener::bind((self.config.address, self.config.port)).await?;
         self.serve_with_listener(listener).await
@@ -49,8 +52,15 @@ impl RtmpServer {
         &self,
         listener: tokio::net::TcpListener,
     ) -> RtmpServerResult<()> {
-        loop {
-            let (tcp_stream, addr) = listener.accept().await?;
+        self.serve_until(listener, CancellationToken::new()).await
+    }
+
+    pub async fn serve_until(
+        &self,
+        listener: tokio::net::TcpListener,
+        shutdown: CancellationToken,
+    ) -> RtmpServerResult<()> {
+        serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
             let peer_addr = tcp_stream.peer_addr().ok().or(Some(addr));
             tracing::info!(
                 "got new rtmp connection, addr: {}, peer addr: {:?}",
@@ -71,24 +81,29 @@ impl RtmpServer {
             )
             .with_observability(peer_addr, session_obs)
             .with_auth(self.auth.clone());
-            tokio::spawn(async move {
-                let close_reason = match session.run().await {
-                    Ok(()) => {
-                        tracing::info!(
-                            "rtmp session successfully closed, addr: {}, peer addr: {:?}",
-                            addr,
-                            peer_addr
-                        );
-                        "graceful"
-                    }
-                    Err(err) => {
-                        tracing::error!("{:?}", err);
-                        "error"
+            async move {
+                let close_reason = tokio::select! {
+                    _ = shutdown.cancelled() => "server_shutdown",
+                    result = session.run() => match result {
+                        Ok(()) => {
+                            tracing::info!(
+                                "rtmp session successfully closed, addr: {}, peer addr: {:?}",
+                                addr,
+                                peer_addr
+                            );
+                            "graceful"
+                        }
+                        Err(err) => {
+                            tracing::error!("{:?}", err);
+                            "error"
+                        }
                     }
                 };
                 session.log_stats().await;
                 let _ = session.clean_up_with_reason(close_reason).await;
-            });
-        }
+            }
+        })
+        .await?;
+        Ok(())
     }
 }

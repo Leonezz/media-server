@@ -1,9 +1,8 @@
-use std::{backtrace::Backtrace, collections::HashMap, sync::Arc, time::SystemTime};
+use std::{backtrace::Backtrace, collections::HashMap, time::SystemTime};
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use observability::ObservabilityHub;
 use tokio::sync::{
-    RwLock,
     mpsc::{self, UnboundedSender},
     oneshot,
 };
@@ -13,10 +12,10 @@ use crate::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        EndpointInfo, LayerSelectionResult, PublishResponse, StreamCenterEvent, StreamDescription,
-        StreamTrackIds, SubscribeResponse, SubscriberInfo,
+        EndpointInfo, LayerSelectionResult, MediaReceiver, PublishResponse, StreamCenterEvent,
+        StreamDescription, StreamTrackIds, SubscribeResponse, SubscriberInfo, TrackSnapshot,
+        TrackState,
     },
-    gop::MediaFrame,
     obs::StreamCenterObs,
     signal::StreamSignal,
     stream_source::{
@@ -27,8 +26,8 @@ use crate::{
 
 #[derive(Debug)]
 pub struct StreamSourceDynamicInfo {
-    pub has_video: bool,
-    pub has_audio: bool,
+    pub snapshot: TrackSnapshot,
+    pub subscribers: HashMap<Uuid, SubscriberInfo>,
     pub video_config: Option<VideoConfig>,
     pub audio_config: Option<AudioConfig>,
 }
@@ -37,12 +36,9 @@ pub struct StreamSourceDynamicInfo {
 struct StreamSourceHandles {
     signal_sender: mpsc::Sender<StreamSignal>,
     subscriber_control_sender: mpsc::Sender<StreamControl>,
-    _source_sender: mpsc::Sender<MediaFrame>,
+    task: tokio_util::task::AbortOnDropHandle<StreamCenterResult<()>>,
 
-    _stream_identifier: StreamIdentifier,
-
-    data_distributer: Arc<RwLock<HashMap<Uuid, SubscribeHandler>>>,
-    stream_dynamic_info: Arc<RwLock<StreamSourceDynamicInfo>>,
+    publication_id: Uuid,
     publish_protocol: PublishProtocol,
     publisher_endpoint: EndpointInfo,
     track_ids: StreamTrackIds,
@@ -56,6 +52,18 @@ pub struct StreamCenter {
     event_receiver: mpsc::UnboundedReceiver<StreamCenterEvent>,
     event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
     obs_hub: ObservabilityHub,
+}
+
+impl StreamSourceHandles {
+    async fn stop(self, reason: &'static str) {
+        let _ = self.signal_sender.send(StreamSignal::Stop).await;
+        match self.task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::error!("stream source failed: {err}"),
+            Err(err) => tracing::error!("stream source task failed: {err}"),
+        }
+        self.obs.close(reason);
+    }
 }
 
 impl StreamCenter {
@@ -78,16 +86,35 @@ impl StreamCenter {
     }
 
     pub async fn run(&mut self) -> StreamCenterResult<()> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Observe shutdown only between events. An in-flight unpublish owns its source
+    /// until the source has finished flushing and cannot be cancelled mid-drain.
+    pub async fn run_until(&mut self, stop: impl Future<Output = ()>) -> StreamCenterResult<()> {
+        tokio::pin!(stop);
         tracing::info!("stream center is running");
         loop {
-            match self.event_receiver.recv().await {
-                None => {}
-                Some(event) => {
-                    if let Err(err) = self.process_event(event).await {
-                        tracing::error!("process stream center event failed, {:?}", err);
-                    }
-                }
+            let event = tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                event = self.event_receiver.recv() => event,
+            };
+            let Some(event) = event else { break };
+            if let Err(err) = self.process_event(event).await {
+                tracing::error!("stream center event failed: {err}");
             }
+        }
+        self.shutdown().await;
+        Ok(())
+    }
+
+    /// Stop accepting work, flush already accepted input and join every source.
+    pub async fn shutdown(&mut self) {
+        self.event_receiver.close();
+        while self.event_receiver.try_recv().is_ok() {}
+        for (_, handles) in self.streams.drain() {
+            handles.stop("shutdown").await;
         }
     }
 
@@ -109,6 +136,17 @@ impl StreamCenter {
                 context,
                 result_sender,
             )?,
+            StreamCenterEvent::SourceEnded {
+                stream_id,
+                publication_id,
+            } => {
+                if let std::collections::hash_map::Entry::Occupied(entry) =
+                    self.streams.entry(stream_id)
+                    && entry.get().publication_id == publication_id
+                {
+                    entry.remove().stop("source_ended").await;
+                }
+            }
             StreamCenterEvent::Unpublish {
                 stream_id,
                 result_sender,
@@ -201,47 +239,33 @@ impl StreamCenter {
         stream_id: &StreamIdentifier,
         result_sender: oneshot::Sender<StreamCenterResult<StreamDescription>>,
     ) -> StreamCenterResult<()> {
-        if !self.streams.contains_key(stream_id) {
-            return result_sender
-                .send(Err(StreamCenterError::StreamNotFound(stream_id.clone())))
-                .map_err(|err| {
-                    tracing::error!("deliver describe fail result to caller failed, {:?}", err);
-                    StreamCenterError::ChannelSendFailed {
-                        backtrace: Backtrace::capture(),
-                    }
-                });
-        }
-
-        let stream = self.streams.get(stream_id).unwrap();
-        let subscribers: HashMap<Uuid, SubscriberInfo> = stream
-            .data_distributer
-            .read()
-            .await
-            .iter()
-            .map(|(id, v)| (*id, v.into()))
-            .collect();
-        let dynamic_info = stream.stream_dynamic_info.read().await;
+        let Some(stream) = self.streams.get(stream_id) else {
+            let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id.clone())));
+            return Ok(());
+        };
+        let (responder, ready) = oneshot::channel();
+        let _ = stream
+            .signal_sender
+            .send(StreamSignal::Describe { responder })
+            .await;
+        let Ok(info) = ready.await else {
+            let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id.clone())));
+            return Ok(());
+        };
         let description = StreamDescription {
+            has_video: info.snapshot.video != TrackState::Absent,
+            has_audio: info.snapshot.audio != TrackState::Absent,
+            snapshot: info.snapshot,
             publish_protocol: stream.publish_protocol.clone(),
             publisher_endpoint: stream.publisher_endpoint.clone(),
             track_ids: stream.track_ids.clone(),
-            stream_id: stream._stream_identifier.clone(),
-            video_config: dynamic_info.video_config.clone(),
-            has_video: dynamic_info.has_video,
-            audio_conifg: dynamic_info.audio_config.clone(),
-            has_audio: dynamic_info.has_audio,
+            stream_id: stream_id.clone(),
+            video_config: info.video_config,
+            audio_config: info.audio_config,
             publish_start_time: stream.publish_start_time,
-            subscribers,
+            subscribers: info.subscribers,
         };
-        result_sender.send(Ok(description)).map_err(|err| {
-            tracing::error!(
-                "deliver describe success result to caller failed, {:?}",
-                err
-            );
-            StreamCenterError::ChannelSendFailed {
-                backtrace: Backtrace::capture(),
-            }
-        })?;
+        let _ = result_sender.send(Ok(description));
         Ok(())
     }
 
@@ -269,59 +293,63 @@ impl StreamCenter {
         let (signal_sender, signal_receiver) = mpsc::channel(64);
         let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
         let (publisher_control_sender, publisher_control_receiver) = mpsc::channel(64);
-        let data_distributer = Arc::new(RwLock::new(HashMap::new()));
-        let stream_source_dynamic_info = Arc::new(RwLock::new(StreamSourceDynamicInfo {
-            has_video: true,
-            has_audio: true,
-            video_config: None,
-            audio_config: None,
-        }));
+        let snapshot = TrackSnapshot::published(&track_ids);
+        let publication_id = snapshot.publication_id;
 
         let (center_obs, source_obs) =
             StreamCenterObs::register(&self.obs_hub, &stream_id, &protocol, &endpoint);
 
         let mut source = StreamSource::new(
-            &stream_id.stream_name,
-            &stream_id.app,
+            stream_id.clone(),
             frame_receiver,
             signal_receiver,
             subscriber_control_receiver,
             publisher_control_sender,
-            Arc::clone(&data_distributer),
-            Arc::clone(&stream_source_dynamic_info),
+            snapshot,
             source_obs,
         )
         .with_simulcast_rids(track_ids.simulcast_rids.clone());
 
+        let publish_start_time = source.publish_start_time;
+        let center = self.event_sender.downgrade();
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let result = source.run().await;
+            // Even a publisher that disappears without Unpublish must release its name.
+            if let Some(center) = center.upgrade() {
+                let _ = center.send(StreamCenterEvent::SourceEnded {
+                    stream_id: source.identifier.clone(),
+                    publication_id,
+                });
+            }
+            result
+        }));
         self.streams.insert(
             stream_id.clone(),
             StreamSourceHandles {
                 signal_sender,
                 subscriber_control_sender,
-                _source_sender: frame_sender.clone(),
-                _stream_identifier: stream_id.clone(),
-                data_distributer,
-                stream_dynamic_info: stream_source_dynamic_info,
+                task,
+                publication_id,
                 publish_protocol: protocol,
                 publisher_endpoint: endpoint,
                 track_ids,
-                publish_start_time: source.publish_start_time,
+                publish_start_time,
                 obs: center_obs,
             },
         );
-        tokio::spawn(async move { source.run().await });
 
-        result_sender
+        if result_sender
             .send(Ok(PublishResponse {
                 frame_sender,
                 control_receiver: publisher_control_receiver,
             }))
-            .map_err(|err| {
-                tracing::error!("deliver publish success result to caller failed, {:?}", err);
-                StreamCenterError::ChannelSendFailed {
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
+            .is_err()
+        {
+            if let Some(handles) = self.streams.remove(&stream_id) {
+                handles.obs.close("publish_cancelled");
+            }
+            return Ok(());
+        }
 
         tracing::info!(
             "publish new stream success, stream_name: {}, app: {}, context: {:?}. total stream count: {}",
@@ -339,50 +367,14 @@ impl StreamCenter {
         stream_id: StreamIdentifier,
         result_sender: oneshot::Sender<StreamCenterResult<()>>,
     ) -> StreamCenterResult<()> {
-        let removed = self.streams.remove(&stream_id);
-        match removed {
-            None => result_sender
-                .send(Err(StreamCenterError::StreamNotFound(stream_id.clone())))
-                .map_err(|err| {
-                    tracing::error!(
-                        "deliver unpublish failed result to caller failed, {:?}",
-                        err
-                    );
-                    StreamCenterError::ChannelSendFailed {
-                        backtrace: Backtrace::capture(),
-                    }
-                }),
-            Some(handles) => {
-                let _ = handles
-                    .signal_sender
-                    .send(StreamSignal::Stop)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!("send stop signal to stream source failed, {:?}", err);
-                        StreamCenterError::ChannelSendFailed {
-                            backtrace: Backtrace::capture(),
-                        }
-                    });
-                handles.obs.close("unpublished");
-
-                result_sender.send(Ok(())).map_err(|err| {
-                    tracing::error!(
-                        "deliver unpublish success result to caller failed, {:?}",
-                        err
-                    );
-                    StreamCenterError::ChannelSendFailed {
-                        backtrace: Backtrace::capture(),
-                    }
-                })?;
-                tracing::info!(
-                    "ubpublish stream success, stream_name: {}, app: {} total stream count: {}",
-                    &stream_id.stream_name,
-                    &stream_id.app,
-                    self.streams.len()
-                );
-                Ok(())
-            }
-        }
+        let result = if let Some(handles) = self.streams.remove(&stream_id) {
+            handles.stop("unpublished").await;
+            Ok(())
+        } else {
+            Err(StreamCenterError::StreamNotFound(stream_id))
+        };
+        let _ = result_sender.send(result);
+        Ok(())
     }
 
     async fn process_subscribe_event(
@@ -393,125 +385,70 @@ impl StreamCenter {
         result_sender: oneshot::Sender<StreamCenterResult<SubscribeResponse>>,
         context: HashMap<String, String>,
     ) -> StreamCenterResult<()> {
-        if !self.streams.contains_key(&stream_id) {
-            return result_sender
-                .send(Err(StreamCenterError::StreamNotFound(stream_id.clone())))
-                .map_err(|err| {
-                    tracing::error!(
-                        "deliver subscribe failed result to caller failed, {:?}",
-                        err
-                    );
-                    StreamCenterError::StreamNotFound(stream_id.clone())
-                });
-        }
-
-        let (tx, rx) = mpsc::channel(100_000);
-        let uuid = Uuid::now_v7();
-        let source_has_video;
-        let source_has_audio;
-        let available_layers;
-        let selected_layer;
-        let control_sender;
+        let Some(stream) = self.streams.get(&stream_id) else {
+            let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id)));
+            return Ok(());
+        };
+        let parsed_context = ParsedContext::from(&context);
+        let available_layers = stream.track_ids.simulcast_rids.clone();
+        if let Some(layer) = &parsed_context.preferred_layer
+            && !available_layers.is_empty()
+            && !available_layers.contains(layer)
         {
-            let parsed_context: ParsedContext = (&context).into();
-            let stream = self.streams.get_mut(&stream_id).expect("this must exist");
-            if let Some(ref req_layer) = parsed_context.preferred_layer
-                && !stream.track_ids.simulcast_rids.is_empty()
-                && !stream
-                    .track_ids
-                    .simulcast_rids
-                    .iter()
-                    .any(|r| r == req_layer)
-            {
-                let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(req_layer.clone())));
-                return Ok(());
-            }
-            available_layers = stream.track_ids.simulcast_rids.clone();
-            selected_layer = parsed_context
-                .preferred_layer
-                .clone()
-                .or_else(|| available_layers.first().cloned());
-            {
-                let mut dist = stream.data_distributer.write().await;
-                let layer_state = SubscriberLayerState {
-                    preferred_layer: parsed_context.preferred_layer.clone(),
-                    active_layer: None,
-                    pending_layer: None,
-                    switch_count: 0,
-                };
-                dist.insert(
-                    uuid,
-                    SubscribeHandler {
-                        id: uuid,
-                        endpoint: endpoint.clone(),
-                        context,
-                        play_protocol: protocol.clone(),
-                        parsed_context,
-                        data_sender: tx,
-                        stat: Default::default(),
-                        layer_state,
-                    },
-                );
-                stream
-                    .obs
-                    .on_subscriber_joined(uuid, &protocol, &endpoint, &dist);
-            }
-            let legacy_flv = stream
-                .data_distributer
-                .read()
-                .await
-                .get(&uuid)
-                .and_then(|h| h.context.get("legacy"))
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let enhanced_flv_audio = !legacy_flv
-                && stream
-                    .data_distributer
-                    .read()
-                    .await
-                    .get(&uuid)
-                    .is_some_and(|h| {
-                        h.context
-                            .get("modex")
-                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                            || h.context
-                                .get("enhanced")
-                                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    });
-            let info = stream.stream_dynamic_info.read().await;
-            let opus_unsupported_in_flv = matches!(protocol, PlayProtocol::HTTPFLV)
-                && !enhanced_flv_audio
-                && (matches!(stream.publish_protocol, PublishProtocol::WebRTC)
-                    || matches!(info.audio_config.as_ref(), Some(AudioConfig::Opus(_))));
-            source_has_video = info.has_video;
-            source_has_audio = info.has_audio && !opus_unsupported_in_flv;
-            control_sender = stream.subscriber_control_sender.clone();
+            let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(layer.clone())));
+            return Ok(());
         }
-
-        result_sender
-            .send(Ok(SubscribeResponse {
-                subscribe_id: uuid,
-                has_video: source_has_video,
-                has_audio: source_has_audio,
+        let (tx, rx) = mpsc::channel(100_000);
+        let id = Uuid::now_v7();
+        let media_receiver = MediaReceiver {
+            inner: rx,
+            center: self.event_sender.downgrade(),
+            id,
+            stream_id: stream_id.clone(),
+        };
+        let handler = SubscribeHandler {
+            id,
+            endpoint,
+            context,
+            play_protocol: protocol,
+            layer_state: SubscriberLayerState {
+                preferred_layer: parsed_context.preferred_layer.clone(),
+                ..Default::default()
+            },
+            parsed_context,
+            data_sender: tx,
+            stat: Default::default(),
+        };
+        let (responder, ready) = oneshot::channel();
+        if stream
+            .signal_sender
+            .send(StreamSignal::Subscribe {
+                handler: Box::new(handler),
+                responder,
+            })
+            .await
+            .is_err()
+        {
+            let _ = result_sender.send(Err(StreamCenterError::StreamNotFound(stream_id)));
+            return Ok(());
+        }
+        let result = ready
+            .await
+            .unwrap_or_else(|_| Err(StreamCenterError::StreamNotFound(stream_id)));
+        let response = match result {
+            Ok((snapshot, selected_layer)) => Ok(SubscribeResponse {
+                subscribe_id: id,
+                has_audio: snapshot.audio != TrackState::Absent,
+                has_video: snapshot.video != TrackState::Absent,
+                snapshot,
                 available_layers,
                 selected_layer,
-                media_receiver: rx,
-                control_sender,
-            }))
-            .map_err(|err| {
-                tracing::error!(
-                    "deliver subscribe success result to caller failed, {:?}",
-                    err
-                );
-                StreamCenterError::ChannelSendFailed {
-                    backtrace: Backtrace::capture(),
-                }
-            })?;
-        tracing::info!(
-            "subscribe stream success, stream_name: {}, app: {}, uuid: {}",
-            &stream_id.stream_name,
-            &stream_id.app,
-            uuid,
-        );
+                media_receiver,
+                control_sender: stream.subscriber_control_sender.clone(),
+            }),
+            Err(err) => Err(err),
+        };
+        let _ = result_sender.send(response);
         Ok(())
     }
 
@@ -519,44 +456,29 @@ impl StreamCenter {
         &mut self,
         uuid: Uuid,
         stream_id: StreamIdentifier,
-        result_sender: oneshot::Sender<StreamCenterResult<()>>,
+        result_sender: Option<oneshot::Sender<StreamCenterResult<()>>>,
     ) -> StreamCenterResult<()> {
-        if !self.streams.contains_key(&stream_id) {
-            return result_sender
-                .send(Err(StreamCenterError::StreamNotFound(stream_id.clone())))
-                .map_err(|err| {
-                    tracing::error!(
-                        "deliver unsubscribe fail result to caller failed, {:?}",
-                        err
-                    );
-                    StreamCenterError::StreamNotFound(stream_id.clone())
-                });
-        }
-        {
-            let stream = self.streams.get_mut(&stream_id).expect("this must exist");
-            let mut dist = stream.data_distributer.write().await;
-            let removed = dist.remove(&uuid);
-            if let Some(handler) = removed {
-                tracing::info!("unsubscribe done, stat: {:?}", handler.stat);
+        if let Some(stream) = self.streams.get(&stream_id) {
+            // The source serializes removal and any subsequent Describe on this FIFO.
+            if let Err(err) = stream
+                .signal_sender
+                .send(StreamSignal::Unsubscribe {
+                    uuid,
+                    result_sender,
+                })
+                .await
+                && let StreamSignal::Unsubscribe {
+                    result_sender: Some(sender),
+                    ..
+                } = err.0
+            {
+                let _ = sender.send(Ok(()));
             }
-            stream.obs.on_subscriber_left(uuid, &dist);
+            return Ok(());
         }
-
-        result_sender.send(Ok(())).map_err(|err| {
-            tracing::error!(
-                "deliver unsubscribe success result to caller failed, {:?}",
-                err
-            );
-            StreamCenterError::ChannelSendFailed {
-                backtrace: Backtrace::capture(),
-            }
-        })?;
-        tracing::info!(
-            "unsubscribe stream success, stream_name: {}, app: {}, uuid: {}",
-            &stream_id.stream_name,
-            &stream_id.app,
-            uuid,
-        );
+        if let Some(sender) = result_sender {
+            let _ = sender.send(Ok(()));
+        }
         Ok(())
     }
 
@@ -763,7 +685,7 @@ impl StreamCenter {
             .send(StreamCenterEvent::Unsubscribe {
                 stream_id: stream_id.clone(),
                 uuid,
-                result_sender: tx,
+                result_sender: Some(tx),
             })
             .map_err(|err| {
                 let _ = span.enter();
@@ -847,7 +769,7 @@ impl Default for StreamCenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::OpaqueControl;
+    use crate::{control::OpaqueControl, gop::MediaFrame};
 
     #[derive(Debug, PartialEq, Eq)]
     struct CustomProtoFeedback(u32);
@@ -1072,7 +994,9 @@ mod tests {
             .unwrap();
         assert_eq!(sub_low.selected_layer.as_deref(), Some("l"));
 
-        // Trigger live tick so `StreamSource::on_new_consumer` flushes each subscriber's target layer GOP
+        // Initial replay is available before either layer produces another packet.
+        assert!(!sub_auto.media_receiver.is_empty());
+        assert!(!sub_low.media_receiver.is_empty());
         pub_res
             .frame_sender
             .send(make_vframe(20, false, "h"))

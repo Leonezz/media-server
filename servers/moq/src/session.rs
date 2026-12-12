@@ -70,9 +70,7 @@ struct ActiveSubscriberTrack {
 }
 
 struct EgressStreamBinding {
-    stream_id: StreamIdentifier,
-    subscribe_id: Uuid,
-    media_rx: mpsc::Receiver<MediaFrame>,
+    media_rx: stream_center::events::MediaReceiver,
     control_tx: mpsc::Sender<StreamControl>,
     packager: MoqEgressEngine,
     subscribed_tracks: Vec<ActiveSubscriberTrack>,
@@ -868,36 +866,8 @@ impl MoqSessionTask {
             return Ok(());
         }
 
-        // Query StreamCenter::Describe first so we immediately synthesize MSF Catalog even before the next live frame arrives!
+        // Subscribe atomically seeds the decoder config and replay for this publication.
         let mut packager = MoqEgressEngine::new(2);
-        let (desc_tx, desc_rx) = oneshot::channel();
-        if self
-            .stream_center_tx
-            .send(StreamCenterEvent::Describe {
-                stream_id: stream_id.clone(),
-                result_sender: desc_tx,
-            })
-            .is_ok()
-            && let Ok(Ok(desc)) = desc_rx.await
-        {
-            if let Some(vcfg) = desc.video_config {
-                let _ = packager.push_frame(&MediaFrame::VideoConfig {
-                    timestamp_nano: 0,
-                    config: Box::new(vcfg),
-                    layer_id: None,
-                });
-            }
-            if let Some(acfg) = desc.audio_conifg
-                && let Ok(afmt) = acfg.audio_format()
-            {
-                let _ = packager.push_frame(&MediaFrame::AudioConfig {
-                    timestamp_nano: 0,
-                    audio_format: afmt,
-                    config: Box::new(acfg),
-                });
-            }
-        }
-
         let mut ctx = HashMap::new();
         ctx.insert("session_id".to_owned(), self.session_id.clone());
         ctx.insert("peer_addr".to_owned(), self.peer_addr.to_string());
@@ -915,7 +885,6 @@ impl MoqSessionTask {
             .map_err(|_| "StreamCenter unavailable".to_owned())?;
 
         let SubscribeResponse {
-            subscribe_id,
             mut media_receiver,
             control_sender,
             ..
@@ -947,8 +916,6 @@ impl MoqSessionTask {
         }
 
         self.egress = Some(EgressStreamBinding {
-            stream_id: stream_id.clone(),
-            subscribe_id,
             media_rx: media_receiver,
             control_tx: control_sender,
             packager,
@@ -1171,15 +1138,7 @@ impl MoqSessionTask {
 
     async fn cleanup(mut self, reason: &str) {
         self.sample_telemetry(Instant::now(), true);
-        if let Some(eg) = self.egress.take() {
-            let (tx, rx) = oneshot::channel();
-            let _ = self.stream_center_tx.send(StreamCenterEvent::Unsubscribe {
-                stream_id: eg.stream_id,
-                uuid: eg.subscribe_id,
-                result_sender: tx,
-            });
-            let _ = rx.await;
-        }
+        self.egress = None;
         if let Some(ing) = self.ingest.take() {
             let (tx, rx) = oneshot::channel();
             let _ = self.stream_center_tx.send(StreamCenterEvent::Unpublish {

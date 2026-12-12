@@ -14,6 +14,7 @@ aes = { workspace = true }
 aes-gcm = { workspace = true }
 ctr = { workspace = true }
 dimpl = { workspace = true }
+futures = { workspace = true }
 p256 = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
@@ -21,11 +22,12 @@ serde = { workspace = true, features = ["derive"] }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, features = ["net", "sync", "io-util"] }
+tokio = { workspace = true, features = ["net", "sync", "io-util", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
 
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
+ice-formats = { workspace = true }
 rtp-formats = { workspace = true }
 sdp-formats = { workspace = true }
 stun-formats = { workspace = true }
@@ -37,3 +39,6 @@ wire-codec = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

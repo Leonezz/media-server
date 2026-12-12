@@ -27,10 +27,10 @@ use client_utils::{
 };
 use futures::{SinkExt, StreamExt};
 use iana_formats::media_types::MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
+use media_core::MediaFrame;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use rtp_session::clock::ClockAnchor;
 use serde_json::json;
-use stream_center::gop::MediaFrame;
 use tokio::{
     net::{TcpStream, UdpSocket},
     sync::mpsc,
@@ -50,7 +50,10 @@ use webrtc_proto::{
         WhipSimulcastLayerSpec, apply_client_offer_answer, build_client_local_candidates,
         build_whep_client_offer, build_whip_client_offer, negotiate_whep_server_offer_as_client,
     },
-    transport::{BoundUdpSockets, TransportId, bind_dual_stack_udp, detect_default_candidate_ips},
+    transport::{
+        BoundUdpSockets, TransportId, bind_dual_stack_udp, detect_default_candidate_ips,
+        resolve_ice_servers,
+    },
     types::{IceMode, IceServerConfig, find_link_uri_by_rel},
 };
 
@@ -268,14 +271,13 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let mut ice = self.build_initial_ice_agent(
             Instant::now(),
             IceRole::Controlling,
-            discovered_ice_servers,
             &active_ips,
             udp_sockets.as_ref(),
         );
 
         let local_sdp_cands = self.build_initial_sdp_candidates(&active_ips, udp_sockets.as_ref());
 
-        let (negotiated, mut resource) = match self.config.whep_mode {
+        let (negotiated, mut resource, post_ice_servers) = match self.config.whep_mode {
             WhepSignalingMode::ClientOffer => {
                 let mut neg = build_whep_client_offer(WhepClientOfferParams {
                     local_ufrag: ice.local_ufrag(),
@@ -293,15 +295,13 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                     .post_sdp_offer(&target_url, Some(&neg.local_sdp))
                     .await?;
                 self.emit_sdp_tap("whep-answer", TapDir::Rx, &answer_sdp);
-                ice.set_ice_servers(post_ice_servers);
                 apply_client_offer_answer(&mut neg, &answer_sdp)?;
-                (neg, res)
+                (neg, res, post_ice_servers)
             }
             WhepSignalingMode::ServerOffer => {
                 let (res, server_offer_sdp, post_ice_servers) =
                     self.post_sdp_offer(&target_url, None).await?;
                 self.emit_sdp_tap("whep-server-offer", TapDir::Rx, &server_offer_sdp);
-                ice.set_ice_servers(post_ice_servers);
 
                 let neg = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
                     server_offer_sdp: &server_offer_sdp,
@@ -319,7 +319,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 });
                 self.emit_sdp_tap("whep-client-answer", TapDir::Tx, &neg.local_sdp);
                 self.patch_sdp_answer(&res, &neg.local_sdp).await?;
-                (neg, res)
+                (neg, res, post_ice_servers)
             }
         };
 
@@ -328,6 +328,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             return Err(WebRtcClientError::NoSupportedMediaTracks);
         }
 
+        self.configure_ice_servers(&mut ice, discovered_ice_servers, post_ice_servers)
+            .await;
         let now = Instant::now();
         let mut engine = WebRtcClientEngine::new(
             now,
@@ -521,7 +523,6 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let mut ice = self.build_initial_ice_agent(
             Instant::now(),
             IceRole::Controlling,
-            discovered_ice_servers,
             &active_ips,
             udp_sockets.as_ref(),
         );
@@ -550,8 +551,9 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .post_sdp_offer(&target_url, Some(&negotiated.local_sdp))
             .await?;
         self.emit_sdp_tap("whip-answer", TapDir::Rx, &answer_sdp);
-        ice.set_ice_servers(post_ice_servers);
         apply_client_offer_answer(&mut negotiated, &answer_sdp)?;
+        self.configure_ice_servers(&mut ice, discovered_ice_servers, post_ice_servers)
+            .await;
 
         let mut engine = WebRtcClientEngine::new(
             Instant::now(),
@@ -759,21 +761,31 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         }
     }
 
+    async fn configure_ice_servers(
+        &self,
+        ice: &mut IceAgent,
+        options: Vec<IceServerConfig>,
+        post: Vec<IceServerConfig>,
+    ) {
+        if self.config.transport_policy == IceTransportPolicy::TcpOnly {
+            return;
+        }
+        let mut servers = self.config.ice_servers.clone();
+        for server in options.into_iter().chain(post) {
+            if !servers.contains(&server) {
+                servers.push(server);
+            }
+        }
+        ice.set_ice_servers(resolve_ice_servers(ice.mode(), &servers).await);
+    }
+
     fn build_initial_ice_agent(
         &self,
         now: Instant,
         initial_role: IceRole,
-        discovered_servers: Vec<IceServerConfig>,
         active_ips: &[IpAddr],
         udp_sockets: Option<&BoundUdpSockets>,
     ) -> IceAgent {
-        let mut servers = self.config.ice_servers.clone();
-        for s in discovered_servers {
-            if !servers.contains(&s) {
-                servers.push(s);
-            }
-        }
-
         let mut ice = IceAgent::new(
             now,
             IceAgentConfig {
@@ -781,7 +793,6 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 initial_role,
                 establish_timeout: self.config.ice_timeout,
                 consent_timeout: self.config.ice_timeout.max(Duration::from_secs(15)),
-                ice_servers: servers,
                 ..Default::default()
             },
         );
@@ -1503,5 +1514,40 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(t) => time::sleep_until(time::Instant::from_std(t)).await,
         None => pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gathering_combines_configuration_and_both_discovery_responses() {
+        let client = WebRtcClient::new(WebRtcClientConfig {
+            ice_servers: vec![IceServerConfig::stun("stun:127.0.0.1:3478")],
+            ..Default::default()
+        });
+        let options = IceServerConfig::parse_from_link_headers([
+            r#"<stun:127.0.0.1:3479>; rel="ice-server""#,
+        ]);
+        let post = IceServerConfig::parse_from_link_headers([
+            r#"<stun:127.0.0.1:3479>; rel="ice-server", <turn:127.0.0.1:3480>; rel="ice-server"; username="alice"; credential="example""#,
+        ]);
+        let now = Instant::now();
+        let mut ice = IceAgent::new(
+            now,
+            IceAgentConfig {
+                mode: IceMode::Full,
+                ..Default::default()
+            },
+        );
+        ice.add_local_host_candidates(&[IpAddr::from([127, 0, 0, 1])], 5000, None);
+        client.configure_ice_servers(&mut ice, options, post).await;
+        assert!(ice.has_turn_servers());
+        let sent = ice.start_gathering(now).transmits;
+        assert_eq!(
+            sent.iter().map(|tx| tx.dst.port()).collect::<Vec<_>>(),
+            [3478, 3479, 3480]
+        );
     }
 }

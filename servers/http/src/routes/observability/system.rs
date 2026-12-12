@@ -43,7 +43,7 @@ struct ServerInfoResponse {
 
 /// `GET /rest/v1/server-info`
 pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> Response {
-    let mut protocols = ctx.protocols_info.clone();
+    let mut protocols = ctx.protocols_info.borrow().clone();
     if let Some(getter) = &ctx.moq_cert_hashes_getter {
         protocols.moq.cert_sha256_hashes = getter();
     }

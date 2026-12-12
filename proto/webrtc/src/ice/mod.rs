@@ -5,7 +5,7 @@ pub mod checklist;
 
 pub use agent::{
     IceAgent, IceAgentConfig, IceCredentials, IceEvent, IcePacketOutput, IcePoll, IceRole,
-    IceState, IceTransmit, SelectedPair, extract_local_ufrag, random_ice_token,
+    IceState, IceTransmit, ResolvedIceServer, SelectedPair, extract_local_ufrag, random_ice_token,
 };
 pub use checklist::{Checklist, ChecklistPairSummary, ChecklistSnapshot, PairState};
 

@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 
+pub use ice_formats::{IceMode, IceServerConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-pub use webrtc_proto::types::{IceMode, IceServerConfig};
 
 use crate::service_bus::ServiceRequest;
 
@@ -148,9 +148,6 @@ mod tests {
         assert_eq!(turn.url, "turn:127.0.0.1:3478");
         assert_eq!(turn.username.as_deref(), Some("alice"));
         assert_eq!(turn.credential.as_deref(), Some("pass123"));
-        assert_eq!(
-            turn.resolve_socket_addr(),
-            Some("127.0.0.1:3478".parse().unwrap())
-        );
+        assert_eq!(turn.host_port(), Some(("127.0.0.1", 3478)));
     }
 }

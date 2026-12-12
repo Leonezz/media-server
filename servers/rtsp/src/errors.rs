@@ -1,7 +1,4 @@
-use rtp_formats::{
-    codec::{h264::paramters::errors::H264SDPError, mpeg4_generic::errors::RtpMpeg4Error},
-    errors::RtpError,
-};
+use rtp_formats::errors::RtpError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -28,14 +25,6 @@ pub enum RtspServerError {
     InvalidMediaDescription(String),
     #[error("invalid transport: {0}")]
     InvalidTransport(String),
-    #[error("unknown encoding name: {0}")]
-    InvalidEncodingName(String),
-    #[error("invalid H264 SDP Parameters: {0}")]
-    InvalidH264SDPParameters(#[from] H264SDPError),
-    #[error("invalid mpeg4-generic SDP Parameters: {0}")]
-    InvalidMpeg4GenericSDPParameters(#[from] RtpMpeg4Error),
-    #[error("codec parameters error: {0}")]
-    CodecParametersError(String),
     #[error("rtp packetize failed: {0}")]
     RtpPacketizeFailed(#[from] RtpError),
     #[error("gracefully exit")]

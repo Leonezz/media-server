@@ -17,11 +17,8 @@ use client_utils::{
     },
 };
 use flv_adapter::FlvDemuxState;
-use flv_formats::tag::{
-    FLVTag,
-    flv_tag_body::FLVTagBodyWithFilter,
-    flv_tag_header::{FLVTagHeader, FLVTagType},
-};
+use flv_formats::tag::flv_tag_header::{FLVTagHeader, FLVTagType};
+use media_core::MediaFrame;
 use rtmp_formats::{
     chunk::{
         self, ChunkBasicHeader, ChunkMessage, ChunkMessageCommonHeader, RtmpChunkMessageBody,
@@ -39,12 +36,11 @@ use rtmp_formats::{
     user_control::UserControlEvent,
 };
 use smallvec::SmallVec;
-use stream_center::gop::MediaFrame;
 use tokio_util::{
     bytes::{Buf, Bytes, BytesMut},
     either::Either,
 };
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith, WireEncode};
+use wire_codec::{ByteReader, WireDecode, WireEncode};
 
 use crate::{
     errors::{RtmpClientError, RtmpClientResult},
@@ -1229,21 +1225,9 @@ impl RtmpClientEngine {
             return Ok(());
         }
 
-        let data_size = u32::try_from(payload.len()).map_err(|_| {
-            RtmpClientError::Protocol(format!("RTMP media payload too large: {}", payload.len()))
-        })?;
-        let tag_header = FLVTagHeader {
-            tag_type,
-            data_size,
-            timestamp: timestamp_ms,
-            filter_enabled: false,
-        };
-        let body_with_filter = FLVTagBodyWithFilter::decode_with_from_bytes(payload, &tag_header)?;
-        let flv_tag = FLVTag {
-            tag_header,
-            body_with_filter,
-        };
-        let frames = flv_adapter::flv_tag_to_media_frames(flv_tag, &mut self.flv_demux_state)?;
+        let frames = self
+            .flv_demux_state
+            .demux_body(tag_type, timestamp_ms, payload)?;
         for mut frame in frames {
             frame.set_ingested_at(now);
             let frame_seq = self.sequencer.next_frame_seq();
@@ -1305,5 +1289,53 @@ impl RtmpClientEngine {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use client_utils::tap::NoopTap;
+
+    use super::*;
+
+    #[test]
+    fn pull_keeps_enhanced_aac_format_across_tags() {
+        let now = Instant::now();
+        let mut engine = RtmpClientEngine::new(
+            RtmpTargetUrl::parse("rtmp://localhost/live/aac").unwrap(),
+            RtmpClientMode::play(),
+            Default::default(),
+            now,
+        );
+        engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+        for (ts, body) in [
+            (0, b"\x90mp4a\x12\x08".as_slice()),
+            (20, b"\x97\x02\x07\xa1\x20\x01mp4a\x01\x02\x03"),
+        ] {
+            engine
+                .handle_inbound_media_tag(
+                    now,
+                    FLVTagType::Audio,
+                    ts,
+                    Bytes::from_static(body),
+                    SmallVec::new(),
+                    &mut NoopTap,
+                )
+                .unwrap();
+        }
+        let Some(RtmpClientEvent::MediaFrame(item)) = engine.events.pop_back() else {
+            panic!("expected media")
+        };
+        let MediaFrame::Audio {
+            frame_info,
+            payload,
+        } = item.frame
+        else {
+            panic!("expected AAC")
+        };
+        assert_eq!(frame_info.format.sample_rate.as_hz(), 44_100);
+        assert_eq!(frame_info.format.channels.count(), 1);
+        assert_eq!(frame_info.timestamp_nano, 20_500_000);
+        assert_eq!(payload.as_ref(), &[1, 2, 3]);
     }
 }

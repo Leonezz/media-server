@@ -3,7 +3,6 @@
 pub mod control;
 pub mod errors;
 pub mod events;
-pub mod frame_info;
 pub mod gop;
 pub mod metadata;
 pub mod mix_queue;

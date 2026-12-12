@@ -1,9 +1,6 @@
 //! Shared WebRTC ICE mode, ICE server configuration, and RFC 8288 / RFC 9725 `Link` header codecs.
 
-use std::{
-    net::{SocketAddr, ToSocketAddrs},
-    str::FromStr,
-};
+use std::{net::Ipv6Addr, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -102,23 +99,40 @@ impl IceServerConfig {
         lower.starts_with("stun:") || lower.starts_with("stuns:")
     }
 
-    /// Extract `host:port` from `stun:host:port` or `turn:host:port?...` and resolve first `SocketAddr`.
-    pub fn resolve_socket_addr(&self) -> Option<SocketAddr> {
-        let body = self
-            .url
-            .split_once(':')
-            .map(|(_, rest)| rest)?
-            .trim_start_matches("//");
-        let host_port = body.split('?').next()?.trim();
-        if let Ok(addr) = host_port.parse::<SocketAddr>() {
-            return Some(addr);
+    /// Parse the host and port without resolving names or changing the advertised URI.
+    pub fn host_port(&self) -> Option<(&str, u16)> {
+        if !self.is_stun() && !self.is_turn() {
+            return None;
         }
-        let with_default_port = if host_port.contains(':') {
-            host_port.to_owned()
+        let (scheme, body) = self.url.split_once(':')?;
+        let default_port =
+            if scheme.eq_ignore_ascii_case("stuns") || scheme.eq_ignore_ascii_case("turns") {
+                5349
+            } else {
+                3478
+            };
+        let authority = body.trim_start_matches("//").split('?').next()?.trim();
+        let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+            let (host, suffix) = ipv6.split_once(']')?;
+            host.parse::<Ipv6Addr>().ok()?;
+            let port = if suffix.is_empty() {
+                default_port
+            } else {
+                suffix.strip_prefix(':')?.parse().ok()?
+            };
+            (host, port)
+        } else if authority.parse::<Ipv6Addr>().is_ok() {
+            (authority, default_port)
+        } else if let Some((host, port)) = authority.split_once(':') {
+            (host, port.parse().ok()?)
         } else {
-            format!("{host_port}:3478")
+            (authority, default_port)
         };
-        with_default_port.to_socket_addrs().ok()?.next()
+        (!host.is_empty()
+            && port != 0
+            && !host.contains(['/', '@', '#', '[', ']'])
+            && !host.contains(char::is_whitespace))
+        .then_some((host, port))
     }
 
     /// Format as an RFC 9725 §4.3 `Link` header value.
@@ -346,6 +360,36 @@ fn escape_quoted(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_cli_aliases_and_parses_endpoints_without_io() {
+        for (mode, aliases) in [
+            (IceMode::Lite, ["lite", "ICE-Lite"]),
+            (IceMode::Full, ["full", "ICE-Full"]),
+        ] {
+            for alias in aliases {
+                assert_eq!(alias.parse::<IceMode>().unwrap(), mode);
+            }
+        }
+        for (url, expected) in [
+            ("stun:example.test", Some(("example.test", 3478))),
+            (
+                "turn://127.0.0.1:5349?transport=udp",
+                Some(("127.0.0.1", 5349)),
+            ),
+            ("stun:[::1]:4000", Some(("::1", 4000))),
+            ("turn:[2001:db8::1]", Some(("2001:db8::1", 3478))),
+            ("turns:relay.test", Some(("relay.test", 5349))),
+            ("turn:broken:port", None),
+            ("stun:[::1", None),
+            ("stun::0", None),
+            ("https://unrelated.test", None),
+        ] {
+            let config = IceServerConfig::parse_entry(url).unwrap();
+            assert_eq!(config.host_port(), expected);
+            assert_eq!(config.url, url);
+        }
+    }
 
     #[test]
     fn parse_and_format_rfc9725_link_headers_and_whep_layer_ext() {

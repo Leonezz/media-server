@@ -165,11 +165,7 @@ pub(crate) async fn serve(
     let session_obs = HttpFlvSessionObs::register(&ctx.observability, stream_key, chunk_size);
 
     let session = HttpFlvSession::new(
-        HttpFlvSessionConfig {
-            chunk_size,
-            write_timeout_ms: 10_000,
-            read_timeout_ms: 10_000,
-        },
+        HttpFlvSessionConfig { chunk_size },
         ctx.stream_center_event_sender.clone(),
         StreamProperties {
             app,
@@ -186,7 +182,7 @@ pub(crate) async fn serve(
             return Err(err.into());
         }
     };
-    let body_stream = session.into_body_stream(subscribe_response)?;
+    let body_stream = session.into_body_stream(subscribe_response).await?;
     HttpFlvSessionObs::on_request_status("200");
 
     Ok(axum::response::Response::builder()
