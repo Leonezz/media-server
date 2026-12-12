@@ -1,0 +1,156 @@
+//! One publication owns the depackager and the set of announced or requested tracks.
+
+use std::collections::{HashMap, HashSet};
+
+use moq_adapter::ingest::MoqIngestEngine;
+use moq_formats::{
+    loc::LocProperty,
+    primitives::{
+        FullTrackName, GroupId, ObjectId, SubscriberPriority, TrackAlias, TrackNamespace,
+    },
+    transport::messages::PublishRequest,
+};
+use moq_proto::moqt_engine::MoqtSessionEngine;
+use stream_center::{control::StreamControl, events::PublishResponse, gop::MediaFrame};
+use tokio::sync::mpsc;
+use tokio_util::bytes::Bytes;
+
+use crate::obs::MoqTrackSnapshot;
+
+#[derive(Default)]
+struct IngestTrackStats {
+    alias: u64,
+    codec: Option<String>,
+    last_group: Option<GroupId>,
+    groups_rx: u64,
+    objects_rx: u64,
+    bytes_rx: u64,
+}
+
+pub(super) struct Ingest {
+    pub(super) namespace: TrackNamespace,
+    pub(super) control_rx: mpsc::Receiver<StreamControl>,
+    frame_tx: mpsc::Sender<MediaFrame>,
+    depackager: MoqIngestEngine,
+    subscribed_track_names: HashSet<String>,
+    track_stats: HashMap<String, IngestTrackStats>,
+}
+
+impl Ingest {
+    pub(super) fn new(namespace: TrackNamespace, response: PublishResponse) -> Self {
+        Self {
+            namespace,
+            control_rx: response.control_receiver,
+            frame_tx: response.frame_sender,
+            depackager: MoqIngestEngine::new(),
+            subscribed_track_names: HashSet::new(),
+            track_stats: HashMap::new(),
+        }
+    }
+
+    /// EOF drains this publication and queues its generation-checked SourceEnded
+    /// before the source drops the control sender. Never unpublish a replacement by name.
+    pub(super) async fn close(mut self) {
+        drop(self.frame_tx);
+        while self.control_rx.recv().await.is_some() {}
+    }
+
+    pub(super) fn accept_track(&mut self, moqt: &mut MoqtSessionEngine, request: PublishRequest) {
+        self.subscribed_track_names
+            .insert(request.track.name.clone());
+        moqt.accept_publish(request.request_id, request.track, request.track_alias);
+    }
+
+    pub(super) fn subscribe_catalog(&mut self, moqt: &mut MoqtSessionEngine) {
+        self.subscribe(
+            moqt,
+            FullTrackName::CATALOG_TRACK_NAME.to_owned(),
+            SubscriberPriority(0),
+        );
+    }
+
+    fn subscribe(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        name: String,
+        priority: SubscriberPriority,
+    ) {
+        if !self.subscribed_track_names.contains(&name)
+            && moqt
+                .send_server_subscribe(
+                    FullTrackName::new(self.namespace.clone(), name.clone()),
+                    priority,
+                )
+                .is_some()
+        {
+            self.subscribed_track_names.insert(name);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn push_object(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        track: FullTrackName,
+        alias: TrackAlias,
+        group_id: GroupId,
+        object_id: ObjectId,
+        properties: &[LocProperty],
+        payload: Bytes,
+    ) {
+        let stat = self.track_stats.entry(track.name.clone()).or_default();
+        stat.alias = alias.0;
+        if stat.last_group != Some(group_id) {
+            stat.last_group = Some(group_id);
+            stat.groups_rx += 1;
+        }
+        stat.objects_rx += 1;
+        stat.bytes_rx += payload.len() as u64;
+
+        let frames = match self.depackager.on_media_object(
+            &track.name,
+            group_id,
+            object_id,
+            properties,
+            payload,
+        ) {
+            Ok(frames) => frames,
+            Err(error) => {
+                tracing::warn!(%track, %error, "failed to depackage inbound MoQ object");
+                return;
+            }
+        };
+        if let Some(catalog) = self.depackager.catalog() {
+            for entry in &catalog.tracks {
+                if let Some(stat) = self.track_stats.get_mut(&entry.name) {
+                    stat.codec = entry.codec.as_ref().map(ToString::to_string);
+                }
+            }
+        }
+        if track.name == FullTrackName::CATALOG_TRACK_NAME {
+            for name in self.depackager.declared_media_track_names() {
+                let priority = SubscriberPriority(if name.contains("audio") { 32 } else { 64 });
+                self.subscribe(moqt, name, priority);
+            }
+        }
+        for frame in frames {
+            if self.frame_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn snapshots(&self) -> impl Iterator<Item = MoqTrackSnapshot> + '_ {
+        self.track_stats
+            .iter()
+            .map(|(name, stat)| MoqTrackSnapshot {
+                name: name.clone(),
+                direction: "inbound".to_owned(),
+                alias: stat.alias,
+                codec: stat.codec.clone(),
+                groups_total: stat.groups_rx,
+                objects_total: stat.objects_rx,
+                bytes_total: stat.bytes_rx,
+            })
+    }
+}
