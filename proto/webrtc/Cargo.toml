@@ -24,6 +24,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "io-util", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
+tracing = { workspace = true }
 
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
