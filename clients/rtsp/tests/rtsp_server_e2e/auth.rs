@@ -1,0 +1,112 @@
+use std::sync::Arc;
+
+use client_utils::{
+    auth::ClientAuth,
+    sink::{ClientControl, FuturesMpscMediaSink},
+    tap::{MemoryTap, TapDir, TapEvent, TapQosEvent, TapSignalingEvent},
+};
+use codec_common::video::VideoCodecCommon;
+use rtsp_client::{
+    client::{RtspClient, RtspClientConfig},
+    engine::RtspClientEngineConfig,
+    errors::RtspClientError,
+};
+use server_utils::auth::{
+    AuthCredential, AuthDecision, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
+};
+
+use super::TestRtspEnv;
+
+#[derive(Debug)]
+struct DigestChallengeAuthMiddleware;
+
+impl AuthMiddleware for DigestChallengeAuthMiddleware {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest) -> AuthFuture<'a> {
+        Box::pin(async move {
+            let challenge = Some(
+                r#"Digest realm="yams-rtsp", nonce="nonce-e2e-74", algorithm=SHA-256, qop="auth""#
+                    .to_owned(),
+            );
+            match &request.credential {
+                AuthCredential::RawAuthorization(hdr)
+                    if hdr.starts_with("Digest ")
+                        && hdr.contains(r#"username="alice""#)
+                        && hdr.contains(r#"realm="yams-rtsp""#)
+                        && hdr.contains(r#"nonce="nonce-e2e-74""#)
+                        && hdr.contains("algorithm=SHA-256") =>
+                {
+                    AuthDecision::Allow
+                }
+                _ => AuthDecision::Unauthorized {
+                    reason: "digest required".to_owned(),
+                    challenge,
+                },
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_rtsp_digest_auth_401_challenge_pli_and_teardown_e2e() {
+    let auth_mw: SharedAuthMiddleware = Arc::new(DigestChallengeAuthMiddleware);
+    let env = TestRtspEnv::start_with_auth(Some(auth_mw)).await;
+
+    let url = format!("rtsp://{}/live/protected", env.addr);
+    for auth in [
+        None,
+        Some(ClientAuth::UsernamePassword {
+            username: "mallory".to_owned(),
+            password: "wrong".to_owned(),
+        }),
+    ] {
+        let config = RtspClientConfig {
+            engine: RtspClientEngineConfig {
+                auth,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (mut sink, _rx) = FuturesMpscMediaSink::channel(4);
+        let err = RtspClient::new(config)
+            .pull_into_sink(&url, &mut sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RtspClientError::AuthenticationFailed {
+                method: "DESCRIBE",
+                ..
+            }
+        ));
+    }
+
+    let authed_url = format!("rtsp://alice:s3cr3t@{}/live/protected_vp8", env.addr);
+    let play_tap = MemoryTap::new();
+    env.controlled_playback(
+        &authed_url,
+        "protected_vp8",
+        VideoCodecCommon::VP8,
+        RtspClient::default(),
+        RtspClient::default().with_tap(play_tap.clone()),
+        [ClientControl::RequestKeyFrame],
+    )
+    .await;
+
+    let events = play_tap.snapshot();
+    assert!(events.iter().any(|(_, ev)| matches!(
+        ev,
+        TapEvent::Qos(TapQosEvent::Feedback {
+            kind: "PLI",
+            direction: TapDir::Tx,
+            ..
+        })
+    )));
+    assert!(events.iter().any(|(_, ev)| matches!(
+        ev,
+        TapEvent::Signaling(TapSignalingEvent::RtspControl {
+            direction: TapDir::Tx,
+            summary,
+            ..
+        }) if summary.starts_with("TEARDOWN ")
+    )));
+}
