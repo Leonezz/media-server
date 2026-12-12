@@ -5,14 +5,14 @@ use std::{
 };
 
 use analyzer_app::InspectorDataMode;
-use analyzer_core::{InspectView, PayloadKind, StageDataKind};
+use analyzer_core::{ByteSource, InspectView, PayloadKind, StageDataKind};
 use gpui::{AnyElement, App, Global, UniformListScrollHandle, Window};
 use wire_codec::{BitSpan, SyntaxNode};
 
 use crate::{
     presenters::{
         contributor::StageContributor,
-        inspector::{BitLensPresenter, HexAsciiPresenter, RawTextPresenter},
+        inspector::{HexAsciiPresenter, RawTextPresenter},
         stage::{
             AudioStagePresenter, ConfigStagePresenter, FlowStagePresenter, SignalingStagePresenter,
             TelemetryStagePresenter, VideoStagePresenter,
@@ -48,7 +48,7 @@ pub struct InspectorRenderContext<'a> {
     pub services: &'a AppServices,
     pub view: &'a InspectView,
     pub base_addr: usize,
-    pub display_bytes: Arc<[u8]>,
+    pub display_source: ByteSource,
     pub display_base: usize,
     pub layer_local_range: Range<usize>,
     pub hex_scroll_handle: &'a UniformListScrollHandle,
@@ -57,7 +57,7 @@ pub struct InspectorRenderContext<'a> {
     pub ebsp_set: &'a HashSet<u32>,
 }
 
-/// Extension point for rendering Zone 4's byte/text/bit view (`HexAscii`, `RawText`, `BitLens`).
+/// Extension point for rendering Zone 4's byte/text view (`HexAscii`, `RawText`).
 pub trait InspectorPresenter: Send + Sync {
     fn key(&self) -> &'static str;
     fn render(
@@ -101,7 +101,6 @@ impl PresenterRegistry {
 
         reg.register_inspector(Arc::new(HexAsciiPresenter));
         reg.register_inspector(Arc::new(RawTextPresenter));
-        reg.register_inspector(Arc::new(BitLensPresenter));
 
         reg.register_timeline_lane(Arc::new(UnifiedCanvasLane));
         reg
@@ -148,7 +147,6 @@ impl PresenterRegistry {
         mode: InspectorDataMode,
     ) -> Option<Arc<dyn InspectorPresenter>> {
         let key = match mode {
-            InspectorDataMode::BitLens => "bit_lens",
             InspectorDataMode::ForceHex => "hex_ascii",
             InspectorDataMode::Auto => {
                 if view.payload_kind == PayloadKind::TextUtf8 {

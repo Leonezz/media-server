@@ -1,26 +1,22 @@
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Pixels, RenderOnce, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    RenderOnce, StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use smallvec::SmallVec;
 
 use crate::theme::colors;
 
 type RowClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// Standardized Zone 2 list row contract enforcing left/right header alignment, optional drill-down
-/// sub-rows (e.g. SubUnits / Packets pills), selection border, and match opacity.
+/// Standardized Zone 2 list row contract enforcing uniform height, left/right alignment,
+/// selection border, and match opacity.
 #[derive(IntoElement)]
 pub struct RowSlot {
     id: ElementId,
     bg: Hsla,
     border_color: Hsla,
     opacity: f32,
-    pad_y: Pixels,
     left: AnyElement,
     right: AnyElement,
-    extra_rows: SmallVec<[AnyElement; 2]>,
     on_click: Option<RowClickHandler>,
 }
 
@@ -31,10 +27,8 @@ impl RowSlot {
             bg: colors::bg_panel(),
             border_color: colors::border(),
             opacity: 1.0,
-            pad_y: px(5.),
             left: left.into_any_element(),
             right: right.into_any_element(),
-            extra_rows: SmallVec::new(),
             on_click: None,
         }
     }
@@ -54,16 +48,6 @@ impl RowSlot {
         self
     }
 
-    pub fn pad_y(mut self, pad_y: Pixels) -> Self {
-        self.pad_y = pad_y;
-        self
-    }
-
-    pub fn extra_row(mut self, row: impl IntoElement) -> Self {
-        self.extra_rows.push(row.into_any_element());
-        self
-    }
-
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -78,30 +62,25 @@ impl RenderOnce for RowSlot {
         div()
             .id(self.id)
             .w_full()
+            .h(px(28.))
             .mb(px(2.))
             .px_2()
-            .py(self.pad_y)
+            .py(px(4.))
             .rounded_sm()
             .bg(self.bg)
             .border_1()
             .border_color(self.border_color)
             .opacity(self.opacity)
             .flex()
-            .flex_col()
-            .gap_1()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
             .when_some(self.on_click, |el, cb| {
                 el.cursor_pointer()
                     .on_click(move |ev, window, cx| cb(ev, window, cx))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(self.left)
-                    .child(self.right),
-            )
-            .children(self.extra_rows)
+            .child(self.left)
+            .child(self.right)
     }
 }

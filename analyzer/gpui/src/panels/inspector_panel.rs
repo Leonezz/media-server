@@ -1,25 +1,21 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
 
 use analyzer_app::{AppCommand, InspectorDataMode, InspectorTab, SessionState};
 use analyzer_core::{
-    ByteBacking, DiagnosticSeverity, EntityAnchor, InspectTarget, InspectView, PayloadKind,
-    actions_for_syntax_node,
+    ByteBacking, ByteSource, DiagnosticSeverity, EntityAnchor, InspectTarget, InspectView,
+    PayloadKind, actions_for_syntax_node,
 };
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, assets::IconName, div, prelude::FluentBuilder, px,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
     breadcrumb::{Breadcrumb, BreadcrumbItem},
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    button::{Button, ButtonGroup},
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
     resizable::{h_resizable, resizable_panel},
-    separator::Separator,
     tab::{Tab, TabBar},
 };
 use wire_codec::{BitSpan, FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxTree};
@@ -138,42 +134,46 @@ impl InspectorPanel {
     }
 
     fn render_breadcrumb_bar(&self, tab: &SessionState) -> impl IntoElement {
-        let stack = &tab.lineage_stack;
-        let preferred_lbl = tab.preferred_role.label();
+        let mut breadcrumb = Breadcrumb::new();
+        let mut span_readout: Option<String> = None;
 
-        let active_sib_info = stack
-            .slots
-            .get(stack.active_slot)
-            .filter(|slot| slot.siblings.len() > 1)
-            .map(|slot| (stack.active_slot, slot.active_idx, slot.siblings.len()));
-
-        let breadcrumb =
-            stack
-                .slots
-                .iter()
-                .enumerate()
-                .fold(Breadcrumb::new(), |bc, (slot_idx, slot)| {
-                    let active_slot = slot_idx == stack.active_slot;
-                    let sib_count = slot.siblings.len();
-                    let active_idx = slot.active_idx;
-                    let label = match slot.active_node() {
-                        Some(n) if sib_count > 1 => {
-                            format!("{} ({}/{})", n.label, active_idx + 1, sib_count)
-                        }
-                        Some(n) => format!("[{}] {}", n.badge, n.label),
-                        None => slot.role.label().to_owned(),
+        if let Some(view) = &tab.inspect_view {
+            let base_offset = match &view.backing {
+                ByteBacking::StreamSlice { layer_range, .. } => layer_range.start,
+                ByteBacking::Reassembled { .. } => 0,
+            };
+            let target_id = tab
+                .selected_node_id
+                .or_else(|| view.tree.root().map(|r| r.id));
+            if let Some(sel_id) = target_id {
+                let chain = view.tree.ancestors_and_self(sel_id);
+                let last_idx = chain.len().saturating_sub(1);
+                for (i, nid) in chain.into_iter().enumerate() {
+                    let Some(node) = view.tree.get(nid) else {
+                        continue;
                     };
                     let svc_sel = self.services.clone();
-                    let mut item = BreadcrumbItem::new(label).on_click(move |_ev, window, cx| {
-                        svc_sel.dispatch(AppCommand::SelectLineageSlot(slot_idx), Some(window), cx);
-                    });
-                    if active_slot {
+                    let mut item = BreadcrumbItem::new(node.display_name()).on_click(
+                        move |_ev, window, cx| {
+                            svc_sel.dispatch(AppCommand::SelectSyntaxNode(nid), Some(window), cx);
+                        },
+                    );
+                    if i == last_idx {
                         item = item
                             .text_color(colors::accent_blue())
                             .font_weight(gpui::FontWeight::SEMIBOLD);
+                        let abs_byte = base_offset + node.span.start.byte as usize;
+                        span_readout = Some(format!(
+                            "0x{abs_byte:06x}:{} · {}b",
+                            node.span.start.bit, node.span.effective_bits
+                        ));
                     }
-                    bc.child(item)
-                });
+                    breadcrumb = breadcrumb.child(item);
+                }
+            }
+        } else {
+            breadcrumb = breadcrumb.child(BreadcrumbItem::new("Syntax Path"));
+        }
 
         div()
             .w_full()
@@ -193,61 +193,11 @@ impl InspectorPanel {
                     .flex_wrap()
                     .gap_2()
                     .text_xs()
-                    .child(breadcrumb)
-                    .when_some(active_sib_info, |el, (slot_idx, active_idx, sib_count)| {
-                        let svc_prev = self.services.clone();
-                        let svc_next = self.services.clone();
-                        el.child(Separator::vertical().h(px(14.)))
-                            .child(
-                                ButtonGroup::new("lineage-sib-step")
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .child(
-                                        Button::new("sib-prev")
-                                            .icon(IconName::ChevronLeft)
-                                            .tooltip("Previous sibling")
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_prev.dispatch(
-                                                    AppCommand::StepLineageSibling {
-                                                        slot_idx,
-                                                        delta: -1,
-                                                    },
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("sib-next")
-                                            .icon(IconName::ChevronRight)
-                                            .tooltip("Next sibling")
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_next.dispatch(
-                                                    AppCommand::StepLineageSibling {
-                                                        slot_idx,
-                                                        delta: 1,
-                                                    },
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_color(colors::text_muted())
-                                    .child(format!("{}/{sib_count}", active_idx + 1)),
-                            )
-                    }),
+                    .child(breadcrumb),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(StatusBadge::new(format!("Depth: {preferred_lbl}")).muted()),
-            )
+            .when_some(span_readout, |el, txt| {
+                el.child(div().text_xs().text_color(colors::text_muted()).child(txt))
+            })
     }
 
     fn render_sticky_watch(&self, tab: &SessionState) -> impl IntoElement {
@@ -604,40 +554,24 @@ impl InspectorPanel {
             ByteBacking::StreamSlice { layer_range, .. } => layer_range.start,
             ByteBacking::Reassembled { .. } => 0,
         };
-        let (display_bytes, display_base, layer_local_range) = match &view.backing {
-            ByteBacking::StreamSlice {
-                outer_range,
-                layer_range,
-            } => {
-                let slice_opt = self
+        let (display_source, display_base, layer_local_range) = match &view.backing {
+            ByteBacking::StreamSlice { layer_range, .. } => {
+                let source = self
                     .services
                     .engine
                     .read(cx)
                     .active_tab()
                     .session
                     .source
-                    .slice_bytes(outer_range.clone())
-                    .ok();
-                if let Some(slice) = slice_opt
-                    && outer_range.start <= layer_range.start
-                    && layer_range.end <= outer_range.end
-                    && (layer_range.end - outer_range.start) <= slice.len()
-                {
-                    let db = outer_range.start;
-                    let local = (layer_range.start - db)..(layer_range.end - db);
-                    (Arc::from(slice.as_ref()), db, local)
-                } else {
-                    (
-                        Arc::from(view.raw_bytes.as_ref()),
-                        layer_range.start,
-                        0..view.raw_bytes.len(),
-                    )
-                }
+                    .clone();
+                let clamped_end = layer_range.end.min(source.len());
+                let clamped_start = layer_range.start.min(clamped_end);
+                (source, 0usize, clamped_start..clamped_end)
             }
-            ByteBacking::Reassembled { .. } => (
-                Arc::from(view.raw_bytes.as_ref()),
+            ByteBacking::Reassembled { bytes, .. } => (
+                ByteSource::from_bytes("reassembled", bytes.clone()),
                 0,
-                0..view.raw_bytes.len(),
+                0..bytes.len(),
             ),
         };
 
@@ -655,12 +589,11 @@ impl InspectorPanel {
         }
 
         let backing_label = match &view.backing {
-            ByteBacking::StreamSlice {
-                outer_range,
-                layer_range,
-            } => format!(
-                "Stream Offset 0x{:06x}..0x{:06x} (Outer 0x{:06x}..0x{:06x})",
-                layer_range.start, layer_range.end, outer_range.start, outer_range.end
+            ByteBacking::StreamSlice { layer_range, .. } => format!(
+                "Stream Range 0x{:06x}..0x{:06x} ({} B)",
+                layer_range.start,
+                layer_range.end,
+                layer_range.len()
             ),
             ByteBacking::Reassembled { source_ranges, .. } => format!(
                 "Reassembled Buffer ({} fragments · logical 0x000000..)",
@@ -677,7 +610,7 @@ impl InspectorPanel {
                     services: &self.services,
                     view,
                     base_addr,
-                    display_bytes,
+                    display_source,
                     display_base,
                     layer_local_range,
                     hex_scroll_handle: &self.hex_scroll_handle,
@@ -692,7 +625,6 @@ impl InspectorPanel {
 
         let svc_txt = self.services.clone();
         let svc_hex = self.services.clone();
-        let svc_bit = self.services.clone();
 
         div()
             .size_full()
@@ -728,12 +660,12 @@ impl InspectorPanel {
                                     colors::ebsp_purple(),
                                 ))
                             })
-                            .child(
-                                ButtonGroup::new("inspector-data-mode")
-                                    .xsmall()
-                                    .outline()
-                                    .when(is_text, |grp| {
-                                        grp.child(
+                            .when(is_text, |el| {
+                                el.child(
+                                    ButtonGroup::new("inspector-data-mode")
+                                        .xsmall()
+                                        .outline()
+                                        .child(
                                             Button::new("mode-text-btn")
                                                 .label("Text")
                                                 .selected(show_text)
@@ -747,43 +679,22 @@ impl InspectorPanel {
                                                     );
                                                 }),
                                         )
-                                    })
-                                    .child(
-                                        Button::new("mode-hex-btn")
-                                            .label("Hex")
-                                            .selected(if is_text {
-                                                data_mode == InspectorDataMode::ForceHex
-                                            } else {
-                                                data_mode != InspectorDataMode::BitLens
-                                            })
-                                            .on_click(move |_ev, window, cx| {
-                                                let next = if is_text {
-                                                    InspectorDataMode::ForceHex
-                                                } else {
-                                                    InspectorDataMode::Auto
-                                                };
-                                                svc_hex.dispatch(
-                                                    AppCommand::SetInspectorDataMode(next),
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("mode-bit-btn")
-                                            .label("Bit Lens")
-                                            .selected(data_mode == InspectorDataMode::BitLens)
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_bit.dispatch(
-                                                    AppCommand::SetInspectorDataMode(
-                                                        InspectorDataMode::BitLens,
-                                                    ),
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    ),
-                            ),
+                                        .child(
+                                            Button::new("mode-hex-btn")
+                                                .label("Hex")
+                                                .selected(data_mode == InspectorDataMode::ForceHex)
+                                                .on_click(move |_ev, window, cx| {
+                                                    svc_hex.dispatch(
+                                                        AppCommand::SetInspectorDataMode(
+                                                            InspectorDataMode::ForceHex,
+                                                        ),
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }),
+                                        ),
+                                )
+                            }),
                     ),
             )
             .child(body)
@@ -963,10 +874,14 @@ impl Render for InspectorPanel {
 }
 
 fn compute_visible_nodes<'a>(tab: &SessionState, view: &'a InspectView) -> Vec<&'a SyntaxNode> {
-    let mut visible = Vec::with_capacity(view.tree.nodes.len());
+    let preorder = view.tree.preorder_ids();
+    let mut visible = Vec::with_capacity(preorder.len());
     let mut hidden_depth: Option<u16> = None;
 
-    for node in &view.tree.nodes {
+    for nid in preorder {
+        let Some(node) = view.tree.get(nid) else {
+            continue;
+        };
         if let Some(hd) = hidden_depth {
             if node.depth > hd {
                 continue;

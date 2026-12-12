@@ -138,7 +138,6 @@ pub enum InspectorDataMode {
     #[default]
     Auto,
     ForceHex,
-    BitLens,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

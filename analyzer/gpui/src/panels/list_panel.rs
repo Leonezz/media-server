@@ -1,5 +1,5 @@
-use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, WorkspaceMode};
-use analyzer_core::{EntityAnchor, FrameKind};
+use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, SessionState, WorkspaceMode};
+use analyzer_core::{EntityAnchor, FrameId, FrameKind, PacketId, SignalingId, SubUnitId};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription,
@@ -62,6 +62,88 @@ impl DockPanel for ListPanel {
     }
 }
 
+#[derive(Clone)]
+enum ListDisplayRow {
+    ContainerHeader,
+    Frame {
+        frame_id: FrameId,
+        matched: bool,
+    },
+    SubUnitChild {
+        sub_unit_id: SubUnitId,
+        label: String,
+        byte_len: usize,
+        accent: gpui::Hsla,
+        is_last: bool,
+    },
+    PacketChild {
+        packet_id: PacketId,
+        label: String,
+        byte_len: usize,
+        is_last: bool,
+    },
+    Packet {
+        packet_id: PacketId,
+    },
+    Signaling {
+        signaling_id: SignalingId,
+    },
+}
+
+fn build_display_rows(
+    tab: &SessionState,
+    style: &crate::presenters::style::VisualStyleResolver,
+) -> Vec<ListDisplayRow> {
+    let mut rows = Vec::new();
+    match tab.list_tab {
+        ListViewTab::MediaFrames => {
+            for &(frame_id, matched) in &tab.visible_frame_ids {
+                rows.push(ListDisplayRow::Frame { frame_id, matched });
+                if tab.expanded_frame == Some(frame_id) {
+                    let sub_units = tab.session.sub_units_of(frame_id);
+                    let packets = tab.session.packets_of(frame_id);
+                    let su_len = sub_units.len();
+                    let pkt_len = packets.len();
+                    for (idx, su) in sub_units.into_iter().enumerate() {
+                        let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
+                        rows.push(ListDisplayRow::SubUnitChild {
+                            sub_unit_id: su.id,
+                            label: su.label.clone(),
+                            byte_len: su.byte_range.len(),
+                            accent: tok.accent,
+                            is_last: pkt_len == 0 && idx + 1 == su_len,
+                        });
+                    }
+                    for (idx, pkt) in packets.into_iter().enumerate() {
+                        rows.push(ListDisplayRow::PacketChild {
+                            packet_id: pkt.id,
+                            label: format!("{} #{}", pkt.protocol, pkt.index),
+                            byte_len: pkt.byte_range.len(),
+                            is_last: idx + 1 == pkt_len,
+                        });
+                    }
+                }
+            }
+        }
+        ListViewTab::Packets => {
+            if tab.session.container_header_range.is_some() {
+                rows.push(ListDisplayRow::ContainerHeader);
+            }
+            for pkt in &tab.session.packets {
+                rows.push(ListDisplayRow::Packet { packet_id: pkt.id });
+            }
+        }
+        ListViewTab::Signaling => {
+            for sig in &tab.session.signaling {
+                rows.push(ListDisplayRow::Signaling {
+                    signaling_id: sig.id,
+                });
+            }
+        }
+    }
+    rows
+}
+
 impl ListPanel {
     pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
@@ -73,25 +155,115 @@ impl ListPanel {
         }
     }
 
-    fn render_frame_row(&self, row_idx: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_display_row(
+        &self,
+        row_idx: usize,
+        item: &ListDisplayRow,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        match item {
+            ListDisplayRow::ContainerHeader => self.render_container_header_row(row_idx, cx),
+            ListDisplayRow::Frame { frame_id, matched } => {
+                self.render_frame_row(row_idx, *frame_id, *matched, cx)
+            }
+            ListDisplayRow::SubUnitChild {
+                sub_unit_id,
+                label,
+                byte_len,
+                accent,
+                is_last,
+            } => self.render_sub_unit_child_row(
+                row_idx,
+                *sub_unit_id,
+                label,
+                *byte_len,
+                *accent,
+                *is_last,
+                cx,
+            ),
+            ListDisplayRow::PacketChild {
+                packet_id,
+                label,
+                byte_len,
+                is_last,
+            } => self.render_packet_child_row(row_idx, *packet_id, label, *byte_len, *is_last, cx),
+            ListDisplayRow::Packet { packet_id } => self.render_packet_row(row_idx, *packet_id, cx),
+            ListDisplayRow::Signaling { signaling_id } => {
+                self.render_signaling_row(row_idx, *signaling_id, cx)
+            }
+        }
+    }
+
+    fn render_container_header_row(
+        &self,
+        row_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let Some(&(frame_id, matched)) = tab.visible_frame_ids.get(row_idx) else {
+        let Some(range) = tab.session.container_header_range.clone() else {
             return div().into_any_element();
         };
+        let is_selected = tab.anchor == EntityAnchor::ContainerHeader;
+        let fmt_label = tab.session.format.short_label();
+        let svc = self.services.clone();
+
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().text_color(colors::text_muted()).child("HDR"))
+            .child(StatusBadge::new("HDR").config())
+            .child(
+                div()
+                    .text_color(colors::text_primary())
+                    .child(format!("{fmt_label} Container Header")),
+            );
+        let right = div()
+            .text_color(colors::text_secondary())
+            .child(format!("{} B", range.len()));
+
+        RowSlot::new(("hdr-row", row_idx), left, right)
+            .bg(if is_selected {
+                colors::accent_blue_dim()
+            } else {
+                colors::bg_surface()
+            })
+            .border_color(if is_selected {
+                colors::accent_blue()
+            } else {
+                colors::border()
+            })
+            .on_click(move |_ev, window, cx| {
+                svc.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::ContainerHeader),
+                    Some(window),
+                    cx,
+                );
+            })
+            .into_any_element()
+    }
+
+    fn render_frame_row(
+        &self,
+        row_idx: usize,
+        frame_id: FrameId,
+        matched: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
         let Some(frame) = tab.session.frame(frame_id) else {
             return div().into_any_element();
         };
 
         let is_selected = tab.selected_frame == Some(frame_id);
         let is_expanded = tab.expanded_frame == Some(frame_id);
-        let selected_sub = tab.selected_sub_unit;
-        let selected_pkt = tab.selected_packet;
 
         let issues = tab.session.issues_for_frame(frame_id);
         let has_issue = frame.is_corrupted || !issues.is_empty();
-        let sub_units = tab.session.sub_units_of(frame_id);
-        let packets = tab.session.packets_of(frame_id);
+        let total_drill =
+            tab.session.sub_units_of(frame_id).len() + tab.session.packets_of(frame_id).len();
 
         let frame_tok = cx
             .global::<PresenterRegistry>()
@@ -123,28 +295,6 @@ impl ListPanel {
         let pts_ms = frame.pts_ms;
         let byte_len = frame.byte_range.len();
 
-        let su_items: Vec<_> = {
-            let style = &cx.global::<PresenterRegistry>().style;
-            sub_units
-                .into_iter()
-                .map(|su| {
-                    let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
-                    (su.id, su.label.clone(), su.byte_range.len(), tok.accent)
-                })
-                .collect()
-        };
-        let pkt_items: Vec<_> = packets
-            .into_iter()
-            .map(|p| {
-                (
-                    p.id,
-                    format!("{}#{}", p.protocol, p.index),
-                    p.byte_range.len(),
-                )
-            })
-            .collect();
-        let total_drill = su_items.len() + pkt_items.len();
-
         let svc_sel = self.services.clone();
         let svc_exp = self.services.clone();
 
@@ -167,6 +317,7 @@ impl ListPanel {
                         .rounded_sm()
                         .bg(colors::bg_elevated())
                         .text_color(colors::text_secondary())
+                        .cursor_pointer()
                         .on_click(move |_ev, window, cx| {
                             cx.stop_propagation();
                             svc_exp.dispatch(
@@ -192,7 +343,7 @@ impl ListPanel {
             .child(format!("P:{pts_ms}ms"))
             .child(format!("{byte_len}B"));
 
-        let mut row = RowSlot::new(("frame-row", row_idx), left, right)
+        RowSlot::new(("frame-row", row_idx), left, right)
             .bg(row_bg)
             .border_color(if is_selected {
                 colors::accent_blue()
@@ -206,125 +357,135 @@ impl ListPanel {
                     Some(window),
                     cx,
                 );
-            });
-
-        if is_expanded && !su_items.is_empty() {
-            row = row.extra_row(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1()
-                    .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors::text_muted())
-                            .child("Units:"),
-                    )
-                    .children(su_items.into_iter().enumerate().map(
-                        |(su_i, (su_id, label, len, accent))| {
-                            let active = selected_sub == Some(su_id);
-                            let svc_su = self.services.clone();
-                            div()
-                                .id(("su-pill", su_i))
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_sm()
-                                .bg(if active {
-                                    colors::accent_blue_dim()
-                                } else {
-                                    colors::bg_elevated()
-                                })
-                                .border_1()
-                                .border_color(if active {
-                                    colors::accent_blue()
-                                } else {
-                                    colors::border_bright()
-                                })
-                                .text_xs()
-                                .text_color(if active {
-                                    colors::text_primary()
-                                } else {
-                                    accent
-                                })
-                                .cursor_pointer()
-                                .on_click(move |_ev, window, cx| {
-                                    cx.stop_propagation();
-                                    svc_su.dispatch(
-                                        AppCommand::SelectAnchor(EntityAnchor::SubUnit(su_id)),
-                                        Some(window),
-                                        cx,
-                                    );
-                                })
-                                .child(format!("{label} ({len}B)"))
-                        },
-                    )),
-            );
-        }
-
-        if is_expanded && !pkt_items.is_empty() {
-            row = row.extra_row(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors::text_muted())
-                            .child("Pkts:"),
-                    )
-                    .children(pkt_items.into_iter().enumerate().map(
-                        |(p_i, (pkt_id, label, len))| {
-                            let active = selected_pkt == Some(pkt_id);
-                            let svc_p = self.services.clone();
-                            div()
-                                .id(("pkt-pill", p_i))
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_sm()
-                                .bg(if active {
-                                    colors::accent_blue_dim()
-                                } else {
-                                    colors::bg_surface()
-                                })
-                                .border_1()
-                                .border_color(if active {
-                                    colors::accent_blue()
-                                } else {
-                                    colors::border()
-                                })
-                                .text_xs()
-                                .text_color(colors::config_cyan())
-                                .cursor_pointer()
-                                .on_click(move |_ev, window, cx| {
-                                    cx.stop_propagation();
-                                    svc_p.dispatch(
-                                        AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
-                                        Some(window),
-                                        cx,
-                                    );
-                                })
-                                .child(format!("{label} {len}B"))
-                        },
-                    )),
-            );
-        }
-
-        row.into_any_element()
+            })
+            .into_any_element()
     }
 
-    fn render_packet_row(&self, row_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(clippy::too_many_arguments)]
+    fn render_sub_unit_child_row(
+        &self,
+        row_idx: usize,
+        sub_unit_id: SubUnitId,
+        label: &str,
+        byte_len: usize,
+        accent: gpui::Hsla,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let active =
+            self.services.engine.read(cx).active_tab().selected_sub_unit == Some(sub_unit_id);
+        let branch = if is_last { "└─" } else { "├─" };
+        let svc = self.services.clone();
+
+        let left = div()
+            .pl_3()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_color(colors::text_muted()).child(branch))
+            .child(StatusBadge::custom("UNIT", colors::bg_elevated(), accent))
+            .child(
+                div()
+                    .text_color(if active {
+                        colors::text_primary()
+                    } else {
+                        accent
+                    })
+                    .child(label.to_owned()),
+            );
+        let right = div()
+            .text_color(colors::text_muted())
+            .child(format!("{byte_len}B"));
+
+        RowSlot::new(("su-child-row", row_idx), left, right)
+            .bg(if active {
+                colors::accent_blue_dim()
+            } else {
+                colors::bg_canvas()
+            })
+            .border_color(if active {
+                colors::accent_blue()
+            } else {
+                colors::border()
+            })
+            .on_click(move |_ev, window, cx| {
+                svc.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::SubUnit(sub_unit_id)),
+                    Some(window),
+                    cx,
+                );
+            })
+            .into_any_element()
+    }
+
+    fn render_packet_child_row(
+        &self,
+        row_idx: usize,
+        packet_id: PacketId,
+        label: &str,
+        byte_len: usize,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let active = self.services.engine.read(cx).active_tab().selected_packet == Some(packet_id);
+        let branch = if is_last { "└─" } else { "├─" };
+        let svc = self.services.clone();
+
+        let left = div()
+            .pl_3()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_color(colors::text_muted()).child(branch))
+            .child(StatusBadge::new("PKT").config())
+            .child(
+                div()
+                    .text_color(if active {
+                        colors::text_primary()
+                    } else {
+                        colors::config_cyan()
+                    })
+                    .child(label.to_owned()),
+            );
+        let right = div()
+            .text_color(colors::text_muted())
+            .child(format!("{byte_len}B"));
+
+        RowSlot::new(("pkt-child-row", row_idx), left, right)
+            .bg(if active {
+                colors::accent_blue_dim()
+            } else {
+                colors::bg_canvas()
+            })
+            .border_color(if active {
+                colors::accent_blue()
+            } else {
+                colors::border()
+            })
+            .on_click(move |_ev, window, cx| {
+                svc.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::Packet(packet_id)),
+                    Some(window),
+                    cx,
+                );
+            })
+            .into_any_element()
+    }
+
+    fn render_packet_row(
+        &self,
+        row_idx: usize,
+        pkt_id: PacketId,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let Some(pkt) = tab.session.packets.get(row_idx) else {
+        let Some(pkt) = tab.session.packet(pkt_id) else {
             return div().into_any_element();
         };
-        let pkt_id = pkt.id;
         let is_selected = tab.selected_packet == Some(pkt_id)
             || (tab.selected_packet.is_none()
+                && tab.anchor != EntityAnchor::ContainerHeader
                 && pkt
                     .all_frame_ids()
                     .any(|fid| Some(fid) == tab.selected_frame));
@@ -348,7 +509,6 @@ impl ListPanel {
             .child(format!("{pkt_len} B"));
 
         RowSlot::new(("pkt-row", row_idx), left, right)
-            .pad_y(px(4.))
             .bg(if is_selected {
                 colors::accent_blue_dim()
             } else {
@@ -369,13 +529,17 @@ impl ListPanel {
             .into_any_element()
     }
 
-    fn render_signaling_row(&self, row_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_signaling_row(
+        &self,
+        row_idx: usize,
+        sig_id: SignalingId,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let Some(sig) = tab.session.signaling.get(row_idx) else {
+        let Some(sig) = tab.session.signaling_event(sig_id) else {
             return div().into_any_element();
         };
-        let sig_id = sig.id;
         let is_selected = tab.selected_signaling == Some(sig_id);
         let protocol = sig.protocol.clone();
         let direction = sig.direction.clone();
@@ -418,15 +582,44 @@ impl ListPanel {
 
 impl Render for ListPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let display_rows = {
+            let store = self.services.engine.read(cx);
+            let style = &cx.global::<PresenterRegistry>().style;
+            build_display_rows(store.active_tab(), style)
+        };
+
         if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
             let consumed = self.services.viewport.read(cx).last_consumed_scroll_seq >= req.seq;
             if !consumed {
                 self.services.viewport.update(cx, |vp, _| {
                     vp.last_consumed_scroll_seq = req.seq;
                 });
-                if let ScrollTarget::ListRow(row) = req.target {
+                if let ScrollTarget::ListRow(raw_row) = req.target {
+                    let target_row = {
+                        let tab = self.services.engine.read(cx).active_tab();
+                        match tab.list_tab {
+                            ListViewTab::MediaFrames => tab
+                                .selected_frame
+                                .and_then(|sel_fid| {
+                                    display_rows.iter().position(|r| {
+                                        matches!(
+                                            r,
+                                            ListDisplayRow::Frame { frame_id, .. }
+                                                if *frame_id == sel_fid
+                                        )
+                                    })
+                                })
+                                .unwrap_or(raw_row),
+                            ListViewTab::Packets => {
+                                let hdr_shift =
+                                    usize::from(tab.session.container_header_range.is_some());
+                                raw_row + hdr_shift
+                            }
+                            ListViewTab::Signaling => raw_row,
+                        }
+                    };
                     self.scroll_handle
-                        .scroll_to_item(row, ScrollStrategy::Center);
+                        .scroll_to_item(target_row, ScrollStrategy::Center);
                 }
             }
         }
@@ -440,13 +633,10 @@ impl Render for ListPanel {
             ListViewTab::Signaling => 2,
         };
         let frames_cnt = tab.session.frames.len();
-        let packets_cnt = tab.session.packets.len();
+        let packets_cnt =
+            tab.session.packets.len() + usize::from(tab.session.container_header_range.is_some());
         let signaling_cnt = tab.session.signaling.len();
-        let visible_len = match active_tab {
-            ListViewTab::MediaFrames => tab.visible_frame_ids.len(),
-            ListViewTab::Packets => packets_cnt,
-            ListViewTab::Signaling => signaling_cnt,
-        };
+        let visible_len = display_rows.len();
 
         let svc_tab = self.services.clone();
 
@@ -481,24 +671,14 @@ impl Render for ListPanel {
                         "zone2-list",
                         visible_len,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let mode = this.services.engine.read(cx).active_tab().list_tab;
-                            match mode {
-                                ListViewTab::MediaFrames => range
-                                    .map(|row_idx| {
-                                        this.render_frame_row(row_idx, cx).into_any_element()
+                            range
+                                .filter_map(|row_idx| {
+                                    display_rows.get(row_idx).map(|item| {
+                                        this.render_display_row(row_idx, item, cx)
+                                            .into_any_element()
                                     })
-                                    .collect(),
-                                ListViewTab::Packets => range
-                                    .map(|row_idx| {
-                                        this.render_packet_row(row_idx, cx).into_any_element()
-                                    })
-                                    .collect(),
-                                ListViewTab::Signaling => range
-                                    .map(|row_idx| {
-                                        this.render_signaling_row(row_idx, cx).into_any_element()
-                                    })
-                                    .collect(),
-                            }
+                                })
+                                .collect()
                         }),
                     )
                     .track_scroll(&self.scroll_handle)

@@ -371,14 +371,65 @@ impl SessionState {
 
     pub fn refresh_inspect_view(&mut self) {
         self.selected_node_id = None;
-        let Some(node) = self.lineage_stack.active_node() else {
+        let Some(active_node) = self.lineage_stack.active_node().cloned() else {
             self.inspect_view = None;
             self.inspect_error = None;
             return;
         };
-        match inspect_lineage_node(&self.session, node) {
+
+        let root_node = self
+            .lineage_stack
+            .slots
+            .first()
+            .and_then(|s| s.active_node())
+            .filter(|outer| {
+                matches!(
+                    outer.target,
+                    InspectTarget::FlvTag | InspectTarget::H264AvccConfig | InspectTarget::H264Nalu
+                ) && outer.byte_range.start <= active_node.byte_range.start
+                    && active_node.byte_range.end <= outer.byte_range.end
+            })
+            .cloned()
+            .unwrap_or_else(|| active_node.clone());
+
+        match inspect_lineage_node(&self.session, &root_node) {
             Ok(view) => {
-                self.selected_node_id = view.tree.nodes.first().map(|n| n.id);
+                let mut picked = view.tree.nodes.first().map(|n| n.id);
+                if active_node.byte_range != root_node.byte_range
+                    && active_node.byte_range.start >= root_node.byte_range.start
+                    && active_node.byte_range.end <= root_node.byte_range.end
+                {
+                    let rel_start = active_node.byte_range.start - root_node.byte_range.start;
+                    let rel_end = active_node.byte_range.end - root_node.byte_range.start;
+                    let target_range = rel_start..rel_end;
+                    if let Some(exact) = view
+                        .tree
+                        .nodes
+                        .iter()
+                        .filter(|n| n.span.byte_range() == target_range)
+                        .max_by_key(|n| (n.depth, n.id.0))
+                    {
+                        picked = Some(exact.id);
+                    } else if let Some(hit_id) = match view
+                        .tree
+                        .node_at_bit(wire_codec::BitPos::from_byte(rel_start))
+                    {
+                        wire_codec::BitHit::Node(id) => Some(id),
+                        wire_codec::BitHit::EmulationPreventionByte { enclosing_node, .. } => {
+                            enclosing_node
+                        }
+                        wire_codec::BitHit::None => None,
+                    } {
+                        picked = Some(hit_id);
+                    }
+                }
+                if let Some(id) = picked {
+                    for anc_id in view.tree.ancestors_and_self(id) {
+                        let path = view.tree.node_path(anc_id);
+                        self.collapsed_paths.remove(&(view.target, path));
+                    }
+                }
+                self.selected_node_id = picked;
                 self.inspect_error = view.error_message.clone();
                 self.inspect_view = Some(view);
             }
@@ -436,6 +487,10 @@ impl SessionState {
             wire_codec::BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
             wire_codec::BitHit::None => None,
         } {
+            for anc_id in view.tree.ancestors_and_self(hit_id) {
+                let path = view.tree.node_path(anc_id);
+                self.collapsed_paths.remove(&(view.target, path));
+            }
             self.selected_node_id = Some(hit_id);
         }
     }

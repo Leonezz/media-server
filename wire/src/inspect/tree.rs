@@ -584,7 +584,8 @@ impl SyntaxTree {
         segments.join(".")
     }
 
-    /// Look up a node by canonical dot-separated path (accepts paths with or without the root node name).
+    /// Look up a node by canonical dot-separated path (accepts paths with or without the root node name,
+    /// and falls back to unique suffix match when subtrees are mounted inside a container).
     pub fn find_by_path(&self, query: &str) -> Option<&SyntaxNode> {
         let trimmed = query.trim();
         let stripped = self
@@ -599,10 +600,67 @@ impl SyntaxTree {
         if stripped.is_empty() {
             return self.root();
         }
-        self.nodes
+        if let Some(exact) = self
+            .nodes
             .iter()
             .skip(1)
             .find(|n| self.node_path(n.id) == stripped)
+        {
+            return Some(exact);
+        }
+        let suffix = format!(".{stripped}");
+        self.nodes
+            .iter()
+            .skip(1)
+            .find(|n| self.node_path(n.id).ends_with(&suffix))
+    }
+
+    /// Return all node IDs in visual pre-order DFS order (correctly nesting subtrees added via
+    /// [`Self::mount_subtree`]).
+    pub fn preorder_ids(&self) -> Vec<NodeId> {
+        if self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut children: Vec<Vec<NodeId>> = vec![Vec::new(); self.nodes.len()];
+        let mut roots = Vec::new();
+        for node in &self.nodes {
+            match node.parent {
+                Some(pid) if pid.index() < children.len() => {
+                    children[pid.index()].push(node.id);
+                }
+                _ => roots.push(node.id),
+            }
+        }
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<NodeId> = roots.into_iter().rev().collect();
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            if let Some(ch) = children.get(id.index()) {
+                for &cid in ch.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Return ancestor chain from root down to `id` inclusive (`[root, ..., id]`).
+    pub fn ancestors_and_self(&self, id: NodeId) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        let mut cur = Some(id);
+        let limit = self.nodes.len();
+        while let Some(nid) = cur {
+            if chain.len() >= limit {
+                break;
+            }
+            let Some(node) = self.get(nid) else {
+                break;
+            };
+            chain.push(nid);
+            cur = node.parent;
+        }
+        chain.reverse();
+        chain
     }
 
     /// Mount an independently inspected child [`SyntaxTree`] under `parent`, shifting all spans and `0x03` offsets by `base_byte_offset`.
@@ -1039,5 +1097,146 @@ impl SyntaxTreeBuilder {
                 attachments: self.attachments,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT_DESC: FieldDescriptor = FieldDescriptor {
+        name: "outer",
+        rust_name: "outer",
+        role: FieldRole::Scope,
+        display: DisplayHint::Default,
+        unit: None,
+        doc: None,
+    };
+    const PAYLOAD_DESC: FieldDescriptor = FieldDescriptor {
+        name: "payload",
+        rust_name: "payload",
+        role: FieldRole::Transient,
+        display: DisplayHint::Default,
+        unit: Some("bytes"),
+        doc: None,
+    };
+    const TAIL_DESC: FieldDescriptor = FieldDescriptor {
+        name: "tail",
+        rust_name: "tail",
+        role: FieldRole::Stored,
+        display: DisplayHint::Default,
+        unit: None,
+        doc: None,
+    };
+    const CHILD_ROOT_DESC: FieldDescriptor = FieldDescriptor {
+        name: "inner",
+        rust_name: "inner",
+        role: FieldRole::Scope,
+        display: DisplayHint::Default,
+        unit: None,
+        doc: None,
+    };
+    const CHILD_FIELD_DESC: FieldDescriptor = FieldDescriptor {
+        name: "profile",
+        rust_name: "profile",
+        role: FieldRole::Stored,
+        display: DisplayHint::Default,
+        unit: None,
+        doc: None,
+    };
+
+    #[test]
+    fn mount_subtree_preserves_preorder_ancestors_and_shifted_offsets() {
+        let mut parent = SyntaxTree {
+            nodes: vec![
+                SyntaxNode {
+                    id: NodeId(0),
+                    parent: None,
+                    depth: 0,
+                    desc: &ROOT_DESC,
+                    index: None,
+                    span: BitSpan::from_byte_range(0, 10),
+                    coding: BitCoding::Group,
+                    value: SyntaxValue::Group,
+                    meaning: None,
+                    status: NodeStatus::Ok,
+                },
+                SyntaxNode {
+                    id: NodeId(1),
+                    parent: Some(NodeId(0)),
+                    depth: 1,
+                    desc: &PAYLOAD_DESC,
+                    index: None,
+                    span: BitSpan::from_byte_range(2, 8),
+                    coding: BitCoding::Blob,
+                    value: SyntaxValue::BytesRange { start: 2, len: 6 },
+                    meaning: None,
+                    status: NodeStatus::Ok,
+                },
+                SyntaxNode {
+                    id: NodeId(2),
+                    parent: Some(NodeId(0)),
+                    depth: 1,
+                    desc: &TAIL_DESC,
+                    index: None,
+                    span: BitSpan::from_byte_range(8, 10),
+                    coding: BitCoding::Bits(16),
+                    value: SyntaxValue::UInt(42),
+                    meaning: None,
+                    status: NodeStatus::Ok,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let child = SyntaxTree {
+            nodes: vec![
+                SyntaxNode {
+                    id: NodeId(0),
+                    parent: None,
+                    depth: 0,
+                    desc: &CHILD_ROOT_DESC,
+                    index: None,
+                    span: BitSpan::from_byte_range(0, 6),
+                    coding: BitCoding::Group,
+                    value: SyntaxValue::Group,
+                    meaning: None,
+                    status: NodeStatus::Ok,
+                },
+                SyntaxNode {
+                    id: NodeId(1),
+                    parent: Some(NodeId(0)),
+                    depth: 1,
+                    desc: &CHILD_FIELD_DESC,
+                    index: None,
+                    span: BitSpan::from_byte_range(1, 2),
+                    coding: BitCoding::Bits(8),
+                    value: SyntaxValue::UInt(100),
+                    meaning: None,
+                    status: NodeStatus::Ok,
+                },
+            ],
+            ebsp_escapes: vec![4],
+            ..Default::default()
+        };
+
+        let child_root = parent.mount_subtree(NodeId(1), 2, child).unwrap();
+        assert_eq!(child_root, NodeId(3));
+
+        // Pre-order places mounted child (3, 4) right after payload (1) and before tail (2).
+        assert_eq!(
+            parent.preorder_ids(),
+            vec![NodeId(0), NodeId(1), NodeId(3), NodeId(4), NodeId(2)]
+        );
+        assert_eq!(
+            parent.ancestors_and_self(NodeId(4)),
+            vec![NodeId(0), NodeId(1), NodeId(3), NodeId(4)]
+        );
+        assert_eq!(parent.ebsp_escapes, vec![6]);
+        assert!(matches!(
+            parent.node_at_bit(BitPos::from_byte(3)),
+            BitHit::Node(NodeId(4))
+        ));
+        assert_eq!(parent.find_by_path("profile").unwrap().id, NodeId(4));
     }
 }

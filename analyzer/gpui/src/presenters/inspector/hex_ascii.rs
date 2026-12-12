@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use analyzer_app::AppCommand;
-use analyzer_core::InspectView;
+use analyzer_core::{ByteSource, InspectView};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
@@ -28,10 +28,10 @@ impl InspectorPresenter for HexAsciiPresenter {
         _cx: &mut App,
     ) -> AnyElement {
         let view = ctx.view;
-        let display_bytes = ctx.display_bytes.clone();
+        let display_source = ctx.display_source.clone();
         let display_base = ctx.display_base;
         let layer_range = ctx.layer_local_range.clone();
-        let total_bytes = display_bytes.len();
+        let total_bytes = display_source.len();
         let row_count = total_bytes.div_ceil(16);
         let highlight_bytes = ctx.highlight_span.map(|s| s.byte_range());
         let ebsp_set = Arc::new(ctx.ebsp_set.clone());
@@ -49,9 +49,8 @@ impl InspectorPresenter for HexAsciiPresenter {
             .justify_between()
             .text_xs()
             .child(div().text_color(colors::text_muted()).child(format!(
-                "{total_bytes} B visible · Active layer {} B ({} rows)",
+                "{total_bytes} B stream · Selected {} B ({row_count} rows)",
                 layer_range.len(),
-                row_count
             )))
             .child(
                 div()
@@ -59,12 +58,12 @@ impl InspectorPresenter for HexAsciiPresenter {
                     .items_center()
                     .gap_2()
                     .child(legend_chip(
-                        "Outer",
+                        "Stream",
                         colors::bg_canvas(),
                         colors::text_muted(),
                     ))
                     .child(legend_chip(
-                        "Layer",
+                        "Selected",
                         colors::bg_surface(),
                         colors::text_secondary(),
                     ))
@@ -95,7 +94,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                     .p_2()
                     .child(
                         uniform_list("hex-ascii-virtual", row_count, {
-                            let display_bytes = display_bytes.clone();
+                            let display_source = display_source.clone();
                             let ebsp_set = ebsp_set.clone();
                             let services = services.clone();
                             move |range, _window, _cx| {
@@ -103,7 +102,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                                     .map(|row_idx| {
                                         render_hex_row(
                                             row_idx,
-                                            &display_bytes,
+                                            &display_source,
                                             display_base,
                                             &layer_range,
                                             highlight_bytes.as_ref(),
@@ -145,13 +144,14 @@ fn layer_local_offset(b_idx: usize, layer_range: &std::ops::Range<usize>) -> Opt
 #[allow(clippy::too_many_arguments)]
 fn render_hex_row(
     row_idx: usize,
-    display_bytes: &[u8],
+    display_source: &ByteSource,
     display_base: usize,
     layer_range: &std::ops::Range<usize>,
     highlight_bytes: Option<&std::ops::Range<usize>>,
     ebsp_set: &HashSet<u32>,
     services: &crate::stores::AppServices,
 ) -> impl IntoElement {
+    let display_bytes = display_source.as_slice();
     let row_start = row_idx * 16;
     let row_end = (row_start + 16).min(display_bytes.len());
     let abs_row = display_base + row_start;
