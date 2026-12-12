@@ -118,8 +118,7 @@ impl WireInspect for AvcDecoderConfigurationRecord {
         for idx in 0..num_of_sequence_parameter_sets {
             let entry = c.scope_indexed(f.sequence_parameter_sets, u32::from(idx), |ec| {
                 let len = ec.u16_be(f.nalu_length)?;
-                let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
-                let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
+                let nalu = ec.sub_bytes(f.nalu_bytes, len as usize, NalUnit::decode_wire)?;
                 let sps = Sps::try_from(&nalu)?;
                 Ok::<_, H264CodecError>(ParameterSetInAvcDecoderConfigurationRecord {
                     sequence_parameter_set_length: len,
@@ -139,8 +138,7 @@ impl WireInspect for AvcDecoderConfigurationRecord {
         for idx in 0..num_of_picture_parameter_sets {
             let entry = c.scope_indexed(f.picture_parameter_sets, u32::from(idx), |ec| {
                 let len = ec.u16_be(f.nalu_length)?;
-                let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
-                let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
+                let nalu = ec.sub_bytes(f.nalu_bytes, len as usize, NalUnit::decode_wire)?;
                 let pps = Pps::try_from((chroma, &nalu))?;
                 Ok::<_, H264CodecError>(ParameterSetInAvcDecoderConfigurationRecord {
                     sequence_parameter_set_length: len,

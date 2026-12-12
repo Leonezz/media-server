@@ -1,14 +1,11 @@
 use std::fmt::Write;
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_av1::{
-    obu::{Av1Obu, Av1ObuType},
-    seq::Av1SequenceHeader,
-};
+use codec_av1::{obu::Av1Obu, seq::Av1SequenceHeader};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    avcc::AvccNaluStream,
     nalu::NalUnit,
-    nalu_type::NALUType,
     pps::Pps,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
@@ -99,7 +96,7 @@ fn inspect_target_bytes(
     let (raw_bytes, tree, error_message) = match target {
         InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
         InspectTarget::FlvTag => inspect_flv_tag_tree(&slice),
-        InspectTarget::H264Nalu => inspect_h264_nalu_tree(&slice),
+        InspectTarget::H264Nalu => from_report(&slice, NalUnit::inspect_bytes(slice.clone())),
         InspectTarget::H264Sps => {
             let body = if slice.len() > 1 {
                 if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
@@ -125,13 +122,16 @@ fn inspect_target_bytes(
                 Pps::inspect_bytes_with(body.clone(), ChromaFormatIdc::Chroma420),
             )
         }
-        InspectTarget::H264AvccConfig => inspect_h264_avcc_tree(&slice),
+        InspectTarget::H264AvccConfig => from_report(
+            &slice,
+            AvcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
+        ),
         InspectTarget::HevcNalu => from_report(&slice, HevcNalUnit::inspect_bytes(slice.clone())),
         InspectTarget::HevcHvccConfig => from_report(
             &slice,
             HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
         ),
-        InspectTarget::Av1Obu => inspect_av1_obu_tree(&slice),
+        InspectTarget::Av1Obu => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
         InspectTarget::Av1SequenceHeader => {
             from_report(&slice, Av1SequenceHeader::inspect_bytes(slice.clone()))
         }
@@ -198,62 +198,6 @@ fn find_child_span_by_name(
     })
 }
 
-fn inspect_h264_nalu_tree(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
-    let report = NalUnit::inspect_bytes(slice.clone());
-    let err = report.parsed.as_ref().err().map(|e| e.to_string());
-    let mut tree = report.tree;
-
-    if let Ok(ref nalu) = report.parsed
-        && !nalu.body.is_empty()
-    {
-        let (body_id, body_start) = find_child_span_by_name(&tree, "body", slice.len())
-            .or_else(|| tree.root().map(|r| (r.id, 1usize.min(slice.len()))))
-            .unwrap_or((wire_codec::NodeId(0), 0));
-        match nalu.header.nal_unit_type {
-            NALUType::SPS => {
-                let sps_rep = Sps::inspect_bytes(nalu.body.clone());
-                tree.mount_subtree(body_id, body_start as u32, sps_rep.tree);
-            }
-            NALUType::PPS => {
-                let pps_rep =
-                    Pps::inspect_bytes_with(nalu.body.clone(), ChromaFormatIdc::Chroma420);
-                tree.mount_subtree(body_id, body_start as u32, pps_rep.tree);
-            }
-            _ => {}
-        }
-    }
-
-    (slice.clone(), tree, err)
-}
-
-fn inspect_h264_avcc_tree(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
-    let report = AvcDecoderConfigurationRecord::inspect_bytes(slice.clone());
-    let err = report.parsed.as_ref().err().map(|e| e.to_string());
-    let mut tree = report.tree;
-
-    let slots: Vec<(wire_codec::NodeId, std::ops::Range<usize>)> = tree
-        .nodes
-        .iter()
-        .filter_map(|n| {
-            if n.name() == "nalu_bytes" {
-                let r = n.span.byte_range();
-                if !r.is_empty() && r.end <= slice.len() {
-                    return Some((n.id, r));
-                }
-            }
-            None
-        })
-        .collect();
-
-    for (node_id, range) in slots {
-        let sub = slice.slice(range.clone());
-        let (_, nalu_tree, _) = inspect_h264_nalu_tree(&sub);
-        tree.mount_subtree(node_id, range.start as u32, nalu_tree);
-    }
-
-    (slice.clone(), tree, err)
-}
-
 fn inspect_flv_tag_tree(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
     let report = FLVTag::inspect_bytes(slice.clone());
     let err = report.parsed.as_ref().err().map(|e| e.to_string());
@@ -270,26 +214,11 @@ fn inspect_flv_tag_tree(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
                 body,
             } if vh.get_codec_id() == CodecID::AVC && !body.is_empty() => {
                 if vh.is_sequence_header() {
-                    let (_, avcc_tree, _) = inspect_h264_avcc_tree(body);
-                    tree.mount_subtree(payload_id, p_start as u32, avcc_tree);
+                    let avcc_rep = AvcDecoderConfigurationRecord::inspect_bytes(body.clone());
+                    tree.mount_subtree(payload_id, p_start as u32, avcc_rep.tree);
                 } else if vh.is_avc_nalu() {
-                    // Mount 4-byte length-prefixed AVCC NALUs (fallback for standard FLV AVC payload).
-                    let mut off = 0usize;
-                    while off + 4 <= body.len() {
-                        let len = u32::from_be_bytes([
-                            body[off],
-                            body[off + 1],
-                            body[off + 2],
-                            body[off + 3],
-                        ]) as usize;
-                        if len == 0 || off + 4 + len > body.len() {
-                            break;
-                        }
-                        let nalu_slice = body.slice(off + 4..off + 4 + len);
-                        let (_, nalu_tree, _) = inspect_h264_nalu_tree(&nalu_slice);
-                        tree.mount_subtree(payload_id, (p_start + off + 4) as u32, nalu_tree);
-                        off += 4 + len;
-                    }
+                    let avcc_stream = AvccNaluStream::inspect_bytes_with(body.clone(), 4);
+                    tree.mount_subtree(payload_id, p_start as u32, avcc_stream.tree);
                 }
             }
             FLVTagBody::Audio {
@@ -301,23 +230,6 @@ fn inspect_flv_tag_tree(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
             }
             _ => {}
         }
-    }
-
-    (slice.clone(), tree, err)
-}
-
-fn inspect_av1_obu_tree(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
-    let report = Av1Obu::inspect_bytes(slice.clone());
-    let err = report.parsed.as_ref().err().map(|e| e.to_string());
-    let mut tree = report.tree;
-
-    if let Ok(ref obu) = report.parsed
-        && obu.header.obu_type == Av1ObuType::SequenceHeader
-        && !obu.payload.is_empty()
-        && let Some((payload_id, p_start)) = find_child_span_by_name(&tree, "payload", slice.len())
-    {
-        let seq_rep = Av1SequenceHeader::inspect_bytes(obu.payload.clone());
-        tree.mount_subtree(payload_id, p_start as u32, seq_rep.tree);
     }
 
     (slice.clone(), tree, err)
@@ -418,8 +330,28 @@ mod tests {
             .collect();
         assert!(names.contains(&"flv_tag"));
         assert!(names.contains(&"avc_decoder_configuration_record"));
-        assert!(names.contains(&"h264_nal_unit"));
+        assert!(names.contains(&"nalu_bytes"));
+        assert!(names.contains(&"header"));
+        assert!(names.contains(&"nal_unit_type"));
         assert!(names.contains(&"h264_sps"));
         assert!(names.contains(&"profile_idc"));
+
+        let idr_frame = session
+            .frames
+            .iter()
+            .find(|f| f.kind == crate::FrameKind::VideoKey)
+            .expect("demo.flv has H264 IDR frame");
+        let idr_lineage = session.resolve_lineage(EntityAnchor::Frame(idr_frame.id));
+        let idr_view = inspect_lineage_node(&session, &idr_lineage.slots[0].siblings[0])
+            .expect("unified FLVTag IDR inspect");
+        let idr_names: Vec<&str> = idr_view
+            .tree
+            .preorder_ids()
+            .into_iter()
+            .filter_map(|id| idr_view.tree.get(id).map(|n| n.name()))
+            .collect();
+        assert!(idr_names.contains(&"avcc_nalu_stream"));
+        assert!(idr_names.contains(&"nalu_length"));
+        assert!(idr_names.contains(&"nalu"));
     }
 }

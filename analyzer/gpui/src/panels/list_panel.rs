@@ -102,8 +102,9 @@ fn build_display_rows(
                 if tab.expanded_frame == Some(frame_id) {
                     let sub_units = tab.session.sub_units_of(frame_id);
                     let packets = tab.session.packets_of(frame_id);
+                    let show_pkts = packets.len() > 1;
                     let su_len = sub_units.len();
-                    let pkt_len = packets.len();
+                    let pkt_len = if show_pkts { packets.len() } else { 0 };
                     for (idx, su) in sub_units.into_iter().enumerate() {
                         let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
                         rows.push(ListDisplayRow::SubUnitChild {
@@ -114,13 +115,15 @@ fn build_display_rows(
                             is_last: pkt_len == 0 && idx + 1 == su_len,
                         });
                     }
-                    for (idx, pkt) in packets.into_iter().enumerate() {
-                        rows.push(ListDisplayRow::PacketChild {
-                            packet_id: pkt.id,
-                            label: format!("{} #{}", pkt.protocol, pkt.index),
-                            byte_len: pkt.byte_range.len(),
-                            is_last: idx + 1 == pkt_len,
-                        });
+                    if show_pkts {
+                        for (idx, pkt) in packets.into_iter().enumerate() {
+                            rows.push(ListDisplayRow::PacketChild {
+                                packet_id: pkt.id,
+                                label: format!("{} #{}", pkt.protocol, pkt.index),
+                                byte_len: pkt.byte_range.len(),
+                                is_last: idx + 1 == pkt_len,
+                            });
+                        }
                     }
                 }
             }
@@ -262,8 +265,9 @@ impl ListPanel {
 
         let issues = tab.session.issues_for_frame(frame_id);
         let has_issue = frame.is_corrupted || !issues.is_empty();
+        let pkts_len = tab.session.packets_of(frame_id).len();
         let total_drill =
-            tab.session.sub_units_of(frame_id).len() + tab.session.packets_of(frame_id).len();
+            tab.session.sub_units_of(frame_id).len() + if pkts_len > 1 { pkts_len } else { 0 };
 
         let frame_tok = cx
             .global::<PresenterRegistry>()

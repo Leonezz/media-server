@@ -3,18 +3,19 @@ use std::collections::{HashMap, HashSet};
 use analyzer_app::{AppCommand, InspectorDataMode, InspectorTab, SessionState};
 use analyzer_core::{
     ByteBacking, ByteSource, DiagnosticSeverity, EntityAnchor, InspectTarget, InspectView,
-    PayloadKind, actions_for_syntax_node,
+    PayloadKind, SemanticAction, actions_for_syntax_node,
 };
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
+    App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
     breadcrumb::{Breadcrumb, BreadcrumbItem},
     button::{Button, ButtonGroup},
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
+    menu::{ContextMenuExt as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     tab::{Tab, TabBar},
 };
@@ -277,11 +278,13 @@ impl InspectorPanel {
             role_color: gpui::Hsla,
             status_border: gpui::Hsla,
             name: String,
+            raw_value: String,
             value_str: String,
             span_str: String,
+            actions: Vec<SemanticAction>,
         }
 
-        let (selected_node_id, data_mode, node_rows, highlight_span, semantic_actions) = {
+        let (selected_node_id, data_mode, node_rows, highlight_span) = {
             let store = self.services.engine.read(cx);
             let tab = store.active_tab();
             let visible_nodes = compute_visible_nodes(tab, view);
@@ -290,9 +293,6 @@ impl InspectorPanel {
                 .and_then(|id| view.tree.get(id))
                 .or_else(|| view.tree.root());
             let highlight_span = selected_node.map(|n| n.span);
-            let semantic_actions = selected_node
-                .map(actions_for_syntax_node)
-                .unwrap_or_default();
             let children_map = count_children_map(&view.tree);
 
             let node_rows: Vec<NodeRowSpec> = visible_nodes
@@ -320,6 +320,7 @@ impl InspectorPanel {
                         }
                         NodeStatus::Truncated | NodeStatus::Invalid => colors::error_crimson(),
                     };
+                    let raw_value = node.formatted_value();
                     let meaning_str = node
                         .meaning
                         .as_ref()
@@ -329,6 +330,7 @@ impl InspectorPanel {
                         "@{}:{} ({}b)",
                         node.span.start.byte, node.span.start.bit, node.span.effective_bits
                     );
+                    let actions = actions_for_syntax_node(node);
                     NodeRowSpec {
                         nid: node.id,
                         depth: node.depth,
@@ -340,8 +342,10 @@ impl InspectorPanel {
                         role_color,
                         status_border,
                         name: node.display_name().into_owned(),
-                        value_str: format!(": {}{meaning_str}", node.formatted_value()),
+                        value_str: format!(": {raw_value}{meaning_str}"),
+                        raw_value,
                         span_str,
+                        actions,
                     }
                 })
                 .collect();
@@ -351,7 +355,6 @@ impl InspectorPanel {
                 tab.inspector_data_mode,
                 node_rows,
                 highlight_span,
-                semantic_actions,
             )
         };
 
@@ -371,8 +374,13 @@ impl InspectorPanel {
                 let svc_sel = self.services.clone();
                 let svc_tog = self.services.clone();
                 let svc_pin = self.services.clone();
+                let svc_ctx = self.services.clone();
                 let tog_path = spec.full_path.clone();
-                let pin_path = spec.full_path;
+                let pin_path = spec.full_path.clone();
+                let ctx_path = spec.full_path;
+                let ctx_val = spec.raw_value;
+                let ctx_pinned = spec.is_pinned;
+                let ctx_actions = spec.actions;
 
                 div()
                     .id(("syn-node", nid.index()))
@@ -455,6 +463,52 @@ impl InspectorPanel {
                                     .child(if spec.is_pinned { "★" } else { "☆" }),
                             ),
                     )
+                    .context_menu(move |mut menu, _window, _cx| {
+                        if !ctx_actions.is_empty() {
+                            for act in &ctx_actions {
+                                let svc = svc_ctx.clone();
+                                let action_target = act.target.clone();
+                                menu = menu.item(PopupMenuItem::new(act.label.clone()).on_click(
+                                    move |_, w, cx| {
+                                        svc.dispatch(
+                                            AppCommand::ExecuteSemanticAction(
+                                                action_target.clone(),
+                                            ),
+                                            Some(w),
+                                            cx,
+                                        );
+                                    },
+                                ));
+                            }
+                            menu = menu.separator();
+                        }
+                        let svc_w = svc_ctx.clone();
+                        let watch_path = ctx_path.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(if ctx_pinned {
+                                "Unpin from Watch"
+                            } else {
+                                "Pin to Watch"
+                            })
+                            .on_click(move |_, w, cx| {
+                                svc_w.dispatch(
+                                    AppCommand::ToggleWatchPath(watch_path.clone()),
+                                    Some(w),
+                                    cx,
+                                );
+                            }),
+                        );
+                        let copy_path = ctx_path.clone();
+                        let copy_val = ctx_val.clone();
+                        menu.item(PopupMenuItem::new("Copy Field Path").on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Copy Value").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                        }))
+                    })
             }));
 
         let ebsp_set: HashSet<u32> = view.tree.ebsp_escapes.iter().copied().collect();
@@ -490,41 +544,6 @@ impl InspectorPanel {
                         .text_xs()
                         .text_color(colors::error_crimson())
                         .child(format!("Partial Inspect Error: {err}")),
-                )
-            })
-            .when(!semantic_actions.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px_2()
-                        .py(px(3.))
-                        .bg(colors::bg_surface())
-                        .border_b_1()
-                        .border_color(colors::border())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(colors::text_muted())
-                                .child("Field Actions:"),
-                        )
-                        .children(semantic_actions.into_iter().enumerate().map(|(i, act)| {
-                            let target = act.target;
-                            let svc = self.services.clone();
-                            Button::new(("sem-act", i))
-                                .label(act.label)
-                                .xsmall()
-                                .outline()
-                                .on_click(move |_ev, window, cx| {
-                                    svc.dispatch(
-                                        AppCommand::ExecuteSemanticAction(target.clone()),
-                                        Some(window),
-                                        cx,
-                                    );
-                                })
-                        })),
                 )
             })
             .child(

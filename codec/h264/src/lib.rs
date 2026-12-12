@@ -1,4 +1,5 @@
 pub mod avc_decoder_configuration_record;
+pub mod avcc;
 pub mod errors;
 pub mod nalu;
 pub mod nalu_header;

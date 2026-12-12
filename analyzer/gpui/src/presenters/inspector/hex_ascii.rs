@@ -6,6 +6,7 @@ use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
+use gpui_kit::component::ActiveTheme as _;
 use wire_codec::{BitPos, SyntaxNode};
 
 use crate::{
@@ -25,7 +26,7 @@ impl InspectorPresenter for HexAsciiPresenter {
         &self,
         ctx: &InspectorRenderContext<'_>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
         let view = ctx.view;
         let display_source = ctx.display_source.clone();
@@ -36,6 +37,7 @@ impl InspectorPresenter for HexAsciiPresenter {
         let highlight_bytes = ctx.highlight_span.map(|s| s.byte_range());
         let ebsp_set = Arc::new(ctx.ebsp_set.clone());
         let services = ctx.services.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
 
         let legend = div()
             .w_full()
@@ -83,15 +85,18 @@ impl InspectorPresenter for HexAsciiPresenter {
             .flex_1()
             .min_h_0()
             .w_full()
+            .font_family(mono_font)
             .flex()
             .flex_col()
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(110.))
+                    .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .bg(colors::bg_canvas())
-                    .p_2()
+                    .px_2()
+                    .py_1()
                     .child(
                         uniform_list("hex-ascii-virtual", row_count, {
                             let display_source = display_source.clone();
@@ -115,7 +120,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                             }
                         })
                         .track_scroll(ctx.hex_scroll_handle)
-                        .h_full(),
+                        .size_full(),
                     ),
             )
             .child(legend)
@@ -154,17 +159,20 @@ fn render_hex_row(
     let display_bytes = display_source.as_slice();
     let row_start = row_idx * 16;
     let row_end = (row_start + 16).min(display_bytes.len());
+    let row_len = row_end.saturating_sub(row_start);
     let abs_row = display_base + row_start;
 
     div()
+        .h(px(20.))
+        .w_full()
         .flex()
         .items_center()
         .gap_3()
-        .py(px(1.))
         .text_xs()
         .child(
             div()
-                .w(px(64.))
+                .w(px(72.))
+                .flex_shrink_0()
                 .text_color(colors::text_muted())
                 .child(format!("{abs_row:08x}:")),
         )
@@ -172,8 +180,15 @@ fn render_hex_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(3.))
-                .children((row_start..row_end).map(|b_idx| {
+                .gap(px(2.))
+                .children((0..16usize).map(|col| {
+                    if col >= row_len {
+                        return div()
+                            .w(px(20.))
+                            .when(col == 7, |el| el.mr_2())
+                            .into_any_element();
+                    }
+                    let b_idx = row_start + col;
                     let byte = display_bytes[b_idx];
                     let layer_off = layer_local_offset(b_idx, layer_range);
                     let in_layer = layer_off.is_some();
@@ -195,7 +210,8 @@ fn render_hex_row(
                     let svc = services.clone();
                     div()
                         .id(("hex-b", b_idx))
-                        .w(px(18.))
+                        .w(px(20.))
+                        .when(col == 7, |el| el.mr_2())
                         .text_center()
                         .rounded_sm()
                         .bg(bg)
@@ -206,6 +222,7 @@ fn render_hex_row(
                             })
                         })
                         .child(format!("{byte:02x}"))
+                        .into_any_element()
                 })),
         )
         .child(
@@ -215,7 +232,11 @@ fn render_hex_row(
                 .border_color(colors::border())
                 .flex()
                 .items_center()
-                .children((row_start..row_end).map(|b_idx| {
+                .children((0..16usize).map(|col| {
+                    if col >= row_len {
+                        return div().w(px(8.)).into_any_element();
+                    }
+                    let b_idx = row_start + col;
                     let byte = display_bytes[b_idx];
                     let ch = if byte.is_ascii_graphic() || byte == b' ' {
                         (byte as char).to_string()
@@ -252,6 +273,7 @@ fn render_hex_row(
                             })
                         })
                         .child(ch)
+                        .into_any_element()
                 })),
         )
 }
