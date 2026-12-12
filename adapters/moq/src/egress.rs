@@ -7,12 +7,12 @@ use codec_common::{
 };
 use codec_vp8::frame::Vp8FrameHeader;
 use codec_vp9::config::inspect_vp9_sample;
+use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument},
     primitives::{FullTrackName, GroupId, Location, ObjectId, PublisherPriority},
 };
-use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::Bytes;
 use wire_codec::{NaluPackaging, WireEncodeWith};
 

@@ -19,9 +19,9 @@ use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, OpusConfig},
     video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
 };
+use media_core::MediaFrame;
 use rand::Rng;
 use rtp_session::clock::ClockAnchor;
-use stream_center::gop::MediaFrame;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},

@@ -5,7 +5,7 @@ use std::time::Instant;
 use futures::{SinkExt, channel::mpsc as futures_mpsc};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use stream_center::gop::MediaFrame;
+use media_core::MediaFrame;
 
 use crate::errors::{ClientUtilsError, ClientUtilsResult};
 

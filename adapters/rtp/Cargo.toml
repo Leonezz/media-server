@@ -1,6 +1,6 @@
 [package]
 name = "rtp-adapter"
-description = "adapter converting between stream-center MediaFrame and RTP packetizer/sequencer items"
+description = "adapter converting between MediaFrame and RTP packetizer/sequencer items"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,6 +24,6 @@ codec-vp9 = { workspace = true }
 iana-formats = { workspace = true }
 rtp-formats = { workspace = true }
 sdp-formats = { workspace = true }
-stream-center = { workspace = true }
+media-core = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }

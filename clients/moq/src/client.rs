@@ -15,6 +15,7 @@ use client_utils::{
     sink::{ClientControl, MediaSink, TokioMpscMediaSink},
     tap::{NoopTap, WireTap},
 };
+use media_core::MediaFrame;
 use moq_formats::{
     primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, Location, TrackNamespace},
     transport::{
@@ -27,7 +28,6 @@ use moq_proto::{
     tls::{MoqCertVerification, build_quic_client_config},
     underlay_engine::MoqUnderlayKind,
 };
-use stream_center::gop::MediaFrame;
 use tokio::{
     net::{UdpSocket, lookup_host},
     sync::mpsc,

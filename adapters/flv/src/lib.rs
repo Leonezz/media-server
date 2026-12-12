@@ -29,10 +29,10 @@ use flv_formats::tag::{
     video_tag_header::{FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader},
     video_tag_header_info::VideoTagHeaderWithoutMultiTrack,
 };
+use media_core::{MediaFrame, StreamMetadata};
 use num::ToPrimitive;
 use smallvec::{SmallVec, smallvec};
 use std::collections::HashMap;
-use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::Bytes;
 use tracing::debug_span;
 use wire_codec::{NaluPackaging, WireDecode, WireEncode, WireEncodeWith};

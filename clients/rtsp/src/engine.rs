@@ -20,6 +20,7 @@ use client_utils::{
     },
 };
 use iana_formats::media_types::MIME_APPLICATION_SDP;
+use media_core::MediaFrame;
 use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
 use rtp_formats::{
     packet::RtpTrivialPacket,
@@ -39,7 +40,6 @@ use rtsp_formats::{
 };
 use sdp_formats::session::SDPMediaType;
 use smallvec::SmallVec;
-use stream_center::gop::MediaFrame;
 use tokio_util::{
     bytes::{Buf, Bytes, BytesMut},
     codec::{Decoder, Encoder},

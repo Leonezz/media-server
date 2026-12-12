@@ -22,6 +22,7 @@ use flv_formats::tag::{
     flv_tag_body::FLVTagBodyWithFilter,
     flv_tag_header::{FLVTagHeader, FLVTagType},
 };
+use media_core::MediaFrame;
 use rtmp_formats::{
     chunk::{
         self, ChunkBasicHeader, ChunkMessage, ChunkMessageCommonHeader, RtmpChunkMessageBody,
@@ -39,7 +40,6 @@ use rtmp_formats::{
     user_control::UserControlEvent,
 };
 use smallvec::SmallVec;
-use stream_center::gop::MediaFrame;
 use tokio_util::{
     bytes::{Buf, Bytes, BytesMut},
     either::Either,

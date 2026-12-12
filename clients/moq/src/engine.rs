@@ -19,6 +19,7 @@ use client_utils::{
     },
 };
 use codec_common::video::VideoCodecCommon;
+use media_core::{MediaFrame, StreamMetadata};
 use moq_adapter::{
     codec_bridge::{decode_audio_config_from_track, decode_video_config_from_track},
     egress::{MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject},
@@ -49,7 +50,6 @@ use quinn_proto::{
     Transmit,
 };
 use smallvec::smallvec;
-use stream_center::{gop::MediaFrame, metadata::StreamMetadata};
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::ByteWriter;
 

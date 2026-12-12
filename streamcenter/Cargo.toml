@@ -18,5 +18,6 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
 codec-common = { workspace = true }
+media-core = { workspace = true }
 observability = { workspace = true }
 utils = { workspace = true }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
+use media_core::MediaFrame;
 use rtp_formats::{
     codec::{
         av1::{RtpAv1Fmtp, RtpAv1Packetizer, RtpAv1Sequencer},
@@ -35,7 +36,6 @@ use sdp_formats::{
     attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
     session::SDPMediaType,
 };
-use stream_center::gop::MediaFrame;
 use utils::traits::buffer::GenericSequencer;
 
 use crate::{

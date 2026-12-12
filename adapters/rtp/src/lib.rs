@@ -11,6 +11,7 @@ use codec_common::{
         Vp8VideoConfig, Vp9VideoConfig,
     },
 };
+use media_core::MediaFrame;
 use rtp_formats::packet::{
     packetizer::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpPacketizerVideoItem,
@@ -20,7 +21,6 @@ use rtp_formats::packet::{
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
-use stream_center::gop::MediaFrame;
 use wire_codec::WireEncode;
 
 pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacketizerItem> {

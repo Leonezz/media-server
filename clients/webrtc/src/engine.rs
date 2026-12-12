@@ -19,6 +19,7 @@ use client_utils::{
     },
 };
 use codec_common::video::VideoCodecCommon;
+use media_core::MediaFrame;
 use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
 use rtp_formats::{
     header::{
@@ -38,7 +39,6 @@ use sdp_formats::{
     session::SDPMediaType,
 };
 use smallvec::{SmallVec, smallvec};
-use stream_center::gop::MediaFrame;
 use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::{
     rfc8122::SetupRole, rfc8445::Candidate, rfc8840::TrickleIceSdpFrag,
