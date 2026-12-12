@@ -118,10 +118,13 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 SubUnitKind::Av1SequenceHeader
                 | SubUnitKind::AvcDecoderConfig
                 | SubUnitKind::HevcDecoderConfig
+                | SubUnitKind::Av1DecoderConfig
+                | SubUnitKind::OpusHead
                 | SubUnitKind::AudioSpecificConfig => ("CFG", colors::config_cyan()),
                 SubUnitKind::Vp8Frame => ("VP8", colors::keyframe_indigo()),
                 SubUnitKind::Vp9Frame => ("VP9", colors::keyframe_indigo()),
                 SubUnitKind::AacAdtsFrame => ("ADTS", colors::audio_emerald()),
+                SubUnitKind::OpusPacket => ("Opus", colors::audio_emerald()),
                 SubUnitKind::RtpPacket { .. } => ("RTP", colors::accent_blue()),
                 SubUnitKind::RtcpCompound => ("RTCP", colors::warn_amber()),
                 SubUnitKind::StunMessage => ("STUN", colors::config_cyan()),
@@ -140,17 +143,24 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
             let badge = match t {
                 InspectTarget::FlvHeader => "FLV-HDR",
                 InspectTarget::FlvTag => "FLV",
+                InspectTarget::AnnexB => "Annex B",
+                InspectTarget::IvfHeader => "IVF-HDR",
+                InspectTarget::IvfFrame => "IVF",
                 InspectTarget::H264Nalu => "AVC",
                 InspectTarget::H264Sps => "SPS",
                 InspectTarget::H264Pps => "PPS",
                 InspectTarget::H264AvccConfig => "avcC",
                 InspectTarget::HevcNalu => "HEVC",
                 InspectTarget::HevcHvccConfig => "hvcC",
+                InspectTarget::Av1Config => "av1C",
                 InspectTarget::Av1Obu => "OBU",
                 InspectTarget::Av1SequenceHeader => "AV1-SEQ",
                 InspectTarget::Vp8Frame => "VP8",
                 InspectTarget::Vp9FrameHeader => "VP9",
                 InspectTarget::AacAudioSpecificConfig => "ASC",
+                InspectTarget::AacAdtsFrame => "ADTS",
+                InspectTarget::OpusHead => "OpusHead",
+                InspectTarget::OpusPacket => "Opus",
                 InspectTarget::RtpPacket | InspectTarget::RtpH264Packet => "RTP",
                 InspectTarget::RtcpCompound => "RTCP",
                 InspectTarget::StunMessage => "STUN",

@@ -1,3 +1,9 @@
+use codec_aac::{
+    adts::{AdtsFrame, AdtsHeader},
+    errors::AACCodecError,
+};
+use wire_codec::WireCodecError;
+
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
     ingest::IngestDraft,
@@ -8,121 +14,89 @@ use crate::{
     source::ByteSource,
 };
 
-const ADTS_SAMPLE_RATES: [u32; 16] = [
-    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0, 0,
-    0,
-];
-
 /// Ingest raw ISO/IEC 13818-7 AAC ADTS frames (`0xFFF` syncword).
 pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
-    if bytes.len() < 7 || bytes[0] != 0xff || (bytes[1] & 0xf6) != 0xf0 {
-        return Err(AnalyzerError::ParseFailed {
-            context: "AAC ADTS".to_owned(),
-            detail: "missing 0xFFF ADTS syncword".to_owned(),
-        });
-    }
-
-    let sf_idx = ((bytes[2] >> 2) & 0x0f) as usize;
-    let sample_rate = ADTS_SAMPLE_RATES[sf_idx];
-    if sample_rate == 0 {
-        return Err(AnalyzerError::ParseFailed {
-            context: "AAC ADTS".into(),
-            detail: format!("invalid sample frequency index {sf_idx}"),
-        });
-    }
-    let channels = (((bytes[2] & 0x01) << 2) | ((bytes[3] >> 6) & 0x03)) as u16;
-
+    let first = match AdtsHeader::parse(bytes) {
+        Ok(header) => Some(header),
+        // A recognizable syncword followed by a short header is inspectable
+        // even when there is not yet enough information to label the track.
+        Err(AACCodecError::Wire(WireCodecError::UnexpectedEof { .. })) if bytes.len() >= 2 => None,
+        Err(err) => {
+            return Err(AnalyzerError::ParseFailed {
+                context: "AAC ADTS".to_owned(),
+                detail: err.to_string(),
+            });
+        }
+    };
+    let sample_rate = first.map(|h| h.sample_rate);
+    let channels = first.and_then(AdtsHeader::channels);
+    let label = match (sample_rate, channels) {
+        (Some(rate), Some(count)) => format!("AAC ADTS ({rate}Hz, {count}ch)"),
+        (Some(rate), None) => format!("AAC ADTS ({rate}Hz)"),
+        _ => "AAC ADTS".to_owned(),
+    };
+    let mut timescale = sample_rate.unwrap_or(1_000_000);
     let track_id = TrackId(0);
     let mut draft = IngestDraft {
         tracks: vec![MediaTrack {
             id: track_id,
             kind: TrackKind::Audio,
             codec: CodecKind::Aac,
-            label: format!("AAC ADTS ({sample_rate}Hz, {channels}ch)"),
-            timescale: sample_rate,
+            label,
+            timescale,
             decoder_config: None,
             width: None,
             height: None,
-            sample_rate: Some(sample_rate),
-            channels: Some(channels),
+            sample_rate,
+            channels,
         }],
         ..Default::default()
     };
 
-    let mut offset = 0usize;
-    let mut samples = 0u64;
-
-    while offset + 7 <= bytes.len() {
+    let mut offset = 0;
+    let mut ticks = 0u64;
+    while offset < bytes.len() {
+        let remaining = &bytes[offset..];
+        let parsed = AdtsFrame::parse(remaining);
+        // A damaged CRC table or short payload need not discard a readable
+        // header. Keep the declared boundary so later frames remain reachable.
+        let header = match &parsed {
+            Ok(frame) => Some(frame.header),
+            Err(_) => AdtsHeader::parse(remaining).ok(),
+        };
+        let len = header
+            .filter(|h| h.aac_frame_length >= AdtsHeader::LEN)
+            .map_or(remaining.len(), |h| h.aac_frame_length.min(remaining.len()));
+        let end = offset + len;
+        let payload_start = offset + header.map_or(len, |h| h.payload_offset().min(len));
+        if let Some(h) = header
+            && !timescale.is_multiple_of(h.sample_rate)
+        {
+            // The LCM of the 13 ADTS sample rates preserves the exact elapsed
+            // time if the stream changes rate between frames.
+            const COMMON_CLOCK: u32 = 28_224_000;
+            ticks *= u64::from(COMMON_CLOCK / timescale);
+            timescale = COMMON_CLOCK;
+        }
+        let frame_ticks =
+            header.map(|h| 1024 * h.block_count() as u64 * u64::from(timescale / h.sample_rate));
         let time = crate::FrameTime {
-            domain: crate::ClockDomain::MediaPts {
-                timescale: sample_rate,
-            },
-            ticks: samples,
-            elapsed_ticks: samples.into(),
+            domain: crate::ClockDomain::MediaPts { timescale },
+            ticks,
+            elapsed_ticks: ticks.into(),
             numerator: 1,
-            denominator: sample_rate,
+            denominator: timescale,
         };
         let pts_us = time.micros();
-        let frame_samples = 1024 * (1 + u64::from(bytes[offset + 6] & 3));
-        let frame_dur_us = (frame_samples as i64 * 1_000_000) / sample_rate as i64;
-        if bytes[offset] != 0xff || (bytes[offset + 1] & 0xf6) != 0xf0 {
-            let frame_id = FrameId(draft.frames.len() as u32);
-            let pkt_id = PacketId(draft.packets.len() as u32);
-            let range = offset..bytes.len();
-            draft.packets.push(PacketRecord {
-                id: pkt_id,
-                index: draft.packets.len(),
-                arrival_us: pts_us,
-                protocol: "ADTS".to_owned(),
-                seq: Some(draft.packets.len() as u32),
-                byte_range: range.clone(),
-                frame_id: Some(frame_id),
-                extra_frame_ids: Vec::new(),
-                inspect_target: InspectTarget::RawBytes,
-                summary: "ADTS sync lost".to_owned(),
-            });
-            draft.frames.push(MediaFrame {
-                id: frame_id,
-                track_id,
-                index: draft.frames.len(),
-                kind: FrameKind::Audio,
-                codec: CodecKind::Aac,
-                dts_ms: pts_us / 1000,
-                pts_ms: pts_us / 1000,
-                cts_ms: 0,
-                duration_ms: Some(frame_dur_us / 1000),
-                byte_range: range.clone(),
-                payload_range: range,
-                gop_index: 0,
-                sub_units: Vec::new(),
-                packet_ids: vec![pkt_id],
-                is_corrupted: true,
-                is_error_propagated: false,
-                summary: "ADTS sync lost".to_owned(),
-            });
-            break;
-        }
-
-        let protection_absent = (bytes[offset + 1] & 0x01) != 0;
-        let hdr_len = if protection_absent { 7 } else { 9 };
-        let frame_len = (((bytes[offset + 3] & 0x03) as usize) << 11)
-            | ((bytes[offset + 4] as usize) << 3)
-            | (((bytes[offset + 5] >> 5) & 0x07) as usize);
-
-        let truncated = frame_len < hdr_len || offset + frame_len > bytes.len();
-        let end = if frame_len < hdr_len {
-            bytes.len()
-        } else {
-            (offset + frame_len).min(bytes.len())
-        };
-
         let frame_id = FrameId(draft.frames.len() as u32);
         let pkt_id = PacketId(draft.packets.len() as u32);
         let sub_id = SubUnitId(draft.sub_units.len() as u32);
-        let payload_start = (offset + hdr_len).min(end);
         let dts_ms = pts_us / 1000;
-        let summary = format!("AAC ADTS #{} ({}B)", draft.frames.len(), end - offset);
+        let summary = match &parsed {
+            Ok(_) => format!("AAC ADTS #{} ({len}B)", draft.frames.len()),
+            Err(err) => format!("AAC ADTS #{} · {err}", draft.frames.len()),
+        };
 
         draft.sub_units.push(SubUnit {
             id: sub_id,
@@ -130,7 +104,7 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             kind: SubUnitKind::AacAdtsFrame,
             label: summary.clone(),
             byte_range: offset..end,
-            inspect_target: InspectTarget::RawBytes,
+            inspect_target: InspectTarget::AacAdtsFrame,
         });
         draft.packets.push(PacketRecord {
             id: pkt_id,
@@ -141,7 +115,7 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             byte_range: offset..end,
             frame_id: Some(frame_id),
             extra_frame_ids: Vec::new(),
-            inspect_target: InspectTarget::RawBytes,
+            inspect_target: InspectTarget::AacAdtsFrame,
             summary: summary.clone(),
         });
         draft.frames.push(MediaFrame {
@@ -153,24 +127,121 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             dts_ms,
             pts_ms: dts_ms,
             cts_ms: 0,
-            duration_ms: Some(frame_dur_us / 1000),
+            duration_ms: frame_ticks.map(|count| (count * 1000 / u64::from(timescale)) as i64),
             byte_range: offset..end,
             payload_range: payload_start..end,
             gop_index: 0,
             sub_units: vec![sub_id],
             packet_ids: vec![pkt_id],
-            is_corrupted: truncated,
+            is_corrupted: parsed.is_err(),
             is_error_propagated: false,
             summary,
         });
 
         draft.frame_times.insert(frame_id, time);
-        samples += frame_samples;
-        if truncated {
-            break;
-        }
+        ticks += frame_ticks.unwrap_or_default();
         offset = end;
     }
 
     Ok(draft)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_util::bytes::Bytes;
+
+    use super::*;
+
+    const SINGLE: [u8; 9] = [0xff, 0xf1, 0x4c, 0x80, 1, 0x3f, 0xfc, 0xaa, 0xbb];
+    const PROTECTED: [u8; 17] = [
+        0xff, 0xf0, 0x4c, 0x80, 2, 0x3f, 0xfd, 0, 3, 0, 1, 0xe0, 0, 2, 0xe0, 0, 3,
+    ];
+
+    fn ingest(parts: &[&[u8]]) -> IngestDraft {
+        let source = ByteSource::from_bytes("test.aac", Bytes::from(parts.concat()));
+        ingest_aac_adts(&source).unwrap()
+    }
+
+    #[test]
+    fn all_adts_anchors_inspect_the_same_frame_once() {
+        use crate::{AnalysisSession, EntityAnchor, InputFormat, inspect_lineage_node};
+        let source = ByteSource::from_bytes("two.aac", Bytes::from([SINGLE, SINGLE].concat()));
+        let session = AnalysisSession::from_source(source, InputFormat::AacAdts).unwrap();
+        for anchor in [
+            EntityAnchor::Frame(FrameId(1)),
+            EntityAnchor::Packet(PacketId(1)),
+            EntityAnchor::SubUnit(SubUnitId(1)),
+        ] {
+            let stack = session.resolve_lineage(anchor);
+            assert_eq!(stack.slots.len(), 1);
+            let node = stack.active_node().unwrap();
+            assert_eq!(node.byte_range, 9..18);
+            let view = inspect_lineage_node(&session, node).unwrap();
+            assert_eq!(view.target, InspectTarget::AacAdtsFrame);
+            assert_eq!(
+                view.tree
+                    .find_by_path("raw_data_block")
+                    .unwrap()
+                    .span
+                    .byte_range(),
+                7..9
+            );
+        }
+    }
+
+    #[test]
+    fn indexes_complete_frames_and_keeps_short_tails_inspectable() {
+        let draft = ingest(&[&PROTECTED, &SINGLE, &PROTECTED[..4]]);
+        assert_eq!(draft.frames.len(), 3);
+        assert_eq!(draft.frames[0].payload_range, 11..17);
+        assert!(!draft.frames[0].is_corrupted);
+        assert_eq!(draft.frames[1].payload_range, 24..26);
+        assert_eq!(draft.packets[1].arrival_us, 42_666);
+        assert_eq!(draft.frames[2].byte_range, 26..30);
+        assert!(draft.frames[2].is_corrupted && draft.frames[2].payload_range.is_empty());
+        for i in 0..3 {
+            assert_eq!(draft.packets[i].inspect_target, InspectTarget::AacAdtsFrame);
+            assert_eq!(
+                draft.sub_units[i].inspect_target,
+                InspectTarget::AacAdtsFrame
+            );
+            assert_eq!(draft.sub_units[i].byte_range, draft.frames[i].byte_range);
+        }
+        for len in 2..PROTECTED.len() {
+            let short = ingest(&[&PROTECTED[..len]]);
+            assert!(short.frames[0].is_corrupted);
+            assert_eq!(short.frames[0].byte_range, 0..len);
+            assert_eq!(short.frames[0].payload_range, 11.min(len)..len);
+        }
+    }
+
+    #[test]
+    fn malformed_length_and_position_table_do_not_consume_another_frame() {
+        let mut bad = PROTECTED;
+        bad[8] = 2;
+        let mut no_body = SINGLE;
+        no_body[4] = 0;
+        no_body[5] = 0xff; // frame length = 7
+        let draft = ingest(&[&bad, &no_body[..7], &SINGLE]);
+        assert_eq!(draft.frames.len(), 3);
+        assert!(draft.frames[0].is_corrupted && draft.frames[1].is_corrupted);
+        assert!(!draft.frames[2].is_corrupted);
+        assert_eq!(draft.frames[2].payload_range, 31..33);
+    }
+
+    #[test]
+    fn respects_channel_configuration_and_sample_clock_changes() {
+        let mut pce = SINGLE;
+        pce[3] = 0;
+        assert_eq!(ingest(&[&pce]).tracks[0].channels, None);
+        let mut eight_channels = SINGLE;
+        eight_channels[2] |= 1;
+        eight_channels[3] = 0xc0;
+        assert_eq!(ingest(&[&eight_channels]).tracks[0].channels, Some(8));
+        let mut at_32k = SINGLE;
+        at_32k[2] = 0x54;
+        let draft = ingest(&[&SINGLE, &at_32k, &SINGLE]);
+        assert_eq!(draft.packets[1].arrival_us, 21_333);
+        assert_eq!(draft.packets[2].arrival_us, 53_333);
+    }
 }

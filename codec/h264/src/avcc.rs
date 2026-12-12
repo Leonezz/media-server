@@ -21,7 +21,7 @@ impl WireInspectWith<u8> for AvccNaluStream {
         let ls = usize::from(length_size.clamp(1, 4));
         let mut nalus = Vec::new();
         let mut idx = 0u32;
-        while c.remaining() >= ls {
+        while c.has_remaining() {
             let nalu = c.scope_indexed(f.entry, idx, |ec| {
                 let len = match ls {
                     1 => usize::from(ec.u8(f.nalu_length)?),
@@ -44,6 +44,22 @@ mod tests {
     use wire_codec::WireInspectWith;
 
     use super::*;
+
+    #[test]
+    fn incomplete_length_after_a_complete_nalu_is_reported() {
+        let raw = Bytes::from_static(&[0, 2, 0x09, 0xf0, 0]);
+        let report = AvccNaluStream::inspect_bytes_with(raw, 2);
+        assert!(report.parsed.is_err());
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("entry[1].nalu_length")
+                .unwrap()
+                .span
+                .byte_range(),
+            4..5
+        );
+    }
 
     #[test]
     fn avcc_nalu_stream_records_length_prefix_without_byte_gaps() {

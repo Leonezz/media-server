@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
-    WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
+    WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -51,6 +51,43 @@ impl HevcNaluLengthSize {
     #[inline]
     pub const fn minus_one(self) -> u8 {
         (self as u8) - 1
+    }
+}
+
+/// A length-prefixed HEVC sample using the length width advertised in hvcC.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "hvcc_nalu_stream")]
+#[wire_scope(entry)]
+#[wire_transient(nalu_length, unit = "bytes")]
+#[wire_scope(nalu)]
+pub struct HvccNaluStream {
+    pub nalus: Vec<HevcNalUnit>,
+}
+
+impl WireInspectWith<u8> for HvccNaluStream {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, length_size: u8) -> HevcCodecResult<Self> {
+        if !(1..=4).contains(&length_size) {
+            return Err(WireCodecError::InvalidData("invalid HEVC NAL length field width").into());
+        }
+        let width = HevcNaluLengthSize::try_from_minus_one(length_size - 1)?;
+        let f = &Self::F;
+        let mut nalus = Vec::new();
+        // Attempt even a partial prefix so the cursor records its exact failing span.
+        while c.has_remaining() {
+            let nalu = c.scope_indexed(f.entry, nalus.len() as u32, |entry| {
+                let len = match width {
+                    HevcNaluLengthSize::OneByte => usize::from(entry.u8(f.nalu_length)?),
+                    HevcNaluLengthSize::TwoBytes => usize::from(entry.u16_be(f.nalu_length)?),
+                    HevcNaluLengthSize::FourBytes => entry.u32_be(f.nalu_length)? as usize,
+                };
+                entry.sub_bytes(f.nalu, len, HevcNalUnit::decode_wire)
+            })?;
+            nalus.push(nalu);
+        }
+        Ok(Self { nalus })
     }
 }
 
@@ -420,7 +457,14 @@ impl WireInspect for HevcParameterSetArray {
         for idx in 0..num_nalus {
             nalus.push(c.scope_indexed(f.nalus, idx as u32, |nc| {
                 let nalu_len = nc.u16_be(f.nal_unit_length)? as usize;
-                nc.bytes(f.nal_unit, nalu_len)
+                let start = nc.current_byte_offset();
+                let bytes = nc.bytes(f.nal_unit, nalu_len)?;
+                if C::TRACING {
+                    // An invalid inner NAL must not hide the following array entries.
+                    let report = HevcNalUnit::inspect_bytes(bytes.clone());
+                    nc.mount_subtree_here(start as u32, report.tree);
+                }
+                Ok::<_, WireCodecError>(bytes)
             })?);
         }
         Ok(Self {

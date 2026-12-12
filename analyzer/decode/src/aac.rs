@@ -2,6 +2,7 @@
 use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame, SourceId, TrackId,
 };
+use codec_aac::adts::AdtsHeader;
 use symphonia_codec_aac::AacDecoder as Decoder;
 use symphonia_core::{
     codecs::audio::{AudioCodecParameters, AudioDecoder as _, well_known::CODEC_ID_AAC},
@@ -63,30 +64,34 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Bytes> 
                 .map_err(failed)
         }
         InputFormat::AacAdts => {
-            // Use this frame's header, including changes in configuration. The
-            // index already excludes the optional CRC from the raw payload.
-            let head = session
+            // Use this frame's wire configuration even if the track changed.
+            let bytes = session
                 .source
-                .slice_bytes(frame.byte_range.start..frame.payload_range.start)
+                .slice(frame.byte_range.clone())
                 .map_err(failed)?;
-            if head.len() < 7 || head[0] != 0xff || head[1] & 0xf6 != 0xf0 {
-                return Err(failed("Invalid ADTS header"));
-            }
-            if head[6] & 3 != 0 {
+            let header = AdtsHeader::parse(bytes).map_err(failed)?;
+            if header.block_count() != 1 {
                 return Err(DecodeError::UnsupportedTrack(
                     "ADTS with multiple raw data blocks".into(),
                 ));
             }
-            let object_type = (head[2] >> 6) + 1;
-            let rate_index = (head[2] >> 2) & 0x0f;
-            let channels = ((head[2] & 1) << 2) | (head[3] >> 6);
-            if rate_index >= 13 {
-                return Err(failed("Invalid ADTS sampling frequency"));
+            if header.channel_configuration == 0 {
+                return Err(DecodeError::UnsupportedTrack(
+                    "ADTS with an in-band program config element".into(),
+                ));
             }
-            // Two-byte AudioSpecificConfig with default GA flags.
+            if header.aac_frame_length != bytes.len()
+                || frame.payload_range.start != frame.byte_range.start + header.payload_offset()
+                || frame.payload_range.end != frame.byte_range.end
+            {
+                return Err(failed("ADTS payload does not match its header"));
+            }
+            // Decoder-only AudioSpecificConfig with default GA flags.
+            let object_type = header.profile + 1;
+            let rate_index = header.sampling_frequency_index;
             Ok(Bytes::copy_from_slice(&[
                 (object_type << 3) | (rate_index >> 1),
-                (rate_index << 7) | (channels << 3),
+                (rate_index << 7) | (header.channel_configuration << 3),
             ]))
         }
         _ => Err(DecodeError::UnsupportedTrack(
@@ -320,6 +325,26 @@ mod tests {
             let analysis = audio.analysis();
             assert_eq!(analysis.channels[0].peak, 0.0);
             assert_eq!(analysis.channels[0].rms, 0.0);
+        }
+    }
+
+    #[test]
+    fn adts_decoder_checks_frame_boundaries_and_rejects_unsupported_layouts() {
+        let session = adts();
+        let mut frame = session.frames[0].clone();
+        assert_eq!(&config(&session, &frame).unwrap()[..], &[0x11, 0x90]);
+        frame.payload_range.start -= 1;
+        assert!(config(&session, &frame).is_err());
+        let protected = Bytes::from_static(&[
+            0xff, 0xf0, 0x4c, 0x80, 2, 0x3f, 0xfd, 0, 3, 0, 1, 0xe0, 0, 2, 0xe0, 0, 3,
+        ]);
+        let pce = Bytes::from_static(&[0xff, 0xf1, 0x4c, 0, 1, 0x3f, 0xfc, 0xa0, 0]);
+        for bytes in [protected, pce] {
+            let session = AnalysisSession::from_bytes("layout.aac", bytes, None).unwrap();
+            assert!(matches!(
+                config(&session, &session.frames[0]),
+                Err(DecodeError::UnsupportedTrack(_))
+            ));
         }
     }
 

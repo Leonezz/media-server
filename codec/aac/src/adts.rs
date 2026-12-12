@@ -1,0 +1,411 @@
+//! ISO/IEC 13818-7 §6.2, tables 2–7. ADTS frames carry one to four
+//! raw_data_block()s. Only protected multi-block frames signal their boundaries.
+
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, FieldSpec, StructSchema, WireInspect, WireSchema,
+};
+
+use crate::{
+    errors::{AACCodecError, AACCodecResult},
+    mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex,
+};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire_scope(adts_fixed_header)]
+#[wire_scope(adts_variable_header)]
+#[wire_transient(syncword, hex)]
+#[wire_transient(layer)]
+pub struct AdtsHeader {
+    /// MPEG-2 when set, MPEG-4 otherwise.
+    pub id: bool,
+    pub protection_absent: bool,
+    /// Audio object type minus one.
+    pub profile: u8,
+    pub sampling_frequency_index: u8,
+    #[wire(skip)]
+    pub sample_rate: u32,
+    pub private_bit: bool,
+    pub channel_configuration: u8,
+    pub original_copy: bool,
+    pub home: bool,
+    pub copyright_identification_bit: bool,
+    pub copyright_identification_start: bool,
+    /// Total size, including all headers and CRCs.
+    #[wire(unit = "bytes")]
+    pub aac_frame_length: usize,
+    pub adts_buffer_fullness: u16,
+    /// Number of raw data blocks minus one.
+    pub number_of_raw_data_blocks_in_frame: u8,
+}
+
+impl AdtsHeader {
+    pub const LEN: usize = 7;
+
+    /// Read the fixed and variable headers only, even when the frame is incomplete.
+    pub fn parse(bytes: &[u8]) -> AACCodecResult<Self> {
+        Self::read(&mut ByteReader::new(bytes))
+    }
+
+    fn read<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
+        let field = AdtsFrame::F.header;
+        if c.remaining() < Self::LEN {
+            // Keep all complete prefix fields and mark the first short one.
+            return c.msb_bits(field, c.remaining(), Self::read_bits);
+        }
+        c.msb_fields::<7, _, _, _, _>(field, Self::read_bits)
+    }
+
+    fn read_bits<B: BitCursor>(b: &mut B) -> AACCodecResult<Self> {
+        let f = &Self::F;
+        let mut h = Self::default();
+        b.scope(f.adts_fixed_header, |b| -> AACCodecResult<()> {
+            b.try_map_bits(f.syncword, 12, |word| match word {
+                0xfff => Ok(()),
+                _ => Err(AACCodecError::InvalidSyntax("missing ADTS syncword")),
+            })?;
+            h.id = b.bit(f.id)?;
+            b.try_map_bits(f.layer, 2, |layer| match layer {
+                0 => Ok(()),
+                _ => Err(AACCodecError::InvalidSyntax("ADTS layer must be zero")),
+            })?;
+            h.protection_absent = b.bit(f.protection_absent)?;
+            h.profile = b.u8_bits(f.profile, 2)?;
+            h.sample_rate = b.try_map_bits(f.sampling_frequency_index, 4, |index| {
+                h.sampling_frequency_index = index as u8;
+                SamplingFrequencyIndex::try_from(index as u8)?
+                    .get_sampling_frequency()
+                    .ok_or(AACCodecError::UnknownAACSamplingFrequencyIndex(index as u8))
+            })?;
+            h.private_bit = b.bit(f.private_bit)?;
+            h.channel_configuration = b.u8_bits(f.channel_configuration, 3)?;
+            h.original_copy = b.bit(f.original_copy)?;
+            h.home = b.bit(f.home)?;
+            Ok(())
+        })?;
+        b.scope(f.adts_variable_header, |b| -> AACCodecResult<()> {
+            h.copyright_identification_bit = b.bit(f.copyright_identification_bit)?;
+            h.copyright_identification_start = b.bit(f.copyright_identification_start)?;
+            h.aac_frame_length = b.u16_bits(f.aac_frame_length, 13)? as usize;
+            h.adts_buffer_fullness = b.u16_bits(f.adts_buffer_fullness, 11)?;
+            h.number_of_raw_data_blocks_in_frame =
+                b.u8_bits(f.number_of_raw_data_blocks_in_frame, 2)?;
+            Ok(())
+        })?;
+        Ok(h)
+    }
+
+    pub fn block_count(self) -> usize {
+        usize::from(self.number_of_raw_data_blocks_in_frame) + 1
+    }
+
+    /// First raw_data_block(), past the optional position table and header CRC.
+    pub fn payload_offset(self) -> usize {
+        if self.protection_absent {
+            Self::LEN
+        } else {
+            Self::LEN + 2 * self.block_count()
+        }
+    }
+
+    pub fn channels(self) -> Option<u16> {
+        match self.channel_configuration {
+            0 => None, // specified by a program_config_element() in the payload
+            7 => Some(8),
+            n => Some(n.into()),
+        }
+    }
+}
+
+/// A frame's transport fields. CRC words are exposed as transmitted, not
+/// verified: the protected bit ranges also depend on the AAC payload syntax.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "adts_frame")]
+#[wire_scope(adts_header_error_check)]
+#[wire_scope(position)]
+#[wire_scope(block)]
+#[wire_transient(raw_data_block)]
+#[wire_transient(raw_data_blocks)]
+pub struct AdtsFrame {
+    pub header: AdtsHeader,
+    /// Byte offsets of blocks 1..3 relative to block 0.
+    #[wire(unit = "bytes")]
+    pub raw_data_block_position: [Option<u16>; 3],
+    #[wire(hex)]
+    pub crc_check: Option<u16>,
+    #[wire(hex)]
+    pub raw_data_block_crc: [Option<u16>; 4],
+}
+
+impl AdtsFrame {
+    /// Parse one frame from the front of a stream without copying its payload.
+    pub fn parse(bytes: &[u8]) -> AACCodecResult<Self> {
+        Self::decode_wire(&mut ByteReader::new(bytes))
+    }
+}
+
+fn payload<C: ByteCursor>(c: &mut C, field: FieldSpec, len: usize) -> AACCodecResult<()> {
+    if C::TRACING {
+        c.bytes(field, len)?;
+    } else {
+        c.advance(field, len)?;
+    }
+    Ok(())
+}
+
+impl WireInspect for AdtsFrame {
+    type Error = AACCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
+        let f = &Self::F;
+        let header = AdtsHeader::read(c)?;
+        let count = header.block_count();
+        let mut frame = Self {
+            header,
+            raw_data_block_position: [None; 3],
+            crc_check: None,
+            raw_data_block_crc: [None; 4],
+        };
+        let len = header
+            .aac_frame_length
+            .saturating_sub(header.payload_offset());
+        let block_crcs = !header.protection_absent && count > 1;
+        // Even an empty raw_data_block needs a byte for ID_END and alignment.
+        let minimum_block_size = if block_crcs { 3 } else { 1 };
+        if len < count * minimum_block_size {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS frame too short for its block count and CRCs",
+            ));
+        }
+        if !block_crcs {
+            if !header.protection_absent {
+                frame.crc_check = Some(c.u16_be(f.crc_check)?);
+            }
+            // Without a position table the individual boundaries require an
+            // AAC entropy decoder. Do not infer them from bytes in the payload.
+            let field = if count == 1 {
+                f.raw_data_block
+            } else {
+                f.raw_data_blocks
+            };
+            payload(c, field, len)?;
+            return Ok(frame);
+        }
+
+        c.scope(f.adts_header_error_check, |c| -> AACCodecResult<()> {
+            let mut previous = 0;
+            for i in 1..count {
+                let offset = c.scope_indexed(f.position, i as u32, |c| {
+                    c.try_map_u16_be(f.raw_data_block_position, |pos| {
+                        // Each interval includes its trailing two-byte CRC.
+                        let earliest = previous + minimum_block_size;
+                        let latest = len - minimum_block_size * (count - i);
+                        if !(earliest..=latest).contains(&usize::from(pos)) {
+                            return Err(AACCodecError::InvalidSyntax(
+                                "invalid ADTS raw data block position",
+                            ));
+                        }
+                        Ok(pos)
+                    })
+                })?;
+                frame.raw_data_block_position[i - 1] = Some(offset);
+                previous = usize::from(offset);
+            }
+            frame.crc_check = Some(c.u16_be(f.crc_check)?);
+            Ok(())
+        })?;
+
+        let mut start = 0;
+        for i in 0..count {
+            let end = frame
+                .raw_data_block_position
+                .get(i)
+                .copied()
+                .flatten()
+                .map_or(len, usize::from);
+            let crc = c.scope_indexed(f.block, i as u32, |c| -> AACCodecResult<u16> {
+                payload(c, f.raw_data_block, end - start - 2)?;
+                Ok(c.u16_be(f.raw_data_block_crc)?)
+            })?;
+            frame.raw_data_block_crc[i] = Some(crc);
+            start = end;
+        }
+        Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
+
+    use super::*;
+
+    const SINGLE: [u8; 9] = [0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 0xaa, 0xbb];
+    const MULTI: [u8; 20] = [
+        0xff, 0xf0, 0x4c, 0x80, 0x02, 0x9f, 0xfd, 0, 4, 0x12,
+        0x34, // block 1 starts four bytes after block 0, header CRC
+        0xa0, 0xa1, 0xaa, 0xbb, // block 0 and CRC
+        0xb0, 0xb1, 0xb2, 0xcc, 0xdd, // block 1 and CRC
+    ];
+
+    #[test]
+    fn seven_byte_header_uses_exact_bit_spans_and_stops_at_frame_end() {
+        let stream = [SINGLE.as_slice(), MULTI.as_slice()].concat();
+        let report = AdtsFrame::inspect_slice(&stream);
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame, AdtsFrame::parse(&stream).unwrap());
+        assert_eq!(frame.header.sample_rate, 48_000);
+        assert_eq!(frame.header.channels(), Some(2));
+        assert_eq!(frame.header.payload_offset(), 7);
+        assert_eq!(frame.header.adts_buffer_fullness, 0x7ff);
+        assert_eq!(report.tree.root().unwrap().span.byte_range(), 0..9);
+        for (name, start, bits) in [
+            ("header.adts_fixed_header", 0, 28),
+            ("syncword", 0, 12),
+            ("profile", 16, 2),
+            ("sampling_frequency_index", 18, 4),
+            ("channel_configuration", 23, 3),
+            ("header.adts_variable_header", 28, 28),
+            ("aac_frame_length", 30, 13),
+            ("adts_buffer_fullness", 43, 11),
+            ("number_of_raw_data_blocks_in_frame", 54, 2),
+            ("raw_data_block", 56, 16),
+        ] {
+            let node = report.tree.find_by_path(name).unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), start, "{name}");
+            assert_eq!(node.span.effective_bits, bits, "{name}");
+        }
+        let rate = report
+            .tree
+            .find_by_path("sampling_frequency_index")
+            .unwrap();
+        assert_eq!(rate.value, SyntaxValue::UInt(3));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(2, 5)),
+            BitHit::Node(rate.id)
+        );
+    }
+
+    #[test]
+    fn protected_frame_separates_positions_and_crcs_from_compressed_bytes() {
+        let report = AdtsFrame::inspect_slice(&MULTI);
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame, AdtsFrame::parse(&MULTI).unwrap());
+        assert_eq!(frame.header.payload_offset(), 11);
+        assert_eq!(frame.raw_data_block_position, [Some(4), None, None]);
+        assert_eq!(frame.crc_check, Some(0x1234));
+        assert_eq!(
+            frame.raw_data_block_crc,
+            [Some(0xaabb), Some(0xccdd), None, None]
+        );
+        for (path, range) in [
+            ("position[1].raw_data_block_position", 7..9),
+            ("adts_header_error_check.crc_check", 9..11),
+            ("block[0].raw_data_block", 11..13),
+            ("block[0].raw_data_block_crc", 13..15),
+            ("block[1].raw_data_block", 15..18),
+            ("block[1].raw_data_block_crc", 18..20),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), range, "{path}");
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+    }
+
+    #[test]
+    fn four_blocks_use_cumulative_offsets_and_the_declared_end() {
+        let mut bytes = [
+            0xff, 0xf0, 0x4c, 0x80, 3, 0x7f, 0xff, 0, 3, 0, 6, 0, 9, 0, 1, 0xe0, 0, 2, 0xe0, 0, 3,
+            0xe0, 0, 4, 0xe0, 0, 5,
+        ];
+        let report = AdtsFrame::inspect_slice(&bytes);
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame.header.payload_offset(), 15);
+        assert_eq!(
+            frame.raw_data_block_crc,
+            [Some(2), Some(3), Some(4), Some(5)]
+        );
+        let last = report.tree.find_by_path("block[3].raw_data_block").unwrap();
+        assert_eq!(last.span.byte_range(), 24..25);
+        bytes[10] = 3;
+        let bad = AdtsFrame::inspect_slice(&bytes);
+        assert!(bad.parsed.is_err());
+        assert_eq!(bad.tree.diagnostics[0].span.byte_range(), 9..11);
+    }
+
+    #[test]
+    fn optional_single_crc_and_unprotected_multiple_blocks_do_not_change_payload_bytes() {
+        let crc = [
+            0xff, 0xf0, 0x4c, 0x80, 1, 0x7f, 0xfc, 0x12, 0x34, 0xaa, 0xbb,
+        ];
+        let report = AdtsFrame::inspect_slice(&crc);
+        assert_eq!(report.parsed.unwrap().crc_check, Some(0x1234));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("raw_data_block")
+                .unwrap()
+                .span
+                .byte_range(),
+            9..11
+        );
+        let mut two = SINGLE;
+        two[6] |= 1;
+        let report = AdtsFrame::inspect_slice(&two);
+        assert_eq!(report.parsed.unwrap().header.block_count(), 2);
+        assert!(report.tree.find_by_path("raw_data_block").is_none());
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("raw_data_blocks")
+                .unwrap()
+                .span
+                .byte_range(),
+            7..9
+        );
+    }
+
+    #[test]
+    fn all_short_prefixes_retain_their_truncation_diagnostic() {
+        for len in 0..MULTI.len() {
+            let short = &MULTI[..len];
+            let report = AdtsFrame::inspect_slice(short);
+            assert!(report.parsed.is_err() && AdtsFrame::parse(short).is_err());
+            let root = report.tree.root().unwrap();
+            assert_eq!(root.status, NodeStatus::Truncated, "prefix {len}");
+            assert_eq!(root.span.byte_range(), 0..len);
+            assert_eq!(report.tree.diagnostics.len(), 1);
+            if len >= 3 {
+                assert!(
+                    report
+                        .tree
+                        .find_by_path("sampling_frequency_index")
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_positions_and_header_fields_are_localized() {
+        for (index, value, name) in [
+            (0, 0, "syncword"),
+            (1, 0xf2, "layer"),
+            (2, 0x7c, "sampling_frequency_index"),
+            (8, 2, "raw_data_block_position"),
+            (8, 7, "raw_data_block_position"),
+            (7, 0xff, "raw_data_block_position"),
+        ] {
+            let mut bytes = MULTI;
+            bytes[index] = value;
+            let report = AdtsFrame::inspect_slice(&bytes);
+            assert!(report.parsed.is_err() && AdtsFrame::parse(&bytes).is_err());
+            let node = report.tree.find_by_path(name).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        }
+    }
+}

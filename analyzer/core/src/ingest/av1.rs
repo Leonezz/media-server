@@ -1,9 +1,14 @@
-use std::ops::Range;
-
-use codec_av1::obu::{Av1Obu, Av1ObuType};
+use codec_av1::{
+    obu::{Av1Obu, Av1ObuType},
+    seq::{Av1SequenceHeader, is_av1_frame_obu_keyframe},
+};
 use codec_vp8::frame::Vp8FrameHeader;
 use codec_vp9::header::Vp9FrameHeader;
-use wire_codec::{ByteReader, WireDecode};
+use tokio_util::bytes::Bytes;
+use wire_codec::{
+    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireCodecError, WireCodecResult, WireDecode,
+    WireInspect, WireSchema,
+};
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -16,33 +21,122 @@ use crate::{
 };
 
 const IVF_HEADER_LEN: usize = 32;
-const IVF_FRAME_HEADER_LEN: usize = 12;
 
-/// Ingest an IVF container (`DKIF`, 32-byte file header + 12-byte frame headers) carrying AV1/VP8/VP9.
+#[derive(WireSchema)]
+#[wire(name = "ivf_header")]
+#[wire_transient(signature)]
+#[wire_transient(version)]
+#[wire_transient(frame_count)]
+#[wire_transient(reserved)]
+#[wire_transient(extension)]
+pub(crate) struct IvfHeader {
+    header_size: usize,
+    fourcc: [u8; 4],
+    width: u16,
+    height: u16,
+    timebase_denominator: u32,
+    timebase_numerator: u32,
+}
+
+impl WireInspect for IvfHeader {
+    type Error = WireCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> WireCodecResult<Self> {
+        let f = Self::F;
+        if c.array::<4>(f.signature)? != *b"DKIF" {
+            return Err(WireCodecError::InvalidData("missing DKIF signature"));
+        }
+        c.annotate_field(f.signature, || (SyntaxValue::Text("DKIF".into()), None));
+        c.u16_le(f.version)?;
+        let header_size = usize::from(c.u16_le(f.header_size)?).max(IVF_HEADER_LEN);
+        let fourcc = c.array::<4>(f.fourcc)?;
+        if let Ok(name) = std::str::from_utf8(&fourcc) {
+            c.annotate_field(f.fourcc, || {
+                (SyntaxValue::Text(name.to_owned().into()), None)
+            });
+        }
+        let width = c.u16_le(f.width)?;
+        let height = c.u16_le(f.height)?;
+        let timebase_denominator = c.u32_le(f.timebase_denominator)?;
+        let timebase_numerator = c.u32_le(f.timebase_numerator)?;
+        c.u32_le(f.frame_count)?;
+        c.u32_le(f.reserved)?;
+        if header_size > IVF_HEADER_LEN {
+            c.advance(f.extension, header_size - IVF_HEADER_LEN)?;
+        }
+        Ok(Self {
+            header_size,
+            fourcc,
+            width,
+            height,
+            timebase_denominator,
+            timebase_numerator,
+        })
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "ivf_frame")]
+#[wire_transient(payload)]
+pub(crate) struct IvfFrame {
+    frame_size: u32,
+    timestamp: u64,
+}
+
+impl IvfFrame {
+    // Ingestion only needs the prefix. Retain short payloads for inspection.
+    fn read_header(c: &mut impl ByteCursor) -> WireCodecResult<Self> {
+        Ok(Self {
+            frame_size: c.u32_le(Self::F.frame_size)?,
+            timestamp: c.u64_le(Self::F.timestamp)?,
+        })
+    }
+}
+
+impl WireInspect for IvfFrame {
+    type Error = WireCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> WireCodecResult<Self> {
+        let frame = Self::read_header(c)?;
+        c.bytes(Self::F.payload, frame.frame_size as usize)?;
+        Ok(frame)
+    }
+}
+
+/// Ingest an IVF container (`DKIF` file header + 12-byte frame headers) carrying AV1/VP8/VP9.
 pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
-    if bytes.len() < IVF_HEADER_LEN || &bytes[..4] != b"DKIF" {
-        return Err(AnalyzerError::ParseFailed {
-            context: "IVF header".to_owned(),
-            detail: "missing DKIF magic or truncated 32-byte header".to_owned(),
-        });
-    }
-
-    let fourcc = &bytes[8..12];
-    let codec = match fourcc {
+    let header = match IvfHeader::decode_wire(&mut ByteReader::from_slice(bytes)) {
+        Ok(header) => header,
+        Err(WireCodecError::UnexpectedEof { .. }) if bytes.starts_with(b"DKIF") => {
+            return Ok(IngestDraft {
+                container_header_range: Some(0..bytes.len()),
+                ..Default::default()
+            });
+        }
+        Err(err) => {
+            return Err(AnalyzerError::ParseFailed {
+                context: "IVF header".to_owned(),
+                detail: err.to_string(),
+            });
+        }
+    };
+    let codec = match &header.fourcc {
         b"AV01" => CodecKind::Av1,
         b"VP80" => CodecKind::Vp8,
         b"VP90" => CodecKind::Vp9,
         other => CodecKind::Unknown(String::from_utf8_lossy(other).into_owned()),
     };
-    let width = u16::from_le_bytes([bytes[12], bytes[13]]) as u32;
-    let height = u16::from_le_bytes([bytes[14], bytes[15]]) as u32;
-    let tb_den = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]).max(1);
-    let tb_num = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]).max(1);
+    let width = u32::from(header.width);
+    let height = u32::from(header.height);
+    let tb_den = header.timebase_denominator.max(1);
+    let tb_num = header.timebase_numerator.max(1);
 
     let track_id = TrackId(0);
     let mut draft = IngestDraft {
-        container_header_range: Some(0..IVF_HEADER_LEN),
+        container_header_range: Some(0..header.header_size),
         tracks: vec![MediaTrack {
             id: track_id,
             kind: TrackKind::Video,
@@ -58,28 +152,31 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
         ..Default::default()
     };
 
-    let mut offset = IVF_HEADER_LEN;
+    let mut offset = header.header_size;
     let mut gop_index = 0u32;
+    let mut av1 = Av1Index::default();
 
-    while offset + IVF_FRAME_HEADER_LEN <= bytes.len() {
-        let frame_size = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
-        let pts_ticks = u64::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-            bytes[offset + 8],
-            bytes[offset + 9],
-            bytes[offset + 10],
-            bytes[offset + 11],
-        ]);
-        let payload_start = offset + IVF_FRAME_HEADER_LEN;
-        let declared_end = payload_start.saturating_add(frame_size);
+    while offset < bytes.len() {
+        let mut reader = ByteReader::from_slice(&bytes[offset..]);
+        let Ok(frame) = IvfFrame::read_header(&mut reader) else {
+            let index = draft.packets.len();
+            draft.packets.push(PacketRecord {
+                id: PacketId(index as u32),
+                index,
+                arrival_us: draft.packets.last().map_or(0, |p| p.arrival_us),
+                protocol: "IVF".into(),
+                seq: Some(index as u32),
+                byte_range: offset..bytes.len(),
+                frame_id: None,
+                extra_frame_ids: Vec::new(),
+                inspect_target: InspectTarget::IvfFrame,
+                summary: "Truncated IVF frame header".into(),
+            });
+            break;
+        };
+        let pts_ticks = frame.timestamp;
+        let payload_start = bytes.len() - reader.remaining();
+        let declared_end = payload_start.saturating_add(frame.frame_size as usize);
         let truncated = declared_end > bytes.len();
         let payload_end = declared_end.min(bytes.len());
         let frame_range = offset..payload_end;
@@ -101,14 +198,12 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
         let mut is_key = false;
         let mut is_corrupted = truncated;
         let mut sub_units = Vec::new();
-        let mut inspect_target = InspectTarget::RawBytes;
 
         let summary = match codec {
             CodecKind::Av1 => {
-                inspect_target = InspectTarget::Av1Obu;
-                let (key, err) = collect_av1_subunits(
-                    source,
-                    payload_range.clone(),
+                let (key, err) = av1.collect_payload(
+                    source.slice_bytes(payload_range.clone())?,
+                    payload_start,
                     frame_id,
                     &mut draft.sub_units,
                     &mut sub_units,
@@ -116,14 +211,13 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                 is_key = key;
                 is_corrupted |= err;
                 format!(
-                    "IVF AV1 frame #{} ({} OBUs, {}B)",
+                    "IVF AV1 frame #{} ({} units, {}B)",
                     draft.frames.len(),
                     sub_units.len(),
                     payload.len()
                 )
             }
             CodecKind::Vp8 => {
-                inspect_target = InspectTarget::Vp8Frame;
                 if let Ok(hdr) = Vp8FrameHeader::inspect(payload) {
                     is_key = hdr.kind.frame_type().is_keyframe();
                 } else {
@@ -146,10 +240,7 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                 }
             }
             CodecKind::Vp9 => {
-                inspect_target = InspectTarget::Vp9FrameHeader;
-                if let Ok(hdr) =
-                    <Vp9FrameHeader as wire_codec::WireInspect>::inspect_slice(payload).parsed
-                {
+                if let Ok(hdr) = Vp9FrameHeader::inspect(payload) {
                     is_key = hdr.is_keyframe();
                 } else {
                     is_corrupted = true;
@@ -186,7 +277,7 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             byte_range: frame_range.clone(),
             frame_id: Some(frame_id),
             extra_frame_ids: Vec::new(),
-            inspect_target,
+            inspect_target: InspectTarget::IvfFrame,
             summary: summary.clone(),
         });
 
@@ -255,6 +346,7 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut offset = 0usize;
     let mut pts_ms = 0i64;
     let mut gop_index = 0u32;
+    let mut av1 = Av1Index::default();
 
     while !reader.is_empty() {
         let start = offset;
@@ -305,54 +397,26 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
 
         let obu_type = obu.header.obu_type;
         let is_config = obu_type == Av1ObuType::SequenceHeader;
-        let is_key = is_config || obu_type == Av1ObuType::TemporalDelimiter;
+        let is_key = av1.is_keyframe(&obu);
         if is_key {
             gop_index = gop_index.saturating_add(1);
         }
 
         let frame_id = FrameId(draft.frames.len() as u32);
         let pkt_id = PacketId(draft.packets.len() as u32);
-        let sub_id = SubUnitId(draft.sub_units.len() as u32);
         let range = start..end;
-        let mut sub_units = vec![sub_id];
-
-        draft.sub_units.push(SubUnit {
-            id: sub_id,
+        let mut sub_units = Vec::new();
+        index_obu(
+            &obu,
+            range.clone(),
             frame_id,
-            kind: SubUnitKind::Av1Obu {
-                obu_type: obu_type.as_u8(),
-            },
-            label: format!("OBU {:?} ({consumed}B)", obu_type),
-            byte_range: range.clone(),
-            inspect_target: InspectTarget::Av1Obu,
-        });
-
-        if is_config && !obu.payload.is_empty() {
-            let payload_start = end - obu.payload.len();
-            let seq_sub_id = SubUnitId(draft.sub_units.len() as u32);
-            draft.sub_units.push(SubUnit {
-                id: seq_sub_id,
-                frame_id,
-                kind: SubUnitKind::Av1SequenceHeader,
-                label: format!("AV1 Sequence Header ({}B)", obu.payload.len()),
-                byte_range: payload_start..end,
-                inspect_target: InspectTarget::Av1SequenceHeader,
-            });
-            sub_units.push(seq_sub_id);
-        }
-
+            &mut draft.sub_units,
+            &mut sub_units,
+        );
         let kind = if is_config {
             FrameKind::Config
-        } else if obu_type == Av1ObuType::Frame || obu_type == Av1ObuType::FrameHeader {
-            if draft
-                .frames
-                .last()
-                .is_some_and(|f| f.kind == FrameKind::Config)
-            {
-                FrameKind::VideoKey
-            } else {
-                FrameKind::VideoDelta
-            }
+        } else if is_key {
+            FrameKind::VideoKey
         } else {
             FrameKind::VideoDelta
         };
@@ -398,66 +462,103 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     Ok(draft)
 }
 
-fn collect_av1_subunits(
-    source: &ByteSource,
-    payload_range: Range<usize>,
-    frame_id: FrameId,
-    sub_units: &mut crate::SnapshotVec<SubUnit>,
-    out_ids: &mut Vec<SubUnitId>,
-) -> (bool, bool) {
-    let Ok(buf) = source.slice_bytes(payload_range.clone()) else {
-        return (false, true);
-    };
-    let mut reader = ByteReader::from_bytes(buf);
-    let mut offset = payload_range.start;
-    let mut is_key = false;
-    let mut has_error = false;
+/// Sequence state needed to interpret the first bits of a frame OBU.
+#[derive(Default)]
+pub struct Av1Index {
+    reduced_still_picture_header: bool,
+}
 
-    while !reader.is_empty() {
-        let start = offset;
-        let prev_rem = reader.remaining();
-        match Av1Obu::decode(&mut reader) {
-            Ok(obu) => {
-                let consumed = prev_rem - reader.remaining();
-                let end = start + consumed;
-                offset = end;
-
-                if obu.header.obu_type == Av1ObuType::SequenceHeader {
-                    is_key = true;
-                }
-                let sub_id = SubUnitId(sub_units.len() as u32);
-                sub_units.push(SubUnit {
-                    id: sub_id,
-                    frame_id,
-                    kind: SubUnitKind::Av1Obu {
-                        obu_type: obu.header.obu_type.as_u8(),
-                    },
-                    label: format!("OBU {:?} ({consumed}B)", obu.header.obu_type),
-                    byte_range: start..end,
-                    inspect_target: InspectTarget::Av1Obu,
-                });
-                out_ids.push(sub_id);
-
-                if obu.header.obu_type == Av1ObuType::SequenceHeader && !obu.payload.is_empty() {
-                    let payload_start = end - obu.payload.len();
-                    let seq_id = SubUnitId(sub_units.len() as u32);
-                    sub_units.push(SubUnit {
-                        id: seq_id,
-                        frame_id,
-                        kind: SubUnitKind::Av1SequenceHeader,
-                        label: format!("AV1 SequenceHeader ({}B)", obu.payload.len()),
-                        byte_range: payload_start..end,
-                        inspect_target: InspectTarget::Av1SequenceHeader,
-                    });
-                    out_ids.push(seq_id);
-                }
+impl Av1Index {
+    fn is_keyframe(&mut self, obu: &Av1Obu) -> bool {
+        match obu.header.obu_type {
+            Av1ObuType::SequenceHeader => {
+                self.reduced_still_picture_header =
+                    Av1SequenceHeader::from_obu(obu).is_ok_and(|s| s.reduced_still_picture_header);
+                false
             }
-            Err(_) => {
-                has_error = true;
-                break;
+            Av1ObuType::Frame | Av1ObuType::FrameHeader => {
+                is_av1_frame_obu_keyframe(&obu.payload, self.reduced_still_picture_header)
             }
+            _ => false,
         }
     }
 
-    (is_key, has_error)
+    /// Index low-overhead OBUs at absolute source offsets.
+    /// Returns (contains a key frame, encountered a malformed OBU).
+    pub fn collect_payload(
+        &mut self,
+        payload: Bytes,
+        payload_start: usize,
+        frame_id: FrameId,
+        sub_units: &mut crate::SnapshotVec<SubUnit>,
+        out_ids: &mut Vec<SubUnitId>,
+    ) -> (bool, bool) {
+        let mut reader = ByteReader::from_bytes(payload);
+        let mut offset = payload_start;
+        let mut is_key = false;
+        while !reader.is_empty() {
+            let remaining = reader.remaining();
+            let Ok(obu) = Av1Obu::decode(&mut reader) else {
+                return (is_key, true);
+            };
+            let end = offset + (remaining - reader.remaining());
+            is_key |= self.is_keyframe(&obu);
+            index_obu(&obu, offset..end, frame_id, sub_units, out_ids);
+            offset = end;
+        }
+        (is_key, false)
+    }
+}
+
+fn index_obu(
+    obu: &Av1Obu,
+    range: std::ops::Range<usize>,
+    frame_id: FrameId,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
+    out_ids: &mut Vec<SubUnitId>,
+) {
+    let obu_type = obu.header.obu_type;
+    let id = SubUnitId(sub_units.len() as u32);
+    let end = range.end;
+    sub_units.push(SubUnit {
+        id,
+        frame_id,
+        kind: SubUnitKind::Av1Obu {
+            obu_type: obu_type.as_u8(),
+        },
+        label: format!("OBU {obu_type:?} ({}B)", range.len()),
+        byte_range: range,
+        inspect_target: InspectTarget::Av1Obu,
+    });
+    out_ids.push(id);
+    if obu_type == Av1ObuType::SequenceHeader && !obu.payload.is_empty() {
+        let id = SubUnitId(sub_units.len() as u32);
+        sub_units.push(SubUnit {
+            id,
+            frame_id,
+            kind: SubUnitKind::Av1SequenceHeader,
+            label: format!("AV1 Sequence Header ({}B)", obu.payload.len()),
+            byte_range: end - obu.payload.len()..end,
+            inspect_target: InspectTarget::Av1SequenceHeader,
+        });
+        out_ids.push(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_key_frame_obus_start_a_gop() {
+        let bytes = Bytes::from_static(&[0x12, 0, 0x32, 1, 0x20, 0x1a, 1, 0, 0x32, 1, 0x80]);
+        let source = ByteSource::from_bytes("frames.obu", bytes);
+        let draft = ingest_av1_obu(&source).unwrap();
+        assert_eq!(
+            draft.frames.iter().map(|f| f.gop_index).collect::<Vec<_>>(),
+            [0, 0, 1, 1]
+        );
+        assert_eq!(draft.frames[1].kind, FrameKind::VideoDelta);
+        assert_eq!(draft.frames[2].kind, FrameKind::VideoKey);
+        assert_eq!(draft.frames[3].kind, FrameKind::VideoDelta);
+    }
 }

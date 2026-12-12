@@ -13,11 +13,11 @@ pub mod ptl;
 mod tests {
     use std::num::NonZeroU32;
 
-    use wire_codec::{WireDecode, WireEncode};
+    use wire_codec::{BitPos, NodeStatus, WireDecode, WireEncode, WireInspect, WireInspectWith};
 
     use crate::{
         errors::HevcCodecError,
-        hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize},
+        hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize, HvccNaluStream},
         nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
         params::{HevcConformanceWindow, HevcMaxLayersMinus1, HevcPps, HevcSps, HevcVps},
         ptl::{HevcConstraintFlags, HevcProfileTierLevel},
@@ -117,11 +117,113 @@ mod tests {
     }
 
     #[test]
+    fn hvcc_nested_parameter_sets_keep_wire_offsets_and_unparsed_bytes() {
+        let sps = HevcSps::minimal_main(
+            NonZeroU32::new(1920).unwrap(),
+            NonZeroU32::new(1080).unwrap(),
+            HevcProfileTierLevel::default(),
+        );
+        let vps = HevcVps::default().to_nalu().encode_to_bytes().unwrap();
+        let sps_bytes = sps.to_nalu().encode_to_bytes().unwrap();
+        let pps = HevcPps::default().to_nalu().encode_to_bytes().unwrap();
+        let record = HevcDecoderConfigurationRecord::from_parameter_sets(
+            vec![vps],
+            vec![sps_bytes.clone()],
+            vec![pps.clone()],
+            &sps,
+        );
+        let report =
+            HevcDecoderConfigurationRecord::inspect_bytes(record.encode_to_bytes().unwrap());
+        assert_eq!(report.parsed.unwrap(), record);
+        assert!(report.tree.diagnostics.is_empty());
+        for (i, name) in ["vps_rbsp", "sps_rbsp", "pps_rbsp"].iter().enumerate() {
+            let path = format!("arrays[{i}].nalus[0].hevc_nalu");
+            let header = report
+                .tree
+                .find_by_path(&format!("{path}.nalu_header"))
+                .unwrap();
+            let rbsp = report.tree.find_by_path(&format!("{path}.{name}")).unwrap();
+            assert_eq!(header.span.end, rbsp.span.start);
+        }
+        let standalone = HevcNalUnit::inspect_bytes(sps_bytes);
+        let field = "sps_rbsp.pic_width_in_luma_samples";
+        let offset = report
+            .tree
+            .find_by_path("arrays[1].nalus[0].nal_unit")
+            .unwrap()
+            .span
+            .start
+            .byte;
+        assert_eq!(
+            report.tree.find_by_path(field).unwrap().span,
+            standalone
+                .tree
+                .find_by_path(field)
+                .unwrap()
+                .span
+                .shifted_bytes(offset)
+        );
+        assert!(!standalone.tree.ebsp_escapes.is_empty());
+        for byte in standalone.tree.ebsp_escapes {
+            assert!(report.tree.ebsp_escapes.contains(&(byte + offset)));
+        }
+        let standalone = HevcNalUnit::inspect_bytes(pps.clone());
+        let prefix = standalone.tree.find_by_path("pps_rbsp").unwrap();
+        assert_eq!(prefix.span.end, BitPos::new(2, 7));
+        let raw = standalone.tree.find_by_path("ebsp_payload").unwrap();
+        assert_eq!(raw.span.byte_range(), 2..pps.len());
+        assert_eq!(standalone.parsed.unwrap().payload, pps.slice(2..));
+    }
+
+    #[test]
+    fn hvcc_length_prefixes_bound_nalus_and_report_partial_entries() {
+        let pps = HevcPps::default().to_nalu().encode_to_bytes().unwrap();
+        for width in [1, 2, 4] {
+            let mut bytes = Vec::new();
+            for nalu in [&[0x26, 1, 0xaa][..], &pps[..]] {
+                bytes.extend_from_slice(&(nalu.len() as u32).to_be_bytes()[4 - width..]);
+                bytes.extend_from_slice(nalu);
+            }
+            let report = HvccNaluStream::inspect_slice_with(&bytes, width as u8);
+            assert_eq!(report.parsed.unwrap().nalus.len(), 2);
+            let first = report
+                .tree
+                .find_by_path("entry[0].nalu.ebsp_payload")
+                .unwrap();
+            assert_eq!(first.span.byte_range(), width + 2..width + 3);
+            let second = report.tree.find_by_path("entry[1].nalu.pps_rbsp").unwrap();
+            assert_eq!(second.span.start, BitPos::from_byte(2 * width + 5));
+            for extra in 1..width {
+                let mut tail = bytes.clone();
+                tail.resize(bytes.len() + extra, 0);
+                let broken = HvccNaluStream::inspect_bytes_with(tail.into(), width as u8);
+                assert!(broken.parsed.is_err());
+                let length = broken.tree.find_by_path("entry[2].nalu_length").unwrap();
+                assert_eq!(length.status, NodeStatus::Truncated);
+                assert_eq!(length.span.byte_range(), bytes.len()..bytes.len() + extra);
+                assert_eq!(broken.tree.diagnostics[0].node_id, length.id);
+            }
+            bytes.pop();
+            let broken = HvccNaluStream::inspect_bytes_with(bytes.into(), width as u8);
+            assert!(broken.parsed.is_err());
+            assert_eq!(
+                broken.tree.find_by_path("entry[1].nalu").unwrap().status,
+                NodeStatus::Truncated
+            );
+        }
+        for width in [0, 3, 5] {
+            assert!(
+                HvccNaluStream::inspect_slice_with(&[], width)
+                    .parsed
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn test_hevc_sps_wire_inspect_ebsp_0x03_spans_and_invalid_field_pinning() {
         use std::borrow::Cow;
-        use wire_codec::{
-            BitCoding, BitHit, BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxValue, WireInspect,
-        };
+        use wire_codec::{BitCoding, BitHit, BitWrite, MsbBitWriter, SyntaxValue};
 
         let ptl = HevcProfileTierLevel::default();
         let mut sps = HevcSps::minimal_main(
@@ -204,7 +306,7 @@ mod tests {
         .encode_to_bytes()
         .unwrap();
 
-        let bad_report = HevcSps::inspect_bytes(bad_nalu);
+        let bad_report = HevcSps::inspect_bytes(bad_nalu.clone());
         assert!(bad_report.parsed.is_err());
         // Preceding PTL must still be completely intact!
         assert_eq!(
@@ -224,5 +326,33 @@ mod tests {
         assert_eq!(bad_sps_id.coding, BitCoding::Ue);
         assert_eq!(bad_sps_id.value, SyntaxValue::UInt(20));
         assert_eq!(bad_report.tree.diagnostics[0].node_id, bad_sps_id.id);
+
+        // A bad inner field must keep its diagnostic without blocking later NALs.
+        let record = HevcDecoderConfigurationRecord::from_parameter_sets(
+            vec![],
+            vec![bad_nalu, sps.to_nalu().encode_to_bytes().unwrap()],
+            vec![],
+            &sps,
+        );
+        let raw = record.encode_to_bytes().unwrap();
+        assert_eq!(
+            HevcDecoderConfigurationRecord::decode_from_bytes(raw.clone()).unwrap(),
+            record
+        );
+        let nested = HevcDecoderConfigurationRecord::inspect_bytes(raw);
+        assert_eq!(nested.parsed.unwrap(), record);
+        let diagnostic = &nested.tree.diagnostics[0];
+        let base = (HevcDecoderConfigurationRecord::FIXED_HEADER_LEN + 3 + 2) as u32;
+        assert_eq!(diagnostic.span, bad_sps_id.span.shifted_bytes(base));
+        assert_eq!(
+            nested.tree.get(diagnostic.node_id).unwrap().name(),
+            "sps_seq_parameter_set_id"
+        );
+        assert!(
+            nested
+                .tree
+                .find_by_path("arrays[0].nalus[1].hevc_nalu.sps_rbsp.cropped_resolution")
+                .is_some()
+        );
     }
 }
