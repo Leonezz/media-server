@@ -87,6 +87,28 @@ impl fmt::Display for PictureReferences {
 }
 
 impl PictureReferences {
+    fn slots(&self) -> impl Iterator<Item = &Option<FrameId>> {
+        self.slices.iter().flat_map(|s| s.lists.iter().flatten())
+    }
+
+    /// Count unavailable active L0/L1 slots across every slice segment,
+    /// including repetitions. A retained RPS entry alone is not a slot.
+    pub fn missing_slot_count(&self) -> usize {
+        self.slots().filter(|slot| slot.is_none()).count()
+    }
+
+    /// Leading pictures skipped when decoding from a random access point can
+    /// refer outside the capture. Their lists remain available for inspection.
+    pub fn skipped_rasl(&self) -> bool {
+        matches!(
+            self.details,
+            PictureDetails::Hevc {
+                skipped_rasl: true,
+                ..
+            }
+        )
+    }
+
     /// The RPS includes pictures retained for later use even when no active
     /// list selects them. Keep absolute POCs distinct from LSB-only targets.
     pub fn rps_summary(&self) -> Option<String> {
@@ -153,12 +175,17 @@ enum Tracker {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(super) struct ReferenceIndex {
+pub(crate) struct ReferenceIndex {
     tracks: HashMap<TrackId, Tracker>,
     pictures: HashMap<FrameId, Result<Arc<PictureReferences>, Arc<str>>>,
+    dependents: HashMap<FrameId, SnapshotVec<FrameId>>,
 }
 
 impl ReferenceIndex {
+    pub(crate) fn picture(&self, id: FrameId) -> Option<&PictureReferences> {
+        self.pictures.get(&id)?.as_deref().ok()
+    }
+
     pub(super) fn observe(
         &mut self,
         frame: &MediaFrame,
@@ -211,6 +238,18 @@ impl ReferenceIndex {
                 .entry(track)
                 .or_insert_with(|| Tracker::new(&frame.codec));
             let result = tracker.push(frame, &slices, source, parameters);
+            if let Ok(picture) = &result
+                && !picture.skipped_rasl()
+            {
+                // Each frame is indexed once in decoding order. Multiple slots
+                // and slices can name the same picture, so only append it once.
+                for &candidate in picture.slots().flatten() {
+                    let dependents = self.dependents.entry(candidate).or_default();
+                    if dependents.last() != Some(&frame.id) {
+                        dependents.push(frame.id);
+                    }
+                }
+            }
             self.pictures
                 .insert(frame.id, result.map(Arc::new).map_err(Arc::from));
         }
@@ -343,7 +382,18 @@ fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
 impl AnalysisSession {
     /// None for non-pictures or if the current prediction chain is unavailable.
     pub fn picture_references(&self, id: FrameId) -> Option<&PictureReferences> {
-        self.index.references.pictures.get(&id)?.as_deref().ok()
+        self.index.references.picture(id)
+    }
+
+    /// Pictures whose active lists include this candidate, once per picture
+    /// in decoding order. This excludes skipped RASLs and retained-only RPS
+    /// entries. It does not imply a block actually used the candidate.
+    pub fn reference_dependents(&self, id: FrameId) -> &SnapshotVec<FrameId> {
+        self.index
+            .references
+            .dependents
+            .get(&id)
+            .unwrap_or(&super::NO_FRAMES)
     }
 
     pub fn reference_error(&self, id: FrameId) -> Option<&str> {
@@ -401,6 +451,17 @@ mod tests {
         assert_eq!(picture.poc, 2);
         assert!(!picture.is_reference);
         assert_eq!(picture.slices.len(), 2);
+        assert_eq!(picture.missing_slot_count(), 0);
+        // Both slices use the same candidates, but each has just one edge to B.
+        assert_eq!(
+            session.reference_dependents(FrameId(2)),
+            &SnapshotVec::from(vec![FrameId(3), FrameId(4)])
+        );
+        assert_eq!(
+            session.reference_dependents(FrameId(3)),
+            &SnapshotVec::from(vec![FrameId(4)])
+        );
+        assert!(session.reference_dependents(FrameId(4)).is_empty());
         for (i, slice) in picture.slices.iter().enumerate() {
             assert_eq!(slice.sub_unit_id, session.frames[4].sub_units[i + 1]);
             assert_eq!(
@@ -510,6 +571,29 @@ mod tests {
             .unwrap();
         assert!(filter.matches(&full.frames[10], &full));
 
+        // A CRA retains the old pictures without selecting them. The following
+        // RASLs do select them when the preceding GOP was captured.
+        let previous = full.reference_dependents(FrameId(3));
+        assert!(!previous.iter().any(|&id| id == FrameId(9)));
+        assert!(previous.iter().any(|&id| id == FrameId(10)));
+
+        let missing = FilterExpr::parse("frame.missing_refs > 0")
+            .unwrap()
+            .unwrap();
+        // Remove the POC 4 picture. The B picture at POC 2 still has its
+        // earlier reference, while the L1 slot is now missing.
+        let with_gap = [sps, pps, nalus[2], nalus[4]];
+        let gap = analyze(&with_gap);
+        let b = gap.picture_references(FrameId(3)).unwrap();
+        assert_eq!(b.slices[0].lists, [vec![f(2)], vec![None]]);
+        assert_eq!(b.missing_slot_count(), 1);
+        assert!(missing.matches(&gap.frames[3], &gap));
+        assert!(!missing.matches(&full.frames[4], &full));
+        assert_eq!(
+            gap.reference_dependents(FrameId(2)).first(),
+            Some(&FrameId(3))
+        );
+
         let partial = analyze(&nalus[7..]);
         let pic = |id| partial.picture_references(FrameId(id)).unwrap();
         assert!(matches!(
@@ -523,6 +607,19 @@ mod tests {
         assert_eq!(pic(4).slices[0].lists[1], [f(3), f(2)]);
         assert_eq!(pic(6).poc, 12);
         assert_eq!(pic(6).slices[0].lists[0], [f(2)]);
+        assert_eq!(pic(3).missing_slot_count(), 3);
+        assert!(!missing.matches(&partial.frames[3], &partial));
+        assert!(
+            partial
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "MISSING_REFERENCE")
+        );
+        assert_eq!(
+            partial.reference_dependents(FrameId(2)),
+            &SnapshotVec::from(vec![FrameId(6)])
+        );
+        assert!(partial.reference_dependents(FrameId(3)).is_empty());
     }
 
     #[test]
@@ -537,7 +634,7 @@ mod tests {
         }
         let mut builder =
             SessionBuilder::new(InputFormat::AnnexBH264, SessionOrigin::LiveTransport);
-        let tail = draft.frames.split_off(6);
+        let tail = draft.frames.split_off(8);
         let prefix = builder.snapshot_appended(bytes.clone(), &mut draft);
         for frame in tail {
             draft.frames.push(frame);
@@ -554,6 +651,19 @@ mod tests {
                 [vec![Some(FrameId(idr))], vec![Some(FrameId(p))]]
             );
             assert_eq!(Some(picture), offline.picture_references(FrameId(i)));
+            let idr = FrameId(idr);
+            assert_eq!(
+                prefix.reference_dependents(idr),
+                &SnapshotVec::from(vec![FrameId(p)])
+            );
+            assert_eq!(
+                appended.reference_dependents(idr),
+                &SnapshotVec::from(vec![FrameId(p), FrameId(i)])
+            );
+            assert_eq!(
+                appended.reference_dependents(idr),
+                offline.reference_dependents(idr)
+            );
         }
         draft.frames[6].is_corrupted = true;
         builder.reset_diagnostics();
@@ -561,6 +671,12 @@ mod tests {
         assert!(replay.reference_error(FrameId(6)).is_some());
         assert!(replay.reference_error(FrameId(8)).is_some());
         assert!(appended.picture_references(FrameId(8)).is_some());
+        assert!(replay.reference_dependents(FrameId(2)).is_empty());
+        assert_eq!(appended.reference_dependents(FrameId(2)).len(), 2);
+        assert_eq!(
+            replay.reference_dependents(FrameId(5)),
+            appended.reference_dependents(FrameId(5))
+        );
         assert_eq!(
             replay.picture_references(FrameId(9)),
             appended.picture_references(FrameId(9))

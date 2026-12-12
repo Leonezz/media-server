@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::TimelineItemCategory;
-use analyzer_core::{EntityAnchor, FrameId, LayerRole, PacketId};
+use analyzer_core::{EntityAnchor, FrameId, LayerRole, PacketId, SubUnitId};
 use serde::{Deserialize, Serialize};
 use wire_codec::NodeId;
 
@@ -262,11 +262,14 @@ impl Default for FrontendCapabilities {
     }
 }
 
-/// Single anchor + layer depth recorded in navigation history.
+/// Preserve the original anchor even after stepping between slices of a picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavEntry {
     pub anchor: EntityAnchor,
     pub role: LayerRole,
+    /// Stable across late packet links, unlike a slot or sibling index.
+    #[serde(default)]
+    pub codec_unit: Option<SubUnitId>,
 }
 
 /// Bounded browser-style Back/Forward anchor history stack per session.

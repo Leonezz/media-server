@@ -66,7 +66,7 @@ impl SessionBuilder {
         self.published = None;
     }
 
-    fn advance(&mut self, draft: &mut IngestDraft) {
+    fn advance(&mut self, draft: &mut IngestDraft, index: &SessionIndex) {
         let previous = if std::mem::take(&mut self.replay_pending) {
             self.frames_seen = 0;
             self.packets_seen = 0;
@@ -78,14 +78,19 @@ impl SessionBuilder {
         // Keep just the rule's originating entity internally. A frame's first packet
         // may change as earlier fragments arrive, and a packet may gain a frame.
         let before_frames = self.issues.len();
-        self.doctor.push_frames(
+        self.doctor.push_indexed_frames(
             &draft.tracks,
             draft.frames.tail_mut(self.frames_seen),
             &DoctorConfig::default(),
+            Some((&index.references, self.format)),
             &mut self.issues,
         );
-        for issue in &mut self.issues[before_frames..] {
-            issue.packet_id = None;
+        // Annex B has a fixed one-to-one NAL/packet mapping, so retain the
+        // offending slice packet even when an AUD or SEI precedes it.
+        if !self.format.is_annex_b() {
+            for issue in &mut self.issues[before_frames..] {
+                issue.packet_id = None;
+            }
         }
         let before_packets = self.issues.len();
         self.doctor
@@ -94,20 +99,32 @@ impl SessionBuilder {
             issue.frame_id = None;
         }
         if !previous.is_empty() {
-            // A replay visits all frames before all packets. Preserve the IDs that
-            // existing issue anchors refer to and append newly discovered events.
+            // Late damage can replace a missing-reference warning with a
+            // corruption error. Reserve surviving anchors before filling gaps
+            // with new events, since IDs are dense offsets in each snapshot.
             let old_ids: HashMap<_, _> = previous
                 .iter()
-                .map(|d| ((d.code.as_str(), d.frame_id, d.packet_id), d.id.0))
+                .map(|d| ((d.code.as_str(), d.frame_id, d.packet_id), d.id.0 as usize))
                 .collect();
-            self.issues.sort_by_cached_key(|d| {
+            let len = self.issues.len();
+            let old_id = |d: &DiagnosticIssue| {
                 old_ids
                     .get(&(d.code.as_str(), d.frame_id, d.packet_id))
-                    .map_or((true, d.id.0), |&id| (false, id))
-            });
-            for (index, issue) in self.issues.iter_mut().enumerate() {
-                issue.id = DiagnosticId(index as u32);
+                    .copied()
+                    .filter(|&id| id < len)
+            };
+            let mut reserved = vec![false; len];
+            for id in self.issues.iter().filter_map(old_id) {
+                reserved[id] = true;
             }
+            let mut free = (0..len).filter(|&id| !reserved[id]);
+            for issue in &mut self.issues {
+                let id = old_id(issue)
+                    .or_else(|| free.next())
+                    .expect("one ID per issue");
+                issue.id = DiagnosticId(id as u32);
+            }
+            self.issues.sort_unstable_by_key(|d| d.id);
         }
         self.frames_seen = draft.frames.len();
         self.packets_seen = draft.packets.len();
@@ -127,8 +144,8 @@ impl SessionBuilder {
         source: ByteSource,
         draft: &mut IngestDraft,
     ) -> AnalysisSession {
-        self.advance(draft);
-        let base = self.published.as_ref().filter(|s| {
+        let previous = self.published.take();
+        let base = previous.as_ref().filter(|s| {
             s.container_header_range == draft.container_header_range
                 && draft.tracks.starts_with(&s.tracks)
                 && s.sub_units.len() <= draft.sub_units.len()
@@ -136,6 +153,8 @@ impl SessionBuilder {
                 && s.signaling.len() <= draft.signaling.len()
                 && s.source.len() <= source.len()
         });
+        let index = SessionIndex::build_media(self.format, &source, draft, base);
+        self.advance(draft, &index);
         let mut diagnostics = base.map(|s| s.diagnostics.clone()).unwrap_or_default();
         let mut stable = true;
         for issue in &self.issues[diagnostics.len()..] {
@@ -149,29 +168,31 @@ impl SessionBuilder {
             }
             diagnostics.push(linked);
         }
-        let session = self.publish(source, draft.clone(), diagnostics, base, stable);
+        let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
         self.published = Some(session.clone());
         session
     }
 
     pub fn finish(mut self, source: ByteSource, mut draft: IngestDraft) -> AnalysisSession {
-        self.advance(&mut draft);
+        let index = SessionIndex::build_media(self.format, &source, &draft, None);
+        self.advance(&mut draft, &index);
         let mut diagnostics = SnapshotVec::default();
         for issue in std::mem::take(&mut self.issues) {
             diagnostics.push(link_issue(issue, &draft));
         }
-        self.publish(source, draft, diagnostics, None, false)
+        self.publish(source, draft, index, diagnostics, None, false)
     }
 
     fn publish(
         &self,
         source: ByteSource,
         draft: IngestDraft,
+        mut index: SessionIndex,
         diagnostics: SnapshotVec<DiagnosticIssue>,
         base: Option<&AnalysisSession>,
         stable: bool,
     ) -> AnalysisSession {
-        let index = SessionIndex::build(self.format, &source, &draft, &diagnostics, base);
+        index.append_issues(diagnostics.range(base.map_or(0, |s| s.diagnostics.len())..));
         let summary = index.summary(self.format, source.len(), &draft);
         AnalysisSession {
             append_base: base.filter(|_| stable).map(|s| s.revision),

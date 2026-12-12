@@ -205,9 +205,8 @@ impl SessionState {
             return Vec::new();
         };
         self.live.following = false;
-        self.selection.preferred_role = prev.role;
         let from = self.selection.anchor;
-        let effects = self.select_anchor(prev.anchor, false);
+        let effects = self.select_entry(&prev, false);
         // Returning from a full tag should reveal its fragment in the HTTP tree.
         if let (EntityAnchor::Packet(packet), EntityAnchor::Transport(_)) = (from, prev.anchor)
             && let Some(node) = self.inspect_view.as_ref().and_then(|view| {
@@ -229,8 +228,7 @@ impl SessionState {
             return Vec::new();
         };
         self.live.following = false;
-        self.selection.preferred_role = next.role;
-        self.select_anchor(next.anchor, false)
+        self.select_entry(&next, false)
     }
 
     pub fn toggle_track_filter(&mut self, track_id: TrackId) {

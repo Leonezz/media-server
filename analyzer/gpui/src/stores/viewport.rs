@@ -1,6 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use analyzer_app::TimelineItemCategory;
+use analyzer_core::{FrameId, SourceId, SubUnitId};
 use gpui::{Bounds, Pixels, Point, point, px, size};
 
 pub const TIMELINE_ITEM_GAP: f32 = 4.0;
@@ -27,12 +28,23 @@ pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemC
     right + TIMELINE_PAD_X
 }
 
+/// Follow jumps within one recording. Paging belongs to a particular slice,
+/// including when a live snapshot adds more reverse links to a pinned frame.
+#[derive(Clone, Copy)]
+pub struct ReferenceViewport {
+    pub source: SourceId,
+    pub frame: FrameId,
+    pub slice: Option<SubUnitId>,
+    pub pages: [usize; 2],
+}
+
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
 ///
 /// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and horizontal
 /// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
     pub video: VideoViewport,
+    pub reference_graph: Option<ReferenceViewport>,
     pub show_histogram: bool,
     pub show_audio_spectrum: bool,
     pub last_consumed_scroll_seq: u64,
@@ -51,6 +63,7 @@ impl Default for ViewportStore {
     fn default() -> Self {
         Self {
             video: VideoViewport::default(),
+            reference_graph: None,
             show_histogram: false,
             show_audio_spectrum: false,
             last_consumed_scroll_seq: 0,

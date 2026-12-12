@@ -1,5 +1,5 @@
 use analyzer_app::AppCommand;
-use analyzer_app::{StageDataKind, VideoMetaSummary, project_video_references};
+use analyzer_app::{StageDataKind, VideoMetaSummary, project_reference_graph};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
@@ -19,7 +19,7 @@ use crate::{
     components::StatusBadge,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
-        stage::render_entity_diagnostics,
+        stage::{references, render_entity_diagnostics},
     },
     slots::{StageShell, StageSlotContribution},
     stores::{AppServices, ViewportStore, viewport::VideoViewport},
@@ -129,9 +129,16 @@ fn render_video_stage(
     else {
         return div().into_any_element();
     };
-    let (track_id, nalu_chips, references) = {
-        let store = services.engine.read(cx);
-        let tab = store.active_tab();
+    let tab = services.engine.read(cx).active_tab();
+    let graph = project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack);
+    if let Some(graph) = &graph
+        && let Some(view) = vp
+            .reference_graph
+            .filter(|view| view.source == tab.session.source_id)
+    {
+        return references::render_graph(services, tab, graph, view, contributions);
+    }
+    let (track_id, nalu_chips) = {
         let track_id = tab.session.frame(frame_id).map(|f| f.track_id);
         let chips: Vec<_> = tab
             .session
@@ -140,9 +147,7 @@ fn render_video_stage(
             .take(6)
             .map(|su| (su.id, su.label.clone()))
             .collect();
-        let references =
-            project_video_references(&tab.session, frame_id, &tab.selection.lineage_stack);
-        (track_id, chips, references)
+        (track_id, chips)
     };
     let diag_card = render_entity_diagnostics(services, cx);
     let has_nalu_strip = !nalu_chips.is_empty() || track_id.is_some();
@@ -202,31 +207,20 @@ fn render_video_stage(
                 }),
         );
     }
-    if let Some(label) = references {
-        let mut detail = label.clone();
-        if let Some(picture) = services
-            .engine
-            .read(cx)
-            .active_tab()
-            .session
-            .picture_references(frame_id)
-        {
-            if let Some(rps) = picture.rps_summary() {
-                detail.push('\n');
-                detail.push_str(&rps);
-            }
-            detail.push_str("\nL0 and L1 show candidate frame IDs by reference index. ? means unavailable. Block usage is not decoded.");
-        }
+    if let Some(graph) = &graph {
+        body = body.child(references::render_strip(services, tab, graph));
+    } else if let Some(reason) = tab.session.reference_error(frame_id) {
+        let label = format!("References unavailable · {reason}");
         body = body.child(
             div()
-                .id("video-reference-lists")
+                .id("video-reference-error")
                 .w_full()
                 .flex_none()
                 .truncate()
                 .text_xs()
                 .text_color(colors::text_secondary())
-                .child(label)
-                .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx)),
+                .child(label.clone())
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
         );
     }
     if let Some(diag) = diag_card {

@@ -301,6 +301,15 @@ fn render_inspect_report(
         .map_or("Video", |frame| frame.codec.short_name());
     if let Some(picture) = session.picture_references(frame_id) {
         out.push_str(&format!("{codec} picture: {picture}\n"));
+        let dependents = session.reference_dependents(frame_id);
+        if !dependents.is_empty() {
+            use std::fmt::Write as _;
+            let _ = write!(out, "  Listed as a candidate by ({})", dependents.len());
+            for id in dependents {
+                let _ = write!(out, " #{}", id.0);
+            }
+            out.push('\n');
+        }
         if let Some(rps) = picture.rps_summary() {
             out.push_str(&format!("  {rps}\n"));
         }
@@ -334,6 +343,27 @@ mod tests {
                 matches!(cli.command, Command::Capture { strip_transport, .. } if strip_transport == strip)
             );
         }
+    }
+
+    #[test]
+    fn inspect_lists_each_later_picture_once_across_multiple_slices() {
+        let bytes = vec![
+            0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x25, 0xb0, 0x11, 0, 0, 3, 0, 1, 0, 0, 3, 0,
+            0x3c, 0x0f, 0x12, 0x26, 0xa0, 0, 0, 1, 0x68, 0xce, 0x0f, 0xc8, 0, 0, 1, 0x65, 0x88,
+            0x84, 0x3a, 0x26, 0x28, 0, 0, 1, 0x65, 0x62, 0x21, 0x0e, 0x89, 0x8a, 0, 0, 1, 0x41,
+            0x9a, 0x20, 0x26, 0x9c, 0, 0, 1, 0x41, 0x66, 0x88, 9, 0xa7,
+        ];
+        let session = AnalysisSession::from_bytes(
+            "two-slices.h264",
+            bytes.into(),
+            Some(std::path::Path::new("two-slices.h264")),
+        )
+        .unwrap();
+        let key = render_inspect_report(&session, FrameId(2), None, 0).unwrap();
+        assert!(key.contains("Listed as a candidate by (1) #3\n"));
+        let p = render_inspect_report(&session, FrameId(3), None, 0).unwrap();
+        assert_eq!(p.matches("L0 [#2]").count(), 2);
+        assert!(!p.contains("Listed as a candidate"));
     }
 
     #[test]

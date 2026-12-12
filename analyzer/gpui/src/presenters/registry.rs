@@ -303,10 +303,31 @@ mod tests {
         // Style override + fallback
         let base_key = reg.style.resolve(&StyleTarget::Frame {
             kind: FrameKind::VideoKey,
-            is_corrupted: false,
+            severity: None,
             is_propagated: false,
         });
         assert_eq!(base_key.badge, "KEY");
+        for (severity, accent) in [
+            (
+                analyzer_core::DiagnosticSeverity::Warning,
+                colors::warn_amber(),
+            ),
+            (
+                analyzer_core::DiagnosticSeverity::Error,
+                colors::error_crimson(),
+            ),
+            (
+                analyzer_core::DiagnosticSeverity::Info,
+                colors::config_cyan(),
+            ),
+        ] {
+            let token = reg.style.resolve(&StyleTarget::Frame {
+                kind: FrameKind::VideoDelta,
+                severity: Some(severity),
+                is_propagated: false,
+            });
+            assert_eq!(token.accent, accent);
+        }
 
         reg.register_style_rule(Arc::new(StubH264ColorRule));
         let overridden = reg

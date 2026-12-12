@@ -198,6 +198,21 @@ impl FieldRegistry {
                 },
                 BuiltinFieldEntry {
                     descriptor: FieldDescriptor {
+                        key: "frame.missing_refs",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Int,
+                        description: "Unavailable active L0/L1 slots across slices, excluding skipped HEVC RASLs",
+                        example: "frame.missing_refs > 0",
+                        enum_values: &[],
+                    },
+                    eval: |frame, session| {
+                        let picture = session.picture_references(frame.id)?;
+                        (!picture.skipped_rasl())
+                            .then(|| FieldValue::Int(picture.missing_slot_count() as i64))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
                         key: "frame.keyframe",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Bool,

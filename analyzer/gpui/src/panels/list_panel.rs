@@ -2,8 +2,8 @@ use analyzer_app::{
     AppCommand, ListViewTab, ScrollTarget, SessionState, TransportView, WorkspaceMode,
 };
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, InputFormat, MediaFrame, PacketId, SessionOrigin,
-    SignalingId, SubUnit, SubUnitId, SubUnitKind, TransportId,
+    AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, InputFormat, MediaFrame, PacketId,
+    SessionOrigin, SignalingId, SubUnit, SubUnitId, SubUnitKind, TransportId,
 };
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -853,7 +853,11 @@ impl ListPanel {
         let frame_idx = frame_id.0 as usize;
         let marker = frame_marker(tab, frame_idx);
 
-        let has_issue = frame.is_corrupted || tab.session.has_frame_issue(frame_id);
+        let severity = if frame.is_corrupted {
+            Some(DiagnosticSeverity::Error)
+        } else {
+            tab.session.frame_severity(frame_id)
+        };
         let total_drill = FrameChildren::new(&tab.session, frame).len();
 
         let frame_tok = cx
@@ -861,12 +865,12 @@ impl ListPanel {
             .style
             .resolve(&StyleTarget::Frame {
                 kind: frame.kind,
-                is_corrupted: has_issue,
+                severity,
                 is_propagated: frame.is_error_propagated,
             });
-        let badge = if has_issue {
+        let badge = if severity == Some(DiagnosticSeverity::Error) {
             StatusBadge::new(frame_tok.badge).danger()
-        } else if frame.is_error_propagated {
+        } else if frame.is_error_propagated || severity == Some(DiagnosticSeverity::Warning) {
             StatusBadge::new(frame_tok.badge).warn()
         } else {
             StatusBadge::custom(

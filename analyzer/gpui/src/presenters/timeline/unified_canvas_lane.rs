@@ -3,7 +3,7 @@ use std::{rc::Rc, sync::Arc};
 use analyzer_app::{
     AppCommand, TimelineCurveOverlay, TimelineDimension, TimelineItem, TimelineItemCategory,
 };
-use analyzer_core::{AnalysisSession, EntityAnchor, FrameId, FrameKind};
+use analyzer_core::{AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind};
 use gpui::{
     AnyElement, App, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
     PathBuilder, RenderImage, ScrollDelta, StatefulInteractiveElement as _, Styled, Window,
@@ -14,7 +14,7 @@ use gpui_kit::component::{Icon, Sizable as _, theme::ActiveTheme as _};
 use crate::{
     presenters::{
         style::StyleTarget,
-        timeline::{TimelineLaneContext, TimelineLanePresenter},
+        timeline::{TimelineLaneContext, TimelineLanePresenter, severity_color},
     },
     slots::LaneHeightSpec,
     theme::colors,
@@ -31,15 +31,38 @@ struct DrawItem {
     height_frac: f32,
     category: TimelineItemCategory,
     is_keyframe: bool,
-    is_corrupted: bool,
+    severity: Option<DiagnosticSeverity>,
     is_error_propagated: bool,
-    has_issue: bool,
     is_selected: bool,
     is_hovered: bool,
     in_mark: bool,
     accent: gpui::Hsla,
     curve_val: Option<f32>,
     thumbnail: Option<Arc<RenderImage>>,
+}
+
+fn timeline_badge(
+    category: TimelineItemCategory,
+    is_keyframe: bool,
+    severity: Option<DiagnosticSeverity>,
+) -> (IconName, gpui::Hsla, &'static str) {
+    if let Some(severity) = severity {
+        let (icon, label) = match severity {
+            DiagnosticSeverity::Error => (IconName::TriangleAlert, "ERR"),
+            DiagnosticSeverity::Warning => (IconName::TriangleAlert, "WARN"),
+            DiagnosticSeverity::Info => (IconName::Info, "INFO"),
+        };
+        return (icon, severity_color(severity), label);
+    }
+    match category {
+        TimelineItemCategory::Video if is_keyframe => {
+            (IconName::KeyRound, colors::text_primary(), "KEY")
+        }
+        TimelineItemCategory::Video => (IconName::Film, colors::text_secondary(), "Δ"),
+        TimelineItemCategory::Audio => (IconName::AudioLines, colors::audio_emerald(), "AUD"),
+        TimelineItemCategory::Config => (IconName::FileCode, colors::config_cyan(), "CFG"),
+        TimelineItemCategory::Signaling => (IconName::Radio, colors::ebsp_purple(), "META"),
+    }
 }
 
 fn in_marked_range(
@@ -101,7 +124,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     .style
                     .resolve(&StyleTarget::Frame {
                         kind: frame_kind,
-                        is_corrupted: item.has_issue || item.is_corrupted,
+                        severity: item.severity,
                         is_propagated: item.is_error_propagated,
                     })
                     .accent;
@@ -145,9 +168,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     height_frac,
                     category: item.category,
                     is_keyframe: item.is_keyframe,
-                    is_corrupted: item.is_corrupted,
+                    severity: item.severity,
                     is_error_propagated: item.is_error_propagated,
-                    has_issue: item.has_issue,
                     is_selected,
                     is_hovered: hover_idx == Some(i),
                     in_mark,
@@ -195,107 +217,44 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 }
 
                 // Use a single icon on compact cards, never spill onto a neighbor.
-                let top_badge = match d.category {
-                    category if card_w < 54. => {
-                        let icon = match category {
-                            _ if d.is_corrupted || d.has_issue => IconName::TriangleAlert,
-                            TimelineItemCategory::Video if d.is_keyframe => IconName::KeyRound,
-                            TimelineItemCategory::Video => IconName::Film,
-                            TimelineItemCategory::Audio => IconName::AudioLines,
-                            TimelineItemCategory::Config => IconName::FileCode,
-                            TimelineItemCategory::Signaling => IconName::Radio,
-                        };
-                        Icon::new(icon)
-                            .xsmall()
-                            .text_color(colors::text_primary())
-                            .into_any_element()
-                    }
-                    TimelineItemCategory::Video => {
-                        let (icon, icon_color, tag) = if d.is_corrupted || d.has_issue {
-                            (IconName::TriangleAlert, colors::error_crimson(), "ERR")
-                        } else if d.is_keyframe {
-                            (IconName::KeyRound, colors::text_primary(), "KEY")
+                let (icon, color, tag) = timeline_badge(d.category, d.is_keyframe, d.severity);
+                let video = d.category == TimelineItemCategory::Video;
+                let top_badge = if card_w < 54. || (video && tag.len() > 3 && card_w < 62.) {
+                    Icon::new(icon)
+                        .xsmall()
+                        .text_color(if d.severity.is_some() {
+                            color
                         } else {
-                            (IconName::Film, colors::text_secondary(), "Δ")
-                        };
-                        div()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(hsla(0.0, 0.0, 0.04, 0.80))
-                            .border_1()
-                            .border_color(if d.is_selected {
-                                colors::accent_blue()
-                            } else {
-                                colors::border()
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .child(Icon::new(icon).xsmall().text_color(icon_color))
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(icon_color)
-                                    .child(tag),
-                            )
-                            .into_any_element()
-                    }
-                    TimelineItemCategory::Audio => {
-                        let color = if d.is_corrupted || d.has_issue {
-                            colors::error_crimson()
-                        } else {
-                            colors::audio_emerald()
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(Icon::new(IconName::AudioLines).xsmall().text_color(color))
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(color)
-                                    .child("AUD"),
-                            )
-                            .into_any_element()
-                    }
-                    TimelineItemCategory::Config => div()
+                            colors::text_primary()
+                        })
+                        .into_any_element()
+                } else {
+                    div()
                         .flex()
                         .items_center()
                         .gap(px(2.0))
-                        .child(
-                            Icon::new(IconName::FileCode)
-                                .xsmall()
-                                .text_color(colors::config_cyan()),
-                        )
+                        .when(video, |el| {
+                            el.px(px(4.0))
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(hsla(0.0, 0.0, 0.04, 0.80))
+                                .border_1()
+                                .border_color(if d.is_selected {
+                                    colors::accent_blue()
+                                } else {
+                                    colors::border()
+                                })
+                                .gap(px(3.0))
+                        })
+                        .child(Icon::new(icon).xsmall().text_color(color))
                         .child(
                             div()
                                 .text_size(px(9.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(colors::config_cyan())
-                                .child("CFG"),
+                                .text_color(color)
+                                .child(tag),
                         )
-                        .into_any_element(),
-                    TimelineItemCategory::Signaling => div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            Icon::new(IconName::Radio)
-                                .xsmall()
-                                .text_color(colors::ebsp_purple()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(colors::ebsp_purple())
-                                .child("META"),
-                        )
-                        .into_any_element(),
+                        .into_any_element()
                 };
 
                 // 2. Bottom #idx + DTS/PTS caption
@@ -670,8 +629,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                             // Outer border ring (2px accent blue when selected, crimson/amber on fault, subtle border otherwise)
                             let (border_col, bw) = if d.is_selected {
                                 (colors::accent_blue(), 2.0)
-                            } else if d.is_corrupted || d.has_issue {
-                                (colors::error_crimson(), 1.5)
+                            } else if let Some(severity) = d.severity {
+                                (severity_color(severity), 1.5)
                             } else if d.is_error_propagated {
                                 (colors::warn_amber(), 1.5)
                             } else if d.is_hovered {
@@ -776,6 +735,29 @@ mod tests {
     use super::*;
     use analyzer_app::{SessionId, SessionState};
     use analyzer_core::demo;
+
+    #[test]
+    fn diagnostic_badges_override_media_kind_without_promoting_warnings() {
+        use DiagnosticSeverity::*;
+        for category in [
+            TimelineItemCategory::Video,
+            TimelineItemCategory::Audio,
+            TimelineItemCategory::Signaling,
+        ] {
+            for (level, color, label) in [
+                (Error, colors::error_crimson(), "ERR"),
+                (Warning, colors::warn_amber(), "WARN"),
+                (Info, colors::config_cyan(), "INFO"),
+            ] {
+                let (_, actual_color, actual_label) = timeline_badge(category, true, Some(level));
+                assert_eq!((actual_color, actual_label), (color, label));
+            }
+        }
+        assert_eq!(
+            timeline_badge(TimelineItemCategory::Video, true, None).2,
+            "KEY"
+        );
+    }
 
     #[test]
     fn range_highlights_an_aggregate_packet_but_not_its_unmarked_frames() {

@@ -2,6 +2,7 @@ pub mod audio;
 pub(crate) mod audio_context;
 pub mod config;
 pub mod flow;
+mod references;
 pub mod signaling;
 pub mod telemetry;
 pub mod video;

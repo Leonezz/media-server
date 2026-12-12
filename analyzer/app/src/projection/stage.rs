@@ -1,6 +1,6 @@
 use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
-    LineageStack, SubUnitId, TrackId, TransportId,
+    LineageStack, PictureReferences, SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -452,8 +452,78 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
     }
 }
 
+/// A one-hop view of the selected picture. Forward slots belong to the
+/// selected slice, while reverse links include every slice of later pictures.
+/// Borrow both from the same snapshot so idle repaints never walk the stream.
+pub struct ReferenceGraph<'a> {
+    pub frame: FrameId,
+    pub picture: &'a PictureReferences,
+    pub slice_index: Option<usize>,
+    pub dependents: &'a SnapshotVec<FrameId>,
+    session: &'a AnalysisSession,
+}
+
+impl<'a> ReferenceGraph<'a> {
+    pub fn slice(&self) -> Option<&'a SliceReferences> {
+        self.picture.slices.get(self.slice_index?)
+    }
+
+    /// A later picture may mention this frame only in its second or later
+    /// slice. Open the first matching slice so the reverse link is visible.
+    pub fn dependent_target(&self, index: usize) -> Option<(FrameId, SubUnitId)> {
+        let id = *self.dependents.get(index)?;
+        let picture = self.session.picture_references(id)?;
+        let slice = picture.slices.iter().find(|slice| {
+            slice
+                .lists
+                .iter()
+                .any(|list| list.contains(&Some(self.frame)))
+        })?;
+        Some((id, slice.sub_unit_id))
+    }
+
+    pub fn summary(&self) -> String {
+        let (Some(index), Some(slice)) = (self.slice_index, self.slice()) else {
+            return self.picture.to_string();
+        };
+        format!(
+            "{} · Slice {}/{} · {slice}",
+            self.picture,
+            index + 1,
+            self.picture.slices.len()
+        )
+    }
+}
+
 /// Resolve the current slice each time the user steps between sibling NALs.
 /// The paired codec slot follows Annex B packet selection as well.
+pub fn project_reference_graph<'a>(
+    session: &'a AnalysisSession,
+    frame_id: FrameId,
+    stack: &LineageStack,
+) -> Option<ReferenceGraph<'a>> {
+    let picture = session.picture_references(frame_id)?;
+    let selected = stack
+        .slots
+        .iter()
+        .filter_map(|s| s.active_node())
+        .find_map(|n| n.sub_unit_id);
+    // A selected SEI or delimiter has no slice list of its own. For a
+    // container tag, start with the first slice even if it follows an AUD.
+    let slice_index = picture
+        .slices
+        .iter()
+        .position(|s| Some(s.sub_unit_id) == selected)
+        .or_else(|| (stack.active_slot == 0 && !session.format.is_annex_b()).then_some(0));
+    Some(ReferenceGraph {
+        frame: frame_id,
+        picture,
+        slice_index,
+        dependents: session.reference_dependents(frame_id),
+        session,
+    })
+}
+
 pub fn project_video_references(
     session: &AnalysisSession,
     frame_id: FrameId,
@@ -462,28 +532,7 @@ pub fn project_video_references(
     if let Some(reason) = session.reference_error(frame_id) {
         return Some(format!("References unavailable · {reason}"));
     }
-    let picture = session.picture_references(frame_id)?;
-    let selected = stack
-        .slots
-        .iter()
-        .filter_map(|s| s.active_node())
-        .find_map(|n| n.sub_unit_id);
-    let index = picture
-        .slices
-        .iter()
-        .position(|s| Some(s.sub_unit_id) == selected);
-    // A selected SEI or delimiter has no slice list of its own.
-    let Some(index) =
-        index.or_else(|| (stack.active_slot == 0 && !session.format.is_annex_b()).then_some(0))
-    else {
-        return Some(picture.to_string());
-    };
-    let slice = picture.slices.get(index)?;
-    Some(format!(
-        "{picture} · Slice {}/{} · {slice}",
-        index + 1,
-        picture.slices.len()
-    ))
+    Some(project_reference_graph(session, frame_id, stack)?.summary())
 }
 
 fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDataKind {

@@ -134,6 +134,39 @@ mod tests {
     }
 
     #[test]
+    fn graph_links_open_the_listing_slice_and_keep_both_candidate_lists() {
+        use analyzer_core::{FrameId, SubUnitId};
+        // libx264, POC 0, 6, 2. The B picture has an AUD before its slice.
+        let bytes = vec![
+            0, 0, 1, 0x67, 0x64, 0, 0x0a, 0xac, 0xd3, 8, 0x36, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3,
+            0, 0xc8, 0x3c, 0x48, 0x94, 0xe0, 0, 0, 1, 0x68, 0xea, 0xa3, 0xcb, 0x22, 0xc0, 0, 0, 1,
+            0x65, 0x88, 0x84, 0, 0xcf, 0xcc, 0, 0, 1, 0x41, 0x9a, 0x26, 0xc8, 0x4b, 0xff, 0, 0, 1,
+            9, 0x10, 0, 0, 1, 1, 0x9e, 0x42, 0xf2, 0x16, 0xff,
+        ];
+        let session = AnalysisSession::from_bytes(
+            "links.h264",
+            bytes.into(),
+            Some(std::path::Path::new("links.h264")),
+        )
+        .unwrap();
+        let graph = |id, anchor| {
+            project_reference_graph(&session, FrameId(id), &session.resolve_lineage(anchor))
+                .unwrap()
+        };
+        let p = graph(3, EntityAnchor::Frame(FrameId(3)));
+        assert_eq!(p.dependent_target(0), Some((FrameId(4), SubUnitId(5))));
+        assert_eq!(p.dependent_target(1), None);
+        let b = graph(4, EntityAnchor::SubUnit(SubUnitId(5)));
+        assert_eq!(
+            b.slice().unwrap().lists,
+            [vec![Some(FrameId(2))], vec![Some(FrameId(3))]]
+        );
+        assert!(b.dependents.is_empty());
+        let aud = graph(4, EntityAnchor::SubUnit(SubUnitId(4)));
+        assert!(aud.slice().is_none());
+    }
+
+    #[test]
     fn test_timeline_model_and_stage_projection() {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();

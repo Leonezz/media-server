@@ -2,8 +2,12 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{
-    DiagnosticId, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, TrackKind,
+use crate::{
+    InputFormat, PictureReferences,
+    index::references::ReferenceIndex,
+    model::{
+        DiagnosticId, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, TrackKind,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -96,6 +100,17 @@ impl StreamDoctor {
         config: &DoctorConfig,
         issues: &mut Vec<DiagnosticIssue>,
     ) {
+        self.push_indexed_frames(tracks, frames, config, None, issues);
+    }
+
+    pub(crate) fn push_indexed_frames<'a>(
+        &mut self,
+        tracks: &[MediaTrack],
+        frames: impl IntoIterator<Item = &'a mut MediaFrame>,
+        config: &DoctorConfig,
+        references: Option<(&ReferenceIndex, InputFormat)>,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
         for frame in frames {
             frame.is_error_propagated = false;
             let state = self.tracks.entry(frame.track_id).or_default();
@@ -155,6 +170,14 @@ impl StreamDoctor {
                     }
                     _ => {}
                 }
+            }
+
+            // Only a reconstructed list can establish missing candidates.
+            // Parsing failures and absent random-access anchors have no list.
+            if let Some((index, format)) = references
+                && let Some(picture) = index.picture(frame.id)
+            {
+                Self::check_references(frame, picture, format, issues);
             }
 
             // 2. Corrupted frame detection + poison downstream delta frames until next IDR
@@ -257,6 +280,55 @@ impl StreamDoctor {
         }
     }
 
+    fn check_references(
+        frame: &MediaFrame,
+        picture: &PictureReferences,
+        format: InputFormat,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        if picture.skipped_rasl() {
+            return;
+        }
+        let missing = picture.missing_slot_count();
+        if missing == 0 {
+            return;
+        }
+
+        // Collapse repeated slots and dependent slices into one frame warning.
+        // An active candidate need not be selected by any coded block.
+        for (i, slice) in picture.slices.iter().enumerate() {
+            for (list, slots) in slice.lists.iter().enumerate() {
+                let Some(slot) = slots.iter().position(Option::is_none) else {
+                    continue;
+                };
+                let packet_id = if format.is_annex_b() {
+                    frame
+                        .sub_units
+                        .iter()
+                        .position(|id| *id == slice.sub_unit_id)
+                        .and_then(|idx| frame.packet_ids.get(idx).copied())
+                } else {
+                    None
+                };
+                let noun = if missing == 1 { "slot" } else { "slots" };
+                issues.push(DiagnosticIssue {
+                    id: DiagnosticId(issues.len() as u32),
+                    code: "MISSING_REFERENCE".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    title: format!("Missing reference on {} frame #{}", frame.codec.short_name(), frame.index),
+                    detail: format!(
+                        "Slice {} L{list}[{slot}] has no matching picture. This frame has {missing} unresolved active {noun}. Block usage is unknown.",
+                        i + 1
+                    ),
+                    frame_id: Some(frame.id),
+                    packet_id,
+                    timestamp_ms: Some(frame.pts_ms),
+                });
+                return;
+            }
+        }
+    }
+
     pub fn push_packets<'a>(
         &mut self,
         packets: impl IntoIterator<Item = &'a PacketRecord>,
@@ -328,6 +400,130 @@ impl StreamDoctor {
 mod tests {
     use super::*;
     use crate::{AnalysisSession, TrackId, demo};
+
+    #[test]
+    fn missing_reference_links_to_the_slice_and_survives_append_and_replay() {
+        use crate::{
+            ByteSource, EntityAnchor, SessionBuilder, SessionOrigin, ingest::annexb::ingest_annexb,
+        };
+
+        // x265 B picture at POC 2 with its L1 candidate (POC 4) removed.
+        // The AUD shares the picture but has no list.
+        let units: &[&[u8]] = &[
+            &[
+                0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0, 0x30, 0x81,
+                5, 0x96, 0x56, 0x59, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0,
+                0xc, 0x84,
+            ],
+            &[0x44, 1, 0xc1, 0x72, 0xb4, 0x22, 0x40],
+            &[
+                0x28, 1, 0xaf, 0x1d, 0x80, 0x62, 0x78, 0x4b, 0x99, 0x55, 0xcb, 0xb6, 0xce, 0xdb,
+            ],
+            &[0x46, 1, 0x50],
+            &[
+                2, 1, 0xe0, 0x44, 0x95, 0x78, 0x61, 0x24, 0xfe, 0x89, 1, 0x5f, 0x4c, 0xb,
+            ],
+        ];
+        let mut raw = Vec::new();
+        for unit in units {
+            raw.extend_from_slice(&[0, 0, 1]);
+            raw.extend_from_slice(unit);
+        }
+        let source = ByteSource::from_bytes("missing.h265", raw.into());
+        let mut draft = ingest_annexb(&source, true).unwrap();
+        let mut builder =
+            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
+        let frames = draft.frames.split_off(3);
+        let packets = draft.packets.split_off(3);
+        let prefix = builder.snapshot_appended(source.clone(), &mut draft);
+        assert!(prefix.diagnostics.is_empty());
+        for frame in frames {
+            draft.frames.push(frame);
+        }
+        for packet in packets {
+            draft.packets.push(packet);
+        }
+        let session = builder.snapshot_appended(source.clone(), &mut draft);
+        assert_eq!(session.append_base_revision(), Some(prefix.revision));
+        assert_eq!(session.summary.warning_count, 1);
+        assert_eq!(session.diagnostics.len(), 1);
+        let warning = &session.diagnostics[0];
+        assert_eq!(warning.code, "MISSING_REFERENCE");
+        assert_eq!(warning.frame_id, Some(FrameId(3)));
+        assert_eq!(warning.packet_id, Some(PacketId(4)));
+        assert!(warning.detail.contains("Slice 1 L1[0]"));
+        assert_eq!(session.issues_for_frame(FrameId(3)), [warning]);
+        assert_eq!(
+            session.frame_severity(FrameId(3)),
+            Some(DiagnosticSeverity::Warning)
+        );
+        assert_eq!(session.frame_severity(FrameId(2)), None);
+        assert_eq!(session.issues_for_packet(PacketId(4)).next(), Some(warning));
+        assert!(session.issues_for_packet(PacketId(3)).next().is_none());
+        let stack = session.resolve_lineage(EntityAnchor::Issue(warning.id));
+        assert_eq!(stack.active_node().unwrap().packet_id, Some(PacketId(4)));
+        assert!(!session.frames[3].is_corrupted && !session.frames[3].is_error_propagated);
+
+        let again = builder.snapshot_appended(source.clone(), &mut draft);
+        assert_eq!(again.summary, session.summary);
+        assert_eq!(again.diagnostics, session.diagnostics);
+        builder.reset_diagnostics();
+        let replay = builder.snapshot_appended(source.clone(), &mut draft);
+        assert_eq!(replay.diagnostics, session.diagnostics);
+        let offline =
+            AnalysisSession::from_source(source.clone(), InputFormat::AnnexBHevc).unwrap();
+        assert_eq!(offline.diagnostics, session.diagnostics);
+
+        // Add an independent issue, then lose the prediction chain. The
+        // replacement corruption error must not move the unrelated anchor.
+        draft.frames[3].dts_ms = -1;
+        builder.reset_diagnostics();
+        let before = builder.snapshot_appended(source.clone(), &mut draft);
+        assert_eq!(before.diagnostics[1].code, "DTS_ROLLBACK");
+        assert_eq!(
+            before.frame_severity(FrameId(3)),
+            Some(DiagnosticSeverity::Error)
+        );
+
+        draft.frames[2].is_corrupted = true;
+        builder.reset_diagnostics();
+        let damaged = builder.snapshot_appended(source, &mut draft);
+        assert!(damaged.reference_error(FrameId(3)).is_some());
+        assert_eq!(damaged.diagnostics[0].code, "CORRUPTED_FRAME");
+        assert_eq!(damaged.diagnostics[1], before.diagnostics[1]);
+        assert_eq!(damaged.summary.warning_count, 0);
+        assert_eq!(session.summary.warning_count, 1);
+    }
+
+    #[test]
+    fn repeated_slots_across_slices_produce_one_warning_for_the_picture() {
+        use crate::{PictureDetails, SliceKind, SliceReferences, SubUnitId};
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let frame = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap();
+        let picture = PictureReferences {
+            poc: 4,
+            details: PictureDetails::Avc { frame_num: 2 },
+            is_reference: true,
+            slices: [0, 1]
+                .map(|id| SliceReferences {
+                    sub_unit_id: SubUnitId(id),
+                    slice_type: SliceKind::P,
+                    dependent: false,
+                    lists: [vec![Some(FrameId(0)), None, None], vec![]],
+                })
+                .into(),
+        };
+        let mut issues = Vec::new();
+        StreamDoctor::check_references(frame, &picture, InputFormat::Flv, &mut issues);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].detail.contains("Slice 1 L0[1]"));
+        assert!(issues[0].detail.contains("4 unresolved active slots"));
+    }
 
     #[test]
     fn incremental_rules_match_offline_and_isolate_prediction_chains() {
