@@ -244,6 +244,14 @@ impl QuicMoqConnectionDriver {
     /// Advance all Sans-I/O state machines (`Connection` -> `Underlay` -> `MoqtSessionEngine` -> `Connection`)
     /// until quiescence and return high-level [`MoqtSessionEvent`]s and the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> DriverPoll {
+        // Credit may arrive after the application cancelled a request. Drop its
+        // queued open before handling StreamEvent::Available or sending any bytes.
+        if let Some(engine) = &self.moqt {
+            self.pending_bi_opens.retain(|item| match item.kind {
+                PendingBiOpenKind::Control => true,
+                PendingBiOpenKind::Request(id) => engine.awaiting_request_stream(id),
+            });
+        }
         let mut out = DriverPoll::default();
 
         // 1. Drain `quinn_proto::Connection` events
@@ -251,7 +259,7 @@ impl QuicMoqConnectionDriver {
             match ev {
                 Event::HandshakeDataReady => {}
                 Event::Connected => {
-                    self.init_underlay_after_handshake(now, &mut out);
+                    self.init_underlay_after_handshake(now);
                 }
                 Event::ConnectionLost { reason } => {
                     self.closed = true;
@@ -279,7 +287,7 @@ impl QuicMoqConnectionDriver {
                 },
                 Event::DatagramReceived => {
                     while let Some(dgram) = self.conn.datagrams().recv() {
-                        self.on_raw_datagram(now, dgram, &mut out);
+                        self.on_raw_datagram(now, dgram);
                     }
                 }
                 Event::DatagramsUnblocked => {}
@@ -296,16 +304,17 @@ impl QuicMoqConnectionDriver {
             Dir::Uni => (1u8, u64::from(*sid)),
         });
         for sid in ready_ids {
-            self.drain_readable_stream(now, sid, &mut out);
+            self.drain_readable_stream(now, sid);
         }
 
-        // 3. Drain any pending actions/events produced by MoqtSessionEngine (including caller mutations)
-        self.pump_moqt_engine(now, &mut out);
-
-        if self.record_wire_traces
-            && let Some(moqt) = &mut self.moqt
-        {
-            out.control_traces.extend(moqt.drain_wire_traces());
+        // 3. A later read in this drive may cancel an earlier request. Deliver
+        // application events only after all chunks (including FIN) are processed.
+        self.pump_moqt_actions(now);
+        if let Some(moqt) = &mut self.moqt {
+            out.moqt_events = moqt.drain_events();
+            if self.record_wire_traces {
+                out.control_traces = moqt.drain_wire_traces();
+            }
         }
 
         // 4. Collect EndpointEvents to feed back into `quinn_proto::Endpoint`
@@ -327,7 +336,7 @@ impl QuicMoqConnectionDriver {
         out
     }
 
-    fn init_underlay_after_handshake(&mut self, now: Instant, out: &mut DriverPoll) {
+    fn init_underlay_after_handshake(&mut self, now: Instant) {
         if self.underlay.is_some() {
             return;
         }
@@ -358,7 +367,7 @@ impl QuicMoqConnectionDriver {
             Ok(mut ul) => {
                 let poll = ul.on_connection_established();
                 self.underlay = Some(ul);
-                self.apply_underlay_poll(now, poll, out);
+                self.apply_underlay_poll(now, poll);
             }
             Err(e) => {
                 let reason = e.to_string();
@@ -373,7 +382,7 @@ impl QuicMoqConnectionDriver {
         }
     }
 
-    fn drain_readable_stream(&mut self, now: Instant, sid: StreamId, out: &mut DriverPoll) {
+    fn drain_readable_stream(&mut self, now: Instant, sid: StreamId) {
         let mut chunks_collected: Vec<(Bytes, bool)> = Vec::new();
         {
             let mut recv = self.conn.recv_stream(sid);
@@ -402,24 +411,19 @@ impl QuicMoqConnectionDriver {
                 continue;
             };
             let poll = ul.handle_stream_data(sid, &bytes, fin);
-            self.apply_underlay_poll(now, poll, out);
+            self.apply_underlay_poll(now, poll);
         }
     }
 
-    fn on_raw_datagram(&mut self, now: Instant, dgram: Bytes, out: &mut DriverPoll) {
+    fn on_raw_datagram(&mut self, now: Instant, dgram: Bytes) {
         let Some(ul) = &mut self.underlay else {
             return;
         };
         let poll = ul.handle_datagram(dgram);
-        self.apply_underlay_poll(now, poll, out);
+        self.apply_underlay_poll(now, poll);
     }
 
-    fn apply_underlay_poll(
-        &mut self,
-        now: Instant,
-        poll: crate::underlay_engine::UnderlayPoll,
-        out: &mut DriverPoll,
-    ) {
+    fn apply_underlay_poll(&mut self, now: Instant, poll: crate::underlay_engine::UnderlayPoll) {
         for act in poll.actions {
             match act {
                 UnderlayAction::OpenH3ControlUni { initial_bytes } => {
@@ -523,17 +527,17 @@ impl QuicMoqConnectionDriver {
             }
         }
 
-        self.pump_moqt_engine(now, out);
+        self.pump_moqt_actions(now);
     }
 
-    fn pump_moqt_engine(&mut self, now: Instant, out: &mut DriverPoll) {
-        while let Some(poll) = self.moqt.as_mut().map(MoqtSessionEngine::poll) {
-            if poll.actions.is_empty() && poll.events.is_empty() {
+    fn pump_moqt_actions(&mut self, now: Instant) {
+        while let Some(engine) = &mut self.moqt {
+            let actions = engine.drain_actions();
+            if actions.is_empty() {
                 break;
             }
-            out.moqt_events.extend(poll.events);
 
-            for act in poll.actions {
+            for act in actions {
                 match act {
                     MoqtTransportAction::OpenControlBiStream { initial_bytes } => {
                         self.pending_bi_opens.push_front(PendingBiOpen {
