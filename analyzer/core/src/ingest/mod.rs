@@ -3,7 +3,7 @@ use std::ops::Range;
 use crate::{
     detect::InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
-    model::{MediaFrame, MediaTrack, PacketRecord, SignalingEvent, SubUnit},
+    model::{MediaFrame, MediaTrack, PacketRecord, SignalingEvent, SubUnit, TransportEvent},
     source::ByteSource,
 };
 
@@ -22,6 +22,7 @@ pub struct IngestDraft {
     pub frames: crate::SnapshotVec<MediaFrame>,
     pub sub_units: crate::SnapshotVec<SubUnit>,
     pub packets: crate::SnapshotVec<PacketRecord>,
+    pub transport: crate::SnapshotVec<TransportEvent>,
     pub signaling: crate::SnapshotVec<SignalingEvent>,
 }
 

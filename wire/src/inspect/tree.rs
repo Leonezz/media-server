@@ -892,6 +892,21 @@ impl SyntaxTreeBuilder {
         self.scope_stack.last().copied()
     }
 
+    pub(super) fn current_scope_mut(&mut self) -> Option<&mut SyntaxNode> {
+        let id = self.current_parent()?;
+        self.nodes.get_mut(id.index())
+    }
+
+    pub(super) fn last_field_mut(&mut self, field: FieldSpec) -> Option<&mut SyntaxNode> {
+        let parent = self.current_parent()?;
+        self.nodes.last_mut().filter(|node| {
+            node.parent == Some(parent)
+                && node.status == NodeStatus::Ok
+                && node.coding != BitCoding::Group
+                && std::ptr::eq(node.desc, field.descriptor())
+        })
+    }
+
     #[inline]
     pub(crate) fn current_depth(&self) -> u16 {
         self.scope_stack.len() as u16

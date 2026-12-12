@@ -1,15 +1,16 @@
 use analyzer_app::{AppCommand, SessionId, SessionState, SyncLink, SyncMode, WorkspaceMode};
 use analyzer_core::InputFormat;
 use gpui::{
-    Anchor, Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement, Pixels,
-    Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Subscription, Window,
-    assets::IconName, div, prelude::FluentBuilder, px,
+    Anchor, Context, EventEmitter, IntoElement, ParentElement, Pixels, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     separator::Separator,
+    tab::{Tab, TabBar},
     tooltip::Tooltip,
 };
 
@@ -75,6 +76,157 @@ impl TopBar {
                 cx.emit(TopBarEvent::ShowProblems(id));
             }))
     }
+
+    fn session_tabs(
+        &mut self,
+        width: Pixels,
+        compact: bool,
+        narrow: bool,
+        cx: &Context<Self>,
+    ) -> TabBar {
+        let engine = &self.services.engine.read(cx).engine;
+        let active_id = engine.active_tab;
+        let can_close = engine.tabs.len() > 1;
+        // Reveal on external switches and resize, never on every live snapshot.
+        let selected = engine
+            .tabs
+            .iter()
+            .position(|tab| tab.id == active_id)
+            .unwrap_or_default();
+        let reveal = (active_id, engine.tabs.len(), width);
+        if self.revealed != Some(reveal) {
+            self.tab_scroll.scroll_to_item(selected);
+            self.revealed = Some(reveal);
+        }
+        let tabs = engine.tabs.iter().map(|tab| {
+            let id = tab.id;
+            let format = format_badge(tab.session.format);
+            let role = match engine.secondary_tab {
+                Some(_) if id == active_id => Some(("A", "Active timeline", colors::accent_blue())),
+                Some(other) if id == other => {
+                    Some(("B", "Reference · Click to swap", colors::config_cyan()))
+                }
+                _ => None,
+            };
+            let title = match role {
+                Some((tag, info, _)) => format!("{tag} · {} · {info}", tab.title),
+                None => tab.title.clone(),
+            };
+            let hint = format!("{title} · {format}");
+            let switch = self.services.clone();
+            let close = self.services.clone();
+            let prefix = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when_some(role, |el, (tag, _, color)| {
+                    el.child(StatusBadge::custom(
+                        tag,
+                        color.opacity(0.20),
+                        colors::text_primary(),
+                    ))
+                })
+                .when(tab.live.is_live, |el| {
+                    let color = if tab.live.paused {
+                        colors::warn_amber()
+                    } else {
+                        colors::audio_emerald()
+                    };
+                    el.child(
+                        gpui_kit::component::Icon::new(IconName::Radio)
+                            .xsmall()
+                            .text_color(color),
+                    )
+                })
+                .when(!narrow && role.is_none() && !tab.live.is_live, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::text_secondary())
+                            .child(format),
+                    )
+                });
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(!tab.session.diagnostics.is_empty(), |el| {
+                    el.child(Self::problem_count(tab, cx))
+                })
+                .when(can_close, |el| {
+                    el.child(
+                        Button::new(("close-tab", id.0 as usize))
+                            .icon(IconName::X)
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .tooltip(format!("Close {}", tab.title))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                close.dispatch(AppCommand::CloseTab(id), Some(window), cx);
+                            }),
+                    )
+                });
+            Tab::new()
+                .label(tab.title.clone())
+                .aria_label(title)
+                .when(!narrow || role.is_some() || tab.live.is_live, |t| {
+                    t.prefix(prefix)
+                })
+                .when(can_close || !tab.session.diagnostics.is_empty(), |t| {
+                    t.suffix(actions)
+                })
+                .on_click(move |_, window, cx| {
+                    switch.dispatch(AppCommand::SwitchTab(id), Some(window), cx)
+                })
+                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+        });
+
+        TabBar::new("session-tabs")
+            .underline()
+            .small()
+            .min_w_0()
+            .max_width(px(if compact { 175. } else { 270. }))
+            .selected_index(selected)
+            .track_scroll(&self.tab_scroll)
+            .children(tabs)
+    }
+}
+
+fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
+    Button::new("top-export-menu")
+        .icon(IconName::Download)
+        .when(!compact, |btn| btn.label("Export").dropdown_caret(true))
+        .tooltip("Choose a frame range or save a Doctor report")
+        .xsmall()
+        .ghost()
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _w, cx| {
+            let slice = services.clone();
+            let report = services.clone();
+            let tab = services.engine.read(cx).active_tab();
+            let available = super::export_dialog::available(tab);
+            menu.item(
+                PopupMenuItem::new(if available {
+                    "Export frame range…"
+                } else {
+                    "No exportable media"
+                })
+                .icon(IconName::Scissors)
+                .disabled(!available)
+                .on_click(move |_, w, cx| {
+                    slice.dispatch(AppCommand::RequestExportSlice, Some(w), cx);
+                }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Doctor Report (Markdown / JSON)…")
+                    .icon(IconName::FileText)
+                    .on_click(move |_, w, cx| {
+                        report.dispatch(AppCommand::RequestExportReport, Some(w), cx);
+                    }),
+            )
+        })
 }
 
 fn tab_picker(services: AppServices) -> impl IntoElement {
@@ -103,15 +255,15 @@ fn tab_picker(services: AppServices) -> impl IntoElement {
 
 fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> impl IntoElement {
     Button::new("compare-picker")
-        .label(if compact { "A/B" } else { "Compare" })
+        .label(if compact { "A/B" } else { "Compare tabs" })
         .xsmall()
         .dropdown_caret(true)
         .when(comparing, |btn| btn.primary())
         .when(!comparing, |btn| btn.ghost())
-        .tooltip("Compare the current session with another tab")
+        .tooltip("View two tabs side by side · The reference follows the selected frame")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
             let engine = &services.engine.read(cx).engine;
-            let mut menu = menu.scrollable(true).label("Compare with");
+            let mut menu = menu.scrollable(true).label("Choose a reference tab (B)");
             for (i, tab) in engine.tabs.iter().enumerate() {
                 let id = tab.id;
                 if id == engine.active_tab {
@@ -169,123 +321,21 @@ fn format_badge(format: InputFormat) -> &'static str {
 
 impl Render for TopBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = window.viewport_size().width;
+        let compact = width < px(940.);
+        let narrow = width < px(760.);
+        let sessions = self.session_tabs(width, compact, narrow, cx);
         let store = self.services.engine.read(cx);
         let engine = &store.engine;
-        let active_id = engine.active_tab;
         let mode = engine.mode;
         let live_bar_open = engine.live_bar_open;
         let can_close = engine.tabs.len() > 1;
         let can_back = engine.active_tab().navigation.history.can_back();
         let can_forward = engine.active_tab().navigation.history.can_forward();
 
-        let width = window.viewport_size().width;
-        let compact = width < px(940.);
-        let narrow = width < px(760.);
-
-        // Leave manual scrolling alone during normal repaints and live updates.
-        let reveal = (active_id, engine.tabs.len(), width);
-        if self.revealed != Some(reveal) {
-            if let Some(index) = engine.tabs.iter().position(|tab| tab.id == active_id) {
-                self.tab_scroll.scroll_to_item(index);
-            }
-            self.revealed = Some(reveal);
-        }
-        let tabs = engine.tabs.iter().map(|tab| {
-            let id = tab.id;
-            let idx = id.0 as usize;
-            let title = tab.title.clone();
-            let fmt_badge = format_badge(tab.session.format);
-            let is_active = id == active_id;
-            let svc_sel = self.services.clone();
-            let svc_close = self.services.clone();
-            div()
-                .id(("session-tab", idx))
-                .flex_none()
-                .h(px(26.))
-                .px_2()
-                .rounded_md()
-                .bg(if is_active {
-                    crate::theme::c(0x1e3a5f)
-                } else {
-                    colors::bg_surface()
-                })
-                .border_1()
-                .border_color(if is_active {
-                    colors::accent_blue()
-                } else {
-                    colors::border()
-                })
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .cursor_pointer()
-                .on_click(move |_ev, window, cx| {
-                    svc_sel.dispatch(AppCommand::SwitchTab(id), Some(window), cx);
-                })
-                .when(is_active && engine.secondary_tab.is_some(), |el| {
-                    el.child(StatusBadge::new("A").accent())
-                })
-                .when(engine.secondary_tab == Some(id), |el| {
-                    el.child(StatusBadge::new("B").config())
-                })
-                .when(tab.live.is_live, |el| {
-                    let color = if tab.live.paused {
-                        colors::warn_amber()
-                    } else {
-                        colors::audio_emerald()
-                    };
-                    el.child(
-                        gpui_kit::component::Icon::new(IconName::Radio)
-                            .xsmall()
-                            .text_color(color),
-                    )
-                })
-                .when(!narrow && !tab.live.is_live, |el| {
-                    el.child(StatusBadge::new(fmt_badge).config())
-                })
-                .child(
-                    div()
-                        .id(("tab-title", idx))
-                        .max_w(px(if compact { 104. } else { 200. }))
-                        .font_weight(if is_active {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if is_active {
-                            colors::text_primary()
-                        } else {
-                            colors::text_secondary()
-                        })
-                        .truncate()
-                        .child(title.clone())
-                        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx)),
-                )
-                .when(!tab.session.diagnostics.is_empty(), |el| {
-                    el.child(Self::problem_count(tab, cx))
-                })
-                .when(can_close, |el| {
-                    el.child(
-                        Button::new(("close-tab", idx))
-                            .icon(IconName::X)
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .tooltip("Close tab")
-                            .on_click(move |_ev, window, cx| {
-                                cx.stop_propagation();
-                                svc_close.dispatch(AppCommand::CloseTab(id), Some(window), cx);
-                            }),
-                    )
-                })
-        });
-
         let svc_back = self.services.clone();
         let svc_fwd = self.services.clone();
         let svc_open = self.services.clone();
-        let svc_slice = self.services.clone();
-        let svc_report = self.services.clone();
 
         div()
             .h(px(38.))
@@ -351,17 +401,7 @@ impl Render for TopBar {
                                     }),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("session-tabs")
-                            .flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .overflow_x_scroll()
-                            .track_scroll(&self.tab_scroll)
-                            .children(tabs),
-                    )
+                    .child(sessions)
                     .when(can_close, |el| {
                         el.child(tab_picker(self.services.clone()))
                             .child(comparison_picker(
@@ -426,55 +466,7 @@ impl Render for TopBar {
                                 cx.emit(TopBarEvent::OpenCommandPalette);
                             })),
                     )
-                    .child(
-                        Button::new("top-export-menu")
-                            .icon(IconName::Download)
-                            .when(!compact, |btn| btn.label("Export").dropdown_caret(true))
-                            .tooltip("Export media slice or report")
-                            .xsmall()
-                            .ghost()
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _w, cx| {
-                                let s1 = svc_slice.clone();
-                                let s2 = svc_report.clone();
-                                let range = svc_slice
-                                    .engine
-                                    .read(cx)
-                                    .active_tab()
-                                    .effective_export_range();
-                                let label = range.map_or_else(
-                                    || "Media slice unavailable".to_owned(),
-                                    |r| {
-                                        format!(
-                                            "Export frames #{}–#{}…",
-                                            r.start_frame, r.end_frame
-                                        )
-                                    },
-                                );
-                                menu.item(
-                                    PopupMenuItem::new(label)
-                                        .icon(IconName::Scissors)
-                                        .disabled(range.is_none())
-                                        .on_click(move |_, w, cx| {
-                                            s1.dispatch(
-                                                AppCommand::RequestExportSlice,
-                                                Some(w),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Doctor Report (Markdown / JSON)…")
-                                        .icon(IconName::FileText)
-                                        .on_click(move |_, w, cx| {
-                                            s2.dispatch(
-                                                AppCommand::RequestExportReport,
-                                                Some(w),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            }),
-                    )
+                    .child(export_picker(self.services.clone(), compact))
                     .child(Separator::vertical().h(px(16.)))
                     .child(
                         ButtonGroup::new("mode-group")

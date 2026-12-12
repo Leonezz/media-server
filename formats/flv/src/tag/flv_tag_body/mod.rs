@@ -56,7 +56,9 @@ impl fmt::Debug for FLVTagBody {
 #[derive(Debug, WireSchema)]
 #[wire(name = "flv_tag_body_with_filter")]
 #[wire_transient(payload)]
-#[wire_transient(script_data)]
+#[wire_scope(script_data)]
+#[wire_scope(value)]
+#[wire_transient(unparsed)]
 pub struct FLVTagBodyWithFilter {
     pub filter: Option<Filter>,
     pub body: FLVTagBody,

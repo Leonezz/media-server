@@ -1,7 +1,9 @@
-use analyzer_app::{AppCommand, ListViewTab, ScrollTarget, SessionState, WorkspaceMode};
+use analyzer_app::{
+    AppCommand, ListViewTab, ScrollTarget, SessionState, TransportView, WorkspaceMode,
+};
 use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, MediaFrame, PacketId, SessionOrigin, SignalingId,
-    SubUnit, SubUnitId, SubUnitKind,
+    SubUnit, SubUnitId, SubUnitKind, TransportId,
 };
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -28,7 +30,7 @@ use crate::{
 
 pub struct ListPanel {
     services: AppServices,
-    scroll_handle: UniformListScrollHandle,
+    scroll_handles: PanelCache<[UniformListScrollHandle; 4]>,
     columns: Rc<Cell<ListColumns>>,
     rows: PanelCache<Option<Rc<ListRows>>>,
     focus_handle: FocusHandle,
@@ -105,6 +107,9 @@ enum ListDisplayRow {
     Packet {
         packet_id: PacketId,
     },
+    Transport {
+        transport_id: TransportId,
+    },
     Signaling {
         signaling_id: SignalingId,
     },
@@ -125,6 +130,7 @@ impl RowsKey {
             expanded: match tab.list_tab {
                 ListViewTab::MediaFrames => tab.expanded_frame.map(EntityAnchor::Frame),
                 ListViewTab::Packets => tab.expanded_packet.map(EntityAnchor::Packet),
+                ListViewTab::Transport => tab.expanded_transport.map(EntityAnchor::Transport),
                 ListViewTab::Signaling => tab.expanded_signaling.map(EntityAnchor::Signaling),
             },
         }
@@ -197,8 +203,8 @@ impl PacketRows {
     }
 }
 
-/// GPUI requests only the visible range. Frame and signaling rows come directly
-/// from the model; only the single expanded parent needs materialized children.
+/// Packet links in a transport record can span a whole capture. Resolve the
+/// visible subset from the dense packet range, like the primary list rows.
 #[derive(Clone)]
 struct ListRows {
     key: RowsKey,
@@ -206,6 +212,7 @@ struct ListRows {
     primary_count: usize,
     children_at: usize,
     children: Vec<ListDisplayRow>,
+    transport_packets: std::ops::Range<usize>,
 }
 
 impl ListRows {
@@ -227,6 +234,7 @@ impl ListRows {
                 primary_count: 0,
                 children_at: 0,
                 children: Vec::new(),
+                transport_packets: 0..0,
             })
         });
         let rows = Rc::make_mut(entry);
@@ -241,7 +249,13 @@ impl ListRows {
             ListViewTab::Packets => {
                 rows.packets.len() + usize::from(tab.session.container_header_range.is_some())
             }
+            ListViewTab::Transport => tab.session.transport.len(),
             ListViewTab::Signaling => tab.session.signaling.len(),
+        };
+        // A packet ending in a later chunk can complete after this row was expanded.
+        rows.transport_packets = match key.expanded {
+            Some(EntityAnchor::Transport(id)) => tab.session.transport_packet_range(id),
+            _ => 0..0,
         };
         let after_parent = key
             .expanded
@@ -258,7 +272,11 @@ impl ListRows {
     }
 
     fn len(&self) -> usize {
-        self.primary_count + self.children.len()
+        self.primary_count + self.child_count()
+    }
+
+    fn child_count(&self) -> usize {
+        self.children.len() + self.transport_packets.len()
     }
 
     fn item(&self, tab: &SessionState, row: usize) -> Option<ListDisplayRow> {
@@ -266,8 +284,30 @@ impl ListRows {
             row
         } else if let Some(child) = self.children.get(row - self.children_at) {
             return Some(child.clone());
+        } else if row - self.children_at < self.transport_packets.len() {
+            let EntityAnchor::Transport(id) = self.key.expanded? else {
+                return None;
+            };
+            let record = tab.session.transport_event(id)?.http.as_ref()?;
+            let i = self.transport_packets.start + (row - self.children_at);
+            let packet = tab.session.packets.get(i)?;
+            let overlap = record.packet_overlap(packet)?;
+            let partial = if overlap.len() < packet.byte_range.len() {
+                " · partial"
+            } else {
+                ""
+            };
+            return Some(ListDisplayRow::PacketChild {
+                packet_id: packet.id,
+                label: format!(
+                    "#{} · {}{partial} · @{}",
+                    packet.index, packet.protocol, overlap.start
+                ),
+                byte_len: overlap.len(),
+                is_last: i + 1 == self.transport_packets.end,
+            });
         } else {
-            row - self.children.len()
+            row - self.child_count()
         };
         match tab.list_tab {
             ListViewTab::MediaFrames => {
@@ -284,6 +324,9 @@ impl ListRows {
                     })
                 }
             }
+            ListViewTab::Transport => Some(ListDisplayRow::Transport {
+                transport_id: tab.session.transport.get(row)?.id,
+            }),
             ListViewTab::Signaling => Some(ListDisplayRow::Signaling {
                 signaling_id: tab.session.signaling.get(row)?.id,
             }),
@@ -301,6 +344,7 @@ impl ListRows {
                 self.packets.position(id)?
                     + usize::from(tab.session.container_header_range.is_some()),
             ),
+            EntityAnchor::Transport(id) => tab.session.transport_event(id).map(|_| id.0 as usize),
             EntityAnchor::Signaling(id) => tab.session.signaling_event(id).map(|_| id.0 as usize),
             _ => None,
         }
@@ -325,7 +369,7 @@ impl ListRows {
         };
         let row = self.position(tab, anchor)?;
         Some(if row >= self.children_at {
-            row + self.children.len()
+            row + self.child_count()
         } else {
             row
         })
@@ -465,7 +509,11 @@ fn build_children(
             for line in signaling_lines(sig.raw_text.as_deref()) {
                 details.push(("TEXT".to_owned(), line.to_owned()));
             }
-            if details.is_empty() {
+            if let Some(reason) = sig.no_bytes_reason()
+                && details.is_empty()
+            {
+                details.push(("INFO".to_owned(), reason.to_owned()));
+            } else if details.is_empty() {
                 details.push((
                     "SPAN".to_owned(),
                     format!(
@@ -522,13 +570,17 @@ impl ListColumns {
     }
 
     fn tab(self, title: &'static str, count: usize) -> Tab {
-        let label = if self == Self::Full {
-            format!("{title} ({count})")
-        } else {
-            title.to_owned()
-        };
         Tab::new()
-            .label(label)
+            .label(title)
+            .aria_label(format!("{title} ({count})"))
+            .when(self == Self::Full, |t| {
+                t.suffix(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(colors::text_secondary())
+                        .child(count.to_string()),
+                )
+            })
             .tooltip(move |window, cx| Tooltip::new(format!("{count} {title}")).build(window, cx))
     }
 
@@ -600,9 +652,9 @@ fn frame_marker(tab: &SessionState, index: usize) -> Option<&'static str> {
         tab.navigation.mark_in == Some(index),
         tab.navigation.mark_out == Some(index),
     ) {
-        (true, true) => Some("IO"),
-        (true, false) => Some("I"),
-        (false, true) => Some("O"),
+        (true, true) => Some("Start + end"),
+        (true, false) => Some("Start"),
+        (false, true) => Some("End"),
         (false, false) => None,
     }
 }
@@ -651,7 +703,7 @@ impl ListPanel {
         let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
             services,
-            scroll_handle: UniformListScrollHandle::new(),
+            scroll_handles: PanelCache::default(),
             columns: Rc::new(Cell::new(ListColumns::Narrow)),
             rows: PanelCache::default(),
             focus_handle: cx.focus_handle(),
@@ -703,8 +755,11 @@ impl ListPanel {
                 is_last,
             } => self.render_detail_child_row(row_idx, label, value, *is_last, cx),
             ListDisplayRow::Packet { packet_id } => self.render_packet_row(row_idx, *packet_id, cx),
+            ListDisplayRow::Transport { transport_id } => {
+                self.render_event_row(row_idx, EntityAnchor::Transport(*transport_id), cx)
+            }
             ListDisplayRow::Signaling { signaling_id } => {
-                self.render_signaling_row(row_idx, *signaling_id, cx)
+                self.render_event_row(row_idx, EntityAnchor::Signaling(*signaling_id), cx)
             }
         }
     }
@@ -835,10 +890,12 @@ impl ListPanel {
                 } else {
                     colors::text_secondary()
                 })
-                .when(marker.is_some(), |el| el.text_size(px(10.)))
-                .child(match marker {
-                    Some(tag) => format!("{tag} {frame_idx:03}"),
-                    None => format!("#{frame_idx:03}"),
+                .when(marker.is_some(), |el| {
+                    el.flex().flex_col().text_size(px(11.)).line_height(px(12.))
+                })
+                .child(format!("#{frame_idx:03}"))
+                .when_some(marker, |el, tag| {
+                    el.child(div().text_size(px(9.)).line_height(px(11.)).child(tag))
                 }),
             badge,
             codec_name.clone(),
@@ -875,48 +932,22 @@ impl ListPanel {
                 .build(window, cx)
             })
             .child(row)
-            .context_menu(move |mut menu, _w, cx| {
-                let tab = svc_menu.engine.read(cx).active_tab();
-                let s_in = svc_menu.clone();
-                let s_out = svc_menu.clone();
-                menu = menu
-                    .item(
-                        PopupMenuItem::new(format!("Set In at #{frame_idx}"))
-                            .checked(tab.navigation.mark_in == Some(frame_idx))
-                            .on_click(move |_, w, cx| {
-                                s_in.dispatch(AppCommand::SetMarkIn(frame_idx), Some(w), cx);
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(format!("Set Out at #{frame_idx}"))
-                            .checked(tab.navigation.mark_out == Some(frame_idx))
-                            .on_click(move |_, w, cx| {
-                                s_out.dispatch(AppCommand::SetMarkOut(frame_idx), Some(w), cx);
-                            }),
-                    );
-                if tab.normalized_mark_range().is_some() {
-                    // Resolve the actual range when opening the menu, not for every visible row.
-                    let actual = tab.effective_export_range();
-                    let label = actual.map_or_else(
-                        || "Slice export unavailable".to_owned(),
-                        |range| format!("Export #{}–#{}…", range.start_frame, range.end_frame),
-                    );
-                    let s_exp = svc_menu.clone();
-                    let s_clr = svc_menu.clone();
-                    menu = menu
-                        .separator()
-                        .item(
-                            PopupMenuItem::new(label)
-                                .disabled(actual.is_none())
-                                .on_click(move |_, w, cx| {
-                                    s_exp.dispatch(AppCommand::RequestExportSlice, Some(w), cx);
-                                }),
-                        )
-                        .item(PopupMenuItem::new("Clear marks").on_click(move |_, w, cx| {
-                            s_clr.dispatch(AppCommand::ClearMarks, Some(w), cx);
-                        }));
-                }
-                menu
+            .context_menu(move |menu, _w, cx| {
+                let available =
+                    super::export_dialog::available(svc_menu.engine.read(cx).active_tab());
+                let svc = svc_menu.clone();
+                menu.item(
+                    PopupMenuItem::new("Export frame range…")
+                        .disabled(!available)
+                        .on_click(move |_, w, cx| {
+                            svc.dispatch(
+                                AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)),
+                                Some(w),
+                                cx,
+                            );
+                            svc.dispatch(AppCommand::RequestExportSlice, Some(w), cx);
+                        }),
+                )
             })
             .into_any_element()
     }
@@ -1290,27 +1321,72 @@ impl ListPanel {
             .into_any_element()
     }
 
-    fn render_signaling_row(
+    fn render_event_row(
         &self,
         row_idx: usize,
-        sig_id: SignalingId,
+        anchor: EntityAnchor,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let store = self.services.engine.read(cx);
-        let tab = store.active_tab();
-        let Some(sig) = tab.session.signaling_event(sig_id) else {
-            return div().into_any_element();
-        };
-        let is_selected = tab.selection.selected_signaling == Some(sig_id);
-        let is_expanded = tab.expanded_signaling == Some(sig_id);
-        let raw_line_cnt = signaling_lines(sig.raw_text.as_deref()).count().max(1);
-        let child_cnt = raw_line_cnt + usize::from(sig.frame_id.is_some());
-        let protocol = sig.protocol.clone();
-        let direction = sig.direction.clone();
-        let summary = sig.summary.clone();
-        let ts_ms = sig.timestamp_us / 1000;
+        let tab = self.services.engine.read(cx).active_tab();
+        let (protocol, direction, summary, timestamp_us, source, child_cnt, is_expanded, toggle) =
+            match anchor {
+                EntityAnchor::Transport(id) => {
+                    let Some(event) = tab.session.transport_event(id) else {
+                        return div().into_any_element();
+                    };
+                    let source = if event.http.is_some() {
+                        "Raw HTTP bytes"
+                    } else if event.byte_range.is_empty() {
+                        "Metadata only"
+                    } else {
+                        "Source bytes"
+                    };
+                    (
+                        &event.protocol,
+                        &event.direction,
+                        &event.summary,
+                        event.timestamp_us,
+                        source,
+                        tab.session.transport_packet_range(id).len(),
+                        tab.expanded_transport == Some(id),
+                        AppCommand::ToggleExpandedTransport(id),
+                    )
+                }
+                EntityAnchor::Signaling(id) => {
+                    let Some(sig) = tab.session.signaling_event(id) else {
+                        return div().into_any_element();
+                    };
+                    let source = if sig.redacted_transcript().is_some() {
+                        "Redacted transcript"
+                    } else if sig.byte_range.is_empty() {
+                        "Metadata only"
+                    } else {
+                        "Source bytes"
+                    };
+                    let lines = signaling_lines(sig.raw_text.as_deref()).count().max(1);
+                    (
+                        &sig.protocol,
+                        &sig.direction,
+                        &sig.summary,
+                        sig.timestamp_us,
+                        source,
+                        lines + usize::from(sig.frame_id.is_some()),
+                        tab.expanded_signaling == Some(id),
+                        AppCommand::ToggleExpandedSignaling(id),
+                    )
+                }
+                _ => return div().into_any_element(),
+            };
+        let is_selected = tab.selection.anchor == anchor;
+        let narrow = self.columns.get() == ListColumns::Narrow;
+        let handshake = direction == "HANDSHAKE";
+        let hint = format!(
+            "{protocol} · {direction} · {summary} · {:.2} ms · {source}",
+            timestamp_us as f64 / 1000.
+        );
+        let ts_ms = timestamp_us / 1000;
         let mono_font = cx.theme().mono_font_family.clone();
-        let svc_sig = self.services.clone();
+        let svc_select = self.services.clone();
         let svc_exp = self.services.clone();
 
         let left = div()
@@ -1320,37 +1396,39 @@ impl ListPanel {
             .flex()
             .items_center()
             .gap(px(4.))
-            .child(disclosure(
-                row_idx,
-                child_cnt,
-                is_expanded,
-                svc_exp,
-                AppCommand::ToggleExpandedSignaling(sig_id),
-            ))
-            .when(self.columns.get() != ListColumns::Narrow, |el| {
+            .child(disclosure(row_idx, child_cnt, is_expanded, svc_exp, toggle))
+            .when(!narrow || handshake, |el| {
                 el.child(
                     div()
                         .flex_none()
-                        .child(StatusBadge::new(direction).muted().fixed_w(px(64.))),
+                        .whitespace_nowrap()
+                        .child(StatusBadge::custom(
+                            direction.clone(),
+                            colors::bg_elevated(),
+                            colors::text_primary(),
+                        )),
                 )
             })
             .child(
                 div()
-                    .w(px(58.))
+                    .min_w(px(if narrow { 26. } else { 48. }))
                     .flex_none()
                     .font_family(mono_font.clone())
                     .text_color(colors::config_cyan())
                     .truncate()
-                    .child(protocol),
+                    .child(protocol.clone()),
             )
-            .child(
-                div()
-                    .text_color(colors::text_primary())
-                    .truncate()
-                    .child(summary),
-            );
+            .when(!narrow || !handshake, |el| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors::text_primary())
+                        .child(summary.clone()),
+                )
+            });
         let right = div()
-            .w(px(84.))
+            .w(px(if narrow { 52. } else { 80. }))
             .truncate()
             .flex_none()
             .font_family(mono_font)
@@ -1358,25 +1436,42 @@ impl ListPanel {
             .text_color(colors::text_muted())
             .child(format!("{ts_ms} ms"));
 
-        RowSlot::new(("sig-row", row_idx), left, right)
+        let row = RowSlot::new(("event-row", row_idx), left, right)
             .selected(is_selected)
             .on_click(move |_ev, window, cx| {
-                svc_sig.dispatch(
-                    AppCommand::SelectAnchor(EntityAnchor::Signaling(sig_id)),
-                    Some(window),
-                    cx,
-                );
-            })
+                svc_select.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
+            });
+        div()
+            .id(("event-row-hint", row_idx))
+            .w_full()
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            .child(row)
             .into_any_element()
     }
 }
 
 impl Render for ListPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let display_rows = {
-            let store = self.services.engine.read(cx);
-            let style = &cx.global::<PresenterRegistry>().style;
-            ListRows::cached(self.rows.active(&store.engine), store.active_tab(), style)
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
+        let style = &cx.global::<PresenterRegistry>().style;
+        let display_rows = ListRows::cached(self.rows.active(&store.engine), tab, style);
+        // A live frame list can be at its tail when the user opens Signaling.
+        // Preserve each list's place independently, including across sessions.
+        let active_tab = tab.list_tab;
+        let scroll_idx = match active_tab {
+            ListViewTab::MediaFrames => 0,
+            ListViewTab::Packets => 1,
+            ListViewTab::Transport => 2,
+            ListViewTab::Signaling => 3,
+        };
+        let scroll_handle = &self.scroll_handles.active(&store.engine)[scroll_idx];
+        // Scroll slots stay stable when the Transport tab is omitted.
+        let show_transport = tab.transport_view == TransportView::Full;
+        let selected_idx = if !show_transport && active_tab == ListViewTab::Signaling {
+            2
+        } else {
+            scroll_idx
         };
 
         if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
@@ -1388,22 +1483,16 @@ impl Render for ListPanel {
                 let tab = self.services.engine.read(cx).active_tab();
                 let target = display_rows.reveal(tab, req.target);
                 if let Some(row) = target {
-                    self.scroll_handle
-                        .scroll_to_item(row, ScrollStrategy::Center);
+                    scroll_handle.scroll_to_item(row, ScrollStrategy::Center);
                 }
             }
         }
 
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let active_tab = tab.list_tab;
-        let selected_idx = match active_tab {
-            ListViewTab::MediaFrames => 0,
-            ListViewTab::Packets => 1,
-            ListViewTab::Signaling => 2,
-        };
         let frames_cnt = tab.filter.visible_frame_ids.len();
         let packets_cnt = display_rows.packets.len();
+        let transport_cnt = tab.session.transport.len();
         let signaling_cnt = tab.session.signaling.len();
         let visible_len = display_rows.len();
         let display_rows = Rc::downgrade(&display_rows);
@@ -1422,22 +1511,32 @@ impl Render for ListPanel {
             .child(
                 PanelHeader::new().left(
                     TabBar::new("list-tabs")
-                        .segmented()
+                        .underline()
                         .xsmall()
                         .selected_index(selected_idx)
                         .child(columns.tab("Frames", frames_cnt))
                         .child(columns.tab("Packets", packets_cnt))
+                        .when(show_transport, |tabs| tabs.child(columns.tab("Transport", transport_cnt)))
                         .child(columns.tab("Signaling", signaling_cnt))
                         .on_click(move |idx, window, cx| {
                             let target = match idx {
                                 0 => ListViewTab::MediaFrames,
                                 1 => ListViewTab::Packets,
+                                2 if show_transport => ListViewTab::Transport,
                                 _ => ListViewTab::Signaling,
                             };
                             svc_tab.dispatch(AppCommand::SetListTab(target), Some(window), cx);
                         }),
                 ),
             )
+            .when(visible_len == 0, |el| {
+                let hint = match active_tab {
+                    ListViewTab::Transport => "No transport records. Open a live HTTP-FLV stream to inspect requests, responses and chunks.",
+                    ListViewTab::Signaling => "No protocol control messages. FLV metadata is available under Frames and Packets.",
+                    _ => return el,
+                };
+                el.child(div().p_3().text_xs().text_color(colors::text_secondary()).child(hint))
+            })
             .when(active_tab == ListViewTab::MediaFrames, |el| {
                 el.child(columns.frame_header())
             })
@@ -1466,7 +1565,7 @@ impl Render for ListPanel {
                                 .collect()
                         }),
                     )
-                    .track_scroll(&self.scroll_handle)
+                    .track_scroll(scroll_handle)
                     .h_full(),
                 ),
             )
@@ -1496,12 +1595,12 @@ mod tests {
     fn only_explicit_markers_appear_on_the_original_frame_numbers() {
         let mut tab = demo_tab();
         tab.set_mark_in_at(5);
-        assert_eq!(frame_marker(&tab, 5), Some("I"));
+        assert_eq!(frame_marker(&tab, 5), Some("Start"));
         assert_eq!(frame_marker(&tab, tab.session.frames.len() - 1), None);
         tab.set_mark_out_at(5);
-        assert_eq!(frame_marker(&tab, 5), Some("IO"));
+        assert_eq!(frame_marker(&tab, 5), Some("Start + end"));
         tab.set_mark_out_at(9);
-        assert_eq!(frame_marker(&tab, 9), Some("O"));
+        assert_eq!(frame_marker(&tab, 9), Some("End"));
         assert_eq!(frame_marker(&tab, 6), None);
         tab.clear_marks();
         assert_eq!(frame_marker(&tab, 5), None);
@@ -1665,6 +1764,133 @@ mod tests {
             }
         }
         assert!(rows.item(&tab, rows.len()).is_none());
+    }
+
+    #[test]
+    fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_back() {
+        use analyzer_app::{FrontendCapabilities, WorkspaceEngine};
+        use analyzer_core::{HttpPartKind, HttpRecord, InspectTarget, TransportEvent};
+
+        let mut session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        session.origin = SessionOrigin::ReconstructedFlv;
+        let first = &session.packets[0];
+        let last = &session.packets[1];
+        let media = first.byte_range.end - 3..last.byte_range.start + 2;
+        let mut bytes = format!("{:X}\r\n", media.len()).into_bytes();
+        let start = bytes.len();
+        bytes.extend_from_slice(&session.source.as_slice()[media.clone()]);
+        let end = bytes.len();
+        bytes.extend_from_slice(b"\r\n");
+        let id = TransportId(0);
+        session.transport.push(TransportEvent {
+            id,
+            index: 0,
+            timestamp_us: 0,
+            direction: "Rx".into(),
+            protocol: "HTTP".into(),
+            summary: "Chunk #1".into(),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::Http(HttpPartKind::Chunk),
+            http: Some(HttpRecord {
+                kind: HttpPartKind::Chunk,
+                bytes: bytes.into(),
+                data_range: start..end,
+                media_range: Some(media),
+            }),
+        });
+        let (mut engine, _) = WorkspaceEngine::new(
+            vec![("demo".into(), None, session)],
+            FrontendCapabilities::gpui(),
+        );
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Transport(id)));
+        engine.reduce(AppCommand::RevealTransportPackets(id));
+        let tab = engine.active_tab();
+        assert_eq!(tab.list_tab, ListViewTab::Transport);
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(
+            view.tree
+                .get(tab.selection.selected_node_id.unwrap())
+                .unwrap()
+                .name(),
+            "chunk_data"
+        );
+        let rows = ListRows::cached(&mut None, tab, &VisualStyleResolver::default());
+        assert_eq!(rows.len(), 3);
+        assert!(
+            matches!(rows.item(tab,0), Some(ListDisplayRow::Transport{ transport_id }) if transport_id == id)
+        );
+        assert!(matches!(
+            rows.item(tab, 1),
+            Some(ListDisplayRow::PacketChild {
+                packet_id: PacketId(0),
+                byte_len: 3,
+                is_last: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rows.item(tab, 2),
+            Some(ListDisplayRow::PacketChild {
+                packet_id: PacketId(1),
+                byte_len: 2,
+                is_last: true,
+                ..
+            })
+        ));
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(PacketId(1))));
+        assert_eq!(
+            engine.active_tab().inspect_view.as_ref().unwrap().target,
+            InspectTarget::FlvTag
+        );
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(
+            engine.active_tab().selection.anchor,
+            EntityAnchor::Transport(id)
+        );
+        assert_eq!(engine.active_tab().expanded_transport, Some(id));
+        let tab = engine.active_tab();
+        let fragment = tab.selection.selected_node_id.unwrap();
+        assert!(tab.visible_syntax_nodes().contains(&fragment));
+        assert_eq!(
+            tab.inspect_view
+                .as_ref()
+                .unwrap()
+                .transport_packet(fragment),
+            Some((PacketId(1), false))
+        );
+
+        // The last byte belongs to the second packet, even though only its
+        // first two bytes are present in this chunk.
+        engine.reduce(AppCommand::SelectStreamByteOffset(end - 1));
+        let tab = engine.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(
+            view.transport_packet(tab.selection.selected_node_id.unwrap()),
+            Some((PacketId(1), false))
+        );
+        engine.reduce(AppCommand::SetStripTransport(true));
+        engine.reduce(AppCommand::SetListTab(ListViewTab::Transport));
+        engine.reduce(AppCommand::RevealTransportPackets(id));
+        let tab = engine.active_tab();
+        assert_eq!(tab.list_tab, ListViewTab::Packets);
+        assert_eq!(tab.selection.anchor, EntityAnchor::Packet(PacketId(1)));
+        assert_eq!(tab.selection.selected_byte_offset, Some(1));
+        assert_eq!(
+            tab.inspect_view.as_ref().unwrap().target,
+            InspectTarget::FlvTag
+        );
+        assert_eq!(tab.session.transport.len(), 1);
+
+        engine.reduce(AppCommand::SetStripTransport(false));
+        engine.reduce(AppCommand::RevealTransportPackets(id));
+        let tab = engine.active_tab();
+        assert_eq!(tab.list_tab, ListViewTab::Transport);
+        assert_eq!(tab.selection.anchor, EntityAnchor::Transport(id));
+        assert_eq!(
+            tab.selection.selected_node_id,
+            tab.inspect_view.as_ref().unwrap().transport_payload()
+        );
     }
 
     #[test]

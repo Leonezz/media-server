@@ -15,7 +15,7 @@ pub use types::{
     DecodeGen, DecodeSummary, FilterPreset, FrontendCapabilities, InspectorDataMode, InspectorTab,
     ListViewTab, NavEntry, NavHistory, OverlayState, ScrollRequest, ScrollTarget, SessionId,
     SessionSlot, SyncLink, SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay,
-    TimelineDimension, TimelineTypeFilter, WorkspaceMode,
+    TimelineDimension, TimelineTypeFilter, TransportView, WorkspaceMode,
 };
 
 #[cfg(test)]
@@ -125,6 +125,46 @@ mod tests {
                     .visible_syntax_nodes()
                     .contains(&field.id)
             );
+        }
+    }
+
+    #[test]
+    fn script_frames_and_packets_reveal_the_same_amf_field_and_bytes() {
+        let mut engine = make_demo_engine();
+        let session = &engine.active_tab().session;
+        assert!(session.signaling.is_empty());
+        let script = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Script)
+            .unwrap();
+        for anchor in [
+            EntityAnchor::Frame(script.id),
+            EntityAnchor::Packet(script.packet_ids[0]),
+        ] {
+            engine.reduce(AppCommand::SelectAnchor(anchor));
+            let view = engine.active_tab().inspect_view.clone().unwrap();
+            let text = view
+                .tree
+                .find_by_path("script_data.value[0].string")
+                .unwrap();
+            let range = text.span.byte_range();
+            assert_eq!(&view.raw_bytes[range.clone()], b"onMetaData");
+            let script = view.tree.find_by_path("script_data").unwrap();
+            engine.reduce(AppCommand::TogglePathCollapsed {
+                target: view.target,
+                path: view.tree.node_path(script.id),
+            });
+            assert!(
+                !engine
+                    .active_tab()
+                    .visible_syntax_nodes()
+                    .contains(&text.id)
+            );
+            engine.reduce(AppCommand::SelectByteOffset(range.start));
+            let tab = engine.active_tab();
+            assert_eq!(tab.selection.selected_node_id, Some(text.id));
+            assert!(tab.visible_syntax_nodes().contains(&text.id));
         }
     }
 
@@ -660,11 +700,53 @@ mod tests {
     }
 
     #[test]
+    fn strip_transport_is_scoped_to_the_requested_capture_and_survives_stop() {
+        let mut engine = make_demo_engine();
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/stream.flv".into(),
+            strip_transport: true,
+        });
+        let AppEffect::StartLiveCapture {
+            task_id,
+            strip_transport: true,
+            ..
+        } = effects[0]
+        else {
+            panic!("missing strip option")
+        };
+        let session = engine
+            .active_tab()
+            .session
+            .as_ref()
+            .clone()
+            .with_origin(analyzer_core::SessionOrigin::ReconstructedFlv);
+        engine.apply_event(AppEvent::LiveSessionStarted {
+            task_id,
+            title: "media".into(),
+            session: PreparedSession::new(session.clone()),
+        });
+        let sid = engine.active_tab;
+        engine.apply_event(AppEvent::LiveEnded {
+            session_id: sid,
+            session: PreparedSession::new(session),
+        });
+        engine.reduce(AppCommand::SetStripTransport(false));
+        engine.reduce(AppCommand::SetListTab(ListViewTab::Transport));
+        assert_eq!(
+            engine.active_tab().transport_view,
+            TransportView::NotCaptured
+        );
+        assert_eq!(engine.active_tab().list_tab, ListViewTab::MediaFrames);
+        assert_eq!(engine.tabs[0].transport_view, TransportView::Full);
+    }
+
+    #[test]
     fn live_start_keeps_its_destination_after_a_switch_and_rejects_foreign_snapshots() {
         let mut engine = make_demo_engine();
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "https://example.test/live".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/live".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };
@@ -699,9 +781,10 @@ mod tests {
         let mut engine = make_demo_engine();
         let primary = engine.active_tab;
         let target = engine.active_tab().selection.selected_frame;
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "https://example.test/live".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/live".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };
@@ -876,9 +959,10 @@ mod tests {
         let pid = key.packet_ids.remove(0);
         draft.packets[pid.0 as usize].frame_id = None;
         let mut engine = make_demo_engine();
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "https://example.test/live".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "https://example.test/live".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };
@@ -896,7 +980,13 @@ mod tests {
         );
         let tab = engine.active_tab();
         assert_eq!(tab.selection.selected_frame, None);
-        assert!(matches!(tab.stage_data, StageDataKind::Signaling { .. }));
+        assert!(matches!(
+            tab.stage_data,
+            StageDataKind::Metadata {
+                label: "Packet",
+                ..
+            }
+        ));
         let view = tab.inspect_view.clone().unwrap();
         let node = view.tree.nodes.last().unwrap().id;
         engine.reduce(AppCommand::SelectSyntaxNode(node));
@@ -971,9 +1061,10 @@ mod tests {
             let mut draft = ingest::flv::ingest_flv(&source).unwrap();
             PreparedSession::new(builder.snapshot(source, &mut draft))
         };
-        let effects = engine.reduce(AppCommand::StartLiveCapture(
-            "http://localhost/live.flv".into(),
-        ));
+        let effects = engine.reduce(AppCommand::StartLiveCapture {
+            url: "http://localhost/live.flv".into(),
+            strip_transport: false,
+        });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };

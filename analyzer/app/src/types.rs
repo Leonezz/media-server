@@ -38,7 +38,18 @@ pub enum ListViewTab {
     #[default]
     MediaFrames,
     Packets,
+    Transport,
     Signaling,
+}
+
+/// Capturing media alone is irreversible. Hiding retained HTTP records is a
+/// per-tab display preference and never mutates an immutable capture snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransportView {
+    #[default]
+    Full,
+    MediaOnly,
+    NotCaptured,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -264,6 +275,7 @@ pub struct NavHistory {
     back: VecDeque<NavEntry>,
     forward: Vec<NavEntry>,
     max_entries: usize,
+    pub(crate) hide_transport: bool,
 }
 
 impl NavHistory {
@@ -272,17 +284,20 @@ impl NavHistory {
             back: VecDeque::with_capacity(max_entries.min(64)),
             forward: Vec::new(),
             max_entries: max_entries.max(1),
+            hide_transport: false,
         }
     }
 
-    #[inline]
-    pub fn can_back(&self) -> bool {
-        !self.back.is_empty()
+    fn visible(&self, entry: &NavEntry) -> bool {
+        !self.hide_transport || !matches!(entry.anchor, EntityAnchor::Transport(_))
     }
 
-    #[inline]
+    pub fn can_back(&self) -> bool {
+        self.back.iter().rev().any(|entry| self.visible(entry))
+    }
+
     pub fn can_forward(&self) -> bool {
-        !self.forward.is_empty()
+        self.forward.iter().rev().any(|entry| self.visible(entry))
     }
 
     pub fn push(&mut self, current: NavEntry) {
@@ -297,18 +312,19 @@ impl NavHistory {
     }
 
     pub fn step_back(&mut self, current: NavEntry) -> Option<NavEntry> {
-        let target = self.back.pop_back()?;
+        let index = self.back.iter().rposition(|entry| self.visible(entry))?;
         self.forward.push(current);
-        Some(target)
+        self.forward.extend(self.back.drain(index + 1..).rev());
+        self.back.pop_back()
     }
 
     pub fn step_forward(&mut self, current: NavEntry) -> Option<NavEntry> {
-        let target = self.forward.pop()?;
-        if self.back.len() >= self.max_entries {
-            self.back.pop_front();
-        }
+        let index = self.forward.iter().rposition(|entry| self.visible(entry))?;
         self.back.push_back(current);
-        Some(target)
+        self.back.extend(self.forward.drain(index + 1..).rev());
+        self.back
+            .drain(..self.back.len().saturating_sub(self.max_entries));
+        self.forward.pop()
     }
 }
 

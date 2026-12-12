@@ -35,6 +35,7 @@ fn selection_label(tab: &SessionState) -> String {
         EntityAnchor::Packet(id) => format!("Packet #{}", id.0),
         EntityAnchor::SubUnit(id) => format!("Sub-unit #{}", id.0),
         EntityAnchor::Signaling(id) => format!("Signaling #{}", id.0),
+        EntityAnchor::Transport(id) => format!("Transport #{}", id.0),
         EntityAnchor::Issue(id) => {
             format!("Problem {} of {}", id.0 + 1, tab.session.diagnostics.len())
         }
@@ -53,8 +54,6 @@ impl Render for StatusBar {
             "Starting a live stream…"
         } else if store.engine.editing_input {
             "Esc  Return to workbench"
-        } else if tab.normalized_mark_range().is_some() {
-            "I  Set in     O  Set out     Shift X  Clear range"
         } else if tab.live.is_live && tab.live.paused {
             if tab.live.following {
                 "Resume live to catch up · Pin selection to keep your place"
@@ -74,7 +73,7 @@ impl Render for StatusBar {
         } else if tab.session.frames.is_empty() {
             "Drop a recording or capture here to inspect it"
         } else {
-            "← →  Frame     Shift ← →  Keyframe     [ ]  Problem     I O  Mark range"
+            "← →  Frame     Shift ← →  Keyframe     [ ]  Problem"
         };
 
         div()
@@ -104,20 +103,18 @@ impl Render for StatusBar {
                         .child("Frame hidden by filter"),
                 )
             })
-            .when_some(tab.normalized_mark_range(), |el, (start, end)| {
+            .when_some(tab.normalized_mark_range(), |el, (first, last)| {
                 el.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .truncate()
                         .text_color(colors::config_cyan())
-                        .child(format!(
-                            "Marked #{}–{} · {} frames",
-                            start,
-                            end,
-                            end - start + 1
-                        )),
+                        .child(format!("Marked #{first}–#{last}")),
                 )
             })
-            .child(div().flex_1())
+            .when(store.engine.status_message.is_some(), |el| {
+                el.child(div().flex_1())
+            })
             .when_some(
                 store.engine.status_message.as_ref(),
                 |el, (message, is_error)| {
@@ -149,7 +146,7 @@ impl Render for StatusBar {
                 },
             )
             .when(store.engine.status_message.is_none(), |el| {
-                el.child(div().min_w_0().truncate().child(hint))
+                el.child(div().flex_1().min_w_0().text_right().truncate().child(hint))
             })
     }
 }

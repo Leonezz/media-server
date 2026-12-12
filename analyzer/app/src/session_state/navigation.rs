@@ -206,7 +206,18 @@ impl SessionState {
         };
         self.live.following = false;
         self.selection.preferred_role = prev.role;
-        self.select_anchor(prev.anchor, false)
+        let from = self.selection.anchor;
+        let effects = self.select_anchor(prev.anchor, false);
+        // Returning from a full tag should reveal its fragment in the HTTP tree.
+        if let (EntityAnchor::Packet(packet), EntityAnchor::Transport(_)) = (from, prev.anchor)
+            && let Some(node) = self.inspect_view.as_ref().and_then(|view| {
+                view.transport_packet_nodes()
+                    .find_map(|(id, pid)| (pid == packet).then_some(id))
+            })
+        {
+            self.select_syntax_node(node);
+        }
+        effects
     }
 
     pub fn navigate_forward(&mut self) -> Vec<AppEffect> {

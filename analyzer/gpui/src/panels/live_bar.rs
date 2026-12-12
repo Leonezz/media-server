@@ -1,4 +1,5 @@
-use analyzer_app::{AppCommand, LiveState, SessionId};
+use analyzer_app::{AppCommand, LiveState, SessionId, TransportView};
+use analyzer_core::SessionOrigin;
 use analyzer_live::{LiveProtocol, LiveStatus, redact_url};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Hsla, InteractiveElement as _,
@@ -8,6 +9,7 @@ use gpui::{
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
@@ -16,15 +18,39 @@ use crate::{components::StatusBadge, stores::AppServices, theme::colors};
 
 // As the user types, a partial username can parse as the hostname until the
 // "@" arrives. Only show the protocol while editing, even for a valid URL.
-fn stream_protocol(raw: &str) -> Option<&'static str> {
+fn stream_protocol(raw: &str) -> Option<LiveProtocol> {
     let origin = redact_url(raw.trim());
     let (protocol, _) = LiveProtocol::from_url(&origin).ok()?;
-    Some(match protocol {
+    Some(protocol)
+}
+
+fn protocol_label(protocol: LiveProtocol) -> &'static str {
+    match protocol {
         LiveProtocol::HttpFlv => "HTTP-FLV",
         LiveProtocol::Rtmp => "RTMP",
         LiveProtocol::Rtsp => "RTSP",
         LiveProtocol::Moq => "MoQ",
+    }
+}
+
+fn connect_command(raw: &str, strip_transport: bool) -> Option<AppCommand> {
+    let protocol = stream_protocol(raw)?;
+    Some(AppCommand::StartLiveCapture {
+        url: raw.trim().to_owned(),
+        strip_transport: strip_transport && protocol == LiveProtocol::HttpFlv,
     })
+}
+
+// The live handle is released after the final snapshot. The session still knows
+// whether it kept HTTP records, even when they are currently hidden.
+fn capture_transport_view(
+    origin: SessionOrigin,
+    has_records: bool,
+    view: TransportView,
+) -> Option<TransportView> {
+    (origin == SessionOrigin::ReconstructedFlv
+        && (has_records || view == TransportView::NotCaptured))
+        .then_some(view)
 }
 
 fn counts(frames: usize, packets: usize, bytes: usize) -> String {
@@ -153,6 +179,7 @@ enum Control {
 pub struct LiveBar {
     services: AppServices,
     url_input: Entity<InputState>,
+    strip_transport: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -171,6 +198,7 @@ impl LiveBar {
             let pending = engine.live_start_pending();
             let open = engine.live_bar_open;
             if (was_open && !open) || (was_pending && !pending) {
+                this.strip_transport = false;
                 this.url_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                     state.set_masked(true, window, cx);
@@ -185,6 +213,7 @@ impl LiveBar {
         Self {
             services,
             url_input,
+            strip_transport: false,
             _subscriptions: vec![sub_store, sub_input],
         }
     }
@@ -200,16 +229,16 @@ impl LiveBar {
     }
 
     fn connect_current_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.url_input.read(cx).value().trim().to_owned();
-        if self.services.engine.read(cx).engine.live_start_pending()
-            || stream_protocol(&url).is_none()
-        {
+        if self.services.engine.read(cx).engine.live_start_pending() {
             return;
         }
+        let Some(command) = connect_command(&self.url_input.read(cx).value(), self.strip_transport)
+        else {
+            return;
+        };
         self.url_input
             .update(cx, |state, cx| state.set_masked(true, window, cx));
-        self.services
-            .dispatch(AppCommand::StartLiveCapture(url), Some(window), cx);
+        self.services.dispatch(command, Some(window), cx);
     }
 
     fn on_input_event(
@@ -233,7 +262,15 @@ impl LiveBar {
             InputEvent::PressEnter { .. } => {
                 self.connect_current_url(window, cx);
             }
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                if self.strip_transport
+                    && stream_protocol(&self.url_input.read(cx).value())
+                        != Some(LiveProtocol::HttpFlv)
+                {
+                    self.strip_transport = false;
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -293,8 +330,23 @@ impl LiveBar {
                         .child("Check scheme and host"),
                 )
             })
-            .when_some(protocol, |el, label| {
-                el.child(StatusBadge::new(label).config())
+            .when_some(protocol, |el, protocol| {
+                el.child(StatusBadge::new(protocol_label(protocol)).config())
+            })
+            .when(protocol == Some(LiveProtocol::HttpFlv), |el| {
+                el.child(
+                    Checkbox::new("live-strip-transport")
+                        .xsmall()
+                        .flex_none()
+                        .label("Strip transport")
+                        .checked(self.strip_transport)
+                        .disabled(pending)
+                        .tooltip("Keep only FLV media. HTTP headers, chunks and trailers cannot be recovered after capture.")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.strip_transport = *checked;
+                            cx.notify();
+                        })),
+                )
             })
             .child(
                 Button::new("live-connect-btn")
@@ -359,11 +411,41 @@ impl LiveBar {
         let running = live.is_live && !status.is_terminal();
         let connected = running && !matches!(status, LiveStatus::Connecting);
         let keyframe = matches!(protocol, Some(LiveProtocol::Rtsp | LiveProtocol::Moq));
+        let transport = capture_transport_view(
+            tab.session.origin,
+            !tab.session.transport.is_empty(),
+            tab.transport_view,
+        );
         Self::row()
             .child(StatusBadge::new(badge).live(color))
             .child(div().id("capture-status").flex_1().min_w_0().truncate()
                 .text_color(colors::text_secondary()).child(detail.clone())
                 .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx)))
+            .when_some(transport, |el, view| {
+                if view == TransportView::NotCaptured {
+                    return el.child(
+                        div().id("live-media-only").flex_none()
+                            .child(StatusBadge::new("Media only").live(colors::config_cyan()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("HTTP records were not captured. Reconnect with Strip transport off to inspect them.")
+                                    .build(window, cx)
+                            }),
+                    );
+                }
+                el.child(
+                    Checkbox::new(("live-strip-view", id.0 as usize))
+                        .xsmall()
+                        .flex_none()
+                        .label("Strip transport")
+                        .checked(view == TransportView::MediaOnly)
+                        .tooltip("Hide HTTP records in this tab. Capture is unchanged. Uncheck to show them again.")
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            if this.services.engine.read(cx).active_tab().id == id {
+                                this.services.dispatch(AppCommand::SetStripTransport(*checked), Some(window), cx);
+                            }
+                        })),
+                )
+            })
             .when(connected, |el| {
                 el.child(
                     Button::new("live-follow-btn")
@@ -438,10 +520,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strip_capture_is_opt_in_and_only_applies_to_http_flv() {
+        for scheme in [
+            "http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "moq", "moqt",
+        ] {
+            let url = format!("{scheme}://example.org/live?name=test");
+            for checked in [false, true] {
+                assert_eq!(
+                    connect_command(&format!("  {url}  "), checked),
+                    Some(AppCommand::StartLiveCapture {
+                        url: url.clone(),
+                        strip_transport: checked && matches!(scheme, "http" | "https"),
+                    })
+                );
+            }
+        }
+        assert_eq!(connect_command("invalid", true), None);
+    }
+
+    #[test]
+    fn strip_view_distinguishes_hidden_records_from_an_omitted_capture() {
+        use SessionOrigin::{LiveTransport, ReconstructedFlv, Recording};
+        use TransportView::{Full, MediaOnly, NotCaptured};
+
+        assert_eq!(capture_transport_view(ReconstructedFlv, false, Full), None);
+        assert_eq!(
+            capture_transport_view(ReconstructedFlv, false, NotCaptured),
+            Some(NotCaptured)
+        );
+        for view in [Full, MediaOnly] {
+            assert_eq!(
+                capture_transport_view(ReconstructedFlv, true, view),
+                Some(view)
+            );
+            assert_eq!(capture_transport_view(LiveTransport, true, view), None);
+            assert_eq!(capture_transport_view(Recording, true, view), None);
+        }
+    }
+
+    #[test]
     fn preview_and_failure_feedback_do_not_echo_stream_secrets() {
         let url = "rtsp://viewer:password@[::1]:8554/camera/private?token=secret#key";
-        assert_eq!(stream_protocol(url), Some("RTSP"));
-        assert_eq!(stream_protocol("rtsp://viewer"), Some("RTSP"));
+        assert_eq!(stream_protocol(url), Some(LiveProtocol::Rtsp));
+        assert_eq!(stream_protocol("rtsp://viewer"), Some(LiveProtocol::Rtsp));
         for invalid in ["", "not a URL", "ftp://example.org/private", "rtsp:///path"] {
             assert!(stream_protocol(invalid).is_none());
         }

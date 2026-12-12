@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::PathBuf};
 use analyzer_core::{AnalysisSession, EntityAnchor, FrameKind};
 
 use crate::{
-    ViewTarget,
+    TransportView, ViewTarget,
     command::{AppCommand, AppEffect, AppEvent},
     session_state::{PreparedSession, SessionState},
     types::{
@@ -15,7 +15,10 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingTask {
     OpenFiles,
-    StartLive(SessionId),
+    StartLive {
+        session_id: SessionId,
+        strip_transport: bool,
+    },
     Export(SessionId),
 }
 
@@ -117,7 +120,7 @@ impl WorkspaceEngine {
     /// A capture owns its destination even if another tab receives focus before startup.
     pub fn pending_live_session(&self, task_id: TaskId) -> Option<SessionId> {
         match self.pending.get(&task_id) {
-            Some(PendingTask::StartLive(sid)) => Some(*sid),
+            Some(PendingTask::StartLive { session_id, .. }) => Some(*session_id),
             _ => None,
         }
     }
@@ -125,7 +128,7 @@ impl WorkspaceEngine {
     pub fn live_start_pending(&self) -> bool {
         self.pending
             .values()
-            .any(|job| matches!(job, PendingTask::StartLive(_)))
+            .any(|job| matches!(job, PendingTask::StartLive { .. }))
     }
 
     #[inline]
@@ -350,19 +353,29 @@ impl WorkspaceEngine {
             AppCommand::ToggleLiveBar => {
                 self.live_bar_open = !self.live_bar_open;
             }
-            AppCommand::StartLiveCapture(url) => {
+            AppCommand::StartLiveCapture {
+                url,
+                strip_transport,
+            } => {
                 let trimmed = url.trim().to_owned();
                 if trimmed.is_empty() {
                     self.set_status("Enter a live stream URL first", true);
                 } else {
                     let sid = self.alloc_session_id();
-                    let task_id = self.alloc_task_id(PendingTask::StartLive(sid));
+                    let task_id = self.alloc_task_id(PendingTask::StartLive {
+                        session_id: sid,
+                        strip_transport,
+                    });
                     self.latest_open = Some(task_id);
                     effects.push(AppEffect::StartLiveCapture {
                         task_id,
                         url: trimmed,
+                        strip_transport,
                     });
                 }
+            }
+            AppCommand::SetStripTransport(enabled) => {
+                effects.extend(self.active_tab_mut().set_strip_transport(enabled));
             }
             AppCommand::ToggleLivePause => {
                 let tab = self.active_tab_mut();
@@ -397,7 +410,11 @@ impl WorkspaceEngine {
                 self.editing_input = editing;
             }
             AppCommand::SetListTab(list_tab) => {
-                self.active_tab_mut().list_tab = list_tab;
+                if list_tab != crate::ListViewTab::Transport
+                    || self.active_tab().transport_view == TransportView::Full
+                {
+                    self.active_tab_mut().list_tab = list_tab;
+                }
             }
             AppCommand::SetInspectorTab(inspector_tab) => {
                 self.active_tab_mut().inspector_tab = inspector_tab;
@@ -499,6 +516,11 @@ impl WorkspaceEngine {
                     self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
                 }
             }
+            AppCommand::ExpandTransportPacket(id) => {
+                if self.active_tab_mut().expand_transport_packet(id) {
+                    self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
+                }
+            }
             AppCommand::StepSyntaxNode { forward } => {
                 if let Some(id) = self.active_tab_mut().step_syntax_node(forward) {
                     self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
@@ -540,6 +562,27 @@ impl WorkspaceEngine {
                 } else {
                     Some(pid)
                 };
+            }
+            AppCommand::ToggleExpandedTransport(id) => {
+                let tab = self.active_tab_mut();
+                if tab.transport_view == TransportView::Full {
+                    tab.expanded_transport = (tab.expanded_transport != Some(id)).then_some(id);
+                }
+            }
+            AppCommand::RevealTransportPackets(id) => {
+                let tab = self.active_tab_mut();
+                if tab.transport_view == TransportView::Full
+                    && !tab.session.transport_packet_range(id).is_empty()
+                {
+                    if tab.selection.anchor != EntityAnchor::Transport(id) {
+                        effects.extend(tab.select_anchor(EntityAnchor::Transport(id), true));
+                    }
+                    tab.list_tab = crate::ListViewTab::Transport;
+                    tab.expanded_transport = Some(id);
+                    tab.inspector_tab = crate::InspectorTab::SyntaxHex;
+                    tab.reveal_transport_payload();
+                    self.push_scroll(ScrollTarget::ListRow(id.0 as usize), &mut effects);
+                }
             }
             AppCommand::ToggleExpandedSignaling(sid) => {
                 let tab = self.active_tab_mut();
@@ -721,11 +764,18 @@ impl WorkspaceEngine {
                 title,
                 session,
             } => {
-                let Some(sid) = self.pending_live_session(task_id) else {
+                let Some(&PendingTask::StartLive {
+                    session_id: sid,
+                    strip_transport,
+                }) = self.pending.get(&task_id)
+                else {
                     return effects;
                 };
                 self.pending.remove(&task_id);
-                let (tab, init) = SessionState::from_prepared(sid, title, None, true, session);
+                let (mut tab, init) = SessionState::from_prepared(sid, title, None, true, session);
+                if strip_transport {
+                    tab.transport_view = TransportView::NotCaptured;
+                }
                 self.tabs.push(tab);
                 if self.latest_open == Some(task_id) {
                     self.latest_open = None;

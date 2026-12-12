@@ -2,12 +2,16 @@ use std::sync::Arc;
 
 use analyzer_core::{
     AnalysisSession, ByteBacking, DiagnosticId, EntityAnchor, FrameId, InspectTarget, LayerRole,
-    LineageNode, LineageStack, PacketId, SignalingId, SubUnitId, inspect_lineage_node,
+    LineageNode, LineageStack, PacketId, SessionOrigin, SignalingId, SubUnitId,
+    inspect_lineage_node,
 };
 use wire_codec::{BitHit, BitPos, NodeId};
 
 use super::SessionState;
-use crate::{AppEffect, InspectorDataMode, InspectorTab, NavEntry, project_stage_data};
+use crate::{
+    AppEffect, InspectorDataMode, InspectorTab, ListViewTab, NavEntry, TransportView,
+    project_stage_data,
+};
 
 /// All entity IDs here are resolved together from the same anchor. Slot changes only
 /// adjust the inspected layer within that entity.
@@ -157,8 +161,65 @@ impl SessionState {
         }
     }
 
+    /// Hiding a retained HTTP layer changes the view only. Switch an active
+    /// HTTP field to its corresponding FLV byte where one exists.
+    pub(crate) fn set_strip_transport(&mut self, strip: bool) -> Vec<AppEffect> {
+        if self.session.origin != SessionOrigin::ReconstructedFlv
+            || self.transport_view == TransportView::NotCaptured
+            || self.session.transport.is_empty()
+        {
+            return Vec::new();
+        }
+        self.transport_view = if strip {
+            TransportView::MediaOnly
+        } else {
+            TransportView::Full
+        };
+        self.navigation.history.hide_transport = strip;
+        if !strip {
+            return Vec::new();
+        }
+        if self.list_tab == ListViewTab::Transport {
+            self.list_tab = ListViewTab::Packets;
+        }
+        let EntityAnchor::Transport(id) = self.selection.anchor else {
+            return Vec::new();
+        };
+        let local = self.selection.selected_byte_offset.or_else(|| {
+            let view = self.inspect_view.as_ref()?;
+            let node = view.tree.get(self.selection.selected_node_id?)?;
+            Some(node.span.byte_range().start)
+        });
+        let mapped = local.and_then(|byte| {
+            let packet = self.session.transport_packet_at(id, byte)?;
+            let http = self.session.transport_event(id)?.http.as_ref()?;
+            Some((
+                packet.id,
+                http.media_offset(byte)? - packet.byte_range.start,
+            ))
+        });
+        let anchor = mapped
+            .map(|(pid, _)| pid)
+            .or_else(|| {
+                let view = self.inspect_view.as_ref()?;
+                view.transport_packet_nodes().next().map(|(_, pid)| pid)
+            })
+            .map_or(EntityAnchor::ContainerHeader, EntityAnchor::Packet);
+        self.list_tab = ListViewTab::Packets;
+        let effects = self.select_anchor(anchor, false);
+        if let Some((_, offset)) = mapped {
+            self.select_byte_offset(offset);
+        }
+        effects
+    }
+
     /// Resolve a new anchor atomically. User navigation pins the current live position.
     pub fn select_anchor(&mut self, anchor: EntityAnchor, record_history: bool) -> Vec<AppEffect> {
+        if self.transport_view != TransportView::Full
+            && matches!(anchor, EntityAnchor::Transport(_))
+        {
+            return Vec::new();
+        }
         if record_history {
             self.live.following = false;
             if self.selection.anchor != anchor {
@@ -172,7 +233,9 @@ impl SessionState {
         // preserves the inspector the user is working in.
         match anchor {
             EntityAnchor::Issue(_) => self.inspector_tab = InspectorTab::Problems,
-            EntityAnchor::SubUnit(_) | EntityAnchor::TrackConfig(_) => {
+            EntityAnchor::SubUnit(_)
+            | EntityAnchor::TrackConfig(_)
+            | EntityAnchor::Transport(_) => {
                 self.inspector_tab = InspectorTab::SyntaxHex;
             }
             _ => {}
@@ -241,6 +304,12 @@ impl SessionState {
                 {
                     self.prev_watch_values.clear();
                 }
+                // Open a new record at its HTTP framing. A byte pick or an explicit
+                // disclosure reveals the packet list inside the payload.
+                if let Some(payload) = view.transport_payload() {
+                    self.collapsed_paths
+                        .insert((view.target, view.tree.node_path(payload)));
+                }
                 self.inspect_view = Some(Arc::new(view));
                 self.refresh_watches();
             }
@@ -269,6 +338,37 @@ impl SessionState {
         self.refresh_inspect_view();
     }
 
+    pub(crate) fn reveal_transport_payload(&mut self) {
+        let Some(view) = &self.inspect_view else {
+            return;
+        };
+        let Some(id) = view.transport_payload() else {
+            return;
+        };
+        self.collapsed_paths
+            .remove(&(view.target, view.tree.node_path(id)));
+        self.select_syntax_node(id);
+    }
+
+    /// Only parse the chosen complete tag. Its mounted spans and all existing
+    /// node IDs remain in the HTTP buffer, so Hex does not switch sources.
+    pub(crate) fn expand_transport_packet(&mut self, id: NodeId) -> bool {
+        let Some(view) = &mut self.inspect_view else {
+            return false;
+        };
+        if !matches!(view.transport_packet(id), Some((_, true))) {
+            return false;
+        }
+        if !Arc::make_mut(view).expand_transport_packet(id) {
+            return false;
+        }
+        self.collapsed_paths
+            .remove(&(view.target, view.tree.node_path(id)));
+        self.select_syntax_node(id);
+        self.refresh_watches();
+        true
+    }
+
     pub fn is_path_collapsed(&self, target: InspectTarget, path: &str) -> bool {
         self.collapsed_paths
             .iter()
@@ -277,7 +377,17 @@ impl SessionState {
 
     pub fn toggle_path_collapsed(&mut self, target: InspectTarget, path: String) {
         let key = (target, path);
-        if !self.collapsed_paths.remove(&key) {
+        if self.collapsed_paths.remove(&key) {
+            // Bring newly revealed packets into view even when chunk_data
+            // was the last visible row of a long HTTP record.
+            if let Some(view) = &self.inspect_view
+                && view.target == target
+                && let Some(payload) = view.transport_payload()
+                && view.tree.node_path(payload) == key.1
+            {
+                self.select_syntax_node(payload);
+            }
+        } else {
             // Folding the selected field's parent must not leave a hidden cursor.
             if let Some(view) = &self.inspect_view
                 && view.target == target
@@ -407,9 +517,9 @@ impl SessionState {
         if self
             .inspect_view
             .as_ref()
-            .is_some_and(|v| matches!(v.backing, ByteBacking::Reassembled { .. }))
+            .is_some_and(|v| !matches!(v.backing, ByteBacking::StreamSlice { .. }))
         {
-            // The hex presenter for a reassembled access unit has a local address space.
+            // Detached HTTP records, reassembled units and transcripts use local offsets.
             self.select_byte_offset(abs_offset);
             return Vec::new();
         }
@@ -478,5 +588,131 @@ impl SessionState {
         changes.retain(|(p, _)| *p != path);
         changes.push((path, enabled));
         self.refresh_watches();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SessionId, SignalingDirection, StageDataKind};
+    use analyzer_core::{
+        HttpPartKind, HttpRecord, SignalingEvent, TransportEvent, TransportId, demo,
+    };
+
+    #[test]
+    fn local_http_fields_and_delimiters_are_independent_of_the_flv_stream() {
+        let mut session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let response = TransportId(0);
+        let chunk = TransportId(1);
+        let head = "HTTP/1.1 200 OK\r\nX-Sample: exact\r\n\r\n";
+        for (id, kind, raw, data_range) in [
+            (response, HttpPartKind::Response, head, 0..0),
+            (chunk, HttpPartKind::Chunk, "3\r\nFLV\r\n", 3..6),
+        ] {
+            session.transport.push(TransportEvent {
+                id,
+                index: id.0 as usize,
+                timestamp_us: 0,
+                direction: "Rx".into(),
+                protocol: "HTTP".into(),
+                summary: kind.label().into(),
+                byte_range: 0..0,
+                inspect_target: InspectTarget::Http(kind),
+                http: Some(HttpRecord {
+                    kind,
+                    bytes: raw.into(),
+                    data_range,
+                    media_range: None,
+                }),
+            });
+        }
+        let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        tab.select_anchor(EntityAnchor::Transport(response), true);
+        assert!(matches!(
+            &tab.stage_data,
+            StageDataKind::Transport {
+                preview: Some(("HTTP · raw text", text)),
+                ..
+            } if text == head
+        ));
+        tab.select_stream_byte_offset(10);
+        assert_eq!(tab.selection.anchor, EntityAnchor::Transport(response));
+        let view = tab.inspect_view.as_ref().unwrap();
+        let node = view
+            .tree
+            .get(tab.selection.selected_node_id.unwrap())
+            .unwrap();
+        assert_eq!(&view.raw_bytes[node.span.byte_range()], b"200");
+        tab.select_anchor(EntityAnchor::Transport(chunk), true);
+        for (pos, field) in [(0, "chunk_size"), (5, "chunk_data"), (7, "chunk_delimiter")] {
+            tab.select_stream_byte_offset(pos);
+            assert_eq!(tab.selection.anchor, EntityAnchor::Transport(chunk));
+            let view = tab.inspect_view.as_ref().unwrap();
+            let node = view
+                .tree
+                .get(tab.selection.selected_node_id.unwrap())
+                .unwrap();
+            assert_eq!(node.name(), field);
+        }
+    }
+
+    #[test]
+    fn redacted_offsets_stay_in_the_transcript_instead_of_selecting_the_flv_header() {
+        let mut session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let metadata = session
+            .frames
+            .iter()
+            .find(|f| f.kind == analyzer_core::FrameKind::Script)
+            .unwrap()
+            .id;
+        let index = session.signaling.len();
+        let id = SignalingId(index as u32);
+        session.signaling.push(SignalingEvent {
+            id,
+            index,
+            timestamp_us: 0,
+            direction: "Rx".into(),
+            protocol: "RTSP".into(),
+            summary: "RTSP 200".into(),
+            byte_range: 0..0,
+            frame_id: None,
+            inspect_target: InspectTarget::RawBytes,
+            raw_text: Some("RTSP/1.0 200\nCSeq: 11".into()),
+        });
+        let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        tab.select_anchor(EntityAnchor::Signaling(id), true);
+        assert!(matches!(
+            tab.stage_data,
+            StageDataKind::Signaling {
+                direction: SignalingDirection::ServerToClient,
+                preview: Some(("Redacted transcript · local offsets only", _)),
+                ..
+            }
+        ));
+        tab.select_stream_byte_offset(2);
+        assert_eq!(tab.selection.anchor, EntityAnchor::Signaling(id));
+        assert_eq!(tab.selection.selected_byte_offset, Some(2));
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(
+            view.tree
+                .get(tab.selection.selected_node_id.unwrap())
+                .unwrap()
+                .name(),
+            "start_line"
+        );
+
+        tab.select_anchor(EntityAnchor::Frame(metadata), true);
+        assert!(matches!(
+            tab.stage_data,
+            StageDataKind::Metadata {
+                label: "Container Meta",
+                ..
+            }
+        ));
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(view.target, InspectTarget::FlvTag);
+        assert!(matches!(view.backing, ByteBacking::StreamSlice { .. }));
     }
 }

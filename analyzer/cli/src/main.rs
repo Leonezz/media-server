@@ -5,7 +5,7 @@ use analyzer_core::{
     FrameId, demo, export_doctor_json, export_doctor_markdown, export_sample_bytes,
     format_syntax_tree_text, inspect_lineage_node,
 };
-use analyzer_live::LiveCaptureHandle;
+use analyzer_live::{CaptureOptions, LiveCaptureHandle};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
@@ -57,6 +57,9 @@ enum Command {
     Capture {
         #[arg(value_name = "URL")]
         url: String,
+        /// Keep only media tags when capturing HTTP(S)-FLV. Omit connection and HTTP records.
+        #[arg(long)]
+        strip_transport: bool,
         /// Maximum capture duration in seconds before stopping cleanly.
         #[arg(long, default_value_t = 5)]
         duration: u64,
@@ -153,14 +156,21 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
         }
         Command::Capture {
             url,
+            strip_transport,
             duration,
             format,
         } => {
-            let handle =
-                LiveCaptureHandle::start(&url).map_err(|e| AnalyzerError::ParseFailed {
-                    context: "live capture".to_owned(),
-                    detail: e.to_string(),
-                })?;
+            let handle = LiveCaptureHandle::start_with_options(
+                &url,
+                CaptureOptions {
+                    strip_transport,
+                    ..CaptureOptions::default()
+                },
+            )
+            .map_err(|e| AnalyzerError::ParseFailed {
+                context: "live capture".to_owned(),
+                detail: e.to_string(),
+            })?;
             let deadline = std::time::Instant::now() + Duration::from_secs(duration.max(1));
             while std::time::Instant::now() < deadline {
                 if handle.status().is_terminal() {
@@ -274,6 +284,8 @@ fn render_inspect_report(
         ByteBacking::Reassembled { source_ranges, .. } => {
             format!("reassembled from {} fragments", source_ranges.len())
         }
+        ByteBacking::Redacted { .. } => "redacted transcript, local offsets".to_owned(),
+        ByteBacking::Http { kind, .. } => format!("HTTP {}, local offsets", kind.label()),
     };
     let mut out = format!(
         "Layer [{}]: {} ({} bytes @ {location})\n",
@@ -291,6 +303,20 @@ fn render_inspect_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_transport_is_opt_out() {
+        for strip in [false, true] {
+            let mut args = vec!["yams-probe", "capture", "https://example.test/live.flv"];
+            if strip {
+                args.push("--strip-transport");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(
+                matches!(cli.command, Command::Capture { strip_transport, .. } if strip_transport == strip)
+            );
+        }
+    }
 
     #[test]
     fn test_cli_parse_and_demo_doctor_inspect() {

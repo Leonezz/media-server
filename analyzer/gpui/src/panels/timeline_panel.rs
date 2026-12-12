@@ -1,8 +1,5 @@
-use analyzer_app::{
-    AppCommand, ScrollTarget, SessionState, TimelineCurveOverlay, TimelineDimension,
-};
+use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension};
 use analyzer_app::{TimelineItem, TimelineItemCategory};
-use analyzer_core::{EntityAnchor, ExportRange, FrameId};
 use gpui::{
     Anchor, Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     assets::IconName, div, prelude::FluentBuilder, px,
@@ -16,7 +13,6 @@ use gpui_kit::component::{
 };
 
 use crate::{
-    actions::{ClearMarks, MarkIn, MarkOut},
     presenters::{PresenterRegistry, TimelineLaneContext, timeline::TimelineLayout},
     slots::LaneSlot,
     stores::{
@@ -116,145 +112,6 @@ fn timeline_navigation(
         )
 }
 
-#[derive(Clone, Copy)]
-enum Endpoint {
-    In,
-    Out,
-}
-
-impl Endpoint {
-    /// The open side follows the source boundary, including a growing live tail.
-    fn destination(self, tab: &SessionState) -> Option<(FrameId, String)> {
-        let (start, end) = tab.normalized_mark_range()?;
-        let (index, implicit) = match self {
-            Self::In => (start, tab.navigation.mark_in.is_none().then_some("Start")),
-            Self::Out => (end, tab.navigation.mark_out.is_none().then_some("End")),
-        };
-        let label = implicit.map_or_else(|| format!("#{index}"), str::to_owned);
-        Some((tab.session.frames[index].id, label))
-    }
-
-    fn controls(self, tab: &SessionState, services: &AppServices) -> ButtonGroup {
-        let (name, command, shortcut): (_, _, &dyn gpui::Action) = match self {
-            Self::In => ("In", AppCommand::MarkIn, &MarkIn),
-            Self::Out => ("Out", AppCommand::MarkOut, &MarkOut),
-        };
-        let set = services.clone();
-        let hint = match tab.selection.selected_frame {
-            Some(id) => format!("Set {name} at frame #{}", id.0),
-            None => format!("Select a frame to set {name}"),
-        };
-        ButtonGroup::new(("tl-endpoint", self as usize))
-            .xsmall()
-            .child(
-                Button::new(("tl-set-mark", self as usize))
-                    .outline()
-                    .label(name)
-                    .disabled(tab.selection.selected_frame.is_none())
-                    .tooltip_with_action(hint, shortcut, Some("AnalyzerWorkbench"))
-                    .on_click(move |_, window, cx| set.dispatch(command.clone(), Some(window), cx)),
-            )
-            .when_some(self.destination(tab), |group, (id, label)| {
-                let jump = services.clone();
-                let hint = if tab.frame_visible(id) {
-                    format!("Go to {name} · frame #{}", id.0)
-                } else {
-                    format!("Go to {name} · frame #{} is hidden by the filter", id.0)
-                };
-                group.child(
-                    Button::new(("tl-jump-mark", self as usize))
-                        .outline()
-                        .label(label)
-                        .tooltip(hint)
-                        .on_click(move |_, window, cx| {
-                            jump.dispatch(
-                                AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
-                                Some(window),
-                                cx,
-                            );
-                        }),
-                )
-            })
-    }
-}
-
-fn export_hint(requested_start: usize, actual: ExportRange) -> String {
-    let start = actual.start_frame;
-    let end = actual.end_frame;
-    let count = end - start + 1;
-    if start < requested_start {
-        format!(
-            "Export #{start}–#{end} · {count} frames, starting at the keyframe before In #{requested_start}"
-        )
-    } else if count == 1 {
-        format!("Export frame #{start}")
-    } else {
-        format!("Export #{start}–#{end} · {count} frames")
-    }
-}
-
-fn mark_controls(
-    tab: &SessionState,
-    services: &AppServices,
-    width: f32,
-) -> impl IntoElement + use<> {
-    let marked = tab.normalized_mark_range();
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_1()
-        .when(marked.is_none() && width >= 1100., |el| {
-            el.child(
-                div()
-                    .mr_1()
-                    .text_color(colors::text_muted())
-                    .child("Shift-drag to mark"),
-            )
-        })
-        .child(Endpoint::In.controls(tab, services))
-        .child(Endpoint::Out.controls(tab, services))
-        .when_some(marked, |el, (start, _)| {
-            let export = services.clone();
-            let clear = services.clone();
-            let actual = tab.effective_export_range();
-            let hint = actual.map_or_else(
-                || "Slice export unavailable for this source".to_owned(),
-                |range| export_hint(start, range),
-            );
-            el.child(
-                Button::new("tl-mark-clr")
-                    .icon(IconName::X)
-                    .xsmall()
-                    .ghost()
-                    .compact()
-                    .tooltip_with_action("Clear both marks", &ClearMarks, Some("AnalyzerWorkbench"))
-                    .on_click(move |_, window, cx| {
-                        clear.dispatch(AppCommand::ClearMarks, Some(window), cx);
-                    }),
-            )
-            .child(
-                Button::new("tl-export-slice")
-                    .icon(IconName::Download)
-                    .when(width >= 450., |btn| {
-                        let prefix = if width >= 850. { "Export " } else { "" };
-                        let label = actual.map_or_else(
-                            || "Export".to_owned(),
-                            |range| format!("{prefix}#{}–#{}", range.start_frame, range.end_frame),
-                        );
-                        btn.label(label)
-                    })
-                    .disabled(actual.is_none())
-                    .xsmall()
-                    .primary()
-                    .tooltip(hint)
-                    .on_click(move |_, window, cx| {
-                        export.dispatch(AppCommand::RequestExportSlice, Some(window), cx);
-                    }),
-            )
-        })
-}
-
 pub struct TimelinePanel {
     services: AppServices,
     layouts: PanelCache<Option<std::rc::Rc<TimelineLayout>>>,
@@ -331,9 +188,6 @@ impl Render for TimelinePanel {
 
         let vp = self.services.viewport.read(cx);
         let hover_idx = vp.hovered_timeline_item(&layout.spans, layout.total_width);
-        // Keep the canvas stationary while Shift-dragging, even when the first
-        // mark makes extra controls appear in a narrow window.
-        let stacked = width < 710.;
         let compact = width < 820.;
         let navigation = timeline_navigation(
             &self.services,
@@ -416,29 +270,21 @@ impl Render for TimelinePanel {
         let svc_dim_f = self.services.clone();
         let svc_dim_p = self.services.clone();
         let svc_view_pop = self.services.clone();
-        let summary = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(stacked, |el| el.w_full())
-            .when(!stacked, |el| el.flex_1().min_w_0())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(if hover_idx.is_some() {
-                        colors::text_primary()
-                    } else {
-                        colors::text_secondary()
-                    })
-                    .child(readout),
-            )
-            .child(mark_controls(tab, &self.services, width));
+        let readout = div()
+            .flex_1()
+            .min_w_0()
+            .text_right()
+            .truncate()
+            .text_color(if hover_idx.is_some() {
+                colors::text_primary()
+            } else {
+                colors::text_secondary()
+            })
+            .child(readout);
 
         div()
             .w_full()
-            .h(px(if stacked { 188. } else { 160. }))
+            .h(px(160.))
             .bg(colors::bg_panel())
             .border_b_1()
             .border_color(colors::border())
@@ -450,8 +296,8 @@ impl Render for TimelinePanel {
             .child(
                 div()
                     .flex()
-                    .when(stacked, |el| el.flex_col().items_start().gap_1())
-                    .when(!stacked, |el| el.items_center().gap_2())
+                    .items_center()
+                    .gap_3()
                     .whitespace_nowrap()
                     .text_xs()
                     .child(
@@ -636,7 +482,7 @@ impl Render for TimelinePanel {
                             )
                             .child(navigation),
                     )
-                    .child(summary),
+                    .child(readout),
             )
             .child(
                 div()
@@ -665,46 +511,8 @@ impl Render for TimelinePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_app::SessionId;
+    use analyzer_app::{SessionId, SessionState};
     use analyzer_core::{AnalysisSession, demo};
-
-    #[test]
-    fn endpoint_labels_and_seek_targets_distinguish_open_bounds() {
-        let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
-        let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
-        let last = tab.session.frames.last().unwrap().id;
-        assert_eq!(Endpoint::In.destination(&tab), None);
-        assert_eq!(Endpoint::Out.destination(&tab), None);
-        tab.set_mark_in_at(7);
-        assert_eq!(
-            Endpoint::In.destination(&tab),
-            Some((FrameId(7), "#7".into()))
-        );
-        assert_eq!(Endpoint::Out.destination(&tab), Some((last, "End".into())));
-        tab.set_mark_out_at(4);
-        assert_eq!(
-            Endpoint::In.destination(&tab),
-            Some((FrameId(4), "#4".into()))
-        );
-        assert_eq!(
-            Endpoint::Out.destination(&tab),
-            Some((FrameId(7), "#7".into()))
-        );
-        let actual = tab.effective_export_range().unwrap();
-        assert_eq!(actual.start_frame, 3);
-        assert!(export_hint(4, actual).contains("#3–#7"));
-        tab.clear_marks();
-        tab.set_mark_out_at(4);
-        assert_eq!(
-            Endpoint::In.destination(&tab),
-            Some((FrameId(0), "Start".into()))
-        );
-        assert_eq!(
-            Endpoint::Out.destination(&tab),
-            Some((FrameId(4), "#4".into()))
-        );
-    }
 
     #[test]
     fn hover_readout_shows_distinct_times_and_packet_size_once() {

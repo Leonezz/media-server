@@ -12,7 +12,7 @@ use analyzer_app::{
     AppCommand, AppEffect, AppEvent, FrontendCapabilities, ScrollRequest, SessionId, SessionState,
     StageDataKind, TaskId, WorkspaceEngine,
 };
-use analyzer_core::{ExportCapability, FrameId, InputFormat};
+use analyzer_core::{AnalysisSession, FrameId, InputFormat};
 use analyzer_decode::{ChannelView, DecodeState, YuvHistogram};
 use analyzer_live::{LiveCaptureHandle, LiveProtocol, LiveStatus};
 use analyzer_runtime::{
@@ -22,6 +22,8 @@ use analyzer_runtime::{
 use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
+
+use crate::panels::export_dialog;
 
 struct DisplayFrame {
     key: DecodeKey,
@@ -72,7 +74,7 @@ impl EngineStore {
 
     pub fn start_background_tasks(&mut self, cx: &mut Context<Self>) {
         let effects = std::mem::take(&mut self.initial_effects);
-        self.run_effects(effects, cx);
+        self.run_effects(effects, None, cx);
     }
 
     pub fn active_tab(&self) -> &SessionState {
@@ -144,7 +146,7 @@ impl EngineStore {
     pub fn dispatch(
         &mut self,
         cmd: AppCommand,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let closing = match &cmd {
@@ -160,9 +162,9 @@ impl EngineStore {
         if let Some(sid) = closing
             && self.engine.tab_by_id(sid).is_none()
         {
-            self.close_session(sid, window, cx);
+            self.close_session(sid, window.as_deref_mut(), cx);
         }
-        self.run_effects(effects, cx);
+        self.run_effects(effects, window, cx);
         cx.notify();
     }
 
@@ -233,7 +235,12 @@ impl EngineStore {
         }
     }
 
-    fn run_effects(&mut self, effects: Vec<AppEffect>, cx: &mut Context<Self>) {
+    fn run_effects(
+        &mut self,
+        effects: Vec<AppEffect>,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.decode.retain(|key| {
             self.engine
                 .tab_by_id(key.session_id)
@@ -291,15 +298,17 @@ impl EngineStore {
                                 sessions: batch.sessions,
                                 errors: batch.errors,
                             });
-                            store.run_effects(effects, cx);
+                            store.run_effects(effects, None, cx);
                             cx.notify();
                         });
                     })
                     .detach();
                 }
-                AppEffect::StartLiveCapture { task_id, url } => {
-                    self.start_live_capture(task_id, url, cx)
-                }
+                AppEffect::StartLiveCapture {
+                    task_id,
+                    url,
+                    strip_transport,
+                } => self.start_live_capture(task_id, url, strip_transport, cx),
                 AppEffect::StopLiveCapture { session_id } => {
                     if let Some(handle) = self.live_handles.get(&session_id) {
                         handle.stop();
@@ -309,13 +318,21 @@ impl EngineStore {
                     task_id,
                     session_id,
                 } => {
-                    self.prompt_export(task_id, session_id, true, cx);
+                    self.prompt_clip(task_id, session_id, window.as_deref_mut(), cx);
                 }
                 AppEffect::ExportReport {
                     task_id,
                     session_id,
                 } => {
-                    self.prompt_export(task_id, session_id, false, cx);
+                    if let Some(tab) = self.engine.tab_by_id(session_id) {
+                        self.prompt_export(
+                            task_id,
+                            session_id,
+                            tab.session.clone(),
+                            Export::Report,
+                            cx,
+                        );
+                    }
                 }
             }
         }
@@ -413,12 +430,20 @@ impl EngineStore {
         .detach();
     }
 
-    fn start_live_capture(&mut self, task_id: TaskId, url: String, cx: &mut Context<Self>) {
+    fn start_live_capture(
+        &mut self,
+        task_id: TaskId,
+        url: String,
+        strip_transport: bool,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { analyzer_runtime::start_capture(url) })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        analyzer_runtime::start_capture_with_options(url, strip_transport)
+                    })
+                    .await;
             let _ = this.update(cx, |store, cx| {
                 match result {
                     Ok((handle, session)) => {
@@ -432,7 +457,7 @@ impl EngineStore {
                             session,
                         });
                         store.live_handles.insert(sid, handle.clone());
-                        store.run_effects(effects, cx);
+                        store.run_effects(effects, None, cx);
                         store.poll_capture(sid, handle, cx);
                     }
                     Err(message) => {
@@ -510,7 +535,7 @@ impl EngineStore {
                                 }
                             };
                             let effects = store.engine.apply_event(event);
-                            store.run_effects(effects, cx);
+                            store.run_effects(effects, None, cx);
                             cx.notify();
                         } else if changed {
                             cx.notify();
@@ -526,55 +551,73 @@ impl EngineStore {
         .detach();
     }
 
-    fn prompt_export(
+    fn prompt_clip(
         &mut self,
         task_id: TaskId,
         sid: SessionId,
-        slice: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.engine.tab_by_id(sid) else {
             return;
         };
-        let (export, suggested) = if slice {
-            let Some(range) = tab.effective_export_range() else {
-                let message = if tab.session.export_capability() == ExportCapability::Unavailable {
-                    "Slice export unavailable for this source"
-                } else {
-                    "Select a frame or set In and Out to export a slice"
-                };
-                self.finish_export(task_id, message.into(), true, cx);
-                return;
-            };
-            let ext = match tab.session.format {
-                InputFormat::Flv => "flv",
-                InputFormat::AnnexBH264 => "h264",
-                InputFormat::AnnexBHevc => "h265",
-                InputFormat::Av1Obu => "obu",
-                InputFormat::Ivf => "ivf",
-                InputFormat::AacAdts => "aac",
-                _ => "",
-            };
-            if ext.is_empty() {
-                self.finish_export(
-                    task_id,
-                    "Slice export unavailable for this source".into(),
-                    true,
-                    cx,
-                );
-                return;
-            }
-            (
-                Export::Slice(range),
-                format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext),
-            )
-        } else {
-            (
-                Export::Report,
-                format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
-            )
+        if !export_dialog::available(tab) {
+            self.finish_export(
+                task_id,
+                "No exportable media in this session".into(),
+                true,
+                cx,
+            );
+            return;
+        }
+        let Some(window) = window else {
+            self.finish_export(task_id, "No window for export".into(), true, cx);
+            return;
         };
+        // Preview and save the same snapshot even if a live capture appends frames
+        // or another tab finishes loading while the dialog is open.
         let session = tab.session.clone();
+        let store = cx.weak_entity();
+        export_dialog::open(tab, window, cx, move |result, cx| {
+            let _ = store.update(cx, |store, cx| {
+                if let Some(range) = result {
+                    store.prompt_export(task_id, sid, session, Export::Slice(range), cx);
+                } else {
+                    store.finish_export(task_id, "Export cancelled".into(), false, cx);
+                }
+            });
+        });
+    }
+
+    fn prompt_export(
+        &mut self,
+        task_id: TaskId,
+        sid: SessionId,
+        session: Arc<AnalysisSession>,
+        export: Export,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.engine.tab_by_id(sid) else {
+            return;
+        };
+        let suggested = match &export {
+            Export::Slice(range) => {
+                let ext = match session.format {
+                    InputFormat::Flv => "flv",
+                    InputFormat::AnnexBH264 => "h264",
+                    InputFormat::AnnexBHevc => "h265",
+                    InputFormat::Av1Obu => "obu",
+                    InputFormat::Ivf => "ivf",
+                    InputFormat::AacAdts => "aac",
+                    _ => {
+                        self.finish_export(task_id, "Unsupported media format".into(), true, cx);
+                        return;
+                    }
+                };
+                format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext)
+            }
+            Export::Report => format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
+        };
         let default_dir = tab
             .source_path
             .as_ref()

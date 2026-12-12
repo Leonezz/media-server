@@ -1,3 +1,5 @@
+mod http;
+
 use std::fmt::Write;
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
@@ -30,7 +32,10 @@ use sdp_formats::session::Sdp;
 use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
 use turn_formats::channel_data::ChannelData as TurnChannelData;
-use wire_codec::{InspectReport, SyntaxTree, TextInspect, WireInspect, WireInspectWith};
+use wire_codec::{
+    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use crate::{
     errors::AnalyzerResult,
@@ -49,6 +54,7 @@ pub struct InspectView {
     pub raw_bytes: Bytes,
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
+    transport: Option<http::Payload>,
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -83,7 +89,9 @@ fn inspect_target_bytes(
         ByteBacking::StreamSlice { layer_range, .. } => {
             session.source.slice_bytes(layer_range.clone())?
         }
-        ByteBacking::Reassembled { bytes, .. } => bytes.clone(),
+        ByteBacking::Reassembled { bytes, .. }
+        | ByteBacking::Redacted { bytes }
+        | ByteBacking::Http { bytes, .. } => bytes.clone(),
     };
     let (raw_bytes, tree, error_message) = match target {
         InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
@@ -155,15 +163,27 @@ fn inspect_target_bytes(
         InspectTarget::RtspRequest => inspect_text_bytes::<RtspRequest>(&slice),
         InspectTarget::RtspResponse => inspect_text_bytes::<RtspResponse>(&slice),
         InspectTarget::SdpSession => inspect_text_bytes::<Sdp>(&slice),
-        InspectTarget::RawBytes => (slice, SyntaxTree::default(), None),
+        InspectTarget::Http(kind) => http::inspect(kind, &slice),
+        InspectTarget::RawBytes => match &backing {
+            ByteBacking::Redacted { .. } => {
+                let tree = transcript_tree(&slice);
+                (slice, tree, None)
+            }
+            _ => (slice, SyntaxTree::default(), None),
+        },
     };
 
     let mut payload_kind = PayloadKind::for_target(target);
-    if payload_kind == PayloadKind::Binary && !tree.ebsp_escapes.is_empty() {
+    if let InspectTarget::Http(kind) = target {
+        payload_kind = kind.payload_kind(&raw_bytes);
+    } else if matches!(backing, ByteBacking::Redacted { .. }) {
+        payload_kind = PayloadKind::TextUtf8;
+    } else if payload_kind == PayloadKind::Binary && !tree.ebsp_escapes.is_empty() {
         payload_kind = PayloadKind::EbspNal;
     }
 
-    Ok(InspectView {
+    let mut view = InspectView {
+        transport: http::Payload::new(session, target, &tree),
         target,
         label: label.to_owned(),
         backing,
@@ -171,7 +191,9 @@ fn inspect_target_bytes(
         raw_bytes,
         tree,
         error_message,
-    })
+    };
+    view.append_transport_packets(session, 0);
+    Ok(view)
 }
 
 fn find_child_span_by_name(
@@ -233,6 +255,29 @@ fn from_report<T, E: std::fmt::Display>(
 ) -> (Bytes, SyntaxTree, Option<String>) {
     let err = report.parsed.err().map(|e| e.to_string());
     (buf.clone(), report.tree, err)
+}
+
+#[derive(WireSchema)]
+#[wire(name = "redacted_transcript")]
+#[wire_transient(start_line)]
+#[wire_transient(field)]
+struct RedactedTranscript;
+
+// Trace the retained UTF-8 text, never parse it as a complete RTSP message.
+fn transcript_tree(bytes: &[u8]) -> SyntaxTree {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return SyntaxTree::default();
+    };
+    let mut reader = InspectTextReader::new_root(RedactedTranscript::SCHEMA.root, text);
+    if let Some(line) = reader.next_line() {
+        reader.record_str(RedactedTranscript::F.start_line, line);
+    }
+    let mut index = 0;
+    while let Some(line) = reader.next_line() {
+        reader.record_str_indexed(RedactedTranscript::F.field, index, line);
+        index += 1;
+    }
+    reader.finish(Ok::<_, std::convert::Infallible>(())).tree
 }
 
 fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {

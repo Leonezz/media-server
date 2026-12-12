@@ -2,8 +2,8 @@ use core::time;
 
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, FieldSpec, StructSchema, WireDecode, WireDecodeWith, WireInspect,
-    WireInspectWith,
+    ByteCursor, ByteReader, FieldSpec, StructSchema, SyntaxValue, WireDecode, WireDecodeWith,
+    WireInspect, WireInspectWith,
 };
 
 use crate::errors::{AmfError, AmfResult};
@@ -14,11 +14,46 @@ use super::{Value, amf0_marker, amf3};
 #[derive(Debug, Default)]
 pub struct Amf0DecodeContext {
     objects: Vec<Value>,
+    depth: usize,
+    inspected_values: usize,
 }
 
 fn read_utf8<C: ByteCursor>(cursor: &mut C, field: FieldSpec, len: usize) -> AmfResult<String> {
     let buffer = cursor.bytes(field, len)?;
-    Ok(String::from_utf8(buffer.to_vec())?)
+    let text = String::from_utf8(buffer.to_vec())?;
+    cursor.annotate_field(field, || (SyntaxValue::Text(text.clone().into()), None));
+    Ok(text)
+}
+
+fn read_number<C: ByteCursor>(cursor: &mut C, field: FieldSpec) -> AmfResult<f64> {
+    let value = f64::from_bits(cursor.u64_be(field)?);
+    cursor.annotate_field(field, || (SyntaxValue::Float(value), None));
+    Ok(value)
+}
+
+fn marker_label(marker: u8) -> &'static str {
+    use amf0_marker::*;
+    match marker {
+        NUMBER => "Number",
+        BOOLEAN => "Boolean",
+        STRING => "String",
+        OBJECT => "Object",
+        MOVIECLIP => "Movie clip",
+        NULL => "Null",
+        UNDEFINED => "Undefined",
+        REFERENCE => "Reference",
+        ECMA_ARRAY => "ECMA array",
+        OBJECT_END => "Object end",
+        STRICT_ARRAY => "Strict array",
+        DATE => "Date",
+        LONG_STRING => "Long string",
+        UNSUPPORTED => "Unsupported",
+        RECORDSET => "Record set",
+        XML_DOCUMENT => "XML document",
+        TYPED_OBJECT => "Typed object",
+        AVMPLUS_OBJECT => "AVM+ object",
+        _ => "Unknown",
+    }
 }
 
 fn read_key_value_pairs<C: ByteCursor>(
@@ -27,17 +62,28 @@ fn read_key_value_pairs<C: ByteCursor>(
 ) -> AmfResult<Vec<(String, Value)>> {
     let f = &Value::F;
     let mut result: Vec<(String, Value)> = Vec::new();
-    let mut idx = 0u32;
     loop {
-        let len: u16 = cursor.u16_be(f.key_length)?;
-        let key = read_utf8(cursor, f.key, len as usize)?;
-        let value =
-            cursor.scope_indexed(f.entry, idx, |c| Value::decode_wire_with(c, &mut *ctx))?;
+        // An empty name is legal. Only the complete 00 00 09 sequence is a
+        // terminator, not a property with a phantom array index.
+        let mut prefix = [0; 3];
+        if C::TRACING
+            && cursor.peek_up_to(&mut prefix) == 3
+            && prefix == [0, 0, amf0_marker::OBJECT_END]
+        {
+            cursor.u24_be(f.object_end)?;
+            break;
+        }
+        let (key, value) = cursor.scope_indexed(f.property, result.len() as u32, |c| {
+            let len = c.u16_be(f.key_length)?;
+            let key = read_utf8(c, f.key, len as usize)?;
+            c.label_scope(|| key.clone().into());
+            let value = Value::decode_wire_with(c, ctx)?;
+            Ok::<_, AmfError>((key, value))
+        })?;
         if matches!(value, Value::ObjectEnd) {
             break;
         }
         result.push((key, value));
-        idx += 1;
     }
     Ok(result)
 }
@@ -50,9 +96,15 @@ fn read_and_record_referenceable<C: ByteCursor, F>(
 where
     F: FnOnce(&mut C, &mut Amf0DecodeContext) -> AmfResult<Value>,
 {
+    if ctx.depth >= crate::MAX_NESTING {
+        return Err(AmfError::NestingTooDeep);
+    }
     let len = ctx.objects.len();
     ctx.objects.push(Value::Null);
-    let result = f(cursor, ctx)?;
+    ctx.depth += 1;
+    let result = f(cursor, ctx);
+    ctx.depth -= 1;
+    let result = result?;
     ctx.objects[len] = result.clone();
     Ok(result)
 }
@@ -65,13 +117,29 @@ impl WireInspectWith<&mut Amf0DecodeContext> for Value {
         cursor: &mut C,
         ctx: &mut Amf0DecodeContext,
     ) -> Result<Self, Self::Error> {
+        // A single FLV tag can hold millions of one-byte nulls. Keep the
+        // inspection arena bounded independently of normal media decoding.
+        if C::TRACING {
+            ctx.inspected_values += 1;
+            if ctx.inspected_values > 65_536 {
+                return Err(AmfError::InspectionLimit);
+            }
+        }
         let f = &Self::F;
         let marker = cursor.u8(f.marker)?;
+        cursor.annotate_field(f.marker, || {
+            (
+                SyntaxValue::UInt(marker.into()),
+                Some(marker_label(marker).into()),
+            )
+        });
         match marker {
-            amf0_marker::NUMBER => Ok(Value::Number(f64::from_be_bytes(
-                cursor.array::<8>(f.number)?,
-            ))),
-            amf0_marker::BOOLEAN => Ok(Value::Boolean(cursor.u8(f.boolean)? != 0)),
+            amf0_marker::NUMBER => read_number(cursor, f.number).map(Value::Number),
+            amf0_marker::BOOLEAN => {
+                let boolean = cursor.u8(f.boolean)? != 0;
+                cursor.annotate_field(f.boolean, || (SyntaxValue::Bool(boolean), None));
+                Ok(Value::Boolean(boolean))
+            }
             amf0_marker::STRING => {
                 let len = cursor.u16_be(f.length)? as usize;
                 read_utf8(cursor, f.string, len).map(Value::String)
@@ -114,7 +182,7 @@ impl WireInspectWith<&mut Amf0DecodeContext> for Value {
                 Ok(Value::StrictArray(values))
             }),
             amf0_marker::DATE => {
-                let timestamp = f64::from_be_bytes(cursor.array::<8>(f.date_timestamp)?);
+                let timestamp = read_number(cursor, f.date_timestamp)?;
                 if !(timestamp.is_finite() && timestamp.is_sign_positive()) {
                     return Err(AmfError::InvalidDate {
                         milliseconds: timestamp,
@@ -190,7 +258,7 @@ impl WireDecode for Value {
 mod tests {
     use core::time;
 
-    use wire_codec::{WireCodecError, WireDecode};
+    use wire_codec::{SyntaxValue, WireCodecError, WireDecode, WireInspect};
 
     use crate::{
         amf0::{Value, amf0_marker},
@@ -214,6 +282,52 @@ mod tests {
             );
         };
     }
+    #[test]
+    fn property_keys_are_utf8_and_indices_disambiguate_repeated_and_empty_names() {
+        let bytes = b"\x03\0\0\x05\0\x02\xc3\xa9\x01\x01\0\x02\xc3\xa9\x01\0\0\0\x09";
+        let report = Value::inspect_slice(bytes);
+        assert_eq!(
+            report.parsed.unwrap(),
+            Value::decode_from_slice(bytes).unwrap()
+        );
+        let tree = report.tree;
+        assert_eq!(
+            tree.find_by_path("property[0].key").unwrap().value,
+            SyntaxValue::Text("".into())
+        );
+        assert_eq!(
+            tree.find_by_path("property[1]").unwrap().meaning.as_deref(),
+            Some("é")
+        );
+        assert_eq!(
+            tree.find_by_path("property[2].boolean").unwrap().value,
+            SyntaxValue::Bool(false)
+        );
+        assert_eq!(
+            tree.find_by_path("object_end").unwrap().span.byte_range(),
+            16..19
+        );
+    }
+
+    #[test]
+    fn excessive_nesting_stops_before_stack_exhaustion() {
+        let mut objects = [amf0_marker::OBJECT, 0, 0].repeat(1000);
+        objects.push(amf0_marker::NULL);
+        let mut avmplus = vec![amf0_marker::AVMPLUS_OBJECT];
+        // AMF3 dense array of length one with no associative properties.
+        avmplus.extend([0x09, 0x03, 0x01].repeat(1000));
+        for bytes in [objects, avmplus] {
+            assert!(matches!(
+                Value::decode_from_slice(&bytes),
+                Err(AmfError::NestingTooDeep)
+            ));
+            assert!(matches!(
+                Value::inspect_slice(&bytes).parsed,
+                Err(AmfError::NestingTooDeep)
+            ));
+        }
+    }
+
     #[test]
     fn number() {
         assert_eq!(

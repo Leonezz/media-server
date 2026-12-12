@@ -174,7 +174,7 @@ mod tests {
             other => panic!("expected Audio stage, got {other:?}"),
         }
 
-        // Script / Metadata -> Signaling stage
+        // Script belongs to container metadata, independent of control messages.
         let script = session
             .frames
             .iter()
@@ -182,8 +182,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             project_stage_data(&session, EntityAnchor::Frame(script.id)),
-            StageDataKind::Signaling {
-                direction: SignalingDirection::LocalMeta,
+            StageDataKind::Metadata {
+                label: "Container Meta",
                 ..
             }
         ));

@@ -506,9 +506,10 @@ mod tests {
                 vec![("demo".into(), None, recording)],
                 FrontendCapabilities::gpui(),
             );
-            let effects = engine.reduce(AppCommand::StartLiveCapture(
-                "http://localhost/live.flv".into(),
-            ));
+            let effects = engine.reduce(AppCommand::StartLiveCapture {
+                url: "http://localhost/live.flv".into(),
+                strip_transport: false,
+            });
             let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
                 panic!()
             };

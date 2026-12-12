@@ -1,5 +1,6 @@
 use analyzer_core::{
-    AnalysisSession, CodecKind, EntityAnchor, FrameId, FrameKind, InspectTarget, SubUnitId, TrackId,
+    AnalysisSession, CodecKind, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord,
+    InspectTarget, SubUnitId, TrackId, TransportId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,12 +116,26 @@ pub enum StageDataKind {
         sections: Vec<SummarySection>,
         sub_units: Vec<(SubUnitId, String)>,
     },
+    Metadata {
+        label: &'static str,
+        protocol: String,
+        headline: String,
+        sections: Vec<SummarySection>,
+    },
+    Transport {
+        id: TransportId,
+        direction: &'static str,
+        protocol: String,
+        headline: String,
+        sections: Vec<SummarySection>,
+        preview: Option<(&'static str, String)>,
+    },
     Signaling {
         direction: SignalingDirection,
         protocol: String,
         headline: String,
         sections: Vec<SummarySection>,
-        raw_preview: Option<String>,
+        preview: Option<(&'static str, String)>,
     },
     Telemetry {
         title: String,
@@ -138,6 +153,75 @@ pub enum StageDataKind {
     },
 }
 
+fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
+    match record.kind {
+        HttpPartKind::Request | HttpPartKind::Response => Some((
+            "HTTP · raw text",
+            std::str::from_utf8(&record.bytes).ok()?.to_owned(),
+        )),
+        HttpPartKind::Chunk => {
+            // The rest can be binary media. Keep the size line and any extensions verbatim.
+            let (line, _) = record.bytes.split_at_checked(record.data_range.start)?;
+            let line = std::str::from_utf8(line).ok()?.strip_suffix("\r\n")?;
+            Some(("Chunk size in hex · extensions", line.to_owned()))
+        }
+        HttpPartKind::Body => None,
+    }
+}
+
+fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKind {
+    let Some(event) = session.transport_event(id) else {
+        return StageDataKind::Empty {
+            hint: "Transport event not found",
+        };
+    };
+    let direction = match event.direction.as_str() {
+        "Tx" | "TX" => "Client → Server",
+        "Rx" | "RX" => "Server → Client",
+        _ => "Connection",
+    };
+    let http = event.http.as_ref();
+    let size = http.map_or_else(|| event.byte_range.len(), |record| record.bytes.len());
+    let mut rows = vec![
+        SummaryRow {
+            key: "Arrival".into(),
+            value: format!("{:.2} ms", event.timestamp_us as f64 / 1000.),
+        },
+        SummaryRow {
+            key: "Record".into(),
+            value: if size == 0 {
+                "Metadata only".into()
+            } else {
+                format!("{size} B")
+            },
+        },
+    ];
+    if let Some(record) = http
+        && record.kind == HttpPartKind::Chunk
+    {
+        let payload = record.data_range.len();
+        rows.push(SummaryRow {
+            key: "Chunk data".into(),
+            value: format!("{payload} B"),
+        });
+        rows.push(SummaryRow {
+            key: "Framing".into(),
+            value: format!("{} B", size.saturating_sub(payload)),
+        });
+    }
+    StageDataKind::Transport {
+        id,
+        direction,
+        protocol: event.protocol.clone(),
+        headline: event.summary.clone(),
+        sections: vec![SummarySection {
+            title: "Transport".into(),
+            rows,
+        }],
+        preview: http.and_then(http_preview),
+    }
+}
+
 /// Project an [`EntityAnchor`] into Zone 3's primary pure-data Stage presentation model.
 pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> StageDataKind {
     match anchor {
@@ -150,8 +234,8 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 if let Some(fid) = pkt.frame_id {
                     return project_frame_stage(session, fid);
                 }
-                return StageDataKind::Signaling {
-                    direction: SignalingDirection::NetworkPacket,
+                return StageDataKind::Metadata {
+                    label: "Packet",
                     protocol: pkt.protocol.clone(),
                     headline: format!("Packet #{} · {}", pkt.index, pkt.summary),
                     sections: vec![SummarySection {
@@ -179,13 +263,13 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                             },
                         ],
                     }],
-                    raw_preview: None,
                 };
             }
             StageDataKind::Empty {
                 hint: "Packet not found in session",
             }
         }
+        EntityAnchor::Transport(id) => project_transport(session, id),
         EntityAnchor::Signaling(sig_id) => {
             let Some(sig) = session.signaling_event(sig_id) else {
                 return StageDataKind::Empty {
@@ -193,9 +277,35 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 };
             };
             let dir = match sig.direction.as_str() {
-                "C->S" | "Outbound" | "Request" => SignalingDirection::ClientToServer,
-                "S->C" | "Inbound" | "Response" => SignalingDirection::ServerToClient,
+                "C->S" | "C -> S" | "Outbound" | "Request" | "Tx" | "TX" => {
+                    SignalingDirection::ClientToServer
+                }
+                "S->C" | "S -> C" | "Inbound" | "Response" | "Rx" | "RX" => {
+                    SignalingDirection::ServerToClient
+                }
+                "STREAM" => SignalingDirection::LocalMeta,
                 _ => SignalingDirection::NetworkPacket,
+            };
+            let (source, preview) = if let Some(text) = sig.redacted_transcript() {
+                (
+                    format!("{} B · redacted transcript", text.len()),
+                    Some(("Redacted transcript · local offsets only", text.to_owned())),
+                )
+            } else if sig.byte_range.is_empty() {
+                (
+                    "Metadata only".to_owned(),
+                    sig.raw_text.clone().map(|t| ("Event summary", t)),
+                )
+            } else {
+                let label = if dir == SignalingDirection::LocalMeta {
+                    "Decoded metadata"
+                } else {
+                    "Message text"
+                };
+                (
+                    format!("{} B · source", sig.byte_range.len()),
+                    sig.raw_text.clone().map(|t| (label, t)),
+                )
             };
             StageDataKind::Signaling {
                 direction: dir,
@@ -217,12 +327,12 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                             value: format!("{:.2} ms", sig.timestamp_us as f64 / 1000.0),
                         },
                         SummaryRow {
-                            key: "Size".to_owned(),
-                            value: format!("{} B", sig.byte_range.len()),
+                            key: "Bytes".to_owned(),
+                            value: source,
                         },
                     ],
                 }],
-                raw_preview: sig.raw_text.clone(),
+                preview,
             }
         }
         EntityAnchor::Issue(diag_id) => {
@@ -469,38 +579,51 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             }
         }
         FrameKind::Script | FrameKind::Signaling => {
-            let direction = if frame.kind == FrameKind::Script {
-                SignalingDirection::LocalMeta
+            let script = frame.kind == FrameKind::Script;
+            let protocol = frame.codec.short_name().to_owned();
+            let headline = frame.summary.clone();
+            let sections = vec![SummarySection {
+                title: if script {
+                    "Script Metadata"
+                } else {
+                    "Control Frame"
+                }
+                .into(),
+                rows: vec![
+                    SummaryRow {
+                        key: "Frame Index".to_owned(),
+                        value: format!("#{}", frame.index),
+                    },
+                    SummaryRow {
+                        key: "Timestamp".to_owned(),
+                        value: format!("DTS {} ms · PTS {} ms", frame.dts_ms, frame.pts_ms),
+                    },
+                    SummaryRow {
+                        key: "Byte Range".to_owned(),
+                        value: format!(
+                            "0x{:06x}..0x{:06x} ({} B)",
+                            frame.byte_range.start,
+                            frame.byte_range.end,
+                            session.frame_byte_len(frame.id)
+                        ),
+                    },
+                ],
+            }];
+            if script {
+                StageDataKind::Metadata {
+                    label: "Container Meta",
+                    protocol,
+                    headline,
+                    sections,
+                }
             } else {
-                SignalingDirection::NetworkPacket
-            };
-            StageDataKind::Signaling {
-                direction,
-                protocol: frame.codec.short_name().to_owned(),
-                headline: frame.summary.clone(),
-                sections: vec![SummarySection {
-                    title: "Metadata / Control Frame".to_owned(),
-                    rows: vec![
-                        SummaryRow {
-                            key: "Frame Index".to_owned(),
-                            value: format!("#{}", frame.index),
-                        },
-                        SummaryRow {
-                            key: "Timestamp".to_owned(),
-                            value: format!("DTS {} ms · PTS {} ms", frame.dts_ms, frame.pts_ms),
-                        },
-                        SummaryRow {
-                            key: "Byte Range".to_owned(),
-                            value: format!(
-                                "0x{:06x}..0x{:06x} ({} B)",
-                                frame.byte_range.start,
-                                frame.byte_range.end,
-                                session.frame_byte_len(frame.id)
-                            ),
-                        },
-                    ],
-                }],
-                raw_preview: None,
+                StageDataKind::Signaling {
+                    direction: SignalingDirection::NetworkPacket,
+                    protocol,
+                    headline,
+                    sections,
+                    preview: None,
+                }
             }
         }
     }
@@ -558,7 +681,7 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
                         value: format!("{} B", sub.byte_range.len()),
                     }],
                 }],
-                raw_preview: preview,
+                preview: preview.map(|text| ("Message text", text)),
             }
         }
         _ => project_frame_stage(session, sub.frame_id),

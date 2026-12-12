@@ -28,6 +28,9 @@ pub struct SubUnitId(pub u32);
 pub struct PacketId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TransportId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SignalingId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -144,6 +147,7 @@ pub enum InspectTarget {
     RtspInterleaved,
     SdpSession,
     RawBytes,
+    Http(HttpPartKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +251,117 @@ impl PacketRecord {
     }
 }
 
+/// An HTTP/1 head, a chunk including its framing, or an unchunked body fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HttpPartKind {
+    Request,
+    Response,
+    Chunk,
+    Body,
+}
+
+impl HttpPartKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Request => "Request",
+            Self::Response => "Response",
+            Self::Chunk => "Chunk",
+            Self::Body => "Body",
+        }
+    }
+
+    pub const fn is_text(self) -> bool {
+        matches!(self, Self::Request | Self::Response)
+    }
+
+    pub fn payload_kind(self, bytes: &[u8]) -> crate::PayloadKind {
+        if self.is_text() && std::str::from_utf8(bytes).is_ok_and(|text| !text.trim().is_empty()) {
+            crate::PayloadKind::TextUtf8
+        } else {
+            crate::PayloadKind::Binary
+        }
+    }
+}
+
+/// Local HTTP bytes can contain credentials. Do not put them into session
+/// reports, debug logs or the reconstructed media source.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpRecord {
+    pub kind: HttpPartKind,
+    pub bytes: Bytes,
+    /// Available payload in local wire coordinates, excluding all chunk framing.
+    pub data_range: Range<usize>,
+    /// Reconstructed FLV offsets for the mapped suffix of data_range. The
+    /// original FLV header can differ in length from the generated preamble.
+    pub media_range: Option<Range<usize>>,
+}
+
+impl HttpRecord {
+    /// Translate a local data byte into the reconstructed source, excluding
+    /// headers, chunk framing and any replaced FLV preamble.
+    pub fn media_offset(&self, local_offset: usize) -> Option<usize> {
+        let media = self.media_range.as_ref()?;
+        if !self.data_range.contains(&local_offset) {
+            return None;
+        }
+        let offset = media.end.checked_sub(self.data_range.end - local_offset)?;
+        media.contains(&offset).then_some(offset)
+    }
+
+    /// Intersection with a reconstructed FLV packet in local HTTP coordinates.
+    pub fn packet_overlap(&self, packet: &PacketRecord) -> Option<Range<usize>> {
+        let media = self.media_range.as_ref()?;
+        let start = media.start.max(packet.byte_range.start);
+        let end = media.end.min(packet.byte_range.end);
+        if start >= end {
+            return None;
+        }
+        let local_start = self.data_range.end.checked_sub(media.end - start)?;
+        let local_end = self.data_range.end - (media.end - end);
+        self.data_range
+            .contains(&local_start)
+            .then_some(local_start..local_end)
+    }
+}
+
+impl std::fmt::Debug for HttpRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRecord")
+            .field("kind", &self.kind)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// A connection event or a captured HTTP record, independent of protocol signaling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportEvent {
+    pub id: TransportId,
+    pub index: usize,
+    pub timestamp_us: i64,
+    pub direction: String,
+    pub protocol: String,
+    pub summary: String,
+    /// Source offsets only. HTTP records use their own local byte coordinates.
+    pub byte_range: Range<usize>,
+    pub inspect_target: InspectTarget,
+    #[serde(skip)]
+    pub http: Option<HttpRecord>,
+}
+
+impl TransportEvent {
+    pub fn no_bytes_reason(&self) -> Option<&'static str> {
+        if !self.byte_range.is_empty() || self.http.is_some() {
+            return None;
+        }
+        Some(if self.protocol == "HTTP" {
+            "This event has no attached HTTP bytes. Raw messages stay in the capture."
+        } else {
+            "Connection metadata only. The client did not capture packet bytes for this event."
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalingEvent {
     pub id: SignalingId,
@@ -259,6 +374,30 @@ pub struct SignalingEvent {
     pub frame_id: Option<FrameId>,
     pub inspect_target: InspectTarget,
     pub raw_text: Option<String>,
+}
+
+impl SignalingEvent {
+    /// Live RTSP control messages retain only a sanitized transcript. A nonempty
+    /// source range always takes precedence, including RTSP imported from a file.
+    pub fn redacted_transcript(&self) -> Option<&str> {
+        if self.byte_range.is_empty() && self.protocol == "RTSP" {
+            self.raw_text.as_deref().filter(|text| !text.is_empty())
+        } else {
+            None
+        }
+    }
+
+    pub fn no_bytes_reason(&self) -> Option<&'static str> {
+        if !self.byte_range.is_empty() || self.redacted_transcript().is_some() {
+            return None;
+        }
+        Some(match self.protocol.as_str() {
+            "RTSP" | "RTMP-AMF" => {
+                "Summary only. Message bytes were omitted to protect credentials and stream keys."
+            }
+            _ => "Metadata only. No message bytes were captured for this event.",
+        })
+    }
 }
 
 /// Single layer along a cross-layer lineage chain (Packet / Container Tag -> Frame -> Codec Sub-Unit).
@@ -306,6 +445,7 @@ pub struct AnalysisSession {
     pub frames: SnapshotVec<MediaFrame>,
     pub sub_units: SnapshotVec<SubUnit>,
     pub packets: SnapshotVec<PacketRecord>,
+    pub transport: SnapshotVec<TransportEvent>,
     pub signaling: SnapshotVec<SignalingEvent>,
     pub state_events: Vec<ProtocolStateEvent>,
     pub diagnostics: SnapshotVec<DiagnosticIssue>,
@@ -402,6 +542,76 @@ impl AnalysisSession {
     }
 
     #[inline]
+    pub fn transport_event(&self, id: TransportId) -> Option<&TransportEvent> {
+        self.transport.get(id.0 as usize)
+    }
+
+    /// FLV packets are non-overlapping tags in byte order. A chunk may carry
+    /// several tags, and a tag may span several chunks. Resolve the dense packet
+    /// indices per snapshot so old chunks can link to newly completed tags.
+    pub fn transport_packet_range(&self, id: TransportId) -> Range<usize> {
+        if self.origin != SessionOrigin::ReconstructedFlv || self.format != InputFormat::Flv {
+            return 0..0;
+        }
+        let Some(range) = self
+            .transport_event(id)
+            .and_then(|event| event.http.as_ref())
+            .and_then(|http| http.media_range.as_ref())
+            .filter(|range| !range.is_empty())
+        else {
+            return 0..0;
+        };
+        let first = self
+            .packets
+            .partition_point(|p| p.byte_range.end <= range.start);
+        let end = self
+            .packets
+            .partition_point(|p| p.byte_range.start < range.end);
+        if first < end { first..end } else { 0..0 }
+    }
+
+    /// Resolve a picked HTTP byte to a complete FLV packet. Framing, the FLV
+    /// preamble, PreviousTagSize fields and incomplete tags have no packet.
+    pub fn transport_packet_at(
+        &self,
+        id: TransportId,
+        local_offset: usize,
+    ) -> Option<&PacketRecord> {
+        if self.origin != SessionOrigin::ReconstructedFlv || self.format != InputFormat::Flv {
+            return None;
+        }
+        let http = self.transport_event(id)?.http.as_ref()?;
+        let media = http.media_offset(local_offset)?;
+        let index = self
+            .packets
+            .partition_point(|packet| packet.byte_range.end <= media);
+        let packet = self
+            .packets
+            .get(index)
+            .filter(|packet| packet.byte_range.contains(&media))?;
+        self.verified_packet_overlap(http, packet)?;
+        Some(packet)
+    }
+
+    /// Reconstructed FLV may omit a tag rejected by the demuxer. Never
+    /// attribute the next tag's fields to different bytes at the same offset.
+    pub(crate) fn verified_packet_overlap(
+        &self,
+        http: &HttpRecord,
+        packet: &PacketRecord,
+    ) -> Option<Range<usize>> {
+        let local = http.packet_overlap(packet)?;
+        let start = http.media_offset(local.start)?;
+        self.source
+            .matches_at(start, http.bytes.get(local.clone())?)
+            .then_some(local)
+    }
+
+    pub fn transport_packets(&self, id: TransportId) -> impl Iterator<Item = &PacketRecord> {
+        self.packets.range(self.transport_packet_range(id))
+    }
+
+    #[inline]
     pub fn signaling_event(&self, id: SignalingId) -> Option<&SignalingEvent> {
         self.signaling.get(id.0 as usize)
     }
@@ -429,7 +639,7 @@ impl AnalysisSession {
     }
 
     // Compatibility adapters for consumers of the original flat breadcrumb API.
-    // Reassembled layers have no equivalent contiguous file range.
+    // Local buffers, including HTTP parts, have no contiguous file range.
     fn breadcrumb(&self, anchor: crate::EntityAnchor) -> LineageBreadcrumb {
         let stack = self.resolve_lineage(anchor);
         let layers = stack

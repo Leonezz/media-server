@@ -22,8 +22,7 @@ use crate::{
     ingest::IngestDraft,
     model::{
         CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
-        PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
-        TrackKind,
+        PacketRecord, SubUnit, SubUnitId, SubUnitKind, TrackId, TrackKind,
     },
     source::ByteSource,
 };
@@ -584,19 +583,6 @@ fn process_decoded_flv_tag(
                 .unwrap_or_else(|| "ScriptData".to_owned());
             let summary = format!("Script {event_name}");
 
-            let sig_id = SignalingId(draft.signaling.len() as u32);
-            draft.signaling.push(SignalingEvent {
-                id: sig_id,
-                index: draft.signaling.len(),
-                timestamp_us: dts_ms.saturating_mul(1000),
-                direction: "STREAM".to_owned(),
-                protocol: "FLV-AMF0".to_owned(),
-                summary: summary.clone(),
-                byte_range: tag_range.clone(),
-                frame_id: Some(frame_id),
-                inspect_target: InspectTarget::FlvTag,
-                raw_text: Some(format!("{value:#?}")),
-            });
             draft.packets.push(PacketRecord {
                 id: packet_id,
                 index: draft.packets.len(),

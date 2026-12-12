@@ -6,13 +6,13 @@ use std::{
 
 use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, InspectTarget, InspectView, LayerRole,
-    PacketId, SignalingId,
+    PacketId, SignalingId, TransportId,
 };
 
 use crate::{
     AppEffect, DecodeGen, DecodeSummary, InspectorDataMode, InspectorTab, ListViewTab, SessionId,
     StageDataKind, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension, TimelineModel,
-    TimelineTypeFilter, build_timeline_model, project_stage_data,
+    TimelineTypeFilter, TransportView, build_timeline_model, project_stage_data,
 };
 
 mod live;
@@ -74,9 +74,11 @@ pub struct SessionState {
     pub navigation: NavigationState,
     pub filter: FilterState,
     pub live: LiveState,
+    pub transport_view: TransportView,
 
     pub expanded_frame: Option<FrameId>,
     pub expanded_packet: Option<PacketId>,
+    pub expanded_transport: Option<TransportId>,
     pub expanded_signaling: Option<SignalingId>,
     pub timeline_model: TimelineModel,
     pub stage_data: StageDataKind,
@@ -158,11 +160,13 @@ impl SessionState {
             stage_data: project_stage_data(&session, anchor),
             session,
             live: LiveState::new(is_live),
+            transport_view: TransportView::Full,
             selection,
             navigation: NavigationState::default(),
             filter,
             expanded_frame: None,
             expanded_packet: None,
+            expanded_transport: None,
             expanded_signaling: None,
             timeline_model,
             inspect_view: None,

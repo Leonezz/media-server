@@ -302,6 +302,7 @@ fn extract_h264_frame_annexb(
                     append(&session.source.slice_bytes(layer_range).ok()?);
                 }
                 ByteBacking::Reassembled { bytes, .. } => append(&bytes),
+                ByteBacking::Redacted { .. } | ByteBacking::Http { .. } => return None,
             }
         }
     } else {

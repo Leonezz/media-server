@@ -96,11 +96,15 @@ fn sync_picker(services: AppServices, selected: SyncMode) -> impl IntoElement {
     ];
     let (_, label, _) = OPTIONS.iter().find(|(mode, ..)| *mode == selected).unwrap();
     Button::new("comparison-sync")
-        .label(*label)
+        .label(if selected == SyncMode::Off {
+            label.to_string()
+        } else {
+            format!("Sync by {label}")
+        })
         .dropdown_caret(true)
         .xsmall()
         .outline()
-        .tooltip("How B follows the selection in A")
+        .tooltip("Match B to the nearest frame in A by time or frame number")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
             for (mode, _, name) in OPTIONS {
                 let svc = services.clone();
@@ -170,9 +174,9 @@ fn comparison_side(store: &EngineStore, tab: &SessionState, unmatched: bool) -> 
         "Select a frame to compare".to_owned()
     };
     let badge = if primary {
-        StatusBadge::new("A").accent()
+        StatusBadge::new("A · Active").accent()
     } else {
-        StatusBadge::new("B").config()
+        StatusBadge::new("B · Reference").config()
     };
     let canvas = div()
         .relative()
@@ -318,7 +322,7 @@ fn comparison(
                 )
                 .child(
                     Button::new("swap-comparison")
-                        .label("Swap")
+                        .label("Swap A/B")
                         .xsmall()
                         .ghost()
                         .tooltip("Make B the active session in the timeline and inspector")

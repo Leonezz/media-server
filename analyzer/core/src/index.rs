@@ -163,6 +163,15 @@ impl SessionIndex {
             }
             add(&packet.byte_range, EntityAnchor::Packet(packet.id));
         }
+        for event in draft
+            .transport
+            .range(base.map_or(0, |s| s.transport.len())..)
+        {
+            // A captured HTTP message has local wire offsets, never source offsets.
+            if event.http.is_none() {
+                add(&event.byte_range, EntityAnchor::Transport(event.id));
+            }
+        }
         for sig in draft
             .signaling
             .range(base.map_or(0, |s| s.signaling.len())..)
@@ -409,7 +418,8 @@ impl AnalysisSession {
                         EntityAnchor::ContainerHeader => 0,
                         EntityAnchor::Signaling(_) => 1,
                         EntityAnchor::Packet(_) => 2,
-                        _ => 3,
+                        EntityAnchor::Transport(_) => 3,
+                        _ => 4,
                     },
                 )
             })

@@ -457,6 +457,7 @@ impl TimelineModel {
                     | InspectTarget::RtpPacket
                     | InspectTarget::RtpH264Packet
                     | InspectTarget::RtspInterleaved
+                    | InspectTarget::Http(_)
                     | InspectTarget::RawBytes => {
                         let p_lc = pkt.protocol.to_ascii_lowercase();
                         if p_lc.contains("audio") {

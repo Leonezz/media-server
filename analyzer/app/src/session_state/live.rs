@@ -26,6 +26,7 @@ impl LiveSnapshotBase {
         let added = session.frames.len().saturating_sub(old.frames.len())
             + session.packets.len().saturating_sub(old.packets.len())
             + session.sub_units.len().saturating_sub(old.sub_units.len())
+            + session.transport.len().saturating_sub(old.transport.len())
             + session.signaling.len().saturating_sub(old.signaling.len())
             + session
                 .diagnostics
@@ -143,6 +144,16 @@ impl SessionState {
     fn refresh_live_selection(&mut self, previous: &AnalysisSession) -> Vec<AppEffect> {
         let current = &self.session;
         let selection = &self.selection;
+        // A chunk may be published before its last FLV tag is complete. Attach
+        // just the new spans, preserving mounted fields, the byte cursor and folds.
+        if let EntityAnchor::Transport(id) = selection.anchor {
+            if current.transport_packet_range(id) != previous.transport_packet_range(id)
+                && let Some(view) = &mut self.inspect_view
+            {
+                Arc::make_mut(view).append_transport_packets(current, previous.packets.len());
+            }
+            return Vec::new();
+        }
         let frame_changed = selection.selected_frame.is_some_and(|id| {
             previous.frame(id) != current.frame(id)
                 || previous.nearest_keyframe_before(id) != current.nearest_keyframe_before(id)
@@ -230,6 +241,7 @@ impl SessionState {
         if session.revision <= self.session.revision
             || session.frames.len() < self.session.frames.len()
             || session.packets.len() < self.session.packets.len()
+            || session.transport.len() < self.session.transport.len()
             || session.signaling.len() < self.session.signaling.len()
         {
             return false;
@@ -327,6 +339,58 @@ mod tests {
             assert_eq!(tab.filter.append_base_revision(), Some(previous));
             assert_equivalent(tab);
         }
+    }
+
+    #[test]
+    fn pinned_http_tree_keeps_mounted_amf_and_hex_selection_as_more_packets_arrive() {
+        use analyzer_core::{HttpPartKind, HttpRecord, InspectTarget, TransportEvent, TransportId};
+        let mut live = Capture::new();
+        let media = 13..live.source.len();
+        let id = TransportId(0);
+        live.draft.transport.push(TransportEvent {
+            id,
+            index: 0,
+            timestamp_us: 0,
+            direction: "Rx".into(),
+            protocol: "HTTP".into(),
+            summary: "Body".into(),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::Http(HttpPartKind::Body),
+            http: Some(HttpRecord {
+                kind: HttpPartKind::Body,
+                bytes: live.source.slice_bytes(media.clone()).unwrap(),
+                data_range: 0..media.len(),
+                media_range: Some(media),
+            }),
+        });
+        live.push(FrameKind::Script, 0, None, 0);
+        let mut tab = live.open();
+        tab.select_anchor(EntityAnchor::Transport(id), true);
+        let view = tab.inspect_view.clone().unwrap();
+        let packet = view.tree.find_by_path("body.packet[0]").unwrap().id;
+        assert!(!tab.visible_syntax_nodes().contains(&packet));
+        tab.toggle_path_collapsed(view.target, "body".into());
+        assert!(tab.visible_syntax_nodes().contains(&packet));
+        assert!(tab.expand_transport_packet(packet));
+        let view = tab.inspect_view.clone().unwrap();
+        let text = view
+            .tree
+            .find_by_path("script_data.value[0].string")
+            .unwrap();
+        let byte = text.span.byte_range().start + 1;
+        assert_eq!(tab.select_byte_offset(byte), Some(text.id));
+        live.push(FrameKind::VideoKey, 0, None, 1);
+        live.append_to(&mut tab);
+        let updated = tab.inspect_view.as_ref().unwrap();
+        assert!(view.tree.find_by_path("body.packet[1]").is_none());
+        assert!(updated.tree.find_by_path("body.packet[1]").is_some());
+        assert_eq!(updated.tree.get(text.id), Some(text));
+        assert_eq!(tab.selection.selected_node_id, Some(text.id));
+        assert_eq!(tab.selection.selected_byte_offset, Some(byte));
+        assert!(tab.visible_syntax_nodes().contains(&text.id));
+        tab.toggle_path_collapsed(view.target, "body".into());
+        assert_eq!(tab.selection.selected_node_id, view.transport_payload());
+        assert!(!tab.visible_syntax_nodes().contains(&text.id));
     }
 
     fn assert_equivalent(tab: &SessionState) {
@@ -427,9 +491,10 @@ mod tests {
     fn skipped_and_stale_revisions_are_isolated_between_live_tabs() {
         let (mut engine, _) = WorkspaceEngine::new(vec![], FrontendCapabilities::gpui());
         let mut open = |live: &mut Capture| {
-            let effects = engine.reduce(AppCommand::StartLiveCapture(
-                "https://example.test/live".into(),
-            ));
+            let effects = engine.reduce(AppCommand::StartLiveCapture {
+                url: "https://example.test/live".into(),
+                strip_transport: false,
+            });
             let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
                 panic!()
             };

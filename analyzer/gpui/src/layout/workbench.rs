@@ -211,9 +211,9 @@ impl AnalyzerWorkbench {
                         )
                         .item(
                             CommandItem::new()
-                                .label("Export Media Slice…")
+                                .label("Export Video or Audio Clip…")
                                 .icon(IconName::Scissors)
-                                .keywords(["export", "slice", "trim"])
+                                .keywords(["export", "clip", "range", "slice", "trim"])
                                 .action(Box::new(ExportSlice)),
                         )
                         .item(
@@ -275,21 +275,21 @@ impl AnalyzerWorkbench {
                         )
                         .item(
                             CommandItem::new()
-                                .label("Mark Range In")
+                                .label("Set Export Start at Selected Frame")
                                 .icon(IconName::Bookmark)
-                                .keywords(["mark", "in", "range", "trim"])
+                                .keywords(["mark", "in", "start", "range", "trim"])
                                 .action(Box::new(MarkIn)),
                         )
                         .item(
                             CommandItem::new()
-                                .label("Mark Range Out")
+                                .label("Set Export End at Selected Frame")
                                 .icon(IconName::Bookmark)
-                                .keywords(["mark", "out", "range", "trim"])
+                                .keywords(["mark", "out", "end", "range", "trim"])
                                 .action(Box::new(MarkOut)),
                         )
                         .item(
                             CommandItem::new()
-                                .label("Clear Range Marks")
+                                .label("Clear Export Range")
                                 .icon(IconName::X)
                                 .keywords(["clear", "mark", "range"])
                                 .action(Box::new(ClearMarks)),

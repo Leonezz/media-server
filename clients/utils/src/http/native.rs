@@ -15,9 +15,14 @@ use crate::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
         HttpResponseHead, MaybeTlsStream,
     },
-    tap::{TapDir, TapEvent, TapSignalingEvent, WireTap, find_crlf_crlf},
+    tap::{
+        HttpBodyKind, MAX_HTTP_HEAD_BYTES, NoopTap, TapDir, TapEvent, TapSignalingEvent, WireTap,
+        find_crlf_crlf,
+    },
     tls::ClientTlsConfig,
 };
+
+const MAX_CHUNK_SIZE_LINE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyFraming {
@@ -129,19 +134,25 @@ impl Http1ClientCodec {
 
     /// Advance the HTTP/1.1 response parser over `in_buf`.
     pub fn decode_step(&mut self, in_buf: &mut BytesMut) -> ClientUtilsResult<Http1DecodeOutput> {
+        self.decode_step_tapped(in_buf, &mut NoopTap)
+    }
+
+    fn decode_step_tapped<T: WireTap>(
+        &mut self,
+        in_buf: &mut BytesMut,
+        tap: &mut T,
+    ) -> ClientUtilsResult<Http1DecodeOutput> {
         match self.state {
             BodyFraming::Idle => Ok(Http1DecodeOutput::NeedMoreData),
             BodyFraming::WaitingHeaders { req_method } => {
-                let Some(end_pos) = find_crlf_crlf(in_buf) else {
-                    if in_buf.len() > 65_536 {
-                        return Err(ClientUtilsError::HttpProtocol(
-                            "HTTP response header block exceeds 64 KiB".into(),
-                        ));
-                    }
+                let Some(end_pos) =
+                    header_end(in_buf).inspect_err(|_| tap_failed_response_head(tap, in_buf))?
+                else {
                     return Ok(Http1DecodeOutput::NeedMoreData);
                 };
                 let raw_head = in_buf.split_to(end_pos + 4).freeze();
-                let head = parse_response_head(&raw_head[..end_pos])?;
+                let head = parse_response_head(&raw_head[..end_pos])
+                    .inspect_err(|_| tap_failed_response_head(tap, &raw_head))?;
 
                 if (100..200).contains(&head.status) && head.status != 101 {
                     return Ok(Http1DecodeOutput::Informational { head, raw_head });
@@ -178,6 +189,7 @@ impl Http1ClientCodec {
 
                 if let Some(cl_str) = head.header("Content-Length") {
                     let len = cl_str.trim().parse::<u64>().map_err(|e| {
+                        tap_failed_response_head(tap, &raw_head);
                         ClientUtilsError::HttpProtocol(format!(
                             "invalid Content-Length '{cl_str}': {e}"
                         ))
@@ -217,16 +229,16 @@ impl Http1ClientCodec {
                 let chunk = in_buf.split_to(take).freeze();
                 let left = remaining - (take as u64);
                 self.state = BodyFraming::FixedLength { remaining: left };
-                Ok(Http1DecodeOutput::BodyChunk(chunk))
+                Ok(body_chunk(tap, HttpBodyKind::Body, chunk))
             }
             BodyFraming::UntilEof => {
                 if in_buf.is_empty() {
                     return Ok(Http1DecodeOutput::NeedMoreData);
                 }
                 let chunk = in_buf.split().freeze();
-                Ok(Http1DecodeOutput::BodyChunk(chunk))
+                Ok(body_chunk(tap, HttpBodyKind::Body, chunk))
             }
-            BodyFraming::Chunked(phase) => self.decode_chunked(phase, in_buf),
+            BodyFraming::Chunked(phase) => self.decode_chunked(phase, in_buf, tap),
         }
     }
 
@@ -248,37 +260,65 @@ impl Http1ClientCodec {
         }
     }
 
-    fn decode_chunked(
+    // Called once when the driver abandons a failed response. Never attribute
+    // read-ahead after an invalid delimiter/size line to the current chunk.
+    fn tap_incomplete_chunk<T: WireTap>(&self, buf: &mut BytesMut, tap: &mut T) {
+        if !T::ENABLED || !T::HTTP_BODY || buf.is_empty() {
+            return;
+        }
+        let len = match self.state {
+            BodyFraming::Chunked(ChunkedPhase::WaitingSizeLine) => {
+                let line = &buf[..buf.len().min(MAX_CHUNK_SIZE_LINE)];
+                find_crlf(line).map_or(line.len(), |end| end + 2)
+            }
+            BodyFraming::Chunked(ChunkedPhase::WaitingDataCrlf) => buf.len().min(2),
+            BodyFraming::Chunked(ChunkedPhase::WaitingTrailers) => {
+                buf.len().min(MAX_HTTP_HEAD_BYTES)
+            }
+            _ => return,
+        };
+        consume_framing(buf, len, tap, HttpBodyKind::IncompleteChunk);
+    }
+
+    fn decode_chunked<T: WireTap>(
         &mut self,
         phase: ChunkedPhase,
         in_buf: &mut BytesMut,
+        tap: &mut T,
     ) -> ClientUtilsResult<Http1DecodeOutput> {
         match phase {
             ChunkedPhase::WaitingSizeLine => {
-                let Some(crlf_pos) = find_crlf(in_buf) else {
-                    if in_buf.len() > 4096 {
+                let line_prefix = &in_buf[..in_buf.len().min(MAX_CHUNK_SIZE_LINE)];
+                let Some(crlf_pos) = find_crlf(line_prefix) else {
+                    if in_buf.len() >= MAX_CHUNK_SIZE_LINE {
                         return Err(ClientUtilsError::HttpProtocol(
                             "chunk size line too long".into(),
                         ));
                     }
                     return Ok(Http1DecodeOutput::NeedMoreData);
                 };
-                let line_bytes = in_buf.split_to(crlf_pos + 2);
-                let line = std::str::from_utf8(&line_bytes[..crlf_pos]).map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("invalid UTF-8 in chunk size line: {e}"))
-                })?;
-                let hex_part = line.split(';').next().unwrap_or("").trim();
-                let size = usize::from_str_radix(hex_part, 16).map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("invalid chunk size '{hex_part}': {e}"))
-                })?;
-                if size == 0 {
-                    self.state = BodyFraming::Chunked(ChunkedPhase::WaitingTrailers);
-                    self.decode_chunked(ChunkedPhase::WaitingTrailers, in_buf)
+                // Only the size is ASCII. A quoted extension can contain opaque octets.
+                // Keep the line available to a capture tap until validation succeeds.
+                let digits = in_buf[..crlf_pos]
+                    .split(|&b| b == b';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_ascii_end();
+                let size = std::str::from_utf8(digits)
+                    .ok()
+                    .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|digits| usize::from_str_radix(digits, 16).ok())
+                    .ok_or_else(|| {
+                        ClientUtilsError::HttpProtocol("invalid HTTP chunk size".into())
+                    })?;
+                consume_framing(in_buf, crlf_pos + 2, tap, HttpBodyKind::ChunkSize { size });
+                let next = if size == 0 {
+                    ChunkedPhase::WaitingTrailers
                 } else {
-                    self.state =
-                        BodyFraming::Chunked(ChunkedPhase::ReadingData { remaining: size });
-                    self.decode_chunked(ChunkedPhase::ReadingData { remaining: size }, in_buf)
-                }
+                    ChunkedPhase::ReadingData { remaining: size }
+                };
+                self.state = BodyFraming::Chunked(next);
+                self.decode_chunked(next, in_buf, tap)
             }
             ChunkedPhase::ReadingData { remaining } => {
                 if in_buf.is_empty() {
@@ -293,7 +333,7 @@ impl Http1ClientCodec {
                     self.state =
                         BodyFraming::Chunked(ChunkedPhase::ReadingData { remaining: left });
                 }
-                Ok(Http1DecodeOutput::BodyChunk(chunk))
+                Ok(body_chunk(tap, HttpBodyKind::ChunkData, chunk))
             }
             ChunkedPhase::WaitingDataCrlf => {
                 if in_buf.len() < 2 {
@@ -304,24 +344,66 @@ impl Http1ClientCodec {
                         "missing CRLF after HTTP chunk data".into(),
                     ));
                 }
-                in_buf.advance(2);
+                consume_framing(in_buf, 2, tap, HttpBodyKind::ChunkDelimiter);
                 self.state = BodyFraming::Chunked(ChunkedPhase::WaitingSizeLine);
-                self.decode_step(in_buf)
+                self.decode_chunked(ChunkedPhase::WaitingSizeLine, in_buf, tap)
             }
             ChunkedPhase::WaitingTrailers => {
-                if in_buf.len() >= 2 && &in_buf[..2] == b"\r\n" {
-                    in_buf.advance(2);
-                    self.state = BodyFraming::Idle;
-                    return Ok(Http1DecodeOutput::MessageComplete);
-                }
-                if let Some(end_pos) = find_crlf_crlf(in_buf) {
-                    in_buf.advance(end_pos + 4);
-                    self.state = BodyFraming::Idle;
-                    return Ok(Http1DecodeOutput::MessageComplete);
-                }
-                Ok(Http1DecodeOutput::NeedMoreData)
+                let len = if in_buf.starts_with(b"\r\n") {
+                    2
+                } else if let Some(end_pos) = header_end(in_buf)? {
+                    end_pos + 4
+                } else {
+                    return Ok(Http1DecodeOutput::NeedMoreData);
+                };
+                consume_framing(in_buf, len, tap, HttpBodyKind::Trailers);
+                self.state = BodyFraming::Idle;
+                Ok(Http1DecodeOutput::MessageComplete)
             }
         }
+    }
+}
+
+// Header-only taps expect parsed responses. Full captures can also inspect the
+// bounded prefix that failed parsing, without changing the codec's read cursor.
+fn tap_failed_response_head<T: WireTap>(tap: &mut T, buf: &[u8]) {
+    if !T::ENABLED || !T::HTTP_BODY || buf.is_empty() {
+        return;
+    }
+    let prefix = &buf[..buf.len().min(MAX_HTTP_HEAD_BYTES)];
+    // Also stop at a blank line with malformed LF framing. The parser still
+    // rejects it, but any body read ahead must not be attributed to the head.
+    let mut len = 0;
+    for line in prefix.split_inclusive(|&b| b == b'\n') {
+        len += line.len();
+        if len > line.len() && (line == b"\r\n" || line == b"\n") {
+            break;
+        }
+    }
+    tap.on_event(
+        Instant::now(),
+        TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+            direction: TapDir::Rx,
+            status_code: None,
+            raw_head: Bytes::copy_from_slice(&prefix[..len]),
+        }),
+    );
+}
+
+#[inline]
+fn body_chunk<T: WireTap>(tap: &mut T, kind: HttpBodyKind, chunk: Bytes) -> Http1DecodeOutput {
+    if T::ENABLED && T::HTTP_BODY {
+        tap.on_http_body(Instant::now(), kind, chunk.clone());
+    }
+    Http1DecodeOutput::BodyChunk(chunk)
+}
+
+#[inline]
+fn consume_framing<T: WireTap>(in_buf: &mut BytesMut, len: usize, tap: &mut T, kind: HttpBodyKind) {
+    if T::ENABLED && T::HTTP_BODY {
+        tap.on_http_body(Instant::now(), kind, in_buf.split_to(len).freeze());
+    } else {
+        in_buf.advance(len);
     }
 }
 
@@ -330,14 +412,36 @@ fn find_crlf(haystack: &[u8]) -> Option<usize> {
     haystack.windows(2).position(|w| w == b"\r\n")
 }
 
+// Include the final CRLF pair in the limit, but never count read-ahead from
+// the body or the next response.
+fn header_end(buf: &[u8]) -> ClientUtilsResult<Option<usize>> {
+    let end = find_crlf_crlf(&buf[..buf.len().min(MAX_HTTP_HEAD_BYTES)]);
+    if end.is_none() && buf.len() >= MAX_HTTP_HEAD_BYTES {
+        return Err(ClientUtilsError::HttpProtocol(
+            "HTTP response header or trailer block exceeds 64 KiB".into(),
+        ));
+    }
+    Ok(end)
+}
+
 fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<HttpResponseHead> {
-    let text = std::str::from_utf8(header_bytes).map_err(|e| {
-        ClientUtilsError::HttpProtocol(format!("non-UTF8 HTTP response headers: {e}"))
-    })?;
-    let mut lines = text.split("\r\n");
+    // Parse delimiters before interpreting field values. A non-UTF-8 field
+    // must not change the decoding of any other field or the tapped bytes.
+    let mut lines = header_bytes.split_inclusive(|&b| b == b'\n').map(|line| {
+        let line = line.strip_suffix(b"\r\n").unwrap_or(line);
+        if line.iter().any(|&b| b.is_ascii_control() && b != b'\t') {
+            return Err(ClientUtilsError::HttpProtocol(
+                "invalid control character in HTTP response head".into(),
+            ));
+        }
+        Ok(line)
+    });
     let status_line = lines
         .next()
+        .transpose()?
         .ok_or_else(|| ClientUtilsError::HttpProtocol("empty HTTP response".into()))?;
+    let status_line = std::str::from_utf8(status_line)
+        .map_err(|e| ClientUtilsError::HttpProtocol(format!("non-UTF8 HTTP status line: {e}")))?;
 
     let (version, rest) = status_line.split_once(' ').ok_or_else(|| {
         ClientUtilsError::HttpProtocol(format!("malformed HTTP status line: {status_line}"))
@@ -358,13 +462,36 @@ fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<HttpResponseHea
 
     let mut headers = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            continue;
+        let line = line?;
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or_else(|| ClientUtilsError::HttpProtocol("malformed HTTP header line".into()))?;
+        let (name, val) = (&line[..colon], &line[colon + 1..]);
+        if name.is_empty()
+            || !name
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(ClientUtilsError::HttpProtocol(
+                "invalid HTTP header name".into(),
+            ));
         }
-        let (name, val) = line.split_once(':').ok_or_else(|| {
-            ClientUtilsError::HttpProtocol(format!("malformed HTTP header line: {line}"))
-        })?;
-        headers.push((name.trim().to_owned(), val.trim().to_owned()));
+        let name = std::str::from_utf8(name).expect("ASCII field name");
+        if !val.is_ascii()
+            && ["Content-Length", "Transfer-Encoding", "Connection"]
+                .iter()
+                .any(|field| name.eq_ignore_ascii_case(field))
+        {
+            return Err(ClientUtilsError::HttpProtocol(
+                "non-ASCII HTTP framing field".into(),
+            ));
+        }
+        let value = match std::str::from_utf8(val) {
+            Ok(text) => text.trim().to_owned(),
+            Err(_) => val.trim_ascii().iter().copied().map(char::from).collect(),
+        };
+        headers.push((name.to_owned(), value));
     }
 
     Ok(HttpResponseHead {
@@ -410,6 +537,16 @@ impl HttpClientBackend for NativeHttp1Backend {
     }
 }
 
+impl<T: WireTap> NativeHttp1Connection<T> {
+    fn finish_failed_capture(&mut self) {
+        if T::ENABLED && T::HTTP_BODY {
+            self.body_finished = true;
+            self.codec
+                .tap_incomplete_chunk(&mut self.in_buf, &mut self.tap);
+        }
+    }
+}
+
 impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
     async fn send_request(&mut self, req: HttpRequest) -> ClientUtilsResult<HttpResponseHead> {
         if !self.codec.is_idle() {
@@ -436,7 +573,10 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
         }
 
         loop {
-            match self.codec.decode_step(&mut self.in_buf)? {
+            match self
+                .codec
+                .decode_step_tapped(&mut self.in_buf, &mut self.tap)?
+            {
                 Http1DecodeOutput::Informational { head, raw_head } => {
                     if T::ENABLED
                         && let Ok(mut guard) = self.tap.lock()
@@ -472,8 +612,13 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
                     return Ok(head);
                 }
                 Http1DecodeOutput::NeedMoreData => {
-                    let n = self.stream.read_buf(&mut self.in_buf).await?;
+                    let n = self
+                        .stream
+                        .read_buf(&mut self.in_buf)
+                        .await
+                        .inspect_err(|_| tap_failed_response_head(&mut self.tap, &self.in_buf))?;
                     if n == 0 {
+                        tap_failed_response_head(&mut self.tap, &self.in_buf);
                         return Err(ClientUtilsError::HttpProtocol(
                             "EOF while waiting for HTTP/1.1 response headers".into(),
                         ));
@@ -494,16 +639,30 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
         }
 
         loop {
-            match self.codec.decode_step(&mut self.in_buf)? {
+            let step = self
+                .codec
+                .decode_step_tapped(&mut self.in_buf, &mut self.tap)
+                .inspect_err(|_| self.finish_failed_capture())?;
+            match step {
                 Http1DecodeOutput::BodyChunk(chunk) => return Ok(Some(chunk)),
                 Http1DecodeOutput::MessageComplete => {
                     self.body_finished = true;
                     return Ok(None);
                 }
                 Http1DecodeOutput::NeedMoreData => {
-                    let n = self.stream.read_buf(&mut self.in_buf).await?;
+                    let n = self
+                        .stream
+                        .read_buf(&mut self.in_buf)
+                        .await
+                        .inspect_err(|err| {
+                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                self.finish_failed_capture();
+                            }
+                        })?;
                     if n == 0 {
-                        self.codec.on_eof()?;
+                        self.codec
+                            .on_eof()
+                            .inspect_err(|_| self.finish_failed_capture())?;
                         self.body_finished = true;
                         return Ok(None);
                     }
@@ -521,6 +680,353 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct BodyTap {
+        parts: Vec<(HttpBodyKind, Bytes)>,
+        wire: Vec<u8>,
+    }
+
+    impl WireTap for BodyTap {
+        const ENABLED: bool = true;
+        const HTTP_BODY: bool = true;
+
+        fn on_event(&mut self, _: Instant, event: TapEvent) {
+            if let TapEvent::Signaling(TapSignalingEvent::HttpRawHead { raw_head, .. }) = event {
+                self.wire.extend_from_slice(&raw_head);
+            }
+        }
+
+        fn on_http_body(&mut self, _: Instant, kind: HttpBodyKind, raw: Bytes) {
+            self.wire.extend_from_slice(&raw);
+            self.parts.push((kind, raw));
+        }
+    }
+
+    #[test]
+    fn failed_response_heads_are_bounded_opt_in_and_do_not_consume_read_ahead() {
+        #[derive(Default)]
+        struct FailedHeadTap(Vec<Bytes>);
+        impl WireTap for FailedHeadTap {
+            const ENABLED: bool = true;
+            const HTTP_BODY: bool = true;
+            fn on_event(&mut self, _: Instant, event: TapEvent) {
+                let TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                    direction: TapDir::Rx,
+                    status_code: None,
+                    raw_head,
+                }) = event
+                else {
+                    panic!("expected only the failed response head");
+                };
+                self.0.push(raw_head);
+            }
+        }
+
+        let oversized = vec![b'x'; MAX_HTTP_HEAD_BYTES];
+        for head in [
+            b"HTTP/1.1 bad status\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nmissing-colon\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n",
+            oversized.as_slice(),
+        ] {
+            let state = BodyFraming::WaitingHeaders {
+                req_method: HttpMethod::Get,
+            };
+            let mut buf = BytesMut::from(head);
+            buf.extend_from_slice(b"NEXT");
+            let mut ordinary = buf.clone();
+            let mut tap = FailedHeadTap::default();
+            let err = Http1ClientCodec { state }
+                .decode_step_tapped(&mut buf, &mut tap)
+                .unwrap_err();
+            assert!(matches!(&err, ClientUtilsError::HttpProtocol(_)));
+            assert_eq!(tap.0.len(), 1);
+            assert_eq!(tap.0[0].as_ref(), head);
+            let mut head_only = crate::tap::MemoryTap::new();
+            let ordinary_err = Http1ClientCodec { state }
+                .decode_step_tapped(&mut ordinary, &mut head_only)
+                .unwrap_err();
+            assert_eq!(err.to_string(), ordinary_err.to_string());
+            assert_eq!(buf, ordinary);
+            if head.len() < MAX_HTTP_HEAD_BYTES {
+                assert_eq!(&buf[..], b"NEXT");
+            } else {
+                assert_eq!(buf.len(), MAX_HTTP_HEAD_BYTES + 4);
+            }
+            assert!(head_only.is_empty());
+        }
+    }
+
+    #[test]
+    fn raw_chunk_tap_preserves_fragments_extensions_and_trailers() {
+        use HttpBodyKind::*;
+
+        let mut codec = Http1ClientCodec::new();
+        codec.encode_request(
+            &HttpRequest::new(HttpMethod::Get, "/"),
+            &mut BytesMut::new(),
+        );
+        let mut rx = BytesMut::from(&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..]);
+        assert!(matches!(
+            codec.decode_step(&mut rx).unwrap(),
+            Http1DecodeOutput::ResponseHead { .. }
+        ));
+        let mut tap = BodyTap::default();
+        let fragments: &[&[u8]] = &[
+            b"03;ex",
+            b"t=\"foo\xff\"\r",
+            b"\na",
+            b"bc\r",
+            b"\n2\r\n\0\xff\r\n0;end=yes\r",
+            b"\nX-A: one\r\nX-B: two\r",
+            b"\n\r",
+            b"\n",
+        ];
+        let mut media = Vec::new();
+        for part in fragments {
+            rx.extend_from_slice(part);
+            while let Http1DecodeOutput::BodyChunk(chunk) =
+                codec.decode_step_tapped(&mut rx, &mut tap).unwrap()
+            {
+                assert_eq!(tap.parts.last().unwrap().1.as_ptr(), chunk.as_ptr());
+                media.extend_from_slice(&chunk);
+            }
+        }
+        assert!(codec.is_idle());
+        assert_eq!(media, b"abc\0\xff");
+        assert_eq!(tap.wire, fragments.concat());
+        let expected: &[(HttpBodyKind, &[u8])] = &[
+            (ChunkSize { size: 3 }, b"03;ext=\"foo\xff\"\r\n"),
+            (ChunkData, b"a"),
+            (ChunkData, b"bc"),
+            (ChunkDelimiter, b"\r\n"),
+            (ChunkSize { size: 2 }, b"2\r\n"),
+            (ChunkData, b"\0\xff"),
+            (ChunkDelimiter, b"\r\n"),
+            (ChunkSize { size: 0 }, b"0;end=yes\r\n"),
+            (Trailers, b"X-A: one\r\nX-B: two\r\n\r\n"),
+        ];
+        let actual: Vec<_> = tap
+            .parts
+            .iter()
+            .map(|(kind, raw)| (*kind, raw.as_ref()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn terminal_chunk_tap_keeps_only_the_failed_framing_prefix() {
+        for (phase, wire, expected) in [
+            (ChunkedPhase::WaitingSizeLine, "1;part", "1;part"),
+            (
+                ChunkedPhase::WaitingSizeLine,
+                "bad-size\r\nlater",
+                "bad-size\r\n",
+            ),
+            (ChunkedPhase::WaitingDataCrlf, "\r", "\r"),
+            (ChunkedPhase::WaitingDataCrlf, "??later", "??"),
+            (ChunkedPhase::WaitingTrailers, "X-Key: a\r", "X-Key: a\r"),
+        ] {
+            let mut codec = Http1ClientCodec {
+                state: BodyFraming::Chunked(phase),
+            };
+            let mut tap = BodyTap::default();
+            let mut rx = BytesMut::from(wire);
+            if let Ok(step) = codec.decode_step_tapped(&mut rx, &mut tap) {
+                assert!(matches!(step, Http1DecodeOutput::NeedMoreData));
+                assert!(codec.on_eof().is_err());
+            }
+            assert!(tap.parts.is_empty());
+            codec.tap_incomplete_chunk(&mut rx, &mut tap);
+            assert_eq!(tap.parts.len(), 1);
+            assert_eq!(tap.parts[0].0, HttpBodyKind::IncompleteChunk);
+            assert_eq!(tap.parts[0].1.as_ref(), expected.as_bytes());
+            assert_eq!(&rx[..], &wire.as_bytes()[expected.len()..]);
+        }
+    }
+
+    #[test]
+    fn ordinary_event_taps_do_not_receive_response_body_bytes() {
+        struct HeadOnly;
+        impl WireTap for HeadOnly {
+            const ENABLED: bool = true;
+
+            fn on_http_body(&mut self, _: Instant, _: HttpBodyKind, _: Bytes) {
+                panic!("raw body capture must be opt-in");
+            }
+        }
+
+        let mut codec = Http1ClientCodec::new();
+        codec.encode_request(
+            &HttpRequest::new(HttpMethod::Get, "/"),
+            &mut BytesMut::new(),
+        );
+        let mut rx = BytesMut::from(
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"[..],
+        );
+        let mut tap = HeadOnly;
+        codec.decode_step_tapped(&mut rx, &mut tap).unwrap();
+        assert!(
+            matches!(codec.decode_step_tapped(&mut rx, &mut tap).unwrap(), Http1DecodeOutput::BodyChunk(chunk) if chunk.as_ref() == b"x")
+        );
+        assert!(matches!(
+            codec.decode_step_tapped(&mut rx, &mut tap).unwrap(),
+            Http1DecodeOutput::MessageComplete
+        ));
+    }
+
+    #[test]
+    fn raw_plain_body_tap_respects_content_length_and_eof() {
+        for fixed in [false, true] {
+            let mut codec = Http1ClientCodec::new();
+            codec.encode_request(
+                &HttpRequest::new(HttpMethod::Get, "/"),
+                &mut BytesMut::new(),
+            );
+            let header = if fixed {
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\n\r\n"
+            };
+            let mut rx = BytesMut::from(header.as_bytes());
+            codec.decode_step(&mut rx).unwrap();
+            let mut tap = BodyTap::default();
+            for part in [b"F".as_slice(), b"LV"] {
+                rx.extend_from_slice(part);
+                if fixed && part == b"LV" {
+                    rx.extend_from_slice(b"NEXT");
+                }
+                let Http1DecodeOutput::BodyChunk(data) =
+                    codec.decode_step_tapped(&mut rx, &mut tap).unwrap()
+                else {
+                    panic!("expected body fragment");
+                };
+                assert_eq!(data.as_ref(), part);
+                assert_eq!(tap.parts.last(), Some(&(HttpBodyKind::Body, data)));
+            }
+            if fixed {
+                assert!(matches!(
+                    codec.decode_step_tapped(&mut rx, &mut tap).unwrap(),
+                    Http1DecodeOutput::MessageComplete
+                ));
+                assert_eq!(&rx[..], b"NEXT");
+            } else {
+                assert!(codec.on_eof().unwrap());
+            }
+            assert_eq!(tap.wire, b"FLV");
+        }
+    }
+
+    #[test]
+    fn framing_limits_include_delimiters_and_exclude_read_ahead() {
+        let cases: &[(BodyFraming, usize, &[u8], &[u8])] = &[
+            (
+                BodyFraming::WaitingHeaders {
+                    req_method: HttpMethod::Get,
+                },
+                MAX_HTTP_HEAD_BYTES,
+                b"HTTP/1.1 200 OK\r\nX: ",
+                b"\r\n\r\n",
+            ),
+            (
+                BodyFraming::Chunked(ChunkedPhase::WaitingTrailers),
+                MAX_HTTP_HEAD_BYTES,
+                b"X: ",
+                b"\r\n\r\n",
+            ),
+            (
+                BodyFraming::Chunked(ChunkedPhase::WaitingSizeLine),
+                MAX_CHUNK_SIZE_LINE,
+                b"0;extension=",
+                b"\r\n",
+            ),
+        ];
+        for &(state, limit, prefix, end) in cases {
+            let mut valid = BytesMut::from(prefix);
+            valid.resize(limit - end.len(), b'x');
+            valid.extend_from_slice(end);
+            let last = valid.split_off(limit - 1);
+            let mut codec = Http1ClientCodec { state };
+            assert!(matches!(
+                codec.decode_step(&mut valid).unwrap(),
+                Http1DecodeOutput::NeedMoreData
+            ));
+            valid.extend_from_slice(&last);
+            if matches!(state, BodyFraming::Chunked(ChunkedPhase::WaitingSizeLine)) {
+                valid.extend_from_slice(b"\r\n");
+            }
+            valid.extend_from_slice(b"NEXT");
+            codec.decode_step(&mut valid).unwrap();
+            assert_eq!(&valid[..], b"NEXT");
+
+            // Both a single oversized read with a terminator present and a
+            // fragmented, still unterminated block must stop at the limit.
+            let mut oversized = BytesMut::from(prefix);
+            oversized.resize(limit, b'x');
+            for suffix in [b"".as_slice(), end] {
+                let mut buf = oversized.clone();
+                buf.extend_from_slice(suffix);
+                let mut codec = Http1ClientCodec { state };
+                assert!(matches!(
+                    codec.decode_step(&mut buf),
+                    Err(ClientUtilsError::HttpProtocol(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn obs_text_does_not_relax_framing_or_status_parsing() {
+        for head in [
+            b"HTTP/1.1 2\xff0 OK".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-\xff: a",
+            b"HTTP/1.1 200 OK\r\nContent-Length: \xa03",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xff",
+            b"HTTP/1.1 200 OK\r\nX: a\x00\xff",
+            b"HTTP/1.1 200 OK\r\nX: \xff\nFake: value",
+        ] {
+            assert!(parse_response_head(head).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_connection_forwards_headers_and_empty_trailers_in_wire_order() {
+        const REQUEST: &[u8] = b"GET /live.flv?x=%2b HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        const RESPONSE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-Raw: \x80\xe9\xff\r\nX-Utf8: caf\xc3\xa9\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nFLV\r\n0\r\n\r\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = [0; REQUEST.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received.as_slice(), REQUEST);
+            socket.write_all(RESPONSE).await.unwrap();
+        });
+        let tap = Arc::new(Mutex::new(BodyTap::default()));
+        let mut conn = NativeHttp1Backend::connect(
+            &HttpEndpoint::from_url(&url).unwrap(),
+            &ClientTlsConfig::default(),
+            Duration::from_secs(5),
+            tap.clone(),
+        )
+        .await
+        .unwrap();
+        let request = HttpRequest::new(HttpMethod::Get, "/live.flv?x=%2b")
+            .with_header("Host", "example.test");
+        let response = conn.send_request(request).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("X-Raw"), Some("\u{80}éÿ"));
+        assert_eq!(response.header("X-Utf8"), Some("café"));
+        assert_eq!(&conn.collect_body(3).await.unwrap()[..], b"FLV");
+        server.await.unwrap();
+        let recorded = tap.lock().unwrap();
+        assert_eq!(recorded.wire, [REQUEST, RESPONSE].concat());
+        assert_eq!(
+            recorded.parts.last(),
+            Some(&(HttpBodyKind::Trailers, Bytes::from_static(b"\r\n")))
+        );
+    }
 
     #[test]
     fn test_sans_io_http1_codec_pcap_style_chunked_replay() {

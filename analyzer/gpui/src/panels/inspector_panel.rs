@@ -14,7 +14,7 @@ use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement,
     Styled, Subscription, UniformListScrollHandle, Window, assets::IconName, div,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder, px, rems,
 };
 use gpui_kit::component::{
     Icon, Selectable as _, Sizable as _,
@@ -54,6 +54,7 @@ pub struct InspectorPanel {
 #[derive(Default)]
 struct InspectorReveal {
     view: Weak<InspectView>,
+    http_record: Option<(analyzer_app::SessionId, analyzer_core::TransportId)>,
     row: Option<usize>,
     node: Option<NodeId>,
     byte: Option<usize>,
@@ -81,7 +82,18 @@ impl InspectorReveal {
                 }
         });
         let view_id = Arc::downgrade(view);
-        let changed = !self.view.ptr_eq(&view_id)
+        // Appending late packet links can replace the Arc without changing
+        // the inspected HTTP bytes. Keep manual scroll positions in that case.
+        let http_record = match view.backing {
+            ByteBacking::Http { transport_id, .. } => Some((tab.id, transport_id)),
+            _ => None,
+        };
+        let changed = if http_record.is_some() {
+            self.http_record != http_record
+        } else {
+            !self.view.ptr_eq(&view_id)
+        };
+        let changed = changed
             || self.row != row
             || self.node != node
             || self.byte != byte
@@ -91,6 +103,7 @@ impl InspectorReveal {
         }
         *self = Self {
             view: view_id,
+            http_record,
             row,
             node,
             byte,
@@ -159,7 +172,21 @@ impl InspectorPanel {
         let (inspect_view_opt, inspect_error) = {
             let store = self.services.engine.read(cx);
             let tab = store.active_tab();
-            (tab.inspect_view.clone(), tab.inspect_error.clone())
+            let message = tab.inspect_error.clone().or_else(|| {
+                match tab.selection.anchor {
+                    EntityAnchor::Transport(id) => tab
+                        .session
+                        .transport_event(id)
+                        .and_then(|e| e.no_bytes_reason()),
+                    EntityAnchor::Signaling(id) => tab
+                        .session
+                        .signaling_event(id)
+                        .and_then(|e| e.no_bytes_reason()),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            });
+            (tab.inspect_view.clone(), message)
         };
 
         let breadcrumb = {
@@ -209,7 +236,9 @@ impl InspectorPanel {
         if let Some(view) = &tab.inspect_view {
             let base_offset = match &view.backing {
                 ByteBacking::StreamSlice { layer_range, .. } => layer_range.start,
-                ByteBacking::Reassembled { .. } => 0,
+                ByteBacking::Reassembled { .. }
+                | ByteBacking::Redacted { .. }
+                | ByteBacking::Http { .. } => 0,
             };
             let target_id = tab.selection.selected_node_id;
             if let Some(sel_id) = target_id {
@@ -569,7 +598,9 @@ impl InspectorPanel {
 
         let base_addr = match &view.backing {
             ByteBacking::StreamSlice { layer_range, .. } => layer_range.start,
-            ByteBacking::Reassembled { .. } => 0,
+            ByteBacking::Reassembled { .. }
+            | ByteBacking::Redacted { .. }
+            | ByteBacking::Http { .. } => 0,
         };
         let (display_source, display_base, layer_local_range) = match &view.backing {
             ByteBacking::StreamSlice { layer_range, .. } => {
@@ -585,8 +616,10 @@ impl InspectorPanel {
                 let clamped_start = layer_range.start.min(clamped_end);
                 (source, 0usize, clamped_start..clamped_end)
             }
-            ByteBacking::Reassembled { bytes, .. } => (
-                ByteSource::from_bytes("reassembled", bytes.clone()),
+            ByteBacking::Reassembled { bytes, .. }
+            | ByteBacking::Redacted { bytes }
+            | ByteBacking::Http { bytes, .. } => (
+                ByteSource::from_bytes("local", bytes.clone()),
                 0,
                 0..bytes.len(),
             ),
@@ -603,6 +636,12 @@ impl InspectorPanel {
                 "Reassembled Buffer ({} fragments · logical 0x000000..)",
                 source_ranges.len()
             ),
+            ByteBacking::Redacted { bytes } => {
+                format!("Redacted transcript · {} B · local offsets", bytes.len())
+            }
+            ByteBacking::Http { kind, bytes, .. } => {
+                format!("HTTP {} · {} B · local offsets", kind.label(), bytes.len())
+            }
         };
 
         let presenter = cx
@@ -961,7 +1000,7 @@ impl Render for InspectorPanel {
                 PanelHeader::new()
                     .left(
                         TabBar::new("inspector-tabs")
-                            .segmented()
+                            .underline()
                             .xsmall()
                             .selected_index(selected_idx)
                             .child(Tab::new().label("Syntax & Hex"))
@@ -1008,7 +1047,9 @@ fn render_syntax_row(
     let is_scope = matches!(node.value, SyntaxValue::Group);
 
     let full_path = view.tree.node_path(node.id);
-    let is_collapsed = tab.is_path_collapsed(view.target, &full_path);
+    let packet = view.transport_packet(node.id);
+    let lazy_packet = !has_children && matches!(packet, Some((_, true)));
+    let is_collapsed = lazy_packet || tab.is_path_collapsed(view.target, &full_path);
     let is_pinned = tab.watched_fields.iter().any(|w| w == &full_path);
 
     let role_color = match node.role() {
@@ -1030,6 +1071,12 @@ fn render_syntax_row(
     let raw_value = node.formatted_value();
     let span_offset_str = format!("@{}:{}", node.span.start.byte, node.span.start.bit);
     let bits_str = format!("{}b", node.span.effective_bits);
+    // Reserve columns for the largest @byte:bit and bit count in the view.
+    // These are minima: a wider font or a truncated field may need more room.
+    let byte_digits = view.raw_bytes.len().max(1).ilog10() + 1;
+    let bit_digits = view.raw_bytes.len().saturating_mul(8).max(1).ilog10() + 1;
+    let offset_width = rems(((byte_digits + 3) as f32 * 0.5).max(3.125));
+    let bits_width = rems(((bit_digits + 1) as f32 * 0.5 + 0.5).max(2.25));
     let start_bit = (node.span.start.byte as f32) * 8.0 + (node.span.start.bit as f32);
     let end_bit = (node.span.end.byte as f32) * 8.0 + (node.span.end.bit as f32);
     let span_start_frac = (start_bit / total_bits).clamp(0.0, 0.96);
@@ -1040,11 +1087,43 @@ fn render_syntax_row(
     let svc_tog = services.clone();
     let svc_pin = services.clone();
     let svc_ctx = services.clone();
-    let tog_path = full_path.clone();
+    let disclosure = if lazy_packet {
+        AppCommand::ExpandTransportPacket(nid)
+    } else {
+        AppCommand::TogglePathCollapsed {
+            target,
+            path: full_path.clone(),
+        }
+    };
     let pin_path = full_path.clone();
     let ctx_path = full_path;
     let ctx_val = raw_value.clone();
+    // The offset already has a dedicated column. Keep the packet number
+    // readable alongside the fragment action, even in a narrow inspector.
+    let display_value = if packet.is_some() {
+        format!("{} B", node.span.byte_range().len())
+    } else {
+        raw_value
+    };
     let ctx_pinned = is_pinned;
+    let transport_action = if view.transport_payload() == Some(nid) && has_children {
+        let count = view.transport_packet_nodes().count();
+        let verb = if is_collapsed { "Expand" } else { "Collapse" };
+        let unit = if count == 1 { "packet" } else { "packets" };
+        Some((
+            format!("{verb} {count} FLV {unit}"),
+            "Show or hide the FLV packets inside this field. Partial packets span HTTP records.",
+            disclosure.clone(),
+        ))
+    } else if let Some((id, false)) = packet {
+        Some((
+            "Open full packet ↗".to_owned(),
+            "Only part of this packet is here. Inspect the complete FLV tag in the media stream.",
+            AppCommand::SelectAnchor(EntityAnchor::Packet(id)),
+        ))
+    } else {
+        None
+    };
     let ctx_actions = actions_for_syntax_node(node);
 
     let bar_w = 44.0f32;
@@ -1082,6 +1161,7 @@ fn render_syntax_row(
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -1100,7 +1180,7 @@ fn render_syntax_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(has_children, |el| {
+                        .when(has_children || lazy_packet, |el| {
                             el.child(
                                 div()
                                     .id(("syn-toggle", nid.index()))
@@ -1109,14 +1189,7 @@ fn render_syntax_row(
                                     .text_color(colors::text_secondary())
                                     .on_click(move |_ev, window, cx| {
                                         cx.stop_propagation();
-                                        svc_tog.dispatch(
-                                            AppCommand::TogglePathCollapsed {
-                                                target,
-                                                path: tog_path.clone(),
-                                            },
-                                            Some(window),
-                                            cx,
-                                        );
+                                        svc_tog.dispatch(disclosure.clone(), Some(window), cx);
                                     })
                                     .child(
                                         Icon::new(if is_collapsed {
@@ -1147,15 +1220,31 @@ fn render_syntax_row(
                         })
                         .text_color(role_color)
                         .truncate()
+                        .when(packet.is_some(), |el| el.flex_none())
                         .child(node.display_name().into_owned()),
                 )
-                .when(!is_scope, |el| {
+                .when(!is_scope || packet.is_some(), |el| {
                     el.child(
                         div()
                             .font_family(mono_font.clone())
                             .text_color(colors::accent_blue())
                             .truncate()
-                            .child(raw_value),
+                            .child(display_value),
+                    )
+                })
+                .when_some(transport_action, |row, (label, tooltip, action)| {
+                    let svc = services.clone();
+                    row.child(
+                        Button::new(("http-packets", nid.index()))
+                            .xsmall()
+                            .compact()
+                            .outline()
+                            .label(label)
+                            .tooltip(tooltip)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                svc.dispatch(action.clone(), Some(window), cx);
+                            }),
                     )
                 })
                 .when_some(node.meaning.as_deref().map(str::to_owned), |el, meaning| {
@@ -1197,13 +1286,23 @@ fn render_syntax_row(
                 )
                 .child(
                     div()
-                        .w(px(50.))
+                        .flex_none()
+                        .min_w(offset_width)
+                        .whitespace_nowrap()
                         .font_family(mono_font.clone())
                         .text_right()
                         .text_color(colors::text_muted())
                         .child(span_offset_str),
                 )
-                .child(StatusBadge::new(bits_str).fixed_w(px(36.)))
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(bits_width)
+                        .whitespace_nowrap()
+                        .font_family(mono_font)
+                        .text_center()
+                        .child(StatusBadge::new(bits_str)),
+                )
                 .child(
                     div()
                         .id(("pin-node", nid.index()))
@@ -1307,6 +1406,21 @@ mod tests {
         assert_eq!(reveal.update(&tab, row, None), Some(offset));
         tab.refresh_inspect_view();
         tab.select_byte_offset(offset);
+        assert_eq!(reveal.update(&tab, row, None), Some(offset));
+
+        let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+        view.backing = ByteBacking::Http {
+            transport_id: analyzer_core::TransportId(1),
+            kind: analyzer_core::HttpPartKind::Body,
+            bytes: view.raw_bytes.clone(),
+        };
+        assert_eq!(reveal.update(&tab, row, None), Some(offset));
+        // Late packets in the same record leave the field and viewport alone.
+        let previous = tab.inspect_view.clone();
+        Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+        assert_eq!(reveal.update(&tab, row, None), None);
+        drop(previous);
+        tab.id = SessionId(2);
         assert_eq!(reveal.update(&tab, row, None), Some(offset));
     }
 }

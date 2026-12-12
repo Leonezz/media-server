@@ -1,8 +1,9 @@
 use std::{rc::Rc, sync::Arc};
 
-use analyzer_app::TimelineItemCategory;
-use analyzer_app::{AppCommand, TimelineCurveOverlay, TimelineDimension};
-use analyzer_core::FrameKind;
+use analyzer_app::{
+    AppCommand, TimelineCurveOverlay, TimelineDimension, TimelineItem, TimelineItemCategory,
+};
+use analyzer_core::{AnalysisSession, EntityAnchor, FrameId, FrameKind};
 use gpui::{
     AnyElement, App, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
     PathBuilder, RenderImage, ScrollDelta, StatefulInteractiveElement as _, Styled, Window,
@@ -40,6 +41,21 @@ struct DrawItem {
     accent: gpui::Hsla,
     curve_val: Option<f32>,
     thumbnail: Option<Arc<RenderImage>>,
+}
+
+fn in_marked_range(
+    session: &AnalysisSession,
+    item: &TimelineItem,
+    (start, end): (usize, usize),
+) -> bool {
+    let within = |id: FrameId| (start..=end).contains(&(id.0 as usize));
+    // A packet can carry several frames. A frame card still represents only itself.
+    match item.anchor {
+        EntityAnchor::Packet(id) => session
+            .packet(id)
+            .is_some_and(|packet| packet.all_frame_ids().any(within)),
+        _ => item.frame_id.is_some_and(within),
+    }
 }
 
 impl TimelineLanePresenter for UnifiedCanvasLane {
@@ -98,9 +114,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                         && tab.selection.selected_packet.is_none()
                         && item.frame_id.is_some()
                         && item.frame_id == tab.selection.selected_frame);
-                let in_mark = item.frame_id.is_some_and(|fid| {
-                    mark_range.is_some_and(|(s, e)| (fid.0 as usize) >= s && (fid.0 as usize) <= e)
-                });
+                let in_mark =
+                    mark_range.is_some_and(|range| in_marked_range(&tab.session, item, range));
 
                 let height_frac = if item.is_dtx {
                     0.12
@@ -550,7 +565,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                 bg_col,
                             ));
 
-                            // Export mark top accent & translucent wash
+                            // Keep the range above the card. Audio, config and warning
+                            // stripes all use the top of the card itself.
                             if d.in_mark {
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
@@ -561,10 +577,10 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                 ));
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
-                                        point(px(card_x), px(card_y)),
+                                        point(px(card_x), px(oy)),
                                         size(px(card_w), px(2.5)),
                                     ),
-                                    colors::accent_blue(),
+                                    colors::config_cyan(),
                                 ));
                             }
 
@@ -764,4 +780,25 @@ fn paint_rect_border(
         gpui::Bounds::new(point(px(x + w - bw), px(y)), size(px(bw), px(h))),
         color,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::{SessionId, SessionState};
+    use analyzer_core::demo;
+
+    #[test]
+    fn range_highlights_an_aggregate_packet_but_not_its_unmarked_frames() {
+        let mut session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let packet = session.frames[3].packet_ids[0].0 as usize;
+        session.packets[packet].extra_frame_ids.push(FrameId(4));
+        let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        let items = &tab.timeline_model;
+        let marked = |item| in_marked_range(&tab.session, item, (4, 4));
+        assert!(marked(&items.packet_items[packet]));
+        assert!(marked(&items.frame_items[4]));
+        assert!(!marked(&items.frame_items[3]));
+    }
 }
