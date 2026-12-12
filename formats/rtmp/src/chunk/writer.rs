@@ -125,9 +125,11 @@ impl Writer {
         };
 
         if bytes.len() > 0xFF_FFFF {
-            return Err(super::errors::ChunkMessageError::InvalidMessage(
-                "message exceeds 24-bit RTMP length".into(),
-            ));
+            return Err(wire_codec::WireCodecError::LengthOverflow {
+                value: bytes.len(),
+                max: 0xFF_FFFF,
+            }
+            .into());
         }
         value.header.message_length = bytes.len() as u32;
         let mut basic = value.header.basic_header.clone();

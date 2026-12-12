@@ -5,6 +5,27 @@ use crate::chunk::{errors::ChunkMessageError, reader::Reader};
 use crate::protocol_control::ProtocolControlMessage;
 
 #[test]
+fn rejected_length_leaves_the_wire_and_compression_state_unchanged() {
+    let mut writer = Writer::new();
+    writer.write_video(Bytes::from_static(b"first"), 0).unwrap();
+    let previous = writer.buffer().to_vec();
+    let written = writer.get_bytes_written();
+    assert!(matches!(
+        writer.write_video(Bytes::from(vec![0; 0x100_0000]), 99),
+        Err(ChunkMessageError::Wire(
+            wire_codec::WireCodecError::LengthOverflow {
+                value: 0x100_0000,
+                max: 0xFF_FFFF,
+            }
+        ))
+    ));
+    assert_eq!(writer.buffer(), previous);
+    assert_eq!(writer.get_bytes_written(), written);
+    writer.write_video(Bytes::from_static(b"again"), 0).unwrap();
+    assert_eq!(writer.buffer()[previous.len()] >> 6, 3);
+}
+
+#[test]
 fn writer_header_compression_and_non_monotonic_rollback_roundtrip() {
     let mut writer = Writer::new();
     let mut reader = Reader::new();

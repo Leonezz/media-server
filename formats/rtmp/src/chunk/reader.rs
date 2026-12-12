@@ -615,6 +615,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_transaction_disambiguates_error_with_and_without_capture() {
+        let mut writer = crate::chunk::writer::Writer::new();
+        writer.write_call_response(false, 7.0, None, None).unwrap();
+        let wire = writer.take_bytes();
+        let ordinary = Reader::new()
+            .read(&mut wire.clone(), false)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ordinary.chunk_message_body,
+            RtmpChunkMessageBody::RtmpUserMessage(body)
+                if matches!(*body, RtmpUserMessageBody::S2Command(RtmpS2CCommands::Call(_)))
+        ));
+        let pending = HashMap::from([(7, RtmpS2CCommandsType::CreateStream)]);
+        for capture in [false, true] {
+            let step = Reader::new()
+                .read_s2c_step(&mut wire.clone(), &pending, capture)
+                .unwrap()
+                .unwrap();
+            assert_eq!(step.raw_chunk.is_some(), capture);
+            let (message, raw) = step.completed.unwrap();
+            assert_eq!(raw.is_some(), capture);
+            let RtmpChunkMessageBody::RtmpUserMessage(body) = message.chunk_message_body else {
+                panic!("expected AMF command");
+            };
+            let RtmpUserMessageBody::S2Command(RtmpS2CCommands::CreateStream(reply)) = *body else {
+                panic!("expected createStream response");
+            };
+            assert!(!reply.success);
+            assert_eq!(reply.transaction_id, 7.0);
+            assert_eq!(reply.stream_id, 0.0);
+        }
+    }
+
+    #[test]
     fn partial_tcp_reads_and_type3_continuations_preserve_exact_timestamp() {
         let mut reader = Reader::new();
         reader.set_chunk_size(4096);
