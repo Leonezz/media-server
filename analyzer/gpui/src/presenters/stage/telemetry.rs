@@ -26,7 +26,7 @@ impl StagePresenter for TelemetryStagePresenter {
         ctx: &StageRenderContext<'_>,
         contributions: Vec<StageSlotContribution>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
         let StageDataKind::Telemetry {
             title,
@@ -104,7 +104,7 @@ impl StagePresenter for TelemetryStagePresenter {
                             })),
                     )
             }))
-            .children(sections.iter().map(render_summary_section));
+            .children(sections.iter().map(|sec| render_summary_section(sec, cx)));
 
         StageShell::new(body)
             .header_left(StatusBadge::new("TELEMETRY").accent())

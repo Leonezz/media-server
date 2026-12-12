@@ -1,16 +1,22 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use analyzer_app::{
     AppCommand, AppEffect, AppEvent, DecodeGen, DecodeSummary, FrontendCapabilities, ScrollRequest,
     SessionId, SessionState, TaskId, WorkspaceEngine,
 };
 use analyzer_core::{
-    AnalysisSession, InputFormat, export_doctor_json, export_doctor_markdown, export_sample_bytes,
+    AnalysisSession, FrameId, FrameKind, InputFormat, export_doctor_json, export_doctor_markdown,
+    export_sample_bytes,
 };
 use analyzer_decode::{ChannelView, DecodeState, HybridVideoDecoder, VideoDecoder};
 use analyzer_live::LiveCaptureHandle;
 use gpui::{Context, PathPromptOptions, RenderImage, Window};
-use image::{Frame as ImageFrame, RgbaImage};
+use image::{Frame as ImageFrame, RgbaImage, imageops::FilterType};
 use smallvec::SmallVec;
 
 /// GPUI runtime adapter owning [`WorkspaceEngine`] plus platform effect caches & workers.
@@ -19,6 +25,8 @@ pub struct EngineStore {
     decoders: HashMap<SessionId, HybridVideoDecoder>,
     decode_states: HashMap<SessionId, (DecodeGen, DecodeState)>,
     render_images: HashMap<SessionId, (DecodeGen, Arc<RenderImage>)>,
+    thumbnails: HashMap<(SessionId, FrameId), Arc<RenderImage>>,
+    thumbnails_requested: HashSet<SessionId>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
     live_poller_running: bool,
     pub last_scroll: Option<ScrollRequest>,
@@ -36,6 +44,8 @@ impl EngineStore {
             decoders: HashMap::new(),
             decode_states: HashMap::new(),
             render_images: HashMap::new(),
+            thumbnails: HashMap::new(),
+            thumbnails_requested: HashSet::new(),
             live_handles: HashMap::new(),
             live_poller_running: false,
             last_scroll: None,
@@ -63,6 +73,67 @@ impl EngineStore {
         self.render_images.get(&sid).map(|(_, img)| img.clone())
     }
 
+    #[inline]
+    pub fn thumbnail(&self, session_id: SessionId, frame_id: FrameId) -> Option<Arc<RenderImage>> {
+        self.thumbnails.get(&(session_id, frame_id)).cloned()
+    }
+
+    /// Spawn a background worker to decode & downscale up to 48 video thumbnails for the active
+    /// tab once, populating the timeline Filmstrip cache without stalling the UI thread.
+    pub fn ensure_thumbnails_for_active(&mut self, cx: &mut Context<Self>) {
+        let tab = self.engine.active_tab();
+        let sid = tab.id;
+        if tab.is_live || !self.thumbnails_requested.insert(sid) {
+            return;
+        }
+        let target_ids = select_thumbnail_frame_ids(&tab.session, 48);
+        if target_ids.is_empty() {
+            return;
+        }
+        let session = tab.session.clone();
+
+        cx.spawn(async move |this, cx| {
+            let decoded_thumbs = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dec = HybridVideoDecoder::new();
+                    let mut out = Vec::with_capacity(target_ids.len());
+                    for fid in target_ids {
+                        let state = dec.decode_frame(&session, fid);
+                        let frame_opt = match state {
+                            DecodeState::Ready(f) => Some(f),
+                            DecodeState::CorruptedBestEffort { frame, .. } => Some(frame),
+                            DecodeState::Undecodable { .. } => None,
+                        };
+                        if let Some(frame) = frame_opt
+                            && let Some((tw, th, bgra)) = downscale_frame_bgra(&frame, 96, 54)
+                        {
+                            out.push((fid, tw, th, bgra));
+                        }
+                    }
+                    out
+                })
+                .await;
+
+            let _ = this.update(cx, |store, cx| {
+                if store.engine.tab_by_id(sid).is_none() {
+                    return;
+                }
+                for (fid, tw, th, bgra) in decoded_thumbs {
+                    if let Some(rgba_img) = RgbaImage::from_raw(tw, th, bgra) {
+                        let img =
+                            Arc::new(RenderImage::new(SmallVec::from_buf([ImageFrame::new(
+                                rgba_img,
+                            )])));
+                        store.thumbnails.insert((sid, fid), img);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn active_live_status(&self) -> Option<analyzer_live::LiveStatus> {
         self.live_handles
             .get(&self.engine.active_tab().id)
@@ -76,6 +147,8 @@ impl EngineStore {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let should_ensure_thumbs = matches!(cmd, AppCommand::SwitchTab(_));
+        let closed_tabs = matches!(cmd, AppCommand::CloseTab(_));
         if matches!(cmd, AppCommand::ToggleLivePause)
             && let Some(handle) = self.live_handles.get(&self.engine.active_tab().id)
         {
@@ -84,6 +157,16 @@ impl EngineStore {
 
         let effects = self.engine.reduce(cmd);
         self.run_effects(effects, channel_view, window, cx);
+        if closed_tabs {
+            let active_ids: HashSet<SessionId> = self.engine.tabs.iter().map(|t| t.id).collect();
+            self.thumbnails
+                .retain(|(sid, _), _| active_ids.contains(sid));
+            self.thumbnails_requested
+                .retain(|sid| active_ids.contains(sid));
+        }
+        if should_ensure_thumbs {
+            self.ensure_thumbnails_for_active(cx);
+        }
         cx.notify();
     }
 
@@ -165,6 +248,7 @@ impl EngineStore {
                         errors,
                     });
                     self.run_effects(follow_up, channel_view, window.as_deref_mut(), cx);
+                    self.ensure_thumbnails_for_active(cx);
                 }
                 AppEffect::StartLiveCapture { task_id, url } => {
                     self.start_live_capture(task_id, &url, channel_view, cx);
@@ -175,6 +259,8 @@ impl EngineStore {
                     }
                     self.decoders.remove(&session_id);
                     self.decode_states.remove(&session_id);
+                    self.thumbnails.retain(|(sid, _), _| *sid != session_id);
+                    self.thumbnails_requested.remove(&session_id);
                     if let Some((_, img)) = self.render_images.remove(&session_id)
                         && let Some(w) = window.as_deref_mut()
                     {
@@ -483,4 +569,62 @@ fn build_render_image(state: &DecodeState, channel_view: ChannelView) -> Option<
     let rgba_img = RgbaImage::from_raw(decoded.width, decoded.height, bgra)?;
     let img_frame = ImageFrame::new(rgba_img);
     Some(Arc::new(RenderImage::new(SmallVec::from_buf([img_frame]))))
+}
+
+fn select_thumbnail_frame_ids(session: &AnalysisSession, max_count: usize) -> Vec<FrameId> {
+    let clean_video: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| {
+            matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta) && !f.is_corrupted
+        })
+        .collect();
+    if clean_video.len() <= max_count {
+        return clean_video.into_iter().map(|f| f.id).collect();
+    }
+
+    let mut chosen: HashSet<FrameId> = clean_video
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .take(max_count)
+        .map(|f| f.id)
+        .collect();
+
+    if chosen.len() < max_count {
+        let deltas: Vec<_> = clean_video
+            .iter()
+            .filter(|f| f.kind == FrameKind::VideoDelta)
+            .collect();
+        let remaining = max_count - chosen.len();
+        let step = (deltas.len() as f32 / remaining.max(1) as f32).max(1.0);
+        let mut cursor = 0.0f32;
+        while chosen.len() < max_count && (cursor as usize) < deltas.len() {
+            chosen.insert(deltas[cursor as usize].id);
+            cursor += step;
+        }
+    }
+
+    let mut ordered: Vec<FrameId> = chosen.into_iter().collect();
+    ordered.sort_by_key(|id| id.0);
+    ordered
+}
+
+fn downscale_frame_bgra(
+    decoded: &analyzer_decode::DecodedVideoFrame,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if decoded.width == 0 || decoded.height == 0 {
+        return None;
+    }
+    let bgra = decoded.to_bgra(ChannelView::Rgb);
+    let src = RgbaImage::from_raw(decoded.width, decoded.height, bgra)?;
+    let scale = (max_w as f32 / decoded.width as f32)
+        .min(max_h as f32 / decoded.height as f32)
+        .min(1.0);
+    let tw = ((decoded.width as f32 * scale).round() as u32).max(1);
+    let th = ((decoded.height as f32 * scale).round() as u32).max(1);
+    // `imageops::resize` interpolates the 4 byte lanes independently, preserving BGRA channel order.
+    let resized = image::imageops::resize(&src, tw, th, FilterType::Triangle);
+    Some((tw, th, resized.into_raw()))
 }

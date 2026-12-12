@@ -52,22 +52,44 @@ impl ViewportStore {
         self.set_zoom(self.canvas_zoom * factor);
     }
 
-    pub fn adjust_timeline_zoom(&mut self, factor: f32) {
-        let old_zoom = self.timeline_zoom;
-        let new_zoom = (old_zoom * factor).clamp(1.0, 32.0);
-        self.timeline_zoom = new_zoom;
-        if new_zoom <= 1.001 {
-            self.timeline_zoom = 1.0;
-            self.timeline_pan = 0.0;
-        }
-    }
-
     pub fn pan_timeline(&mut self, delta_fraction: f32) {
         if self.timeline_zoom <= 1.001 {
             self.timeline_pan = 0.0;
             return;
         }
         self.timeline_pan = (self.timeline_pan + delta_fraction).clamp(0.0, 1.0);
+    }
+
+    /// Zoom the timeline around a window horizontal coordinate (`window_x`), keeping the
+    /// underlying timeline point beneath the pointer anchored in place.
+    pub fn zoom_timeline_at(&mut self, factor: f32, window_x: Pixels) {
+        let bounds = self.timeline_bounds.get();
+        let ox: f32 = bounds.origin.x.into();
+        let vw: f32 = bounds.size.width.into();
+        let anchor_v = if vw > 1.0 {
+            ((f32::from(window_x) - ox) / vw).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+
+        let old_z = self.timeline_zoom.max(1.0);
+        let old_view_start = self.timeline_pan.clamp(0.0, 1.0) * (1.0 - 1.0 / old_z);
+        let u_anchor = old_view_start + anchor_v / old_z;
+
+        let new_z = (old_z * factor).clamp(1.0, 32.0);
+        if new_z <= 1.001 {
+            self.timeline_zoom = 1.0;
+            self.timeline_pan = 0.0;
+            return;
+        }
+        let max_start = 1.0 - 1.0 / new_z;
+        let new_view_start = (u_anchor - anchor_v / new_z).clamp(0.0, max_start);
+        self.timeline_zoom = new_z;
+        self.timeline_pan = if max_start > 1e-6 {
+            (new_view_start / max_start).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     pub fn reset_timeline_view(&mut self) {
@@ -334,7 +356,7 @@ mod tests {
             Some(3)
         );
         // Zoom 2x & pan 1.0 shifts viewport to second half [200..400px -> 0..400px] -> hits #2/#3
-        vp.adjust_timeline_zoom(2.0);
+        vp.zoom_timeline_at(2.0, px(20.0));
         vp.pan_timeline(1.0);
         assert_eq!(
             vp.hit_test_timeline_items(
@@ -344,6 +366,27 @@ mod tests {
                 point(px(370.0), px(30.0))
             ),
             Some(3)
+        );
+    }
+
+    #[test]
+    fn viewport_cursor_anchored_timeline_zoom_preserves_anchor() {
+        let mut vp = ViewportStore::default();
+        vp.timeline_bounds.set(Bounds {
+            origin: point(px(100.0), px(0.0)),
+            size: size(px(400.0), px(80.0)),
+        });
+
+        // Anchor at 75% across the timeline (window x = 100 + 300 = 400).
+        let anchor_x = px(400.0);
+        vp.zoom_timeline_at(2.0, anchor_x);
+        assert!((vp.timeline_zoom - 2.0).abs() < 1e-5);
+
+        let view_start = vp.timeline_pan * (1.0 - 1.0 / vp.timeline_zoom);
+        let u_at_anchor = view_start + 0.75 / vp.timeline_zoom;
+        assert!(
+            (u_at_anchor - 0.75).abs() < 1e-5,
+            "anchored timeline coordinate u={u_at_anchor} should remain 0.75"
         );
     }
 }

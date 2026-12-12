@@ -102,6 +102,7 @@ impl Render for TimelinePanel {
             let reg = cx.global::<PresenterRegistry>();
             let ctx = TimelineLaneContext {
                 services: &self.services,
+                engine_store: store,
                 tab,
                 viewport: vp,
                 style: &reg.style,
@@ -147,7 +148,7 @@ impl Render for TimelinePanel {
 
         div()
             .w_full()
-            .h(px(116.))
+            .h(px(138.))
             .bg(colors::bg_panel())
             .border_b_1()
             .border_color(colors::border())

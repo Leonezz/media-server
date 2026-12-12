@@ -8,12 +8,13 @@ use gpui::{AnyElement, Window};
 use crate::{
     presenters::style::VisualStyleResolver,
     slots::LaneHeightSpec,
-    stores::{AppServices, ViewportStore},
+    stores::{AppServices, EngineStore, ViewportStore},
 };
 
 /// Shared read-only context supplied to every registered Zone 1 [`TimelineLanePresenter`].
 pub struct TimelineLaneContext<'a> {
     pub services: &'a AppServices,
+    pub engine_store: &'a EngineStore,
     pub tab: &'a SessionState,
     pub viewport: &'a ViewportStore,
     pub style: &'a VisualStyleResolver,

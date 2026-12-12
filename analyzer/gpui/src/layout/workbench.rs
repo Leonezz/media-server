@@ -50,6 +50,7 @@ impl AnalyzerWorkbench {
         let viewport = cx.new(|_| ViewportStore::default());
         let initial_channel = viewport.read(cx).channel_view;
         let engine = cx.new(|_| EngineStore::new(initial_sessions, initial_channel));
+        engine.update(cx, |store, cx| store.ensure_thumbnails_for_active(cx));
         let services = AppServices { engine, viewport };
 
         let top_bar = cx.new(|cx| TopBar::new(services.clone(), cx));

@@ -3,12 +3,13 @@ use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder,
 };
+use gpui_kit::component::theme::ActiveTheme as _;
 
 use crate::{
     components::StatusBadge,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
-        stage::render_summary_section,
+        stage::{render_entity_diagnostics, render_summary_section, render_syntax_highlights},
     },
     slots::{StageShell, StageSlotContribution},
     theme::colors,
@@ -26,7 +27,7 @@ impl StagePresenter for SignalingStagePresenter {
         ctx: &StageRenderContext<'_>,
         contributions: Vec<StageSlotContribution>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
         let StageDataKind::Signaling {
             direction,
@@ -39,16 +40,24 @@ impl StagePresenter for SignalingStagePresenter {
             return div().into_any_element();
         };
 
-        let body = div()
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let mut body = div()
             .id("sig-stage-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_4()
+            .p_3()
             .flex()
             .flex_col()
-            .gap_3()
-            .children(sections.iter().map(render_summary_section))
+            .gap_3();
+
+        if let Some(diag) = render_entity_diagnostics(ctx.services, cx) {
+            body = body.child(diag);
+        }
+
+        body = body
+            .children(sections.iter().map(|sec| render_summary_section(sec, cx)))
             .when_some(raw_preview.clone(), |el, raw| {
                 el.child(
                     div()
@@ -69,12 +78,17 @@ impl StagePresenter for SignalingStagePresenter {
                         )
                         .child(
                             div()
+                                .font_family(mono_font)
                                 .text_xs()
                                 .text_color(colors::text_primary())
                                 .child(raw),
                         ),
                 )
             });
+
+        if let Some(highlights) = render_syntax_highlights(ctx.services, cx) {
+            body = body.child(highlights);
+        }
 
         StageShell::new(body)
             .header_left(StatusBadge::new(direction.badge()).accent())

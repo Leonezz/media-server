@@ -3,7 +3,7 @@ use analyzer_core::{EntityAnchor, StageDataKind, VideoMetaSummary};
 use analyzer_decode::{ChannelView, DecodeState};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    ScrollDelta, Styled, StyledImage, Window, assets::IconName, canvas, div, img,
+    PinchEvent, ScrollDelta, Styled, StyledImage, Window, assets::IconName, canvas, div, img,
     prelude::FluentBuilder, px, rgb,
 };
 use gpui_kit::component::{
@@ -15,7 +15,10 @@ use gpui_kit::component::{
 use crate::{
     actions::{ResetZoom, ToggleHistogram, ZoomIn, ZoomOut},
     components::StatusBadge,
-    presenters::registry::{StagePresenter, StageRenderContext},
+    presenters::{
+        registry::{StagePresenter, StageRenderContext},
+        stage::render_entity_diagnostics,
+    },
     slots::{StageShell, StageSlotContribution},
     stores::AppServices,
     theme::colors,
@@ -88,7 +91,7 @@ fn render_video_stage(
     meta: &VideoMetaSummary,
     contributions: Vec<StageSlotContribution>,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
     let vp = services.viewport.read(cx);
     let active_channel = vp.channel_view;
     let show_hist = vp.show_histogram;
@@ -112,7 +115,27 @@ fn render_video_stage(
     let vp_hist = services.viewport.clone();
     let vp_reset = services.viewport.clone();
 
-    let body = div()
+    let StageDataKind::Video { frame_id, .. } = services.engine.read(cx).active_tab().stage_data
+    else {
+        return div().into_any_element();
+    };
+    let (track_id, nalu_chips) = {
+        let store = services.engine.read(cx);
+        let tab = store.active_tab();
+        let track_id = tab.session.frame(frame_id).map(|f| f.track_id);
+        let chips: Vec<_> = tab
+            .session
+            .sub_units_of(frame_id)
+            .into_iter()
+            .take(6)
+            .map(|su| (su.id, su.label.clone(), su.byte_range.len()))
+            .collect();
+        (track_id, chips)
+    };
+    let diag_card = render_entity_diagnostics(services, cx);
+    let has_nalu_strip = !nalu_chips.is_empty() || track_id.is_some();
+
+    let mut body = div()
         .flex_1()
         .min_h_0()
         .w_full()
@@ -121,8 +144,61 @@ fn render_video_stage(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
-        .child(render_viewport_content(services, cx));
+        .gap_2();
+
+    if has_nalu_strip {
+        let svc_cfg = services.clone();
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_1()
+                .child(
+                    div().flex().items_center().flex_wrap().gap_1().children(
+                        nalu_chips
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (su_id, lbl, len))| {
+                                let svc_su = services.clone();
+                                Button::new(("vid-nalu-chip", i))
+                                    .label(format!("{lbl} ({len}B)"))
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(move |_ev, window, cx| {
+                                        svc_su.dispatch(
+                                            AppCommand::SelectAnchor(EntityAnchor::SubUnit(su_id)),
+                                            Some(window),
+                                            cx,
+                                        );
+                                    })
+                            }),
+                    ),
+                )
+                .when_some(track_id, |el, tid| {
+                    el.child(
+                        Button::new("vid-track-cfg")
+                            .icon(IconName::FileCode)
+                            .label("Track Config")
+                            .xsmall()
+                            .ghost()
+                            .on_click(move |_ev, window, cx| {
+                                svc_cfg.dispatch(
+                                    AppCommand::SelectAnchor(EntityAnchor::TrackConfig(tid)),
+                                    Some(window),
+                                    cx,
+                                );
+                            }),
+                    )
+                }),
+        );
+    }
+    if let Some(diag) = diag_card {
+        body = body.child(diag);
+    }
+    let body = body.child(render_viewport_content(services, cx));
 
     StageShell::new(body)
         .header_left(
@@ -217,6 +293,7 @@ fn render_video_stage(
         )
         .footer(render_probe_and_histogram(services, cx))
         .with_contributions(contributions)
+        .into_any_element()
 }
 
 fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
@@ -310,6 +387,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let svc_move = services.clone();
     let svc_click = services.clone();
     let vp_scroll = services.viewport.clone();
+    let vp_pinch = services.viewport.clone();
 
     div()
         .id("video-viewport")
@@ -326,6 +404,13 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
         .justify_center()
         .overflow_hidden()
         .cursor_crosshair()
+        .on_pinch(move |ev: &PinchEvent, _w, cx| {
+            let factor = (ev.delta * 1.4).exp().clamp(0.5, 2.0);
+            vp_pinch.update(cx, |state, cx| {
+                state.adjust_zoom(factor);
+                cx.notify();
+            });
+        })
         .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _w, cx| {
             let Some(dims) = svc_move.engine.read(cx).active_tab().decoded_dimensions() else {
                 return;
