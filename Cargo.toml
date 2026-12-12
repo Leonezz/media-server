@@ -137,6 +137,8 @@ memmap2 = "0.9"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
+h264r-common = "0.1.0"
+h264r-decoder = "0.1.0"
 rusty_h265 = "1.0.0"
 symphonia-core = "0.6.1"
 symphonia-codec-aac = "0.6.1"

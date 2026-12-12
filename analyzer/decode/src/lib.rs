@@ -1,4 +1,5 @@
 mod aac;
+mod blocks;
 mod context;
 pub mod demo;
 #[cfg(test)]
@@ -13,6 +14,7 @@ pub mod traits;
 mod video;
 
 pub use aac::AacDecoder;
+pub use blocks::{BlockDetails, VideoBlock, VideoBlockMap};
 pub use codec_hevc::reconstruct::{BlockRect, HevcBlock, HevcBlockMap, MotionVector, Prediction};
 pub use context::{AudioContext, AudioSpan, analyze_audio_context};
 pub use demo::build_decodable_demo_flv_bytes;
@@ -224,6 +226,9 @@ mod tests {
                 panic!("expected picture for keyframe {}", key.id.0);
             };
             assert_eq!((frame.width, frame.height), dimensions);
+            let map = frame.blocks.expect("macroblocks for current SPS");
+            assert!(map.at(dimensions.0 - 1, dimensions.1 - 1).is_some());
+            assert!(map.at(dimensions.0, 0).is_none());
         }
     }
 
@@ -299,6 +304,14 @@ mod tests {
             panic!("expected Ready decode for GOP 2 recovery IDR");
         };
         assert!(f_rec.label.contains("OpenH264"));
+        for frame in [&f0, &fp, &f_rec] {
+            assert!(
+                matches!(frame.blocks.as_deref(), Some(VideoBlockMap::Avc(_))),
+                "{:?}",
+                frame.block_error
+            );
+        }
+        assert!(f_prop.blocks.is_none());
     }
 
     #[test]

@@ -26,7 +26,8 @@ use crate::{
     slice::DecoderParameterSets,
 };
 
-pub use blocks::{BlockRect, HevcBlock, HevcBlockMap, MotionVector, Prediction};
+pub use blocks::{HevcBlock, HevcBlockMap};
+pub use codec_h26x::block::{BlockRect, MotionVector, Prediction};
 
 /// Unframed VCL NAL and the active L0/L1 picture IDs from the same segment.
 pub struct CodedSegment {

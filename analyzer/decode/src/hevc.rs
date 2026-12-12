@@ -119,7 +119,11 @@ impl HevcDecoder {
                     width: preview.width,
                     height: preview.height,
                     source_bit_depth: preview.bit_depth,
-                    hevc_blocks: preview.blocks.map(Into::into),
+                    blocks: preview
+                        .blocks
+                        .map(crate::VideoBlockMap::Hevc)
+                        .map(Into::into),
+                    block_error: None,
                     y_plane,
                     u_plane,
                     v_plane,

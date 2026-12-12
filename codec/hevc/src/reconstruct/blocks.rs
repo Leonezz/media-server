@@ -1,39 +1,20 @@
 //! Retain only the selected picture's block metadata. No reconstructed planes,
 //! reference picture handles or decoder scratch buffers escape into this map.
 
+use codec_h26x::block::{BlockRect, MotionVector, Prediction};
 use rusty_h265::{
     decoder::{CurrentPicture, RefLists},
-    pic::{Motion, PRED_INTER, PRED_INTRA, PRED_SKIP},
+    intra::MODE_DC,
+    pic::{Cell as DecodedCell, Motion, PRED_INTER, PRED_INTRA, PRED_SKIP},
+    ps::Sps,
 };
-
-/// Half-open rectangle in visible luma samples, clipped to the conformance window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockRect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Prediction {
-    Intra,
-    Inter,
-    Skip,
-}
-
-/// Final predicted displacement in quarter-luma samples and its active list index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MotionVector {
-    pub dx: i16,
-    pub dy: i16,
-    pub ref_idx: u8,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HevcBlock {
     pub ctu: BlockRect,
     pub cu: BlockRect,
+    /// Visible part of the decoder's 4×4 luma sample grid, independent of PU and TU sizes.
+    pub cell: BlockRect,
     /// Nominal sizes before clipping, in luma samples.
     pub ctu_size: u32,
     pub cu_size: u32,
@@ -45,6 +26,12 @@ pub struct HevcBlock {
     pub qp_y: i8,
     pub slice_qp_y: i8,
     pub mode: Prediction,
+    /// Derived luma prediction mode (0 planar, 1 DC, 2..=34 angular).
+    /// Unavailable for inter prediction and cells indistinguishable from PCM.
+    pub intra_mode: Option<u8>,
+    /// Whether the containing luma transform block carries coded coefficients.
+    /// False for skip, unknown for possible PCM. Does not describe chroma.
+    pub luma_cbf: Option<bool>,
     /// L0 and L1 use at the queried position. Motion can vary within one CU.
     pub motion: [Option<MotionVector>; 2],
 }
@@ -56,6 +43,41 @@ struct Ctu {
     slice_qp_y: i8,
 }
 
+// The mode (0..=34) and coded-block flag fit in the padding of a Cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Luma(u8);
+
+impl Luma {
+    const CODED: u8 = 1 << 7;
+    const POSSIBLE_PCM: Self = Self(u8::MAX);
+
+    fn from_cell(cell: &DecodedCell, sps: &Sps) -> Self {
+        // PCM samples bypass the transform tree. The decoder leaves them
+        // marked as intra with its default DC mode and no coefficients.
+        // Filter bypass alone is also possible in a transquant-bypass CU.
+        if sps.pcm_enabled
+            && cell.pred_mode == PRED_INTRA
+            && cell.intra_mode == MODE_DC
+            && cell.nz == 0
+            && (!sps.pcm_loop_filter_disabled || cell.filter_bypass != 0)
+            && (sps.log2_min_pcm_cb_size..=sps.log2_max_pcm_cb_size)
+                .contains(&(sps.log2_ctb_size - cell.ct_depth))
+        {
+            return Self::POSSIBLE_PCM;
+        }
+        Self(cell.intra_mode | if cell.nz != 0 { Self::CODED } else { 0 })
+    }
+
+    fn intra_mode(self, prediction: Prediction) -> Option<u8> {
+        (prediction == Prediction::Intra && self != Self::POSSIBLE_PCM)
+            .then_some(self.0 & !Self::CODED)
+    }
+
+    fn cbf(self) -> Option<bool> {
+        (self != Self::POSSIBLE_PCM).then_some(self.0 & Self::CODED != 0)
+    }
+}
+
 // One record per 4×4 luma area. Preserve the decoder's full motion resolution
 // even for partitions narrower than the coding unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +85,7 @@ struct Cell {
     cu_size: u8,
     qp_y: i8,
     mode: Prediction,
+    luma: Luma,
     // The decoder uses -1 for an unused list. Keep this compact form until
     // the query so a pair of Option discriminants isn't stored for every cell.
     ref_idx: [i8; 2],
@@ -127,6 +150,7 @@ impl HevcBlockMap {
                 cu_size: (cur.sps.ctb_size >> cell.ct_depth) as u8,
                 qp_y: cell.qp_y,
                 mode,
+                luma: Luma::from_cell(cell, &cur.sps),
                 ref_idx,
                 mv: motion.mv,
             });
@@ -181,6 +205,7 @@ impl HevcBlockMap {
         Some(HevcBlock {
             ctu: visible(self.ctu_size),
             cu: visible(cu_size),
+            cell: visible(4),
             ctu_size: self.ctu_size,
             cu_size,
             ctu_address: address,
@@ -189,6 +214,8 @@ impl HevcBlockMap {
             qp_y: cell.qp_y,
             slice_qp_y: ctu.slice_qp_y,
             mode: cell.mode,
+            intra_mode: cell.luma.intra_mode(cell.mode),
+            luma_cbf: cell.luma.cbf(),
             motion: std::array::from_fn(|i| {
                 let ref_idx = u8::try_from(cell.ref_idx[i]).ok()?;
                 let [dx, dy] = cell.mv[i];
@@ -227,11 +254,13 @@ mod tests {
         let intra = Cell {
             cu_size: 8,
             mode: Prediction::Intra,
+            luma: Luma(MODE_DC),
             qp_y: -3,
             ref_idx: [-1; 2],
             mv: [[0; 2]; 2],
         };
         let mut cells = vec![intra; 16 * 8];
+        cells[1].luma = Luma(26 | Luma::CODED);
         let mv = MotionVector {
             dx: -7,
             dy: 3,
@@ -271,6 +300,15 @@ mod tests {
         };
         let top = map.at(0, 0).unwrap();
         assert_eq!((top.cu.width, top.cu.height), (6, 6));
+        assert_eq!((top.cell.width, top.cell.height), (2, 2));
+        assert_eq!((top.intra_mode, top.luma_cbf), (Some(1), Some(false)));
+        let adjacent = map.at(2, 1).unwrap();
+        assert_eq!(adjacent.cu, top.cu);
+        assert_eq!((adjacent.cell.x, adjacent.cell.width), (2, 4));
+        assert_eq!(
+            (adjacent.intra_mode, adjacent.luma_cbf),
+            (Some(26), Some(true))
+        );
         assert_eq!((top.qp_y, top.slice_qp_y), (-3, 5));
         assert_eq!(map.at(29, 0).unwrap().ctu_address, 0);
         let next = map.at(30, 0).unwrap();
@@ -292,8 +330,41 @@ mod tests {
         assert_eq!(map.at(34, 0).unwrap().motion, [None, Some(mv)]);
         let last = map.at(59, 27).unwrap();
         assert_eq!((last.cu.width, last.cu.height), (6, 6));
+        assert_eq!((last.cell.width, last.cell.height), (2, 2));
         assert!(map.at(60, 0).is_none());
         assert!(map.at(0, 28).is_none());
+    }
+
+    #[test]
+    fn possible_pcm_does_not_claim_a_dc_prediction_or_coded_block_flag() {
+        let mut sps = Sps {
+            log2_ctb_size: 5,
+            pcm_enabled: true,
+            log2_min_pcm_cb_size: 4,
+            log2_max_pcm_cb_size: 5,
+            ..Default::default()
+        };
+        let mut cell = DecodedCell {
+            pred_mode: PRED_INTRA,
+            intra_mode: MODE_DC,
+            ..Default::default()
+        };
+        let luma = Luma::from_cell(&cell, &sps);
+        assert_eq!(luma.intra_mode(Prediction::Intra), None);
+        assert_eq!(luma.cbf(), None);
+
+        // A DC block with coefficients cannot be PCM.
+        cell.nz = 1;
+        let luma = Luma::from_cell(&cell, &sps);
+        assert_eq!(luma.intra_mode(Prediction::Intra), Some(MODE_DC));
+        assert_eq!(luma.cbf(), Some(true));
+        cell.nz = 0;
+        sps.pcm_loop_filter_disabled = true;
+        assert_eq!(Luma::from_cell(&cell, &sps).cbf(), Some(false));
+        cell.filter_bypass = 1;
+        assert_eq!(Luma::from_cell(&cell, &sps).cbf(), None);
+        cell.ct_depth = 2;
+        assert_eq!(Luma::from_cell(&cell, &sps).cbf(), Some(false));
     }
 
     #[test]

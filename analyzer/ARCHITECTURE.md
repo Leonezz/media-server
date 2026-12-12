@@ -42,7 +42,7 @@ flowchart TD
     tab --> view["Timeline, list, stage and inspector"]
     tab -->|DecodeFrame| job["DecodeQueue + video decoder"]
     job -->|DecodeSummary| tab
-    job -->|Pixels| cache["GPUI display cache"]
+    job -->|Pixels and optional block map| cache["GPUI display cache"]
     cache --> view
 ```
 
@@ -119,7 +119,15 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    [OpenH264](decode/src/openh264_backend.rs) and HEVC to
    the [HEVC replay adapter](decode/src/hevc.rs). Both return `Ready`,
    `CorruptedBestEffort` or `Undecodable`.
-4. For HEVC, the [picture tracker](../codec/hevc/src/picture.rs) determines
+4. For H.264, OpenH264 owns the preview. The [AVC picture tracker](../codec/h264/src/picture.rs)
+   supplies the POC before and after reference marking and the active reference slots.
+   The [session index](core/src/index/references.rs) resolves SPS and PPS at the first
+   slice. The optional [codec-h264 reconstruction module](../codec/h264/src/reconstruct.rs)
+   runs `h264r-decoder` alongside OpenH264 on the same source, track, revision and GOP.
+   It skips thumbnails and non-reference pictures passed during a seek. A replayed
+   reference must cover every macroblock and match all three visible preview planes
+   before entering the reference buffer. The same checks apply to the selected picture.
+5. For HEVC, the [picture tracker](../codec/hevc/src/picture.rs) determines
    the replay start, reference picture set and per-segment L0/L1 lists. The
    [session index](core/src/index/references.rs) resolves the active parameter
    sets at the first slice. The adapter passes VCL bytes and opaque picture IDs
@@ -131,20 +139,37 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    including motion samples at 16×16 origins for temporal prediction.
    The preview uses cropped 8-bit 4:2:0 planes. For 10- and 12-bit inputs it
    keeps the most significant eight bits and labels the conversion.
-5. The adapter checks the tab, target frame, generation and channel before installing
+6. The adapter checks the tab, target frame, generation and channel before installing
    a picture. Reusing decoded planes requires the same source and either the
    same revision or a verified append. The adapter keeps
    the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
    request. A slow decode cannot replace a newer selection.
-6. For the selected HEVC picture, the same decode produces a
-   [block map](../codec/hevc/src/reconstruct/blocks.rs) in cropped luma coordinates.
-   Replay intermediates and thumbnails skip this allocation. The [canvas
-   overlay](gpui/src/presenters/stage/video/blocks.rs) draws CTU and CU boundaries
-   or luma QP separately from the image, leaving pixel probes and histograms
-   unchanged. The reference graph shows candidate lists. Locking a pixel resolves
-   its 4×4 motion samples through that segment’s active list indices to the
-   actual reference frames. The slice link opens the original syntax and bytes.
-   Individual motion samples have no independent byte range in the CABAC stream.
+7. The selected picture can carry a [block map](decode/src/blocks.rs). Its backing
+   storage belongs to the codec. Replay intermediates and thumbnails skip map allocation.
+   The adapter projects a single block at a time using [shared coordinates and motion
+   vectors](../codec/h26x/src/block.rs) in the cropped preview.
+
+### Inspecting a coding block
+
+The [canvas overlay](gpui/src/presenters/stage/video/blocks.rs) draws boundaries and
+luma QP separately from the image. Pixel probes and histograms always sample the
+preview. The reference graph shows candidate lists. Locking a pixel resolves the
+motion vectors at its 4×4 location through the slice’s active list slots to actual
+frame IDs. The slice link opens the original syntax and bytes. The decoder does
+not assign individual byte ranges to derived motion vectors.
+
+- **AVC** stores QP and prediction per 16×16 macroblock, with motion per 4×4
+  location. CABAC can also report the coded block pattern and luma transform size.
+  Inspection covers single-slice progressive 8-bit 4:2:0 pictures, including CABAC
+  I/P/B and CAVLC I/P. Unsupported inputs include sub-partitioned CABAC B blocks
+  and CAVLC P slices with 8×8 transforms enabled. A missing reference, unsupported
+  syntax or pixel mismatch leaves the OpenH264 preview available with a reason
+  in the toolbar. A failed reference disables the map for the rest of that replay.
+- **HEVC** retains [CTU and CU geometry](../codec/hevc/src/reconstruct/blocks.rs)
+  from the same decoder that produces the preview. The dashed 4×4 cell marks
+  where the probe samples the intra prediction mode and whether the containing
+  luma transform block has coded coefficients. PU and TU boundaries cannot be
+  recovered from this grid. Ambiguous PCM samples omit those two fields.
 
 File opens, capture starts and exports use a workspace `TaskId` to match completions.
 For an export, the adapter pins the snapshot before opening the save dialog, so switching

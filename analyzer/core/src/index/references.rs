@@ -27,6 +27,8 @@ pub struct PictureReferences {
 pub enum PictureDetails {
     Avc {
         frame_num: u16,
+        /// Current picture's POC before MMCO 5 resets the stored POC to zero.
+        prediction_poc: i64,
     },
     Hevc {
         pps_id: u8,
@@ -72,7 +74,7 @@ impl fmt::Display for PictureReferences {
         };
         write!(f, "POC {} · ", self.poc)?;
         match &self.details {
-            PictureDetails::Avc { frame_num } => write!(f, "frame_num {frame_num} · {status}"),
+            PictureDetails::Avc { frame_num, .. } => write!(f, "frame_num {frame_num} · {status}"),
             PictureDetails::Hevc {
                 temporal_id,
                 skipped_rasl,
@@ -321,6 +323,7 @@ impl Tracker {
                     poc: picture.poc,
                     details: PictureDetails::Avc {
                         frame_num: picture.frame_num,
+                        prediction_poc: picture.prediction_poc,
                     },
                     is_reference: picture.is_reference,
                     slices,
@@ -387,6 +390,20 @@ impl AnalysisSession {
     /// None for non-pictures or if the current prediction chain is unavailable.
     pub fn picture_references(&self, id: FrameId) -> Option<&PictureReferences> {
         self.index.references.picture(id)
+    }
+
+    /// Use the parameter snapshot visible at the first coded slice, including
+    /// any SPS/PPS preceding it inside the same access unit.
+    pub fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::ParameterSets> {
+        let picture = self.picture_references(id)?;
+        let PictureDetails::Avc { .. } = picture.details else {
+            return None;
+        };
+        let first = self.sub_unit(picture.slices.first()?.sub_unit_id)?;
+        Some(
+            self.video_parameters(Some(id), first.byte_range.start)
+                .avc(),
+        )
     }
 
     /// Resolve the active PPS and its dependencies at the first slice. A
@@ -503,6 +520,25 @@ mod tests {
         assert_eq!(session.picture_references(FrameId(3)).unwrap().poc, 6);
         assert!(session.picture_references(FrameId(0)).is_none());
         assert!(session.reference_error(FrameId(0)).is_none());
+    }
+
+    #[test]
+    fn avc_mmco_five_preserves_the_prediction_poc_before_marking() {
+        // The P header above with adaptive_ref_pic_marking_mode_flag = 1
+        // and memory_management_control_operation = 5, 0.
+        let reset = &[0x41, 0x9a, 0x26, 0xd3, 0x61, 0x2f, 0xff];
+        let bytes = source(&[SPS, PPS, IDR, reset]);
+        let session = AnalysisSession::from_source(bytes, InputFormat::AnnexBH264).unwrap();
+        let picture = session.picture_references(FrameId(3)).unwrap();
+        assert_eq!(picture.poc, 0);
+        assert_eq!(
+            picture.details,
+            PictureDetails::Avc {
+                frame_num: 1,
+                prediction_poc: 6,
+            }
+        );
+        assert_eq!(picture.slices[0].lists[0], [Some(FrameId(2))]);
     }
 
     #[test]

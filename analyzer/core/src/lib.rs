@@ -562,7 +562,13 @@ mod tests {
         for i in [2, 4, 6] {
             let picture = session.picture_references(FrameId(i)).unwrap();
             assert!(picture.is_reference);
-            assert_eq!(picture.details, PictureDetails::Avc { frame_num: 0 });
+            assert_eq!(
+                picture.details,
+                PictureDetails::Avc {
+                    frame_num: 0,
+                    prediction_poc: 0,
+                }
+            );
             assert_eq!(picture.poc, 0);
         }
         let stack = session.resolve_lineage(EntityAnchor::Transport(TransportId(0)));

@@ -507,7 +507,10 @@ mod tests {
             .unwrap();
         let picture = PictureReferences {
             poc: 4,
-            details: PictureDetails::Avc { frame_num: 2 },
+            details: PictureDetails::Avc {
+                frame_num: 2,
+                prediction_poc: 4,
+            },
             is_reference: true,
             slices: [0, 1]
                 .map(|id| SliceReferences {

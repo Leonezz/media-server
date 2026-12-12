@@ -1,7 +1,8 @@
 use analyzer_core::{
-    AnalysisSession, ByteBacking, FrameId, FrameKind, InputFormat, SourceId, SubUnitKind, TrackId,
-    ingest::pcap::h264_units,
+    AnalysisSession, ByteBacking, FrameId, FrameKind, InputFormat, PictureDetails, SourceId,
+    SubUnitKind, TrackId, ingest::pcap::h264_units,
 };
+use codec_h264::reconstruct::{AccessUnit, AvcBlockMap, Preview, Reconstructor};
 use openh264::{decoder::Decoder, formats::YUVSource};
 
 use crate::frame::DecodedVideoFrame;
@@ -15,6 +16,9 @@ pub use crate::video::HybridVideoDecoder;
 pub(crate) struct OpenH264Decoder {
     decoder: Option<Decoder>,
     cursor: Option<DecodeCursor>,
+    // Advance macroblock inspection on the exact same cursor as OpenH264.
+    // A reference failure disables the overlay for this replay only.
+    inspection: Option<Result<Reconstructor, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +35,7 @@ impl OpenH264Decoder {
         &mut self,
         session: &AnalysisSession,
         target_frame_id: FrameId,
+        inspect_blocks: bool,
         mut cancelled: impl FnMut() -> bool,
     ) -> Option<DecodedVideoFrame> {
         let target_frame = session.frame(target_frame_id)?;
@@ -43,6 +48,7 @@ impl OpenH264Decoder {
         let incremental_start = match self.cursor.take() {
             Some(c)
                 if self.decoder.is_some()
+                    && self.inspection.is_some() == inspect_blocks
                     && c.source_id == session.source_id
                     && (c.revision == session.revision
                         || session.append_base_revision() == Some(c.revision))
@@ -67,6 +73,7 @@ impl OpenH264Decoder {
                     dec.flush_remaining().ok()?;
                 }
                 self.decoder = Some(dec);
+                self.inspection = inspect_blocks.then(|| Ok(Reconstructor::default()));
                 key_idx
             }
         };
@@ -91,17 +98,46 @@ impl OpenH264Decoder {
             // OpenH264 may reorder pictures. Drain the output queue *between*
             // access units so a delayed reference cannot surface as the target.
             let decoded = dec.decode(&annexb_au).ok()?;
-            if idx != target_idx {
+            let selected = idx == target_idx;
+            let mut blocks = None;
+            let mut block_error = None;
+            if has_picture && let Some(state) = &mut self.inspection {
+                let result = match state {
+                    Ok(inspector) => {
+                        inspect_picture(inspector, session, f.id, decoded.as_ref(), selected)
+                    }
+                    Err(reason) if selected => Err(reason.clone()),
+                    Err(_) => Ok(None),
+                };
+                match result {
+                    Ok(map) => blocks = map.map(crate::VideoBlockMap::Avc).map(Into::into),
+                    Err(reason) => {
+                        // An unsupported non-reference B frame cannot affect later pictures.
+                        if state.is_ok()
+                            && session
+                                .picture_references(f.id)
+                                .is_none_or(|p| p.is_reference)
+                        {
+                            *state = Err(reason.clone());
+                        }
+                        block_error = Some(reason);
+                    }
+                }
+            }
+            if !selected {
                 dec.flush_remaining().ok()?;
                 continue;
             }
             if !has_picture {
                 return None;
             }
-            let frame = copy_yuv_source(&decoded?, f.pts_ms, format!("{} (OpenH264)", f.summary));
+            let mut frame =
+                copy_yuv_source(&decoded?, f.pts_ms, format!("{} (OpenH264)", f.summary));
             if !dec.flush_remaining().ok()?.is_empty() {
                 return None;
             }
+            frame.blocks = blocks;
+            frame.block_error = block_error;
             self.cursor = Some(DecodeCursor {
                 source_id: session.source_id,
                 revision: session.revision,
@@ -113,6 +149,67 @@ impl OpenH264Decoder {
         }
         None
     }
+}
+
+/// The reference index owns slot order and the active parameter timeline.
+/// In particular, never use a packet range as a substitute for a slice NAL.
+fn inspect_picture(
+    decoder: &mut Reconstructor,
+    session: &AnalysisSession,
+    id: FrameId,
+    decoded: Option<&impl YUVSource>,
+    selected: bool,
+) -> Result<Option<AvcBlockMap>, String> {
+    let picture = session.picture_references(id).ok_or_else(|| {
+        session
+            .reference_error(id)
+            .unwrap_or("Missing AVC picture index")
+            .to_owned()
+    })?;
+    if !selected && !picture.is_reference {
+        return Ok(None);
+    }
+    let PictureDetails::Avc { prediction_poc, .. } = picture.details else {
+        return Err("Missing AVC picture order count".into());
+    };
+    let [slice] = picture.slices.as_slice() else {
+        return Err("AVC block inspection requires one slice per picture".into());
+    };
+    let unit = session
+        .sub_unit(slice.sub_unit_id)
+        .ok_or("Missing AVC slice")?;
+    let nal = session
+        .source
+        .slice_bytes(unit.byte_range.clone())
+        .map_err(|e| e.to_string())?;
+    let parameters = session
+        .avc_decoder_parameters(id)
+        .ok_or("Missing AVC parameter sets")?;
+    let lists = slice
+        .lists
+        .each_ref()
+        .map(|list| list.iter().map(|slot| slot.map(|id| id.0)).collect());
+    let decoded = decoded.ok_or("No AVC preview for reference verification")?;
+    let (width, height) = decoded.dimensions();
+    let preview = Preview {
+        width: width as u32,
+        height: height as u32,
+        planes: [decoded.y(), decoded.u(), decoded.v()],
+        strides: decoded.strides().into(),
+    };
+    decoder
+        .decode(
+            AccessUnit {
+                id: id.0,
+                prediction_poc,
+                parameters,
+                nal: &nal,
+                lists,
+            },
+            preview,
+            selected,
+        )
+        .map_err(|error| format!("AVC frame #{} · {error}", id.0))
 }
 
 /// The track's last advertised decoder config may belong to a later GOP.
@@ -238,7 +335,8 @@ fn copy_yuv_source<S: YUVSource>(src: &S, pts_ms: i64, label: String) -> Decoded
     }
 
     DecodedVideoFrame {
-        hevc_blocks: None,
+        blocks: None,
+        block_error: None,
         source_bit_depth: 8,
         width: w as u32,
         height: h as u32,

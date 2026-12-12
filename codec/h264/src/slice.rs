@@ -154,6 +154,15 @@ impl ParameterSets {
         parsed
     }
 
+    /// EBSP payloads active at a particular slice. Reusing an ID later must
+    /// not change the SPS or PPS used to decode this picture.
+    #[cfg(feature = "reconstruct")]
+    pub(crate) fn decoder_ebsp(&self, pps_id: u8) -> Option<(&[u8], &[u8])> {
+        let (pps, picture) = self.pictures.get(&pps_id)?;
+        let (sps, _) = self.sequences.get(&picture.seq_parameter_set_id)?;
+        Some((sps, pps))
+    }
+
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
     pub(crate) fn pps_chroma(&self, body: &[u8]) -> Option<ChromaFormatIdc> {
         let (_, s) = self.sequences.get(&pps_sps_id(body)?)?;

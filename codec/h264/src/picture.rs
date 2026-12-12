@@ -76,6 +76,8 @@ impl PictureBoundary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
     pub frame_num: u16,
+    /// PicOrderCnt used for list construction and prediction before MMCO 5.
+    pub prediction_poc: i64,
     /// PicOrderCnt after decoded reference picture marking.
     pub poc: i64,
     pub is_reference: bool,
@@ -167,9 +169,10 @@ impl PictureTracker {
                 return Err(invalid("AVC sequence changed without IDR"));
             }
         }
-        let (before_mark, poc) = self.order.next(&first, sps)?;
+        let (prediction_poc, poc) = self.order.next(&first, sps)?;
         let mut picture = Picture {
             frame_num: first.frame_num,
+            prediction_poc,
             poc,
             is_reference: first.nal_ref_idc != 0,
             slices: Vec::new(),
@@ -179,7 +182,7 @@ impl PictureTracker {
             has_origin |= slice.first_mb_in_slice == 0;
             picture.slices.push(SliceReferences {
                 slice_type: slice.slice_type,
-                lists: self.dpb.lists(slice, sps, before_mark)?,
+                lists: self.dpb.lists(slice, sps, prediction_poc)?,
             });
             Ok(())
         };
@@ -382,6 +385,7 @@ mod tests {
                 .push(id, [nal, second].map(|n| sets.parse_slice(n)))
                 .unwrap();
             assert_eq!(picture.poc, poc);
+            assert_eq!(picture.prediction_poc, poc);
             assert_eq!(picture.slices.len(), 2);
             assert_eq!(picture.slices[0], picture.slices[1]);
             if id == 13 {

@@ -9,7 +9,12 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+reconstruct = ["dep:h264r-common", "dep:h264r-decoder"]
+
 [dependencies]
+h264r-common = { workspace = true, optional = true }
+h264r-decoder = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }
 

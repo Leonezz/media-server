@@ -89,7 +89,7 @@ impl HybridVideoDecoder {
                 };
             }
             self.h264
-                .decode(session, frame_id, cancelled)
+                .decode(session, frame_id, inspect_blocks, cancelled)
                 .ok_or_else(|| format!("OpenH264 produced no picture for frame #{}.", frame.index))
         };
         match decoded {

@@ -331,8 +331,20 @@ fn render_video_stage(
                     &ZoomIn,
                 )),
         );
-    if decoded.is_some_and(|frame| frame.hevc_blocks.is_some()) {
-        shell = shell.header_left(blocks::buttons(services, vp.video.blocks));
+    if let Some(frame) = decoded {
+        if frame.blocks.is_some() {
+            shell = shell.header_left(blocks::buttons(services, vp.video.blocks));
+        } else if let Some(reason) = frame.block_error.clone() {
+            shell = shell.header_left(
+                div()
+                    .id("video-blocks-unavailable")
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .text_color(colors::text_secondary())
+                    .child("Blocks unavailable")
+                    .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx)),
+            );
+        }
     }
     let shell = shell
         .header_right(
@@ -443,8 +455,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let cached_image = store.active_render_image();
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
-    let blocks =
-        decoded.and_then(|frame| Some((frame.hevc_blocks.clone()?, frame.source_bit_depth)));
+    let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth)));
     let vp = &services.viewport;
     let vp_layout = vp.clone();
     let vp_move = vp.clone();

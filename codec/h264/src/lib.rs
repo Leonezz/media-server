@@ -7,6 +7,8 @@ pub mod nalu_type;
 pub mod picture;
 pub mod pps;
 pub mod reader;
+#[cfg(feature = "reconstruct")]
+pub mod reconstruct;
 pub mod scaling_list;
 mod sei;
 pub mod slice;

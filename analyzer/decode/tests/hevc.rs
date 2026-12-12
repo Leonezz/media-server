@@ -51,7 +51,7 @@ fn check_picture(
     // trace_headers gives the same SliceQpY on both segments. These PPSs
     // disable CU deltas, so every CU must carry that value, even after seeks.
     const QP_BY_POC: [i8; 10] = [21, 26, 25, 26, 24, 26, 25, 26, 21, 24];
-    let blocks = frame.hevc_blocks.as_ref().unwrap();
+    let blocks = frame.hevc_blocks().unwrap();
     assert_eq!((blocks.width(), blocks.height()), (94, 62));
     for y in [0, 31, 32, 61] {
         for x in [0, 31, 32, 63, 64, 93] {
@@ -70,10 +70,20 @@ fn check_picture(
                     ref_idx: 0,
                 };
                 assert_eq!((block.cu_size, block.mode), (32, Prediction::Skip));
+                assert_eq!((block.intra_mode, block.luma_cbf), (None, Some(false)));
                 assert_eq!(block.motion, [Some(still); 2]);
             }
         }
     }
+    assert_eq!(
+        blocks.at(93, 61).unwrap().cell,
+        BlockRect {
+            x: 92,
+            y: 60,
+            width: 2,
+            height: 2
+        }
+    );
     assert_eq!(
         blocks.at(93, 61).unwrap().ctu,
         BlockRect {
@@ -247,14 +257,14 @@ fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
     let DecodeState::Ready(intra) = decoder.decode_frame(&session, ids[0]) else {
         panic!("missing IDR picture")
     };
-    let first = intra.hevc_blocks.as_ref().unwrap();
+    let first = intra.hevc_blocks().unwrap();
     let origin = first.at(0, 0).unwrap();
     assert_eq!((origin.mode, origin.cu_size), (Prediction::Intra, 8));
     assert_eq!(origin.motion, [None; 2]);
     assert_eq!(origin.slice_qp_y, 29);
     assert_eq!((origin.qp_y, first.at(16, 16).unwrap().qp_y), (21, 26));
 
-    let second = predicted.hevc_blocks.as_ref().unwrap();
+    let second = predicted.hevc_blocks().unwrap();
     let references = session.picture_references(ids[1]).unwrap();
     for y in (0..64).step_by(16) {
         for x in (0..64).step_by(16) {
@@ -276,6 +286,7 @@ fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
                     Prediction::Skip
                 }
             );
+            assert_eq!(block.intra_mode, None);
             let [Some(mv), None] = block.motion else {
                 panic!("expected only L0 at ({x}, {y})")
             };
@@ -295,7 +306,7 @@ fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
     let DecodeState::Ready(thumbnail) = decoder.decode_thumbnail(&session, ids[1], || false) else {
         panic!("missing thumbnail")
     };
-    assert!(thumbnail.hevc_blocks.is_none());
+    assert!(thumbnail.blocks.is_none());
     assert_eq!(thumbnail.y_plane, predicted.y_plane);
     assert_eq!(thumbnail.u_plane, predicted.u_plane);
     assert_eq!(thumbnail.v_plane, predicted.v_plane);
@@ -311,17 +322,40 @@ fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
 }
 
 #[test]
+fn luma_modes_match_x265_analysis_and_coded_flags_follow_prediction() {
+    let (session, ids) = stream(TRANSLATION);
+    let DecodeState::Ready(frame) = HybridVideoDecoder::new().decode_frame(&session, ids[0]) else {
+        panic!("missing IDR picture")
+    };
+    let map = frame.hevc_blocks().unwrap();
+    // x265 analysis-save level 10, intraData.modes in CTU Z-scan order.
+    // The encoder produced byte-identical VCL NALs for all three pictures.
+    for (x, y, mode) in [(0, 0, 0), (16, 0, 1), (16, 8, 7), (32, 8, 10), (8, 16, 26)] {
+        let block = map.at(x, y).unwrap();
+        assert_eq!(block.intra_mode, Some(mode), "at ({x}, {y})");
+        assert_eq!((block.cell.x, block.cell.y), (x, y));
+        assert_eq!((block.cell.width, block.cell.height), (4, 4));
+        assert_eq!(map.at(x + 3, y + 3).unwrap(), block);
+    }
+    // The first planar block starts with unavailable neighbours (128) and
+    // reconstructs to 64. Its right neighbour predicts the same 64 exactly.
+    assert_eq!(map.at(0, 0).unwrap().luma_cbf, Some(true));
+    assert_eq!(map.at(8, 0).unwrap().luma_cbf, Some(false));
+}
+
+#[test]
 fn skipped_cus_can_select_the_second_reference() {
     let (session, ids) = stream(TRANSLATION);
     let DecodeState::Ready(frame) = HybridVideoDecoder::new().decode_frame(&session, ids[2]) else {
         panic!("missing second P picture")
     };
-    let blocks = frame.hevc_blocks.as_ref().unwrap();
+    let blocks = frame.hevc_blocks().unwrap();
     let references = session.picture_references(ids[2]).unwrap();
     // x265 reuses the original texture with L0[1] on all four CUs.
     for (x, y) in [(0, 0), (32, 0), (0, 32), (32, 32)] {
         let block = blocks.at(x, y).unwrap();
         assert_eq!((block.mode, block.cu_size), (Prediction::Skip, 32));
+        assert_eq!((block.intra_mode, block.luma_cbf), (None, Some(false)));
         let [Some(mv), None] = block.motion else {
             panic!("expected only L0 at ({x}, {y})")
         };
