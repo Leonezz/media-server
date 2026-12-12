@@ -406,7 +406,7 @@ impl EngineStore {
                 .await;
             let _ = this.update(cx, |store, cx| {
                 match result {
-                    Ok((handle, revision, session)) => {
+                    Ok((handle, session)) => {
                         let Some(sid) = store.engine.pending_live_session(task_id) else {
                             handle.stop();
                             return;
@@ -418,7 +418,7 @@ impl EngineStore {
                         });
                         store.live_handles.insert(sid, handle.clone());
                         store.run_effects(effects, cx);
-                        store.poll_capture(sid, handle, revision, cx);
+                        store.poll_capture(sid, handle, cx);
                     }
                     Err(message) => {
                         store
@@ -432,27 +432,32 @@ impl EngineStore {
         .detach();
     }
 
-    fn poll_capture(
-        &self,
-        sid: SessionId,
-        handle: Arc<LiveCaptureHandle>,
-        mut revision: u64,
-        cx: &mut Context<Self>,
-    ) {
+    fn poll_capture(&self, sid: SessionId, handle: Arc<LiveCaptureHandle>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let mut status = LiveStatus::Connecting;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
+                // Use the last delivered revision, which may lag behind the collector
+                // if the user paused while a previous update was in flight.
+                let Ok(Some(base)) = this.update(cx, |store, _| {
+                    store
+                        .engine
+                        .tab_by_id(sid)
+                        .map(SessionState::live_snapshot_base)
+                }) else {
+                    break;
+                };
                 let worker = handle.clone();
                 let (next, snapshot) = cx
                     .background_executor()
                     .spawn(async move {
                         // Read status first to guarantee one final snapshot after the collector exits.
                         let status = worker.status();
-                        let since = if status.is_terminal() { 0 } else { revision };
-                        (status, analyzer_runtime::poll_capture(&worker, since))
+                        let update =
+                            analyzer_runtime::poll_capture(&worker, base, status.is_terminal());
+                        (status, update)
                     })
                     .await;
                 let keep_polling = this
@@ -470,10 +475,9 @@ impl EngineStore {
                             .is_some_and(|tab| tab.live.paused);
                         let changed = next != status;
                         status = next;
-                        if let Some((rev, session)) = snapshot
+                        if let Some(session) = snapshot
                             && (!paused || status.is_terminal())
                         {
-                            revision = rev;
                             let event = if status.is_terminal() {
                                 // Keep only the status for the toolbar. The collector and its
                                 // mutable buffers may be released after this last update.

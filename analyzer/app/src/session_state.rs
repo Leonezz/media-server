@@ -19,17 +19,32 @@ mod live;
 mod navigation;
 mod selection;
 
-pub use live::LiveState;
+pub use live::{LiveSnapshotBase, LiveState};
 pub use navigation::{FilterState, NavigationState};
 pub use selection::SelectionState;
 
-/// A runtime can build the read-only timeline off the UI thread before publishing a session.
+/// Initial loads and discontinuous or large updates are projected on a worker.
+/// A small, verified append needs just the shared snapshot and the base revision.
 #[derive(Debug, Clone)]
 pub struct PreparedSession {
     session: Arc<AnalysisSession>,
-    timeline_model: TimelineModel,
-    visible_rows: Vec<(FrameId, bool)>,
-    matches: Vec<FrameId>,
+    projection: Option<Box<PreparedProjection>>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedProjection {
+    timeline: TimelineModel,
+    filter: FilterState,
+}
+
+impl PreparedProjection {
+    fn build(session: &AnalysisSession, mut filter: FilterState) -> Self {
+        filter.fill_rows(session, 0);
+        Self {
+            timeline: build_timeline_model(session),
+            filter,
+        }
+    }
 }
 
 impl PreparedSession {
@@ -38,10 +53,12 @@ impl PreparedSession {
     }
 
     pub fn from_arc(session: Arc<AnalysisSession>) -> Self {
+        Self::full(session, FilterState::default())
+    }
+
+    fn full(session: Arc<AnalysisSession>, filter: FilterState) -> Self {
         Self {
-            timeline_model: build_timeline_model(&session),
-            visible_rows: session.frames.iter().map(|f| (f.id, true)).collect(),
-            matches: session.frames.iter().map(|f| f.id).collect(),
+            projection: Some(Box::new(PreparedProjection::build(&session, filter))),
             session,
         }
     }
@@ -110,17 +127,17 @@ impl SessionState {
     ) -> (Self, Vec<AppEffect>) {
         let PreparedSession {
             session,
-            timeline_model,
-            visible_rows,
-            matches,
+            projection,
         } = prepared;
-        let mut filter = FilterState {
-            visible_frame_ids: visible_rows,
-            filter_matches: matches,
-            ..Default::default()
-        };
+        let PreparedProjection {
+            timeline: timeline_model,
+            mut filter,
+        } = projection.map_or_else(
+            || PreparedProjection::build(&session, FilterState::default()),
+            |p| *p,
+        );
         let first_frame = if is_live {
-            filter.tail(&session)
+            filter.tail()
         } else {
             session
                 .frames

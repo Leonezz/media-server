@@ -24,9 +24,11 @@ impl Default for NavigationState {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FilterState {
     pub revision: u64,
+    stable_since: u64,
+    last_video: Option<FrameId>,
     pub filter_mode: FilterMode,
     pub hidden_tracks: HashSet<TrackId>,
     pub quick_filter: QuickFilter,
@@ -44,11 +46,30 @@ impl FilterState {
         self.filter_match_cursor = frame.and_then(|id| self.filter_matches.binary_search(&id).ok());
     }
 
-    fn rebuild(&mut self, session: &AnalysisSession, selected: Option<FrameId>) {
-        self.revision = self.revision.wrapping_add(1);
-        self.visible_frame_ids.clear();
-        self.filter_matches.clear();
-        for frame in &session.frames {
+    /// The immediately preceding filter revision, if this update only appended rows.
+    pub fn append_base_revision(&self) -> Option<u64> {
+        (self.revision != self.stable_since).then_some(self.revision.wrapping_sub(1))
+    }
+
+    /// Cached rows from this session remain valid across successive append-only
+    /// updates, including those received while its tab was in the background.
+    pub fn has_stable_prefix_since(&self, revision: u64) -> bool {
+        self.revision.wrapping_sub(revision) <= self.revision.wrapping_sub(self.stable_since)
+    }
+
+    /// Copy the active predicate for a worker, never the potentially large result vectors.
+    pub(super) fn query_only(&self) -> Self {
+        Self {
+            hidden_tracks: self.hidden_tracks.clone(),
+            quick_filter: self.quick_filter,
+            filter_mode: self.filter_mode,
+            compiled_expr: self.compiled_expr.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn fill_rows(&mut self, session: &AnalysisSession, start: usize) {
+        for frame in session.frames.range(start..) {
             if self.hidden_tracks.contains(&frame.track_id) {
                 continue;
             }
@@ -62,9 +83,58 @@ impl FilterState {
             }
             if self.filter_mode == FilterMode::Highlight || matched {
                 self.visible_frame_ids.push((frame.id, matched));
+                if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+                    self.last_video = Some(frame.id);
+                }
             }
         }
+    }
+
+    fn publish(&mut self, selected: Option<FrameId>, append: bool) {
+        self.revision = self.revision.wrapping_add(1);
+        if !append {
+            self.stable_since = self.revision;
+        }
         self.update_cursor(selected);
+    }
+
+    fn rebuild(&mut self, session: &AnalysisSession, selected: Option<FrameId>) {
+        self.visible_frame_ids.clear();
+        self.filter_matches.clear();
+        self.last_video = None;
+        self.fill_rows(session, 0);
+        self.publish(selected, false);
+    }
+
+    pub(super) fn install(
+        &mut self,
+        session: &AnalysisSession,
+        prepared: Self,
+        selected: Option<FrameId>,
+    ) {
+        if self.filter_mode != prepared.filter_mode
+            || self.quick_filter != prepared.quick_filter
+            || self.hidden_tracks != prepared.hidden_tracks
+            || self.compiled_expr != prepared.compiled_expr
+        {
+            // The user edited the predicate while a full replacement was being prepared.
+            self.rebuild(session, selected);
+            return;
+        }
+        self.visible_frame_ids = prepared.visible_frame_ids;
+        self.filter_matches = prepared.filter_matches;
+        self.last_video = prepared.last_video;
+        self.publish(selected, false);
+    }
+
+    pub(super) fn append(
+        &mut self,
+        session: &AnalysisSession,
+        start: usize,
+        selected: Option<FrameId>,
+    ) {
+        self.fill_rows(session, start);
+        self.publish(selected, true);
     }
 
     /// Visible rows are in ascending ingestion order, even with non-monotonic timestamps.
@@ -85,17 +155,9 @@ impl FilterState {
         Some(rows[idx.min(last)].0)
     }
 
-    pub(super) fn tail(&self, session: &AnalysisSession) -> Option<FrameId> {
-        self.visible_frame_ids
-            .iter()
-            .rev()
-            .find(|(id, _)| {
-                session
-                    .frame(*id)
-                    .is_some_and(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
-            })
-            .or_else(|| self.visible_frame_ids.last())
-            .map(|&(id, _)| id)
+    pub(super) fn tail(&self) -> Option<FrameId> {
+        self.last_video
+            .or_else(|| self.visible_frame_ids.last().map(|&(id, _)| id))
     }
 }
 

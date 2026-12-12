@@ -8,7 +8,8 @@ pub mod types;
 pub use command::{AppCommand, AppEffect, AppEvent};
 pub use engine::WorkspaceEngine;
 pub use session_state::{
-    FilterState, LiveState, NavigationState, PreparedSession, SelectionState, SessionState,
+    FilterState, LiveSnapshotBase, LiveState, NavigationState, PreparedSession, SelectionState,
+    SessionState,
 };
 pub use types::{
     DecodeGen, DecodeSummary, FilterPreset, FrontendCapabilities, InspectorDataMode, InspectorTab,

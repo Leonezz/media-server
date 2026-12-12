@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use analyzer_app::PreparedSession;
+use analyzer_app::{LiveSnapshotBase, PreparedSession};
 use analyzer_core::{
     AnalysisSession, AnalyzerResult, ExportRange, export_doctor_json, export_doctor_markdown,
     export_sample_bytes,
@@ -90,19 +90,24 @@ impl Export {
     }
 }
 
-pub fn start_capture(
-    url: String,
-) -> Result<(Arc<LiveCaptureHandle>, u64, PreparedSession), String> {
+pub fn start_capture(url: String) -> Result<(Arc<LiveCaptureHandle>, PreparedSession), String> {
     let handle = LiveCaptureHandle::start(url).map_err(|err| err.to_string())?;
-    let (revision, snapshot) = poll_capture(&handle, 0)
+    let (_, snapshot) = handle
+        .snapshot_if_changed(0)
         .ok_or_else(|| "Initial capture snapshot unavailable".to_owned())?;
-    Ok((handle, revision, snapshot))
+    Ok((handle, PreparedSession::from_arc(snapshot)))
 }
 
-pub fn poll_capture(handle: &LiveCaptureHandle, revision: u64) -> Option<(u64, PreparedSession)> {
+pub fn poll_capture(
+    handle: &LiveCaptureHandle,
+    base: LiveSnapshotBase,
+    terminal: bool,
+) -> Option<PreparedSession> {
+    // Even an idle terminal transition must release the tab's live state.
+    let since = if terminal { 0 } else { base.revision() };
     handle
-        .snapshot_if_changed(revision)
-        .map(|(rev, snapshot)| (rev, PreparedSession::from_arc(snapshot)))
+        .snapshot_if_changed(since)
+        .map(|(_, snapshot)| base.prepare(snapshot))
 }
 
 #[cfg(test)]
