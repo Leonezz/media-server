@@ -7,6 +7,7 @@ pub mod dtls;
 pub mod errors;
 pub mod ice;
 pub mod negotiate;
+pub mod peer;
 pub mod srtp;
 pub mod transport;
 pub use ice_formats as types;
