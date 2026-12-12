@@ -43,7 +43,7 @@ struct SessionCache {
     thumbnails: Option<HashMap<FrameId, Arc<RenderImage>>>,
 }
 
-fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
+pub(super) fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(SmallVec::from_buf([ImageFrame::new(
         bgra,
     )])))
@@ -632,6 +632,23 @@ impl EngineStore {
         });
     }
 
+    pub(super) fn export_audio(
+        &mut self,
+        context: Arc<analyzer_decode::AudioContext>,
+        samples: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let task_id = self.engine.begin_export();
+        let tab = self.active_tab();
+        self.prompt_export(
+            task_id,
+            tab.id,
+            tab.session.clone(),
+            Export::Audio { context, samples },
+            cx,
+        );
+    }
+
     fn prompt_export(
         &mut self,
         task_id: TaskId,
@@ -660,6 +677,18 @@ impl EngineStore {
                 format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext)
             }
             Export::Report => format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
+            Export::Audio { context, samples } => {
+                let millis = |n: usize| {
+                    (context.start_us as f64 / 1000.
+                        + n as f64 * 1000. / f64::from(context.pcm.sample_rate))
+                    .round() as i64
+                };
+                format!(
+                    "audio_{}-{}ms.wav",
+                    millis(samples.start),
+                    millis(samples.end)
+                )
+            }
         };
         let default_dir = tab
             .source_path

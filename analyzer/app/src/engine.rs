@@ -117,6 +117,12 @@ impl WorkspaceEngine {
         id
     }
 
+    /// Reserve the active tab's export before opening a platform save dialog.
+    /// Frontend-owned snapshots (e.g. selected PCM) share the same task lifetime.
+    pub fn begin_export(&mut self) -> TaskId {
+        self.alloc_task_id(PendingTask::Export(self.active_tab))
+    }
+
     /// A capture owns its destination even if another tab receives focus before startup.
     pub fn pending_live_session(&self, task_id: TaskId) -> Option<SessionId> {
         match self.pending.get(&task_id) {
@@ -686,7 +692,7 @@ impl WorkspaceEngine {
             }
             AppCommand::RequestExportSlice => {
                 let sid = self.active_tab().id;
-                let task_id = self.alloc_task_id(PendingTask::Export(sid));
+                let task_id = self.begin_export();
                 effects.push(AppEffect::ExportSlice {
                     task_id,
                     session_id: sid,
@@ -694,7 +700,7 @@ impl WorkspaceEngine {
             }
             AppCommand::RequestExportReport => {
                 let sid = self.active_tab().id;
-                let task_id = self.alloc_task_id(PendingTask::Export(sid));
+                let task_id = self.begin_export();
                 effects.push(AppEffect::ExportReport {
                     task_id,
                     session_id: sid,

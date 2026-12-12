@@ -4,6 +4,7 @@ pub mod decode;
 pub mod thumbnails;
 
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -13,7 +14,7 @@ use analyzer_core::{
     AnalysisSession, AnalyzerResult, ExportRange, export_doctor_json, export_doctor_markdown,
     export_sample_bytes,
 };
-use analyzer_decode::build_decodable_demo_flv_bytes;
+use analyzer_decode::{AudioContext, DecodedAudioChunk, build_decodable_demo_flv_bytes};
 use analyzer_live::{CaptureOptions, LiveCaptureHandle};
 
 pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
@@ -58,6 +59,10 @@ pub fn initial_sessions(paths: Vec<PathBuf>) -> FileBatch {
 pub enum Export {
     Slice(ExportRange),
     Report,
+    Audio {
+        context: Arc<AudioContext>,
+        samples: Range<usize>,
+    },
 }
 
 impl Export {
@@ -75,6 +80,11 @@ impl Export {
                 &export_sample_bytes(session, *range)?,
                 open_recordings,
             ),
+            Self::Audio { context, samples } => write_export(
+                path,
+                &wave_bytes(&context.pcm, samples.clone())?,
+                open_recordings,
+            ),
             Self::Report => {
                 let report = if path
                     .extension()
@@ -88,6 +98,49 @@ impl Export {
             }
         }
     }
+}
+
+/// Preserve the decoded f32 samples, including peaks above full scale. The
+/// half-open selection always counts samples per channel, never scalar values.
+fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<Vec<u8>> {
+    let invalid = || analyzer_core::AnalyzerError::InvalidRange("Invalid PCM selection".into());
+    let channels = usize::from(pcm.channels);
+    if !(1..=2).contains(&channels)
+        || pcm.sample_rate == 0
+        || samples.is_empty()
+        || samples.end > pcm.samples.len() / channels
+    {
+        return Err(invalid());
+    }
+    let block = pcm.channels * 4;
+    let count = u32::try_from(samples.len()).map_err(|_| invalid())?;
+    let rate = pcm
+        .sample_rate
+        .checked_mul(block.into())
+        .ok_or_else(invalid)?;
+    let bytes = count.checked_mul(block.into()).ok_or_else(invalid)?;
+    let riff = bytes.checked_add(50).ok_or_else(invalid)?;
+    let mut out = Vec::with_capacity(8 + riff as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&18_u32.to_le_bytes());
+    out.extend_from_slice(&3_u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+    out.extend_from_slice(&pcm.channels.to_le_bytes());
+    out.extend_from_slice(&pcm.sample_rate.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&block.to_le_bytes());
+    out.extend_from_slice(&32_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(b"fact");
+    out.extend_from_slice(&4_u32.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&bytes.to_le_bytes());
+    for value in &pcm.samples[samples.start * channels..samples.end * channels] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
 }
 
 pub fn start_capture(url: String) -> Result<(Arc<LiveCaptureHandle>, PreparedSession), String> {
@@ -127,6 +180,36 @@ pub fn poll_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_wave_selection_preserves_channel_order_and_unclipped_peaks() {
+        let pcm = DecodedAudioChunk {
+            channels: 2,
+            sample_rate: 48_000,
+            samples: vec![0., 0., 1.125, -0.5, 0.25, -0.75, 1., 1.],
+        };
+        let wav = wave_bytes(&pcm, 1..3).unwrap();
+        let u32_at = |offset| u32::from_le_bytes(wav[offset..offset + 4].try_into().unwrap());
+        assert_eq!(u32_at(4) as usize, wav.len() - 8);
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(&wav[20..24], &[3, 0, 2, 0]);
+        assert_eq!(u32_at(24), 48_000);
+        assert_eq!(u32_at(28), 384_000);
+        assert_eq!(&wav[38..42], b"fact");
+        assert_eq!(u32_at(46), 2);
+        assert_eq!(&wav[50..54], b"data");
+        assert_eq!(u32_at(54), 16);
+        assert_eq!(
+            &wav[58..],
+            pcm.samples[2..6]
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        for bad in [1..1, 1..5, usize::MAX - 1..usize::MAX] {
+            assert!(wave_bytes(&pcm, bad).is_err());
+        }
+    }
 
     #[test]
     fn strip_transport_rejects_non_http_schemes_before_connecting() {

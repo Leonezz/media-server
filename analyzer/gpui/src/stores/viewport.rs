@@ -34,6 +34,7 @@ pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemC
 pub struct ViewportStore {
     pub video: VideoViewport,
     pub show_histogram: bool,
+    pub show_audio_spectrum: bool,
     pub last_consumed_scroll_seq: u64,
     pub last_consumed_timeline_scroll_seq: u64,
     /// Spans and total widths stay at 100% in the layout cache. Only scroll
@@ -51,6 +52,7 @@ impl Default for ViewportStore {
         Self {
             video: VideoViewport::default(),
             show_histogram: false,
+            show_audio_spectrum: false,
             last_consumed_scroll_seq: 0,
             last_consumed_timeline_scroll_seq: 0,
             timeline_zoom: 1.0,

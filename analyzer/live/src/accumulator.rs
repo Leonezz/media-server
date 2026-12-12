@@ -17,9 +17,10 @@ use client_utils::{
 };
 use codec_common::{
     FrameType,
-    audio::AudioCodecCommon,
+    audio::{AudioCodecCommon, AudioConfig},
     video::{VideoCodecCommon, VideoConfig, VideoFrameUnit},
 };
+use codec_opus::packet::OpusPacketSummary;
 use httpflv_client::engine::FlvStreamDemuxConfig;
 use stream_center::gop::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
@@ -209,6 +210,7 @@ pub struct LiveSessionAccumulator {
     lineage: Lineage,
     video_track_idx: Option<usize>,
     audio_track_idx: Option<usize>,
+    opus_multistream: bool,
     sig_track_idx: Option<usize>,
     gop_index: u32,
     published_frames: usize,
@@ -246,6 +248,7 @@ impl LiveSessionAccumulator {
             lineage: Lineage::default(),
             video_track_idx: None,
             audio_track_idx: None,
+            opus_multistream: false,
             sig_track_idx: None,
             gop_index: 0,
             published_frames: 0,
@@ -340,7 +343,9 @@ impl LiveSessionAccumulator {
             TrackKind::Audio => &mut self.audio_track_idx,
             TrackKind::Script | TrackKind::Signaling => &mut self.sig_track_idx,
         };
-        if let Some(idx) = *slot {
+        if let Some(idx) = *slot
+            && (slot_kind != TrackKind::Audio || self.draft.tracks[idx].codec == codec)
+        {
             return self.draft.tracks[idx].id;
         }
         let idx = self.draft.tracks.len();
@@ -1103,11 +1108,20 @@ impl LiveSessionAccumulator {
                 config,
                 ..
             } => {
-                let codec = map_audio_codec((&*config).into());
+                // A negotiated format (e.g. RTSP SDP) is not an on-wire OpusHead.
+                // Preserve the metadata without fabricating a configuration byte range.
+                self.opus_multistream = matches!(&*config, AudioConfig::Opus(opus)
+                    if opus.channels.count() > 2
+                        || audio_format.channels.count() > 2
+                        || opus.channel_mapping.as_ref().is_some_and(|m| m.family() != 0));
+                let codec = map_audio_codec((&*config).into(), self.opus_multistream);
                 let tid = self.ensure_track(TrackKind::Audio, codec.clone(), "Live Audio");
                 {
                     let trk = &mut self.draft.tracks[tid.0 as usize];
-                    trk.sample_rate = Some(audio_format.sample_rate.as_hz());
+                    trk.sample_rate = Some(match &*config {
+                        AudioConfig::Opus(_) => 48_000,
+                        _ => audio_format.sample_rate.as_hz(),
+                    });
                     trk.channels = Some(audio_format.channels.count() as u16);
                 }
                 self.draft.frames.push(MediaFrame {
@@ -1134,31 +1148,68 @@ impl LiveSessionAccumulator {
                 frame_info,
                 payload,
             } => {
-                let codec = map_audio_codec(frame_info.codec_id);
+                let codec = map_audio_codec(
+                    frame_info.codec_id,
+                    self.opus_multistream || frame_info.format.channels.count() > 2,
+                );
                 let tid = self.ensure_track(
                     TrackKind::Audio,
                     codec.clone(),
                     &format!("Live Audio ({})", codec.short_name()),
                 );
+                let mut kind = FrameKind::Audio;
+                let mut duration_ms = None;
+                let mut is_corrupted = false;
+                let mut summary = format!("Live {} Audio ({}B)", codec.short_name(), payload.len());
+                if frame_info.codec_id == AudioCodecCommon::OPUS {
+                    let track = &mut self.draft.tracks[tid.0 as usize];
+                    track.sample_rate = Some(48_000);
+                    if frame_info.frame_type != FrameType::CodedFrames {
+                        kind = FrameKind::Signaling;
+                        summary = format!("Live Opus {:?}", frame_info.frame_type);
+                    } else if self.opus_multistream || frame_info.format.channels.count() > 2 {
+                        track
+                            .channels
+                            .get_or_insert(u16::from(frame_info.format.channels.count()));
+                    } else {
+                        match OpusPacketSummary::inspect(&payload) {
+                            Ok(packet) => {
+                                // RTP format defaults to stereo even for mono packets.
+                                let channels = u16::from(packet.toc.channels().get());
+                                track.channels = Some(channels);
+                                let samples = packet.total_samples_48k();
+                                duration_ms = samples
+                                    .is_multiple_of(48)
+                                    .then_some(i64::from(samples / 48));
+                                summary = format!(
+                                    "Live Opus Audio ({}B · {channels} ch · {:?})",
+                                    payload.len(),
+                                    packet.duration()
+                                );
+                            }
+                            Err(_) => is_corrupted = true,
+                        }
+                    }
+                }
                 let range = self.wire_buf.append(&payload);
                 self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
                     index: self.draft.frames.len(),
-                    kind: FrameKind::Audio,
-                    codec: codec.clone(),
+                    kind,
+                    codec,
                     dts_ms,
                     pts_ms,
                     cts_ms: 0,
-                    duration_ms: None,
+                    duration_ms,
                     byte_range: range.clone(),
                     payload_range: range,
                     gop_index: self.gop_index,
                     sub_units: Vec::new(),
                     packet_ids: Vec::new(),
-                    is_corrupted: false,
+                    is_corrupted,
                     is_error_propagated: false,
-                    summary: format!("Live {} Audio ({}B)", codec.short_name(), payload.len()),
+                    summary,
                 });
             }
             StreamMediaFrame::Metadata { .. } => {
@@ -1211,10 +1262,89 @@ fn map_video_codec(c: VideoCodecCommon) -> CodecKind {
     }
 }
 
-fn map_audio_codec(c: AudioCodecCommon) -> CodecKind {
+fn map_audio_codec(c: AudioCodecCommon, multistream: bool) -> CodecKind {
     match c {
         AudioCodecCommon::AAC => CodecKind::Aac,
+        AudioCodecCommon::OPUS if multistream => CodecKind::Unknown("Opus multistream".into()),
         AudioCodecCommon::OPUS => CodecKind::Opus,
         other => CodecKind::Unknown(other.get_codec_name().to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec_common::audio::{
+        AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
+    };
+
+    #[test]
+    fn live_opus_indexes_demuxed_payloads_and_rejects_multistream_layouts() {
+        let mut live = LiveSessionAccumulator::new("audio", InputFormat::Rtsp);
+        let config = |channels| {
+            let config = AudioConfig::Opus(OpusConfig {
+                channels,
+                ..Default::default()
+            });
+            StreamMediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: config.audio_format().unwrap(),
+                config: Box::new(config),
+            }
+        };
+        let packet = |payload: &'static [u8]| StreamMediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo, // Transport defaults are not packet channel counts.
+                12_500_000,
+            ),
+            payload: Bytes::from_static(payload),
+        };
+        let mono = b"\xf8\xff\xfe";
+        for (i, frame) in [
+            config(ChannelLayout::Stereo),
+            packet(mono),
+            config(ChannelLayout::Channels(6)),
+            packet(mono),
+            config(ChannelLayout::Stereo),
+            packet(b"\xfc\xff\xfe"),
+            packet(b"\xff"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.push_media_frame(SequencedMediaFrame {
+                frame_seq: i as u64,
+                received_at: Instant::now(),
+                frame,
+            });
+        }
+        let session = live.snapshot();
+        assert!(session.frames[0].payload_range.is_empty());
+        let first = &session.frames[1];
+        assert_eq!(first.codec, CodecKind::Opus);
+        assert_eq!(session.track(first.track_id).unwrap().channels, Some(1));
+        assert_eq!(
+            session
+                .source
+                .slice_bytes(first.payload_range.clone())
+                .unwrap()
+                .as_ref(),
+            mono
+        );
+        assert_eq!(session.frame_time(first.id).unwrap().micros(), 12_500);
+        assert_eq!(first.duration_ms, Some(20));
+        assert!(matches!(session.frames[3].codec, CodecKind::Unknown(_)));
+        let last = &session.frames[5];
+        assert_eq!(last.codec, CodecKind::Opus);
+        assert_eq!(session.track(last.track_id).unwrap().channels, Some(2));
+        assert_eq!(
+            session.track(last.track_id).unwrap().sample_rate,
+            Some(48_000)
+        );
+        assert!(session.frames[6].is_corrupted);
     }
 }

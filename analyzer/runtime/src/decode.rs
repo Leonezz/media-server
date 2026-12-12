@@ -9,7 +9,7 @@ use std::{
 use analyzer_app::{DecodeGen, DecodeSummary, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_decode::{
-    AacDecoder, AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder,
+    AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder, SessionAudioDecoder,
     YuvHistogram,
 };
 use image::RgbaImage;
@@ -84,7 +84,7 @@ struct Request {
 #[derive(Default)]
 struct SessionDecoders {
     video: HybridVideoDecoder,
-    audio: AacDecoder,
+    audio: SessionAudioDecoder,
 }
 
 pub struct DecodeJob {

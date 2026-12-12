@@ -25,7 +25,7 @@ use crate::{
         FilterBar, InspectorPanel, ListPanel, LiveBar, StagePanel, StatusBar, TimelinePanel,
         TopBar, TopBarEvent,
     },
-    stores::{AppServices, EngineStore, ViewportStore},
+    stores::{AppServices, AudioContextStore, EngineStore, ViewportStore},
     theme::colors,
 };
 
@@ -50,7 +50,12 @@ impl AnalyzerWorkbench {
         let viewport = cx.new(|_| ViewportStore::default());
         let engine = cx.new(|_| EngineStore::new(initial_sessions));
         engine.update(cx, |store, cx| store.start_background_tasks(cx));
-        let services = AppServices { engine, viewport };
+        let audio_context = cx.new(|cx| AudioContextStore::new(engine.clone(), cx));
+        let services = AppServices {
+            engine,
+            viewport,
+            audio_context,
+        };
 
         let top_bar = cx.new(|cx| TopBar::new(services.clone(), cx));
         let live_bar = cx.new(|cx| LiveBar::new(services.clone(), window, cx));

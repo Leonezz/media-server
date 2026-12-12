@@ -78,10 +78,11 @@ impl StagePanel {
             cx.notify();
         });
         let sub_vp = cx.observe(&services.viewport, |_, _, cx| cx.notify());
+        let sub_audio = cx.observe(&services.audio_context, |_, _, cx| cx.notify());
         Self {
             services,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![sub_engine, sub_vp],
+            _subscriptions: vec![sub_engine, sub_vp, sub_audio],
         }
     }
 }

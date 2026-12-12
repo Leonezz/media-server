@@ -208,42 +208,100 @@ mod tests {
     #[test]
     fn real_stereo_aac_matches_across_adts_flv_and_seeks() {
         let adts = adts();
-        let flv = AnalysisSession::from_bytes("tones.flv", build_demo_flv_bytes(), None).unwrap();
         let mut continuous = AacDecoder::default();
+        let reference: Vec<_> = adts
+            .frames
+            .iter()
+            .map(|frame| continuous.decode_audio(&adts, frame.id).unwrap())
+            .collect();
         let mut selected = AacDecoder::default();
-        let mut count = 0;
-        for frame in flv.frames.iter().filter(|f| f.kind == FrameKind::Audio) {
-            let expected = continuous.decode_audio(&adts, FrameId(count)).unwrap();
-            let actual = selected.decode_audio(&flv, frame.id).unwrap();
-            assert_eq!(actual, expected);
-            let analysis = actual.analysis();
+        for (bytes, expected_count) in [
+            (build_demo_flv_bytes(), 5),
+            (crate::build_decodable_demo_flv_bytes(), 6),
+        ] {
+            let flv = AnalysisSession::from_bytes("tones.flv", bytes, None).unwrap();
+            let audio: Vec<_> = flv
+                .frames
+                .iter()
+                .filter(|f| f.kind == FrameKind::Audio)
+                .map(|f| f.id)
+                .collect();
+            assert_eq!(audio.len(), expected_count);
+            for (id, expected) in audio.into_iter().zip(&reference) {
+                let actual = selected.decode_audio(&flv, id).unwrap();
+                assert_eq!(&actual, expected);
+                assert_seek_matches(&decode(&flv, id), expected);
+            }
+        }
+        // Backwards and cross-source requests must not reuse a future overlap window.
+        for index in [4, 2, 0, 6, 3, 7, 5, 1] {
+            let seek = selected.decode_audio(&adts, FrameId(index)).unwrap();
+            assert_seek_matches(&seek, &reference[index as usize]);
+        }
+    }
+
+    fn assert_seek_matches(seek: &DecodedAudioChunk, expected: &DecodedAudioChunk) {
+        assert_eq!(seek.sample_rate, expected.sample_rate);
+        assert_eq!(seek.channels, expected.channels);
+        assert_eq!(seek.samples.len(), expected.samples.len());
+        assert!(
+            seek.samples
+                .iter()
+                .zip(&expected.samples)
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
+    }
+
+    #[test]
+    fn demo_levels_and_staggered_bursts_match_ffmpeg() {
+        // (RMS, peak) per channel from independent FFmpeg f32le decoding.
+        let levels = [
+            [(0.388, 0.720), (0.167, 0.309)],
+            [(0.127, 0.183), (0.459, 0.651)],
+            [(0.3182, 0.774), (0.237, 0.575)],
+            [(0.001, 0.012), (0.001, 0.002)],
+            [(0.150, 0.818), (0.120, 0.667)],
+            [(0.294, 0.685), (0.196, 0.472)],
+            [(0.170, 0.241), (0.424, 0.600)],
+            [(0.254, 0.360), (0.085, 0.121)],
+        ];
+        let session = adts();
+        assert_eq!(session.frames.len(), levels.len());
+        let mut decoder = AacDecoder::default();
+        for (i, expected) in levels.into_iter().enumerate() {
+            let chunk = decoder.decode_audio(&session, FrameId(i as u32)).unwrap();
+            let analysis = chunk.analysis();
             assert_eq!(analysis.sample_rate, 48_000);
             assert_eq!(analysis.samples_per_channel, 1024);
             assert_eq!(analysis.channels.len(), 2);
-            // Independently measured with FFmpeg. The first window has no prior overlap.
-            let left = &analysis.channels[0];
-            let right = &analysis.channels[1];
-            assert!(left.peak > 0.55 && right.peak > 0.2);
-            if count > 0 {
-                assert!((left.rms - 0.459).abs() < 0.02, "left {}", left.rms);
-                assert!((right.rms - 0.198).abs() < 0.02, "right {}", right.rms);
-                assert!((left.peak - 0.65).abs() < 0.05);
-                assert!((right.peak - 0.28).abs() < 0.05);
+            for (ch, (rms, peak)) in expected.into_iter().enumerate() {
+                let actual = &analysis.channels[ch];
+                assert!(
+                    (actual.rms - rms).abs() < 0.005,
+                    "frame {i}, channel {ch}, RMS {}",
+                    actual.rms
+                );
+                assert!(
+                    (actual.peak - peak).abs() < 0.02,
+                    "frame {i}, channel {ch}, peak {}",
+                    actual.peak
+                );
+                if i < 2 {
+                    let hz = [[375., 1125.], [1500., 281.25]][i][ch];
+                    assert!((actual.spectrum.peak_hz.unwrap() - hz).abs() < 3.);
+                }
+                if i == 4 {
+                    // Locate each pulse in interleaved PCM, independent of the UI bins.
+                    let (stereo, remainder) = chunk.samples.as_chunks::<2>();
+                    assert!(remainder.is_empty());
+                    let (pos, _) = stereo
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a[ch].abs().total_cmp(&b[ch].abs()))
+                        .unwrap();
+                    assert!(pos.abs_diff([256, 768][ch]) < 32);
+                }
             }
-            let seek = decode(&flv, frame.id);
-            assert!(
-                seek.samples
-                    .iter()
-                    .zip(&actual.samples)
-                    .all(|(a, b)| (a - b).abs() < 1e-5)
-            );
-            count += 1;
-        }
-        assert!(count > 3);
-        // Backwards and cross-source requests must not reuse a future overlap window.
-        for index in [4, 2, 0, 6] {
-            let id = FrameId(index);
-            assert_eq!(selected.decode_audio(&adts, id).unwrap(), decode(&adts, id));
         }
     }
 

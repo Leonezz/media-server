@@ -23,16 +23,36 @@ use flv_formats::{
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 
-/// Eight 48 kHz stereo AAC-LC frames in ADTS. The left sine is 375 Hz at
-/// amplitude 0.65 and the right sine is 1125 Hz at 0.28. Keep packets 3..11
-/// to skip encoder priming and startup transients. Generated with FFmpeg 7.1.1
-/// from the repository root:
+/// Eight stereo AAC-LC frames in ADTS (48 kHz, 1024 samples per channel).
+/// The first six alternate the dominant channel, sweep in opposite directions,
+/// dip to near silence, pulse at different times, then crossfade. One cycle per
+/// frame is 46.875 Hz. Drop the encoder delay and two warm-up frames. Disable
+/// noise substitution so short seeks reproduce the same PCM as sequential play.
+/// Regenerate from the repository root with Python 3 and FFmpeg 7.1.1.
 ///
 /// ```sh
-/// ffmpeg -hide_banner -loglevel error -f lavfi \
-///   -i 'aevalsrc=0.65*sin(2*PI*375*t)|0.28*sin(2*PI*1125*t):s=48000:d=0.3' \
-///   -c:a aac -profile:a aac_low -b:a 128k -aac_pns 0 -aac_ms 0 \
-///   -bsf:a 'noise=drop=lt(n\,3)+gte(n\,11)' -f adts analyzer/core/src/demo_stereo.aac
+/// python3 - <<'PY' | ffmpeg -v error -f f32le -ar 48000 -ac 2 -i pipe:0 \
+///   -c:a aac -profile:a aac_low -b:a 192k -aac_coder fast \
+///   -aac_pns 0 -aac_ms 0 -aac_is 0 -aac_tns 0 \
+///   -bsf:a 'noise=drop=lt(n\,3)' -f adts -y analyzer/core/src/demo_stereo.aac
+/// import math, struct, sys
+/// for n in range(10 * 1024):
+///     i, j = divmod(n, 1024)
+///     x = j / 1024
+///     def s(cycles): return math.sin(math.tau * cycles * x)
+///     def burst(at): return math.exp(-((x - at) / 0.05) ** 2)
+///     stereo = [
+///         (.65 * s(8), .28 * s(24)),
+///         (.18 * s(32), .65 * s(6)),
+///         (.78 * x * s(4 + 16*x), .58 * (1-x) * s(36 - 16*x)),
+///         (.001 * s(12), .002 * s(18)),
+///         (.85 * burst(.25) * s(26), .68 * burst(.75) * s(40)),
+///         (.72 * (1-x) * s(5), .48 * x * s(14)),
+///         (.24 * s(22), .6 * s(12)),
+///         (.36 * s(15), .12 * s(3)),
+///     ][max(0, i - 2)]
+///     sys.stdout.buffer.write(struct.pack('<ff', *stereo))
+/// PY
 /// ```
 pub const DEMO_AAC_ADTS: &[u8] = include_bytes!("demo_stereo.aac");
 

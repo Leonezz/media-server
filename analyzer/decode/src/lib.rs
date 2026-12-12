@@ -1,13 +1,17 @@
 mod aac;
+mod context;
 pub mod demo;
 #[cfg(test)]
 mod diagnostic;
 pub mod errors;
 pub mod frame;
 pub mod openh264_backend;
+mod opus;
+mod spectrum;
 pub mod traits;
 
 pub use aac::AacDecoder;
+pub use context::{AudioContext, AudioSpan, analyze_audio_context};
 pub use demo::build_decodable_demo_flv_bytes;
 pub use errors::{DecodeError, DecodeResult};
 pub use frame::{
@@ -15,7 +19,35 @@ pub use frame::{
     YuvHistogram, yuv_bt709_to_rgb,
 };
 pub use openh264_backend::HybridVideoDecoder;
+pub use opus::OpusDecoder;
+pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
+
+/// Codec state belongs to one session. Each backend validates its own input
+/// framing and restores its prediction state after non-sequential selections.
+#[derive(Default)]
+pub struct SessionAudioDecoder {
+    aac: AacDecoder,
+    opus: OpusDecoder,
+}
+
+impl AudioDecoder for SessionAudioDecoder {
+    fn decode_audio(
+        &mut self,
+        session: &analyzer_core::AnalysisSession,
+        id: analyzer_core::FrameId,
+    ) -> DecodeResult<DecodedAudioChunk> {
+        let frame = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
+        match &frame.codec {
+            analyzer_core::CodecKind::Aac => self.aac.decode_audio(session, id),
+            analyzer_core::CodecKind::Opus => self.opus.decode_audio(session, id),
+            other => Err(DecodeError::UnsupportedTrack(format!(
+                "No audio decoder for {}",
+                other.short_name()
+            ))),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

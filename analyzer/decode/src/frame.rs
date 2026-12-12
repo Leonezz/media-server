@@ -201,6 +201,7 @@ pub struct ChannelAnalysis {
     pub rms: f32,
     /// Signed min/max pairs over consecutive sample intervals.
     pub waveform: Vec<(f32, f32)>,
+    pub spectrum: crate::Spectrum,
 }
 
 impl DecodedAudioChunk {
@@ -208,6 +209,7 @@ impl DecodedAudioChunk {
         let stride = usize::from(self.channels);
         let frames = self.samples.len().checked_div(stride).unwrap_or(0);
         let bins = frames.min(512);
+        let mut fft = crate::spectrum::SpectrumAnalyzer::new(frames);
         let channels = (0..stride)
             .map(|channel| {
                 let mut peak = 0.0_f32;
@@ -232,6 +234,7 @@ impl DecodedAudioChunk {
                     peak,
                     rms,
                     waveform,
+                    spectrum: fft.measure(self, channel),
                 }
             })
             .collect();

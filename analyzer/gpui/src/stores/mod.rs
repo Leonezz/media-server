@@ -1,4 +1,6 @@
+mod audio_context;
 pub mod engine_store;
+mod playback;
 pub mod viewport;
 
 use std::collections::{HashMap, HashSet};
@@ -7,7 +9,9 @@ use analyzer_app::{AppCommand, SessionId, SessionState, WorkspaceEngine};
 use analyzer_core::SourceId;
 use gpui::{App, Entity, Window};
 
+pub use audio_context::AudioContextStore;
 pub use engine_store::EngineStore;
+pub(crate) use playback::{ListenChannel, PlaybackStatus};
 pub use viewport::ViewportStore;
 
 /// Shared command dispatcher bundle injected into GPUI panels and presenters.
@@ -15,6 +19,7 @@ pub use viewport::ViewportStore;
 pub struct AppServices {
     pub engine: Entity<EngineStore>,
     pub viewport: Entity<ViewportStore>,
+    pub audio_context: Entity<AudioContextStore>,
 }
 
 impl AppServices {
