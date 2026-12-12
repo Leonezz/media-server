@@ -68,6 +68,12 @@ pub fn hevc_nalu_label(ty: HevcNaluType, len: usize) -> String {
         HevcNaluType::SpsNut => "SPS",
         HevcNaluType::PpsNut => "PPS",
         HevcNaluType::AudNut => "AUD",
+        HevcNaluType::EosNut => "End of sequence",
+        HevcNaluType::EobNut => "End of bitstream",
+        HevcNaluType::FdNut => "Filler data",
+        HevcNaluType::BlaWLp | HevcNaluType::BlaWRadl | HevcNaluType::BlaNLp => "BLA",
+        HevcNaluType::IdrWRadl | HevcNaluType::IdrNLp => "IDR",
+        HevcNaluType::CraNut => "CRA",
         _ => return format!("HEVC NALU type {} ({len}B)", ty.as_u8()),
     };
     format!("HEVC {name} (type {}, {len}B)", ty.as_u8())
@@ -101,10 +107,12 @@ fn index_nalu(
         let nal_type = ty.as_u8();
         let frame_kind = if ty.is_parameter_set() {
             FrameKind::Config
-        } else if ty.is_idr() || ty == HevcNaluType::CraNut {
+        } else if matches!(nal_type, 16..=21) {
             FrameKind::VideoKey
-        } else {
+        } else if ty.is_vcl() {
             FrameKind::VideoDelta
+        } else {
+            FrameKind::Script
         };
         (
             SubUnitKind::HevcNalu { nal_type },

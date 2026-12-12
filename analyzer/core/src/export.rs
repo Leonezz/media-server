@@ -120,7 +120,7 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
                     out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
                 }
             }
-            if session.format == InputFormat::AnnexBH264 {
+            if session.format.is_annex_b() {
                 // The selected access units occupy one contiguous source
                 // span. Preserve empty start codes between pictures and at
                 // the file edges, even though they have no media frame.

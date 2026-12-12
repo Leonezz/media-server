@@ -13,7 +13,7 @@ use wire_codec::{
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     params::{HevcPps, HevcSps, HevcVps},
-    slice::{HevcParameterSets, SlicePps, SliceSps, inspect_slice},
+    slice::{HevcParameterSets, SlicePps, SliceSps, inspect_slice, is_base_slice},
 };
 
 /// Closed 6-bit ITU-T H.265 Table 7-1 NAL unit type (`0..=63`).
@@ -495,11 +495,7 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
                     codec_h26x::inspect_sei(&payload)
                 }
                 HevcNaluType::AudNut => codec_h26x::inspect_aud(&payload, true),
-                ty if header.layer_id == HevcLayerId::BASE
-                    && matches!(ty.as_u8(), 0..=9 | 16..=21) =>
-                {
-                    inspect_slice(&payload, ty, sets)
-                }
+                _ if is_base_slice(header) => inspect_slice(&payload, header, sets),
                 _ => return Ok(Self { header, payload }),
             };
             c.mount_subtree_here(start as u32, tree);

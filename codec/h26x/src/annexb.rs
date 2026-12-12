@@ -6,6 +6,14 @@ use wire_codec::{
     ByteCursor, StructSchema, WireCodecError, WireCodecResult, WireInspect, WireSchema,
 };
 
+/// How a codec's picture boundary detector associates a NAL with its neighbours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NalPlacement {
+    Start,
+    AfterPrefix,
+    SamePicture,
+}
+
 #[derive(WireSchema)]
 #[wire(name = "annex_b")]
 #[wire_transient(start_code, hex)]

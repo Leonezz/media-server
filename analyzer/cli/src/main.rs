@@ -296,8 +296,14 @@ fn render_inspect_report(
     if let Some(err) = &view.error_message {
         out.push_str(&format!("Parse status: ERROR ({err})\n"));
     }
+    let codec = session
+        .frame(frame_id)
+        .map_or("Video", |frame| frame.codec.short_name());
     if let Some(picture) = session.picture_references(frame_id) {
-        out.push_str(&format!("H.264 picture: {picture}\n"));
+        out.push_str(&format!("{codec} picture: {picture}\n"));
+        if let Some(rps) = picture.rps_summary() {
+            out.push_str(&format!("  {rps}\n"));
+        }
         for (index, slice) in picture.slices.iter().enumerate() {
             out.push_str(&format!(
                 "  Slice {}/{} (candidate frames): {slice}\n",
@@ -306,7 +312,7 @@ fn render_inspect_report(
             ));
         }
     } else if let Some(reason) = session.reference_error(frame_id) {
-        out.push_str(&format!("H.264 references unavailable: {reason}\n"));
+        out.push_str(&format!("{codec} references unavailable: {reason}\n"));
     }
     out.push_str(&format_syntax_tree_text(&view.tree));
     Ok(out)

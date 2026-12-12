@@ -44,10 +44,33 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 #[wire_computed(num_pic_total_curr)]
 struct Rps;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ShortTermPic {
-    delta_poc: i32,
-    used: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortTermPic {
+    pub delta_poc: i32,
+    pub used: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LongTermPic {
+    pub poc_lsb: u16,
+    /// Accumulated DeltaPocMsbCycleLt, or None for LSB-only matching.
+    pub delta_msb_cycle: Option<u32>,
+    pub used: bool,
+}
+
+/// Derived references in S0/S1 and long-term syntax order. Unused entries
+/// still determine which pictures are retained for future decoding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SliceRps {
+    pub short_term: Vec<ShortTermPic>,
+    pub long_term: Vec<LongTermPic>,
+}
+
+impl SliceRps {
+    pub(crate) fn num_pic_total_curr(&self) -> u32 {
+        (self.short_term.iter().filter(|p| p.used).count()
+            + self.long_term.iter().filter(|p| p.used).count()) as u32
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +115,7 @@ impl ReferenceSets {
     }
 
     /// Called immediately after slice_pic_order_cnt_lsb for non-IDR pictures.
-    pub(super) fn decode_slice<C: BitCursor>(&self, b: &mut C) -> HevcCodecResult<u32> {
+    pub(super) fn decode_slice<C: BitCursor>(&self, b: &mut C) -> HevcCodecResult<SliceRps> {
         let f = Rps::F;
         let from_sps = b.try_map_bit(f.short_term_ref_pic_set_sps_flag, |flag| {
             if flag && self.short_term.is_empty() {
@@ -102,17 +125,15 @@ impl ReferenceSets {
             }
             Ok(flag)
         })?;
-        let inline;
-        let short = if from_sps {
+        let short_term = if from_sps {
             let idx = read_index(b, f.short_term_ref_pic_set_idx, self.short_term.len())?;
-            &self.short_term[idx]
+            self.short_term[idx].clone()
         } else {
-            inline = short_term_set(b, &self.short_term, true)?;
-            &inline
+            short_term_set(b, &self.short_term, true)?
         };
-        let mut total = short.iter().filter(|p| p.used).count() as u32;
+        let mut long_term = Vec::new();
         if let Some(candidates) = &self.long_term {
-            let available = MAX_REFS - short.len() as u32;
+            let available = MAX_REFS - short_term.len() as u32;
             let from_sps = if candidates.is_empty() {
                 0
             } else {
@@ -123,27 +144,47 @@ impl ReferenceSets {
                 )?
             };
             let direct = bounded_ue(b, f.num_long_term_pics, available - from_sps)?;
+            let mut cycle = 0;
             for i in 0..from_sps + direct {
-                let used = b.scope_indexed(f.long_term_ref_pic, i, |b| {
-                    let used = if i < from_sps {
+                // SPS and explicit entries have independent cumulative deltas.
+                // An absent cycle contributes zero but requires LSB-only lookup.
+                if i == from_sps {
+                    cycle = 0;
+                }
+                long_term.push(b.scope_indexed(f.long_term_ref_pic, i, |b| {
+                    let (poc_lsb, used) = if i < from_sps {
                         let idx = read_index(b, f.lt_idx_sps, candidates.len())?;
-                        candidates[idx].1
+                        candidates[idx]
                     } else {
-                        b.bits(f.poc_lsb_lt, self.poc_lsb_bits)?;
-                        b.bit(f.used_by_curr_pic_lt_flag)?
+                        (
+                            b.u16_bits(f.poc_lsb_lt, self.poc_lsb_bits)?,
+                            b.bit(f.used_by_curr_pic_lt_flag)?,
+                        )
                     };
-                    if b.bit(f.delta_poc_msb_present_flag)? {
-                        bounded_ue(b, f.delta_poc_msb_cycle_lt, 1 << (32 - self.poc_lsb_bits))?;
-                    }
-                    Ok::<_, WireCodecError>(used)
-                })?;
-                total += u32::from(used);
+                    let delta_msb_cycle = if b.bit(f.delta_poc_msb_present_flag)? {
+                        // At most 15 deltas, each no larger than 2^28.
+                        cycle +=
+                            bounded_ue(b, f.delta_poc_msb_cycle_lt, 1 << (32 - self.poc_lsb_bits))?;
+                        Some(cycle)
+                    } else {
+                        None
+                    };
+                    Ok::<_, WireCodecError>(LongTermPic {
+                        poc_lsb,
+                        delta_msb_cycle,
+                        used,
+                    })
+                })?);
             }
         }
+        let rps = SliceRps {
+            short_term,
+            long_term,
+        };
         b.computed(f.num_pic_total_curr, || {
-            (SyntaxValue::UInt(total.into()), None)
+            (SyntaxValue::UInt(rps.num_pic_total_curr().into()), None)
         });
-        Ok(total)
+        Ok(rps)
     }
 }
 
@@ -274,10 +315,11 @@ mod tests {
         w.write_bits(4, 0xa).unwrap(); // sentinel for the fields after the RPS
         let raw = w.into_ebsp_bytes();
         let mut plain = RbspBitReader::new(&raw);
-        assert_eq!(sets.decode_slice(&mut plain).unwrap(), expected);
+        let decoded = sets.decode_slice(&mut plain).unwrap();
+        assert_eq!(decoded.num_pic_total_curr(), expected);
         assert_eq!(plain.read_bits(4).unwrap(), 0xa);
         let report = inspect_rbsp(Rps::SCHEMA.root, &raw, |b| sets.decode_slice(b));
-        assert_eq!(report.parsed.unwrap(), expected);
+        assert_eq!(report.parsed.unwrap(), decoded);
         let tree = report.tree;
         assert!(tree.diagnostics.is_empty());
         assert_eq!(tree.root().unwrap().span.effective_bits, end);
@@ -390,6 +432,57 @@ mod tests {
                 .value,
             SyntaxValue::UInt(17)
         );
+    }
+
+    #[test]
+    fn long_term_cycles_accumulate_within_each_group_including_absent_deltas() {
+        let sets = ReferenceSets {
+            poc_lsb_bits: 8,
+            short_term: vec![vec![]],
+            long_term: Some(vec![(9, true), (7, false), (5, true)]),
+        };
+        let mut w = MsbBitWriter::new();
+        w.write_bit(true); // sole SPS short-term set
+        w.write_ue(3).unwrap();
+        w.write_ue(3).unwrap();
+        for (i, delta) in [Some(1), None, Some(2)].into_iter().enumerate() {
+            w.write_bits(2, i as u64).unwrap();
+            w.write_bit(delta.is_some());
+            if let Some(delta) = delta {
+                w.write_ue(delta).unwrap();
+            }
+        }
+        // Reset before the first explicit entry, even with its flag clear.
+        for (lsb, delta) in [(4, None), (3, Some(0)), (2, Some(2))] {
+            w.write_bits(8, lsb).unwrap();
+            w.write_bit(true);
+            w.write_bit(delta.is_some());
+            if let Some(delta) = delta {
+                w.write_ue(delta).unwrap();
+            }
+        }
+        let raw = w.into_ebsp_bytes();
+        let rps = sets.decode_slice(&mut RbspBitReader::new(&raw)).unwrap();
+        assert!(
+            rps.long_term
+                .iter()
+                .map(|p| (p.poc_lsb, p.delta_msb_cycle, p.used))
+                .eq([
+                    (9, Some(1), true),
+                    (7, None, false),
+                    (5, Some(3), true),
+                    (4, None, true),
+                    (3, Some(0), true),
+                    (2, Some(2), true),
+                ])
+        );
+        let report = inspect_rbsp(Rps::SCHEMA.root, &raw, |b| sets.decode_slice(b));
+        assert_eq!(report.parsed.unwrap(), rps);
+        let field = report
+            .tree
+            .find_by_path("long_term_ref_pic[2].delta_poc_msb_cycle_lt")
+            .unwrap();
+        assert_eq!(field.value, SyntaxValue::UInt(2)); // wire delta, not cumulative
     }
 
     #[test]

@@ -5,19 +5,22 @@ mod parameters;
 mod references;
 
 pub(crate) use parameters::{SlicePps, SliceSps};
+pub use references::{LongTermPic, ShortTermPic, SliceRps};
 
 use std::sync::Arc;
 
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     BitCursor, FieldSpec, InspectLabel, RbspBitReader, SyntaxTree, SyntaxValue, WireCodecError,
-    WireCodecResult, WireDecode, WireSchema, inspect_rbsp,
+    WireCodecResult, WireDecode, WireSchema,
+    inspect::{OwnedRbspBitReader, TracedBitSource},
+    inspect_rbsp,
 };
 
 use crate::{
-    errors::HevcCodecResult,
+    errors::{HevcCodecError, HevcCodecResult},
     hvcc::HevcDecoderConfigurationRecord,
-    nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType},
     params::{HevcChromaFormatIdc, HevcPpsId, HevcVps},
     ptl::HevcProfileIdc,
 };
@@ -47,6 +50,23 @@ fn update<T: Eq, const N: usize>(table: &mut SetTable<T, N>, id: u8, value: T) -
 }
 
 impl HevcParameterSets {
+    /// Parse one complete base-layer VCL NAL (including its two-byte header,
+    /// without framing). Only the segment header is read, never the CABAC data.
+    pub fn parse_slice(&self, nal: &[u8]) -> HevcCodecResult<SliceSegment> {
+        let (&bytes, body) = nal
+            .split_first_chunk::<2>()
+            .ok_or(HevcCodecError::TruncatedNalHeader)?;
+        let header = HevcNaluHeader::from_bytes(bytes)?;
+        if !is_base_slice(header) {
+            return Err(WireCodecError::InvalidData("expected a base-layer HEVC slice").into());
+        }
+        let mut reader = OwnedRbspBitReader::new(body);
+        let parsed = decode_header(&mut reader, header, self)?
+            .ok_or(WireCodecError::InvalidData("missing HEVC PPS or SPS"))?;
+        validate_header_escape(&body[..reader.wire_pos(0).byte as usize])?;
+        Ok(parsed)
+    }
+
     pub fn from_hvcc(record: &HevcDecoderConfigurationRecord) -> Self {
         let mut sets = Self::default();
         for array in &record.arrays {
@@ -93,11 +113,34 @@ impl HevcParameterSets {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, InspectLabel)]
-enum SliceType {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+pub enum SliceType {
     B,
     P,
     I,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceSegment {
+    pub nal_type: HevcNaluType,
+    pub temporal_id: u8,
+    pub pps_id: u8,
+    /// CTB address in raster scan order. Zero identifies the first segment.
+    pub address: u64,
+    /// Dependent segments inherit their preceding independent header.
+    pub independent: Option<IndependentSlice>,
+    pub(crate) sps: Arc<SliceSps>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndependentSlice {
+    pub slice_type: SliceType,
+    pub poc_lsb: u16,
+    pub rps: SliceRps,
+    /// Actual active counts for L0 and L1. Unused lists have count zero.
+    pub active_refs: [u8; 2],
+    /// Indices into RefPicListTemp0/1. An empty vector keeps default order.
+    pub modifications: [Vec<u8>; 2],
 }
 
 #[derive(WireSchema)]
@@ -174,23 +217,44 @@ enum SliceType {
 #[wire_computed(missing_parameter_set)]
 struct SliceHeader;
 
+pub(crate) fn is_base_slice(header: HevcNaluHeader) -> bool {
+    header.layer_id == HevcLayerId::BASE && matches!(header.nal_unit_type.as_u8(), 0..=9 | 16..=21)
+}
+
+// Only check the byte-aligned header, never scan the coded picture.
+fn validate_header_escape(prefix: &[u8]) -> HevcCodecResult<()> {
+    for (i, bytes) in prefix.windows(3).enumerate() {
+        if matches!(bytes, [0, 0, 0..=2])
+            || (bytes == [0, 0, 3] && prefix.get(i + 3).is_none_or(|&next| next > 3))
+        {
+            return Err(WireCodecError::InvalidData("invalid HEVC slice header escape").into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect_slice(
     payload: &[u8],
-    ty: HevcNaluType,
+    header: HevcNaluHeader,
     sets: &HevcParameterSets,
 ) -> SyntaxTree {
     inspect_rbsp(SliceHeader::F.slice_segment_header, payload, |b| {
-        decode_header(b, ty, sets)
+        if decode_header(b, header, sets)?.is_some() {
+            validate_header_escape(&payload[..b.current_pos().byte as usize])?;
+        }
+        Ok::<_, HevcCodecError>(())
     })
     .tree
 }
 
 fn decode_header<C: BitCursor>(
     b: &mut C,
-    ty: HevcNaluType,
+    header: HevcNaluHeader,
     sets: &HevcParameterSets,
-) -> HevcCodecResult<()> {
+) -> HevcCodecResult<Option<SliceSegment>> {
     let f = SliceHeader::F;
+    let ty = header.nal_unit_type;
+    let temporal_id = header.temporal_id_plus1.temporal_id();
     let first = b.bit(f.first_slice_segment_in_pic_flag)?;
     if ty.is_irap() {
         b.bit(f.no_output_of_prior_pics_flag)?;
@@ -204,28 +268,43 @@ fn decode_header<C: BitCursor>(
         b.computed(f.missing_parameter_set, || {
             (SyntaxValue::Text(format!("PPS {}", id.get()).into()), None)
         });
-        return Ok(());
+        return Ok(None);
     };
     let sps = sets
         .sps
         .as_ref()
-        .and_then(|t| t[usize::from(pps.pps.sps_id.get())].as_deref());
+        .and_then(|t| t[usize::from(pps.pps.sps_id.get())].as_ref());
     let missing_sps = || {
         (
             SyntaxValue::Text(format!("SPS {}", pps.pps.sps_id.get()).into()),
             None,
         )
     };
+    let finish = |b: &mut C, sps: &Arc<SliceSps>, address, independent| {
+        finish_header(b, sps, pps)?;
+        if temporal_id > sps.sps.max_sub_layers_minus1.get() || (ty.is_irap() && temporal_id != 0) {
+            return Err(WireCodecError::InvalidData("invalid HEVC slice temporal ID").into());
+        }
+        Ok(Some(SliceSegment {
+            nal_type: ty,
+            temporal_id,
+            pps_id: id.get(),
+            address,
+            independent,
+            sps: Arc::clone(sps),
+        }))
+    };
+    let mut address = 0;
     if !first {
         let dependent = pps.pps.dependent_slice_segments_enabled_flag
             && b.bit(f.dependent_slice_segment_flag)?;
         let Some(sps) = sps else {
             b.computed(f.missing_parameter_set, missing_sps);
-            return Ok(());
+            return Ok(None);
         };
         let count = sps.pic_size_in_ctbs;
         let bits = u64::BITS - (count - 1).leading_zeros();
-        b.try_map_bits(f.slice_segment_address, bits, |address| {
+        address = b.try_map_bits(f.slice_segment_address, bits, |address| {
             if address == 0 || address >= count {
                 return Err(WireCodecError::InvalidData(
                     "invalid HEVC non-first slice address",
@@ -234,7 +313,7 @@ fn decode_header<C: BitCursor>(
             Ok(address)
         })?;
         if dependent {
-            return finish_header(b, sps, pps);
+            return finish(b, sps, address, None);
         }
     }
     for i in 0..u32::from(pps.pps.num_extra_slice_header_bits.get()) {
@@ -253,7 +332,7 @@ fn decode_header<C: BitCursor>(
     }
     let Some(sps) = sps else {
         b.computed(f.missing_parameter_set, missing_sps);
-        return Ok(());
+        return Ok(None);
     };
     if sps.sps.separate_colour_plane_flag {
         b.try_map_bits(f.colour_plane_id, 2, |v| match v {
@@ -261,9 +340,11 @@ fn decode_header<C: BitCursor>(
             _ => Err(WireCodecError::InvalidData("invalid HEVC colour_plane_id")),
         })?;
     }
-    if !ty.is_idr() {
-        b.bits(f.slice_pic_order_cnt_lsb, sps.poc_lsb_bits)?;
-    }
+    let poc_lsb = if ty.is_idr() {
+        0
+    } else {
+        b.u16_bits(f.slice_pic_order_cnt_lsb, sps.poc_lsb_bits)?
+    };
     // Screen-content streams may signal more fields via SPS extensions. Do not
     // let unparsed extensions shift the quantizer and CABAC boundary.
     if matches!(
@@ -275,24 +356,31 @@ fn decode_header<C: BitCursor>(
         )
         .into());
     }
-    let (total_curr, temporal_mvp) = if ty.is_idr() {
-        (0, false)
+    let (rps, temporal_mvp) = if ty.is_idr() {
+        (SliceRps::default(), false)
     } else {
-        let count = sps.rps.decode_slice(b)?;
+        let rps = sps.rps.decode_slice(b)?;
         let enabled =
             sps.sps_temporal_mvp_enabled_flag && b.bit(f.slice_temporal_mvp_enabled_flag)?;
-        (count, enabled)
+        (rps, enabled)
     };
     let chroma = !sps.sps.separate_colour_plane_flag
         && sps.sps.chroma_format_idc != HevcChromaFormatIdc::Monochrome;
     let sao_luma = sps.sample_adaptive_offset_enabled_flag && b.bit(f.slice_sao_luma_flag)?;
     let sao_chroma =
         sps.sample_adaptive_offset_enabled_flag && chroma && b.bit(f.slice_sao_chroma_flag)?;
+    let mut independent = IndependentSlice {
+        slice_type,
+        poc_lsb,
+        rps,
+        active_refs: [0; 2],
+        modifications: Default::default(),
+    };
     if slice_type != SliceType::I {
-        prediction(b, slice_type, pps, sps, total_curr, temporal_mvp)?;
+        prediction(b, &mut independent, pps, sps, temporal_mvp)?;
     }
     quantization_and_filters(b, sps, pps, sao_luma || sao_chroma)?;
-    finish_header(b, sps, pps)
+    finish(b, sps, address, Some(independent))
 }
 
 pub(crate) fn ue(b: &mut impl BitCursor, field: FieldSpec, max: u64) -> WireCodecResult<u64> {
@@ -328,14 +416,14 @@ pub(crate) fn se(
 
 fn prediction(
     b: &mut impl BitCursor,
-    kind: SliceType,
+    slice: &mut IndependentSlice,
     pps: &SlicePps,
     sps: &SliceSps,
-    total_curr: u32,
     temporal_mvp: bool,
 ) -> HevcCodecResult<()> {
     let f = SliceHeader::F;
-    let bi = kind == SliceType::B;
+    let bi = slice.slice_type == SliceType::B;
+    let total_curr = slice.rps.num_pic_total_curr();
     let mut counts = [
         pps.num_ref_idx_l0_default_active_minus1 + 1,
         pps.num_ref_idx_l1_default_active_minus1 + 1,
@@ -347,6 +435,7 @@ fn prediction(
         }
     }
     let lists = &counts[..if bi { 2 } else { 1 }];
+    slice.active_refs[..lists.len()].copy_from_slice(lists);
     if pps.lists_modification_present_flag && total_curr > 1 {
         b.scope(f.ref_pic_lists_modification, |c| -> WireCodecResult<()> {
             let width = u32::BITS - (total_curr - 1).leading_zeros();
@@ -366,10 +455,10 @@ fn prediction(
                 };
                 if c.bit(flag)? {
                     for i in 0..u32::from(count) {
-                        c.scope_indexed(scope, i, |c| {
+                        let index = c.scope_indexed(scope, i, |c| {
                             c.try_map_bits(entry, width, |idx| {
                                 if idx < u64::from(total_curr) {
-                                    Ok(idx)
+                                    Ok(idx as u8)
                                 } else {
                                     Err(WireCodecError::InvalidData(
                                         "HEVC reference list entry out of range",
@@ -377,6 +466,7 @@ fn prediction(
                                 }
                             })
                         })?;
+                        slice.modifications[list].push(index);
                     }
                 }
             }
@@ -581,7 +671,6 @@ mod tests {
     use super::*;
     use crate::{
         hvcc::HvccNaluStream,
-        nalu::HevcNaluHeader,
         params::{HevcExtraSliceHeaderBits, HevcPps, HevcSps, HevcSpsId},
         ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
     };
@@ -622,7 +711,9 @@ mod tests {
         );
         assert!(tree.find_by_path("slice_type").is_none());
         let mut sets = HevcParameterSets::default();
+        assert!(sets.parse_slice(&raw).is_err());
         assert!(sets.observe_bytes(HevcPps::default().to_nalu().encode_to_bytes().unwrap()));
+        assert!(sets.parse_slice(&raw).is_err());
         let without_sps = HevcNalUnit::inspect_bytes_with(raw.clone(), &sets).tree;
         assert_eq!(
             without_sps
@@ -634,6 +725,24 @@ mod tests {
         );
         assert!(without_sps.find_by_path("missing_parameter_set").is_some());
         let sets = HevcParameterSets::from_hvcc(&config());
+        let idr = sets.parse_slice(&raw).unwrap();
+        assert_eq!(idr.nal_type, HevcNaluType::IdrWRadl);
+        assert_eq!((idr.temporal_id, idr.address, idr.pps_id), (0, 0, 0));
+        assert_eq!(idr.sps.max_dec_pic_buffering, 2);
+        assert!(Arc::ptr_eq(
+            &idr.sps,
+            sets.sps.as_ref().unwrap()[0].as_ref().unwrap()
+        ));
+        assert_eq!(
+            idr.independent.unwrap(),
+            IndependentSlice {
+                slice_type: SliceType::I,
+                poc_lsb: 0,
+                rps: SliceRps::default(),
+                active_refs: [0, 0],
+                modifications: [vec![], vec![]],
+            }
+        );
         let traced = HevcNalUnit::inspect_bytes_with(raw.clone(), &sets);
         assert_eq!(
             traced.parsed.unwrap(),
@@ -737,6 +846,22 @@ mod tests {
         };
         let first = sample(false);
         let next = sample(true);
+        for (ctx, nal, kind, counts) in [
+            (&sets, &first, SliceType::B, [1, 1]),
+            (&newer, &next, SliceType::P, [1, 0]),
+        ] {
+            let segment = ctx.parse_slice(nal).unwrap().independent.unwrap();
+            assert_eq!((segment.slice_type, segment.poc_lsb), (kind, 7));
+            assert_eq!(segment.active_refs, counts);
+            assert_eq!(
+                segment.rps.short_term,
+                [ShortTermPic {
+                    delta_poc: -1,
+                    used: true
+                }]
+            );
+            assert_eq!(segment.modifications, [vec![], vec![]]);
+        }
         let mut raw = Vec::new();
         for bytes in [&first, &updated, &next] {
             raw.push(bytes.len() as u8);
@@ -780,6 +905,84 @@ mod tests {
     }
 
     #[test]
+    fn typed_slice_and_inspection_keep_both_list_edits_and_unused_references() {
+        let mut sets = HevcParameterSets::from_hvcc(&config());
+        let mut sps = sets.sequences().next().unwrap().clone();
+        sps.max_dec_pic_buffering = 5;
+        update(&mut sets.sps, 0, sps);
+        update(
+            &mut sets.pps,
+            0,
+            SlicePps {
+                lists_modification_present_flag: true,
+                ..Default::default()
+            },
+        );
+        let sample = |l1| {
+            let mut w = MsbBitWriter::new();
+            w.write_bits(3, 0b111).unwrap(); // first segment, PPS 0, B
+            w.write_bits(8, 9).unwrap();
+            w.write_bit(false); // inline RPS
+            w.write_ue(3).unwrap();
+            w.write_ue(1).unwrap();
+            for (step, used) in [(1, true), (1, false), (2, true), (1, true)] {
+                w.write_ue(step - 1).unwrap();
+                w.write_bit(used);
+            }
+            w.write_bit(true); // active count override
+            w.write_ue(2).unwrap();
+            w.write_ue(0).unwrap();
+            w.write_bit(true);
+            w.write_bits(6, 0b10_00_10).unwrap();
+            w.write_bit(true);
+            w.write_bits(2, l1).unwrap();
+            w.write_bit(false); // mvd_l1_zero_flag
+            w.write_ue(0).unwrap();
+            w.write_se(0).unwrap();
+            w.write_rbsp_trailing_bits();
+            HevcNalUnit::new(
+                HevcNaluHeader::new(HevcNaluType::TrailR),
+                w.into_ebsp_bytes(),
+            )
+            .encode_to_bytes()
+            .unwrap()
+        };
+        let nal = sample(1);
+        let slice = sets.parse_slice(&nal).unwrap().independent.unwrap();
+        assert_eq!(slice.active_refs, [3, 1]);
+        assert_eq!(slice.modifications, [vec![2, 0, 2], vec![1]]);
+        assert!(
+            slice
+                .rps
+                .short_term
+                .iter()
+                .map(|p| (p.delta_poc, p.used))
+                .eq([(-1, true), (-2, false), (-4, true), (1, true)])
+        );
+        let tree = HevcNalUnit::inspect_bytes_with(nal, &sets).tree;
+        assert_eq!(
+            tree.find_by_path("num_pic_total_curr").unwrap().value,
+            SyntaxValue::UInt(3)
+        );
+        for (list, indices) in slice.modifications.iter().enumerate() {
+            for (i, &idx) in indices.iter().enumerate() {
+                let path = format!("ref_pic_lists_modification.list{list}[{i}].list_entry_l{list}");
+                assert_eq!(
+                    tree.find_by_path(&path).unwrap().value,
+                    SyntaxValue::UInt(idx.into())
+                );
+            }
+        }
+        let invalid = sample(3);
+        assert!(sets.parse_slice(&invalid).is_err());
+        let tree = HevcNalUnit::inspect_bytes_with(invalid, &sets).tree;
+        assert_eq!(
+            tree.find_by_path("list_entry_l1").unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+
+    #[test]
     fn non_first_slice_uses_uncropped_ctb_geometry_and_the_referenced_sps() {
         let mut b = MsbBitWriter::new();
         b.write_bits(4, 0).unwrap();
@@ -799,7 +1002,7 @@ mod tests {
             b.write_ue(value).unwrap();
         }
         b.write_bit(true); // both sub-layer ordering records present
-        for value in [1, 0, 0, 1, 0, 0, 0, 2] {
+        for value in [1, 0, 0, 3, 0, 0, 0, 2] {
             // 32x32 CTBs, 3 columns x 2 rows
             b.write_ue(value).unwrap();
         }
@@ -828,6 +1031,14 @@ mod tests {
             .push(pps.to_nalu().encode_to_bytes().unwrap());
         let sets = HevcParameterSets::from_hvcc(&cfg);
         let inspect = |data: &[u8]| HevcNalUnit::inspect_slice_with(data, &sets).tree;
+        let segment = sets.parse_slice(&[2, 2, 0x35, 0x56, 0xa2, 0xee]).unwrap();
+        assert_eq!(
+            (segment.temporal_id, segment.pps_id, segment.address),
+            (1, 2, 5)
+        );
+        assert_eq!(segment.sps.max_dec_pic_buffering, 4);
+        assert_eq!(segment.independent.unwrap().poc_lsb, 10);
+        assert!(sets.parse_slice(&[2, 3, 0x35, 0x56, 0xa2, 0xee]).is_err());
         let tree = inspect(&[2, 1, 0x35, 0x56, 0xa2, 0xee]);
         assert!(tree.diagnostics.is_empty());
         let addr = tree.find_by_path("slice_segment_address").unwrap();
@@ -845,6 +1056,9 @@ mod tests {
         assert_eq!(poc.value, SyntaxValue::UInt(10));
         assert_eq!(poc.span.end, BitPos::new(4, 4));
         let dependent = inspect(&[2, 1, 0x3d, 0x80]);
+        let segment = sets.parse_slice(&[2, 1, 0x3d, 0x80]).unwrap();
+        assert_eq!((segment.pps_id, segment.address), (2, 5));
+        assert!(segment.independent.is_none());
         assert!(dependent.diagnostics.is_empty());
         assert!(dependent.find_by_path("slice_type").is_none());
         assert!(dependent.find_by_path("slice_qp_y").is_none());
@@ -869,6 +1083,7 @@ mod tests {
             ),
             (&[2, 1, 0x35, 0x08], "slice_type", NodeStatus::Invalid),
         ] {
+            assert!(sets.parse_slice(raw).is_err());
             let bad = inspect(raw);
             let field = bad.find_by_path(name).unwrap();
             assert_eq!(field.status, status);
@@ -904,6 +1119,15 @@ mod tests {
             report.tree.diagnostics
         );
         let field = |path| report.tree.find_by_path(path).unwrap();
+        let slice = sets.parse_slice(&raw).unwrap().independent.unwrap();
+        assert_eq!(slice.slice_type, SliceType::B);
+        assert_eq!(slice.rps.num_pic_total_curr(), 4);
+        assert_eq!(
+            field("slice_pic_order_cnt_lsb").value,
+            SyntaxValue::UInt(slice.poc_lsb.into())
+        );
+        assert!(sets.parse_slice(&raw[..20]).is_err());
+        assert!(sets.parse_slice(&raw[..21]).is_ok());
         assert_eq!(field("num_pic_total_curr").value, SyntaxValue::UInt(4));
         assert_eq!(
             field("slice_temporal_mvp_enabled_flag").value,
@@ -1040,6 +1264,30 @@ mod tests {
             BitPos::from_byte(raw.len())
         );
         assert!(!tree.ebsp_escapes.is_empty());
+        let parsed = sets.parse_slice(&raw).unwrap();
+        let mut unescaped = raw.to_vec();
+        unescaped.remove(tree.ebsp_escapes[0] as usize);
+        assert!(sets.parse_slice(&unescaped).is_err());
+        let mut with_tail = raw.to_vec();
+        with_tail.extend_from_slice(&[0, 0, 3, 9]);
+        assert_eq!(sets.parse_slice(&with_tail).unwrap(), parsed);
+    }
+
+    #[test]
+    fn typed_segment_rejects_non_base_invalid_and_non_slice_nals() {
+        let sets = HevcParameterSets::from_hvcc(&config());
+        for nal in [
+            &[0x26][..],
+            &[0x26, 1],
+            &[0xa6, 1, 0xef],
+            &[0x26, 0, 0xef],
+            &[0x26, 9, 0xef],
+            &[0x26, 2, 0xef],
+            &[0x2c, 1, 0xef],
+            &[0x42, 1, 0xef],
+        ] {
+            assert!(sets.parse_slice(nal).is_err(), "{nal:02x?}");
+        }
     }
 
     #[test]

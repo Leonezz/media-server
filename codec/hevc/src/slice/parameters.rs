@@ -80,6 +80,8 @@ pub(crate) struct SliceSps {
     #[wire(skip)]
     pub(crate) poc_lsb_bits: u32,
     #[wire(skip)]
+    pub(crate) max_dec_pic_buffering: u8,
+    #[wire(skip)]
     pub(crate) pic_size_in_ctbs: u64,
     #[wire(skip)]
     pub(super) pic_height_in_ctbs: u64,
@@ -105,12 +107,13 @@ impl SliceSps {
         })?;
         let all = b.bit(f.sps_sub_layer_ordering_info_present_flag)?;
         let max = u32::from(sps.max_sub_layers_minus1.get());
+        let mut max_dec_pic_buffering = 0;
         for layer in (if all { 0 } else { max })..=max {
-            b.scope_indexed(f.sub_layer_ordering, layer, |r| {
+            max_dec_pic_buffering = b.scope_indexed(f.sub_layer_ordering, layer, |r| {
                 let buffering = ue(r, f.sps_max_dec_pic_buffering_minus1, 15)?;
                 ue(r, f.sps_max_num_reorder_pics, buffering)?;
                 ue(r, f.sps_max_latency_increase_plus1, u64::from(u32::MAX) - 1)?;
-                Ok::<_, HevcCodecError>(())
+                Ok::<_, HevcCodecError>(buffering as u8 + 1)
             })?;
         }
         let min_log2 = b.try_map_ue(f.log2_min_luma_coding_block_size_minus3, |v| {
@@ -189,6 +192,7 @@ impl SliceSps {
         Ok(Self {
             sps,
             poc_lsb_bits,
+            max_dec_pic_buffering,
             pic_size_in_ctbs: cols * rows,
             pic_height_in_ctbs: rows,
             sample_adaptive_offset_enabled_flag,

@@ -538,11 +538,11 @@ impl AnalysisSession {
 
         let outer = frame.byte_range.clone();
         let mut slots = Vec::new();
-        let grouped_avc = self.format == InputFormat::AnnexBH264 && frame.packet_ids.len() > 1;
+        let grouped_annex_b = self.format.is_annex_b() && frame.packet_ids.len() > 1;
 
         // Slot 0: outer Container Frame or 1:N Transport Packets
         match self.format {
-            InputFormat::AnnexBH264 if grouped_avc => {
+            _ if grouped_annex_b => {
                 // The Annex B reader consumes one start code and one NAL.
                 // Passing the whole AU would make all later NALs slice data.
                 let siblings = self
@@ -560,7 +560,11 @@ impl AnalysisSession {
                     .iter()
                     .position(|id| {
                         self.sub_unit(*id).is_some_and(|unit| {
-                            !matches!(unit.kind, SubUnitKind::H264Nalu { nal_type: 6 | 9 })
+                            !matches!(
+                                unit.kind,
+                                SubUnitKind::H264Nalu { nal_type: 6 | 9 }
+                                    | SubUnitKind::HevcNalu { nal_type: 35..=63 }
+                            )
                         })
                     })
                     .unwrap_or(0);
@@ -686,7 +690,7 @@ impl AnalysisSession {
         } else if !inner_subs.is_empty() {
             let role = match frame.kind {
                 FrameKind::Config => LayerRole::CodecConfig,
-                FrameKind::Script if self.format == InputFormat::AnnexBH264 => LayerRole::CodecUnit,
+                FrameKind::Script if self.format.is_annex_b() => LayerRole::CodecUnit,
                 FrameKind::Signaling | FrameKind::Script => LayerRole::Signaling,
                 _ => LayerRole::CodecUnit,
             };
@@ -705,7 +709,7 @@ impl AnalysisSession {
                     target: sub.inspect_target,
                     payload_kind: PayloadKind::for_target(sub.inspect_target),
                     frame_id: Some(frame_id),
-                    packet_id: if grouped_avc {
+                    packet_id: if grouped_annex_b {
                         frame.packet_ids.get(i).copied()
                     } else {
                         None
@@ -715,17 +719,18 @@ impl AnalysisSession {
                 .collect();
             slots.push(LineageSlot {
                 role,
-                active_idx: if grouped_avc { slots[0].active_idx } else { 0 },
+                active_idx: if grouped_annex_b {
+                    slots[0].active_idx
+                } else {
+                    0
+                },
                 siblings,
             });
         }
 
         // Framed elementary streams already contain the nested codec tree.
         // Start at the complete frame unless the caller selected a sub-unit.
-        let active_slot = if matches!(
-            self.format,
-            InputFormat::AnnexBH264 | InputFormat::AnnexBHevc | InputFormat::Ivf
-        ) {
+        let active_slot = if self.format.is_annex_b() || self.format == InputFormat::Ivf {
             0
         } else {
             slots.len().saturating_sub(1)

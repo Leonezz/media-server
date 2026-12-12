@@ -203,9 +203,20 @@ fn render_video_stage(
         );
     }
     if let Some(label) = references {
-        let detail = format!(
-            "{label}\nL0 and L1 show candidate frame IDs by reference index. ? means unavailable. Block usage is not decoded."
-        );
+        let mut detail = label.clone();
+        if let Some(picture) = services
+            .engine
+            .read(cx)
+            .active_tab()
+            .session
+            .picture_references(frame_id)
+        {
+            if let Some(rps) = picture.rps_summary() {
+                detail.push('\n');
+                detail.push_str(&rps);
+            }
+            detail.push_str("\nL0 and L1 show candidate frame IDs by reference index. ? means unavailable. Block usage is not decoded.");
+        }
         body = body.child(
             div()
                 .id("video-reference-lists")

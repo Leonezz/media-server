@@ -419,7 +419,7 @@ impl<'a> FrameChildren<'a> {
 }
 
 fn packet_unit_ids(format: InputFormat, frame: &MediaFrame, packet: PacketId) -> &[SubUnitId] {
-    if format != InputFormat::AnnexBH264 || frame.packet_ids.len() <= 1 {
+    if !format.is_annex_b() || frame.packet_ids.len() <= 1 {
         return &frame.sub_units;
     }
     // Annex B appends one packet and one NAL in lockstep within an AU.
@@ -1679,10 +1679,16 @@ mod tests {
     #[test]
     fn annex_b_packet_disclosure_only_shows_its_own_nal() {
         // A bare start code followed by an AUD and IDR in one access unit.
+        assert_paired_disclosure("paired.h264", &[9, 0x10], &[0x65, 0x88, 0x84, 0x21]);
+        assert_paired_disclosure("paired.h265", &[0x46, 1, 0x10], &[0x28, 1, 0xac, 0x72]);
+    }
+
+    fn assert_paired_disclosure(name: &str, aud: &[u8], idr: &[u8]) {
+        let prefix = &[0, 0, 1][..];
         let session = AnalysisSession::from_bytes(
-            "paired.h264",
-            vec![0, 0, 1, 0, 0, 1, 9, 0x10, 0, 0, 1, 0x65, 0x88, 0x84, 0x21].into(),
-            Some(std::path::Path::new("paired.h264")),
+            name,
+            [prefix, prefix, aud, prefix, idr].concat().into(),
+            Some(std::path::Path::new(name)),
         )
         .unwrap();
         let (tab, _) = SessionState::new(SessionId(1), "paired".into(), None, false, session);

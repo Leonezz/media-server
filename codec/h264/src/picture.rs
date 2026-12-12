@@ -6,6 +6,7 @@ mod dpb;
 
 use std::sync::Arc;
 
+pub use codec_h26x::annexb::NalPlacement;
 use tokio_util::bytes::Bytes;
 
 use crate::{
@@ -24,13 +25,6 @@ pub struct PictureBoundary {
     previous: Option<SliceHeader>,
     prefix: bool,
     suffix_allowed: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NalPlacement {
-    Start,
-    AfterPrefix,
-    SamePicture,
 }
 
 impl PictureBoundary {

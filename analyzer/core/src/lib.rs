@@ -1,7 +1,9 @@
 pub mod builder;
 mod index;
 pub use builder::{SessionBuilder, SessionOrigin, SourceId};
-pub use index::references::{PictureReferences, SliceReferences};
+pub use index::references::{
+    HevcReference, PictureDetails, PictureReferences, SliceKind, SliceReferences,
+};
 pub use index::{FrameTime, SourceSpan};
 pub mod demo;
 pub mod detect;
@@ -560,7 +562,8 @@ mod tests {
         for i in [2, 4, 6] {
             let picture = session.picture_references(FrameId(i)).unwrap();
             assert!(picture.is_reference);
-            assert_eq!((picture.frame_num, picture.poc), (0, 0));
+            assert_eq!(picture.details, PictureDetails::Avc { frame_num: 0 });
+            assert_eq!(picture.poc, 0);
         }
         let stack = session.resolve_lineage(EntityAnchor::Transport(TransportId(0)));
         let mut chunk = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
@@ -722,6 +725,10 @@ mod tests {
             b"\0\x03\x46\x01\x50\0\x04\x26\x01\xaf\xbb",
         );
         let session = assert_video_packet_offsets(flv.clone(), CodecKind::Hevc, &[2]);
+        assert!(session.picture_references(FrameId(0)).is_none());
+        let idr = session.picture_references(FrameId(1)).unwrap();
+        assert_eq!(idr.poc, 0);
+        assert_eq!(idr.slices[0].sub_unit_id, session.frames[1].sub_units[1]);
         let config = session.resolve_lineage(EntityAnchor::Packet(PacketId(0)));
         let view = inspect_lineage_node(&session, config.active_node().unwrap()).unwrap();
         let width = view

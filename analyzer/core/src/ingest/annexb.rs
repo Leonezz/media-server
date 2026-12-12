@@ -1,5 +1,4 @@
-use codec_h26x::annexb::find_annexb_nalu_ranges;
-use codec_h264::picture::{NalPlacement, PictureBoundary};
+use codec_h26x::annexb::{NalPlacement, find_annexb_nalu_ranges};
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
@@ -53,15 +52,17 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
 
     let mut frame_dts_ms = 0i64;
     let mut gop_index = 0u32;
-    let mut avc = PictureBoundary::default();
+    let mut avc = codec_h264::picture::PictureBoundary::default();
+    let mut hevc = codec_hevc::picture::PictureBoundary::default();
 
     for (sc_range, nalu_range) in nalu_ranges {
         let nalu_bytes = &bytes[nalu_range.clone()];
         let packet_id = PacketId(draft.packets.len() as u32);
+        let nal = source.slice_bytes(nalu_range.clone())?;
         let placement = if is_hevc {
-            NalPlacement::Start
+            hevc.observe(nal)
         } else {
-            avc.observe(source.slice_bytes(nalu_range.clone())?)
+            avc.observe(nal)
         };
         if nalu_bytes.is_empty() {
             // Keep a dangling or consecutive start code addressable without
@@ -127,11 +128,12 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
             }
             if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
                 frame.summary = format!(
-                    "H.264 {} access unit ({} NALs, {}B)",
-                    if frame.kind == FrameKind::VideoKey {
-                        "IDR"
-                    } else {
-                        "non-IDR"
+                    "{} access unit ({} NALs, {}B)",
+                    match (is_hevc, frame.kind) {
+                        (true, FrameKind::VideoKey) => "HEVC IRAP",
+                        (true, _) => "HEVC non-IRAP",
+                        (false, FrameKind::VideoKey) => "H.264 IDR",
+                        (false, _) => "H.264 non-IDR",
                     },
                     frame.sub_units.len(),
                     frame.byte_range.len(),
@@ -186,7 +188,7 @@ mod tests {
     const AUD: &[u8] = &[9, 0x10];
     const SEI: &[u8] = &[6, 6, 1, 0xc4, 0x80];
 
-    fn stream(units: &[&[u8]]) -> AnalysisSession {
+    fn stream(format: InputFormat, units: &[&[u8]]) -> AnalysisSession {
         let mut raw = Vec::new();
         for (i, unit) in units.iter().enumerate() {
             if i % 2 == 0 {
@@ -195,11 +197,8 @@ mod tests {
             raw.extend_from_slice(&[0, 0, 1]);
             raw.extend_from_slice(unit);
         }
-        AnalysisSession::from_source(
-            ByteSource::from_bytes("slices.h264", Bytes::from(raw)),
-            InputFormat::AnnexBH264,
-        )
-        .unwrap()
+        AnalysisSession::from_source(ByteSource::from_bytes("slices", Bytes::from(raw)), format)
+            .unwrap()
     }
 
     #[test]
@@ -216,7 +215,7 @@ mod tests {
             &[12, 0xff, 0x80],
             &[10, 0x80],
         ];
-        let session = stream(&units);
+        let session = stream(InputFormat::AnnexBH264, &units);
         assert_eq!(session.frames.len(), 4);
         assert_eq!(session.summary.keyframe_count, 1);
         assert_eq!(session.packets.len(), units.len());
@@ -297,9 +296,12 @@ mod tests {
 
     #[test]
     fn broken_or_unknown_slices_and_explicit_boundaries_never_merge_pictures() {
-        let unknown = stream(&[IDR_0, IDR_1]);
+        let unknown = stream(InputFormat::AnnexBH264, &[IDR_0, IDR_1]);
         assert_eq!(unknown.frames.len(), 2);
-        let session = stream(&[SPS, PPS, IDR_0, &[0x65], IDR_1, AUD, IDR_0, &[], IDR_1, SEI]);
+        let session = stream(
+            InputFormat::AnnexBH264,
+            &[SPS, PPS, IDR_0, &[0x65], IDR_1, AUD, IDR_0, &[], IDR_1, SEI],
+        );
         assert_eq!(session.packets[7].frame_id, None);
         assert_eq!(session.frames.len(), 8);
         assert_eq!(session.frames[5].packet_ids, [PacketId(5), PacketId(6)]);
@@ -317,5 +319,185 @@ mod tests {
         )
         .unwrap();
         assert_eq!(export.as_ref(), session.source.as_slice());
+    }
+
+    // libx265 ultrafast, 128x128 black, slices=2:bframes=0:aud=1:info=0.
+    // FFmpeg trace_headers reports slice_segment_address=8 at bit 19 of
+    // the second IDR segment and bit 18 of the second P segment.
+    const HEVC_SPS: &[u8] = &[
+        0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0, 0x10, 0x20, 0x20,
+        0x59, 0x6e, 0x92, 0x93, 0xb, 0xc0, 0x5a, 2, 0, 0, 3, 0, 2, 0, 0, 3, 0, 0x30, 0x10,
+    ];
+    const HEVC_PPS: &[u8] = &[0x44, 1, 0xc0, 0x73, 0xc1, 9];
+    const HEVC_IDR0: &[u8] = &[
+        0x28, 1, 0xac, 0x72, 0x23, 0xc0, 7, 0x1f, 0xff, 0xc4, 0x32, 0x5a, 0x91, 0x40, 0x12, 0x16,
+        0x2b, 0xe0,
+    ];
+    const HEVC_P0: &[u8] = &[
+        2, 1, 0xd0, 9, 0x78, 0x83, 0x92, 0x60, 0x9f, 0x84, 0x22, 0xa0,
+    ];
+    const HEVC_P8: &[u8] = &[
+        2, 1, 0x61, 0, 0x97, 0x88, 0x39, 0x26, 0x9f, 0x84, 0x22, 0xa0,
+    ];
+
+    #[test]
+    fn hevc_access_units_keep_prefix_suffix_segment_coordinates_and_export_bytes() {
+        let units: &[&[u8]] = &[
+            &[0x46, 1, 0x10],
+            &[
+                0x40, 1, 0xc, 1, 0xff, 0xff, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e,
+                0xba, 2, 0x40,
+            ],
+            HEVC_SPS,
+            HEVC_PPS,
+            &[0x4e, 1, 6, 1, 0xd0, 0x80], // prefix SEI
+            HEVC_IDR0,
+            &[
+                0x28, 1, 0x30, 0xc7, 0x22, 0x3c, 7, 0x1f, 0xff, 0xc4, 0x32, 0x5a, 0x91, 0x40, 0x12,
+                0x16, 0x2b, 0xe0,
+            ],
+            &[0x50, 1, 144, 4, 3, 0xe8, 1, 0x90, 0x80], // suffix SEI
+            &[0x46, 1, 0x30],
+            HEVC_P0,
+            HEVC_P8,
+            &[0x4c, 1, 0xff, 0x80], // filler
+            &[0x48, 1],             // EOS
+            &[0x4a, 1],             // EOB
+            &[],                    // dangling start code
+        ];
+        let session = stream(InputFormat::AnnexBHevc, units);
+        assert_eq!(session.frames.len(), 5);
+        assert_eq!(session.summary.keyframe_count, 1);
+        assert_eq!(session.packets.len(), units.len());
+        assert_eq!(session.sub_units.len(), units.len() - 1);
+        assert_eq!(session.frames[0].packet_ids, [PacketId(0), PacketId(1)]);
+        for (index, kind, dts, poc, start, end, bit) in [
+            (3, FrameKind::VideoKey, 0, 0, 4, 8, 3),
+            (4, FrameKind::VideoDelta, 33, 1, 8, 14, 2),
+        ] {
+            let frame = &session.frames[index];
+            assert_eq!((frame.kind, frame.dts_ms, frame.gop_index), (kind, dts, 1));
+            let picture = session.picture_references(frame.id).unwrap();
+            assert_eq!(picture.slices.len(), 2);
+            assert_eq!(picture.poc, poc);
+            for (slice, id) in picture.slices.iter().zip([start + 1, start + 2]) {
+                assert_eq!(slice.sub_unit_id, SubUnitId(id));
+                if kind == FrameKind::VideoDelta {
+                    assert_eq!(slice.lists[0], [Some(FrameId(3))]);
+                } else {
+                    assert!(slice.lists[0].is_empty());
+                }
+            }
+            assert_eq!(
+                frame.packet_ids,
+                (start..end).map(PacketId).collect::<Vec<_>>()
+            );
+            let mut stack = session.resolve_lineage(EntityAnchor::Frame(frame.id));
+            assert_eq!(
+                stack.active_node().unwrap().packet_id,
+                Some(PacketId(start + 1))
+            );
+            stack.step_sibling(1, 1);
+            let packet = PacketId(start + 2);
+            assert_eq!(
+                stack,
+                session.resolve_lineage(EntityAnchor::SubUnit(SubUnitId(packet.0)))
+            );
+            for slot in &stack.slots {
+                let node = slot.active_node().unwrap();
+                assert_eq!(node.packet_id, Some(packet));
+                let view = inspect_lineage_node(&session, node).unwrap();
+                let address = view.tree.find_by_path("slice_segment_address").unwrap();
+                assert_eq!(address.value, SyntaxValue::UInt(8));
+                let offset = if node.target == InspectTarget::AnnexB {
+                    4
+                } else {
+                    0
+                };
+                assert_eq!(address.span.start, wire_codec::BitPos::new(offset + 2, bit));
+                assert_eq!(&view.raw_bytes[offset as usize..], units[packet.0 as usize]);
+            }
+        }
+        let export = export_sample_bytes(
+            &session,
+            ExportRange {
+                start_frame: 4,
+                end_frame: 4,
+                snap_to_gop_idr: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(export.as_ref(), session.source.as_slice());
+    }
+
+    #[test]
+    fn hevc_dependent_segments_inherit_the_independent_slices_references() {
+        // x265 PPS with dependent segments enabled. FFmpeg trace_headers
+        // confirms the synthetic segment headers have addresses 8 and 12.
+        let session = stream(
+            InputFormat::AnnexBHevc,
+            &[
+                HEVC_SPS,
+                &[0x44, 1, 0xe0, 0x73, 0xc1, 9],
+                HEVC_IDR0,
+                HEVC_P0,
+                &[2, 1, 0x71, 0x80, 0x9f, 0x84, 0x22, 0xa0],
+                &[2, 1, 0x79, 0x80, 0x9f, 0x84, 0x22, 0xa0],
+            ],
+        );
+        assert_eq!(session.frames.len(), 4);
+        let picture = session.picture_references(FrameId(3)).unwrap();
+        assert_eq!(picture.slices.len(), 3);
+        for (i, slice) in picture.slices.iter().enumerate() {
+            assert_eq!(slice.sub_unit_id, SubUnitId(i as u32 + 3));
+            assert_eq!(slice.dependent, i > 0);
+            assert_eq!(slice.lists[0], [Some(FrameId(2))]);
+        }
+    }
+
+    #[test]
+    fn hevc_only_bla_idr_and_cra_open_gops() {
+        use codec_hevc::nalu::{HevcNaluHeader, HevcNaluType};
+
+        // Types 22 and 23 are reserved even though is_irap() includes them.
+        for ty in 16..=23 {
+            let nal = HevcNaluHeader::new(HevcNaluType::try_from_u8(ty).unwrap()).to_bytes();
+            let session = stream(InputFormat::AnnexBHevc, &[&[0x50, 1, 0x80], &nal]);
+            let orphan = &session.frames[0];
+            assert_eq!((orphan.kind, orphan.duration_ms), (FrameKind::Script, None));
+            let frame = &session.frames[1];
+            assert_eq!(frame.dts_ms, 0);
+            assert_eq!(frame.kind == FrameKind::VideoKey, ty <= 21);
+            assert_eq!(frame.gop_index, u32::from(ty <= 21));
+        }
+    }
+
+    #[test]
+    fn hevc_missing_or_incompatible_segments_break_grouping() {
+        let unknown = stream(InputFormat::AnnexBHevc, &[HEVC_P0, HEVC_P8]);
+        assert_eq!(unknown.frames.len(), 2);
+        let mut enhancement = HEVC_P8.to_vec();
+        enhancement[1] = 9;
+        let mut temporal = HEVC_P8.to_vec();
+        temporal[1] = 2;
+        for invalid in [
+            &HEVC_P8[..3],
+            &enhancement,
+            &temporal,
+            &[
+                2, 1, 0x61, 1, 0x1f, 0xe2, 0xe, 0x49, 0x80, 0x9f, 0x84, 0x22, 0xa0,
+            ], // POC 2
+        ] {
+            let session = stream(
+                InputFormat::AnnexBHevc,
+                &[HEVC_SPS, HEVC_PPS, HEVC_P0, invalid, HEVC_P8],
+            );
+            assert_eq!(session.frames.len(), 5, "{invalid:x?}");
+        }
+        let repeated = stream(
+            InputFormat::AnnexBHevc,
+            &[HEVC_SPS, HEVC_PPS, HEVC_P0, HEVC_P8, HEVC_P8],
+        );
+        assert_eq!(repeated.frames.len(), 4);
     }
 }

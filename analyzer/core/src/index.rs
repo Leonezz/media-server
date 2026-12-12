@@ -137,16 +137,14 @@ impl SessionIndex {
                         }
                     }
                 }
-            }
-            if frame.codec == crate::CodecKind::H264
-                && !matches!(format, InputFormat::Pcap | InputFormat::PcapNg)
-            {
-                index.references.observe(
-                    frame,
-                    &draft.sub_units,
-                    source,
-                    index.parameters.get(&frame.track_id),
-                );
+                if !matches!(format, InputFormat::Pcap | InputFormat::PcapNg) {
+                    index.references.observe(
+                        frame,
+                        &draft.sub_units,
+                        source,
+                        index.parameters.get(&frame.track_id),
+                    );
+                }
             }
             if !fragmented(format, frame) {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));

@@ -3,29 +3,59 @@
 
 use std::{fmt, sync::Arc};
 
-use codec_h264::{
-    errors::H264CodecError, nalu_type::NALUType, picture::PictureTracker, slice::SliceType,
-};
+use codec_h264::{errors::H264CodecError, nalu_type::NALUType, picture as avc};
+use codec_hevc::{nalu::HevcNaluType, picture as hevc};
 use imbl::HashMap;
+use wire_codec::WireCodecError;
 
 use super::parameters::{ParameterTimeline, VideoParameters};
 use crate::{
-    AnalysisSession, ByteSource, FrameId, MediaFrame, SnapshotVec, SubUnit, SubUnitId, SubUnitKind,
-    TrackId,
+    AnalysisSession, ByteSource, CodecKind, FrameId, MediaFrame, SnapshotVec, SubUnit, SubUnitId,
+    SubUnitKind, TrackId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PictureReferences {
     pub poc: i64,
-    pub frame_num: u16,
+    pub details: PictureDetails,
+    /// For HEVC this is relative to the picture's temporal sub-layer.
     pub is_reference: bool,
     pub slices: Vec<SliceReferences>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PictureDetails {
+    Avc {
+        frame_num: u16,
+    },
+    Hevc {
+        temporal_id: u8,
+        skipped_rasl: bool,
+        rps: Vec<HevcReference>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HevcReference {
+    pub target: hevc::ReferenceTarget,
+    pub frame_id: Option<FrameId>,
+    pub used: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceKind {
+    I,
+    P,
+    B,
+    SP,
+    SI,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceReferences {
     pub sub_unit_id: SubUnitId,
-    pub slice_type: SliceType,
+    pub slice_type: SliceKind,
+    pub dependent: bool,
     /// Candidate frame IDs by active reference index. A missing entry does
     /// not shift later slots. Actual block usage requires slice-data decoding.
     pub lists: [Vec<Option<FrameId>>; 2],
@@ -38,17 +68,64 @@ impl fmt::Display for PictureReferences {
         } else {
             "non-reference"
         };
-        write!(
-            f,
-            "POC {} · frame_num {} · {status}",
-            self.poc, self.frame_num
-        )
+        write!(f, "POC {} · ", self.poc)?;
+        match &self.details {
+            PictureDetails::Avc { frame_num } => write!(f, "frame_num {frame_num} · {status}"),
+            PictureDetails::Hevc {
+                temporal_id,
+                skipped_rasl,
+                ..
+            } => {
+                write!(f, "TID {temporal_id} · sub-layer {status}")?;
+                if *skipped_rasl {
+                    f.write_str(" · RASL skipped at random access")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl PictureReferences {
+    /// The RPS includes pictures retained for later use even when no active
+    /// list selects them. Keep absolute POCs distinct from LSB-only targets.
+    pub fn rps_summary(&self) -> Option<String> {
+        use hevc::ReferenceTarget::*;
+        let PictureDetails::Hevc { rps, .. } = &self.details else {
+            return None;
+        };
+        if rps.is_empty() {
+            return Some("RPS: empty".to_owned());
+        }
+        let entries = rps
+            .iter()
+            .map(|reference| {
+                let target = match reference.target {
+                    ShortTerm(poc) => format!("ST POC {poc}"),
+                    LongTerm(poc) => format!("LT POC {poc}"),
+                    LongTermLsb(lsb) => format!("LT LSB {lsb}"),
+                };
+                let id = reference
+                    .frame_id
+                    .map_or_else(|| "?".to_owned(), |id| format!("#{}", id.0));
+                let usage = if reference.used {
+                    "current"
+                } else {
+                    "retained"
+                };
+                format!("{target} → {id} ({usage})")
+            })
+            .collect::<Vec<_>>();
+        Some(format!("RPS: {}", entries.join(", ")))
     }
 }
 
 impl fmt::Display for SliceReferences {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.slice_type)?;
+        if self.dependent {
+            f.write_str(" (dependent segment)")?;
+        }
         for (i, slots) in self.lists.iter().enumerate() {
             if slots.is_empty() {
                 continue;
@@ -69,9 +146,15 @@ impl fmt::Display for SliceReferences {
     }
 }
 
+#[derive(Debug, Clone)]
+enum Tracker {
+    Avc(avc::PictureTracker),
+    Hevc(hevc::PictureTracker),
+}
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct ReferenceIndex {
-    tracks: HashMap<TrackId, PictureTracker>,
+    tracks: HashMap<TrackId, Tracker>,
     pictures: HashMap<FrameId, Result<Arc<PictureReferences>, Arc<str>>>,
 }
 
@@ -86,8 +169,10 @@ impl ReferenceIndex {
         let track = frame.track_id;
         if frame.is_corrupted {
             self.tracks.remove(&track);
-            self.pictures
-                .insert(frame.id, Err("damaged AVC access unit".into()));
+            self.pictures.insert(
+                frame.id,
+                Err(format!("damaged {} access unit", frame.codec.short_name()).into()),
+            );
             return;
         }
         let mut slices = Vec::new();
@@ -97,63 +182,162 @@ impl ReferenceIndex {
             .iter()
             .filter_map(|id| units.get(id.0 as usize))
         {
-            match unit.kind {
-                SubUnitKind::AvcDecoderConfig => {
+            let vcl = match unit.kind {
+                SubUnitKind::AvcDecoderConfig | SubUnitKind::HevcDecoderConfig => {
                     self.tracks.remove(&track);
                     return;
                 }
                 SubUnitKind::H264Nalu { nal_type } => {
                     let ty = NALUType::from_header_byte(nal_type);
-                    if ty.is_vcl() {
-                        slices.push(unit);
-                    } else if matches!(ty, NALUType::EndOfSequence | NALUType::EndOfStream) {
-                        sequence_end = true;
-                    }
+                    sequence_end |= matches!(ty, NALUType::EndOfSequence | NALUType::EndOfStream);
+                    ty.is_vcl()
                 }
-                _ => {}
+                SubUnitKind::HevcNalu { nal_type } => {
+                    let Ok(ty) = HevcNaluType::try_from_u8(nal_type) else {
+                        continue;
+                    };
+                    sequence_end |= matches!(ty, HevcNaluType::EosNut | HevcNaluType::EobNut);
+                    ty.is_vcl()
+                }
+                _ => false,
+            };
+            if vcl {
+                slices.push(unit);
             }
         }
         if !slices.is_empty() {
-            let headers = slices.iter().map(|unit| {
-                let params = parameters.map_or(&VideoParameters::Missing, |timeline| {
-                    timeline.at(unit.byte_range.start)
-                });
-                let bytes = source
-                    .slice_bytes(unit.byte_range.clone())
-                    .map_err(|e| H264CodecError::SyntaxError(e.to_string()))?;
-                params.avc().parse_slice(&bytes)
-            });
-            let result = self
+            let tracker = self
                 .tracks
                 .entry(track)
-                .or_default()
-                .push(frame.id.0, headers)
-                .map(|picture| {
-                    Arc::new(PictureReferences {
-                        poc: picture.poc,
-                        frame_num: picture.frame_num,
-                        is_reference: picture.is_reference,
-                        slices: picture
-                            .slices
-                            .into_iter()
-                            .zip(slices)
-                            .map(|(slice, unit)| SliceReferences {
-                                sub_unit_id: unit.id,
-                                slice_type: slice.slice_type,
-                                lists: slice.lists.map(|list| {
-                                    list.into_iter().map(|id| id.map(FrameId)).collect()
-                                }),
-                            })
-                            .collect(),
-                    })
-                })
-                .map_err(|e| Arc::from(e.to_string()));
-            self.pictures.insert(frame.id, result);
+                .or_insert_with(|| Tracker::new(&frame.codec));
+            let result = tracker.push(frame, &slices, source, parameters);
+            self.pictures
+                .insert(frame.id, result.map(Arc::new).map_err(Arc::from));
         }
         if sequence_end {
             self.tracks.remove(&track);
         }
     }
+}
+
+impl Tracker {
+    fn new(codec: &CodecKind) -> Self {
+        if *codec == CodecKind::Hevc {
+            Self::Hevc(hevc::PictureTracker::default())
+        } else {
+            Self::Avc(avc::PictureTracker::default())
+        }
+    }
+
+    fn push(
+        &mut self,
+        frame: &MediaFrame,
+        units: &[&SubUnit],
+        source: &ByteSource,
+        parameters: Option<&ParameterTimeline>,
+    ) -> Result<PictureReferences, String> {
+        if matches!(self, Self::Hevc(_)) != (frame.codec == CodecKind::Hevc) {
+            *self = Self::new(&frame.codec);
+        }
+        let data = units.iter().map(|unit| {
+            let params = parameters.map_or(&VideoParameters::Missing, |timeline| {
+                timeline.at(unit.byte_range.start)
+            });
+            (params, source.slice_bytes(unit.byte_range.clone()))
+        });
+        let ids = units.iter().map(|unit| unit.id);
+        match self {
+            Self::Avc(tracker) => {
+                use codec_h264::slice::SliceType;
+                let headers = data.map(|(params, bytes)| {
+                    let bytes = bytes.map_err(|e| H264CodecError::SyntaxError(e.to_string()))?;
+                    params.avc().parse_slice(&bytes)
+                });
+                let picture = tracker
+                    .push(frame.id.0, headers)
+                    .map_err(|e| e.to_string())?;
+                let slices = picture
+                    .slices
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(s, sub_unit_id)| {
+                        let slice_type = match s.slice_type {
+                            SliceType::I => SliceKind::I,
+                            SliceType::P => SliceKind::P,
+                            SliceType::B => SliceKind::B,
+                            SliceType::SP => SliceKind::SP,
+                            SliceType::SI => SliceKind::SI,
+                        };
+                        SliceReferences {
+                            sub_unit_id,
+                            slice_type,
+                            dependent: false,
+                            lists: frame_lists(s.lists),
+                        }
+                    })
+                    .collect();
+                Ok(PictureReferences {
+                    poc: picture.poc,
+                    details: PictureDetails::Avc {
+                        frame_num: picture.frame_num,
+                    },
+                    is_reference: picture.is_reference,
+                    slices,
+                })
+            }
+            Self::Hevc(tracker) => {
+                use codec_hevc::slice::SliceType;
+                let headers = data.map(|(params, bytes)| {
+                    let bytes = bytes.map_err(|e| WireCodecError::Malformed(e.to_string()))?;
+                    params.hevc().parse_slice(&bytes)
+                });
+                let picture = tracker
+                    .push(frame.id.0, headers)
+                    .map_err(|e| e.to_string())?;
+                let slices = picture
+                    .slices
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(s, sub_unit_id)| {
+                        let slice_type = match s.slice_type {
+                            SliceType::I => SliceKind::I,
+                            SliceType::P => SliceKind::P,
+                            SliceType::B => SliceKind::B,
+                        };
+                        SliceReferences {
+                            sub_unit_id,
+                            slice_type,
+                            dependent: s.dependent,
+                            lists: frame_lists(s.lists),
+                        }
+                    })
+                    .collect();
+                let rps = picture
+                    .rps
+                    .into_iter()
+                    .map(|entry| HevcReference {
+                        target: entry.target,
+                        frame_id: entry.id.map(FrameId),
+                        used: entry.used,
+                    })
+                    .collect();
+                Ok(PictureReferences {
+                    poc: picture.poc,
+                    details: PictureDetails::Hevc {
+                        temporal_id: picture.temporal_id,
+                        skipped_rasl: picture.skipped_rasl,
+                        rps,
+                    },
+                    is_reference: picture.is_reference,
+                    slices,
+                })
+            }
+        }
+    }
+}
+
+fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
+    lists.map(|list| list.into_iter().map(|id| id.map(FrameId)).collect())
 }
 
 impl AnalysisSession {
@@ -238,6 +422,107 @@ mod tests {
         assert_eq!(session.picture_references(FrameId(3)).unwrap().poc, 6);
         assert!(session.picture_references(FrameId(0)).is_none());
         assert!(session.reference_error(FrameId(0)).is_none());
+    }
+
+    #[test]
+    fn hevc_open_gop_distinguishes_continuous_decode_from_random_access() {
+        // Real x265 slice headers in decoding order. The second GOP starts
+        // with a CRA at POC 8, followed by RASL pictures 6, 5 and 7.
+        let sps: &[u8] = &[
+            0x42, 0x1, 0x1, 0x1, 0x60, 0x0, 0x0, 0x3, 0x0, 0x90, 0x0, 0x0, 0x3, 0x0, 0x0, 0x3, 0x0,
+            0x1e, 0xa0, 0x30, 0x81, 0x5, 0x96, 0x56, 0x59, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x0,
+            0x0, 0x3, 0x0, 0x80, 0x0, 0x0, 0xc, 0x84,
+        ];
+        let pps: &[u8] = &[0x44, 0x1, 0xc1, 0x72, 0xb4, 0x22, 0x40];
+        let nalus: &[&[u8]] = &[
+            sps,
+            pps,
+            &[
+                0x28, 0x1, 0xaf, 0x1d, 0x80, 0x62, 0x78, 0x4b, 0x99, 0x55, 0xcb, 0xb6, 0xce, 0xdb,
+            ],
+            &[
+                0x2, 0x1, 0xd0, 0x21, 0x49, 0xe1, 0x11, 0x8e, 0xc0, 0xb6, 0xa4, 0x42, 0xea, 0x82,
+            ],
+            &[
+                0x2, 0x1, 0xe0, 0x44, 0x95, 0x78, 0x61, 0x24, 0xfe, 0x89, 0x1, 0x5f, 0x4c, 0xb,
+            ],
+            &[
+                0x0, 0x1, 0xe0, 0x24, 0xfd, 0x7e, 0x8b, 0xa, 0x60, 0xf0, 0xc1, 0xdf, 0x47, 0xbf,
+            ],
+            &[
+                0x0, 0x1, 0xe0, 0x66, 0xb5, 0xfd, 0x46, 0x14, 0x40, 0xe8, 0xdc, 0xcf, 0x40, 0xfb,
+            ],
+            sps,
+            pps,
+            &[
+                0x2a, 0x1, 0xac, 0x20, 0x49, 0x8, 0x9c, 0x62, 0xba, 0x12, 0x7b, 0xf5, 0x6e, 0x62,
+            ],
+            &[
+                0x12, 0x1, 0xe0, 0xc2, 0x25, 0x55, 0x5f, 0x71, 0x84, 0xb0, 0xe9, 0xf7, 0x74, 0xb9,
+            ],
+            &[
+                0x10, 0x1, 0xe0, 0xa6, 0xf5, 0xd7, 0xd2, 0x2c, 0x28, 0x80, 0xfc, 0xbd, 0xac, 0xa8,
+            ],
+            &[
+                0x10, 0x1, 0xe0, 0xe2, 0x2d, 0x57, 0xf7, 0x18, 0x51, 0xfb, 0x6, 0xef, 0x89, 0xa0,
+            ],
+            &[
+                0x2, 0x1, 0xd0, 0x61, 0x49, 0xe1, 0xc, 0x63, 0x90, 0x2d, 0x56, 0x58, 0x62, 0x33,
+            ],
+        ];
+        let analyze =
+            |nals| AnalysisSession::from_source(source(nals), InputFormat::AnnexBHevc).unwrap();
+        let full = analyze(nalus);
+        let pic = |id| full.picture_references(FrameId(id)).unwrap();
+        let f = |id| Some(FrameId(id));
+        assert_eq!(pic(9).poc, 8);
+        let PictureDetails::Hevc { rps, .. } = &pic(9).details else {
+            panic!()
+        };
+        assert_eq!(
+            rps.iter().map(|r| r.frame_id).collect::<Vec<_>>(),
+            [f(3), f(4), f(2)]
+        );
+        assert!(rps.iter().all(|r| !r.used));
+        assert!(
+            pic(9)
+                .rps_summary()
+                .unwrap()
+                .contains("ST POC 4 → #3 (retained)")
+        );
+        assert_eq!(
+            pic(10).slices[0].lists,
+            [vec![f(3), f(4), f(2)], vec![f(9)]]
+        );
+        assert_eq!(
+            pic(11).slices[0].lists,
+            [vec![f(3), f(4)], vec![f(10), f(9)]]
+        );
+        assert!(matches!(
+            pic(10).details,
+            PictureDetails::Hevc {
+                skipped_rasl: false,
+                ..
+            }
+        ));
+        let filter = FilterExpr::parse("frame.poc == 6 && frame.reference == true")
+            .unwrap()
+            .unwrap();
+        assert!(filter.matches(&full.frames[10], &full));
+
+        let partial = analyze(&nalus[7..]);
+        let pic = |id| partial.picture_references(FrameId(id)).unwrap();
+        assert!(matches!(
+            pic(3).details,
+            PictureDetails::Hevc {
+                skipped_rasl: true,
+                ..
+            }
+        ));
+        assert_eq!(pic(3).slices[0].lists, [vec![None, None, None], vec![f(2)]]);
+        assert_eq!(pic(4).slices[0].lists[1], [f(3), f(2)]);
+        assert_eq!(pic(6).poc, 12);
+        assert_eq!(pic(6).slices[0].lists[0], [f(2)]);
     }
 
     #[test]

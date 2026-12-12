@@ -64,9 +64,7 @@ impl SelectionState {
             selected_frame,
             selected_packet: match anchor {
                 EntityAnchor::Packet(id) => Some(id),
-                EntityAnchor::SubUnit(_)
-                    if session.format == analyzer_core::InputFormat::AnnexBH264 =>
-                {
+                EntityAnchor::SubUnit(_) if session.format.is_annex_b() => {
                     active.and_then(|n| n.packet_id)
                 }
                 _ => issue.and_then(|d| d.packet_id),
@@ -619,13 +617,26 @@ mod tests {
     #[test]
     fn annex_b_nal_and_packet_selection_stay_paired_after_restoring_a_sibling() {
         // One AU with separate AUD, SEI and IDR packets.
-        let session = AnalysisSession::from_bytes(
+        assert_paired_selection(
             "paired.h264",
-            vec![
-                0, 0, 1, 9, 0x10, 0, 0, 1, 6, 6, 1, 0xc4, 0x80, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
-            ]
-            .into(),
-            Some(std::path::Path::new("paired.h264")),
+            &[9, 0x10],
+            &[6, 6, 1, 0xc4, 0x80],
+            &[0x65, 0x88, 0x84, 0x21],
+        );
+        assert_paired_selection(
+            "paired.h265",
+            &[0x46, 1, 0x10],
+            &[0x4e, 1, 6, 1, 0xd0, 0x80],
+            &[0x28, 1, 0xac, 0x72],
+        );
+    }
+
+    fn assert_paired_selection(name: &str, aud: &[u8], sei: &[u8], idr: &[u8]) {
+        let prefix = &[0, 0, 1][..];
+        let session = AnalysisSession::from_bytes(
+            name,
+            [prefix, aud, prefix, sei, prefix, idr].concat().into(),
+            Some(std::path::Path::new(name)),
         )
         .unwrap();
         let (mut tab, _) = SessionState::new(SessionId(1), "paired".into(), None, false, session);
@@ -637,7 +648,7 @@ mod tests {
         );
         assert_eq!(
             tab.inspect_view.as_ref().unwrap().raw_bytes.as_ref(),
-            &[0, 0, 1, 6, 6, 1, 0xc4, 0x80]
+            [prefix, sei].concat()
         );
 
         // The anchor remains the original SEI during sibling navigation.

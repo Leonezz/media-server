@@ -24,6 +24,10 @@ pub enum InputFormat {
 }
 
 impl InputFormat {
+    pub const fn is_annex_b(self) -> bool {
+        matches!(self, Self::AnnexBH264 | Self::AnnexBHevc)
+    }
+
     #[inline]
     pub const fn short_label(self) -> &'static str {
         match self {

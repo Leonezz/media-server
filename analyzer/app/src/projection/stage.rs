@@ -1,6 +1,6 @@
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InputFormat,
-    InspectTarget, LineageStack, SubUnitId, TrackId, TransportId,
+    AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
+    LineageStack, SubUnitId, TrackId, TransportId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -473,9 +473,9 @@ pub fn project_video_references(
         .iter()
         .position(|s| Some(s.sub_unit_id) == selected);
     // A selected SEI or delimiter has no slice list of its own.
-    let Some(index) = index.or_else(|| {
-        (stack.active_slot == 0 && session.format != InputFormat::AnnexBH264).then_some(0)
-    }) else {
+    let Some(index) =
+        index.or_else(|| (stack.active_slot == 0 && !session.format.is_annex_b()).then_some(0))
+    else {
         return Some(picture.to_string());
     };
     let slice = picture.slices.get(index)?;
@@ -593,7 +593,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
         }
         FrameKind::Script | FrameKind::Signaling => {
             let script = frame.kind == FrameKind::Script;
-            let codec_meta = script && session.format == InputFormat::AnnexBH264;
+            let codec_meta = script && session.format.is_annex_b();
             let protocol = frame.codec.short_name().to_owned();
             let headline = frame.summary.clone();
             let sections = vec![SummarySection {
