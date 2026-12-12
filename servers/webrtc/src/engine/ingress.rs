@@ -1,0 +1,450 @@
+//! WHIP demultiplexing, per-RID recovery and media timestamp alignment.
+use std::{collections::VecDeque, time::Instant};
+
+use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
+use rtp_formats::{
+    codec::opus::{OPUS_RTP_CLOCK_RATE, RtpOpusFmtp, RtpOpusSequencer},
+    header::decode_transport_wide_cc,
+    packet::{RtpTrivialPacket, sequencer::RtpBufferedSequencer},
+    payload_types::RtpVideoCodec,
+};
+use rtp_session::{
+    mux::{InboundRtxResult, RtpMuxedEngine},
+    twcc::TwccReceiver,
+};
+use stream_center::gop::MediaFrame;
+use wire_codec::WireEncode;
+
+use super::{WebRtcPeerEngine, WebRtcPeerEvent, tracks::InboundVideoLayer};
+use crate::{
+    negotiate::{NegotiatedSession, SessionRole},
+    obs::SimulcastLayerSample,
+};
+
+pub(super) struct WhipIngress {
+    pub(super) video_layers: Vec<InboundVideoLayer>,
+    pub(super) remote_video_ssrc: Option<u32>,
+    pub(super) remote_audio_ssrc: Option<u32>,
+    pub(super) twcc_receiver: TwccReceiver,
+    audio_sequencer: Option<RtpOpusSequencer>,
+    session_media_epoch: Option<Instant>,
+    audio_ts_anchor: Option<(u32, u64)>,
+    initial_remb_sent: bool,
+}
+
+impl WhipIngress {
+    pub(super) fn new(
+        now: Instant,
+        negotiated: &NegotiatedSession,
+        mux: &mut RtpMuxedEngine,
+        events: &mut VecDeque<WebRtcPeerEvent>,
+    ) -> Self {
+        let mut video_layers = Vec::new();
+        let mut audio_sequencer = None;
+        if negotiated.role == SessionRole::WhipPublish {
+            if let Some(v) = &negotiated.video {
+                if v.simulcast_layers.is_empty() {
+                    video_layers.push(InboundVideoLayer::register(
+                        mux,
+                        v,
+                        0,
+                        None,
+                        v.remote_ssrc,
+                        v.rtx.and_then(|rtx| rtx.remote_ssrc),
+                    ));
+                } else {
+                    for (idx, layer) in v.simulcast_layers.iter().enumerate() {
+                        video_layers.push(InboundVideoLayer::register(
+                            mux,
+                            v,
+                            idx,
+                            Some(layer.rid.clone()),
+                            layer.ssrc,
+                            layer.rtx_ssrc,
+                        ));
+                    }
+                }
+                for ssrc in video_layers.iter().filter_map(|layer| layer.primary_ssrc) {
+                    mux.add_track(ssrc, 90_000, 2_000_000, None, 256);
+                    mux.set_track_codec(ssrc, v.payload_type, v.codec.as_sdp_name());
+                }
+            }
+            if let Some(a) = &negotiated.audio {
+                audio_sequencer = Some(RtpOpusSequencer::new(256, 1));
+                let opus_cfg = a
+                    .fmtp
+                    .as_deref()
+                    .and_then(|s| s.parse::<RtpOpusFmtp>().ok())
+                    .map_or_else(OpusConfig::default, |f| f.to_opus_config());
+                events.push_back(WebRtcPeerEvent::IngressMediaFrame(
+                    MediaFrame::AudioConfig {
+                        timestamp_nano: 0,
+                        audio_format: AudioFormat {
+                            sample_rate: opus_cfg.sample_rate,
+                            sample_format: SampleFormat::S16,
+                            channels: opus_cfg.channels,
+                        },
+                        config: Box::new(AudioConfig::Opus(opus_cfg)),
+                    },
+                ));
+            }
+        }
+        Self {
+            video_layers,
+            remote_video_ssrc: negotiated.video.as_ref().and_then(|v| v.remote_ssrc),
+            remote_audio_ssrc: negotiated.audio.as_ref().and_then(|a| a.remote_ssrc),
+            twcc_receiver: TwccReceiver::with_epoch(now),
+            audio_sequencer,
+            session_media_epoch: None,
+            audio_ts_anchor: None,
+            initial_remb_sent: false,
+        }
+    }
+
+    pub(super) fn next_gap_timeout(&self) -> Option<Instant> {
+        self.video_layers
+            .iter()
+            .filter_map(InboundVideoLayer::next_timeout)
+            .min()
+    }
+
+    pub(super) fn simulcast_samples(&self) -> Vec<SimulcastLayerSample> {
+        if self.video_layers.iter().all(|l| l.layer_id.is_none()) {
+            return Vec::new();
+        }
+        self.video_layers
+            .iter()
+            .map(|l| SimulcastLayerSample {
+                rid: l.rid.clone(),
+                paused: l.paused,
+                local_rx_ssrc: l.local_rx_ssrc,
+                remote_ssrc: l.primary_ssrc,
+                remote_rtx_ssrc: l.rtx_ssrc,
+                width: l.width,
+                height: l.height,
+            })
+            .collect()
+    }
+}
+
+impl WebRtcPeerEngine {
+    pub(super) fn poll_ingress_gaps(&mut self, now: Instant) {
+        for idx in 0..self.ingress.video_layers.len() {
+            let packets = self.ingress.video_layers[idx].poll_gap(now);
+            if !packets.is_empty() {
+                self.feed_layer_sequencer(now, idx, packets);
+            }
+        }
+    }
+
+    fn resolve_rtx_layer_index(
+        &mut self,
+        ssrc: u32,
+        repaired_rid: Option<&str>,
+        rtx_pt: u8,
+    ) -> Option<usize> {
+        if let Some(idx) = self
+            .ingress
+            .video_layers
+            .iter()
+            .position(|l| l.rtx_ssrc == Some(ssrc))
+        {
+            return Some(idx);
+        }
+        if let Some(rid) = repaired_rid
+            && let Some(idx) = self.ingress.video_layers.iter().position(|l| l.rid == rid)
+        {
+            let local_rx_ssrc = self.ingress.video_layers[idx].local_rx_ssrc;
+            self.ingress.video_layers[idx].rtx_ssrc = Some(ssrc);
+            self.mux_engine
+                .configure_inbound_rtx(local_rx_ssrc, rtx_pt, Some(ssrc));
+            return Some(idx);
+        }
+        if self.ingress.video_layers.len() == 1 && self.ingress.video_layers[0].layer_id.is_none() {
+            let local_rx_ssrc = self.ingress.video_layers[0].local_rx_ssrc;
+            self.ingress.video_layers[0].rtx_ssrc = Some(ssrc);
+            self.mux_engine
+                .configure_inbound_rtx(local_rx_ssrc, rtx_pt, Some(ssrc));
+            return Some(0);
+        }
+        None
+    }
+
+    fn resolve_primary_layer_index(&mut self, ssrc: u32, rid_ext: Option<&str>) -> Option<usize> {
+        if let Some(idx) = self
+            .ingress
+            .video_layers
+            .iter()
+            .position(|l| l.primary_ssrc == Some(ssrc))
+        {
+            return Some(idx);
+        }
+        if let Some(rid) = rid_ext {
+            if let Some(idx) = self.ingress.video_layers.iter().position(|l| l.rid == rid) {
+                self.ingress.video_layers[idx].primary_ssrc = Some(ssrc);
+                self.ingress.video_layers[idx].paused = false;
+                return Some(idx);
+            }
+            if let Some(ref v) = self.negotiated.video {
+                let new_idx = self.ingress.video_layers.len();
+
+                self.ingress.video_layers.push(InboundVideoLayer::register(
+                    &mut self.mux_engine,
+                    v,
+                    new_idx,
+                    Some(rid.to_owned()),
+                    Some(ssrc),
+                    None,
+                ));
+                return Some(new_idx);
+            }
+        }
+        if self.ingress.video_layers.len() == 1 && self.ingress.video_layers[0].layer_id.is_none() {
+            self.ingress.video_layers[0].primary_ssrc = Some(ssrc);
+            return Some(0);
+        }
+        let unbound_active: Vec<usize> = self
+            .ingress
+            .video_layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (l.primary_ssrc.is_none() && !l.paused).then_some(i))
+            .collect();
+        if unbound_active.len() == 1 {
+            let idx = unbound_active[0];
+            self.ingress.video_layers[idx].primary_ssrc = Some(ssrc);
+            return Some(idx);
+        }
+        None
+    }
+
+    pub(super) fn handle_incoming_whip_rtp(&mut self, now: Instant, pkt: RtpTrivialPacket) {
+        if let Some(twcc_id) = self.negotiated.extmap.transport_wide_cc
+            && let Some(payload) = pkt.header.get_extension_payload(twcc_id)
+            && let Some(twcc_seq) = decode_transport_wide_cc(&payload)
+        {
+            self.obs.on_twcc_pkt_rx();
+            self.ingress.twcc_receiver.on_packet(twcc_seq, now);
+        }
+
+        let header_mid = self
+            .negotiated
+            .extmap
+            .mid
+            .and_then(|mid_id| pkt.header.get_extension_payload(mid_id))
+            .and_then(|bytes| std::str::from_utf8(&bytes).ok().map(str::to_owned));
+        let header_rid = self
+            .negotiated
+            .extmap
+            .rtp_stream_id
+            .and_then(|id| pkt.header.get_extension_payload(id))
+            .and_then(|bytes| {
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(|s| s.trim_end_matches('\0').to_owned())
+            })
+            .filter(|s| !s.is_empty());
+        let header_repaired_rid = self
+            .negotiated
+            .extmap
+            .repaired_rtp_stream_id
+            .and_then(|id| pkt.header.get_extension_payload(id))
+            .and_then(|bytes| {
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(|s| s.trim_end_matches('\0').to_owned())
+            })
+            .filter(|s| !s.is_empty());
+
+        let pt = pkt.header.payload_type;
+        let ssrc = pkt.header.ssrc;
+        let ts = pkt.header.timestamp;
+
+        if let Some((video_pt, rtx)) = self
+            .negotiated
+            .video
+            .as_ref()
+            .and_then(|v| v.rtx.map(|r| (v.payload_type, r)))
+            && (pt == rtx.payload_type
+                || header_repaired_rid.is_some()
+                || self
+                    .ingress
+                    .video_layers
+                    .iter()
+                    .any(|l| l.rtx_ssrc == Some(ssrc)))
+        {
+            if let Some(layer_idx) =
+                self.resolve_rtx_layer_index(ssrc, header_repaired_rid.as_deref(), rtx.payload_type)
+            {
+                let local_rx_ssrc = self.ingress.video_layers[layer_idx].local_rx_ssrc;
+                let primary_ssrc = self.ingress.video_layers[layer_idx].primary_ssrc;
+                match self.mux_engine.process_inbound_rtx(
+                    local_rx_ssrc,
+                    primary_ssrc,
+                    video_pt,
+                    &pkt,
+                    now,
+                ) {
+                    InboundRtxResult::PaddingProbe => {
+                        self.obs.on_rtx_rx(true);
+                    }
+                    InboundRtxResult::Malformed => {}
+                    InboundRtxResult::Recovered {
+                        packet: recovered_pkt,
+                        ..
+                    } => {
+                        self.obs.on_rtx_rx(false);
+                        self.ensure_layer_ts_anchor(now, layer_idx, recovered_pkt.header.timestamp);
+                        self.push_layer_rtp_packet(now, layer_idx, recovered_pkt);
+                    }
+                }
+            }
+            return;
+        }
+
+        let is_video = self.negotiated.video.as_ref().is_some_and(|v| {
+            v.payload_type == pt && header_mid.as_deref().is_none_or(|m| m == v.mid)
+        });
+        let is_audio = !is_video
+            && self.negotiated.audio.as_ref().is_some_and(|a| {
+                a.payload_type == pt && header_mid.as_deref().is_none_or(|m| m == a.mid)
+            });
+
+        if is_video && let Some(local_v_ssrc) = self.negotiated.video.as_ref().map(|v| v.ssrc) {
+            let Some(layer_idx) = self.resolve_primary_layer_index(ssrc, header_rid.as_deref())
+            else {
+                return;
+            };
+            let local_rx_ssrc = self.ingress.video_layers[layer_idx].local_rx_ssrc;
+            if self.ingress.remote_video_ssrc.is_none() || layer_idx == 0 {
+                self.ingress.remote_video_ssrc = Some(ssrc);
+            }
+            self.mux_engine
+                .record_remote_rtp_for_receiver(local_rx_ssrc, &pkt, now);
+            if !self.mux_engine.has_track(ssrc) {
+                let codec_label = self
+                    .negotiated
+                    .video
+                    .as_ref()
+                    .map_or(RtpVideoCodec::H264, |v| v.codec)
+                    .as_sdp_name();
+                self.mux_engine
+                    .add_track(ssrc, 90_000, 2_000_000, None, 256);
+                self.mux_engine.set_track_codec(ssrc, pt, codec_label);
+                if let Ok(b) = pkt.encode_to_bytes() {
+                    let _ = self.mux_engine.on_incoming_packet(&b, now);
+                }
+            }
+            if !self.ingress.initial_remb_sent {
+                self.ingress.initial_remb_sent = true;
+
+                self.send_initial_remb(now, local_v_ssrc);
+            }
+            self.ensure_layer_ts_anchor(now, layer_idx, ts);
+            if self.mux_engine.has_pending_loss(ssrc) {
+                let _ = self.maybe_send_layer_nack(now, layer_idx);
+            }
+            self.push_layer_rtp_packet(now, layer_idx, pkt);
+        } else if is_audio
+            && let Some(local_a_ssrc) = self.negotiated.audio.as_ref().map(|a| a.ssrc)
+        {
+            if self.ingress.remote_audio_ssrc != Some(ssrc) {
+                self.ingress.remote_audio_ssrc = Some(ssrc);
+            }
+            self.mux_engine
+                .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, now);
+            let epoch = *self.ingress.session_media_epoch.get_or_insert(now);
+            let (base, anchor_offset_ns) = *self.ingress.audio_ts_anchor.get_or_insert_with(|| {
+                (ts, now.saturating_duration_since(epoch).as_nanos() as u64)
+            });
+
+            if let Some(sequencer) = &mut self.ingress.audio_sequencer
+                && sequencer.enqueue(pkt).is_ok()
+            {
+                for item in sequencer.try_dump() {
+                    let mut frame = rtp_adapter::rtp_buffer_item_to_media_frame(
+                        item,
+                        base,
+                        OPUS_RTP_CLOCK_RATE,
+                    );
+                    if anchor_offset_ns > 0 {
+                        let shifted = frame.get_presentation_timestamp_ns() + anchor_offset_ns;
+                        frame.set_presentation_timestamp_ns(shifted);
+                    }
+                    self.events
+                        .push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
+                }
+            }
+        }
+    }
+
+    fn ensure_layer_ts_anchor(
+        &mut self,
+        now: Instant,
+        layer_idx: usize,
+        rtp_ts: u32,
+    ) -> (u32, u64) {
+        let epoch = *self.ingress.session_media_epoch.get_or_insert(now);
+        let offset_ns = now.saturating_duration_since(epoch).as_nanos() as u64;
+        *self.ingress.video_layers[layer_idx]
+            .ts_anchor
+            .get_or_insert((rtp_ts, offset_ns))
+    }
+
+    fn push_layer_rtp_packet(&mut self, now: Instant, layer_idx: usize, pkt: RtpTrivialPacket) {
+        let ordered = self.ingress.video_layers[layer_idx].enqueue(now, pkt);
+        self.feed_layer_sequencer(now, layer_idx, ordered);
+    }
+
+    pub(super) fn feed_layer_sequencer(
+        &mut self,
+        now: Instant,
+        layer_idx: usize,
+        packets: Vec<RtpTrivialPacket>,
+    ) {
+        for pkt in packets {
+            let (base, anchor_offset_ns) =
+                self.ensure_layer_ts_anchor(now, layer_idx, pkt.header.timestamp);
+            let layer_tag = self.ingress.video_layers[layer_idx].layer_id.clone();
+            let items = {
+                let layer = &mut self.ingress.video_layers[layer_idx];
+                if layer.video_sequencer.enqueue(pkt).is_ok() {
+                    layer.video_sequencer.try_dump()
+                } else {
+                    Vec::new()
+                }
+            };
+            for item in items {
+                if let Some((sig, config_frame)) = rtp_adapter::extract_inband_video_config(&item) {
+                    if let MediaFrame::VideoConfig { ref config, .. } = config_frame
+                        && let Some((w, h)) = config.dimensions()
+                    {
+                        self.ingress.video_layers[layer_idx].width = Some(w);
+                        self.ingress.video_layers[layer_idx].height = Some(h);
+                    }
+                    let changed = self.ingress.video_layers[layer_idx]
+                        .last_config_sig
+                        .as_ref()
+                        .is_none_or(|prev| prev.as_slice() != sig.as_slice());
+                    if changed {
+                        self.ingress.video_layers[layer_idx].last_config_sig = Some(sig);
+                        self.obs.on_sps_pps_updated();
+                        self.events.push_back(WebRtcPeerEvent::IngressMediaFrame(
+                            config_frame.with_video_layer(layer_tag.clone()),
+                        ));
+                    }
+                }
+                let mut frame = rtp_adapter::rtp_buffer_item_to_media_frame(item, base, 90_000)
+                    .with_video_layer(layer_tag.clone());
+                if anchor_offset_ns > 0 {
+                    let shifted_pts = frame.get_presentation_timestamp_ns() + anchor_offset_ns;
+                    let shifted_dts = frame.get_decode_timestamp_ns() + anchor_offset_ns;
+                    frame.set_presentation_timestamp_ns(shifted_pts);
+                    frame.set_decode_timestamp_ns(shifted_dts);
+                }
+                self.events
+                    .push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
+            }
+        }
+    }
+}

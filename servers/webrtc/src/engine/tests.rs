@@ -1,0 +1,434 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+};
+use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+use rtp_session::clock::ClockAnchor;
+use server_utils::contracts::webrtc::{IceMode, WebRtcPatchPayload};
+use stream_center::gop::MediaFrame;
+use stun_formats::{
+    attributes::{
+        rfc8445::{IceControlling, Priority, UseCandidate},
+        rfc8489::Username,
+    },
+    builder::MessageBuilder,
+    header::{MessageClass, TransactionId},
+    message::Message as StunMessage,
+};
+use tokio_util::bytes::Bytes;
+use wire_codec::{WireDecode, WireEncode};
+
+use super::{WebRtcPeerEngine, WebRtcPeerEvent};
+use crate::{
+    cert::ServerCertificate,
+    dtls::DtlsSession,
+    ice::{IceAgent, IceAgentConfig, IceRole},
+    negotiate::{NegotiateParams, SessionRole, WhepMsidConfig, negotiate_sdp},
+    obs::WebRtcSessionObs,
+    srtp::SrtpContextPair,
+    transport::TransportId,
+};
+
+fn make_stun_binding_request(local_ufrag: &str, remote_ufrag: &str, local_pwd: &str) -> Vec<u8> {
+    MessageBuilder::new()
+        .binding()
+        .request()
+        .transaction_id(TransactionId::new_random())
+        .attr(&Username(format!("{local_ufrag}:{remote_ufrag}")))
+        .unwrap()
+        .attr(&Priority(0x6e00_1eff))
+        .unwrap()
+        .attr(&IceControlling(42))
+        .unwrap()
+        .attr(&UseCandidate)
+        .unwrap()
+        .with_short_term_integrity(local_pwd)
+        .with_fingerprint()
+        .build()
+        .unwrap()
+        .encode()
+        .unwrap()
+        .to_vec()
+}
+
+#[test]
+fn sans_io_whip_to_whep_full_stun_dtls_srtp_vp8_and_simulcast_switch_in_memory() {
+    let t0 = Instant::now();
+    let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
+    let srv_cert = ServerCertificate::generate().unwrap();
+    let pub_cert = ServerCertificate::generate().unwrap();
+    let play_cert = ServerCertificate::generate().unwrap();
+    let pub_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    let play_addr: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+
+    let make_offer = |fp: &str, ufrag: &str| {
+        format!(
+            "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=mid:0\r\n\
+a=ice-ufrag:{ufrag}\r\n\
+a=ice-pwd:clientPassword123456789012\r\n\
+a=fingerprint:sha-256 {fp}\r\n\
+a=setup:actpass\r\n\
+a=sendrecv\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\n"
+        )
+    };
+
+    let (hub, _layer) =
+        observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+
+    // 1. Build pure Sans-I/O WHIP publisher peer engine (zero sockets!)
+    let mut whip_ice = IceAgent::new(t0, IceAgentConfig::default());
+    let whip_offer = make_offer(&pub_cert.sha256_fingerprint, "pubUfrag");
+    let whip_neg = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &whip_offer,
+        local_ufrag: whip_ice.local_ufrag(),
+        local_pwd: whip_ice.local_pwd(),
+        cert_fingerprint: &srv_cert.sha256_fingerprint,
+        candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        udp_port: 8080,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    whip_ice.set_remote_credentials(whip_neg.remote_ufrag.clone(), whip_neg.remote_pwd.clone());
+    let whip_ufrag = whip_ice.local_ufrag().to_owned();
+    let whip_pwd = whip_ice.local_pwd().to_owned();
+    let whip_obs = WebRtcSessionObs::register(
+        &hub,
+        "whip-sans-io".into(),
+        "live/vp8".into(),
+        IceMode::Lite,
+        IceRole::Controlled,
+        whip_ufrag.clone(),
+        &whip_neg,
+        &[],
+        8080,
+    );
+    let mut whip_engine = WebRtcPeerEngine::new(
+        "whip-sans-io".into(),
+        anchor,
+        whip_ice,
+        srv_cert.dtls_cert.clone(),
+        whip_neg,
+        (Vec::new(), None),
+        whip_obs,
+    )
+    .unwrap();
+    whip_engine.start(t0).unwrap();
+
+    // STUN Binding -> nominates `pub_addr`
+    let stun_req = make_stun_binding_request(&whip_ufrag, "pubUfrag", &whip_pwd);
+    whip_engine
+        .handle_packet(t0, TransportId::UdpV4, pub_addr, &stun_req)
+        .unwrap();
+    let stun_tx = whip_engine.pop_transmit().expect("STUN Binding Response");
+    assert_eq!(stun_tx.dst, pub_addr);
+    let stun_msg = StunMessage::decode(&stun_tx.bytes).unwrap();
+    assert_eq!(stun_msg.message_class(), MessageClass::SuccessResponse);
+    assert!(matches!(
+        whip_engine.pop_event(),
+        Some(WebRtcPeerEvent::PeerAddrBound(a)) if a == pub_addr
+    ));
+
+    // DTLS 1.2 handshake in memory
+    let mut pub_dtls = DtlsSession::new_client(pub_cert.dtls_cert, t0).unwrap();
+    let mut c2s = pub_dtls.handle_timeout(t0).unwrap().outgoing_packets;
+    let mut pub_keys = None;
+    let mut now = t0;
+    for _ in 0..16 {
+        now += Duration::from_millis(2);
+        for pkt in c2s.drain(..) {
+            whip_engine
+                .handle_packet(now, TransportId::UdpV4, pub_addr, &pkt)
+                .unwrap();
+        }
+        while let Some(tx) = whip_engine.pop_transmit() {
+            let res = pub_dtls.handle_packet(now, &tx.bytes).unwrap();
+            if let Some(k) = res.srtp_keys {
+                pub_keys = Some(k);
+            }
+            c2s.extend(res.outgoing_packets);
+        }
+        if whip_engine.is_srtp_ready() && pub_keys.is_some() {
+            break;
+        }
+    }
+    assert!(whip_engine.is_srtp_ready());
+    let (pkm, pprof) = pub_keys.unwrap();
+    let mut pub_srtp = SrtpContextPair::from_dtls_keying_material(&pkm, pprof, false).unwrap();
+
+    // Send SRTP-encrypted VP8 keyframe from simulated WHIP client
+    let vp8_rtp = RtpTrivialPacket::new(
+        RtpHeaderBuilder::new()
+            .payload_type(96)
+            .marker(true)
+            .sequence_number(10)
+            .timestamp(90_000)
+            .ssrc(0xCAFE_0001)
+            .build(),
+        Bytes::from_static(&[
+            0x10, 0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00, 0x77,
+        ]),
+    )
+    .encode_to_bytes()
+    .unwrap();
+    let encrypted_vp8 = pub_srtp.outbound.protect_rtp(&vp8_rtp).unwrap();
+    whip_engine
+        .handle_packet(
+            now + Duration::from_millis(10),
+            TransportId::UdpV4,
+            pub_addr,
+            &encrypted_vp8,
+        )
+        .unwrap();
+
+    let mut ingested = Vec::new();
+    while let Some(ev) = whip_engine.pop_event() {
+        if let WebRtcPeerEvent::IngressMediaFrame(f) = ev {
+            ingested.push(f);
+        }
+    }
+    assert_eq!(ingested.len(), 2);
+    assert!(matches!(ingested[0], MediaFrame::VideoConfig { .. }));
+    assert!(matches!(ingested[1], MediaFrame::Video { .. }));
+
+    // 2. Build pure Sans-I/O WHEP player peer engine and verify Simulcast layer switch + SRTP output!
+    let mut whep_ice = IceAgent::new(now, IceAgentConfig::default());
+    let whep_offer = make_offer(&play_cert.sha256_fingerprint, "playUfrag");
+    let whep_neg = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhepPlay,
+        offer_sdp: &whep_offer,
+        local_ufrag: whep_ice.local_ufrag(),
+        local_pwd: whep_ice.local_pwd(),
+        cert_fingerprint: &srv_cert.sha256_fingerprint,
+        candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        udp_port: 8080,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: false,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    whep_ice.set_remote_credentials(whep_neg.remote_ufrag.clone(), whep_neg.remote_pwd.clone());
+    let whep_ufrag = whep_ice.local_ufrag().to_owned();
+    let whep_pwd = whep_ice.local_pwd().to_owned();
+    let whep_obs = WebRtcSessionObs::register(
+        &hub,
+        "whep-sans-io".into(),
+        "live/vp8".into(),
+        IceMode::Lite,
+        IceRole::Controlled,
+        whep_ufrag.clone(),
+        &whep_neg,
+        &[],
+        8080,
+    );
+    let mut whep_engine = WebRtcPeerEngine::new(
+        "whep-sans-io".into(),
+        anchor,
+        whep_ice,
+        srv_cert.dtls_cert,
+        whep_neg,
+        (vec!["h".into(), "l".into()], Some("h".into())),
+        whep_obs,
+    )
+    .unwrap();
+    whep_engine.start(now).unwrap();
+
+    let play_stun = make_stun_binding_request(&whep_ufrag, "playUfrag", &whep_pwd);
+    whep_engine
+        .handle_packet(now, TransportId::UdpV4, play_addr, &play_stun)
+        .unwrap();
+    let _ = whep_engine.pop_transmit();
+    let _ = whep_engine.pop_event();
+
+    let mut play_dtls = DtlsSession::new_client(play_cert.dtls_cert, now).unwrap();
+    let mut p_c2s = play_dtls.handle_timeout(now).unwrap().outgoing_packets;
+    let mut play_keys = None;
+    for _ in 0..16 {
+        now += Duration::from_millis(2);
+        for pkt in p_c2s.drain(..) {
+            whep_engine
+                .handle_packet(now, TransportId::UdpV4, play_addr, &pkt)
+                .unwrap();
+        }
+        while let Some(tx) = whep_engine.pop_transmit() {
+            let res = play_dtls.handle_packet(now, &tx.bytes).unwrap();
+            if let Some(k) = res.srtp_keys {
+                play_keys = Some(k);
+            }
+            p_c2s.extend(res.outgoing_packets);
+        }
+        if whep_engine.is_srtp_ready() && play_keys.is_some() {
+            break;
+        }
+    }
+    assert!(whep_engine.is_srtp_ready());
+    assert!(matches!(
+        whep_engine.pop_event(),
+        Some(WebRtcPeerEvent::RequestKeyFrame)
+    ));
+    let (ekm, eprof) = play_keys.unwrap();
+    let mut play_srtp = SrtpContextPair::from_dtls_keying_material(&ekm, eprof, false).unwrap();
+
+    // Push frame from layer "h" at ts=100ms, then switch to layer "l" at ts=100ms (non-increasing):
+    // engine must rewrite second frame's timestamp monotonically (> first)!
+    let make_kf = |ts_ms: u64, rid: &str| {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[
+                    0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00,
+                ]),
+            },
+        }
+        .with_video_layer(Some(rid.to_owned()))
+    };
+
+    whep_engine
+        .push_egress_frame(now + Duration::from_millis(20), make_kf(100, "h"))
+        .unwrap();
+    let tx1 = whep_engine.pop_transmit().expect("SRTP packet 1");
+    assert!(tx1.is_media);
+    let dec1 =
+        RtpTrivialPacket::decode_from_slice(&play_srtp.inbound.unprotect_rtp(&tx1.bytes).unwrap())
+            .unwrap();
+
+    whep_engine
+        .push_egress_frame(now + Duration::from_millis(40), make_kf(100, "l"))
+        .unwrap();
+    let tx2 = whep_engine.pop_transmit().expect("SRTP packet 2");
+    let dec2 =
+        RtpTrivialPacket::decode_from_slice(&play_srtp.inbound.unprotect_rtp(&tx2.bytes).unwrap())
+            .unwrap();
+
+    assert_eq!(
+        dec2.header.sequence_number,
+        dec1.header.sequence_number.wrapping_add(1)
+    );
+    assert!(
+        dec2.header.timestamp > dec1.header.timestamp,
+        "Simulcast layer switch must preserve strictly increasing RTP timestamp"
+    );
+}
+
+#[test]
+fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
+    use crate::negotiate::{
+        WhepClientAnswerParams, WhepOfferParams, generate_whep_offer,
+        negotiate_whep_server_offer_as_client,
+    };
+    use rtp_session::mux::RtpFeedbackEvent;
+    let now = Instant::now();
+    let cert = ServerCertificate::generate().unwrap();
+    let client = ServerCertificate::generate().unwrap();
+    for want_video in [false, true] {
+        let ice = IceAgent::new(now, IceAgentConfig::default());
+        let offer = generate_whep_offer(WhepOfferParams {
+            local_ufrag: ice.local_ufrag(),
+            local_pwd: ice.local_pwd(),
+            cert_fingerprint: &cert.sha256_fingerprint,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap();
+        let video = offer.video.as_ref().unwrap().ssrc;
+        let rtx = offer.video.as_ref().unwrap().rtx.unwrap().ssrc;
+        let audio = offer.audio.as_ref().unwrap().ssrc;
+        let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &offer.answer_sdp,
+            local_ufrag: "playerUfrag",
+            local_pwd: "playerPassword123456789012",
+            cert_fingerprint: &client.sha256_fingerprint,
+            local_candidates: &[],
+            want_video,
+            want_audio: !want_video,
+        })
+        .unwrap();
+        let obs = WebRtcSessionObs::register(
+            &observability::ObservabilityHub::noop(),
+            "whep-answer".into(),
+            "live/patch".into(),
+            IceMode::Lite,
+            IceRole::Controlled,
+            ice.local_ufrag().to_owned(),
+            &offer,
+            &[],
+            8000,
+        );
+        let mut peer = WebRtcPeerEngine::new(
+            "whep-answer".into(),
+            ClockAnchor::new(now, UNIX_EPOCH),
+            ice,
+            cert.dtls_cert.clone(),
+            offer,
+            (vec!["high".into()], Some("high".into())),
+            obs,
+        )
+        .unwrap();
+        assert!(
+            peer.handle_patch(now, None, WebRtcPatchPayload::AnswerSdp("invalid".into()))
+                .is_err()
+        );
+        assert!(peer.negotiated.remote_ufrag.is_empty());
+        for ssrc in [audio, video, rtx] {
+            assert!(
+                !peer.mux_engine.has_track(ssrc),
+                "offer was registered before answer"
+            );
+        }
+        peer.handle_patch(now, None, WebRtcPatchPayload::AnswerSdp(answer.local_sdp))
+            .unwrap();
+        assert_eq!(peer.mux_engine.has_track(video), want_video);
+        assert_eq!(peer.mux_engine.has_track(rtx), want_video);
+        assert_eq!(peer.mux_engine.has_track(audio), !want_video);
+
+        for media_ssrc in [audio, video] {
+            let expected = want_video && media_ssrc == video;
+            for feedback in [
+                RtpFeedbackEvent::Pli {
+                    sender_ssrc: 7,
+                    media_ssrc,
+                },
+                RtpFeedbackEvent::Fir {
+                    sender_ssrc: 7,
+                    media_ssrc,
+                    seq_nr: 1,
+                },
+            ] {
+                peer.handle_rtcp_feedback(now, feedback).unwrap();
+                assert_eq!(
+                    matches!(peer.pop_event(), Some(WebRtcPeerEvent::RequestKeyFrame)),
+                    expected
+                );
+            }
+        }
+    }
+}
