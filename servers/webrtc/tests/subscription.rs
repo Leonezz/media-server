@@ -11,7 +11,8 @@ use futures::FutureExt;
 use rtp_formats::payload_types::RtpAudioCodec;
 use server_utils::{
     contracts::webrtc::{
-        WebRtcDeleteSessionRequest, WebRtcSelectLayerRequest, WebRtcSignalingError,
+        WebRtcDeleteSessionRequest, WebRtcPatchPayload, WebRtcPatchSessionRequest,
+        WebRtcPatchSessionResponse, WebRtcSelectLayerRequest, WebRtcSignalingError,
         WhepPlayRequest, WhepPlayResponse, WhipPublishRequest,
     },
     service_bus::ServiceBus,
@@ -137,6 +138,13 @@ async fn publish(tx: &CenterTx) -> PublishResponse {
 }
 
 async fn start_server(tx: CenterTx) -> (ServiceBus, AbortOnDropHandle<()>) {
+    start_server_until(tx, CancellationToken::new()).await
+}
+
+async fn start_server_until(
+    tx: CenterTx,
+    shutdown: CancellationToken,
+) -> (ServiceBus, AbortOnDropHandle<()>) {
     let bus = ServiceBus::new();
     let server = WebRtcServer::new(
         WebRtcServerConfig {
@@ -154,7 +162,7 @@ async fn start_server(tx: CenterTx) -> (ServiceBus, AbortOnDropHandle<()>) {
     .await
     .unwrap();
     let task = tokio::spawn(async move {
-        server.run_until(CancellationToken::new()).await.unwrap();
+        server.run_until(shutdown).await.unwrap();
     });
     (bus, AbortOnDropHandle::new(task))
 }
@@ -167,6 +175,101 @@ async fn wait_for_subscribers(tx: &CenterTx, expected: usize) {
         }
         yield_now().await;
     }
+}
+
+#[tokio::test]
+async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let _publisher = publish(&tx).await;
+        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let (bus, server) = start_server_until(proxy_tx, shutdown.clone()).await;
+
+        // Keep the first request open without forwarding its Describe to StreamCenter.
+        let mut stalled = Box::pin(bus.request(request(None)));
+        let held = tokio::select! {
+            event = proxy_rx.recv() => event.unwrap(),
+            result = &mut stalled => panic!("unexpected result: {result:?}"),
+        };
+        let StreamCenterEvent::Describe {
+            mut result_sender, ..
+        } = held
+        else {
+            panic!("expected Describe");
+        };
+
+        let (opened, ()) = tokio::join!(bus.request(request(None)), async {
+            for _ in 0..2 {
+                tx.send(proxy_rx.recv().await.unwrap()).unwrap();
+            }
+        });
+        let session = opened.unwrap().unwrap();
+        assert!(matches!(
+            bus.request(WebRtcPatchSessionRequest {
+                session_id: session.session_id.clone(),
+                if_match: Some(session.etag),
+                payload: WebRtcPatchPayload::TrickleIceSdpFrag("a=end-of-candidates\r\n".into()),
+            })
+            .await
+            .unwrap(),
+            Ok(WebRtcPatchSessionResponse::NoContent)
+        ));
+        assert!(
+            bus.request(WebRtcDeleteSessionRequest {
+                session_id: session.session_id,
+            })
+            .await
+            .unwrap()
+            .deleted
+        );
+        wait_for_subscribers(&tx, 0).await;
+        assert!(!result_sender.is_closed());
+        shutdown.cancel();
+        server.await.unwrap();
+        result_sender.closed().await;
+        assert!(
+            stalled.await.is_err(),
+            "shutdown must cancel unfinished calls"
+        );
+    })
+    .await
+    .expect("a slow Describe blocked WebRTC signaling or shutdown");
+}
+
+#[tokio::test]
+async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source() {
+    timeout(Duration::from_secs(5), async {
+        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let (bus, _server) = start_server(proxy_tx).await;
+        // Reach the admission limit with deliberately unanswered calls. Each
+        // Describe establishes that this request was actually admitted.
+        let mut held = Vec::new();
+        loop {
+            let mut call = Box::pin(bus.request(request(None)));
+            tokio::select! {
+                event = proxy_rx.recv() => {
+                    let Some(StreamCenterEvent::Describe { result_sender, .. }) = event else {
+                        panic!("expected Describe");
+                    };
+                    held.push((call, result_sender));
+                    assert!(held.len() < 1024, "setup requests were not bounded");
+                }
+                result = &mut call => {
+                    assert!(matches!(result.unwrap(), Err(WebRtcSignalingError::Internal(_))));
+                    break;
+                }
+            }
+        }
+        let (call, mut responder) = held.pop().expect("at least one admitted request");
+        drop(call);
+        responder.closed().await;
+        let mut replacement = Box::pin(bus.request(request(None)));
+        tokio::select! {
+            event = proxy_rx.recv() => assert!(matches!(event, Some(StreamCenterEvent::Describe { .. }))),
+            result = &mut replacement => panic!("cancelled slot was not released: {result:?}"),
+        }
+    }).await.expect("cancelled setup retained its StreamCenter request");
 }
 
 #[tokio::test]
@@ -192,8 +295,7 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
             );
         }
 
-        // Poll through enqueue and drop the response. The following call on the same FIFO
-        // acts as a barrier, so the assertion cannot pass before the cancelled request ran.
+        // Drop the response before the dispatcher starts the abandoned call.
         assert!(bus.request(request(None)).now_or_never().is_none());
         for client_offer in [None, Some(client_offer(true, true))] {
             let is_answer = client_offer.is_some();
@@ -338,7 +440,8 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
 async fn cancelled_whip_response_releases_the_publisher_name() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
-        let (bus, _server) = start_server(tx.clone()).await;
+        let (proxy_tx, mut proxy_rx) = mpsc::unbounded_channel();
+        let (bus, _server) = start_server(proxy_tx).await;
         let id = stream_id();
         let offer_sdp = build_whip_client_offer(WhipClientOfferParams {
             local_ufrag: "testUfrag",
@@ -361,8 +464,23 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
             offer_sdp,
             query_params: Default::default(),
         };
-        assert!(bus.request(publish.clone()).now_or_never().is_none());
-        // This invalid request completes only after the cancelled request ran.
+        // Cancel after the source has acquired the name but before the session
+        // receives its publisher handle. The abandoned reply must release it.
+        let mut call = Box::pin(bus.request(publish.clone()));
+        let mut event = tokio::select! {
+            event = proxy_rx.recv() => event.unwrap(),
+            result = &mut call => panic!("unexpected publish result: {result:?}"),
+        };
+        let StreamCenterEvent::Publish { result_sender, .. } = &mut event else {
+            panic!("expected Publish");
+        };
+        let (sender, reply) = oneshot::channel();
+        let to_server = std::mem::replace(result_sender, sender);
+        tx.send(event).unwrap();
+        let publisher = reply.await.unwrap().unwrap();
+        assert!(StreamCenter::describe(&tx, &stream_id()).await.is_ok());
+        drop(call);
+        let _ = to_server.send(Ok(publisher));
         assert!(
             bus.request(WhipPublishRequest {
                 offer_sdp: String::new(),
@@ -375,7 +493,10 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
         while StreamCenter::describe(&tx, &stream_id()).await.is_ok() {
             yield_now().await;
         }
-        let replacement = bus.request(publish).await.unwrap().unwrap();
+        let (replacement, ()) = tokio::join!(bus.request(publish), async {
+            tx.send(proxy_rx.recv().await.unwrap()).unwrap();
+        });
+        let replacement = replacement.unwrap().unwrap();
         assert!(
             bus.request(WebRtcDeleteSessionRequest {
                 session_id: replacement.session_id,
