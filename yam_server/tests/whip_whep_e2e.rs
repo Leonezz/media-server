@@ -404,131 +404,20 @@ fn extract_resource_id_from_tap(tap: &client_utils::tap::MemoryTap) -> String {
         .expect("201 Created Location header in WireTap")
 }
 
+#[path = "whip_whep_e2e/opus.rs"]
+mod opus;
+
 #[tokio::test]
 async fn test_whip_to_whep_full_media_plane_opus_loopback() {
-    use client_utils::sink::{ClientControl, FuturesMpscMediaSink};
-    use futures::StreamExt;
-    use stream_center::gop::MediaFrame;
-    use tokio::sync::mpsc;
-    use webrtc_client::{
-        client::{WebRtcClient, WebRtcClientConfig},
-        errors::WebRtcClientError,
-    };
-
-    let mut stream_center = StreamCenter::new();
-    let sc_tx = stream_center.get_event_sender();
-    tokio::spawn(async move {
-        let _ = stream_center.run().await;
-    });
-
-    let service_bus = ServiceBus::new();
-
-    let webrtc_server = WebRtcServer::new(
-        WebRtcServerConfig {
-            enable: true,
-            address: "127.0.0.1".to_string(),
-            port: 0,
-            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            ice_timeout_ms: 10_000,
-            ..Default::default()
-        },
-        sc_tx.clone(),
-        service_bus.clone(),
+    let mut live = opus::Loopback::start(
+        "media",
+        Default::default(),
+        Default::default(),
+        opus::Output::FuturesSink,
     )
-    .unwrap();
-    tokio::spawn(async move {
-        let _ = webrtc_server.run().await;
-    });
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let http_port = listener.local_addr().unwrap().port();
-    let http_server = HttpServer::new(
-        HttpServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: http_port,
-            workers: 2,
-        },
-        sc_tx,
-        service_bus,
-    );
-    tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
-    });
-    sleep(Duration::from_millis(50)).await;
-
-    let whip_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whip/live/media");
-    let whep_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whep/live/media");
-    let opus_payload_2 = b"OPUS_LIVE_E2E_VERIFIED_987654";
-
-    let pub_client = WebRtcClient::new(WebRtcClientConfig::default());
-    let play_client = WebRtcClient::new(WebRtcClientConfig::default());
-
-    let (pub_tx, pub_rx) = mpsc::channel(64);
-    let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(4);
-    pub_tx
-        .send(make_test_opus_frame(0, b"OPUS_FRAME_TEST_PAYLOAD_123456"))
-        .await
-        .unwrap();
-    let pub_handle =
-        tokio::spawn(async move { pub_client.push(&whip_url, pub_rx, Some(pub_ctrl_rx)).await });
-
-    let (mut play_sink, mut play_rx) = FuturesMpscMediaSink::channel(64);
-    let play_ctrl_holder: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<ClientControl>>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let play_ctrl_holder_bg = play_ctrl_holder.clone();
-    let play_handle = tokio::spawn(async move {
-        for attempt in 0..80 {
-            let (tx, rx) = mpsc::channel(4);
-            *play_ctrl_holder_bg.lock().unwrap() = Some(tx);
-            match play_client
-                .pull_into_sink(&whep_url, &mut play_sink, Some(rx))
-                .await
-            {
-                Err(WebRtcClientError::UnexpectedHttpStatus { status: 404, .. })
-                    if attempt < 79 =>
-                {
-                    sleep(Duration::from_millis(15)).await;
-                    continue;
-                }
-                other => return other,
-            }
-        }
-        Ok(())
-    });
-
-    let mut ts_ms = 0u64;
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    let received_payload = tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            tokio::select! {
-                maybe_item = play_rx.next() => {
-                    let item = maybe_item?;
-                    if let MediaFrame::Audio { payload, .. } = item.frame
-                        && payload.as_ref() == opus_payload_2
-                    {
-                        return Some(payload.to_vec());
-                    }
-                }
-                _ = tick.tick() => {
-                    ts_ms += 20;
-                    let _ = pub_tx.try_send(make_test_opus_frame(ts_ms, opus_payload_2));
-                }
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten();
-
-    let maybe_play_ctrl = play_ctrl_holder.lock().unwrap().take();
-    if let Some(play_ctrl_tx) = maybe_play_ctrl {
-        let _ = play_ctrl_tx.send(ClientControl::Stop).await;
-    }
-    let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
-    play_handle.await.unwrap().unwrap();
-    pub_handle.await.unwrap().unwrap();
-
-    assert_eq!(received_payload.as_deref(), Some(opus_payload_2.as_slice()));
+    .await;
+    live.expect_opus(b"OPUS_LIVE_E2E_VERIFIED_987654").await;
+    live.stop().await;
 }
 
 #[tokio::test]
@@ -1190,129 +1079,19 @@ async fn test_zero_downtime_ice_restart_during_live_media() {
 
 #[tokio::test]
 async fn test_whep_empty_post_server_offer_and_patch_sdp_answer_e2e() {
-    use client_utils::{
-        sink::ClientControl,
-        tap::{MemoryTap, TapDir, TapEvent, TapSignalingEvent},
-    };
-    use stream_center::gop::MediaFrame;
-    use tokio::sync::mpsc;
-    use webrtc_client::{
-        client::{WebRtcClient, WebRtcClientConfig, WhepSignalingMode},
-        errors::WebRtcClientError,
-    };
+    use client_utils::tap::{TapDir, TapEvent, TapSignalingEvent};
+    use webrtc_client::client::WhepSignalingMode;
 
-    let mut stream_center = StreamCenter::new();
-    let sc_tx = stream_center.get_event_sender();
-    tokio::spawn(async move {
-        let _ = stream_center.run().await;
-    });
-    let service_bus = ServiceBus::new();
-
-    let webrtc_server = WebRtcServer::new(
-        WebRtcServerConfig {
-            enable: true,
-            address: "127.0.0.1".to_string(),
-            port: 0,
-            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            ice_timeout_ms: 10_000,
-            ..Default::default()
-        },
-        sc_tx.clone(),
-        service_bus.clone(),
+    let mut live = opus::Loopback::start(
+        "srv_offer",
+        Default::default(),
+        WhepSignalingMode::ServerOffer,
+        opus::Output::TokioChannel,
     )
-    .unwrap();
-    tokio::spawn(async move {
-        let _ = webrtc_server.run().await;
-    });
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let http_port = listener.local_addr().unwrap().port();
-    let http_server = HttpServer::new(
-        HttpServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: http_port,
-            workers: 2,
-        },
-        sc_tx,
-        service_bus,
-    );
-    tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
-    });
-    sleep(Duration::from_millis(50)).await;
-
-    let whip_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whip/live/srv_offer");
-    let whep_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whep/live/srv_offer");
-    let payload = b"SERVER_OFFER_WHEP_OPUS_OK";
-
-    let pub_client = WebRtcClient::new(WebRtcClientConfig::default());
-    let play_tap = MemoryTap::new();
-    let play_client = WebRtcClient::new(WebRtcClientConfig {
-        whep_mode: WhepSignalingMode::ServerOffer,
-        ..Default::default()
-    })
-    .with_tap(play_tap.clone());
-
-    let (pub_tx, pub_rx) = mpsc::channel(64);
-    let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(4);
-    pub_tx.send(make_test_opus_frame(0, b"SEED")).await.unwrap();
-    let pub_handle =
-        tokio::spawn(async move { pub_client.push(&whip_url, pub_rx, Some(pub_ctrl_rx)).await });
-
-    let (play_tx, mut play_rx) = mpsc::channel(64);
-    let play_ctrl_holder: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<ClientControl>>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let play_ctrl_holder_bg = play_ctrl_holder.clone();
-    let play_handle = tokio::spawn(async move {
-        for attempt in 0..80 {
-            let (tx, rx) = mpsc::channel(4);
-            *play_ctrl_holder_bg.lock().unwrap() = Some(tx);
-            match play_client.pull(&whep_url, play_tx.clone(), Some(rx)).await {
-                Err(WebRtcClientError::UnexpectedHttpStatus { status: 404, .. })
-                    if attempt < 79 =>
-                {
-                    sleep(Duration::from_millis(15)).await;
-                    continue;
-                }
-                other => return other,
-            }
-        }
-        Ok(())
-    });
-
-    let mut ts_ms = 0u64;
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    let got = tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            tokio::select! {
-                maybe_f = play_rx.recv() => {
-                    let Some(f) = maybe_f else { return false; };
-                    if let MediaFrame::Audio { payload: p, .. } = f
-                        && p.as_ref() == payload
-                    {
-                        return true;
-                    }
-                }
-                _ = tick.tick() => {
-                    ts_ms += 20;
-                    let _ = pub_tx.try_send(make_test_opus_frame(ts_ms, payload));
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-    assert!(got);
-
-    let maybe_play_ctrl = play_ctrl_holder.lock().unwrap().take();
-    if let Some(play_ctrl_tx) = maybe_play_ctrl {
-        let _ = play_ctrl_tx.send(ClientControl::Stop).await;
-    }
-    let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
-    play_handle.await.unwrap().unwrap();
-    pub_handle.await.unwrap().unwrap();
-
-    let events = play_tap.snapshot();
+    .await;
+    live.expect_opus(b"SERVER_OFFER_WHEP_OPUS_OK").await;
+    let events = live.player_tap().snapshot();
+    live.stop().await;
     assert!(events.iter().any(|(_, ev)| {
         matches!(
             ev,
@@ -1337,129 +1116,21 @@ async fn test_whep_empty_post_server_offer_and_patch_sdp_answer_e2e() {
 
 #[tokio::test]
 async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
-    use client_utils::{sink::ClientControl, tap::MemoryTap};
-    use observability::ObservabilityHub;
-    use stream_center::gop::MediaFrame;
-    use tokio::sync::mpsc;
-    use webrtc_client::{
-        client::{IceTransportPolicy, WebRtcClient, WebRtcClientConfig},
-        errors::WebRtcClientError,
-    };
+    use webrtc_client::client::IceTransportPolicy;
 
-    let (hub, _layer) = ObservabilityHub::with_defaults();
-    let mut stream_center = StreamCenter::with_observability(hub.clone());
-    let sc_tx = stream_center.get_event_sender();
-    tokio::spawn(async move {
-        let _ = stream_center.run().await;
-    });
-    let service_bus = ServiceBus::new();
-
-    let webrtc_server = WebRtcServer::new(
-        WebRtcServerConfig {
-            enable: true,
-            address: "127.0.0.1".to_string(),
-            port: 0,
-            candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            enable_tcp: true,
-            ice_timeout_ms: 10_000,
-            ..Default::default()
-        },
-        sc_tx.clone(),
-        service_bus.clone(),
+    let mut live = opus::Loopback::start(
+        "tcp_media",
+        IceTransportPolicy::TcpOnly,
+        Default::default(),
+        opus::Output::TokioChannel,
     )
-    .unwrap()
-    .with_observability(hub.clone());
-    tokio::spawn(async move {
-        let _ = webrtc_server.run().await;
-    });
+    .await;
+    live.expect_opus(b"ICE_TCP_RFC4571_LIVE_OPUS").await;
 
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let http_port = listener.local_addr().unwrap().port();
-    let http_server = HttpServer::new(
-        HttpServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: http_port,
-            workers: 2,
-        },
-        sc_tx,
-        service_bus,
-    )
-    .with_observability(hub);
-    tokio::spawn(async move {
-        let _ = http_server.serve_with_listener(listener).await;
-    });
-    sleep(Duration::from_millis(50)).await;
-
-    let whip_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whip/live/tcp_media");
-    let whep_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whep/live/tcp_media");
-    let tcp_payload = b"ICE_TCP_RFC4571_LIVE_OPUS";
-
-    let pub_tap = MemoryTap::new();
-    let pub_client = WebRtcClient::new(WebRtcClientConfig {
-        transport_policy: IceTransportPolicy::TcpOnly,
-        ..Default::default()
-    })
-    .with_tap(pub_tap.clone());
-    let play_client = WebRtcClient::new(WebRtcClientConfig::default());
-
-    let (pub_tx, pub_rx) = mpsc::channel(64);
-    let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(4);
-    pub_tx
-        .send(make_test_opus_frame(0, b"TCP_SEED"))
-        .await
-        .unwrap();
-    let pub_handle =
-        tokio::spawn(async move { pub_client.push(&whip_url, pub_rx, Some(pub_ctrl_rx)).await });
-
-    let (play_tx, mut play_rx) = mpsc::channel(64);
-    let play_ctrl_holder: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<ClientControl>>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let play_ctrl_holder_bg = play_ctrl_holder.clone();
-    let play_handle = tokio::spawn(async move {
-        for attempt in 0..80 {
-            let (tx, rx) = mpsc::channel(4);
-            *play_ctrl_holder_bg.lock().unwrap() = Some(tx);
-            match play_client.pull(&whep_url, play_tx.clone(), Some(rx)).await {
-                Err(WebRtcClientError::UnexpectedHttpStatus { status: 404, .. })
-                    if attempt < 79 =>
-                {
-                    sleep(Duration::from_millis(15)).await;
-                    continue;
-                }
-                other => return other,
-            }
-        }
-        Ok(())
-    });
-
-    let mut ts_ms = 0u64;
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    let got_tcp_media = tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            tokio::select! {
-                maybe_f = play_rx.recv() => {
-                    let Some(f) = maybe_f else { return false; };
-                    if let MediaFrame::Audio { payload: p, .. } = f
-                        && p.as_ref() == tcp_payload
-                    {
-                        return true;
-                    }
-                }
-                _ = tick.tick() => {
-                    ts_ms += 20;
-                    let _ = pub_tx.try_send(make_test_opus_frame(ts_ms, tcp_payload));
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-    assert!(got_tcp_media);
-
-    // Verify observability snapshot shows `selected_transport == "tcp"` while WHIP session is active!
-    let whip_id = extract_resource_id_from_tap(&pub_tap);
+    // Inspect the selected transport while the WHIP session is still active.
+    let whip_id = extract_resource_id_from_tap(live.publisher_tap());
     let (code, _, snap_body) = send_http_request(
-        http_port,
+        live.http_port,
         "GET",
         &format!("/rest/v1/sessions/{whip_id}"),
         None,
@@ -1470,13 +1141,7 @@ async fn test_ice_tcp_rfc4571_full_media_loopback_e2e() {
     let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
     assert_eq!(snap["snapshot"]["ice"]["selected_transport"], "tcp");
 
-    let maybe_play_ctrl = play_ctrl_holder.lock().unwrap().take();
-    if let Some(play_ctrl_tx) = maybe_play_ctrl {
-        let _ = play_ctrl_tx.send(ClientControl::Stop).await;
-    }
-    let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
-    play_handle.await.unwrap().unwrap();
-    pub_handle.await.unwrap().unwrap();
+    live.stop().await;
 }
 
 #[tokio::test]
