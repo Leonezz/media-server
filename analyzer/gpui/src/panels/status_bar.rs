@@ -49,10 +49,28 @@ impl Render for StatusBar {
             .selection
             .selected_frame
             .is_some_and(|frame| !tab.frame_visible(frame));
-        let hint = if store.engine.editing_input {
+        let hint = if !store.engine.live_bar_open && store.engine.live_start_pending() {
+            "Starting a live stream…"
+        } else if store.engine.editing_input {
             "Esc  Return to workbench"
         } else if tab.normalized_mark_range().is_some() {
             "I  Set in     O  Set out     Shift X  Clear range"
+        } else if tab.live.is_live && tab.live.paused {
+            if tab.live.following {
+                "Resume live to catch up · Pin selection to keep your place"
+            } else {
+                "Resume view keeps your selection · Go live jumps to the latest visible frame"
+            }
+        } else if tab.live.is_live && tab.session.frames.is_empty() {
+            "Waiting for media · Stop to keep the captured data"
+        } else if tab.live.is_live && tab.filter.visible_frame_ids.is_empty() {
+            "No visible frames · Check the query and hidden tracks"
+        } else if tab.live.is_live && tab.live.following {
+            "Select a frame to pin it while capture continues"
+        } else if tab.live.is_live {
+            "Go live to follow the latest visible video frame"
+        } else if tab.session.frames.is_empty() && store.active_live_status().is_some() {
+            "No media frames captured · Open Live to start another stream"
         } else if tab.session.frames.is_empty() {
             "Drop a recording or capture here to inspect it"
         } else {

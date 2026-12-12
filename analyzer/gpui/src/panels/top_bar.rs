@@ -1,6 +1,5 @@
-use analyzer_app::{AppCommand, SessionId, SessionState, WorkspaceMode};
+use analyzer_app::{AppCommand, SessionId, SessionState, SyncLink, SyncMode, WorkspaceMode};
 use analyzer_core::InputFormat;
-use analyzer_live::LiveStatus;
 use gpui::{
     Anchor, Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement, Pixels,
     Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Subscription, Window,
@@ -102,6 +101,56 @@ fn tab_picker(services: AppServices) -> impl IntoElement {
         })
 }
 
+fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> impl IntoElement {
+    Button::new("compare-picker")
+        .label(if compact { "A/B" } else { "Compare" })
+        .xsmall()
+        .dropdown_caret(true)
+        .when(comparing, |btn| btn.primary())
+        .when(!comparing, |btn| btn.ghost())
+        .tooltip("Compare the current session with another tab")
+        .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+            let engine = &services.engine.read(cx).engine;
+            let mut menu = menu.scrollable(true).label("Compare with");
+            for (i, tab) in engine.tabs.iter().enumerate() {
+                let id = tab.id;
+                if id == engine.active_tab {
+                    continue;
+                }
+                let svc = services.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("{}  {}", i + 1, tab.title))
+                        .checked(engine.secondary_tab == Some(id))
+                        .on_click(move |_, window, cx| {
+                            let start = svc.engine.read(cx).engine.secondary_tab.is_none();
+                            svc.dispatch(AppCommand::SetSecondaryTab(Some(id)), Some(window), cx);
+                            if start {
+                                svc.dispatch(
+                                    AppCommand::SetSyncLink(SyncLink {
+                                        mode: SyncMode::Pts,
+                                        locked: true,
+                                    }),
+                                    Some(window),
+                                    cx,
+                                );
+                            }
+                        }),
+                );
+            }
+            if engine.secondary_tab.is_some() {
+                let svc = services.clone();
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Stop comparing").on_click(move |_, window, cx| {
+                            svc.dispatch(AppCommand::SetSecondaryTab(None), Some(window), cx);
+                        }),
+                    );
+            }
+            menu
+        })
+}
+
 fn format_badge(format: InputFormat) -> &'static str {
     match format {
         InputFormat::Flv => "FLV",
@@ -129,45 +178,9 @@ impl Render for TopBar {
         let can_back = engine.active_tab().navigation.history.can_back();
         let can_forward = engine.active_tab().navigation.history.can_forward();
 
-        let following = engine.active_tab().live.following;
-        let svc_follow = self.services.clone();
-        let active_live_paused = engine.active_tab().live.paused;
-        let live_status = store.active_live_status();
         let width = window.viewport_size().width;
-        let compact = width < px(if live_status.is_some() { 1150. } else { 940. });
+        let compact = width < px(940.);
         let narrow = width < px(760.);
-        let live_status_pill = live_status.as_ref().map(|s| {
-            let (text, color) = match s {
-                LiveStatus::Connecting => ("CONNECTING".to_owned(), colors::warn_amber()),
-                LiveStatus::Streaming { frames, .. } => {
-                    (format!("LIVE · {frames}f"), colors::audio_emerald())
-                }
-                LiveStatus::Paused { frames, .. } => {
-                    (format!("PAUSED · {frames}f"), colors::warn_amber())
-                }
-                LiveStatus::Stopped { frames, .. } => {
-                    (format!("STOPPED · {frames}f"), colors::text_muted())
-                }
-                LiveStatus::Failed(err) => {
-                    let message = format!("Live error: {err}");
-                    return div()
-                        .id("live-error")
-                        .max_w(px(if compact { 110. } else { 240. }))
-                        .truncate()
-                        .text_xs()
-                        .text_color(colors::error_crimson())
-                        .child(message.clone())
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(message.clone())
-                                .max_w(px(400.))
-                                .build(window, cx)
-                        })
-                        .into_any_element();
-                }
-            };
-            StatusBadge::new(text).live(color).into_any_element()
-        });
-        let live_is_running = live_status.is_some_and(|s| !s.is_terminal());
 
         // Leave manual scrolling alone during normal repaints and live updates.
         let reveal = (active_id, engine.tabs.len(), width);
@@ -210,7 +223,27 @@ impl Render for TopBar {
                 .on_click(move |_ev, window, cx| {
                     svc_sel.dispatch(AppCommand::SwitchTab(id), Some(window), cx);
                 })
-                .when(!narrow, |el| el.child(StatusBadge::new(fmt_badge).config()))
+                .when(is_active && engine.secondary_tab.is_some(), |el| {
+                    el.child(StatusBadge::new("A").accent())
+                })
+                .when(engine.secondary_tab == Some(id), |el| {
+                    el.child(StatusBadge::new("B").config())
+                })
+                .when(tab.live.is_live, |el| {
+                    let color = if tab.live.paused {
+                        colors::warn_amber()
+                    } else {
+                        colors::audio_emerald()
+                    };
+                    el.child(
+                        gpui_kit::component::Icon::new(IconName::Radio)
+                            .xsmall()
+                            .text_color(color),
+                    )
+                })
+                .when(!narrow && !tab.live.is_live, |el| {
+                    el.child(StatusBadge::new(fmt_badge).config())
+                })
                 .child(
                     div()
                         .id(("tab-title", idx))
@@ -251,9 +284,6 @@ impl Render for TopBar {
         let svc_back = self.services.clone();
         let svc_fwd = self.services.clone();
         let svc_open = self.services.clone();
-        let svc_pause = self.services.clone();
-        let svc_idr = self.services.clone();
-        let svc_stop = self.services.clone();
         let svc_slice = self.services.clone();
         let svc_report = self.services.clone();
 
@@ -332,7 +362,14 @@ impl Render for TopBar {
                             .track_scroll(&self.tab_scroll)
                             .children(tabs),
                     )
-                    .when(can_close, |el| el.child(tab_picker(self.services.clone())))
+                    .when(can_close, |el| {
+                        el.child(tab_picker(self.services.clone()))
+                            .child(comparison_picker(
+                                self.services.clone(),
+                                engine.secondary_tab.is_some(),
+                                compact,
+                            ))
+                    })
                     .child(
                         Button::new("open-file-btn")
                             .icon(IconName::FolderOpen)
@@ -340,7 +377,7 @@ impl Render for TopBar {
                             .xsmall()
                             .ghost()
                             .tooltip_with_action(
-                                "Open media file",
+                                "Open media files · Compare two open sessions",
                                 &OpenFile,
                                 Some("AnalyzerWorkbench"),
                             )
@@ -358,7 +395,7 @@ impl Render for TopBar {
                             .when(!compact, |btn| btn.label("Live"))
                             .xsmall()
                             .tooltip_with_action(
-                                "Toggle live pull bar",
+                                "Open a new live stream",
                                 &ToggleLiveBar,
                                 Some("AnalyzerWorkbench"),
                             )
@@ -379,83 +416,6 @@ impl Render for TopBar {
                     .items_center()
                     .gap_2()
                     .when(narrow, |el| el.gap_1())
-                    .when_some(live_status_pill, |el, pill| {
-                        el.child(div().flex().items_center().gap_1().child(pill).when(
-                            live_is_running,
-                            |el| {
-                                el.child(
-                                    ButtonGroup::new("live-controls")
-                                        .xsmall()
-                                        .outline()
-                                        .child(
-                                            Button::new("live-follow-btn")
-                                                .when(narrow, |btn| {
-                                                    btn.icon(IconName::ArrowRightToLine)
-                                                        .selected(following)
-                                                })
-                                                .when(!narrow, |btn| {
-                                                    btn.label(if following {
-                                                        "Following"
-                                                    } else {
-                                                        "Follow"
-                                                    })
-                                                })
-                                                .tooltip("Follow the latest frame")
-                                                .on_click(move |_, window, cx| {
-                                                    svc_follow.dispatch(
-                                                        AppCommand::SetLiveFollow(!following),
-                                                        Some(window),
-                                                        cx,
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("live-pause-btn")
-                                                .icon(if active_live_paused {
-                                                    IconName::Play
-                                                } else {
-                                                    IconName::Pause
-                                                })
-                                                .tooltip(if active_live_paused {
-                                                    "Resume live capture"
-                                                } else {
-                                                    "Pause live capture"
-                                                })
-                                                .on_click(move |_ev, window, cx| {
-                                                    svc_pause.dispatch(
-                                                        AppCommand::ToggleLivePause,
-                                                        Some(window),
-                                                        cx,
-                                                    );
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("live-idr-btn")
-                                                .label("IDR")
-                                                .tooltip("Request keyframe")
-                                                .on_click(move |_ev, _w, cx| {
-                                                    svc_idr.engine.update(cx, |s, cx| {
-                                                        s.request_live_idr(cx);
-                                                    });
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("live-stop-btn")
-                                                .icon(IconName::Square)
-                                                .danger()
-                                                .tooltip("Stop capture")
-                                                .on_click(move |_ev, window, cx| {
-                                                    svc_stop.dispatch(
-                                                        AppCommand::StopLiveCapture,
-                                                        Some(window),
-                                                        cx,
-                                                    );
-                                                }),
-                                        ),
-                                )
-                            },
-                        ))
-                    })
                     .child(
                         Button::new("cmd-palette-btn")
                             .label("⌘K")
@@ -473,12 +433,27 @@ impl Render for TopBar {
                             .tooltip("Export media slice or report")
                             .xsmall()
                             .ghost()
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _w, _cx| {
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _w, cx| {
                                 let s1 = svc_slice.clone();
                                 let s2 = svc_report.clone();
+                                let range = svc_slice
+                                    .engine
+                                    .read(cx)
+                                    .active_tab()
+                                    .effective_export_range();
+                                let label = range.map_or_else(
+                                    || "Media slice unavailable".to_owned(),
+                                    |r| {
+                                        format!(
+                                            "Export frames #{}–#{}…",
+                                            r.start_frame, r.end_frame
+                                        )
+                                    },
+                                );
                                 menu.item(
-                                    PopupMenuItem::new("Export Media Slice…")
+                                    PopupMenuItem::new(label)
                                         .icon(IconName::Scissors)
+                                        .disabled(range.is_none())
                                         .on_click(move |_, w, cx| {
                                             s1.dispatch(
                                                 AppCommand::RequestExportSlice,
@@ -488,7 +463,7 @@ impl Render for TopBar {
                                         }),
                                 )
                                 .item(
-                                    PopupMenuItem::new("Doctor Report (JSON)…")
+                                    PopupMenuItem::new("Doctor Report (Markdown / JSON)…")
                                         .icon(IconName::FileText)
                                         .on_click(move |_, w, cx| {
                                             s2.dispatch(

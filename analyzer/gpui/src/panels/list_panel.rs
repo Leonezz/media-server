@@ -593,6 +593,20 @@ impl ListColumns {
     }
 }
 
+/// Markers follow original frame IDs, not the filtered row number or the
+/// extra keyframe included by the exporter.
+fn frame_marker(tab: &SessionState, index: usize) -> Option<&'static str> {
+    match (
+        tab.navigation.mark_in == Some(index),
+        tab.navigation.mark_out == Some(index),
+    ) {
+        (true, true) => Some("IO"),
+        (true, false) => Some("I"),
+        (false, true) => Some("O"),
+        (false, false) => None,
+    }
+}
+
 fn disclosure(
     row: usize,
     count: usize,
@@ -766,7 +780,8 @@ impl ListPanel {
 
         let is_selected = tab.selection.selected_frame == Some(frame_id);
         let is_expanded = tab.expanded_frame == Some(frame_id);
-        let has_marks = tab.navigation.mark_in.is_some() || tab.navigation.mark_out.is_some();
+        let frame_idx = frame_id.0 as usize;
+        let marker = frame_marker(tab, frame_idx);
 
         let has_issue = frame.is_corrupted || tab.session.has_frame_issue(frame_id);
         let total_drill = FrameChildren::new(&tab.session, frame).len();
@@ -793,9 +808,6 @@ impl ListPanel {
         .fixed_w(px(40.));
 
         let columns = self.columns.get();
-        let exportable =
-            tab.session.export_capability() != analyzer_core::ExportCapability::Unavailable;
-        let frame_idx = frame.index;
         let codec_name = frame.codec.short_name().to_owned();
         let dts_ms = frame.dts_ms;
         let pts_ms = frame.pts_ms;
@@ -804,10 +816,7 @@ impl ListPanel {
 
         let svc_sel = self.services.clone();
         let svc_exp = self.services.clone();
-        let svc_in = self.services.clone();
-        let svc_out = self.services.clone();
-        let svc_export = self.services.clone();
-        let svc_clr = self.services.clone();
+        let svc_menu = self.services.clone();
 
         let left = columns.identity(
             disclosure(
@@ -819,12 +828,18 @@ impl ListPanel {
             ),
             div()
                 .font_family(mono_font.clone())
-                .text_color(if is_selected {
+                .text_color(if marker.is_some() {
+                    colors::config_cyan()
+                } else if is_selected {
                     colors::text_primary()
                 } else {
                     colors::text_secondary()
                 })
-                .child(format!("#{frame_idx:03}")),
+                .when(marker.is_some(), |el| el.text_size(px(10.)))
+                .child(match marker {
+                    Some(tag) => format!("{tag} {frame_idx:03}"),
+                    None => format!("#{frame_idx:03}"),
+                }),
             badge,
             codec_name.clone(),
         );
@@ -837,7 +852,11 @@ impl ListPanel {
         let row = RowSlot::new(("frame-row", row_idx), left, right)
             .bg(frame_tok.surface)
             .selected(is_selected)
-            .opacity(if matched || is_selected { 1.0 } else { 0.38 })
+            .opacity(if matched || is_selected || marker.is_some() {
+                1.0
+            } else {
+                0.38
+            })
             .on_click(move |_ev, window, cx| {
                 svc_sel.dispatch(
                     AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)),
@@ -856,37 +875,46 @@ impl ListPanel {
                 .build(window, cx)
             })
             .child(row)
-            .context_menu(move |mut menu, _w, _cx| {
-                let s_in = svc_in.clone();
-                let s_out = svc_out.clone();
+            .context_menu(move |mut menu, _w, cx| {
+                let tab = svc_menu.engine.read(cx).active_tab();
+                let s_in = svc_menu.clone();
+                let s_out = svc_menu.clone();
                 menu = menu
-                    .item(PopupMenuItem::new("Set Export Range Start (In)").on_click(
-                        move |_, w, cx| {
-                            s_in.dispatch(AppCommand::SetMarkIn(frame_idx), Some(w), cx);
-                        },
-                    ))
-                    .item(PopupMenuItem::new("Set Export Range End (Out)").on_click(
-                        move |_, w, cx| {
-                            s_out.dispatch(AppCommand::SetMarkOut(frame_idx), Some(w), cx);
-                        },
-                    ));
-                if has_marks {
-                    let s_exp = svc_export.clone();
-                    let s_clr = svc_clr.clone();
+                    .item(
+                        PopupMenuItem::new(format!("Set In at #{frame_idx}"))
+                            .checked(tab.navigation.mark_in == Some(frame_idx))
+                            .on_click(move |_, w, cx| {
+                                s_in.dispatch(AppCommand::SetMarkIn(frame_idx), Some(w), cx);
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!("Set Out at #{frame_idx}"))
+                            .checked(tab.navigation.mark_out == Some(frame_idx))
+                            .on_click(move |_, w, cx| {
+                                s_out.dispatch(AppCommand::SetMarkOut(frame_idx), Some(w), cx);
+                            }),
+                    );
+                if tab.normalized_mark_range().is_some() {
+                    // Resolve the actual range when opening the menu, not for every visible row.
+                    let actual = tab.effective_export_range();
+                    let label = actual.map_or_else(
+                        || "Slice export unavailable".to_owned(),
+                        |range| format!("Export #{}–#{}…", range.start_frame, range.end_frame),
+                    );
+                    let s_exp = svc_menu.clone();
+                    let s_clr = svc_menu.clone();
                     menu = menu
                         .separator()
                         .item(
-                            PopupMenuItem::new("Export Marked Slice…")
-                                .disabled(!exportable)
+                            PopupMenuItem::new(label)
+                                .disabled(actual.is_none())
                                 .on_click(move |_, w, cx| {
                                     s_exp.dispatch(AppCommand::RequestExportSlice, Some(w), cx);
                                 }),
                         )
-                        .item(PopupMenuItem::new("Clear Export Range").on_click(
-                            move |_, w, cx| {
-                                s_clr.dispatch(AppCommand::ClearMarks, Some(w), cx);
-                            },
-                        ));
+                        .item(PopupMenuItem::new("Clear marks").on_click(move |_, w, cx| {
+                            s_clr.dispatch(AppCommand::ClearMarks, Some(w), cx);
+                        }));
                 }
                 menu
             })
@@ -1462,6 +1490,22 @@ mod tests {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
         SessionState::new(SessionId(1), "demo".into(), None, false, session).0
+    }
+
+    #[test]
+    fn only_explicit_markers_appear_on_the_original_frame_numbers() {
+        let mut tab = demo_tab();
+        tab.set_mark_in_at(5);
+        assert_eq!(frame_marker(&tab, 5), Some("I"));
+        assert_eq!(frame_marker(&tab, tab.session.frames.len() - 1), None);
+        tab.set_mark_out_at(5);
+        assert_eq!(frame_marker(&tab, 5), Some("IO"));
+        tab.set_mark_out_at(9);
+        assert_eq!(frame_marker(&tab, 9), Some("O"));
+        assert_eq!(frame_marker(&tab, 6), None);
+        tab.clear_marks();
+        assert_eq!(frame_marker(&tab, 5), None);
+        assert_eq!(frame_marker(&tab, 9), None);
     }
 
     #[test]

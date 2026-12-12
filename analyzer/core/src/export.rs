@@ -65,11 +65,7 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
     }
 
     let snapped_start = if range.snap_to_gop_idr {
-        session
-            .frames
-            .range(..=range.start_frame)
-            .rposition(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
-            .unwrap_or(range.start_frame)
+        session.export_start_frame(range.start_frame)
     } else {
         range.start_frame
     };

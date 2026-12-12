@@ -261,6 +261,134 @@ mod tests {
     }
 
     #[test]
+    fn comparison_uses_media_clocks_and_retains_the_matching_packet_on_swap() {
+        let mut engine = make_demo_engine();
+        let first = engine.active_tab;
+        let second = engine.tabs[1].id;
+        let key = engine
+            .active_tab()
+            .session
+            .frames
+            .iter()
+            .find(|frame| frame.kind == FrameKind::VideoKey)
+            .unwrap();
+        let fid = key.id;
+        let pid = key.packet_ids[0];
+        assert_eq!(key.dts_ms, 0);
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(fid)));
+        engine.reduce(AppCommand::SetSecondaryTab(Some(second)));
+        for mode in [
+            SyncMode::Pts,
+            SyncMode::Dts,
+            SyncMode::FrameIndex,
+            SyncMode::ArrivalUs,
+        ] {
+            engine.reduce(AppCommand::SetSyncLink(SyncLink { mode, locked: true }));
+            let matched = engine.comparison_match().unwrap();
+            assert_eq!(matched.delta, 0);
+            let b = &engine.secondary_tab().unwrap().selection;
+            assert_eq!(b.selected_frame, Some(fid), "{mode:?}");
+            assert_eq!(b.anchor, matched.anchor);
+        }
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.selected_packet,
+            Some(pid)
+        );
+        engine.reduce(AppCommand::SwitchTab(second));
+        assert_eq!(engine.secondary_tab, Some(first));
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.anchor,
+            EntityAnchor::Packet(pid)
+        );
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::ContainerHeader));
+        assert_eq!(engine.comparison_match(), None);
+    }
+
+    #[test]
+    fn arrival_sync_uses_the_closest_fragment_for_both_delta_and_reverse_lookup() {
+        use analyzer_core::{
+            ByteSource, InputFormat, PacketId, SessionBuilder, SessionOrigin, ingest,
+        };
+
+        let source = ByteSource::from_bytes("b.flv", demo::build_demo_flv_bytes());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        let frame = draft
+            .frames
+            .iter_mut()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap();
+        let first = frame.packet_ids[0];
+        let mut last = draft.packets[first.0 as usize].clone();
+        // A's matching packet is at 33 ms. The first fragment in B arrives
+        // closer to A's previous video frame and the second just after 33 ms.
+        draft.packets[first.0 as usize].arrival_us = 10_000;
+        last.index = draft.packets.len();
+        last.id = PacketId(last.index as u32);
+        last.arrival_us += 50;
+        let fragment = last.id;
+        frame.packet_ids.push(fragment);
+        draft.packets.push(last);
+        let b = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
+            .snapshot(source, &mut draft);
+        let a = AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(
+            vec![("a".into(), None, a), ("b".into(), None, b)],
+            FrontendCapabilities::gpui(),
+        );
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(first)));
+        engine.reduce(AppCommand::SetSyncLink(SyncLink {
+            mode: SyncMode::ArrivalUs,
+            locked: true,
+        }));
+        assert_eq!(engine.comparison_match().unwrap().delta, 50);
+        let b = engine.secondary_tab().unwrap();
+        assert_eq!(b.selection.selected_packet, Some(fragment));
+        engine.reduce(AppCommand::SwitchTab(b.id));
+        assert_eq!(engine.comparison_match().unwrap().delta, -50);
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.selected_packet,
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn clock_matching_rejects_config_tags_and_exit_clears_both_roles() {
+        for close_primary in [true, false] {
+            let mut engine = make_demo_engine();
+            let config = engine
+                .active_tab()
+                .session
+                .frames
+                .iter()
+                .find(|frame| frame.kind == FrameKind::Config)
+                .unwrap()
+                .id;
+            engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(config)));
+            let lock = SyncLink {
+                mode: SyncMode::Dts,
+                locked: true,
+            };
+            engine.reduce(AppCommand::SetSyncLink(lock));
+            assert_eq!(engine.comparison_match(), None);
+            engine.reduce(AppCommand::SetSecondaryTab(None));
+            assert_eq!(engine.sync_link, SyncLink::default());
+            engine.reduce(AppCommand::SetSyncLink(SyncLink::default()));
+            assert_eq!(engine.secondary_tab, None);
+            engine.reduce(AppCommand::SetSyncLink(lock));
+            let close = if close_primary {
+                engine.active_tab
+            } else {
+                engine.secondary_tab.unwrap()
+            };
+            engine.reduce(AppCommand::CloseTab(close));
+            assert_eq!(engine.secondary_tab, None);
+            assert_eq!(engine.sync_link, SyncLink::default());
+            engine.reduce(AppCommand::SetSyncLink(lock));
+            assert_eq!(engine.sync_link, SyncLink::default());
+        }
+    }
+
+    #[test]
     fn engine_sync_link_locksteps_secondary_tab_and_drops_stale_decode() {
         let mut engine = make_demo_engine();
 
@@ -541,6 +669,7 @@ mod tests {
             panic!()
         };
         let sid = engine.pending_live_session(task_id).unwrap();
+        assert!(engine.live_start_pending());
         let target = engine.tabs[1].id;
         engine.reduce(AppCommand::SwitchTab(target));
         let source = engine.tabs[0].session.clone();
@@ -551,6 +680,7 @@ mod tests {
             session: PreparedSession::from_arc(source.clone()),
         };
         engine.apply_event(started.clone());
+        assert!(!engine.live_start_pending());
         assert_eq!(engine.active_tab, target);
         assert_eq!(engine.pending_live_session(task_id), None);
         assert!(engine.apply_event(started).is_empty());
@@ -602,6 +732,10 @@ mod tests {
         );
         assert!(engine.secondary_tab().unwrap().live.following);
         engine.reduce(AppCommand::SetSyncLink(SyncLink::default()));
+        assert_eq!(
+            engine.secondary_tab().unwrap().selection.selected_frame,
+            tail
+        );
         snapshot.revision += 1;
         engine.apply_event(AppEvent::LiveSnapshot {
             session_id: live,

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use analyzer_core::{AnalysisSession, EntityAnchor};
+use analyzer_core::{AnalysisSession, EntityAnchor, FrameKind};
 
 use crate::{
     ViewTarget,
@@ -17,6 +17,14 @@ enum PendingTask {
     OpenFiles,
     StartLive(SessionId),
     Export(SessionId),
+}
+
+/// B minus A in the selected clock's native units (ms, µs or frames).
+/// For fragmented frames, arrival deltas refer to the matching packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComparisonMatch {
+    pub anchor: EntityAnchor,
+    pub delta: i128,
 }
 
 /// Pure UI-agnostic multi-session workspace state machine (`Sans-I/O`).
@@ -114,6 +122,12 @@ impl WorkspaceEngine {
         }
     }
 
+    pub fn live_start_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|job| matches!(job, PendingTask::StartLive(_)))
+    }
+
     #[inline]
     pub fn active_tab(&self) -> &SessionState {
         self.tab_by_id(self.active_tab)
@@ -178,59 +192,83 @@ impl WorkspaceEngine {
         self.sync_secondary_if_linked(effects);
     }
 
-    fn sync_secondary_if_linked(&mut self, effects: &mut Vec<AppEffect>) {
-        if !self.sync_link.locked || self.sync_link.mode == SyncMode::Off {
-            return;
+    /// Use the same match for navigation and presentation. Absence means the
+    /// previous selection in B is not a valid result for this position in A.
+    pub fn comparison_match(&self) -> Option<ComparisonMatch> {
+        if !self.sync_link.locked {
+            return None;
         }
-        let Some(secondary) = self.secondary_tab() else {
-            return;
-        };
         let primary = self.active_tab();
-        if secondary.id == primary.id {
-            return;
+        let other = &self.secondary_tab()?.session;
+        let frame = primary.session.frame(primary.selection.selected_frame?)?;
+        // Clock alignment applies only to media. Config and metadata records
+        // frequently share a zero timestamp across completely different tracks.
+        if self.sync_link.mode != SyncMode::FrameIndex
+            && !matches!(
+                frame.kind,
+                FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+            )
+        {
+            return None;
         }
-        let Some(frame) = primary
-            .selection
-            .selected_frame
-            .and_then(|id| primary.session.frame(id))
-        else {
-            return;
-        };
-        let frames = &secondary.session.frames;
-        let target = match self.sync_link.mode {
-            SyncMode::Off => None,
-            SyncMode::FrameIndex => frames
-                .get(frame.index)
-                .or_else(|| frames.last())
-                .map(|f| f.id),
-            SyncMode::Pts => secondary
-                .session
-                .tracks
-                .iter()
-                .filter_map(|track| {
-                    secondary
-                        .session
-                        .nearest_presentation(track.id, frame.pts_ms)
-                })
-                .filter_map(|id| secondary.session.frame(id))
-                .min_by_key(|f| f.pts_ms.abs_diff(frame.pts_ms))
-                .map(|f| f.id),
-            SyncMode::Dts => secondary.session.nearest_decode_time(frame.dts_ms),
+        let (anchor, delta) = match self.sync_link.mode {
+            SyncMode::Off => return None,
+            SyncMode::FrameIndex => {
+                let target = other
+                    .frames
+                    .get(frame.index)
+                    .or_else(|| other.frames.last())?;
+                (
+                    EntityAnchor::Frame(target.id),
+                    target.index as i128 - frame.index as i128,
+                )
+            }
+            SyncMode::Pts => {
+                let kind = primary.session.track(frame.track_id)?.kind;
+                let target = other
+                    .tracks
+                    .iter()
+                    .filter(|track| track.kind == kind)
+                    .filter_map(|track| {
+                        other.frame(other.nearest_presentation(track.id, frame.pts_ms)?)
+                    })
+                    .min_by_key(|f| (f.pts_ms.abs_diff(frame.pts_ms), f.id))?;
+                (
+                    EntityAnchor::Frame(target.id),
+                    i128::from(target.pts_ms) - i128::from(frame.pts_ms),
+                )
+            }
+            SyncMode::Dts => {
+                let target =
+                    other.frame(other.nearest_decode_time_for(frame.dts_ms, Some(frame.kind))?)?;
+                (
+                    EntityAnchor::Frame(target.id),
+                    i128::from(target.dts_ms) - i128::from(frame.dts_ms),
+                )
+            }
             SyncMode::ArrivalUs => {
-                let arrival = primary
+                let packet = primary
                     .selection
                     .selected_packet
-                    .or_else(|| frame.packet_ids.first().copied())
-                    .and_then(|id| primary.session.packet(id))
-                    .map(|p| p.arrival_us);
-                arrival.and_then(|us| secondary.session.nearest_arrival(us))
+                    .or_else(|| frame.packet_ids.first().copied())?;
+                let arrival = primary.session.packet(packet)?.arrival_us;
+                let target = other.nearest_arrival_packet(arrival, Some(frame.kind))?;
+                (
+                    EntityAnchor::Packet(target.id),
+                    i128::from(target.arrival_us) - i128::from(arrival),
+                )
             }
         };
-        if let Some(fid) = target
-            && secondary.selection.selected_frame != Some(fid)
-            && let Some(tab) = self.tab_by_id_mut(secondary.id)
+        Some(ComparisonMatch { anchor, delta })
+    }
+
+    fn sync_secondary_if_linked(&mut self, effects: &mut Vec<AppEffect>) {
+        if let Some(target) = self.comparison_match()
+            && let Some(sid) = self.secondary_tab
+            && let Some(tab) = self.tab_by_id_mut(sid)
+            && tab.selection.anchor != target.anchor
         {
-            effects.extend(tab.select_anchor(EntityAnchor::Frame(fid), false));
+            effects.extend(tab.select_anchor(target.anchor, false));
         }
     }
 
@@ -260,8 +298,9 @@ impl WorkspaceEngine {
         }
         self.pending
             .retain(|_, job| *job != PendingTask::Export(sid));
-        if self.secondary_tab == Some(sid) {
+        if self.secondary_tab == Some(sid) || self.active_tab == sid {
             self.secondary_tab = None;
+            self.sync_link = SyncLink::default();
         }
         if self.active_tab == sid {
             self.latest_open = None;
@@ -283,6 +322,9 @@ impl WorkspaceEngine {
         };
         let active = self.active_tab;
         let before = self.tab_by_id(active).map(layout);
+        let linked = self
+            .secondary_tab
+            .filter(|_| self.sync_link.locked && self.sync_link.mode != SyncMode::Off);
         match cmd {
             AppCommand::SwitchTab(sid) => {
                 if self.tab_by_id(sid).is_some() {
@@ -341,7 +383,7 @@ impl WorkspaceEngine {
                 if tab.live.is_live {
                     tab.live.stop();
                     let sid = tab.id;
-                    self.set_status("Live capture stopped", false);
+                    self.status_message = None;
                     effects.push(AppEffect::StopLiveCapture { session_id: sid });
                 }
             }
@@ -376,19 +418,27 @@ impl WorkspaceEngine {
                 self.active_tab_mut().inspector_data_mode = mode;
             }
             AppCommand::SetSyncLink(sync_link) => {
-                self.sync_link = sync_link;
-                if self.secondary_tab.is_none() && self.tabs.len() > 1 {
+                if sync_link.mode != SyncMode::Off && self.secondary_tab.is_none() {
                     self.secondary_tab = self
                         .tabs
                         .iter()
                         .find(|tab| tab.id != self.active_tab)
                         .map(|tab| tab.id);
                 }
+                self.sync_link = if self.secondary_tab.is_some() && sync_link.mode != SyncMode::Off
+                {
+                    sync_link
+                } else {
+                    SyncLink::default()
+                };
                 self.sync_secondary_if_linked(&mut effects);
             }
             AppCommand::SetSecondaryTab(sec) => {
                 self.secondary_tab =
                     sec.filter(|&sid| sid != self.active_tab && self.tab_by_id(sid).is_some());
+                if self.secondary_tab.is_none() {
+                    self.sync_link = SyncLink::default();
+                }
                 self.sync_secondary_if_linked(&mut effects);
             }
             AppCommand::SetOverlay(overlay) => {
@@ -438,9 +488,11 @@ impl WorkspaceEngine {
             }
             AppCommand::SelectLineageSlot(slot_idx) => {
                 self.active_tab_mut().select_lineage_slot(slot_idx);
+                self.sync_secondary_if_linked(&mut effects);
             }
             AppCommand::StepLineageSibling { slot_idx, delta } => {
                 self.active_tab_mut().step_lineage_sibling(slot_idx, delta);
+                self.sync_secondary_if_linked(&mut effects);
             }
             AppCommand::SelectSyntaxNode(id) => {
                 if let Some(id) = self.active_tab_mut().select_syntax_node(id) {
@@ -508,6 +560,7 @@ impl WorkspaceEngine {
                     .position(|s| s.role == role)
                 {
                     tab.select_lineage_slot(slot_idx);
+                    self.sync_secondary_if_linked(&mut effects);
                 }
             }
             AppCommand::ExecuteSemanticAction(ViewTarget::ApplyFilter(expr_str)) => {
@@ -605,6 +658,20 @@ impl WorkspaceEngine {
                 });
             }
         }
+        // Release a live reference immediately; an idle capture may never publish another snapshot.
+        if let Some(sid) = linked
+            && (self.secondary_tab != linked
+                || !self.sync_link.locked
+                || self.sync_link.mode == SyncMode::Off)
+            && let Some(tab) = self.tab_by_id_mut(sid)
+            && tab.live.is_live
+            && tab.live.following
+        {
+            effects.extend(tab.set_live_follow(true));
+            if sid == self.active_tab {
+                self.reveal_selection(&mut effects);
+            }
+        }
         // Filtering and changing lanes move rows without changing the selection. Keep the
         // original selection in view without resyncing the comparison tab or recording history.
         if active == self.active_tab && before != self.tab_by_id(active).map(layout) {
@@ -658,14 +725,13 @@ impl WorkspaceEngine {
                     return effects;
                 };
                 self.pending.remove(&task_id);
-                let (tab, init) =
-                    SessionState::from_prepared(sid, title.clone(), None, true, session);
+                let (tab, init) = SessionState::from_prepared(sid, title, None, true, session);
                 self.tabs.push(tab);
                 if self.latest_open == Some(task_id) {
                     self.latest_open = None;
                     self.switch_to(sid, &mut effects);
                     self.live_bar_open = false;
-                    self.set_status(format!("Started live capture: {title}"), false);
+                    self.status_message = None;
                 }
                 effects.extend(init);
             }
@@ -687,7 +753,7 @@ impl WorkspaceEngine {
                     effects.extend(tab.apply_live_snapshot(session, final_snapshot, linked));
                     if active && (tab.selection.anchor, tab.selection.selected_frame) != before {
                         self.reveal_selection(&mut effects);
-                    } else if linked && tab.session.revision != revision {
+                    } else if (active || linked) && tab.session.revision != revision {
                         self.sync_secondary_if_linked(&mut effects);
                     }
                 }

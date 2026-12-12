@@ -14,7 +14,7 @@ use analyzer_app::{
 };
 use analyzer_core::{ExportCapability, FrameId, InputFormat};
 use analyzer_decode::{ChannelView, DecodeState, YuvHistogram};
-use analyzer_live::{LiveCaptureHandle, LiveStatus};
+use analyzer_live::{LiveCaptureHandle, LiveProtocol, LiveStatus};
 use analyzer_runtime::{
     Export, OpenedSession,
     decode::{DecodeKey, DecodeQueue, DecodedPicture, RenderedPicture},
@@ -86,23 +86,34 @@ impl EngineStore {
             .unwrap_or_default()
     }
 
-    fn active_frame(&self) -> Option<&DisplayFrame> {
-        let tab = self.active_tab();
+    fn frame_for(&self, tab: &SessionState) -> Option<&DisplayFrame> {
         let cache = self.caches.get(&tab.id)?;
         let frame = cache.frame.as_ref()?;
         (frame.key.channel == cache.channel && matches_target(tab, frame.key)).then_some(frame)
     }
 
     pub fn active_decode_state(&self) -> Option<&DecodeState> {
-        self.active_frame().map(|frame| &*frame.picture.state)
+        self.frame_for(self.active_tab())
+            .map(|frame| &*frame.picture.state)
     }
 
     pub fn active_histogram(&self) -> Option<&YuvHistogram> {
-        self.active_frame()?.picture.histogram.as_deref()
+        self.frame_for(self.active_tab())?
+            .picture
+            .histogram
+            .as_deref()
     }
 
     pub fn active_render_image(&self) -> Option<Arc<RenderImage>> {
-        self.active_frame()?.image.clone()
+        self.frame_for(self.active_tab())?.image.clone()
+    }
+
+    pub fn comparison_picture(
+        &self,
+        tab: &SessionState,
+    ) -> Option<(ChannelView, &DecodeState, Option<Arc<RenderImage>>)> {
+        let frame = self.frame_for(tab)?;
+        Some((frame.key.channel, &frame.picture.state, frame.image.clone()))
     }
 
     pub fn thumbnail(&self, session_id: SessionId, frame_id: FrameId) -> Option<Arc<RenderImage>> {
@@ -112,6 +123,10 @@ impl EngineStore {
             .as_ref()?
             .get(&frame_id)
             .cloned()
+    }
+
+    pub fn active_live_protocol(&self) -> Option<LiveProtocol> {
+        Some(self.live_handles.get(&self.engine.active_tab)?.protocol)
     }
 
     pub fn active_live_status(&self) -> Option<LiveStatus> {
@@ -413,7 +428,7 @@ impl EngineStore {
                         };
                         let effects = store.engine.apply_event(AppEvent::LiveSessionStarted {
                             task_id,
-                            title: format!("LIVE: {}", handle.display_name()),
+                            title: handle.display_name().to_owned(),
                             session,
                         });
                         store.live_handles.insert(sid, handle.clone());
@@ -523,12 +538,12 @@ impl EngineStore {
         };
         let (export, suggested) = if slice {
             let Some(range) = tab.effective_export_range() else {
-                self.finish_export(
-                    task_id,
-                    "No frame range available to export".into(),
-                    true,
-                    cx,
-                );
+                let message = if tab.session.export_capability() == ExportCapability::Unavailable {
+                    "Slice export unavailable for this source"
+                } else {
+                    "Select a frame or set In and Out to export a slice"
+                };
+                self.finish_export(task_id, message.into(), true, cx);
                 return;
             };
             let ext = match tab.session.format {
@@ -540,12 +555,7 @@ impl EngineStore {
                 InputFormat::AacAdts => "aac",
                 _ => "",
             };
-            if ext.is_empty()
-                || matches!(
-                    tab.session.export_capability(),
-                    ExportCapability::Unavailable
-                )
-            {
+            if ext.is_empty() {
                 self.finish_export(
                     task_id,
                     "Slice export unavailable for this source".into(),

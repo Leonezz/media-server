@@ -54,8 +54,9 @@ pub(crate) struct SessionIndex {
     // DTS order can differ from presentation order. Include the ID for equal PTS.
     by_pts: OrdSet<(TrackId, i64, FrameId)>,
     regions: SnapshotVec<Region>,
-    by_dts: OrdMap<i64, FrameId>,
-    by_arrival: OrdMap<i64, PacketId>,
+    // Keep a video frame addressable when config/audio has exactly the same DTS.
+    by_dts: TimeIndex<FrameId>,
+    by_arrival: TimeIndex<PacketId>,
     keys: usize,
     errors: usize,
     warnings: usize,
@@ -110,7 +111,12 @@ impl SessionIndex {
             if !fragmented(format, frame) {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));
             }
-            index.by_dts.entry(frame.dts_ms).or_insert(frame.id);
+            index
+                .by_dts
+                .entry(frame.kind)
+                .or_default()
+                .entry(frame.dts_ms)
+                .or_insert(frame.id);
             index
                 .track_frames
                 .entry(frame.track_id)
@@ -144,9 +150,14 @@ impl SessionIndex {
         }
         for packet in draft.packets.range(base.map_or(0, |s| s.packets.len())..) {
             // Only linked packets participate in A/B frame synchronization.
-            if packet.frame_id.is_some() {
+            if let Some(frame) = packet
+                .frame_id
+                .and_then(|id| draft.frames.get(id.0 as usize))
+            {
                 index
                     .by_arrival
+                    .entry(frame.kind)
+                    .or_default()
                     .entry(packet.arrival_us)
                     .or_insert(packet.id);
             }
@@ -193,10 +204,19 @@ impl SessionIndex {
         total_bytes: usize,
         draft: &IngestDraft,
     ) -> SessionSummary {
-        let duration_ms = match (self.by_dts.get_min(), self.by_dts.get_max()) {
-            (Some(&(min, _)), Some(&(max, _))) => max.saturating_sub(min),
-            _ => 0,
-        };
+        let first = self
+            .by_dts
+            .values()
+            .filter_map(|m| m.get_min().map(|p| p.0))
+            .min();
+        let last = self
+            .by_dts
+            .values()
+            .filter_map(|m| m.get_max().map(|p| p.0))
+            .max();
+        let duration_ms = first
+            .zip(last)
+            .map_or(0, |(min, max)| max.saturating_sub(min));
         SessionSummary {
             format,
             total_bytes,
@@ -210,25 +230,54 @@ impl SessionIndex {
     }
 }
 
+type TimeIndex<T> = HashMap<FrameKind, OrdMap<i64, T>>;
+
 // Match the first entity in capture order in case of tied distances, including
 // equal timestamps and clock rollbacks. IDs are assigned in capture order.
-fn nearest<T: Ord + Copy>(times: &OrdMap<i64, T>, timestamp: i64) -> Option<T> {
-    times
-        .get_prev(&timestamp)
-        .into_iter()
-        .chain(times.get_next(&timestamp))
+fn nearest<T: Ord + Copy>(
+    index: &TimeIndex<T>,
+    timestamp: i64,
+    kind: Option<FrameKind>,
+) -> Option<T> {
+    use FrameKind::{VideoDelta, VideoKey};
+    index
+        .iter()
+        .filter(|&(candidate, _)| match kind {
+            Some(VideoKey | VideoDelta) => matches!(candidate, VideoKey | VideoDelta),
+            Some(wanted) => *candidate == wanted,
+            None => true,
+        })
+        .flat_map(|(_, times)| {
+            times
+                .get_prev(&timestamp)
+                .into_iter()
+                .chain(times.get_next(&timestamp))
+        })
         .min_by_key(|&(time, id)| (time.abs_diff(timestamp), *id))
         .map(|(_, id)| *id)
 }
 
 impl AnalysisSession {
     pub fn nearest_decode_time(&self, dts_ms: i64) -> Option<FrameId> {
-        nearest(&self.index.by_dts, dts_ms)
+        self.nearest_decode_time_for(dts_ms, None)
+    }
+
+    /// Match within a media kind for A/B comparisons. Keyframes and delta
+    /// pictures form one video stream, independent of each stream's GOP layout.
+    pub fn nearest_decode_time_for(&self, dts_ms: i64, kind: Option<FrameKind>) -> Option<FrameId> {
+        nearest(&self.index.by_dts, dts_ms, kind)
+    }
+
+    pub fn nearest_arrival_packet(
+        &self,
+        arrival_us: i64,
+        kind: Option<FrameKind>,
+    ) -> Option<&crate::PacketRecord> {
+        self.packet(nearest(&self.index.by_arrival, arrival_us, kind)?)
     }
 
     pub fn nearest_arrival(&self, arrival_us: i64) -> Option<FrameId> {
-        self.packet(nearest(&self.index.by_arrival, arrival_us)?)?
-            .frame_id
+        self.nearest_arrival_packet(arrival_us, None)?.frame_id
     }
 
     pub fn issues_for_frame(&self, id: FrameId) -> Vec<&DiagnosticIssue> {
@@ -282,6 +331,20 @@ impl AnalysisSession {
         let keys = self.index.clean_keys.get(&track)?;
         let at = keys.partition_point(|id| *id <= frame_id);
         keys.get(at.checked_sub(1)?).copied()
+    }
+
+    /// Slices include all tracks, so even an audio mark rewinds to the latest
+    /// clean video keyframe in capture order. Keep preview and export identical.
+    pub fn export_start_frame(&self, start: usize) -> usize {
+        self.index
+            .clean_keys
+            .values()
+            .filter_map(|keys| {
+                let at = keys.partition_point(|id| id.0 as usize <= start);
+                Some(keys.get(at.checked_sub(1)?)?.0 as usize)
+            })
+            .max()
+            .unwrap_or(start)
     }
 
     pub fn frame_time(&self, id: FrameId) -> Option<FrameTime> {
@@ -409,6 +472,12 @@ mod tests {
                 );
             }
             for frame in &current.frames {
+                let expected_start = expected
+                    .frames
+                    .range(..=frame.index)
+                    .rposition(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
+                    .unwrap_or(frame.index);
+                assert_eq!(current.export_start_frame(frame.index), expected_start);
                 assert_eq!(
                     current.issues_for_frame(frame.id),
                     expected.issues_for_frame(frame.id)

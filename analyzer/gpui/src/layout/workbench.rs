@@ -218,9 +218,9 @@ impl AnalyzerWorkbench {
                         )
                         .item(
                             CommandItem::new()
-                                .label("Export Doctor Report (JSON)…")
+                                .label("Export Doctor Report (Markdown / JSON)…")
                                 .icon(IconName::FileText)
-                                .keywords(["doctor", "report", "json", "export"])
+                                .keywords(["doctor", "report", "markdown", "json", "export"])
                                 .action(Box::new(ExportReport)),
                         ),
                 )

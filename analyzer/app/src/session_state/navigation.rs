@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, ExportRange, FilterExpr, FilterMode, FrameId, FrameKind,
-    QuickFilter, TrackId,
+    AnalysisSession, EntityAnchor, ExportCapability, ExportRange, FilterExpr, FilterMode, FrameId,
+    FrameKind, QuickFilter, TrackId,
 };
 
 use super::SessionState;
@@ -362,14 +362,20 @@ impl SessionState {
         }
     }
 
+    // Crossing the other endpoint swaps their roles, just like a reverse drag.
+    // The next edit always moves the endpoint displayed under the same name.
     pub fn set_mark_in_at(&mut self, frame_idx: usize) {
-        if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
+        if let Some(end) = self.navigation.mark_out {
+            self.set_mark_range(Some((frame_idx, end)));
+        } else if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
             self.navigation.mark_in = Some(frame_idx.min(max_idx));
         }
     }
 
     pub fn set_mark_out_at(&mut self, frame_idx: usize) {
-        if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
+        if let Some(start) = self.navigation.mark_in {
+            self.set_mark_range(Some((start, frame_idx)));
+        } else if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
             self.navigation.mark_out = Some(frame_idx.min(max_idx));
         }
     }
@@ -407,33 +413,28 @@ impl SessionState {
         }
     }
 
+    /// The actual media span for the current snapshot. Preserve the user's
+    /// marks, but resolve the preceding keyframe once for both preview and save.
     pub fn effective_export_range(&self) -> Option<ExportRange> {
-        if let Some((start_frame, end_frame)) = self.normalized_mark_range() {
-            return Some(ExportRange {
-                start_frame,
-                end_frame,
-                snap_to_gop_idr: true,
-            });
+        if self.session.export_capability() == ExportCapability::Unavailable {
+            return None;
         }
-        let cur = self
-            .selection
-            .selected_frame
-            .map(|id| id.0 as usize)
-            .unwrap_or(0);
-        if cur < self.session.frames.len() {
-            Some(ExportRange {
-                start_frame: cur,
-                end_frame: cur,
-                snap_to_gop_idr: true,
-            })
-        } else {
-            None
-        }
+        let (start, end_frame) = self.normalized_mark_range().or_else(|| {
+            let selected = self.selection.selected_frame?;
+            self.session.frame(selected)?;
+            let index = selected.0 as usize;
+            Some((index, index))
+        })?;
+        Some(ExportRange {
+            start_frame: self.session.export_start_frame(start),
+            end_frame,
+            snap_to_gop_idr: false,
+        })
     }
 }
 
 #[cfg(test)]
-mod filter_tests {
+mod tests {
     use analyzer_core::{AnalysisSession, demo};
 
     use super::*;
@@ -447,6 +448,90 @@ mod filter_tests {
             FrontendCapabilities::gpui(),
         )
         .0
+    }
+
+    #[test]
+    fn open_marks_use_source_bounds_and_crossed_marks_keep_sorted_roles() {
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        let last = tab.session.frames.len() - 1;
+        tab.set_mark_in_at(5);
+        assert_eq!(tab.normalized_mark_range(), Some((5, last)));
+        assert_eq!(tab.navigation.mark_out, None);
+        tab.set_mark_out_at(2);
+        assert_eq!(
+            (tab.navigation.mark_in, tab.navigation.mark_out),
+            (Some(2), Some(5))
+        );
+        tab.set_mark_in_at(4);
+        assert_eq!(tab.normalized_mark_range(), Some((4, 5)));
+        tab.set_mark_in_at(8);
+        assert_eq!(
+            (tab.navigation.mark_in, tab.navigation.mark_out),
+            (Some(5), Some(8))
+        );
+        tab.set_mark_out_at(5);
+        assert_eq!(tab.normalized_mark_range(), Some((5, 5)));
+        tab.clear_marks();
+        tab.set_mark_out_at(2);
+        assert_eq!(tab.normalized_mark_range(), Some((0, 2)));
+        assert_eq!(tab.navigation.mark_in, None);
+        tab.clear_marks();
+        assert_eq!(tab.normalized_mark_range(), None);
+    }
+
+    #[test]
+    fn export_resolves_the_keyframe_without_moving_the_requested_marks() {
+        use analyzer_core::export_sample_bytes;
+
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        let key = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .index;
+        let start = key + 1;
+        let end = key + 3;
+        tab.set_mark_range(Some((start, end)));
+        tab.select_anchor(EntityAnchor::ContainerHeader, true);
+        let actual = tab.effective_export_range().unwrap();
+        assert_eq!(
+            actual,
+            ExportRange {
+                start_frame: key,
+                end_frame: end,
+                snap_to_gop_idr: false
+            }
+        );
+        let requested = ExportRange {
+            start_frame: start,
+            end_frame: end,
+            snap_to_gop_idr: true,
+        };
+        assert_eq!(
+            export_sample_bytes(&tab.session, actual).unwrap(),
+            export_sample_bytes(&tab.session, requested).unwrap()
+        );
+        assert_eq!(tab.normalized_mark_range(), Some((start, end)));
+        tab.clear_marks();
+        assert_eq!(tab.effective_export_range(), None);
+        tab.select_anchor(EntityAnchor::Frame(FrameId(start as u32)), true);
+        let selected = tab.effective_export_range().unwrap();
+        assert_eq!((selected.start_frame, selected.end_frame), (key, start));
+    }
+
+    #[test]
+    fn unsupported_captures_allow_marks_but_never_offer_slice_export() {
+        let mut engine = demo_engine();
+        let tab = engine.active_tab_mut();
+        std::sync::Arc::make_mut(&mut tab.session).origin =
+            analyzer_core::SessionOrigin::LiveTransport;
+        tab.set_mark_in();
+        assert!(tab.normalized_mark_range().is_some());
+        assert_eq!(tab.effective_export_range(), None);
     }
 
     #[test]
