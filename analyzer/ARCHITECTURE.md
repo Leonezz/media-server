@@ -1,95 +1,195 @@
 # YAMS Analyzer Architecture
 
-This document is the single source of truth for the crate boundaries, state ownership, registry injection, and data-flow invariants of `yams-analyzer`.
+The CLI (`yams-probe`) and the desktop workbench (`yams-analyzer`) share one model for
+recordings and live captures. Both read an **analysis snapshot**. The workbench adds
+per-tab state, background jobs and interactive views.
 
-## 1. Four-Layer One-Way Dependency DAG
+## Crate boundaries
 
-Every crate in `analyzer/` sits on a strict directed acyclic graph. Lower layers never depend on upper layers, and sibling renderers (`gpui`, future `tui`, `cli`) never depend on each other:
+The imports column lists direct Cargo dependencies within `analyzer/`, omitting the
+common `analyzer-` prefix.
 
-```
-  wire-codec / codec-* / formats/* / client-*
-                     ▲
-                     │
-               analyzer-core        (Fact model, Schema/FieldRegistry, Projection, Filter, WireInspect glue)
-                ▲         ▲
-                │         │
-       analyzer-decode    analyzer-live   (Runtime adapters: OpenH264 pixel decode, live capture workers)
-                ▲         ▲
-                 \       /
-               analyzer-app         (Pure Rust Sans-I/O engine: SessionState, AppCommand, AppEffect, AppEvent)
-                     ▲
-                     │
-       analyzer-gpui / (future analyzer-tui) / analyzer-cli
-```
+| Crate | Imports | Responsibility and entry point |
+| --- | --- | --- |
+| [`analyzer-core`](core/src/lib.rs) | — | Ingest bytes, publish indexed `AnalysisSession` snapshots, resolve lineage, inspect syntax, evaluate queries and export results. |
+| [`analyzer-live`](live/src/capture.rs) | `core` | Own protocol clients and the capture inbox. Join transport events to media and publish snapshots on demand. |
+| [`analyzer-decode`](decode/src/traits.rs) | `core` | Turn a frame reference into a `DecodeState`. Own codec backends, decoded planes and pixel operations. |
+| [`analyzer-app`](app/src/engine.rs) | `core` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
+| [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `decode`, `live` | Prepare sessions, poll captures, run decode and thumbnail jobs, and write exports. The caller supplies the executor. |
+| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `live`, `runtime` | Bind the workspace to GPUI. Schedule work, own native resources, lay out panels and render views. |
+| [`analyzer-cli`](cli/src/main.rs) | `core`, `live` | Run `doctor`, `inspect` and `extract` on recordings. `capture` stops the live client and reports on its final snapshot. |
 
-Rules:
-- `analyzer-core` owns immutable/append-only stream facts (`AnalysisSession`), schema metadata (`FieldRegistry`), projections (`LineageStack`, `TimelineModel`, `StageDataKind`, `ViewTarget`, `SemanticAction`), and deterministic query evaluation (`FilterExpr`). It has zero UI, async runtime, or pixel-decoder dependencies.
-- `analyzer-app` is pure Rust (`analyzer-core` + `serde` + `tracing` only; zero GPUI, Tokio, OpenH264, or native OS dependencies). It owns multi-session workspace state, selection/navigation history, A/B sync linking, match stepping, filter/search, and emits `Vec<AppEffect>` for adapters to execute asynchronously.
-- `analyzer-gpui` (and any future `analyzer-tui`) only binds `AppServices` (`CommandDispatcher`), reactive stores (`EngineStore`, `ViewportStore`), injected presenters (`PresenterRegistry`), dockable panel shells (`panels/`), and layout (`layout/workbench.rs`).
+The timeline illustrates the boundary between **facts**, **projections** and **layout**.
+`core` stores a frame's timestamp and packet links. `app` derives a timeline item with
+a duration, category and selection anchor. `gpui` decides how wide to draw the item
+and whether it intersects the viewport. A zoom or scroll change stays local to the UI.
 
-## 2. Four-Tier State Ownership
+The arrows below show **runtime data flow**. The CLI reads a snapshot directly.
+The workbench receives a [`PreparedSession`](app/src/session_state.rs), which packages
+the snapshot with optional precomputed timeline and filter results.
 
-1. **Fact Model (`analyzer-core`)**:
-   - `AnalysisSession` (tracks, frames, sub-units, packets with M:N `frame_id` + `extra_frame_ids`, signaling, `ProtocolStateEvent`, diagnostics, summary).
-   - Updated strictly by ingest/live accumulators, read-only to UI.
-2. **Engine / Headless Workspace State (`analyzer-app`)**:
-   - Multi-session slots (`SessionSlot`: Primary / Secondary), `SessionState` (`anchor`, `layer_role`, `nav_history`, `sync_link`, `filter_input`, `filter_matches`, `filter_match_cursor`, `inspector_mode`, `timeline_axis`, `watch_snapshot`, active task generations `DecodeGen` / `TaskId`).
-   - Mutated exclusively via `WorkspaceEngine::reduce(&mut self, AppCommand) -> Vec<AppEffect>` and `WorkspaceEngine::apply_event(&mut self, AppEvent)`.
-3. **Ephemeral UI / Viewport State (`analyzer-gpui::stores::ViewportStore`)**:
-   - Local pixel zoom (`pixel_zoom`), transient pixel hover probe, pending `ScrollRequest` consumption, `OverlayState` (command palette / modal visibility), drag-splitter positions. Never leaks into `analyzer-app` or `analyzer-core`.
-4. **Effect & Render Caches (`EngineStore` / adapters)**:
-   - Decoded RGBA frame handles (`DecodedFrame`, `gpui::RenderImage`) keyed by `(SessionId, FrameId, DecodeGen)`, in-flight `TaskId` cancellation guards so stale async completions are dropped safely.
-
-## 3. Double Registry Injection
-
-To scale codecs, protocols, fields, stage views, and inspector lenses without `match` sprawl inside UI shells:
-
-1. **Data Field & Query Schema (`analyzer-core::schema::FieldRegistry`)**:
-   - Static descriptors for built-in attributes (`frame.*`, `track.*`, `packet.*`, `signaling.*`) with types (`Int`, `Bool`, `Str`, `Enum`, `Timestamp`), category, human description, and autocomplete suggestions (`suggest(prefix)`).
-   - Dynamic `syntax.<node_path>` fallback that resolves directly against the active `InspectView`'s `SyntaxTree::find_by_path(...)` values, enabling arbitrary protocol syntax filtering (`syntax.sps.pic_width_in_mbs_minus1 > 60`) with zero hardcoded UI logic.
-2. **UI Composition Stack (`Layout -> Zone Slots -> Base Presenters -> Contributors / Style Rules`)**:
-   - **Zone Slot Contracts (`analyzer-gpui/src/slots/`)**:
-     - `LaneSlot` (Zone 1 Timeline lanes sharing the time/frame x-axis)
-     - `RowSlot` (Zone 2 List rows with uniform header + collapsible sub-rows)
-     - `StageShell` (Zone 3 Stage container with `HeaderLeft`, `HeaderRight`, layered `Overlay`, and `Footer` slots)
-   - **UI Presenter & Extension Registry (`analyzer-gpui::presenters::PresenterRegistry`)**:
-     - Installed once at startup as a `gpui::Global` (`PresenterRegistry::install_defaults(cx)`).
-     - Maps `StageDataKind` (`"video"`, `"audio"`, `"config"`, `"signaling"`, `"telemetry"`, `"flow"`) -> `StagePresenter`, `InspectorDataMode` (`HexAscii`, `RawText`, `BitLens`) -> `InspectorPresenter`, plus composable `TimelineLanePresenter`s (`video_bars`, `status_band`, `audio_pulses`, `event_pins`).
-     - Supports **composition over inheritance**:
-       - `VisualStyleRule` / `VisualStyleResolver`: cross-zone color & badge overrides by `FrameKind` / `SubUnitKind` / `InspectTarget` without editing panels.
-       - `StageContributor`: injects localized widgets into `StageShell` slots without subclassing base `StagePresenter`s.
-
-## 4. Sans-I/O Command / Effect / Event Loop & Adapters
-
-UI interactions never spawn Tokio tasks or run decoders inside panel views:
-
-```
-  Panel / Keybinding
-     │  AppCommand
-     ▼
-  AppServices::dispatch ──▶ EngineStore ──▶ WorkspaceEngine::reduce(&mut state, cmd)
-                                                   │
-                                      Vec<AppEffect> (DecodeFrame, OpenFileDialog,
-                                                      StartLiveCapture, ExportReport, ...)
-                                                   ▼
-                                         EngineStore Effect Runner
-                                      (analyzer-decode / analyzer-live / IO)
-                                                   │  AppEvent (stamped with TaskId / DecodeGen)
-                                                   ▼
-                                         WorkspaceEngine::apply_event(&mut state, ev)
+```mermaid
+flowchart TD
+    file["File or bytes"] --> ingest["Format ingester"]
+    client["Client callbacks"] --> live["Live accumulator"]
+    ingest --> draft["IngestDraft"]
+    live --> draft
+    draft --> builder["SessionBuilder + StreamDoctor + SessionIndex"]
+    builder --> snapshot["AnalysisSession"]
+    snapshot --> cli["CLI report, inspection or extraction"]
+    snapshot --> prepared["PreparedSession"]
+    prepared --> tab["WorkspaceEngine / SessionState"]
+    tab --> view["Timeline, list, stage and inspector"]
+    tab -->|DecodeFrame| job["DecodeQueue + video decoder"]
+    job -->|DecodeSummary| tab
+    job -->|Pixels| cache["GPUI display cache"]
+    cache --> view
 ```
 
-Generation tokens (`DecodeGen`, `TaskId`) live inside `SessionState` and accompany every asynchronous effect/event, guaranteeing stale decode results or slow probes never overwrite newer selections.
+## From bytes to queryable facts
 
-## 5. Multi-Dimensional Modeling & Extension Recipes
+1. **Ingest.** [`AnalysisSession::open_file` and `from_bytes`](core/src/model.rs) wrap input in a
+   [`ByteSource`](core/src/source.rs) and detect its `InputFormat`. [`ingest_source`](core/src/ingest/mod.rs)
+   dispatches to a format reader. Its mutable `IngestDraft` contains tracks, frames, timing,
+   sub-units, packets and signaling. Live capture grows the same draft across publications.
+2. **Publish.** [`SessionBuilder`](core/src/builder.rs) consumes a recording with `finish` or
+   publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](core/src/doctor.rs)
+   checks frames and packets. The builder links issues to the related entities and builds or
+   extends [`SessionIndex`](core/src/index.rs) for time, byte offset, track configuration,
+   keyframe and issue lookups. Readers retain an immutable `Arc<AnalysisSession>` in the workbench.
+3. **Inspect on demand.** [`resolve_lineage`](core/src/lineage.rs) starts at an `EntityAnchor`
+   such as a frame, packet or issue. It groups related nodes into a `LineageStack` with one
+   `LineageSlot` per layer and siblings within a layer. A fragmented frame can have several
+   transport siblings. [`inspect_lineage_node`](core/src/inspect.rs) dispatches to the relevant
+   wire or text inspector. The resulting `InspectView` pairs a `SyntaxTree` with the exact
+   `raw_bytes` its bit spans address.
+4. **Query.** [`FilterExpr`](core/src/filter.rs) evaluates against candidate frames.
+   [`FieldRegistry`](core/src/schema.rs) describes and evaluates `frame.*`, `track.kind`,
+   `track.id` and `packet.count`. A path such as `syntax.nal_unit_type` inspects the candidate's
+   lineage slots and siblings until it finds the path. This works without an open inspector
+   and costs more than reading a stored field.
 
-- **M:N Packet ↔ Frame Relations**: `PacketRecord::all_frame_ids()` yields `frame_id` followed by `extra_frame_ids`, handling both fragmentation (FU-A: multiple packets -> 1 frame) and aggregation (STAP-A / OBU / superframe: 1 packet -> multiple frames).
-- **Multi-Clock Alignment**: `ClockDomain` (`ArrivalMicros`, `RtpClock { clock_rate }`, `MediaPts { timescale }`, `FrameIndex`) and `TimelineAxisMode` allow cross-layer alignment across transport arrival, RTP timestamps, and presentation PTS.
-- **Protocol State & Cross-View Navigation**: `ProtocolStateEvent` records ICE/DTLS/RTMP/RTSP transitions in `AnalysisSession::state_events`. `ViewTarget` and `SemanticAction` (`actions_for_syntax_node`) let any `SyntaxNode` emit contextual jump actions (e.g. jump to referenced SPS/PPS, jump to byte offset, filter matching stream/SSRC).
-- **A/B Comparison (`SyncLink`)**: `SessionSlot::Primary` and `SessionSlot::Secondary` support lockstep navigation across `SyncMode::{Pts, Dts, FrameIndex, ArrivalUs}`.
+### Identity, byte ranges and time
 
-### Extension Recipe: Adding a New Codec / Field / Stage View
+- **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision
+  identifies one publication of that source. Dense entity IDs index records within the source.
+  A `SessionId` identifies a workspace tab. Two recordings can both have a `FrameId(0)`.
+- **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
+  `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
+  Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
+  can include unrelated packets. `ByteBacking::StreamSlice` retains outer and layer ranges,
+  while `Reassembled` carries logical bytes and their contributing source ranges.
+- **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
+  `micros()` converts elapsed presentation ticks. Choose presentation time for display
+  alignment, DTS for decode order and packet `arrival_us` for transport timing.
+  When a secondary tab is linked, the engine can align it by any of these clocks
+  or by frame index.
 
-1. **Codec / Wire Parsing**: Implement `WireInspect` in `codec-*` or `formats/*` and wire into `analyzer-core::inspect`.
-2. **Schema Fields**: Add static descriptors to `FieldRegistry::builtin()` in `analyzer-core::schema` if queryable metadata isn't already exposed via `syntax.<path>`.
-3. **Stage Projection & Presenter**: Extend `StageDataKind` if a genuinely new media family is added, then implement `StagePresenter` in `analyzer-gpui/src/presenters/stage/` and register it in `PresenterRegistry::install_defaults`.
+## Workspace and control flow
+
+The [command interface](app/src/command.rs) separates an intent (`AppCommand`), a request
+for outside work (`AppEffect`) and a result (`AppEvent`). Both `WorkspaceEngine::reduce`
+and `WorkspaceEngine::apply_event` return `Vec<AppEffect>`. A headless test can drive both
+methods with in-memory data. GPUI's [`EngineStore`](gpui/src/stores/engine_store.rs) executes
+the effects and feeds results back. Some effects end in the adapter, such as a scroll request.
+
+| Owner | State and lifetime |
+| --- | --- |
+| [`WorkspaceEngine`](app/src/engine.rs) | Open tabs, active and optional secondary `SessionId`, `SyncLink`, workspace mode, pending tasks and scroll sequence. |
+| [`SessionState`](app/src/session_state.rs) | One tab's snapshot, timeline, stage, inspector, watches, pending decode generation and last decode summary. |
+| [`SelectionState`](app/src/session_state/selection.rs) | One anchor and its resolved entity IDs, lineage, preferred layer and selected syntax node. |
+| [`NavigationState` and `FilterState`](app/src/session_state/navigation.rs) | History and export marks, query and track visibility, ordered visible IDs, matches and cursor. |
+| [`LiveState`](app/src/session_state/live.rs) | Capture status, pause, follow and pending final publication. |
+| [`EngineStore`](gpui/src/stores/engine_store.rs) | The engine, capture handles, job queues, per-tab pictures, histograms, thumbnails and GPUI image handles. |
+| [`ViewportStore`](gpui/src/stores/viewport.rs) | Canvas zoom, probe, hover, drag, scroll position and the scroll sequences consumed by the list and timeline. |
+
+### Selecting a video frame
+
+1. A panel calls [`AppServices::dispatch`](gpui/src/stores/mod.rs) with
+   `AppCommand::SelectAnchor(EntityAnchor::Frame(id))`. The engine routes it to the active
+   tab. `select_anchor` updates history, resolves lineage, moves the filter cursor and
+   refreshes inspection. Explicit navigation also turns off live following.
+2. [`project_stage_data`](app/src/projection/stage.rs) maps the anchor to a `StageDataKind`.
+   When a video stage needs a new picture, the tab emits `DecodeFrame` with the tab ID,
+   frame ID and `DecodeGen`. Inspection can proceed while the picture is pending.
+3. `EngineStore` adds the channel to the [`DecodeKey`](runtime/src/decode.rs).
+   `DecodeQueue` coalesces pending requests per tab and allows two running jobs in total.
+   The worker can cancel a superseded seek during GOP replay. The
+   [OpenH264 backend](decode/src/openh264_backend.rs) returns `Ready`,
+   `CorruptedBestEffort` or `Undecodable`. Picture decoding currently covers H.264.
+4. The adapter checks the tab, target frame, generation and channel before installing
+   a picture. Reusing decoded planes also requires the same source. The adapter keeps
+   the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
+   request. A slow decode cannot replace a newer selection.
+
+File opens, capture starts and exports use a workspace `TaskId` to match completions.
+For an export, the adapter pins the snapshot before opening the save dialog, so switching
+tabs or receiving a live update cannot change the output. Ongoing capture updates have
+their own validation rules below.
+
+## Live snapshots and incremental updates
+
+[`LiveCaptureHandle`](live/src/capture.rs) receives transport taps and media frames in one
+bounded inbox. `snapshot_if_changed` drains pending inputs into the
+[`LiveSessionAccumulator`](live/src/accumulator.rs) on the caller's thread. GPUI schedules
+[`poll_capture`](runtime/src/lib.rs) on a worker. Pause freezes publication while collection
+continues. Follow selects the last visible video frame, falling back to the last visible
+frame. Turning it off pins the selection while the timeline keeps growing. The default
+capture budget is 64 MiB of input or 200,000 records as counted by the inbox. At either
+limit, capture stops and retains the prefix so existing IDs remain valid.
+
+- HTTP-FLV shares [`FlvTagIndexer`](core/src/ingest/flv.rs) with file ingest. It reconstructs
+  the FLV header and `PreviousTagSize` around accepted tags. RTMP, RTSP and MoQ join
+  transport units to media by `TapUnitId` and frame sequence, in either arrival order.
+  [`ExportCapability`](core/src/export.rs) distinguishes supported recordings,
+  reconstructed FLV and inputs without a playable sample export, including raw live transport.
+- [`ByteSourceBuilder`](core/src/source.rs) shares immutable chunks across revisions.
+  Prefer `slice_bytes` for inspection. It shares a single chunk or copies only the requested
+  range across chunks. A borrowed cross-chunk `slice` can materialize the entire capture.
+  [`SnapshotVec`](core/src/snapshot.rs) shares record storage and supports `range(start..)`
+  to visit only the new tail.
+
+### When is it safe to append?
+
+Suppose a tab displays revision 12 and revision 13 arrives. A late packet might now
+link to an existing frame. That can change the result of `packet.count > 1` for a row
+already on screen. Each layer checks what it can reuse.
+
+| Layer | Reuse condition and fallback |
+| --- | --- |
+| [Core publication](core/src/builder.rs) | The producer calls `mark_prefix_changed()` for late links and `reset_diagnostics()` to replay rules after late loss. A new issue linked to an old row also invalidates the projection prefix. Replacing or evicting history requires a new builder. |
+| [Tab preparation](app/src/session_state/live.rs) | `LiveSnapshotBase` uses the last **applied** snapshot and current query. An inline append requires the same source, `append_base_revision() == Some(12)` and at most 1,024 new records across frames, packets, sub-units, signaling and issues. Otherwise the worker prepares a full projection for the new revision. |
+| [Tab application](app/src/session_state/live.rs) | The adapter checks the capture handle. The tab rejects foreign sources, stale revisions and mismatched append bases. On append, [`TimelineModel`](app/src/projection/timeline.rs) finalizes provisional durations and `FilterState` evaluates the new frames. If the query changed during a full rebuild, the current query wins. `LiveEnded` can finalize the tab even with no new bytes. |
+| [Panel caches](gpui/src/stores/mod.rs) | `PanelCache<T>` retains entries by tab and prunes closed tabs. `ViewRevision` checks source, snapshot and filter history. A panel can reuse rows across several updates if the prefix stayed stable. Timeline reuse also requires the same dimension and categories. |
+
+## GPUI composition
+
+The [workbench](gpui/src/layout/workbench.rs) arranges dockable panels and binds actions.
+Panels receive `AppServices`, a pair of GPUI entities for the engine and viewport.
+The [slots](gpui/src/slots/mod.rs) provide common geometry. The
+[`PresenterRegistry`](gpui/src/presenters/registry.rs) holds the renderers installed at startup.
+Panels choose among them as the selection changes.
+
+| Panel | Input from the application | GPUI responsibility |
+| --- | --- | --- |
+| [Timeline](gpui/src/panels/timeline_panel.rs) | `TimelineModel` items, dimension, categories and visibility | [`TimelineLayout`](gpui/src/presenters/timeline/mod.rs) maps filtered indices to pixel spans and overview bins. The default `UnifiedCanvasLane` paints in a `LaneSlot`. |
+| [List](gpui/src/panels/list_panel.rs) | Snapshot, filter results, list tab and expanded entities | `ListRows` maps a visible index to a parent or child. `uniform_list` requests only the rows in its render range, each composed with `RowSlot`. |
+| [Stage](gpui/src/panels/stage_panel.rs) | `StageDataKind` and the selected frame | `stage_for` selects a `StagePresenter`. It renders a `StageShell` and can read the matching image from the adapter. |
+| [Inspector](gpui/src/panels/inspector_panel.rs) | `InspectView`, selected syntax node and display mode | `inspector_for` selects raw text for UTF-8 and hex/ASCII for binary payloads. `ForceHex` overrides automatic selection. |
+
+Stage and inspector presenters are keyed by name. Registering the same key replaces the
+renderer. Timeline lanes accumulate in registration order. [`StageContributor`](gpui/src/presenters/contributor.rs)
+adds widgets to a stage, and [`VisualStyleRule`](gpui/src/presenters/style.rs) overrides
+visual tokens. Both are optional extension points. The registry includes flow and
+telemetry renderers. The current stage projection produces neither variant.
+Similarly, `with_state_events` accepts explicit `ProtocolStateEvent` records, while
+the standard session builder leaves this collection empty.
+
+## Where to make a change
+
+| Change | Start here | Check |
+| --- | --- | --- |
+| New container or transport | Add [detection](core/src/detect.rs) and an [ingester](core/src/ingest/mod.rs) for files. For live inputs adapt the client in [capture](live/src/capture.rs) and join events in the [accumulator](live/src/accumulator.rs). | Check packet links in both directions, source spans and explicit [sample export support](core/src/export.rs). |
+| New codec syntax or picture decoder | Wire `WireInspect` or `TextInspect` into [inspection](core/src/inspect.rs) for syntax. For pixels implement [`VideoDecoder`](decode/src/traits.rs) and connect the backend to the [decode job](runtime/src/decode.rs). | Test syntax spans independently of picture availability. Exercise cancellation and unsupported inputs. |
+| New query or diagnostic | Use `syntax.<path>` for an existing syntax value. For a stored field add a descriptor and evaluator to [the schema](core/src/schema.rs). Add stream-wide rules to [the doctor](core/src/doctor.rs). | Compare matches and issue links after each append with a fresh analysis. |
+| New interaction or view | Define a [command](app/src/command.rs) and reducer behavior for shared state. [`SemanticAction`](app/src/projection/mod.rs) pairs a label with a `ViewTarget`, such as applying a filter or highlighting bytes. For a new stage kind update [the projection](app/src/projection/stage.rs), `stage_for` and [default registration](gpui/src/presenters/registry.rs). | Exercise the reducer without GPUI, then check panel behavior across tab switches, filter changes and late updates. |
