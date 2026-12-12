@@ -789,7 +789,7 @@ fn split_length_prefixed_sub_units(
     len_size: u8,
     is_hevc: bool,
     frame_id: FrameId,
-    sub_units: &mut Vec<SubUnit>,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
     out_ids: &mut Vec<SubUnitId>,
     frame_corrupted: &mut bool,
 ) {
@@ -842,7 +842,7 @@ pub(crate) fn extract_avcc_ps_subunits(
     payload_file_start: usize,
     avcc: &[u8],
     frame_id: FrameId,
-    sub_units: &mut Vec<SubUnit>,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
     out_ids: &mut Vec<SubUnitId>,
 ) {
     if avcc.len() < 7 {
@@ -904,7 +904,7 @@ pub(crate) fn push_nalu_subunit(
     nalu_bytes: &[u8],
     is_hevc: bool,
     frame_id: FrameId,
-    sub_units: &mut Vec<SubUnit>,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
     out_ids: &mut Vec<SubUnitId>,
 ) {
     let range = file_start..(file_start + nalu_bytes.len());

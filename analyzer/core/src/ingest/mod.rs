@@ -16,13 +16,13 @@ pub mod signaling;
 
 #[derive(Debug, Clone, Default)]
 pub struct IngestDraft {
-    pub frame_times: std::collections::HashMap<crate::FrameId, crate::FrameTime>,
+    pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
     pub tracks: Vec<MediaTrack>,
-    pub frames: Vec<MediaFrame>,
-    pub sub_units: Vec<SubUnit>,
-    pub packets: Vec<PacketRecord>,
-    pub signaling: Vec<SignalingEvent>,
+    pub frames: crate::SnapshotVec<MediaFrame>,
+    pub sub_units: crate::SnapshotVec<SubUnit>,
+    pub packets: crate::SnapshotVec<PacketRecord>,
+    pub signaling: crate::SnapshotVec<SignalingEvent>,
 }
 
 pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult<IngestDraft> {

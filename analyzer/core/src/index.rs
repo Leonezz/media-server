@@ -1,8 +1,10 @@
-use std::{collections::HashMap, ops::Range};
+use std::{ops::Range, sync::LazyLock};
+
+use imbl::{HashMap, OrdMap, OrdSet};
 
 use crate::{
     AnalysisSession, ClockDomain, DiagnosticId, DiagnosticIssue, DiagnosticSeverity, EntityAnchor,
-    FrameId, FrameKind, InputFormat, PacketId, SessionSummary, SourceId, TrackId,
+    FrameId, FrameKind, InputFormat, PacketId, SessionSummary, SnapshotVec, SourceId, TrackId,
     ingest::IngestDraft,
 };
 
@@ -46,48 +48,69 @@ struct Region {
 pub(crate) struct SessionIndex {
     frame_issues: HashMap<FrameId, Vec<DiagnosticId>>,
     packet_issues: HashMap<PacketId, Vec<DiagnosticId>>,
-    configs: HashMap<TrackId, Vec<FrameId>>,
-    clean_keys: HashMap<TrackId, Vec<FrameId>>,
-    track_frames: HashMap<TrackId, Vec<FrameId>>,
-    by_pts: HashMap<TrackId, Vec<FrameId>>,
-    regions: Vec<Region>,
+    configs: HashMap<TrackId, SnapshotVec<FrameId>>,
+    clean_keys: HashMap<TrackId, SnapshotVec<FrameId>>,
+    track_frames: HashMap<TrackId, SnapshotVec<FrameId>>,
+    // DTS order can differ from presentation order. Include the ID for equal PTS.
+    by_pts: OrdSet<(TrackId, i64, FrameId)>,
+    regions: SnapshotVec<Region>,
+    by_dts: OrdMap<i64, FrameId>,
+    by_arrival: OrdMap<i64, PacketId>,
+    keys: usize,
+    errors: usize,
+    warnings: usize,
 }
+
+static NO_FRAMES: LazyLock<SnapshotVec<FrameId>> = LazyLock::new(SnapshotVec::default);
 
 fn fragmented(format: InputFormat, frame: &crate::MediaFrame) -> bool {
     matches!(format, InputFormat::Pcap | InputFormat::PcapNg) && frame.packet_ids.len() > 1
 }
 
 impl SessionIndex {
+    /// The same path builds a recording from scratch or extends a frozen live index.
     pub(crate) fn build(
         format: InputFormat,
         draft: &IngestDraft,
-        issues: &[DiagnosticIssue],
+        issues: &SnapshotVec<DiagnosticIssue>,
+        base: Option<&AnalysisSession>,
     ) -> Self {
-        let mut index = Self::default();
-        for d in issues {
+        let mut index = base.map(|s| s.index.clone()).unwrap_or_default();
+        for d in issues.range(base.map_or(0, |s| s.diagnostics.len())..) {
             if let Some(fid) = d.frame_id {
                 index.frame_issues.entry(fid).or_default().push(d.id);
             }
             if let Some(pid) = d.packet_id {
                 index.packet_issues.entry(pid).or_default().push(d.id);
             }
+            match d.severity {
+                DiagnosticSeverity::Error => index.errors += 1,
+                DiagnosticSeverity::Warning => index.warnings += 1,
+                DiagnosticSeverity::Info => {}
+            }
         }
+
+        let mut regions = Vec::new();
         let mut add = |range: &Range<usize>, anchor| {
             if !range.is_empty() {
-                index.regions.push(Region {
+                regions.push(Region {
                     range: range.clone(),
                     anchor,
                     max_end: 0,
                 });
             }
         };
-        if let Some(header) = &draft.container_header_range {
+        if base.is_none()
+            && let Some(header) = &draft.container_header_range
+        {
             add(header, EntityAnchor::ContainerHeader);
         }
-        for frame in &draft.frames {
+
+        for frame in draft.frames.range(base.map_or(0, |s| s.frames.len())..) {
             if !fragmented(format, frame) {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));
             }
+            index.by_dts.entry(frame.dts_ms).or_insert(frame.id);
             index
                 .track_frames
                 .entry(frame.track_id)
@@ -99,9 +122,7 @@ impl SessionIndex {
             ) {
                 index
                     .by_pts
-                    .entry(frame.track_id)
-                    .or_default()
-                    .push(frame.id);
+                    .insert((frame.track_id, frame.pts_ms, frame.id));
             }
             if frame.kind == FrameKind::Config {
                 index
@@ -110,30 +131,60 @@ impl SessionIndex {
                     .or_default()
                     .push(frame.id);
             }
-            if frame.kind == FrameKind::VideoKey && !frame.is_corrupted {
-                index
-                    .clean_keys
-                    .entry(frame.track_id)
-                    .or_default()
-                    .push(frame.id);
+            if frame.kind == FrameKind::VideoKey {
+                index.keys += 1;
+                if !frame.is_corrupted {
+                    index
+                        .clean_keys
+                        .entry(frame.track_id)
+                        .or_default()
+                        .push(frame.id);
+                }
             }
         }
-        for packet in &draft.packets {
+        for packet in draft.packets.range(base.map_or(0, |s| s.packets.len())..) {
+            // Only linked packets participate in A/B frame synchronization.
+            if packet.frame_id.is_some() {
+                index
+                    .by_arrival
+                    .entry(packet.arrival_us)
+                    .or_insert(packet.id);
+            }
             add(&packet.byte_range, EntityAnchor::Packet(packet.id));
         }
-        for sig in &draft.signaling {
+        for sig in draft
+            .signaling
+            .range(base.map_or(0, |s| s.signaling.len())..)
+        {
             add(&sig.byte_range, EntityAnchor::Signaling(sig.id));
         }
-        for ids in index.by_pts.values_mut() {
-            ids.sort_by_key(|id| draft.frames[id.0 as usize].pts_ms);
+        index.append_regions(regions);
+        index
+    }
+
+    fn append_regions(&mut self, mut batch: Vec<Region>) {
+        let Some(first) = batch.iter().map(|r| r.range.start).min() else {
+            return;
+        };
+        // Live packets are normally in byte order. A newly reconstructed frame
+        // may instead refer to earlier bytes. Re-sort only the overlapping suffix.
+        if self
+            .regions
+            .last()
+            .is_some_and(|last| first < last.range.start)
+        {
+            let at = self.regions.partition_point(|r| r.range.start < first);
+            let mut suffix = self.regions.split_off(at);
+            suffix.append(&mut batch);
+            batch = suffix;
         }
-        index.regions.sort_by_key(|r| r.range.start);
-        let mut max_end = 0;
-        for r in &mut index.regions {
+        batch.sort_by_key(|r| r.range.start);
+        let mut max_end = self.regions.last().map_or(0, |r| r.max_end);
+        for mut r in batch {
             max_end = max_end.max(r.range.end);
             r.max_end = max_end;
+            self.regions.push(r);
         }
-        index
     }
 
     pub(crate) fn summary(
@@ -141,44 +192,45 @@ impl SessionIndex {
         format: InputFormat,
         total_bytes: usize,
         draft: &IngestDraft,
-        issues: &[DiagnosticIssue],
     ) -> SessionSummary {
-        let min = draft
-            .frames
-            .iter()
-            .map(|f| f.dts_ms)
-            .min()
-            .unwrap_or_default();
-        let max = draft
-            .frames
-            .iter()
-            .map(|f| f.dts_ms)
-            .max()
-            .unwrap_or_default();
+        let duration_ms = match (self.by_dts.get_min(), self.by_dts.get_max()) {
+            (Some(&(min, _)), Some(&(max, _))) => max.saturating_sub(min),
+            _ => 0,
+        };
         SessionSummary {
             format,
             total_bytes,
-            duration_ms: max.saturating_sub(min),
+            duration_ms,
             frame_count: draft.frames.len(),
             packet_count: draft.packets.len(),
-            keyframe_count: draft
-                .frames
-                .iter()
-                .filter(|f| f.kind == FrameKind::VideoKey)
-                .count(),
-            error_count: issues
-                .iter()
-                .filter(|i| i.severity == DiagnosticSeverity::Error)
-                .count(),
-            warning_count: issues
-                .iter()
-                .filter(|i| i.severity == DiagnosticSeverity::Warning)
-                .count(),
+            keyframe_count: self.keys,
+            error_count: self.errors,
+            warning_count: self.warnings,
         }
     }
 }
 
+// Match the first entity in capture order in case of tied distances, including
+// equal timestamps and clock rollbacks. IDs are assigned in capture order.
+fn nearest<T: Ord + Copy>(times: &OrdMap<i64, T>, timestamp: i64) -> Option<T> {
+    times
+        .get_prev(&timestamp)
+        .into_iter()
+        .chain(times.get_next(&timestamp))
+        .min_by_key(|&(time, id)| (time.abs_diff(timestamp), *id))
+        .map(|(_, id)| *id)
+}
+
 impl AnalysisSession {
+    pub fn nearest_decode_time(&self, dts_ms: i64) -> Option<FrameId> {
+        nearest(&self.index.by_dts, dts_ms)
+    }
+
+    pub fn nearest_arrival(&self, arrival_us: i64) -> Option<FrameId> {
+        self.packet(nearest(&self.index.by_arrival, arrival_us)?)?
+            .frame_id
+    }
+
     pub fn issues_for_frame(&self, id: FrameId) -> Vec<&DiagnosticIssue> {
         self.index
             .frame_issues
@@ -198,8 +250,8 @@ impl AnalysisSession {
             .filter_map(|id| self.diagnostics.get(id.0 as usize))
     }
 
-    pub fn track_configs(&self, track: TrackId) -> &[FrameId] {
-        self.index.configs.get(&track).map_or(&[], Vec::as_slice)
+    pub fn track_configs(&self, track: TrackId) -> &SnapshotVec<FrameId> {
+        self.index.configs.get(&track).unwrap_or(&NO_FRAMES)
     }
 
     pub fn has_frame_issue(&self, id: FrameId) -> bool {
@@ -210,21 +262,19 @@ impl AnalysisSession {
         self.index.packet_issues.contains_key(&id)
     }
 
-    pub fn track_frames(&self, track: TrackId) -> &[FrameId] {
-        self.index
-            .track_frames
-            .get(&track)
-            .map_or(&[], Vec::as_slice)
+    pub fn track_frames(&self, track: TrackId) -> &SnapshotVec<FrameId> {
+        self.index.track_frames.get(&track).unwrap_or(&NO_FRAMES)
     }
 
     pub fn nearest_presentation(&self, track: TrackId, pts_ms: i64) -> Option<FrameId> {
-        let ids = self.index.by_pts.get(&track)?;
-        let time = |id: &FrameId| self.frames[id.0 as usize].pts_ms;
-        let at = ids.partition_point(|id| time(id) < pts_ms);
-        ids[at.saturating_sub(1)..(at + 1).min(ids.len())]
-            .iter()
-            .min_by_key(|id| time(id).abs_diff(pts_ms))
-            .copied()
+        let key = (track, pts_ms, FrameId(0));
+        let pts = &self.index.by_pts;
+        pts.get_prev(&key)
+            .into_iter()
+            .chain(pts.get_next(&key))
+            .filter(|(t, _, _)| *t == track)
+            .min_by_key(|(_, ts, _)| ts.abs_diff(pts_ms))
+            .map(|(_, _, id)| *id)
     }
 
     pub fn nearest_keyframe_before(&self, frame_id: FrameId) -> Option<FrameId> {
@@ -284,8 +334,8 @@ impl AnalysisSession {
         }
         let ranges = &self.index.regions;
         let end = ranges.partition_point(|r| r.range.start <= offset);
-        ranges[..end]
-            .iter()
+        ranges
+            .range(..end)
             .rev()
             .take_while(|r| r.max_end > offset)
             .filter(|r| r.range.contains(&offset))
@@ -301,5 +351,171 @@ impl AnalysisSession {
                 )
             })
             .map(|r| r.anchor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ByteSource, FrameKind, MediaFrame, PacketRecord, SessionBuilder, SessionOrigin, demo,
+        ingest::flv::FlvTagIndexer,
+    };
+
+    use super::*;
+
+    #[test]
+    fn incremental_flv_matches_a_fresh_parse_after_each_tag() {
+        let bytes = demo::build_demo_flv_bytes();
+        let whole = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        let mut tags = FlvTagIndexer::default();
+        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
+        let mut draft = IngestDraft {
+            container_header_range: Some(0..9),
+            ..Default::default()
+        };
+        for packet in &whole.packets {
+            let range = packet.byte_range.clone();
+            tags.push_tag(&mut draft, &bytes.slice(range.clone()), range.start)
+                .unwrap();
+            let prefix = bytes.slice(..range.end + 4);
+            let current = builder
+                .snapshot_appended(ByteSource::from_bytes("live", prefix.clone()), &mut draft);
+            let expected = AnalysisSession::from_bytes("prefix.flv", prefix, None).unwrap();
+            assert_eq!(current.summary, expected.summary);
+            assert_eq!(current.diagnostics, expected.diagnostics);
+            assert_eq!(current.frames, expected.frames);
+            for time in [i64::MIN, -1, 0, 16, 33, 65, 82, 250, i64::MAX] {
+                let expected_dts = expected
+                    .frames
+                    .iter()
+                    .min_by_key(|frame| frame.dts_ms.abs_diff(time))
+                    .map(|frame| frame.id);
+                let expected_arrival = expected
+                    .packets
+                    .iter()
+                    .filter(|packet| packet.frame_id.is_some())
+                    .min_by_key(|packet| packet.arrival_us.abs_diff(time.saturating_mul(1000)))
+                    .and_then(|packet| packet.frame_id);
+                assert_eq!(current.nearest_decode_time(time), expected_dts);
+                assert_eq!(
+                    current.nearest_arrival(time.saturating_mul(1000)),
+                    expected_arrival
+                );
+            }
+            for offset in 0..current.source.len() {
+                assert_eq!(
+                    current.anchor_at_offset(offset),
+                    expected.anchor_at_offset(offset)
+                );
+            }
+            for frame in &current.frames {
+                assert_eq!(
+                    current.issues_for_frame(frame.id),
+                    expected.issues_for_frame(frame.id)
+                );
+                assert_eq!(
+                    current.nearest_keyframe_before(frame.id),
+                    expected.nearest_keyframe_before(frame.id)
+                );
+                assert_eq!(
+                    current.track_frames(frame.track_id),
+                    expected.track_frames(frame.track_id)
+                );
+                assert_eq!(
+                    current.track_configs(frame.track_id),
+                    expected.track_configs(frame.track_id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn append_shares_history_and_orders_repeated_pts_and_overlapping_byte_ranges() {
+        let source = ByteSource::from_bytes("demo.flv", demo::build_demo_flv_bytes());
+        let original = crate::ingest::flv::ingest_flv(&source).unwrap();
+        let template = original
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let track = template.track_id;
+        let mut draft = IngestDraft {
+            tracks: original.tracks.clone(),
+            ..Default::default()
+        };
+        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport);
+        for idx in 0..512 {
+            let pts = (idx / 2) as i64;
+            draft.frames.push(MediaFrame {
+                id: FrameId(idx as u32),
+                index: idx,
+                dts_ms: pts,
+                pts_ms: pts,
+                cts_ms: 0,
+                byte_range: idx..idx + 1,
+                payload_range: idx..idx + 1,
+                sub_units: Vec::new(),
+                packet_ids: Vec::new(),
+                ..template.clone()
+            });
+        }
+        let first = builder.snapshot_appended(source.clone(), &mut draft);
+        // A tag arriving later points into the published byte range and
+        // carries an earlier presentation timestamp than the current tail.
+        draft.frames.push(MediaFrame {
+            id: FrameId(512),
+            index: 512,
+            dts_ms: 256,
+            pts_ms: -2,
+            cts_ms: -258,
+            byte_range: 65..67,
+            payload_range: 65..67,
+            sub_units: Vec::new(),
+            packet_ids: Vec::new(),
+            ..template.clone()
+        });
+        draft.packets.push(PacketRecord {
+            byte_range: 64..65,
+            frame_id: None,
+            ..original.packets[0].clone()
+        });
+        let second = builder.snapshot_appended(source.clone(), &mut draft);
+        assert_eq!(second.append_base_revision(), Some(first.revision));
+        assert_eq!(second.nearest_arrival(0), None);
+        assert_eq!(second.nearest_decode_time(23), Some(FrameId(46)));
+        assert!(std::ptr::eq(&first.frames[0], &second.frames[0]));
+        assert!(std::ptr::eq(
+            &first.index.regions[0],
+            &second.index.regions[0]
+        ));
+        assert!(std::ptr::eq(
+            &first.track_frames(track)[0],
+            &second.track_frames(track)[0]
+        ));
+        assert_eq!(
+            first.anchor_at_offset(64),
+            Some(EntityAnchor::Frame(FrameId(64)))
+        );
+        assert_eq!(
+            second.anchor_at_offset(64),
+            Some(EntityAnchor::Packet(PacketId(0)))
+        );
+        assert_eq!(
+            second.anchor_at_offset(65),
+            Some(EntityAnchor::Frame(FrameId(65)))
+        );
+        assert_eq!(first.nearest_presentation(track, -2), Some(FrameId(0)));
+        assert_eq!(second.nearest_presentation(track, -1), Some(FrameId(512)));
+        assert_eq!(second.nearest_presentation(track, 23), Some(FrameId(46)));
+        assert_eq!(
+            second.nearest_presentation(track, i64::MAX),
+            Some(FrameId(511))
+        );
+        assert_eq!(second.nearest_presentation(TrackId(999), 42), None);
+        draft.tracks[track.0 as usize].width = Some(123);
+        let third = builder.snapshot_appended(source, &mut draft);
+        assert_eq!(third.append_base_revision(), None);
+        assert_ne!(second.tracks, third.tracks);
+        assert_eq!(second.summary, third.summary);
     }
 }

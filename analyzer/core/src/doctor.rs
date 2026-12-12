@@ -89,10 +89,10 @@ impl StreamDoctor {
         issues
     }
 
-    pub fn push_frames(
+    pub fn push_frames<'a>(
         &mut self,
         tracks: &[MediaTrack],
-        frames: &mut [MediaFrame],
+        frames: impl IntoIterator<Item = &'a mut MediaFrame>,
         config: &DoctorConfig,
         issues: &mut Vec<DiagnosticIssue>,
     ) {
@@ -257,7 +257,11 @@ impl StreamDoctor {
         }
     }
 
-    pub fn push_packets(&mut self, packets: &[PacketRecord], issues: &mut Vec<DiagnosticIssue>) {
+    pub fn push_packets<'a>(
+        &mut self,
+        packets: impl IntoIterator<Item = &'a PacketRecord>,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
         for pkt in packets {
             if !pkt.protocol.starts_with("RTP") {
                 continue;

@@ -15,6 +15,7 @@ tokio-util.workspace = true
 memmap2.workspace = true
 same-file.workspace = true
 tempfile.workspace = true
+imbl.workspace = true
 
 wire-codec.workspace = true
 flv-formats.workspace = true

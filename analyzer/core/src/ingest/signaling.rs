@@ -72,7 +72,8 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             is_corrupted: corrupted,
             is_error_propagated: false,
             summary: summary.clone(),
-        }],
+        }]
+        .into(),
         sub_units: vec![SubUnit {
             id: sub_id,
             frame_id,
@@ -80,8 +81,9 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             label: summary.clone(),
             byte_range: range.clone(),
             inspect_target: InspectTarget::SdpSession,
-        }],
-        packets: Vec::new(),
+        }]
+        .into(),
+        packets: Default::default(),
         signaling: vec![SignalingEvent {
             id: sig_id,
             index: 0,
@@ -93,7 +95,8 @@ pub fn ingest_sdp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             frame_id: Some(frame_id),
             inspect_target: InspectTarget::SdpSession,
             raw_text: Some(text.to_owned()),
-        }],
+        }]
+        .into(),
     })
 }
 

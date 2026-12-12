@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 
 use crate::{
-    FrameTime, SessionBuilder, SessionOrigin, SourceId,
+    FrameTime, SessionBuilder, SessionOrigin, SnapshotVec, SourceId,
     detect::{InputFormat, detect_format},
     doctor::DiagnosticIssue,
     errors::AnalyzerResult,
@@ -294,24 +294,31 @@ pub struct SessionSummary {
 pub struct AnalysisSession {
     pub source_id: SourceId,
     pub revision: u64,
+    pub(crate) append_base: Option<u64>,
     pub origin: SessionOrigin,
     pub(crate) index: SessionIndex,
-    pub(crate) frame_times: std::collections::HashMap<FrameId, FrameTime>,
+    pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
     pub source: ByteSource,
     pub name: String,
     pub format: InputFormat,
     pub container_header_range: Option<Range<usize>>,
     pub tracks: Vec<MediaTrack>,
-    pub frames: Vec<MediaFrame>,
-    pub sub_units: Vec<SubUnit>,
-    pub packets: Vec<PacketRecord>,
-    pub signaling: Vec<SignalingEvent>,
+    pub frames: SnapshotVec<MediaFrame>,
+    pub sub_units: SnapshotVec<SubUnit>,
+    pub packets: SnapshotVec<PacketRecord>,
+    pub signaling: SnapshotVec<SignalingEvent>,
     pub state_events: Vec<ProtocolStateEvent>,
-    pub diagnostics: Vec<DiagnosticIssue>,
+    pub diagnostics: SnapshotVec<DiagnosticIssue>,
     pub summary: SessionSummary,
 }
 
 impl AnalysisSession {
+    /// The immediately preceding revision when previously published records,
+    /// their issue links and track metadata are unchanged. Compare source IDs too.
+    pub fn append_base_revision(&self) -> Option<u64> {
+        self.append_base
+    }
+
     /// Open and index a media recording or capture from disk via `memmap2`.
     pub fn open_file(path: impl AsRef<Path>) -> AnalyzerResult<Self> {
         let path = path.as_ref();
@@ -354,10 +361,10 @@ impl AnalysisSession {
             ingest::IngestDraft {
                 container_header_range,
                 tracks,
-                frames,
-                sub_units,
-                packets,
-                signaling,
+                frames: frames.into(),
+                sub_units: sub_units.into(),
+                packets: packets.into(),
+                signaling: signaling.into(),
                 ..Default::default()
             },
         )

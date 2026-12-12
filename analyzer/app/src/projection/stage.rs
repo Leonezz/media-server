@@ -580,15 +580,18 @@ fn build_audio_envelope_window(
     current_id: FrameId,
     half_span: usize,
 ) -> AudioEnvelopeWindow {
-    let ids = session
-        .frame(current_id)
-        .map(|f| session.track_frames(f.track_id))
-        .unwrap_or_default();
+    let Some(current) = session.frame(current_id) else {
+        return AudioEnvelopeWindow {
+            bars: Vec::new(),
+            current_pos: 0,
+        };
+    };
+    let ids = session.track_frames(current.track_id);
     let center = ids.partition_point(|id| *id < current_id);
     let start = center.saturating_sub(half_span);
     let end = (center + half_span + 1).min(ids.len());
-    let slice: Vec<_> = ids[start..end]
-        .iter()
+    let slice: Vec<_> = ids
+        .range(start..end)
         .filter_map(|id| session.frame(*id))
         .filter(|f| f.kind == FrameKind::Audio)
         .collect();

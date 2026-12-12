@@ -6,6 +6,7 @@ use analyzer_core::{
     SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
     TrackKind,
     ingest::{IngestDraft, flv::FlvTagIndexer},
+    source::ByteSourceBuilder,
 };
 use client_utils::{
     sink::SequencedMediaFrame,
@@ -44,14 +45,13 @@ struct Lineage {
 #[derive(Default)]
 struct CaptureBytes {
     flv_header: Option<[u8; 13]>,
-    chunks: Vec<Bytes>,
-    frozen_len: usize,
+    frozen: ByteSourceBuilder,
     pending: BytesMut,
 }
 
 impl CaptureBytes {
     fn len(&self) -> usize {
-        self.flv_header.as_ref().map_or(0, |h| h.len()) + self.frozen_len + self.pending.len()
+        self.flv_header.as_ref().map_or(0, |h| h.len()) + self.frozen.len() + self.pending.len()
     }
 
     fn append(&mut self, data: &[u8]) -> Range<usize> {
@@ -62,15 +62,13 @@ impl CaptureBytes {
 
     fn snapshot(&mut self, name: &str) -> ByteSource {
         if !self.pending.is_empty() {
-            self.frozen_len += self.pending.len();
-            self.chunks.push(self.pending.split().freeze());
+            self.frozen.push(self.pending.split().freeze());
         }
-        let header = self.flv_header.as_ref().map(|h| Bytes::copy_from_slice(h));
-        let chunks = header
-            .into_iter()
-            .chain(self.chunks.iter().cloned())
-            .collect();
-        ByteSource::from_chunks(name, chunks)
+        let header = self
+            .flv_header
+            .as_ref()
+            .map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h));
+        self.frozen.snapshot(name, header)
     }
 }
 
@@ -90,6 +88,7 @@ pub struct LiveSessionAccumulator {
     sig_track_idx: Option<usize>,
     gop_index: u32,
     published_frames: usize,
+    published_packets: usize,
 }
 
 impl LiveSessionAccumulator {
@@ -125,6 +124,7 @@ impl LiveSessionAccumulator {
             sig_track_idx: None,
             gop_index: 0,
             published_frames: 0,
+            published_packets: 0,
         }
     }
 
@@ -153,6 +153,10 @@ impl LiveSessionAccumulator {
                 self.builder.reset_diagnostics();
             }
         }
+        // A new frame can refer to a previously published packet and vice versa.
+        // Invalidate the incremental indexes only when an old record actually changed.
+        let old_links =
+            (frame.index < self.published_frames).then(|| std::mem::take(&mut frame.packet_ids));
         frame.packet_ids.clear();
         let mut complete = true;
         for unit in units {
@@ -167,8 +171,14 @@ impl LiveSessionAccumulator {
                 Some(first) if first != *id && !pkt.extra_frame_ids.contains(id) => {
                     pkt.extra_frame_ids.push(*id);
                 }
-                _ => {}
+                _ => continue,
             }
+            if pkt.index < self.published_packets {
+                self.builder.mark_prefix_changed();
+            }
+        }
+        if old_links.is_some_and(|links| links != frame.packet_ids) {
+            self.builder.mark_prefix_changed();
         }
         if complete {
             self.lineage.frames.remove(&seq);
@@ -933,7 +943,8 @@ impl LiveSessionAccumulator {
     pub fn snapshot(&mut self) -> AnalysisSession {
         let source = self.wire_buf.snapshot(&self.name);
         self.published_frames = self.draft.frames.len();
-        self.builder.snapshot(source, &mut self.draft)
+        self.published_packets = self.draft.packets.len();
+        self.builder.snapshot_appended(source, &mut self.draft)
     }
 }
 

@@ -231,6 +231,7 @@ mod tests {
             push_tag(&mut acc, i);
         }
         let new = acc.snapshot();
+        assert_eq!(new.append_base_revision(), Some(old.revision));
         assert_eq!(old.source.len(), video.end + 4);
         assert_eq!(old.source.as_slice()[4], 1);
         assert_eq!(
@@ -239,7 +240,7 @@ mod tests {
         );
         assert_eq!(new.source.as_slice(), bytes.as_ref());
         assert_eq!(new.frames, parsed.frames);
-        assert_eq!(old.frames, new.frames[..2]);
+        assert!(old.frames.iter().eq(new.frames.iter().take(2)));
     }
 
     #[test]
@@ -362,6 +363,92 @@ mod tests {
     }
 
     #[test]
+    fn only_pure_appends_reuse_a_previously_published_index() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::Unknown);
+        let now = Instant::now();
+        acc.push_tap_event(now, chunk(10));
+        let initial = acc.snapshot();
+
+        // A complete new frame and packet can be indexed incrementally.
+        acc.push_tap_event(now, chunk(11));
+        acc.push_media_frame(media(11));
+        acc.push_tap_event(now, lineage(11, &[11], 0));
+        let appended = acc.snapshot();
+        assert_eq!(appended.append_base_revision(), Some(initial.revision));
+        assert_eq!(appended.packets[1].frame_id, Some(FrameId(0)));
+
+        // The next frame is new, but one of its packets is already published.
+        acc.push_media_frame(media(12));
+        acc.push_tap_event(now, lineage(12, &[10], 0));
+        let updated_packet = acc.snapshot();
+        assert_eq!(updated_packet.append_base_revision(), None);
+        assert_eq!(updated_packet.packets[0].frame_id, Some(FrameId(1)));
+        assert_eq!(appended.packets[0].frame_id, None);
+
+        // An additional frame linked to an already associated packet changes its
+        // extra_frame_ids, even though the original frame_id stays the same.
+        acc.push_tap_event(now, lineage(13, &[10], 0));
+        acc.push_media_frame(media(13));
+        let shared = acc.snapshot();
+        assert_eq!(shared.append_base_revision(), None);
+        assert_eq!(shared.packets[0].extra_frame_ids, [FrameId(2)]);
+        assert!(updated_packet.packets[0].extra_frame_ids.is_empty());
+
+        // A frame arrives first, and a later batch supplies only the missing packet.
+        acc.push_media_frame(media(14));
+        acc.push_tap_event(now, lineage(14, &[14], 0));
+        let awaiting_packet = acc.snapshot();
+        assert_eq!(
+            awaiting_packet.append_base_revision(),
+            Some(shared.revision)
+        );
+        acc.push_tap_event(now, chunk(14));
+        let updated_frame = acc.snapshot();
+        assert_eq!(updated_frame.append_base_revision(), None);
+        assert_eq!(updated_frame.frames[3].packet_ids, [PacketId(2)]);
+        assert!(awaiting_packet.frames[3].packet_ids.is_empty());
+    }
+
+    #[test]
+    fn independent_captures_reuse_indexes_through_many_small_batches() {
+        let mut a = accumulator::LiveSessionAccumulator::new("a", InputFormat::Unknown);
+        let mut b = accumulator::LiveSessionAccumulator::new("b", InputFormat::Unknown);
+        let first_a = a.snapshot();
+        let first_b = b.snapshot();
+        assert_ne!(first_a.source_id, first_b.source_id);
+        let mut old_a = first_a;
+        let mut old_b = first_b;
+        let now = Instant::now();
+        for i in 0..256 {
+            a.push_tap_event(now, chunk(i));
+            a.push_media_frame(media(i));
+            a.push_tap_event(now, lineage(i, &[i], 0));
+            // The other capture uses identical IDs but retains only the frame data.
+            b.push_media_frame(media(i));
+            let next_a = a.snapshot();
+            let next_b = b.snapshot();
+            assert_eq!(next_a.append_base_revision(), Some(old_a.revision));
+            assert_eq!(next_b.append_base_revision(), Some(old_b.revision));
+            assert_eq!(next_a.source_id, old_a.source_id);
+            assert_eq!(next_b.source_id, old_b.source_id);
+            assert_eq!(old_a.source.len(), i as usize * 7);
+            assert_eq!(old_b.source.len(), i as usize * 3);
+            assert_eq!(next_a.frames[i as usize].packet_ids, [PacketId(i as u32)]);
+            assert!(next_b.frames[i as usize].packet_ids.is_empty());
+            assert_eq!(
+                next_a
+                    .source
+                    .slice_bytes(old_a.source.len()..next_a.source.len())
+                    .unwrap()
+                    .as_ref(),
+                &[0xc6, 1, 2, 3, 1, 2, 3]
+            );
+            old_a = next_a;
+            old_b = next_b;
+        }
+    }
+
+    #[test]
     fn late_loss_keeps_issue_ids_and_refreshes_only_the_derived_link() {
         let rtp = |seq: u16| TapEvent::TransportUnit {
             id: TapUnitId(seq.into()),
@@ -389,6 +476,7 @@ mod tests {
         // A replay adds a frame issue before the packet rule is visited again.
         acc.push_tap_event(now, lineage(31, &[11, 12], 1));
         let second = acc.snapshot();
+        assert_eq!(second.append_base_revision(), None);
         assert_eq!(second.diagnostics[0].code, "RTP_SEQ_GAP");
         assert_eq!(second.diagnostics[0].frame_id, Some(FrameId(0)));
         assert_eq!(second.diagnostics[1].code, "CORRUPTED_FRAME");
@@ -397,6 +485,7 @@ mod tests {
         // Fragment 11 is first in frame order but last in arrival order.
         acc.push_tap_event(now, rtp(11));
         let third = acc.snapshot();
+        assert_eq!(third.append_base_revision(), None);
         assert_eq!(third.diagnostics[0].packet_id, Some(PacketId(1)));
         assert_eq!(third.diagnostics[1].packet_id, Some(PacketId(2)));
         assert_eq!(third.diagnostics[2].code, "RTP_OUT_OF_ORDER");

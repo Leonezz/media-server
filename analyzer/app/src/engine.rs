@@ -215,10 +215,7 @@ impl WorkspaceEngine {
                 .filter_map(|id| secondary.session.frame(id))
                 .min_by_key(|f| f.pts_ms.abs_diff(frame.pts_ms))
                 .map(|f| f.id),
-            SyncMode::Dts => frames
-                .iter()
-                .min_by_key(|f| f.dts_ms.abs_diff(frame.dts_ms))
-                .map(|f| f.id),
+            SyncMode::Dts => secondary.session.nearest_decode_time(frame.dts_ms),
             SyncMode::ArrivalUs => {
                 let arrival = primary
                     .selection
@@ -226,15 +223,7 @@ impl WorkspaceEngine {
                     .or_else(|| frame.packet_ids.first().copied())
                     .and_then(|id| primary.session.packet(id))
                     .map(|p| p.arrival_us);
-                arrival.and_then(|us| {
-                    secondary
-                        .session
-                        .packets
-                        .iter()
-                        .filter_map(|p| p.frame_id.map(|fid| (p.arrival_us.abs_diff(us), fid)))
-                        .min_by_key(|&(distance, _)| distance)
-                        .map(|(_, fid)| fid)
-                })
+                arrival.and_then(|us| secondary.session.nearest_arrival(us))
             }
         };
         if let Some(fid) = target

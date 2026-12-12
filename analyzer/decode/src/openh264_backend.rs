@@ -229,7 +229,7 @@ fn extract_h264_annexb_config(
     let end = configs.partition_point(|id| *id < key_id);
     let mut params = Vec::new();
     let (mut sps, mut pps) = (false, false);
-    for &id in configs[..end].iter().rev() {
+    for &id in configs.range(..end).rev() {
         for sub in session.sub_units_of(id) {
             match sub.kind {
                 SubUnitKind::AvcDecoderConfig => {

@@ -65,8 +65,9 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
     }
 
     let snapped_start = if range.snap_to_gop_idr {
-        session.frames[..=range.start_frame]
-            .iter()
+        session
+            .frames
+            .range(..=range.start_frame)
             .rposition(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
             .unwrap_or(range.start_frame)
     } else {
@@ -110,7 +111,7 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
                     &session.source.slice_bytes(frame.byte_range.clone())?,
                 )?;
             }
-            for frame in &session.frames[snapped_start..=range.end_frame] {
+            for frame in session.frames.range(snapped_start..=range.end_frame) {
                 append_flv_tag_with_prev_size(
                     &mut out,
                     &session.source.slice_bytes(frame.byte_range.clone())?,
@@ -118,12 +119,12 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
             }
         }
         InputFormat::AnnexBH264 | InputFormat::AnnexBHevc | InputFormat::Av1Obu => {
-            for frame in &session.frames[..snapped_start] {
+            for frame in session.frames.range(..snapped_start) {
                 if frame.kind == FrameKind::Config {
                     out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
                 }
             }
-            for frame in &session.frames[snapped_start..=range.end_frame] {
+            for frame in session.frames.range(snapped_start..=range.end_frame) {
                 out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
             }
         }
@@ -137,12 +138,12 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
             out.extend_from_slice(&raw[..32]);
             let count = (range.end_frame - snapped_start + 1) as u32;
             out[24..28].copy_from_slice(&count.to_le_bytes());
-            for frame in &session.frames[snapped_start..=range.end_frame] {
+            for frame in session.frames.range(snapped_start..=range.end_frame) {
                 out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
             }
         }
         InputFormat::AacAdts => {
-            for frame in &session.frames[range.start_frame..=range.end_frame] {
+            for frame in session.frames.range(range.start_frame..=range.end_frame) {
                 out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
             }
         }
@@ -174,7 +175,7 @@ struct DoctorJsonReport<'a> {
     session: &'a str,
     summary: &'a crate::model::SessionSummary,
     tracks: &'a [crate::model::MediaTrack],
-    diagnostics: &'a [crate::doctor::DiagnosticIssue],
+    diagnostics: &'a crate::SnapshotVec<crate::DiagnosticIssue>,
 }
 
 pub fn export_doctor_json(session: &AnalysisSession) -> AnalyzerResult<String> {

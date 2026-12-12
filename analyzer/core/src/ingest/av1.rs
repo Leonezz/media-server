@@ -402,7 +402,7 @@ fn collect_av1_subunits(
     source: &ByteSource,
     payload_range: Range<usize>,
     frame_id: FrameId,
-    sub_units: &mut Vec<SubUnit>,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
     out_ids: &mut Vec<SubUnitId>,
 ) -> (bool, bool) {
     let Ok(buf) = source.slice_bytes(payload_range.clone()) else {
