@@ -2,9 +2,12 @@ pub mod unified_canvas_lane;
 
 pub use unified_canvas_lane::UnifiedCanvasLane;
 
-use crate::{stores::compute_timeline_layout, theme::colors};
+use crate::{
+    stores::{ViewRevision, viewport::append_timeline_item},
+    theme::colors,
+};
 use analyzer_app::{AppCommand, SessionState, TimelineDimension, TimelineItem, TimelineTypeFilter};
-use analyzer_core::{FrameId, SourceId};
+use analyzer_core::FrameId;
 use gpui::{AnyElement, App, IntoElement, Window};
 use gpui::{
     Bounds, InteractiveElement, MouseButton, ParentElement, Styled, canvas, div, fill, point, px,
@@ -43,10 +46,7 @@ pub trait TimelineLanePresenter: Send + Sync {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LayoutKey {
-    session: analyzer_app::SessionId,
-    source: SourceId,
-    revision: u64,
-    filter_revision: u64,
+    revision: ViewRevision,
     dimension: TimelineDimension,
     categories: TimelineTypeFilter,
 }
@@ -54,27 +54,37 @@ struct LayoutKey {
 impl LayoutKey {
     fn new(tab: &SessionState) -> Self {
         Self {
-            session: tab.id,
-            source: tab.session.source_id,
-            revision: tab.session.revision,
-            filter_revision: tab.filter.revision,
+            revision: ViewRevision::new(tab),
             dimension: tab.timeline_dimension,
             categories: tab.timeline_type_filter,
         }
     }
 }
 
-#[derive(Default)]
+const MAX_BINS: usize = 512;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Bin {
     peak: usize,
     issue: bool,
     key: bool,
 }
 
+impl Bin {
+    fn merge(&mut self, other: Self) {
+        self.peak = self.peak.max(other.peak);
+        self.issue |= other.issue;
+        self.key |= other.key;
+    }
+}
+
 /// Geometry and membership change only when the analysis or filters change.
 /// Pointers, playhead and overlays reuse the same ordered rows and hit-test spans.
+#[derive(Clone)]
 pub struct TimelineLayout {
     key: LayoutKey,
+    scanned: usize,
+    rows_per_bin: usize,
     pub rows: Vec<usize>,
     pub spans: Vec<(f32, f32)>,
     pub total_width: f32,
@@ -98,33 +108,73 @@ impl TimelineLayout {
             return layout.clone();
         }
         let raw = raw_items(tab);
-        let rows: Vec<_> = raw
-            .iter()
-            .enumerate()
-            .filter_map(|(i, item)| tab.timeline_item_visible(item).then_some(i))
-            .collect();
-        let items: Vec<_> = rows.iter().map(|&i| &raw[i]).collect();
-        let (spans, total_width) = compute_timeline_layout(&items);
-        let max_bytes = items.iter().map(|i| i.byte_len).max().unwrap_or(1).max(1);
-        let mut bins = Vec::new();
-        bins.resize_with(rows.len().min(512), Bin::default);
-        for (i, item) in items.iter().enumerate() {
-            let bucket = i * bins.len() / rows.len();
-            let bin = &mut bins[bucket];
-            bin.peak = bin.peak.max(item.byte_len);
-            bin.issue |= item.has_issue;
-            bin.key |= item.is_keyframe;
+        if let Some(layout) = cache
+            && layout.key.revision.can_append_to(tab)
+            && layout.key.dimension == key.dimension
+            && layout.key.categories == key.categories
+            && layout.scanned <= raw.len()
+        {
+            // Mouse/paint callbacks only retain weak references. The previous
+            // frame therefore does not force a full clone of the index here.
+            let updated = Rc::make_mut(layout);
+            updated.key = key;
+            updated.extend(tab, raw);
+            return layout.clone();
         }
-        let layout = Rc::new(Self {
+        let mut layout = Self {
             key,
-            rows,
-            spans,
-            total_width,
-            max_bytes,
-            bins,
-        });
+            scanned: 0,
+            rows_per_bin: 1,
+            rows: Vec::new(),
+            spans: Vec::new(),
+            total_width: 0.,
+            max_bytes: 1,
+            bins: Vec::new(),
+        };
+        layout.extend(tab, raw);
+        let layout = Rc::new(layout);
         *cache = Some(layout.clone());
         layout
+    }
+
+    fn extend(&mut self, tab: &SessionState, raw: &[TimelineItem]) {
+        for (i, item) in raw.iter().enumerate().skip(self.scanned) {
+            if !tab.timeline_item_visible(item) {
+                continue;
+            }
+            self.push_overview(item);
+            self.rows.push(i);
+            self.total_width = append_timeline_item(&mut self.spans, item.category);
+            self.max_bytes = self.max_bytes.max(item.byte_len);
+        }
+        self.scanned = raw.len();
+    }
+
+    // Power-of-two bin widths keep the old boundaries stable as the recording
+    // grows. Only merge adjacent bins when the entire overview fills up.
+    fn push_overview(&mut self, item: &TimelineItem) {
+        let row = self.rows.len();
+        if row == MAX_BINS * self.rows_per_bin {
+            for i in 0..MAX_BINS / 2 {
+                let mut bin = self.bins[2 * i];
+                bin.merge(self.bins[2 * i + 1]);
+                self.bins[i] = bin;
+            }
+            self.bins.truncate(MAX_BINS / 2);
+            self.rows_per_bin *= 2;
+        }
+        if row.is_multiple_of(self.rows_per_bin) {
+            self.bins.push(Bin::default());
+        }
+        self.bins.last_mut().unwrap().merge(Bin {
+            peak: item.byte_len,
+            issue: item.has_issue,
+            key: item.is_keyframe,
+        });
+    }
+
+    fn matches(&self, tab: &SessionState) -> bool {
+        self.key == LayoutKey::new(tab)
     }
 
     pub fn item<'a>(&self, tab: &'a SessionState, row: usize) -> Option<&'a TimelineItem> {
@@ -163,8 +213,8 @@ impl TimelineLayout {
         services: &AppServices,
         vp: &ViewportStore,
     ) -> impl IntoElement + use<> {
-        let layout = self.clone();
-        let click_layout = self.clone();
+        let layout = Rc::downgrade(self);
+        let click_layout = layout.clone();
         let services = services.clone();
         let bounds = Rc::new(Cell::new(Bounds::<gpui::Pixels>::default()));
         let click_bounds = bounds.clone();
@@ -181,6 +231,9 @@ impl TimelineLayout {
             .bg(colors::bg_canvas())
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                let Some(click_layout) = click_layout.upgrade() else {
+                    return;
+                };
                 let area = click_bounds.get();
                 let w = f32::from(area.size.width);
                 if w <= 0. || click_layout.rows.is_empty() {
@@ -190,7 +243,7 @@ impl TimelineLayout {
                 let row = ((ratio * click_layout.rows.len() as f32) as usize)
                     .min(click_layout.rows.len() - 1);
                 let tab = services.engine.read(cx).active_tab();
-                if LayoutKey::new(tab) != click_layout.key {
+                if !click_layout.matches(tab) {
                     return;
                 }
                 if let Some(anchor) = click_layout.item(tab, row).map(|item| item.anchor) {
@@ -201,13 +254,18 @@ impl TimelineLayout {
                 canvas(
                     move |area, _, _| bounds.set(area),
                     move |area, _, window, _| {
+                        let Some(layout) = layout.upgrade() else {
+                            return;
+                        };
                         if layout.bins.is_empty() {
                             return;
                         }
                         let width = f32::from(area.size.width);
-                        let dx = width / layout.bins.len() as f32;
+                        let unit = width / layout.rows.len() as f32;
+                        let dx = unit * layout.rows_per_bin as f32;
                         let height = f32::from(area.size.height);
                         for (i, bin) in layout.bins.iter().enumerate() {
+                            let bin_width = dx.min(width - i as f32 * dx);
                             let h = (bin.peak as f32 / layout.max_bytes as f32).sqrt()
                                 * (height - 3.).max(0.)
                                 + 2.;
@@ -224,12 +282,11 @@ impl TimelineLayout {
                                         area.origin.x + px(i as f32 * dx),
                                         area.origin.y + px(height - h),
                                     ),
-                                    size(px((dx - 0.5).max(0.5)), px(h)),
+                                    size(px((bin_width - 0.5).max(0.5).min(bin_width)), px(h)),
                                 ),
                                 color,
                             ));
                         }
-                        let unit = width / layout.rows.len() as f32;
                         let w = (unit * window_rows.len() as f32).max(3.).min(width);
                         let x = (window_rows.start as f32 * unit).min(width - w);
                         window.paint_quad(fill(
@@ -292,5 +349,131 @@ mod tests {
             &packets,
             &TimelineLayout::cached(&mut cache, &tab)
         ));
+    }
+
+    #[test]
+    fn growing_overview_preserves_peak_errors_and_keys_including_partial_tail() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut tab, _) =
+            SessionState::new(SessionId(1), session.name.clone(), None, false, session);
+        let template = tab.timeline_model.frame_items[0].clone();
+        tab.timeline_model.frame_items.clear();
+        let mut layout = Rc::unwrap_or_clone(TimelineLayout::cached(&mut None, &tab));
+        let mut raw = Vec::new();
+        for i in 0..(MAX_BINS * 4 + 3) {
+            let mut item = template.clone();
+            item.byte_len = i % 61;
+            item.has_issue = i % 67 == 0;
+            item.is_keyframe = i % 23 == 0;
+            raw.push(item);
+            layout.extend(&tab, &raw);
+            assert!(layout.bins.len() <= MAX_BINS);
+        }
+        assert_eq!(layout.rows.len(), raw.len());
+        assert_eq!(layout.spans.len(), raw.len());
+        assert_eq!(layout.max_bytes, 60);
+        assert_eq!(layout.rows_per_bin, 8);
+        assert_eq!(layout.bins.len(), raw.len().div_ceil(8));
+        for (items, bin) in raw.chunks(layout.rows_per_bin).zip(&layout.bins) {
+            assert_eq!(
+                bin.peak,
+                items.iter().map(|item| item.byte_len).max().unwrap()
+            );
+            assert_eq!(bin.key, items.iter().any(|item| item.is_keyframe));
+            assert_eq!(bin.issue, items.iter().any(|item| item.has_issue));
+        }
+    }
+
+    #[test]
+    fn live_frame_and_packet_layouts_append_in_place_and_match_a_rebuild() {
+        use std::sync::Arc;
+
+        use analyzer_app::{
+            AppEffect, AppEvent, FrontendCapabilities, PreparedSession, WorkspaceEngine,
+        };
+        use analyzer_core::{
+            ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
+        };
+
+        for dimension in [TimelineDimension::Frames, TimelineDimension::Packets] {
+            let raw = demo::build_demo_flv_bytes();
+            let recording = AnalysisSession::from_bytes("demo.flv", raw.clone(), None).unwrap();
+            let cuts: Vec<_> = recording
+                .frames
+                .iter()
+                .filter(|f| f.kind == FrameKind::Audio)
+                .take(2)
+                .map(|f| f.byte_range.end + 4)
+                .collect();
+            let audio = recording
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Audio)
+                .unwrap()
+                .id;
+            let (mut engine, _) = WorkspaceEngine::new(
+                vec![("demo".into(), None, recording)],
+                FrontendCapabilities::gpui(),
+            );
+            let effects = engine.reduce(AppCommand::StartLiveCapture(
+                "http://localhost/live.flv".into(),
+            ));
+            let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
+                panic!()
+            };
+            let mut builder =
+                SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
+            let mut snapshot = |end| {
+                let source = ByteSource::from_bytes("live.flv", raw.slice(..end));
+                let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+                builder.snapshot_appended(source, &mut draft)
+            };
+            engine.apply_event(AppEvent::LiveSessionStarted {
+                task_id,
+                title: "live".into(),
+                session: PreparedSession::new(snapshot(cuts[0])),
+            });
+            engine.reduce(AppCommand::ToggleTrackFilter(audio));
+            engine.reduce(AppCommand::SetTimelineDimension(dimension));
+            let mut cache = None;
+            let initial = TimelineLayout::cached(&mut cache, engine.active_tab());
+            let before = initial.rows.len();
+            drop(initial);
+            let layout = Rc::make_mut(cache.as_mut().unwrap());
+            layout.rows.reserve(128);
+            let buffer = layout.rows.as_ptr();
+            let old_callback = Rc::downgrade(cache.as_ref().unwrap());
+
+            // Several snapshots arrive while another tab is in the foreground.
+            let session_id = engine.active_tab;
+            engine.reduce(AppCommand::SwitchTab(engine.tabs[0].id));
+            for end in [cuts[1], raw.len()] {
+                let session = engine
+                    .tab_by_id(session_id)
+                    .unwrap()
+                    .live_snapshot_base()
+                    .prepare(Arc::new(snapshot(end)));
+                engine.apply_event(AppEvent::LiveSnapshot {
+                    session_id,
+                    session,
+                });
+            }
+            engine.reduce(AppCommand::SwitchTab(session_id));
+            let tab = engine.active_tab();
+            assert!(cache.as_ref().unwrap().key.revision.can_append_to(tab));
+            let appended = TimelineLayout::cached(&mut cache, tab);
+            assert!(old_callback.upgrade().is_none());
+            assert_eq!(buffer, appended.rows.as_ptr());
+            assert!(appended.rows.len() > before);
+            let fresh = TimelineLayout::cached(&mut None, tab);
+            assert_eq!(fresh.rows, appended.rows);
+            assert_eq!(fresh.spans, appended.spans);
+            assert_eq!(fresh.bins, appended.bins);
+            assert_eq!(fresh.total_width, appended.total_width);
+            assert_eq!(fresh.max_bytes, appended.max_bytes);
+            engine.reduce(AppCommand::ToggleTrackFilter(audio));
+            assert!(!appended.key.revision.can_append_to(engine.active_tab()));
+        }
     }
 }

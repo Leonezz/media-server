@@ -50,12 +50,19 @@ impl InspectorPresenter for HexAsciiPresenter {
             .items_center()
             .justify_between()
             .text_xs()
-            .child(div().text_color(colors::text_muted()).child(format!(
-                "{total_bytes} B stream · Selected {} B ({row_count} rows)",
-                layer_range.len(),
-            )))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors::text_muted())
+                    .child(format!(
+                        "{total_bytes} B · {} B selected · {row_count} rows",
+                        layer_range.len(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()

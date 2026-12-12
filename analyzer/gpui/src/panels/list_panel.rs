@@ -18,14 +18,14 @@ use crate::{
     components::{PanelHeader, StatusBadge},
     presenters::{PresenterRegistry, StyleTarget},
     slots::RowSlot,
-    stores::AppServices,
+    stores::{AppServices, PanelCache, ViewRevision},
     theme::colors,
 };
 
 pub struct ListPanel {
     services: AppServices,
     scroll_handle: UniformListScrollHandle,
-    rows: Option<Rc<ListRows>>,
+    rows: PanelCache<Option<Rc<ListRows>>>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -105,22 +105,102 @@ enum ListDisplayRow {
     },
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct RowsKey {
-    session: analyzer_app::SessionId,
-    revision: u64,
-    filter_revision: u64,
+    revision: ViewRevision,
     list: ListViewTab,
-    frame: Option<FrameId>,
-    packet: Option<PacketId>,
-    signaling: Option<SignalingId>,
+    expanded: Option<EntityAnchor>,
 }
 
+impl RowsKey {
+    fn new(tab: &SessionState) -> Self {
+        Self {
+            revision: ViewRevision::new(tab),
+            list: tab.list_tab,
+            expanded: match tab.list_tab {
+                ListViewTab::MediaFrames => tab.expanded_frame.map(EntityAnchor::Frame),
+                ListViewTab::Packets => tab.expanded_packet.map(EntityAnchor::Packet),
+                ListViewTab::Signaling => tab.expanded_signaling.map(EntityAnchor::Signaling),
+            },
+        }
+    }
+}
+
+/// Packets have dense, ordered IDs. Only store explicit IDs after the first
+/// hidden packet. An unfiltered capture needs no per-packet allocation.
+#[derive(Clone, Default)]
+struct PacketRows {
+    revision: Option<ViewRevision>,
+    scanned: usize,
+    prefix: usize,
+    ids: Vec<PacketId>,
+}
+
+impl PacketRows {
+    fn update(&mut self, tab: &SessionState) {
+        let current = ViewRevision::new(tab);
+        if self.revision == Some(current) {
+            return;
+        }
+        let count = tab.session.packets.len();
+        if tab.filter.visible_frame_ids.len() == tab.session.frames.len() {
+            self.prefix = count;
+            self.ids.clear();
+        } else {
+            if !self.revision.is_some_and(|rev| rev.can_append_to(tab)) || self.scanned > count {
+                self.prefix = 0;
+                self.scanned = 0;
+                self.ids.clear();
+            }
+            for packet in tab.session.packets.range(self.scanned..) {
+                let index = packet.id.0 as usize;
+                if packet.frame_id.is_some()
+                    && !packet.all_frame_ids().any(|id| tab.frame_visible(id))
+                {
+                    continue;
+                }
+                if self.prefix == index {
+                    self.prefix += 1;
+                } else {
+                    self.ids.push(packet.id);
+                }
+            }
+        }
+        self.revision = Some(current);
+        self.scanned = count;
+    }
+
+    fn len(&self) -> usize {
+        self.prefix + self.ids.len()
+    }
+
+    fn get(&self, row: usize) -> Option<PacketId> {
+        if row < self.prefix {
+            Some(PacketId(row as u32))
+        } else {
+            self.ids.get(row - self.prefix).copied()
+        }
+    }
+
+    fn position(&self, id: PacketId) -> Option<usize> {
+        let index = id.0 as usize;
+        if index < self.prefix {
+            Some(index)
+        } else {
+            self.ids.binary_search(&id).ok().map(|i| self.prefix + i)
+        }
+    }
+}
+
+/// GPUI requests only the visible range. Frame and signaling rows come directly
+/// from the model; only the single expanded parent needs materialized children.
+#[derive(Clone)]
 struct ListRows {
     key: RowsKey,
-    rows: Vec<ListDisplayRow>,
-    /// Ordered primary entity IDs and their positions, including any preceding children.
-    positions: Vec<(u32, usize)>,
+    packets: PacketRows,
+    primary_count: usize,
+    children_at: usize,
+    children: Vec<ListDisplayRow>,
 }
 
 impl ListRows {
@@ -129,209 +209,250 @@ impl ListRows {
         tab: &SessionState,
         style: &crate::presenters::style::VisualStyleResolver,
     ) -> Rc<Self> {
-        let key = RowsKey {
-            session: tab.id,
-            revision: tab.session.revision,
-            filter_revision: tab.filter.revision,
-            list: tab.list_tab,
-            frame: tab.expanded_frame,
-            packet: tab.expanded_packet,
-            signaling: tab.expanded_signaling,
-        };
+        let key = RowsKey::new(tab);
         if let Some(existing) = cache
             && existing.key == key
         {
             return existing.clone();
         }
-        let rows = build_display_rows(tab, style);
-        let positions = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(row, item)| {
-                let id = match item {
-                    ListDisplayRow::Frame { frame_id, .. } => frame_id.0,
-                    ListDisplayRow::Packet { packet_id } => packet_id.0,
-                    ListDisplayRow::Signaling { signaling_id } => signaling_id.0,
-                    _ => return None,
-                };
-                Some((id, row))
+        let entry = cache.get_or_insert_with(|| {
+            Rc::new(Self {
+                key,
+                packets: PacketRows::default(),
+                primary_count: 0,
+                children_at: 0,
+                children: Vec::new(),
             })
-            .collect();
-        let result = Rc::new(Self {
-            key,
-            rows,
-            positions,
         });
-        *cache = Some(result.clone());
-        result
+        let rows = Rc::make_mut(entry);
+        let reuse_children = rows.key.revision.can_append_to(tab)
+            && rows.key.expanded == key.expanded
+            && rows.key.list == key.list;
+        rows.key = key;
+        // The packet tab counts visible packets, excluding its synthetic header row.
+        rows.packets.update(tab);
+        rows.primary_count = match tab.list_tab {
+            ListViewTab::MediaFrames => tab.filter.visible_frame_ids.len(),
+            ListViewTab::Packets => {
+                rows.packets.len() + usize::from(tab.session.container_header_range.is_some())
+            }
+            ListViewTab::Signaling => tab.session.signaling.len(),
+        };
+        let after_parent = key
+            .expanded
+            .and_then(|anchor| rows.position(tab, anchor))
+            .map(|i| i + 1);
+        if !reuse_children || after_parent != Some(rows.children_at) {
+            rows.children_at = after_parent.unwrap_or(rows.primary_count);
+            rows.children = match (key.expanded, after_parent) {
+                (Some(anchor), Some(_)) => build_children(tab, anchor, style),
+                _ => Vec::new(),
+            };
+        }
+        entry.clone()
+    }
+
+    fn len(&self) -> usize {
+        self.primary_count + self.children.len()
+    }
+
+    fn item(&self, tab: &SessionState, row: usize) -> Option<ListDisplayRow> {
+        let row = if row < self.children_at {
+            row
+        } else if let Some(child) = self.children.get(row - self.children_at) {
+            return Some(child.clone());
+        } else {
+            row - self.children.len()
+        };
+        match tab.list_tab {
+            ListViewTab::MediaFrames => {
+                let &(frame_id, matched) = tab.filter.visible_frame_ids.get(row)?;
+                Some(ListDisplayRow::Frame { frame_id, matched })
+            }
+            ListViewTab::Packets => {
+                let header = usize::from(tab.session.container_header_range.is_some());
+                if row < header {
+                    Some(ListDisplayRow::ContainerHeader)
+                } else {
+                    Some(ListDisplayRow::Packet {
+                        packet_id: self.packets.get(row - header)?,
+                    })
+                }
+            }
+            ListViewTab::Signaling => Some(ListDisplayRow::Signaling {
+                signaling_id: tab.session.signaling.get(row)?.id,
+            }),
+        }
+    }
+
+    fn position(&self, tab: &SessionState, anchor: EntityAnchor) -> Option<usize> {
+        match anchor {
+            EntityAnchor::Frame(id) => tab
+                .filter
+                .visible_frame_ids
+                .binary_search_by_key(&id, |&(fid, _)| fid)
+                .ok(),
+            EntityAnchor::Packet(id) => Some(
+                self.packets.position(id)?
+                    + usize::from(tab.session.container_header_range.is_some()),
+            ),
+            EntityAnchor::Signaling(id) => tab.session.signaling_event(id).map(|_| id.0 as usize),
+            _ => None,
+        }
     }
 
     fn reveal(&self, tab: &SessionState, target: ScrollTarget) -> Option<usize> {
-        let id = match (tab.list_tab, target) {
-            (_, ScrollTarget::ListRow(row)) => return (row < self.rows.len()).then_some(row),
-            (ListViewTab::MediaFrames, ScrollTarget::TimelineFrame(fid)) => fid.0,
-            (ListViewTab::Packets, ScrollTarget::TimelinePacket(pid)) => pid.0,
-            (ListViewTab::Packets, ScrollTarget::TimelineFrame(fid)) => {
+        let anchor = match (tab.list_tab, target) {
+            (_, ScrollTarget::ListRow(row)) => return (row < self.len()).then_some(row),
+            (ListViewTab::MediaFrames, ScrollTarget::TimelineFrame(fid)) => {
+                EntityAnchor::Frame(fid)
+            }
+            (ListViewTab::Packets, ScrollTarget::TimelinePacket(pid)) => EntityAnchor::Packet(pid),
+            (ListViewTab::Packets, ScrollTarget::TimelineFrame(fid)) => EntityAnchor::Packet(
                 tab.selection
                     .selected_packet
-                    .or_else(|| tab.session.frame(fid)?.packet_ids.first().copied())?
-                    .0
-            }
+                    .or_else(|| tab.session.frame(fid)?.packet_ids.first().copied())?,
+            ),
             (ListViewTab::Signaling, ScrollTarget::TimelineFrame(_)) => {
-                tab.selection.selected_signaling?.0
+                EntityAnchor::Signaling(tab.selection.selected_signaling?)
             }
             _ => return None,
         };
-        let at = self
-            .positions
-            .binary_search_by_key(&id, |&(entity, _)| entity)
-            .ok()?;
-        Some(self.positions[at].1)
+        let row = self.position(tab, anchor)?;
+        Some(if row >= self.children_at {
+            row + self.children.len()
+        } else {
+            row
+        })
     }
 }
 
-fn build_display_rows(
+fn build_children(
     tab: &SessionState,
+    anchor: EntityAnchor,
     style: &crate::presenters::style::VisualStyleResolver,
 ) -> Vec<ListDisplayRow> {
     let mut rows = Vec::new();
-    match tab.list_tab {
-        ListViewTab::MediaFrames => {
-            for &(frame_id, matched) in &tab.filter.visible_frame_ids {
-                rows.push(ListDisplayRow::Frame { frame_id, matched });
-                if tab.expanded_frame == Some(frame_id) {
-                    let mut sub_units = tab.session.sub_units_of(frame_id);
-                    let packets = tab.session.packets_of(frame_id);
-                    let show_pkts = packets.len() > 1
-                        || (tab.session.origin == analyzer_core::SessionOrigin::LiveTransport
-                            && !packets.is_empty());
-                    if show_pkts {
-                        sub_units.retain(|su| {
-                            !matches!(su.kind, analyzer_core::SubUnitKind::RtpPacket { .. })
-                        });
-                    }
-                    let su_len = sub_units.len();
-                    let pkt_len = if show_pkts { packets.len() } else { 0 };
-                    for (idx, su) in sub_units.into_iter().enumerate() {
-                        let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
-                        rows.push(ListDisplayRow::SubUnitChild {
-                            sub_unit_id: su.id,
-                            label: su.label.clone(),
-                            byte_len: su.byte_range.len(),
-                            accent: tok.accent,
-                            is_last: pkt_len == 0 && idx + 1 == su_len,
-                        });
-                    }
-                    if show_pkts {
-                        for (idx, pkt) in packets.into_iter().enumerate() {
-                            rows.push(ListDisplayRow::PacketChild {
-                                packet_id: pkt.id,
-                                label: format!("{} #{}", pkt.protocol, pkt.index),
-                                byte_len: pkt.byte_range.len(),
-                                is_last: idx + 1 == pkt_len,
-                            });
-                        }
-                    }
-                }
+    match anchor {
+        EntityAnchor::Frame(frame_id) => {
+            let mut sub_units = tab.session.sub_units_of(frame_id);
+            let packets = tab.session.packets_of(frame_id);
+            let show_pkts = packets.len() > 1
+                || (tab.session.origin == analyzer_core::SessionOrigin::LiveTransport
+                    && !packets.is_empty());
+            if show_pkts {
+                sub_units
+                    .retain(|su| !matches!(su.kind, analyzer_core::SubUnitKind::RtpPacket { .. }));
             }
-        }
-        ListViewTab::Packets => {
-            if tab.session.container_header_range.is_some() {
-                rows.push(ListDisplayRow::ContainerHeader);
-            }
-            for pkt in &tab.session.packets {
-                if pkt.frame_id.is_some() && !pkt.all_frame_ids().any(|id| tab.frame_visible(id)) {
-                    continue;
-                }
-                rows.push(ListDisplayRow::Packet { packet_id: pkt.id });
-                if tab.expanded_packet == Some(pkt.id) {
-                    let frame_ids: Vec<FrameId> = pkt.all_frame_ids().collect();
-                    let mut sub_units = Vec::new();
-                    for &fid in &frame_ids {
-                        for su in tab.session.sub_units_of(fid) {
-                            sub_units.push(su);
-                        }
-                    }
-                    let total_children = frame_ids.len() + sub_units.len();
-                    let mut emitted = 0usize;
-                    for fid in frame_ids {
-                        if let Some(frame) = tab.session.frame(fid) {
-                            emitted += 1;
-                            rows.push(ListDisplayRow::FrameChild {
-                                frame_id: fid,
-                                label: format!(
-                                    "#{} {} {}",
-                                    frame.index,
-                                    frame.kind.short_badge(),
-                                    frame.codec.short_name()
-                                ),
-                                byte_len: tab.session.frame_byte_len(frame.id),
-                                is_last: emitted == total_children,
-                            });
-                        }
-                    }
-                    for su in sub_units {
-                        emitted += 1;
-                        let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
-                        rows.push(ListDisplayRow::SubUnitChild {
-                            sub_unit_id: su.id,
-                            label: su.label.clone(),
-                            byte_len: su.byte_range.len(),
-                            accent: tok.accent,
-                            is_last: emitted == total_children,
-                        });
-                    }
-                }
-            }
-        }
-        ListViewTab::Signaling => {
-            for sig in &tab.session.signaling {
-                rows.push(ListDisplayRow::Signaling {
-                    signaling_id: sig.id,
+            let su_len = sub_units.len();
+            let pkt_len = if show_pkts { packets.len() } else { 0 };
+            for (idx, su) in sub_units.into_iter().enumerate() {
+                let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
+                rows.push(ListDisplayRow::SubUnitChild {
+                    sub_unit_id: su.id,
+                    label: su.label.clone(),
+                    byte_len: su.byte_range.len(),
+                    accent: tok.accent,
+                    is_last: pkt_len == 0 && idx + 1 == su_len,
                 });
-                if tab.expanded_signaling == Some(sig.id) {
-                    let mut details: Vec<(String, String)> = Vec::new();
-                    if let Some(ref raw) = sig.raw_text {
-                        for line in raw.lines().take(4) {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                details.push(("TEXT".to_owned(), trimmed.to_owned()));
-                            }
-                        }
-                    }
-                    if details.is_empty() {
-                        details.push((
-                            "SPAN".to_owned(),
-                            format!(
-                                "0x{:x}..0x{:x} ({} B)",
-                                sig.byte_range.start,
-                                sig.byte_range.end,
-                                sig.byte_range.len()
-                            ),
-                        ));
-                    }
-                    let has_frame = sig.frame_id.is_some();
-                    let d_len = details.len();
-                    for (idx, (label, value)) in details.into_iter().enumerate() {
-                        rows.push(ListDisplayRow::DetailChild {
-                            label,
-                            value,
-                            is_last: !has_frame && idx + 1 == d_len,
-                        });
-                    }
-                    if let Some(fid) = sig.frame_id
-                        && let Some(frame) = tab.session.frame(fid)
-                    {
-                        rows.push(ListDisplayRow::FrameChild {
-                            frame_id: fid,
-                            label: format!("#{} {}", frame.index, frame.summary),
-                            byte_len: tab.session.frame_byte_len(frame.id),
-                            is_last: true,
-                        });
-                    }
+            }
+            if show_pkts {
+                for (idx, pkt) in packets.into_iter().enumerate() {
+                    rows.push(ListDisplayRow::PacketChild {
+                        packet_id: pkt.id,
+                        label: format!("{} #{}", pkt.protocol, pkt.index),
+                        byte_len: pkt.byte_range.len(),
+                        is_last: idx + 1 == pkt_len,
+                    });
                 }
             }
         }
+        EntityAnchor::Packet(id) => {
+            let Some(pkt) = tab.session.packet(id) else {
+                return rows;
+            };
+            let frame_ids: Vec<FrameId> = pkt.all_frame_ids().collect();
+            let mut sub_units = Vec::new();
+            for &fid in &frame_ids {
+                for su in tab.session.sub_units_of(fid) {
+                    sub_units.push(su);
+                }
+            }
+            let total_children = frame_ids.len() + sub_units.len();
+            let mut emitted = 0usize;
+            for fid in frame_ids {
+                if let Some(frame) = tab.session.frame(fid) {
+                    emitted += 1;
+                    rows.push(ListDisplayRow::FrameChild {
+                        frame_id: fid,
+                        label: format!(
+                            "#{} {} {}",
+                            frame.index,
+                            frame.kind.short_badge(),
+                            frame.codec.short_name()
+                        ),
+                        byte_len: tab.session.frame_byte_len(frame.id),
+                        is_last: emitted == total_children,
+                    });
+                }
+            }
+            for su in sub_units {
+                emitted += 1;
+                let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
+                rows.push(ListDisplayRow::SubUnitChild {
+                    sub_unit_id: su.id,
+                    label: su.label.clone(),
+                    byte_len: su.byte_range.len(),
+                    accent: tok.accent,
+                    is_last: emitted == total_children,
+                });
+            }
+        }
+        EntityAnchor::Signaling(id) => {
+            let Some(sig) = tab.session.signaling_event(id) else {
+                return rows;
+            };
+            let mut details: Vec<(String, String)> = Vec::new();
+            if let Some(ref raw) = sig.raw_text {
+                for line in raw.lines().take(4) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        details.push(("TEXT".to_owned(), trimmed.to_owned()));
+                    }
+                }
+            }
+            if details.is_empty() {
+                details.push((
+                    "SPAN".to_owned(),
+                    format!(
+                        "0x{:x}..0x{:x} ({} B)",
+                        sig.byte_range.start,
+                        sig.byte_range.end,
+                        sig.byte_range.len()
+                    ),
+                ));
+            }
+            let has_frame = sig.frame_id.is_some();
+            let d_len = details.len();
+            for (idx, (label, value)) in details.into_iter().enumerate() {
+                rows.push(ListDisplayRow::DetailChild {
+                    label,
+                    value,
+                    is_last: !has_frame && idx + 1 == d_len,
+                });
+            }
+            if let Some(fid) = sig.frame_id
+                && let Some(frame) = tab.session.frame(fid)
+            {
+                rows.push(ListDisplayRow::FrameChild {
+                    frame_id: fid,
+                    label: format!("#{} {}", frame.index, frame.summary),
+                    byte_len: tab.session.frame_byte_len(frame.id),
+                    is_last: true,
+                });
+            }
+        }
+        _ => {}
     }
     rows
 }
@@ -342,7 +463,7 @@ impl ListPanel {
         Self {
             services,
             scroll_handle: UniformListScrollHandle::new(),
-            rows: None,
+            rows: PanelCache::default(),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
@@ -422,7 +543,7 @@ impl ListPanel {
             .child(div().w(px(34.)).flex_none())
             .child(
                 div()
-                    .w(px(38.))
+                    .min_w(px(56.))
                     .flex_none()
                     .font_family(mono_font.clone())
                     .text_color(colors::text_muted())
@@ -436,7 +557,7 @@ impl ListPanel {
                     .child(format!("{fmt_label} Container Header")),
             );
         let right = div()
-            .w(px(58.))
+            .min_w(px(68.))
             .flex_none()
             .font_family(mono_font)
             .text_right()
@@ -481,11 +602,9 @@ impl ListPanel {
         let is_expanded = tab.expanded_frame == Some(frame_id);
         let has_marks = tab.navigation.mark_in.is_some() || tab.navigation.mark_out.is_some();
 
-        let issues = tab.session.issues_for_frame(frame_id);
-        let has_issue = frame.is_corrupted || !issues.is_empty();
-        let pkts_len = tab.session.packets_of(frame_id).len();
-        let total_drill =
-            tab.session.sub_units_of(frame_id).len() + if pkts_len > 1 { pkts_len } else { 0 };
+        let has_issue = frame.is_corrupted || tab.session.has_frame_issue(frame_id);
+        let pkts_len = frame.packet_ids.len();
+        let total_drill = frame.sub_units.len() + if pkts_len > 1 { pkts_len } else { 0 };
 
         let frame_tok = cx
             .global::<PresenterRegistry>()
@@ -530,6 +649,7 @@ impl ListPanel {
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -540,6 +660,7 @@ impl ListPanel {
                             div()
                                 .id(("expand-su", row_idx))
                                 .w_full()
+                                .truncate()
                                 .px_1()
                                 .rounded_sm()
                                 .bg(colors::bg_elevated())
@@ -565,7 +686,7 @@ impl ListPanel {
                 ))
                 .child(
                     div()
-                        .w(px(38.))
+                        .min_w(px(56.))
                         .flex_none()
                         .font_family(mono_font.clone())
                         .text_color(colors::text_muted())
@@ -574,8 +695,8 @@ impl ListPanel {
                 .child(div().flex_none().child(badge))
                 .child(
                     div()
-                        .w(px(48.))
-                        .flex_none()
+                        .min_w_0()
+                        .truncate()
                         .font_family(mono_font.clone())
                         .text_color(colors::text_primary())
                         .child(codec_name),
@@ -588,9 +709,24 @@ impl ListPanel {
             .gap_2()
             .font_family(mono_font)
             .text_color(colors::text_secondary())
-            .child(div().w(px(56.)).text_right().child(format!("D:{dts_ms}")))
-            .child(div().w(px(70.)).text_right().child(format!("P:{pts_ms}ms")))
-            .child(div().w(px(54.)).text_right().child(format!("{byte_len}B")));
+            .child(
+                div()
+                    .min_w(px(84.))
+                    .text_right()
+                    .child(format!("D:{dts_ms}")),
+            )
+            .child(
+                div()
+                    .min_w(px(98.))
+                    .text_right()
+                    .child(format!("P:{pts_ms}ms")),
+            )
+            .child(
+                div()
+                    .min_w(px(68.))
+                    .text_right()
+                    .child(format!("{byte_len}B")),
+            );
 
         let row = RowSlot::new(("frame-row", row_idx), left, right)
             .bg(row_bg)
@@ -705,7 +841,7 @@ impl ListPanel {
                     .child(label.to_owned()),
             );
         let right = div()
-            .w(px(58.))
+            .min_w(px(68.))
             .flex_none()
             .font_family(mono_font)
             .text_right()
@@ -789,7 +925,7 @@ impl ListPanel {
                     .child(label.to_owned()),
             );
         let right = div()
-            .w(px(58.))
+            .min_w(px(68.))
             .flex_none()
             .font_family(mono_font)
             .text_right()
@@ -875,7 +1011,7 @@ impl ListPanel {
                     .child(label.to_owned()),
             );
         let right = div()
-            .w(px(58.))
+            .min_w(px(68.))
             .flex_none()
             .font_family(mono_font)
             .text_right()
@@ -968,7 +1104,8 @@ impl ListPanel {
         let is_expanded = tab.expanded_packet == Some(pkt_id);
         let child_cnt: usize = pkt
             .all_frame_ids()
-            .map(|fid| 1 + tab.session.sub_units_of(fid).len())
+            .filter_map(|fid| tab.session.frame(fid))
+            .map(|frame| 1 + frame.sub_units.len())
             .sum();
         let pkt_index = pkt.index;
         let proto = pkt.protocol.clone();
@@ -982,6 +1119,7 @@ impl ListPanel {
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -992,6 +1130,7 @@ impl ListPanel {
                             div()
                                 .id(("expand-pkt", row_idx))
                                 .w_full()
+                                .truncate()
                                 .px_1()
                                 .rounded_sm()
                                 .bg(colors::bg_elevated())
@@ -1017,7 +1156,7 @@ impl ListPanel {
                 ))
                 .child(
                     div()
-                        .w(px(38.))
+                        .min_w(px(56.))
                         .flex_none()
                         .font_family(mono_font.clone())
                         .text_color(colors::text_muted())
@@ -1035,7 +1174,7 @@ impl ListPanel {
                         .child(pkt_summary),
                 );
         let right = div()
-            .w(px(58.))
+            .min_w(px(68.))
             .flex_none()
             .font_family(mono_font)
             .text_right()
@@ -1094,6 +1233,7 @@ impl ListPanel {
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -1104,6 +1244,7 @@ impl ListPanel {
                             div()
                                 .id(("expand-sig", row_idx))
                                 .w_full()
+                                .truncate()
                                 .px_1()
                                 .rounded_sm()
                                 .bg(colors::bg_elevated())
@@ -1148,7 +1289,7 @@ impl ListPanel {
                         .child(summary),
                 );
         let right = div()
-            .w(px(62.))
+            .min_w(px(94.))
             .flex_none()
             .font_family(mono_font)
             .text_right()
@@ -1182,7 +1323,7 @@ impl Render for ListPanel {
         let display_rows = {
             let store = self.services.engine.read(cx);
             let style = &cx.global::<PresenterRegistry>().style;
-            ListRows::cached(&mut self.rows, store.active_tab(), style)
+            ListRows::cached(self.rows.active(&store.engine), store.active_tab(), style)
         };
 
         if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
@@ -1209,10 +1350,10 @@ impl Render for ListPanel {
             ListViewTab::Signaling => 2,
         };
         let frames_cnt = tab.filter.visible_frame_ids.len();
-        let packets_cnt =
-            tab.session.packets.len() + usize::from(tab.session.container_header_range.is_some());
+        let packets_cnt = display_rows.packets.len();
         let signaling_cnt = tab.session.signaling.len();
-        let visible_len = display_rows.rows.len();
+        let visible_len = display_rows.len();
+        let display_rows = Rc::downgrade(&display_rows);
 
         let svc_tab = self.services.clone();
 
@@ -1247,12 +1388,21 @@ impl Render for ListPanel {
                         "zone2-list",
                         visible_len,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let Some(rows) = display_rows.upgrade() else {
+                                return Vec::new();
+                            };
+                            if rows.key != RowsKey::new(this.services.engine.read(cx).active_tab())
+                            {
+                                return Vec::new();
+                            }
                             range
                                 .filter_map(|row_idx| {
-                                    display_rows.rows.get(row_idx).map(|item| {
-                                        this.render_display_row(row_idx, item, cx)
-                                            .into_any_element()
-                                    })
+                                    let tab = this.services.engine.read(cx).active_tab();
+                                    let item = rows.item(tab, row_idx)?;
+                                    Some(
+                                        this.render_display_row(row_idx, &item, cx)
+                                            .into_any_element(),
+                                    )
                                 })
                                 .collect()
                         }),
@@ -1261,5 +1411,126 @@ impl Render for ListPanel {
                     .h_full(),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presenters::style::VisualStyleResolver;
+    use analyzer_app::SessionId;
+    use analyzer_core::{AnalysisSession, TrackKind, demo};
+
+    fn demo_tab() -> SessionState {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        SessionState::new(SessionId(1), "demo".into(), None, false, session).0
+    }
+
+    #[test]
+    fn frame_rows_resolve_visible_indices_around_expanded_children() {
+        let mut tab = demo_tab();
+        tab.list_tab = ListViewTab::MediaFrames;
+        let parent = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| !f.sub_units.is_empty())
+            .unwrap()
+            .id;
+        tab.expanded_frame = Some(parent);
+        let style = VisualStyleResolver::default();
+        let mut cache = None;
+        let rows = ListRows::cached(&mut cache, &tab, &style);
+        assert!(!rows.children.is_empty());
+        assert_eq!(
+            rows.len(),
+            tab.filter.visible_frame_ids.len() + rows.children.len()
+        );
+        assert!(rows.item(&tab, rows.len()).is_none());
+        for &(frame_id, matched) in &tab.filter.visible_frame_ids {
+            let row = rows
+                .reveal(&tab, ScrollTarget::TimelineFrame(frame_id))
+                .unwrap();
+            assert!(
+                matches!(rows.item(&tab, row), Some(ListDisplayRow::Frame { frame_id: id, matched: m }) if id == frame_id && m == matched)
+            );
+        }
+        let track = tab.session.frame(parent).unwrap().track_id;
+        tab.toggle_track_filter(track);
+        let filtered = ListRows::cached(&mut cache, &tab, &style);
+        assert!(filtered.children.is_empty());
+        assert!(
+            filtered
+                .reveal(&tab, ScrollTarget::TimelineFrame(parent))
+                .is_none()
+        );
+        assert_eq!(filtered.len(), tab.filter.visible_frame_ids.len());
+    }
+
+    #[test]
+    fn packet_rows_keep_the_header_and_only_index_filtered_gaps() {
+        let mut tab = demo_tab();
+        tab.list_tab = ListViewTab::Packets;
+        let mut cache = None;
+        let style = VisualStyleResolver::default();
+        let all = ListRows::cached(&mut cache, &tab, &style);
+        assert!(matches!(
+            all.item(&tab, 0),
+            Some(ListDisplayRow::ContainerHeader)
+        ));
+        assert_eq!(all.packets.prefix, tab.session.packets.len());
+        assert_eq!(all.len(), all.packets.len() + 1);
+        assert!(all.packets.ids.is_empty());
+        let audio = tab
+            .session
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .unwrap()
+            .id;
+        tab.toggle_track_filter(audio);
+        tab.expanded_packet = tab
+            .session
+            .packets
+            .iter()
+            .find(|pkt| pkt.all_frame_ids().any(|id| tab.frame_visible(id)))
+            .map(|pkt| pkt.id);
+        let rows = ListRows::cached(&mut cache, &tab, &style);
+        assert!(!rows.children.is_empty());
+        assert!(rows.packets.len() < all.packets.len());
+        for packet in &tab.session.packets {
+            let expected =
+                packet.frame_id.is_none() || packet.all_frame_ids().any(|id| tab.frame_visible(id));
+            let position = rows.reveal(&tab, ScrollTarget::TimelinePacket(packet.id));
+            assert_eq!(position.is_some(), expected);
+            if let Some(pos) = position {
+                assert!(
+                    matches!(rows.item(&tab, pos), Some(ListDisplayRow::Packet { packet_id }) if packet_id == packet.id)
+                );
+            }
+        }
+        assert!(rows.item(&tab, rows.len()).is_none());
+    }
+
+    #[test]
+    fn signaling_rows_insert_only_the_selected_transcript_details() {
+        let raw = b"DESCRIBE rtsp://localhost/test RTSP/1.0\r\nCSeq: 1\r\n\r\nRTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n";
+        let session = AnalysisSession::from_bytes("test.rtsp", raw.to_vec().into(), None).unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(1), "rtsp".into(), None, false, session);
+        tab.list_tab = ListViewTab::Signaling;
+        tab.expanded_signaling = Some(SignalingId(0));
+        let rows = ListRows::cached(&mut None, &tab, &VisualStyleResolver::default());
+        assert!(!rows.children.is_empty());
+        assert!(matches!(
+            rows.item(&tab, 1),
+            Some(ListDisplayRow::DetailChild { .. })
+        ));
+        assert!(matches!(
+            rows.item(&tab, rows.len() - 1),
+            Some(ListDisplayRow::Signaling {
+                signaling_id: SignalingId(1)
+            })
+        ));
     }
 }

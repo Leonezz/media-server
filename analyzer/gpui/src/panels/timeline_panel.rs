@@ -17,13 +17,13 @@ use crate::{
     components::StatusBadge,
     presenters::{PresenterRegistry, TimelineLaneContext, timeline::TimelineLayout},
     slots::LaneSlot,
-    stores::AppServices,
+    stores::{AppServices, PanelCache},
     theme::colors,
 };
 
 pub struct TimelinePanel {
     services: AppServices,
-    layout: Option<std::rc::Rc<TimelineLayout>>,
+    layouts: PanelCache<Option<std::rc::Rc<TimelineLayout>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -33,7 +33,7 @@ impl TimelinePanel {
         let sub_vp = cx.observe(&services.viewport, |_, _, cx| cx.notify());
         Self {
             services,
-            layout: None,
+            layouts: PanelCache::default(),
             _subscriptions: vec![sub_engine, sub_vp],
         }
     }
@@ -41,8 +41,9 @@ impl TimelinePanel {
 
 impl Render for TimelinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = self.services.engine.read(cx).active_tab();
-        let layout = TimelineLayout::cached(&mut self.layout, tab);
+        let engine = &self.services.engine.read(cx).engine;
+        let tab = engine.active_tab();
+        let layout = TimelineLayout::cached(self.layouts.active(engine), tab);
         let exportable =
             tab.session.export_capability() != analyzer_core::ExportCapability::Unavailable;
         // Auto-scroll fixed-width timeline to keep newly selected frame visible.

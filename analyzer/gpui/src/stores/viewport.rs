@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::{TimelineItem, TimelineItemCategory};
+use analyzer_app::TimelineItemCategory;
 use gpui::{Bounds, Pixels, Point};
 
 pub const TIMELINE_ITEM_GAP: f32 = 4.0;
@@ -15,22 +15,14 @@ pub fn timeline_item_width(category: TimelineItemCategory) -> f32 {
     }
 }
 
-/// Compute content-space `[x0, x1]` bounds for each timeline item using fixed per-category
-/// card widths, returning `(spans, total_content_width)`.
-pub fn compute_timeline_layout(items: &[&TimelineItem]) -> (Vec<(f32, f32)>, f32) {
-    let mut spans = Vec::with_capacity(items.len());
-    let mut cursor = TIMELINE_PAD_X;
-    for item in items {
-        let w = timeline_item_width(item.category);
-        spans.push((cursor, cursor + w));
-        cursor += w + TIMELINE_ITEM_GAP;
-    }
-    let total_w = if items.is_empty() {
-        0.0
-    } else {
-        cursor - TIMELINE_ITEM_GAP + TIMELINE_PAD_X
-    };
-    (spans, total_w)
+/// Append one fixed-width card. The trailing pad is not a gap before the next card.
+pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemCategory) -> f32 {
+    let left = spans
+        .last()
+        .map_or(TIMELINE_PAD_X, |&(_, end)| end + TIMELINE_ITEM_GAP);
+    let right = left + timeline_item_width(category);
+    spans.push((left, right));
+    right + TIMELINE_PAD_X
 }
 
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
@@ -232,41 +224,17 @@ mod tests {
 
     #[test]
     fn timeline_fixed_width_layout_scroll_and_hit_testing() {
-        use analyzer_core::{EntityAnchor, FrameId};
-
         let categories = [
             TimelineItemCategory::Config,
             TimelineItemCategory::Video,
             TimelineItemCategory::Audio,
             TimelineItemCategory::Video,
         ];
-        let items_owned: Vec<TimelineItem> = categories
-            .into_iter()
-            .enumerate()
-            .map(|(i, category)| TimelineItem {
-                anchor: EntityAnchor::Frame(FrameId(i as u32)),
-                index: i,
-                timestamp_us: (i as i64) * 33_000,
-                dts_ms: (i as i64) * 33,
-                pts_ms: (i as i64) * 33,
-                duration_us: 33_000,
-                byte_len: 1000 * (i + 1),
-                category,
-                is_keyframe: i == 1,
-                is_dtx: false,
-                is_corrupted: false,
-                is_error_propagated: false,
-                has_issue: false,
-                label: format!("#{i}"),
-                delta_pts_ms: None,
-                track_id: None,
-                frame_id: Some(FrameId(i as u32)),
-                packet_id: None,
-            })
-            .collect();
-        let refs: Vec<&TimelineItem> = items_owned.iter().collect();
-
-        let (spans, total_w) = compute_timeline_layout(&refs);
+        let mut spans = Vec::new();
+        let mut total_w = 0.;
+        for category in categories {
+            total_w = append_timeline_item(&mut spans, category);
+        }
         // Config (74) + Video (116) + Audio (62) + Video (116) + 3*4 gaps + 2*4 pads = 388px
         assert_eq!(spans.len(), 4);
         assert!((spans[0].1 - spans[0].0 - 74.0).abs() < 1e-4);

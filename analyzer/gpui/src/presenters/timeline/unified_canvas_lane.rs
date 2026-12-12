@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use analyzer_app::TimelineItemCategory;
 use analyzer_app::{AppCommand, TimelineCurveOverlay, TimelineDimension};
@@ -335,8 +335,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
             }
         }
 
-        let move_layout = layout.clone();
-        let click_layout = layout.clone();
+        let move_layout = Rc::downgrade(layout);
+        let click_layout = move_layout.clone();
         let svc_move = ctx.services.clone();
         let svc_click = ctx.services.clone();
         let vp_up = ctx.services.viewport.clone();
@@ -354,6 +354,11 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     let store = svc_move.engine.read(cx);
                     let tab = store.active_tab();
 
+                    let Some(move_layout) =
+                        move_layout.upgrade().filter(|layout| layout.matches(tab))
+                    else {
+                        return;
+                    };
                     let vp = svc_move.viewport.read(cx);
                     let hit =
                         vp.hit_test_timeline_items(&move_layout.spans, total_width, ev.position);
@@ -389,6 +394,11 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                         let store = svc_click.engine.read(cx);
                         let tab = store.active_tab();
 
+                        let Some(click_layout) =
+                            click_layout.upgrade().filter(|layout| layout.matches(tab))
+                        else {
+                            return;
+                        };
                         svc_click
                             .viewport
                             .read(cx)
