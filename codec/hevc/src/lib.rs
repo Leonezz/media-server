@@ -3,6 +3,7 @@
 //! - **ITU-T H.265 §7.3.2 & §7.3.3**: [`ptl::HevcProfileTierLevel`], [`params::HevcVps`], [`params::HevcSps`] (with conformance-window cropping), and [`params::HevcPps`]
 //! - **ITU-T H.265 §7.3.6**: Base-layer slice headers with [`slice::HevcParameterSets`] context
 //! - **ITU-T H.265 §8.3**: Base-layer picture order, reference sets and slice lists with [`picture::PictureTracker`]
+//! - Optional `reconstruct` feature for base-layer previews, coding units and motion fields
 //! - **ITU-T H.265 Annexes D & E**: Prefix SEI recovery and timing with SPS VUI/HRD context
 //! - **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**: [`hvcc::HevcDecoderConfigurationRecord`] (`hvcC`) and RFC 6381 `hvc1.*` / `hev1.*` codec suffix formatting & parsing
 
@@ -12,6 +13,8 @@ pub mod nalu;
 pub mod params;
 pub mod picture;
 pub mod ptl;
+#[cfg(feature = "reconstruct")]
+pub mod reconstruct;
 mod sei;
 pub mod slice;
 mod vui;

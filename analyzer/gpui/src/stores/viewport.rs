@@ -2,6 +2,7 @@ use std::{cell::Cell, rc::Rc};
 
 use analyzer_app::TimelineItemCategory;
 use analyzer_core::{FrameId, SourceId, SubUnitId};
+use analyzer_decode::BlockRect;
 use gpui::{Bounds, Pixels, Point, point, px, size};
 
 pub const TIMELINE_ITEM_GAP: f32 = 4.0;
@@ -186,6 +187,14 @@ impl ViewportStore {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BlockOverlay {
+    #[default]
+    Off,
+    Grid,
+    Qp,
+}
+
 /// Zoom is expressed in device pixels per source pixel. None continuously fits
 /// the image, including after docking or moving a window between displays.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -194,6 +203,7 @@ pub struct VideoViewport {
     dims: (u32, u32),
     device_scale: f32,
     pub zoom: Option<f32>,
+    pub(crate) blocks: BlockOverlay,
     pan: Point<Pixels>,
     pointer: Option<Point<Pixels>>,
     pub locked: Option<(u32, u32)>,
@@ -254,6 +264,10 @@ impl VideoViewport {
             scale,
             dims: self.dims,
         })
+    }
+
+    pub fn visible_pixels(&self) -> Option<BlockRect> {
+        self.geometry()?.visible_pixels(self.viewport)
     }
 
     fn clamp_pan(&mut self) {
@@ -375,11 +389,39 @@ impl VideoViewport {
 
 pub(crate) struct VideoGeometry {
     pub bounds: Bounds<Pixels>,
-    scale: f32,
+    pub scale: f32,
     dims: (u32, u32),
 }
 
 impl VideoGeometry {
+    /// Block edges and pixel centers share the same snapped image origin.
+    pub fn block_bounds(&self, rect: BlockRect) -> Bounds<Pixels> {
+        let edge = |n| px(n as f32 * self.scale);
+        Bounds::new(
+            self.bounds.origin + point(edge(rect.x), edge(rect.y)),
+            size(edge(rect.width), edge(rect.height)),
+        )
+    }
+
+    /// Include the fractional pixel at either edge of a magnified viewport.
+    pub fn visible_pixels(&self, viewport: Bounds<Pixels>) -> Option<BlockRect> {
+        let visible = self.bounds.intersect(&viewport);
+        if visible.is_empty() {
+            return None;
+        }
+        let start = visible.origin - self.bounds.origin;
+        let end = visible.bottom_right() - self.bounds.origin;
+        let low = |n: Pixels| (f32::from(n) / self.scale).floor() as u32;
+        let high = |n: Pixels| (f32::from(n) / self.scale).ceil() as u32;
+        let (x, y) = (low(start.x), low(start.y));
+        Some(BlockRect {
+            x,
+            y,
+            width: high(end.x).min(self.dims.0).saturating_sub(x),
+            height: high(end.y).min(self.dims.1).saturating_sub(y),
+        })
+    }
+
     pub fn pixel_center(&self, (x, y): (u32, u32)) -> Option<Point<Pixels>> {
         if x >= self.dims.0 || y >= self.dims.1 {
             return None;
@@ -434,6 +476,49 @@ mod tests {
         assert_eq!(view.probe(), Some((160, 90)));
         view.hover(None);
         assert_eq!(view.probe(), None);
+    }
+
+    #[test]
+    fn cropped_block_edges_follow_fit_device_scale_and_pan() {
+        let mut view = preview((94, 62), 2.);
+        let corner = BlockRect {
+            x: 64,
+            y: 32,
+            width: 30,
+            height: 30,
+        };
+        let image = view.geometry().unwrap();
+        let visible = image.visible_pixels(view.viewport).unwrap();
+        assert_eq!(
+            (visible.x, visible.y, visible.width, visible.height),
+            (0, 0, 94, 62)
+        );
+        let bounds = image.block_bounds(corner);
+        assert!(bounds.contains(&image.pixel_center((93, 61)).unwrap()));
+        assert!(!bounds.contains(&image.pixel_center((64, 31)).unwrap()));
+        assert!(bounds.contains(&image.pixel_center((64, 32)).unwrap()));
+
+        view.actual_size();
+        let image = view.geometry().unwrap();
+        assert_eq!(image.block_bounds(corner).size, size(px(15.), px(15.)));
+        let center = view.viewport.center();
+        view.layout(
+            Bounds::centered_at(center, size(px(20.), px(15.))),
+            (94, 62),
+            2.,
+        );
+        view.press(center);
+        view.release(Some(center - point(px(50.), px(50.))));
+        let image = view.geometry().unwrap();
+        let visible = image.visible_pixels(view.viewport).unwrap();
+        assert_eq!(
+            (visible.x, visible.y, visible.width, visible.height),
+            (54, 32, 40, 30)
+        );
+        assert_eq!(
+            image.block_bounds(corner).bottom_right(),
+            view.viewport.bottom_right()
+        );
     }
 
     #[test]

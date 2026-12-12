@@ -9,7 +9,11 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+reconstruct = ["dep:rusty_h265"]
+
 [dependencies]
+rusty_h265 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
 

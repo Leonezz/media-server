@@ -13,7 +13,7 @@ common `analyzer-` prefix.
 | --- | --- | --- |
 | [`analyzer-core`](core/src/lib.rs) | — | Ingest bytes, publish indexed `AnalysisSession` snapshots, resolve lineage, inspect syntax, evaluate queries and export results. |
 | [`analyzer-live`](live/src/capture.rs) | `core` | Own protocol clients and the capture inbox. Join transport events to media and publish snapshots on demand. |
-| [`analyzer-decode`](decode/src/traits.rs) | `core` | Turn a frame reference into a `DecodeState`. Own codec backends, decoded planes and pixel operations. |
+| [`analyzer-decode`](decode/src/traits.rs) | `core` | Turn a frame reference into a `DecodeState`. Adapt codec backends and expose decoded planes, block maps and pixel operations. |
 | [`analyzer-app`](app/src/engine.rs) | `core` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `decode`, `live` | Prepare sessions, poll captures, run decode and thumbnail jobs, and write exports. The caller supplies the executor. |
 | [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `live`, `runtime` | Bind the workspace to GPUI. Schedule work, own native resources, lay out panels and render views. |
@@ -117,21 +117,34 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    The worker can cancel a superseded seek during GOP replay.
    [HybridVideoDecoder](decode/src/video.rs) routes H.264 to
    [OpenH264](decode/src/openh264_backend.rs) and HEVC to
-   [rust_h265](decode/src/hevc.rs). Both return `Ready`, `CorruptedBestEffort`
-   or `Undecodable`.
-4. For HEVC, [codec-hevc](../codec/hevc/src/picture.rs) determines the replay
-   start and active PPS. The [session index](core/src/index/references.rs)
-   resolves the original VPS, SPS and PPS at the first slice. The backend feeds
-   all slices in decoding order and drains once per picture, checking POC and
-   cropped dimensions. A RASL needs the preceding GOP. Without it the picture
-   remains inspectable but has no preview. The canvas, probes, histograms and
-   thumbnails share 8-bit 4:2:0 planes. Higher-depth 4:2:0 inputs (10 or 12 bits)
-   use the most significant eight bits and show the conversion in the canvas.
+   the [HEVC replay adapter](decode/src/hevc.rs). Both return `Ready`,
+   `CorruptedBestEffort` or `Undecodable`.
+4. For HEVC, the [picture tracker](../codec/hevc/src/picture.rs) determines
+   the replay start, reference picture set and per-segment L0/L1 lists. The
+   [session index](core/src/index/references.rs) resolves the active parameter
+   sets at the first slice. The adapter passes VCL bytes and opaque picture IDs
+   to [codec-hevc](../codec/hevc/src/reconstruct.rs) in decoding order. A RASL
+   without its preceding GOP remains inspectable but has no preview.
+   The optional `reconstruct` feature uses `rusty_h265` to decode each segment
+   and checks CTU coverage in tile-scan order before applying in-loop filters.
+   The decoder keeps the current picture and references retained by the RPS,
+   including motion samples at 16×16 origins for temporal prediction.
+   The preview uses cropped 8-bit 4:2:0 planes. For 10- and 12-bit inputs it
+   keeps the most significant eight bits and labels the conversion.
 5. The adapter checks the tab, target frame, generation and channel before installing
    a picture. Reusing decoded planes requires the same source and either the
    same revision or a verified append. The adapter keeps
    the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
    request. A slow decode cannot replace a newer selection.
+6. For the selected HEVC picture, the same decode produces a
+   [block map](../codec/hevc/src/reconstruct/blocks.rs) in cropped luma coordinates.
+   Replay intermediates and thumbnails skip this allocation. The [canvas
+   overlay](gpui/src/presenters/stage/video/blocks.rs) draws CTU and CU boundaries
+   or luma QP separately from the image, leaving pixel probes and histograms
+   unchanged. The reference graph shows candidate lists. Locking a pixel resolves
+   its 4×4 motion samples through that segment’s active list indices to the
+   actual reference frames. The slice link opens the original syntax and bytes.
+   Individual motion samples have no independent byte range in the CABAC stream.
 
 File opens, capture starts and exports use a workspace `TaskId` to match completions.
 For an export, the adapter pins the snapshot before opening the save dialog, so switching

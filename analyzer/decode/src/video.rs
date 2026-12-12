@@ -22,6 +22,26 @@ impl HybridVideoDecoder {
         frame_id: FrameId,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
+        self.decode(session, frame_id, true, cancelled)
+    }
+
+    /// Thumbnails share the reconstruction path but never need a block map.
+    pub fn decode_thumbnail(
+        &mut self,
+        session: &AnalysisSession,
+        frame_id: FrameId,
+        cancelled: impl FnMut() -> bool,
+    ) -> DecodeState {
+        self.decode(session, frame_id, false, cancelled)
+    }
+
+    fn decode(
+        &mut self,
+        session: &AnalysisSession,
+        frame_id: FrameId,
+        inspect_blocks: bool,
+        cancelled: impl FnMut() -> bool,
+    ) -> DecodeState {
         let Some(frame) = session.frame(frame_id) else {
             return DecodeState::Undecodable {
                 missing_prereq: format!("Frame #{} does not exist in session", frame_id.0),
@@ -56,7 +76,7 @@ impl HybridVideoDecoder {
         }
 
         let decoded = if frame.codec == CodecKind::Hevc {
-            self.hevc.decode(session, frame, cancelled)
+            self.hevc.decode(session, frame, inspect_blocks, cancelled)
         } else {
             if session
                 .issues_for_frame(frame_id)

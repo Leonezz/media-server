@@ -13,6 +13,7 @@ pub mod traits;
 mod video;
 
 pub use aac::AacDecoder;
+pub use codec_hevc::reconstruct::{BlockRect, HevcBlock, HevcBlockMap, MotionVector, Prediction};
 pub use context::{AudioContext, AudioSpan, analyze_audio_context};
 pub use demo::build_decodable_demo_flv_bytes;
 pub use errors::{DecodeError, DecodeResult};

@@ -17,7 +17,7 @@ pub fn build(session: &AnalysisSession, cancelled: &AtomicBool) -> Vec<(FrameId,
         if stopped() {
             break;
         }
-        let state = decoder.decode_cancellable(session, id, stopped);
+        let state = decoder.decode_thumbnail(session, id, stopped);
         let Some(frame) = state.frame() else {
             continue;
         };

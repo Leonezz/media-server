@@ -1,5 +1,7 @@
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat};
-use analyzer_decode::{DecodeState, HybridVideoDecoder, VideoDecoder};
+use analyzer_decode::{
+    BlockRect, DecodeState, HybridVideoDecoder, MotionVector, Prediction, VideoDecoder,
+};
 use tokio_util::bytes::Bytes;
 
 // libx265, 10 YUV420 pictures, 94x62 cropped from 96x64, two slices per picture.
@@ -9,8 +11,15 @@ use tokio_util::bytes::Bytes;
 const OPEN_GOP: &[u8] = include_bytes!("open_gop.h265");
 const POCS: [u8; 10] = [0, 4, 2, 1, 3, 8, 6, 5, 7, 9];
 
+// libx265 4.1, three 64×64 YUV420 frames, 25 fps, medium, CRF 24.
+// pools=none:frame-threads=1:info=0:keyint=16:min-keyint=16:scenecut=0:bframes=0:
+// ctu=32:ref=2:aq-mode=2:aq-strength=1.8:qg-size=16:cutree=1:no-sao=1:no-deblock=1:weightp=0
+// U=V=128. Y=64 except in [8,56)² where Y=20+((x/8)*21+(y/8)*39)%190
+// with integer division. Only the middle frame shifts right by 4 and down by 2.
+const TRANSLATION: &[u8] = include_bytes!("translation.h265");
+
 fn stream(bytes: &'static [u8]) -> (AnalysisSession, Vec<FrameId>) {
-    let source = ByteSource::from_bytes("open_gop.h265", Bytes::from_static(bytes));
+    let source = ByteSource::from_bytes("sample.h265", Bytes::from_static(bytes));
     let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
     let pictures = session
         .frames
@@ -38,6 +47,44 @@ fn check_picture(
     assert_eq!(frame.pts_ms, session.frame(id).unwrap().pts_ms);
     assert_eq!((frame.width, frame.height), (94, 62));
     assert_eq!(frame.source_bit_depth, 8);
+
+    // trace_headers gives the same SliceQpY on both segments. These PPSs
+    // disable CU deltas, so every CU must carry that value, even after seeks.
+    const QP_BY_POC: [i8; 10] = [21, 26, 25, 26, 24, 26, 25, 26, 21, 24];
+    let blocks = frame.hevc_blocks.as_ref().unwrap();
+    assert_eq!((blocks.width(), blocks.height()), (94, 62));
+    for y in [0, 31, 32, 61] {
+        for x in [0, 31, 32, 63, 64, 93] {
+            let block = blocks.at(x, y).unwrap();
+            assert_eq!((block.ctu_size, block.tile_id), (32, 0));
+            assert_eq!(block.ctu_address, y / 32 * 3 + x / 32);
+            assert_eq!(block.slice_index, (y / 32) as usize);
+            assert_eq!(block.slice_qp_y, QP_BY_POC[usize::from(poc)]);
+            assert_eq!(block.qp_y, block.slice_qp_y);
+            // x265 analysis-save reports every B CU as a 32×32 bi-predicted
+            // skip. Zero displacement still selects both lists, even on RASLs.
+            if matches!(poc, 1..=3 | 5..=7) {
+                let still = MotionVector {
+                    dx: 0,
+                    dy: 0,
+                    ref_idx: 0,
+                };
+                assert_eq!((block.cu_size, block.mode), (32, Prediction::Skip));
+                assert_eq!(block.motion, [Some(still); 2]);
+            }
+        }
+    }
+    assert_eq!(
+        blocks.at(93, 61).unwrap().ctu,
+        BlockRect {
+            x: 64,
+            y: 32,
+            width: 30,
+            height: 30
+        }
+    );
+    assert!(blocks.at(94, 61).is_none());
+    assert!(blocks.at(93, 62).is_none());
 
     // FFmpeg reconstructs the source quadrants exactly, including both sides
     // of the slice boundary at y=32. Check every sample without a raw fixture.
@@ -167,4 +214,119 @@ fn absent_references_and_truncated_slices_never_reuse_an_earlier_picture() {
         DecodeState::Undecodable { .. }
     ));
     check_picture(&mut decoder, &session, ids[1], 4);
+}
+
+#[test]
+fn complete_first_slice_is_not_a_complete_picture() {
+    let (full, ids) = stream(OPEN_GOP);
+    let slice = full.picture_references(ids[0]).unwrap().slices[0].sub_unit_id;
+    let end = full.sub_unit(slice).unwrap().byte_range.end;
+    let (partial, ids) = stream(&OPEN_GOP[..end]);
+    // No malformed NAL or missing reference warns the header parser here.
+    assert_eq!(partial.picture_references(ids[0]).unwrap().slices.len(), 1);
+    let DecodeState::Undecodable { missing_prereq, .. } =
+        HybridVideoDecoder::new().decode_frame(&partial, ids[0])
+    else {
+        panic!("a lost second slice must not produce a padded preview");
+    };
+    assert!(
+        missing_prereq.contains("Missing CTU at raster address 3"),
+        "{missing_prereq}"
+    );
+}
+
+#[test]
+fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
+    // x265 analysis-save level 10 reports sixteen 16×16 CUs on POC 1,
+    // all using the same L0 vector, including skips.
+    let (session, ids) = stream(TRANSLATION);
+    let mut decoder = HybridVideoDecoder::new();
+    let DecodeState::Ready(predicted) = decoder.decode_frame(&session, ids[1]) else {
+        panic!("missing P picture")
+    };
+    let DecodeState::Ready(intra) = decoder.decode_frame(&session, ids[0]) else {
+        panic!("missing IDR picture")
+    };
+    let first = intra.hevc_blocks.as_ref().unwrap();
+    let origin = first.at(0, 0).unwrap();
+    assert_eq!((origin.mode, origin.cu_size), (Prediction::Intra, 8));
+    assert_eq!(origin.motion, [None; 2]);
+    assert_eq!(origin.slice_qp_y, 29);
+    assert_eq!((origin.qp_y, first.at(16, 16).unwrap().qp_y), (21, 26));
+
+    let second = predicted.hevc_blocks.as_ref().unwrap();
+    let references = session.picture_references(ids[1]).unwrap();
+    for y in (0..64).step_by(16) {
+        for x in (0..64).step_by(16) {
+            let block = second.at(x, y).unwrap();
+            assert_eq!(
+                block.cu,
+                BlockRect {
+                    x,
+                    y,
+                    width: 16,
+                    height: 16
+                }
+            );
+            assert_eq!(
+                block.mode,
+                if (x, y) == (0, 0) {
+                    Prediction::Inter
+                } else {
+                    Prediction::Skip
+                }
+            );
+            let [Some(mv), None] = block.motion else {
+                panic!("expected only L0 at ({x}, {y})")
+            };
+            assert_eq!(
+                mv,
+                MotionVector {
+                    dx: -16,
+                    dy: -8,
+                    ref_idx: 0
+                }
+            );
+            let slice = &references.slices[block.slice_index];
+            assert_eq!(slice.lists[0][usize::from(mv.ref_idx)], Some(ids[0]));
+        }
+    }
+
+    let DecodeState::Ready(thumbnail) = decoder.decode_thumbnail(&session, ids[1], || false) else {
+        panic!("missing thumbnail")
+    };
+    assert!(thumbnail.hevc_blocks.is_none());
+    assert_eq!(thumbnail.y_plane, predicted.y_plane);
+    assert_eq!(thumbnail.u_plane, predicted.u_plane);
+    assert_eq!(thumbnail.v_plane, predicted.v_plane);
+
+    // FFmpeg reconstructs an exact translation throughout the overlap.
+    for y in 2..64 {
+        let src = (y - 2) * 64;
+        assert_eq!(
+            &predicted.y_plane[y * 64 + 4..(y + 1) * 64],
+            &intra.y_plane[src..src + 60]
+        );
+    }
+}
+
+#[test]
+fn skipped_cus_can_select_the_second_reference() {
+    let (session, ids) = stream(TRANSLATION);
+    let DecodeState::Ready(frame) = HybridVideoDecoder::new().decode_frame(&session, ids[2]) else {
+        panic!("missing second P picture")
+    };
+    let blocks = frame.hevc_blocks.as_ref().unwrap();
+    let references = session.picture_references(ids[2]).unwrap();
+    // x265 reuses the original texture with L0[1] on all four CUs.
+    for (x, y) in [(0, 0), (32, 0), (0, 32), (32, 32)] {
+        let block = blocks.at(x, y).unwrap();
+        assert_eq!((block.mode, block.cu_size), (Prediction::Skip, 32));
+        let [Some(mv), None] = block.motion else {
+            panic!("expected only L0 at ({x}, {y})")
+        };
+        assert_eq!((mv.ref_idx, mv.dx, mv.dy), (1, 0, 0));
+        let slice = &references.slices[block.slice_index];
+        assert_eq!(slice.lists[0][usize::from(mv.ref_idx)], Some(ids[0]));
+    }
 }

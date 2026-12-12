@@ -1,3 +1,5 @@
+mod blocks;
+
 use analyzer_app::AppCommand;
 use analyzer_app::{StageDataKind, VideoMetaSummary, project_reference_graph};
 use analyzer_core::EntityAnchor;
@@ -231,7 +233,7 @@ fn render_video_stage(
     }
     let body = body.child(render_viewport_content(services, cx));
 
-    let shell = StageShell::new(body)
+    let mut shell = StageShell::new(body)
         .header_left(
             ButtonGroup::new("video-channel-group")
                 .xsmall()
@@ -328,7 +330,11 @@ fn render_video_stage(
                     "Zoom in",
                     &ZoomIn,
                 )),
-        )
+        );
+    if decoded.is_some_and(|frame| frame.hevc_blocks.is_some()) {
+        shell = shell.header_left(blocks::buttons(services, vp.video.blocks));
+    }
+    let shell = shell
         .header_right(
             div()
                 .min_w_0()
@@ -435,11 +441,10 @@ fn update_video(
 fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let store = services.engine.read(cx);
     let cached_image = store.active_render_image();
-    let dims = store
-        .active_decode_state()
-        .and_then(DecodeState::frame)
-        .map(|f| (f.width, f.height))
-        .unwrap_or_default();
+    let decoded = store.active_decode_state().and_then(DecodeState::frame);
+    let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
+    let blocks =
+        decoded.and_then(|frame| Some((frame.hevc_blocks.clone()?, frame.source_bit_depth)));
     let vp = &services.viewport;
     let vp_layout = vp.clone();
     let vp_move = vp.clone();
@@ -536,6 +541,9 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                         0,
                         false,
                     );
+                    if let Some((map, depth)) = blocks {
+                        blocks::paint(window, bounds, &video, &image, &map, depth);
+                    }
                     if let Some(center) = video.probe().and_then(|p| image.pixel_center(p))
                         && bounds.contains(&center)
                     {
@@ -563,13 +571,11 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
 fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElement {
     let store = services.engine.read(cx);
     let vp = services.viewport.read(cx);
-    let sample = store
-        .active_decode_state()
-        .and_then(DecodeState::frame)
-        .and_then(|frame| {
-            let (x, y) = vp.video.probe()?;
-            frame.probe_pixel(x, y)
-        });
+    let decoded = store.active_decode_state().and_then(DecodeState::frame);
+    let sample = decoded.and_then(|frame| {
+        let (x, y) = vp.video.probe()?;
+        frame.probe_pixel(x, y)
+    });
     let hist = if vp.show_histogram {
         store.active_histogram()
     } else {
@@ -671,6 +677,10 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                             }),
                     )
                 }),
+        )
+        .when_some(
+            decoded.and_then(|frame| blocks::readout(services, cx, frame)),
+            |el, row| el.child(row),
         )
         .when_some(hist, |el, h| {
             let (label, bins) = match store.active_channel_view() {

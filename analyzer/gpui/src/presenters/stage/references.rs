@@ -32,9 +32,13 @@ fn detail(graph: &ReferenceGraph<'_>) -> String {
         text.push('\n');
         text.push_str(&rps);
     }
-    text.push_str(
-        "\nL0 and L1 are candidate lists. Actual block usage requires slice data decoding.",
-    );
+    text.push_str("\nL0 and L1 are candidate lists.");
+    if matches!(
+        graph.picture.details,
+        analyzer_core::PictureDetails::Hevc { .. }
+    ) {
+        text.push_str(" On a decoded HEVC frame, enable Blocks and lock a pixel to see which references it uses.");
+    }
     text
 }
 

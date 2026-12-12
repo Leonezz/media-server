@@ -5,9 +5,10 @@ use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, MediaFrame, PictureDetails, PictureReferences, SourceId,
     TrackId,
 };
-use codec_hevc::{nalu::HevcNalUnit, params::HevcChromaFormatIdc, slice::DecoderParameterSets};
-use rust_h265::{Decoder, Frame, PixelData, parse_nal};
-use wire_codec::WireEncode;
+use codec_hevc::{
+    picture::Reference,
+    reconstruct::{AccessUnit, CodedSegment, Output, Reconstructor},
+};
 
 use crate::DecodedVideoFrame;
 
@@ -17,14 +18,12 @@ pub(crate) struct HevcDecoder {
 }
 
 struct Replay {
-    decoder: Decoder,
-    active: [Option<HevcNalUnit>; 3],
+    decoder: Reconstructor,
     source: SourceId,
     revision: u64,
     track: TrackId,
     start: FrameId,
     last: Option<FrameId>,
-    poc_offset: i64,
 }
 
 fn decode_start(picture: &PictureReferences) -> Option<FrameId> {
@@ -39,6 +38,7 @@ impl HevcDecoder {
         &mut self,
         session: &AnalysisSession,
         target: &MediaFrame,
+        inspect_blocks: bool,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<DecodedVideoFrame, String> {
         let picture = session.picture_references(target.id).ok_or_else(|| {
@@ -65,14 +65,12 @@ impl HevcDecoder {
             })
             .unwrap_or_else(|| {
                 Box::new(Replay {
-                    decoder: Decoder::new(),
-                    active: Default::default(),
+                    decoder: Reconstructor::default(),
                     source: session.source_id,
                     revision: session.revision,
                     track: target.track_id,
                     start,
                     last: None,
-                    poc_offset: 0,
                 })
             });
         let ids = session.track_frames(target.track_id);
@@ -100,130 +98,87 @@ impl HevcDecoder {
             if decode_start(picture).is_none_or(|anchor| anchor < start) {
                 continue;
             }
-            if picture.missing_slot_count() != 0 {
-                return Err(format!("Missing HEVC reference for frame #{}", id.0));
-            }
-            let params = session
-                .hevc_decoder_parameters(id)
-                .ok_or("Missing HEVC SPS or PPS")?;
+            let unit = access_unit(session, id, picture)?;
+            let output = if id != target.id {
+                Output::ReferenceOnly
+            } else if inspect_blocks {
+                Output::Inspect
+            } else {
+                Output::Preview
+            };
             let decoded = replay
-                .picture(session, frame, picture, &params, &mut cancelled)
+                .decoder
+                .decode(unit, output, &mut cancelled)
                 .map_err(|e| format!("HEVC frame #{}: {e}", id.0))?;
-            if id == target.id {
-                let pixels = preview(decoded, target)?;
+            if let Some(preview) = decoded {
                 replay.last = Some(id);
                 replay.revision = session.revision;
                 self.replay = Some(replay);
-                return Ok(pixels);
+                let [y_plane, u_plane, v_plane] = preview.planes;
+                return Ok(DecodedVideoFrame {
+                    width: preview.width,
+                    height: preview.height,
+                    source_bit_depth: preview.bit_depth,
+                    hevc_blocks: preview.blocks.map(Into::into),
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    pts_ms: target.pts_ms,
+                    label: format!("{} (HEVC, {}-bit)", target.summary, preview.bit_depth),
+                });
             }
         }
         Err("No HEVC picture for the requested frame".into())
     }
 }
 
-impl Replay {
-    fn submit(&mut self, raw: &[u8]) -> Result<(), String> {
-        let nal = parse_nal(raw).ok_or("Invalid NAL header")?;
-        if self
-            .decoder
-            .decode_nal(&nal)
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
-            return Err("Multiple pictures in one access unit".into());
-        }
-        Ok(())
-    }
-
-    fn picture(
-        &mut self,
-        session: &AnalysisSession,
-        frame: &MediaFrame,
-        picture: &PictureReferences,
-        params: &DecoderParameterSets<'_>,
-        cancelled: &mut impl FnMut() -> bool,
-    ) -> Result<Frame, String> {
-        let sps = params.sequence;
-        if sps.chroma_format_idc != HevcChromaFormatIdc::Chroma420
-            || sps.bit_depth_luma != sps.bit_depth_chroma
-            || !matches!(sps.bit_depth_luma.get(), 8 | 10 | 12)
-        {
-            return Err("Preview requires 4:2:0 with 8, 10 or 12 bits per component".into());
-        }
-        // A repeated header is common at each IRAP. Send only the selected
-        // chain, preserving unparsed fields such as scaling-list coefficients.
-        for (i, set) in [params.vps, Some(params.sps), Some(params.pps)]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(nalu) = set
-                && self.active[i].as_ref() != Some(nalu)
-            {
-                self.submit(&nalu.encode_to_bytes().map_err(|e| e.to_string())?)?;
-                self.active[i] = Some(nalu.clone());
-            }
-        }
-        for slice in &picture.slices {
-            if cancelled() {
-                return Err("HEVC seek cancelled".into());
-            }
-            let unit = session
-                .sub_unit(slice.sub_unit_id)
-                .ok_or("Missing HEVC slice")?;
-            let raw = session
-                .source
-                .slice_bytes(unit.byte_range.clone())
-                .map_err(|e| e.to_string())?;
-            self.submit(&raw)?;
-        }
-
-        // Single-threaded decoding order, one drain per indexed picture, never
-        // per slice. The DPB survives this drain. A cold CRA starts at POC LSB.
-        let decoded = self
-            .decoder
-            .flush()
-            .ok_or("No output for this access unit")?;
-        if frame.id == self.start {
-            self.poc_offset = picture.poc - picture.poc.rem_euclid(1i64 << params.poc_lsb_bits);
-        }
-        if self.poc_offset + i64::from(decoded.pic_order_cnt) != picture.poc
-            || decoded.width != sps.cropped_width()
-            || decoded.height != sps.cropped_height()
-            || decoded.bit_depth != sps.bit_depth_luma.get()
-            || decoded.chroma_format_idc != 1
-        {
-            return Err("Decoder output does not match the indexed picture".into());
-        }
-        Ok(decoded)
-    }
-}
-
-fn preview(decoded: Frame, target: &MediaFrame) -> Result<DecodedVideoFrame, String> {
-    let depth = decoded.bit_depth;
-    let plane = |data: PixelData, size| {
-        if data.len() != size {
-            return Err("Unexpected HEVC plane length".to_owned());
-        }
-        match data {
-            PixelData::U8(bytes) if depth == 8 => Ok(bytes),
-            PixelData::U16(samples) if depth > 8 => Ok(samples
-                .into_iter()
-                .map(|v| (v >> (depth - 8)) as u8)
-                .collect()),
-            _ => Err("Unexpected HEVC pixel format".to_owned()),
-        }
+/// The container index strips the start code or length prefix and selects
+/// the active parameter sets at the first segment. Translate session IDs back
+/// to the opaque IDs originally supplied to the codec's picture tracker.
+fn access_unit<'a>(
+    session: &'a AnalysisSession,
+    id: FrameId,
+    picture: &PictureReferences,
+) -> Result<AccessUnit<'a>, String> {
+    let PictureDetails::Hevc { rps, .. } = &picture.details else {
+        return Err("Missing HEVC reference picture set".into());
     };
-    let w = decoded.width as usize;
-    let h = decoded.height as usize;
-    let chroma = w.div_ceil(2) * h.div_ceil(2);
-    Ok(DecodedVideoFrame {
-        width: decoded.width,
-        height: decoded.height,
-        source_bit_depth: depth,
-        y_plane: plane(decoded.y, w * h)?,
-        u_plane: plane(decoded.u, chroma)?,
-        v_plane: plane(decoded.v, chroma)?,
-        pts_ms: target.pts_ms,
-        label: format!("{} (rust_h265, {depth}-bit)", target.summary),
+    let parameters = session
+        .hevc_decoder_parameters(id)
+        .ok_or("Missing HEVC SPS or PPS")?;
+    let rps = rps
+        .iter()
+        .map(|r| Reference {
+            id: r.frame_id.map(|id| id.0),
+            target: r.target,
+            used: r.used,
+        })
+        .collect();
+    let mut segments = Vec::with_capacity(picture.slices.len());
+    for slice in &picture.slices {
+        let unit = session
+            .sub_unit(slice.sub_unit_id)
+            .ok_or("Missing HEVC slice")?;
+        let nal = session
+            .source
+            .slice_bytes(unit.byte_range.clone())
+            .map_err(|e| e.to_string())?;
+        let [l0, l1] = slice.lists.each_ref().map(|list| {
+            list.iter()
+                .map(|slot| slot.map(|id| id.0))
+                .collect::<Option<Vec<_>>>()
+        });
+        let missing = || format!("Missing HEVC reference for frame #{}", id.0);
+        segments.push(CodedSegment {
+            nal,
+            lists: [l0.ok_or_else(missing)?, l1.ok_or_else(missing)?],
+        });
+    }
+    Ok(AccessUnit {
+        id: id.0,
+        poc: picture.poc,
+        parameters,
+        rps,
+        segments,
     })
 }

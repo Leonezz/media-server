@@ -44,6 +44,8 @@ pub struct YuvHistogram {
 /// Decoded YUV 4:2:0 planar video frame ready for channel isolation, pixel probe, and GPU upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedVideoFrame {
+    /// Captured with the selected picture only. Coordinates match the cropped preview.
+    pub hevc_blocks: Option<std::sync::Arc<crate::HevcBlockMap>>,
     /// Precision before the conversion to 8-bit preview planes, including probes.
     pub source_bit_depth: u8,
     pub width: u32,

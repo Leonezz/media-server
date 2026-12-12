@@ -238,6 +238,7 @@ fn copy_yuv_source<S: YUVSource>(src: &S, pts_ms: i64, label: String) -> Decoded
     }
 
     DecodedVideoFrame {
+        hevc_blocks: None,
         source_bit_depth: 8,
         width: w as u32,
         height: h as u32,

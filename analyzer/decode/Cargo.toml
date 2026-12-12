@@ -11,7 +11,6 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
 openh264.workspace = true
-rust_h265.workspace = true
 symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
 opus.workspace = true
@@ -20,4 +19,4 @@ codec-opus.workspace = true
 analyzer-core.workspace = true
 wire-codec.workspace = true
 codec-h264.workspace = true
-codec-hevc.workspace = true
+codec-hevc = { workspace = true, features = ["reconstruct"] }
