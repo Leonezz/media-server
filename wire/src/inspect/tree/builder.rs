@@ -238,6 +238,10 @@ impl SyntaxTreeBuilder {
     }
 
     #[inline]
+    pub(crate) fn node_count(&self) -> usize {
+        self.tree.nodes.len()
+    }
+
     pub(crate) fn diagnostics_len(&self) -> usize {
         self.tree.diagnostics.len()
     }

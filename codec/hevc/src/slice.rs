@@ -64,6 +64,12 @@ impl HevcParameterSets {
         sets
     }
 
+    pub(crate) fn sequences(&self) -> impl Iterator<Item = &SliceSps> {
+        self.sps
+            .iter()
+            .flat_map(|table| table.iter().filter_map(Option::as_deref))
+    }
+
     /// Observe a complete NAL (including its two-byte header, without framing).
     /// Returns true only when the parsed parameter set changes this snapshot.
     pub fn observe_bytes(&mut self, raw: Bytes) -> bool {
@@ -289,7 +295,7 @@ fn decode_header<C: BitCursor>(
     finish_header(b, sps, pps)
 }
 
-fn ue(b: &mut impl BitCursor, field: FieldSpec, max: u64) -> WireCodecResult<u64> {
+pub(crate) fn ue(b: &mut impl BitCursor, field: FieldSpec, max: u64) -> WireCodecResult<u64> {
     b.try_map_ue(field, |v| {
         if v <= max {
             Ok(v)
@@ -302,7 +308,12 @@ fn ue(b: &mut impl BitCursor, field: FieldSpec, max: u64) -> WireCodecResult<u64
     })
 }
 
-fn se(b: &mut impl BitCursor, field: FieldSpec, min: i64, max: i64) -> WireCodecResult<i64> {
+pub(crate) fn se(
+    b: &mut impl BitCursor,
+    field: FieldSpec,
+    min: i64,
+    max: i64,
+) -> WireCodecResult<i64> {
     b.try_map_se(field, |v| {
         if (min..=max).contains(&v) {
             Ok(v)

@@ -248,6 +248,15 @@ mod tests {
         flv.extend_from_slice(&(11 + u32::from(size)).to_be_bytes());
     }
 
+    fn push_avc_nalus(file: &mut Vec<u8>, units: &[&[u8]]) {
+        let mut payload = Vec::new();
+        for unit in units {
+            payload.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+            payload.extend_from_slice(unit);
+        }
+        push_video_tag(file, 0, b"\x17\x01\0\0\0", &payload);
+    }
+
     fn assert_video_packet_offsets(
         flv: Vec<u8>,
         codec: CodecKind,
@@ -505,28 +514,20 @@ mod tests {
         let short: &[u8] = &[0x65, 0xb8, 0x4a, 0x80];
         let long: &[u8] = &[0x65, 0xb8, 0x04, 0xa8];
         let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
-        let coded = |file: &mut Vec<u8>, units: &[&[u8]]| {
-            let mut payload = Vec::new();
-            for unit in units {
-                payload.extend_from_slice(&(unit.len() as u32).to_be_bytes());
-                payload.extend_from_slice(unit);
-            }
-            push_video_tag(file, 0, b"\x17\x01\0\0\0", &payload);
-        };
         // Same timestamp throughout. A future avcC must never supply missing state.
-        coded(&mut file, &[short]);
+        push_avc_nalus(&mut file, &[short]);
         push_video_tag(
             &mut file,
             0,
             b"\x17\0\0\0\0",
             &config.encode_to_bytes().unwrap(),
         );
-        coded(&mut file, &[short]);
+        push_avc_nalus(&mut file, &[short]);
         let sps = &mut config.sequence_parameter_sets[0].parameter_set;
         sps.log2_max_frame_num_minus4 = 4;
         let updated = NalUnit::from(&*sps).encode_to_bytes().unwrap();
-        coded(&mut file, &[short, &updated, long]);
-        coded(&mut file, &[long]);
+        push_avc_nalus(&mut file, &[short, &updated, long]);
+        push_avc_nalus(&mut file, &[long]);
         config.sequence_parameter_sets[0]
             .parameter_set
             .log2_max_frame_num_minus4 = 0;
@@ -539,7 +540,7 @@ mod tests {
             b"\x17\0\0\0\0",
             &config.encode_to_bytes().unwrap(),
         );
-        coded(&mut file, &[short]);
+        push_avc_nalus(&mut file, &[short]);
 
         let source = ByteSource::from_bytes("slices.flv", file.into());
         let mut draft = ingest::flv::ingest_flv(&source).unwrap();
@@ -609,6 +610,68 @@ mod tests {
                 };
                 assert_eq!(chunk.tree.get(hit).unwrap().name(), "frame_num");
                 assert_eq!(chunk.tree.get(hit).unwrap().span, absolute);
+            }
+        }
+    }
+
+    #[test]
+    fn avc_sei_timing_follows_sps_replacement_in_flv_and_lazy_http() {
+        // libx264 64x64 at 25 fps, 200k CBR, 400k VBV, pic-struct=1.
+        // GOP 12 and 120 both use SPS 0, with 9- and 12-bit CPB delays.
+        let mut sps = [
+            0x67, 0x64, 0, 0x0b, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0,
+            0xc9, 0x81, 0x80, 0x0c, 0x35, 0, 0x18, 0x6b, 0x9a, 0x0c, 3, 0xe2, 0x85, 0x32, 0xc0,
+        ];
+        let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        push_avc_nalus(&mut file, &[&sps]);
+        push_avc_nalus(&mut file, &[&[6, 1, 3, 1, 8, 4, 0x80]]);
+        sps[28] = 0xcc;
+        push_avc_nalus(&mut file, &[&sps, &[6, 1, 3, 0, 0x21, 0, 0x80]]);
+
+        let source = ByteSource::from_bytes("timing.flv", file.into());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        let http = push_flv_chunk(&mut draft, source.as_slice(), 13..source.len());
+        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv)
+            .snapshot(source, &mut draft);
+        let inspect = |anchor| {
+            let stack = session.resolve_lineage(anchor);
+            inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap()
+        };
+        let mut chunk = inspect(EntityAnchor::Transport(TransportId(0)));
+        // Inspect newest first, including an in-band SPS in the same FLV tag.
+        for (i, width) in [(2, 12), (1, 9)] {
+            let packet = &session.packets[i];
+            let units = session.sub_units_of(packet.frame_id.unwrap());
+            let sei = units.last().unwrap();
+            let nal = inspect(EntityAnchor::SubUnit(sei.id));
+            let tag = inspect(EntityAnchor::Packet(packet.id));
+            let node = chunk
+                .transport_packet_nodes()
+                .find(|&(_, id)| id == packet.id)
+                .unwrap()
+                .0;
+            assert!(chunk.expand_transport_packet(node));
+            for (view, start) in [
+                (&nal, 0),
+                (&tag, sei.byte_range.start - packet.byte_range.start),
+                (&chunk, http.data_range.start + sei.byte_range.start),
+            ] {
+                // One NAL header byte, then payload_type and payload_size.
+                let payload = (start + 3) as u32;
+                for (bit, name, len, value) in [
+                    (0, "cpb_removal_delay", width, 2),
+                    (width, "dpb_output_delay", 7, 8),
+                ] {
+                    let pos = BitPos::from_total_bits(payload, bit);
+                    let BitHit::Node(id) = view.tree.node_at_bit(pos) else {
+                        panic!("missing {name} at {pos}");
+                    };
+                    let n = view.tree.get(id).unwrap();
+                    assert_eq!(n.name(), name);
+                    assert_eq!(n.span.start, pos);
+                    assert_eq!(n.span.effective_bits, len as u32);
+                    assert_eq!(n.value, SyntaxValue::UInt(value));
+                }
             }
         }
     }

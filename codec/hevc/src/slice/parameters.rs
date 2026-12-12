@@ -7,6 +7,7 @@ use super::{references::ReferenceSets, se, ue};
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     params::{HevcPps, HevcSps},
+    vui::Vui,
 };
 
 /// H.265 §7.3.4. Only sizes 0..3 and matrices 0 and 3 at size 3 are present.
@@ -71,19 +72,23 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<()> {
 #[wire_transient(log2_diff_max_min_pcm_luma_coding_block_size)]
 #[wire_transient(pcm_loop_filter_disabled_flag)]
 #[wire_transient(strong_intra_smoothing_enabled_flag)]
+#[wire_transient(vui_parameters_present_flag)]
+#[wire_scope(vui_parameters)]
 pub(crate) struct SliceSps {
     #[wire(skip)]
     pub(crate) sps: HevcSps,
     #[wire(skip)]
-    pub(super) poc_lsb_bits: u32,
+    pub(crate) poc_lsb_bits: u32,
     #[wire(skip)]
-    pub(super) pic_size_in_ctbs: u64,
+    pub(crate) pic_size_in_ctbs: u64,
     #[wire(skip)]
     pub(super) pic_height_in_ctbs: u64,
     pub(super) sample_adaptive_offset_enabled_flag: bool,
     pub(super) sps_temporal_mvp_enabled_flag: bool,
     #[wire(skip)]
     pub(super) rps: ReferenceSets,
+    #[wire(skip)]
+    pub(crate) vui: Vui,
 }
 
 impl SliceSps {
@@ -175,7 +180,12 @@ impl SliceSps {
         let rps = ReferenceSets::decode_sps(b, poc_lsb_bits)?;
         let sps_temporal_mvp_enabled_flag = b.bit(f.sps_temporal_mvp_enabled_flag)?;
         b.bit(f.strong_intra_smoothing_enabled_flag)?;
-        // VUI and SPS extensions follow. They are not slice header fields.
+        let vui = if b.bit(f.vui_parameters_present_flag)? {
+            b.scope(f.vui_parameters, |b| Vui::decode(b, max))?
+        } else {
+            Vui::default()
+        };
+        // The SPS extensions remain on the enclosing EBSP payload.
         Ok(Self {
             sps,
             poc_lsb_bits,
@@ -184,6 +194,7 @@ impl SliceSps {
             sample_adaptive_offset_enabled_flag,
             sps_temporal_mvp_enabled_flag,
             rps,
+            vui,
         })
     }
 }

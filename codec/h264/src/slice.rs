@@ -98,6 +98,10 @@ fn invalid_escape(body: &[u8]) -> Option<usize> {
 }
 
 impl ParameterSets {
+    pub(crate) fn sequences(&self) -> impl Iterator<Item = &Sps> {
+        self.sequences.values().map(|(_, sps)| sps.as_ref())
+    }
+
     pub fn from_avcc(avcc: &AvcDecoderConfigurationRecord) -> Self {
         let mut sets = Self::default();
         for entry in &avcc.sequence_parameter_sets {

@@ -2,6 +2,7 @@
 //! - **ITU-T H.265 §7.3.1.2**: 2-byte NAL unit header ([`nalu::HevcNaluHeader`], [`nalu::HevcNaluType`], zero-copy [`nalu::HevcNalUnit`])
 //! - **ITU-T H.265 §7.3.2 & §7.3.3**: [`ptl::HevcProfileTierLevel`], [`params::HevcVps`], [`params::HevcSps`] (with conformance-window cropping), and [`params::HevcPps`]
 //! - **ITU-T H.265 §7.3.6**: Base-layer slice headers with [`slice::HevcParameterSets`] context
+//! - **ITU-T H.265 Annexes D & E**: Prefix SEI recovery and timing with SPS VUI/HRD context
 //! - **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**: [`hvcc::HevcDecoderConfigurationRecord`] (`hvcC`) and RFC 6381 `hvc1.*` / `hev1.*` codec suffix formatting & parsing
 
 pub mod errors;
@@ -9,7 +10,9 @@ pub mod hvcc;
 pub mod nalu;
 pub mod params;
 pub mod ptl;
+mod sei;
 pub mod slice;
+mod vui;
 
 #[cfg(test)]
 mod tests {

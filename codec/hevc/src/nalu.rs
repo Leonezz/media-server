@@ -488,6 +488,9 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
                 HevcNaluType::PpsNut => {
                     inspect_rbsp(HevcPps::F.pps_rbsp, &payload, |b| SlicePps::decode_rbsp(b)).tree
                 }
+                HevcNaluType::PrefixSeiNut if header.layer_id == HevcLayerId::BASE => {
+                    crate::sei::inspect(&payload, sets)
+                }
                 HevcNaluType::PrefixSeiNut | HevcNaluType::SuffixSeiNut => {
                     codec_h26x::inspect_sei(&payload)
                 }

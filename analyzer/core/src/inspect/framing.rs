@@ -140,6 +140,52 @@ mod tests {
     }
 
     #[test]
+    fn annex_b_hevc_sei_timing_uses_only_preceding_sps() {
+        // libx265 64x64 at 25 fps, GOP 12, 200k bitrate, 400k VBV, hrd=1.
+        // Repeat the same picture timing before the SPS to check random access.
+        let timing = [0x4e, 1, 1, 2, 1, 0x0a, 0x80];
+        let sps = [
+            0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3c, 0xa0, 0x20, 0x81, 5,
+            0x96, 0x56, 0x69, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0, 0x0c,
+            0xb0, 0x0e, 0x67, 0x2f, 0, 0x18, 0x6a, 0, 0x30, 0xd6, 0x40,
+        ];
+        let buffering = [0x4e, 1, 0, 7, 0x80, 4, 0x1e, 0xb0, 0x15, 0xf9, 0x10, 0x80];
+        let mut bytes = BytesMut::new();
+        let suffix = [0x50, 1, 144, 4, 0x03, 0xe8, 1, 0x90, 0x80];
+        for nal in [timing.as_slice(), &sps, &buffering, &timing, &suffix] {
+            bytes.extend_from_slice(&[0, 0, 1]);
+            bytes.extend_from_slice(nal);
+        }
+        let session = AnalysisSession::from_source(
+            ByteSource::from_bytes("timing.hevc", bytes.freeze()),
+            InputFormat::AnnexBHevc,
+        )
+        .unwrap();
+        // FFmpeg trace_headers positions are relative to the NAL header.
+        for (i, name, bit, width, value) in [
+            (3, "au_cpb_removal_delay_minus1", 32, 8, 1),
+            (3, "pic_dpb_output_delay", 40, 6, 2),
+            (2, "nal_initial_cpb_removal_delay", 43, 20, 135_000),
+            (2, "nal_initial_cpb_removal_offset", 63, 20, 45_000),
+        ] {
+            let p = packet(&session, i);
+            let field = p.tree.find_by_path(name).unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(value));
+            assert_eq!(field.span.effective_bits, width);
+            let pos = BitPos::from_total_bits(3, bit);
+            assert_eq!(field.span.start, pos);
+            assert_eq!(p.tree.node_at_bit(pos), BitHit::Node(field.id));
+        }
+        assert!(session.sub_units[3].label.contains("Prefix SEI"));
+        assert!(session.sub_units[4].label.contains("Suffix SEI"));
+        let metadata = packet(&session, 4);
+        assert_eq!(span(&metadata, "max_content_light_level"), 7..9);
+        let early = packet(&session, 0);
+        assert!(early.tree.find_by_path("pic_dpb_output_delay").is_none());
+        assert_eq!(span(&early, "payload_bytes"), 7..9);
+    }
+
+    #[test]
     fn hevc_and_bare_nal_use_the_actual_header_position() {
         for (data, offset) in [
             (&[0, 0, 1, 0x26, 1, 0x80][..], 3),

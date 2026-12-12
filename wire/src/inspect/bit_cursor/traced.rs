@@ -16,7 +16,7 @@ use super::{BitCursor, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedB
 /// Traced bit cursor recording exact [`BitSpan`]s, [`FieldDescriptor`] pointers, and diagnostics.
 #[derive(Debug)]
 pub struct InspectBitReader<S> {
-    source: S,
+    pub(super) source: S,
     base_byte: u32,
     builder: SyntaxTreeBuilder,
 }
@@ -39,6 +39,18 @@ impl<S: TracedBitSource> InspectBitReader<S> {
     #[inline]
     pub fn current_pos(&self) -> BitPos {
         self.source.wire_pos(self.base_byte)
+    }
+
+    /// Number of data bits consumed, excluding emulation prevention bytes.
+    #[inline]
+    pub fn logical_bits_read(&self) -> u32 {
+        self.source.logical_bits_read()
+    }
+
+    /// Number of syntax nodes recorded so far, including scopes.
+    /// Use this to bound expansion of nested, variable-size lists.
+    pub fn node_count(&self) -> usize {
+        self.builder.node_count()
     }
 
     /// Keep wire and logical offsets synchronized even if the read crosses an escape or fails.
@@ -194,7 +206,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         } else {
             None
         };
-        let (end, end_logical) = if failed == Some(NodeStatus::Truncated) {
+        let (end, end_logical) = if failed == Some(NodeStatus::Truncated) && !S::CONSUMES_ON_EOF {
             self.source.eof_pos(self.base_byte)
         } else {
             (

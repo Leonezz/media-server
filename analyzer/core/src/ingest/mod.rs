@@ -59,6 +59,33 @@ pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult
     }
 }
 
+/// Keep the NAL selectors consistent across files and live captures.
+pub fn hevc_nalu_label(ty: HevcNaluType, len: usize) -> String {
+    let name = match ty {
+        HevcNaluType::PrefixSeiNut => "Prefix SEI",
+        HevcNaluType::SuffixSeiNut => "Suffix SEI",
+        HevcNaluType::VpsNut => "VPS",
+        HevcNaluType::SpsNut => "SPS",
+        HevcNaluType::PpsNut => "PPS",
+        HevcNaluType::AudNut => "AUD",
+        _ => return format!("HEVC NALU type {} ({len}B)", ty.as_u8()),
+    };
+    format!("HEVC {name} (type {}, {len}B)", ty.as_u8())
+}
+
+pub fn avc_nalu_label(ty: NALUType, len: usize) -> String {
+    let name = match ty {
+        NALUType::SPS => "SPS",
+        NALUType::PPS => "PPS",
+        NALUType::IDRSlice => "IDR Slice",
+        NALUType::NonIDRSlice => "Non-IDR Slice",
+        NALUType::SEI => "SEI",
+        NALUType::AccessUnitDelimiter => "AUD",
+        _ => "NALU",
+    };
+    format!("H.264 {name} (type {}, {len}B)", u8::from(ty))
+}
+
 /// Project a codec NAL onto the shared Annex B / length-prefixed media index.
 fn index_nalu(
     id: SubUnitId,
@@ -82,20 +109,16 @@ fn index_nalu(
         (
             SubUnitKind::HevcNalu { nal_type },
             InspectTarget::HevcNalu,
-            format!("HEVC NALU type {nal_type} ({len}B)"),
+            hevc_nalu_label(ty, len),
             frame_kind,
         )
     } else {
         let ty = NALUType::from_header_byte(first);
         let nal_type = u8::from(ty);
-        let (target, name) = match ty {
-            NALUType::SPS => (InspectTarget::H264Sps, "SPS"),
-            NALUType::PPS => (InspectTarget::H264Pps, "PPS"),
-            NALUType::IDRSlice => (InspectTarget::H264Nalu, "IDR Slice"),
-            NALUType::NonIDRSlice => (InspectTarget::H264Nalu, "Non-IDR Slice"),
-            NALUType::SEI => (InspectTarget::H264Nalu, "SEI"),
-            NALUType::AccessUnitDelimiter => (InspectTarget::H264Nalu, "AUD"),
-            _ => (InspectTarget::H264Nalu, "NALU"),
+        let target = match ty {
+            NALUType::SPS => InspectTarget::H264Sps,
+            NALUType::PPS => InspectTarget::H264Pps,
+            _ => InspectTarget::H264Nalu,
         };
         let frame_kind = match ty {
             NALUType::SPS | NALUType::PPS | NALUType::SPSExtension => FrameKind::Config,
@@ -105,7 +128,7 @@ fn index_nalu(
         (
             SubUnitKind::H264Nalu { nal_type },
             target,
-            format!("H.264 {name} (type {nal_type}, {len}B)"),
+            avc_nalu_label(ty, len),
             frame_kind,
         )
     };

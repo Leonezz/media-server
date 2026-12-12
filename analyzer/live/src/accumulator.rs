@@ -5,7 +5,7 @@ use analyzer_core::{
     HttpPartKind, HttpRecord, InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId,
     PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId,
     SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
-    ingest::{IngestDraft, flv::FlvTagIndexer},
+    ingest::{IngestDraft, avc_nalu_label, flv::FlvTagIndexer, hevc_nalu_label},
     source::ByteSourceBuilder,
 };
 use client_utils::{
@@ -1173,7 +1173,7 @@ impl LiveSessionAccumulator {
                                     id: su_id,
                                     frame_id,
                                     kind: SubUnitKind::H264Nalu { nal_type: nt },
-                                    label: format!("H.264 NALU type {nt} ({}B)", encoded.len()),
+                                    label: avc_nalu_label(nalu.header.nal_unit_type, encoded.len()),
                                     byte_range: r,
                                     inspect_target: InspectTarget::H264Nalu,
                                 });
@@ -1191,7 +1191,10 @@ impl LiveSessionAccumulator {
                                     id: su_id,
                                     frame_id,
                                     kind: SubUnitKind::HevcNalu { nal_type: nt },
-                                    label: format!("HEVC NALU type {nt} ({}B)", encoded.len()),
+                                    label: hevc_nalu_label(
+                                        nalu.header.nal_unit_type,
+                                        encoded.len(),
+                                    ),
                                     byte_range: r,
                                     inspect_target: InspectTarget::HevcNalu,
                                 });
