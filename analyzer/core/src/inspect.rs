@@ -11,11 +11,8 @@ use codec_av1::{
     seq::Av1SequenceHeader,
 };
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    avcc::AvccNaluStream,
-    nalu::NalUnit,
-    pps::Pps,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, avcc::AvccNaluStream,
+    nalu::NalUnit, sps::Sps,
 };
 use codec_hevc::{
     hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
@@ -50,6 +47,7 @@ use wire_codec::{
 use crate::{
     CodecKind, FrameKind,
     errors::AnalyzerResult,
+    index::parameters::VideoParameters,
     ingest::flv::{FlvConfig, classify_audio_header, classify_video_header},
     lineage::{ByteBacking, LineageNode, PayloadKind},
     model::{AnalysisSession, InspectTarget, LineageLayer},
@@ -112,6 +110,17 @@ fn inspect_target_bytes(
         | ByteBacking::Redacted { bytes }
         | ByteBacking::Http { bytes, .. } => bytes.clone(),
     };
+    let parameters = match (&backing, target) {
+        (
+            ByteBacking::StreamSlice { layer_range, .. },
+            InspectTarget::FlvTag
+            | InspectTarget::AnnexB
+            | InspectTarget::H264Nalu
+            | InspectTarget::H264Pps
+            | InspectTarget::HevcNalu,
+        ) => session.video_parameters(frame, layer_range.start),
+        _ => &VideoParameters::Missing,
+    };
     let (raw_bytes, tree, error_message) = match target {
         InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
         InspectTarget::FlvTag => {
@@ -121,45 +130,39 @@ fn inspect_target_bytes(
                 }
                 _ => FlvConfig::default(),
             };
-            inspect_flv_tag_tree(&slice, context)
+            inspect_flv_tag_tree(&slice, context, parameters)
         }
         InspectTarget::AnnexB | InspectTarget::IvfHeader | InspectTarget::IvfFrame => {
-            framing::inspect(session, target, &slice, frame)
+            framing::inspect(session, target, &slice, frame, parameters)
         }
         InspectTarget::AacAdtsFrame => from_report(&slice, AdtsFrame::inspect_bytes(slice.clone())),
         InspectTarget::OpusHead => from_report(&slice, OpusHead::inspect_bytes(slice.clone())),
         InspectTarget::OpusPacket => from_report(&slice, OpusPacket::inspect_bytes(slice.clone())),
-        InspectTarget::H264Nalu => from_report(&slice, NalUnit::inspect_bytes(slice.clone())),
-        InspectTarget::H264Sps => {
-            let body = if slice.len() > 1 {
-                if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
-                    layer_range.start = (layer_range.start + 1).min(layer_range.end);
-                }
-                slice.slice(1..)
+        InspectTarget::H264Nalu => from_report(
+            &slice,
+            NalUnit::inspect_bytes_with(slice.clone(), parameters.avc()),
+        ),
+        InspectTarget::H264Sps | InspectTarget::H264Pps => {
+            // Standalone parameter-set views use body-relative coordinates.
+            let skip = NalUnit::HEADER_LEN.min(slice.len());
+            if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
+                layer_range.start += skip;
+            }
+            let body = slice.slice(skip..);
+            if target == InspectTarget::H264Sps {
+                from_report(&body, Sps::inspect_bytes(body.clone()))
             } else {
-                slice.clone()
-            };
-            from_report(&body, Sps::inspect_bytes(body.clone()))
-        }
-        InspectTarget::H264Pps => {
-            let body = if slice.len() > 1 {
-                if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
-                    layer_range.start = (layer_range.start + 1).min(layer_range.end);
-                }
-                slice.slice(1..)
-            } else {
-                slice.clone()
-            };
-            from_report(
-                &body,
-                Pps::inspect_bytes_with(body.clone(), ChromaFormatIdc::Chroma420),
-            )
+                from_report(&body, parameters.avc().inspect_pps(body.clone()))
+            }
         }
         InspectTarget::H264AvccConfig => from_report(
             &slice,
             AvcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
         ),
-        InspectTarget::HevcNalu => from_report(&slice, HevcNalUnit::inspect_bytes(slice.clone())),
+        InspectTarget::HevcNalu => from_report(
+            &slice,
+            HevcNalUnit::inspect_bytes_with(slice.clone(), parameters.hevc()),
+        ),
         InspectTarget::HevcHvccConfig => from_report(
             &slice,
             HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
@@ -236,7 +239,11 @@ fn inspect_target_bytes(
     Ok(view)
 }
 
-fn inspect_flv_tag_tree(slice: &Bytes, config: FlvConfig) -> (Bytes, SyntaxTree, Option<String>) {
+fn inspect_flv_tag_tree(
+    slice: &Bytes,
+    config: FlvConfig,
+    parameters: &VideoParameters,
+) -> (Bytes, SyntaxTree, Option<String>) {
     let report = FLVTag::inspect_bytes(slice.clone());
     let mut tree = report.tree;
     let tag = match report.parsed {
@@ -262,7 +269,8 @@ fn inspect_flv_tag_tree(slice: &Bytes, config: FlvConfig) -> (Bytes, SyntaxTree,
     else {
         return (slice.clone(), tree, None);
     };
-    let Some((child, err)) = inspect_flv_payload(tag.body_with_filter.body, config) else {
+    let Some((child, err)) = inspect_flv_payload(tag.body_with_filter.body, config, parameters)
+    else {
         return (slice.clone(), tree, None);
     };
     tree.mount_subtree(node.id, range.start as u32, child);
@@ -276,6 +284,7 @@ fn trace<T, E: std::fmt::Display>(report: InspectReport<T, E>) -> (SyntaxTree, O
 fn inspect_flv_payload(
     body: FLVTagBody,
     config: FlvConfig,
+    parameters: &VideoParameters,
 ) -> Option<(SyntaxTree, Option<String>)> {
     Some(match body {
         FLVTagBody::Video { header, body } => {
@@ -289,14 +298,14 @@ fn inspect_flv_payload(
                 }
                 (CodecKind::H264, false) => trace(AvccNaluStream::inspect_bytes_with(
                     body,
-                    config.avcc_len_size,
+                    (config.avcc_len_size, parameters.avc()),
                 )),
                 (CodecKind::Hevc, true) => {
                     trace(HevcDecoderConfigurationRecord::inspect_bytes(body))
                 }
                 (CodecKind::Hevc, false) => trace(HvccNaluStream::inspect_bytes_with(
                     body,
-                    config.hvcc_len_size,
+                    (config.hvcc_len_size, parameters.hevc()),
                 )),
                 (CodecKind::Av1, true) => trace(Av1CodecConfigurationRecord::inspect_bytes(body)),
                 (CodecKind::Av1, false) => trace(Av1ObuStream::inspect_bytes(body)),

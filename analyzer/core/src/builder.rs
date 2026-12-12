@@ -171,7 +171,7 @@ impl SessionBuilder {
         base: Option<&AnalysisSession>,
         stable: bool,
     ) -> AnalysisSession {
-        let index = SessionIndex::build(self.format, &draft, &diagnostics, base);
+        let index = SessionIndex::build(self.format, &source, &draft, &diagnostics, base);
         let summary = index.summary(self.format, source.len(), &draft);
         AnalysisSession {
             append_base: base.filter(|_| stable).map(|s| s.revision),

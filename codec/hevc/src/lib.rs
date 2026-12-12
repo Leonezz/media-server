@@ -1,6 +1,7 @@
 //! Normative Zero-I/O ITU-T H.265 / HEVC codec structures built on [`wire_codec`]:
 //! - **ITU-T H.265 §7.3.1.2**: 2-byte NAL unit header ([`nalu::HevcNaluHeader`], [`nalu::HevcNaluType`], zero-copy [`nalu::HevcNalUnit`])
 //! - **ITU-T H.265 §7.3.2 & §7.3.3**: [`ptl::HevcProfileTierLevel`], [`params::HevcVps`], [`params::HevcSps`] (with conformance-window cropping), and [`params::HevcPps`]
+//! - **ITU-T H.265 §7.3.6**: Base-layer slice headers with [`slice::HevcParameterSets`] context
 //! - **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**: [`hvcc::HevcDecoderConfigurationRecord`] (`hvcC`) and RFC 6381 `hvc1.*` / `hev1.*` codec suffix formatting & parsing
 
 pub mod errors;
@@ -8,6 +9,7 @@ pub mod hvcc;
 pub mod nalu;
 pub mod params;
 pub mod ptl;
+pub mod slice;
 
 #[cfg(test)]
 mod tests {
@@ -168,8 +170,14 @@ mod tests {
             assert!(report.tree.ebsp_escapes.contains(&(byte + offset)));
         }
         let standalone = HevcNalUnit::inspect_bytes(pps.clone());
-        let prefix = standalone.tree.find_by_path("pps_rbsp").unwrap();
-        assert_eq!(prefix.span.end, BitPos::new(2, 7));
+        let syntax = standalone.tree.find_by_path("pps_rbsp").unwrap();
+        assert_eq!(syntax.span.end, BitPos::from_byte(pps.len()));
+        assert!(
+            standalone
+                .tree
+                .find_by_path("pps_rbsp.init_qp_minus26")
+                .is_some()
+        );
         let raw = standalone.tree.find_by_path("ebsp_payload").unwrap();
         assert_eq!(raw.span.byte_range(), 2..pps.len());
         assert_eq!(standalone.parsed.unwrap().payload, pps.slice(2..));

@@ -548,11 +548,22 @@ impl SessionState {
             return;
         };
         let names: &[&str] = match view.target {
-            InspectTarget::FlvTag => &["tag_type", "effective_timestamp_ms"],
+            InspectTarget::FlvTag => &[
+                "tag_type",
+                "effective_timestamp_ms",
+                "slice_type",
+                "slice_qp_y",
+            ],
             InspectTarget::AacAdtsFrame => &["sampling_frequency_index", "aac_frame_length"],
             InspectTarget::OpusHead => &["output_channel_count", "pre_skip"],
             InspectTarget::OpusPacket => &["config", "c"],
-            InspectTarget::H264Nalu | InspectTarget::HevcNalu => &["nal_unit_type"],
+            InspectTarget::AnnexB | InspectTarget::H264Nalu | InspectTarget::HevcNalu => &[
+                "nal_unit_type",
+                "slice_type",
+                "frame_num",
+                "slice_qp_y",
+                "slice_pic_order_cnt_lsb",
+            ],
             InspectTarget::H264AvccConfig => &["AVCProfileIndication"],
             InspectTarget::AacAudioSpecificConfig => {
                 &["audio_object_type", "sampling_frequency_index"]

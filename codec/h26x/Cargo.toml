@@ -1,0 +1,13 @@
+[package]
+name = "codec-h26x"
+description = "Shared H.264 / H.265 Annex B, SEI and access unit delimiter syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+wire-codec = { workspace = true }

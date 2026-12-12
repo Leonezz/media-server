@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-use super::{BitCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource};
+use super::{BitCursor, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource};
 
 /// Traced bit cursor recording exact [`BitSpan`]s, [`FieldDescriptor`] pointers, and diagnostics.
 #[derive(Debug)]
@@ -92,6 +92,38 @@ impl<S: TracedBitSource> InspectBitReader<S> {
                 Err(err)
             }
         }
+    }
+
+    /// Trace a byte-aligned field of variable logical length as one node,
+    /// including any emulation prevention bytes inside its physical span.
+    /// The non-tracing cursor must start and finish on a byte boundary.
+    pub fn byte_field<T>(
+        &mut self,
+        field: FieldSpec,
+        read: impl FnOnce(&mut BitReadCursor<'_, S>) -> WireCodecResult<T>,
+        render: impl FnOnce(&T, BitSpan) -> (SyntaxValue, Option<Cow<'static, str>>),
+    ) -> WireCodecResult<T> {
+        let (value, span) = self.read_spanned(field, BitCoding::Blob, |source| {
+            if !source.is_byte_aligned() {
+                return Err(WireCodecError::InvalidData("unaligned byte field start"));
+            }
+            let value = read(&mut BitReadCursor::new(source))?;
+            if !source.is_byte_aligned() {
+                return Err(WireCodecError::InvalidData("unaligned byte field end"));
+            }
+            Ok(value)
+        })?;
+        let (raw, meaning) = render(&value, span);
+        self.builder.push_node(
+            field.descriptor(),
+            None,
+            span,
+            BitCoding::Blob,
+            raw,
+            meaning,
+            NodeStatus::Ok,
+        );
+        Ok(value)
     }
 
     fn trace_primitive<T, F>(

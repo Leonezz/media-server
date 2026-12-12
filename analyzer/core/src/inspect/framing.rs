@@ -1,27 +1,23 @@
 //! Inspect the container in packet coordinates, then offset the codec trace once.
+use crate::{
+    AnalysisSession, CodecKind, InspectTarget,
+    ingest::ivf::{IvfFrame, IvfHeader},
+};
 use codec_av1::obu::Av1ObuStream;
+use codec_h26x::annexb::AnnexB;
 use codec_h264::nalu::NalUnit;
 use codec_hevc::nalu::HevcNalUnit;
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::superframe::Vp9Superframe;
 use tokio_util::bytes::Bytes;
-use wire_codec::{
-    ByteCursor, StructSchema, SyntaxTree, WireCodecError, WireCodecResult, WireInspect, WireSchema,
-};
-
-use crate::{
-    AnalysisSession, CodecKind, InspectTarget,
-    ingest::{
-        annexb::start_code_len,
-        ivf::{IvfFrame, IvfHeader},
-    },
-};
+use wire_codec::{SyntaxTree, WireInspect, WireInspectWith};
 
 pub(super) fn inspect(
     session: &AnalysisSession,
     target: InspectTarget,
     slice: &Bytes,
     frame: Option<crate::FrameId>,
+    parameters: &super::VideoParameters,
 ) -> (Bytes, SyntaxTree, Option<String>) {
     let (raw, mut tree, error) = match target {
         InspectTarget::IvfHeader => {
@@ -53,8 +49,10 @@ pub(super) fn inspect(
         },
     };
     let (subtree, codec_error) = match codec {
-        Some(CodecKind::H264) => super::trace(NalUnit::inspect_bytes(body)),
-        Some(CodecKind::Hevc) => super::trace(HevcNalUnit::inspect_bytes(body)),
+        Some(CodecKind::H264) => super::trace(NalUnit::inspect_bytes_with(body, parameters.avc())),
+        Some(CodecKind::Hevc) => {
+            super::trace(HevcNalUnit::inspect_bytes_with(body, parameters.hevc()))
+        }
         Some(CodecKind::Vp8) => super::trace(Vp8Frame::inspect_bytes(body)),
         Some(CodecKind::Vp9) => super::trace(Vp9Superframe::inspect_sample(body)),
         Some(CodecKind::Av1) => super::trace(Av1ObuStream::inspect_bytes(body)),
@@ -62,29 +60,6 @@ pub(super) fn inspect(
     };
     tree.mount_subtree(payload.id, offset, subtree);
     (raw, tree, error.or(codec_error))
-}
-
-#[derive(WireSchema)]
-#[wire(name = "annex_b")]
-#[wire_transient(start_code, hex)]
-#[wire_transient(payload)]
-struct AnnexB;
-
-impl WireInspect for AnnexB {
-    type Error = WireCodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> WireCodecResult<Self> {
-        let mut prefix = [0; 4];
-        let n = c.peek_up_to(&mut prefix);
-        let len = start_code_len(&prefix[..n]);
-        // The ingester also accepts a single bare NAL with a file extension hint.
-        if len != 0 {
-            c.bytes(Self::F.start_code, len)?;
-        }
-        c.bytes(Self::F.payload, c.remaining().max(1))?;
-        Ok(Self)
-    }
 }
 
 #[cfg(test)]

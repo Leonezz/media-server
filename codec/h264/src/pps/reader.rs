@@ -38,8 +38,13 @@ impl SliceGroupMapType0 {
         num_slice_groups_minus1: usize,
     ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
-        let mut run_length_minus1 = Vec::with_capacity(num_slice_groups_minus1);
-        for _ in 0..num_slice_groups_minus1 {
+        // H.264 §7.3.2.2: type 0 signals a run for every group, including
+        // the last. Type 2 below instead leaves the final group implicit.
+        if num_slice_groups_minus1 > 7 {
+            return Err(H264CodecError::SyntaxError("too many slice groups".into()));
+        }
+        let mut run_length_minus1 = Vec::with_capacity(num_slice_groups_minus1 + 1);
+        for _ in 0..=num_slice_groups_minus1 {
             run_length_minus1.push(cursor.ue(f.run_length_minus1)?);
         }
         Ok(Self { run_length_minus1 })
@@ -156,11 +161,23 @@ impl MoreData {
         cursor: &mut C,
         chroma_format_idc: ChromaFormatIdc,
     ) -> Result<Self, H264CodecError> {
+        Self::read_optional_chroma(cursor, Some(chroma_format_idc))
+    }
+
+    fn read_optional_chroma<C: BitCursor>(
+        cursor: &mut C,
+        chroma_format_idc: Option<ChromaFormatIdc>,
+    ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
         let transform_8x8_flag = cursor.bit(f.transform_8x8_flag)?;
         let pic_scaling_matrix_present_flag = cursor.bit(f.pic_scaling_matrix_present_flag)?;
         let pic_scaling_matrix = if pic_scaling_matrix_present_flag {
             let extra = if transform_8x8_flag {
+                let chroma_format_idc = chroma_format_idc.ok_or_else(|| {
+                    H264CodecError::SyntaxError(
+                        "missing SPS chroma format for PPS scaling lists".into(),
+                    )
+                })?;
                 if !matches!(chroma_format_idc, ChromaFormatIdc::Chroma444) {
                     2usize
                 } else {
@@ -216,6 +233,13 @@ impl Pps {
         chroma_format_idc: ChromaFormatIdc,
         cursor: &mut C,
     ) -> Result<Self, H264CodecError> {
+        Self::read_optional_chroma(Some(chroma_format_idc), cursor)
+    }
+
+    fn read_optional_chroma<C: BitCursor + RbspBitCursor>(
+        chroma_format_idc: Option<ChromaFormatIdc>,
+        cursor: &mut C,
+    ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
         let pic_parameter_set_id =
             ue_u8_cursor(cursor, f.pic_parameter_set_id, "pic_parameter_set_id")?;
@@ -264,7 +288,7 @@ impl Pps {
         let redundant_pic_cnt_present_flag = cursor.bit(f.redundant_pic_cnt_present_flag)?;
         let more_data = if cursor.more_rbsp_data() {
             Some(cursor.scope(f.more_data, |c| {
-                MoreData::decode_bits_with_cursor(c, chroma_format_idc)
+                MoreData::read_optional_chroma(c, chroma_format_idc)
             })?)
         } else {
             None
@@ -299,9 +323,21 @@ impl WireInspectWith<ChromaFormatIdc> for Pps {
         cursor: &mut C,
         chroma_format_idc: ChromaFormatIdc,
     ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(cursor, Some(chroma_format_idc))
+    }
+}
+
+impl WireInspectWith<Option<ChromaFormatIdc>> for Pps {
+    type Error = H264CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        chroma_format_idc: Option<ChromaFormatIdc>,
+    ) -> Result<Self, Self::Error> {
         let rem = cursor.remaining();
         cursor.rbsp_bits(Self::F.rbsp, rem, |c| {
-            Self::decode_bits_with_cursor(chroma_format_idc, c)
+            Self::read_optional_chroma(chroma_format_idc, c)
         })
     }
 }
@@ -387,5 +423,34 @@ impl Pps {
         reader: &mut RbspBitReader<'_>,
     ) -> Result<Self, H264CodecError> {
         Self::decode_bits_with_cursor(chroma_format_idc, reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nalu::NalUnit;
+
+    #[test]
+    fn interleaved_fmo_reads_the_last_run_before_reference_counts() {
+        // Three groups, map type 0, run_length_minus1 = [0, 1, 4]. The
+        // following L0 count starts at bit 17, immediately after the last run.
+        let bytes = [0xc7, 0xa2, 0xbc, 0x3f, 0x20];
+        let report = Pps::inspect_slice_with(&bytes, ChromaFormatIdc::Chroma420);
+        let pps = report.parsed.unwrap();
+        let groups = pps.num_slice_groups_minus1_positive.as_ref().unwrap();
+        let SliceGroupMapTypeRelated::Type0(runs) = &groups.slice_group_map_type_related else {
+            panic!("expected interleaved slice groups");
+        };
+        assert_eq!(runs.run_length_minus1, [0, 1, 4]);
+        let l0 = report
+            .tree
+            .find_by_path("num_ref_idx_l0_default_active_minus1")
+            .unwrap();
+        assert_eq!(l0.span.start.to_wire_bits(), 17);
+        assert_eq!(pps.num_ref_idx_10_default_active_minus1, 2);
+        assert_eq!(pps.pic_init_qp_minus26, -3);
+        assert!(pps.deblocking_filter_control_present_flag);
+        assert_eq!(NalUnit::from(&pps).body.as_ref(), &bytes);
     }
 }

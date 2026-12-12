@@ -222,6 +222,39 @@ mod tests {
     use wire_codec::{NodeStatus, WireCodecError, WireDecode, WireEncode, WireInspect};
 
     use super::*;
+    use crate::nalu_type::NALUType;
+
+    #[test]
+    fn indexes_only_fully_framed_parameter_sets_in_each_prefix() {
+        // Short opaque NALs isolate framing from RBSP parsing.
+        let data = [
+            1, 100, 0, 31, 0xff, 0xe2, 0, 2, 0x67, 0xab, 0, 3, 0x67, 0xcd, 0xef, 2, 0, 2, 0x68,
+            0x11, 0, 1, 0x68, 0xfd, 0xf8, 0xf8, 0,
+        ];
+        let entries = [
+            (NALUType::SPS, 0, 8..10),
+            (NALUType::SPS, 1, 12..15),
+            (NALUType::PPS, 0, 18..20),
+            (NALUType::PPS, 1, 22..23),
+        ];
+        for end in 0..=data.len() {
+            let count = entries
+                .iter()
+                .take_while(|entry| entry.2.end <= end)
+                .count();
+            assert_eq!(
+                AvcDecoderConfigurationRecord::parameter_set_ranges(&data[..end]),
+                &entries[..count],
+                "prefix {end}"
+            );
+        }
+        let mut empty = data;
+        empty[11] = 0;
+        assert_eq!(
+            AvcDecoderConfigurationRecord::parameter_set_ranges(&empty),
+            &entries[..1]
+        );
+    }
 
     #[test]
     fn sps_extension_count_and_bit_depth_are_checked_before_encoding() {
@@ -285,6 +318,10 @@ mod tests {
 
         let record = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
         let wire = record.encode_to_bytes().unwrap();
+        let entries = AvcDecoderConfigurationRecord::parameter_set_ranges(&wire);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(&wire[entries[0].2.clone()], sps_ebsp.as_ref());
+        assert_eq!(&wire[entries[1].2.clone()], pps_ebsp.as_ref());
         let decoded = AvcDecoderConfigurationRecord::decode_exact(wire.clone()).unwrap();
         assert_eq!(decoded.avc_profile_indication, 100);
         assert_eq!(decoded.sequence_parameter_sets.len(), 1);

@@ -58,6 +58,7 @@ pub(super) struct Payload {
     source: SourceId,
     // Same configuration transitions as the stream, in this HTTP part's coordinates.
     configs: crate::ingest::flv::FlvConfigs,
+    parameters: crate::index::parameters::ParameterTimeline,
     node: NodeId,
     indexed_end: usize,
     expanded: HashSet<NodeId>,
@@ -85,6 +86,7 @@ impl Payload {
         Some(Self {
             source: session.source_id,
             configs: Default::default(),
+            parameters: Default::default(),
             node: data.id,
             indexed_end: 0,
             expanded: HashSet::new(),
@@ -147,6 +149,18 @@ impl InspectView {
                 payload
                     .configs
                     .record(local.start, session.flv_config_at(packet.byte_range.start));
+                if packet
+                    .frame_id
+                    .and_then(|id| session.frame(id))
+                    .is_some_and(|frame| {
+                        matches!(frame.codec, crate::CodecKind::H264 | crate::CodecKind::Hevc)
+                    })
+                {
+                    payload.parameters.record(
+                        local.start,
+                        session.video_parameters(packet.frame_id, packet.byte_range.start),
+                    );
+                }
                 // Common tag types need no per-packet heap allocation.
                 let protocol = match packet.protocol.as_str() {
                     "FLV-Audio" => Cow::Borrowed("FLV-Audio"),
@@ -215,8 +229,11 @@ impl InspectView {
         }
         let span = self.tree.nodes[node.index()].span;
         let config = payload.configs.at(span.start.byte as usize);
-        let (_, tag, _) =
-            super::inspect_flv_tag_tree(&self.raw_bytes.slice(span.byte_range()), config);
+        let (_, tag, _) = super::inspect_flv_tag_tree(
+            &self.raw_bytes.slice(span.byte_range()),
+            config,
+            payload.parameters.at(span.start.byte as usize),
+        );
         if self
             .tree
             .mount_subtree(node, span.start.byte, tag)

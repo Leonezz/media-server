@@ -1,3 +1,5 @@
+pub(crate) mod parameters;
+
 use std::{ops::Range, sync::LazyLock};
 
 use imbl::{HashMap, OrdMap, OrdSet};
@@ -46,6 +48,7 @@ struct Region {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SessionIndex {
+    parameters: HashMap<TrackId, parameters::ParameterTimeline>,
     frame_issues: HashMap<FrameId, Vec<DiagnosticId>>,
     packet_issues: HashMap<PacketId, Vec<DiagnosticId>>,
     configs: HashMap<TrackId, SnapshotVec<FrameId>>,
@@ -72,6 +75,7 @@ impl SessionIndex {
     /// The same path builds a recording from scratch or extends a frozen live index.
     pub(crate) fn build(
         format: InputFormat,
+        source: &crate::ByteSource,
         draft: &IngestDraft,
         issues: &SnapshotVec<DiagnosticIssue>,
         base: Option<&AnalysisSession>,
@@ -108,6 +112,30 @@ impl SessionIndex {
         }
 
         for frame in draft.frames.range(base.map_or(0, |s| s.frames.len())..) {
+            if matches!(frame.codec, crate::CodecKind::H264 | crate::CodecKind::Hevc) {
+                for unit in frame
+                    .sub_units
+                    .iter()
+                    .filter_map(|id| draft.sub_units.get(id.0 as usize))
+                {
+                    if parameters::is_parameter_unit(&unit.kind) {
+                        index
+                            .parameters
+                            .entry(frame.track_id)
+                            .or_default()
+                            .observe(source, unit);
+                        // The record already includes the SPS/PPS sub-units exposed
+                        // for navigation. Do not apply them a second time.
+                        if matches!(
+                            unit.kind,
+                            crate::SubUnitKind::AvcDecoderConfig
+                                | crate::SubUnitKind::HevcDecoderConfig
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
             if !fragmented(format, frame) {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));
             }

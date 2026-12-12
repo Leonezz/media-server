@@ -1,6 +1,10 @@
 use std::ops::Range;
 
 use codec_av1::av1c::Av1CodecConfigurationRecord;
+use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
+};
 use codec_opus::{
     head::{OpusChannelMapping, OpusHead},
     packet::OpusPacketSummary,
@@ -403,13 +407,17 @@ fn process_decoded_flv_tag(
                 if is_seq_hdr {
                     match codec {
                         CodecKind::H264 => {
-                            if let Ok(avcc) = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::decode_exact(body.clone()) {
-                                config.avcc_len_size = avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
+                            if let Ok(avcc) =
+                                AvcDecoderConfigurationRecord::decode_exact(body.clone())
+                            {
+                                config.avcc_len_size =
+                                    avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
                                 draft.container_configs.flv.record(tag_range.start, config);
                                 if let Some(sps) = avcc.sequence_parameter_sets.first() {
                                     let track = &mut draft.tracks[track_id.0 as usize];
                                     track.width = Some(sps.parameter_set.get_video_width() as u32);
-                                    track.height = Some(sps.parameter_set.get_video_height() as u32);
+                                    track.height =
+                                        Some(sps.parameter_set.get_video_height() as u32);
                                     track.decoder_config = Some(body.clone());
                                 }
                             } else {
@@ -1034,156 +1042,66 @@ fn split_length_prefixed_sub_units(
     out_ids: &mut Vec<SubUnitId>,
     frame_corrupted: &mut bool,
 ) {
-    let width = len_size as usize;
-    let slice = &payload[..];
-    let mut pos = 0usize;
-
-    while pos < slice.len() {
-        if pos + width > slice.len() {
-            *frame_corrupted = true;
-            break;
-        }
-        let mut nalu_len = 0usize;
-        for &b in &slice[pos..pos + width] {
-            nalu_len = (nalu_len << 8) | b as usize;
-        }
-        pos += width;
-        if nalu_len == 0 {
-            continue;
-        }
-        if pos + nalu_len > slice.len() {
-            *frame_corrupted = true;
-            let clamped = pos..slice.len();
-            if !clamped.is_empty() {
-                push_nalu_subunit(
-                    payload_file_start + clamped.start,
-                    &slice[clamped],
-                    is_hevc,
-                    frame_id,
-                    sub_units,
-                    out_ids,
-                );
+    for unit in length_prefixed_nalus(payload, len_size) {
+        let complete = matches!(unit, LengthPrefixedNalu::Complete(_));
+        let range = match unit {
+            LengthPrefixedNalu::Complete(range) => range,
+            LengthPrefixedNalu::Truncated(range) => {
+                *frame_corrupted = true;
+                range
             }
-            break;
+            LengthPrefixedNalu::TruncatedPrefix(_) | LengthPrefixedNalu::InvalidWidth(_) => {
+                *frame_corrupted = true;
+                break;
+            }
+        };
+        if !range.is_empty() {
+            let id = SubUnitId(sub_units.len() as u32);
+            let (mut unit, _) = super::index_nalu(
+                id,
+                frame_id,
+                payload_file_start + range.start,
+                &payload[range],
+                is_hevc,
+            );
+            if !complete {
+                // Keep the bytes and the codec inspector, but never publish a
+                // partial parameter set as state for subsequent pictures.
+                unit.kind = SubUnitKind::RawPayload;
+                unit.label.insert_str(0, "Truncated ");
+            }
+            sub_units.push(unit);
+            out_ids.push(id);
         }
-        let nalu_bytes = &slice[pos..pos + nalu_len];
-        push_nalu_subunit(
-            payload_file_start + pos,
-            nalu_bytes,
-            is_hevc,
-            frame_id,
-            sub_units,
-            out_ids,
-        );
-        pos += nalu_len;
     }
 }
 
-pub(crate) fn extract_avcc_ps_subunits(
+fn extract_avcc_ps_subunits(
     payload_file_start: usize,
     avcc: &[u8],
     frame_id: FrameId,
     sub_units: &mut crate::SnapshotVec<SubUnit>,
     out_ids: &mut Vec<SubUnitId>,
 ) {
-    if avcc.len() < 7 {
-        return;
-    }
-    let num_sps = (avcc[5] & 0x1f) as usize;
-    let mut pos = 6usize;
-    for idx in 0..num_sps {
-        if pos + 2 > avcc.len() {
-            return;
-        }
-        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
-        pos += 2;
-        if len == 0 || pos + len > avcc.len() {
-            return;
-        }
-        let sub_id = SubUnitId(sub_units.len() as u32);
-        sub_units.push(SubUnit {
-            id: sub_id,
-            frame_id,
-            kind: SubUnitKind::H264Nalu { nal_type: 7 },
-            label: format!("H.264 SPS #{idx} ({len}B)"),
-            byte_range: (payload_file_start + pos)..(payload_file_start + pos + len),
-            inspect_target: InspectTarget::H264Sps,
-        });
-        out_ids.push(sub_id);
-        pos += len;
-    }
-    if pos >= avcc.len() {
-        return;
-    }
-    let num_pps = avcc[pos] as usize;
-    pos += 1;
-    for idx in 0..num_pps {
-        if pos + 2 > avcc.len() {
-            return;
-        }
-        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
-        pos += 2;
-        if len == 0 || pos + len > avcc.len() {
-            return;
-        }
-        let sub_id = SubUnitId(sub_units.len() as u32);
-        sub_units.push(SubUnit {
-            id: sub_id,
-            frame_id,
-            kind: SubUnitKind::H264Nalu { nal_type: 8 },
-            label: format!("H.264 PPS #{idx} ({len}B)"),
-            byte_range: (payload_file_start + pos)..(payload_file_start + pos + len),
-            inspect_target: InspectTarget::H264Pps,
-        });
-        out_ids.push(sub_id);
-        pos += len;
-    }
-}
-
-pub(crate) fn push_nalu_subunit(
-    file_start: usize,
-    nalu_bytes: &[u8],
-    is_hevc: bool,
-    frame_id: FrameId,
-    sub_units: &mut crate::SnapshotVec<SubUnit>,
-    out_ids: &mut Vec<SubUnitId>,
-) {
-    let range = file_start..(file_start + nalu_bytes.len());
-    let sub_id = SubUnitId(sub_units.len() as u32);
-    let first = nalu_bytes.first().copied().unwrap_or(0);
-
-    if is_hevc {
-        let nal_type = (first & 0x7e) >> 1;
-        let label = format!("HEVC NALU type {nal_type} ({}B)", nalu_bytes.len());
-        sub_units.push(SubUnit {
-            id: sub_id,
-            frame_id,
-            kind: SubUnitKind::HevcNalu { nal_type },
-            label,
-            byte_range: range,
-            inspect_target: InspectTarget::HevcNalu,
-        });
-    } else {
-        let nal_type = first & 0x1f;
-        let (target, kind_name) = match nal_type {
-            7 => (InspectTarget::H264Sps, "SPS"),
-            8 => (InspectTarget::H264Pps, "PPS"),
-            5 => (InspectTarget::H264Nalu, "IDR Slice"),
-            1 => (InspectTarget::H264Nalu, "Non-IDR Slice"),
-            6 => (InspectTarget::H264Nalu, "SEI"),
-            9 => (InspectTarget::H264Nalu, "AUD"),
-            _ => (InspectTarget::H264Nalu, "NALU"),
+    for (kind, idx, range) in AvcDecoderConfigurationRecord::parameter_set_ranges(avcc) {
+        let (name, target) = match kind {
+            NALUType::SPS => ("SPS", InspectTarget::H264Sps),
+            NALUType::PPS => ("PPS", InspectTarget::H264Pps),
+            _ => continue,
         };
+        let id = SubUnitId(sub_units.len() as u32);
         sub_units.push(SubUnit {
-            id: sub_id,
+            id,
             frame_id,
-            kind: SubUnitKind::H264Nalu { nal_type },
-            label: format!("H.264 {kind_name} (type {nal_type}, {}B)", nalu_bytes.len()),
-            byte_range: range,
+            kind: SubUnitKind::H264Nalu {
+                nal_type: kind.into(),
+            },
+            label: format!("H.264 {name} #{idx} ({}B)", range.len()),
+            byte_range: payload_file_start + range.start..payload_file_start + range.end,
             inspect_target: target,
         });
+        out_ids.push(id);
     }
-    out_ids.push(sub_id);
 }
 
 #[cfg(test)]

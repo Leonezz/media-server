@@ -406,12 +406,220 @@ mod tests {
     }
 
     #[test]
+    fn pps_drilldown_uses_the_sps_in_its_own_configuration_record() {
+        use codec_h264::{
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit,
+            sps::chroma_format_idc::ChromaFormatIdc,
+        };
+        use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode, WireEncode};
+
+        let demo =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let bytes = demo
+            .tracks
+            .iter()
+            .find(|t| t.codec == CodecKind::H264)
+            .unwrap()
+            .decoder_config
+            .clone()
+            .unwrap();
+        let mut record = AvcDecoderConfigurationRecord::decode_from_bytes(bytes).unwrap();
+        let sps = &mut record.sequence_parameter_sets[0].parameter_set;
+        let pps = &mut record.picture_parameter_sets[0].parameter_set;
+        pps.more_data = None;
+        let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        // Both records reuse the same IDs, but have different scaling list counts.
+        for (chroma, count) in [
+            (ChromaFormatIdc::Chroma420, 8),
+            (ChromaFormatIdc::Chroma444, 12),
+        ] {
+            let profile = sps.profile_idc_related.as_mut().unwrap();
+            profile.chroma_format_idc = chroma;
+            profile.separate_colour_plane_flag = (count == 12).then_some(false);
+            let sps_bytes = NalUnit::from(&*sps).encode_to_bytes().unwrap();
+            let mut w = MsbBitWriter::new();
+            pps.encode_bits(&mut w).unwrap();
+            w.write_bit(true);
+            w.write_bit(true);
+            w.write_bits(count, 0).unwrap();
+            w.write_se(2).unwrap();
+            w.write_rbsp_trailing_bits();
+            let pps_bytes = [&[0x68][..], &w.into_ebsp_bytes()].concat();
+            let mut avcc = vec![1, 100, 0, 31, 0xff, 0xe1];
+            avcc.extend_from_slice(&(sps_bytes.len() as u16).to_be_bytes());
+            avcc.extend_from_slice(&sps_bytes);
+            avcc.push(1);
+            avcc.extend_from_slice(&(pps_bytes.len() as u16).to_be_bytes());
+            avcc.extend_from_slice(&pps_bytes);
+            push_video_tag(&mut file, 0, b"\x17\0\0\0\0", &avcc);
+        }
+        let session = AnalysisSession::from_bytes("pps.flv", file.into(), None).unwrap();
+        for i in [1, 0] {
+            let pps = session
+                .sub_units_of(session.frames[i].id)
+                .into_iter()
+                .find(|u| u.inspect_target == InspectTarget::H264Pps)
+                .unwrap();
+            let lineage = session.resolve_lineage(EntityAnchor::SubUnit(pps.id));
+            let view = inspect_lineage_node(&session, lineage.active_node().unwrap()).unwrap();
+            assert_eq!(view.target, InspectTarget::H264Pps);
+            assert_eq!(view.error_message, None);
+            assert_eq!(
+                view.tree
+                    .find_by_path("second_chroma_qp_index_offset")
+                    .unwrap()
+                    .value,
+                SyntaxValue::Int(2)
+            );
+        }
+    }
+
+    #[test]
+    fn slice_context_is_bound_to_nal_order_across_tags_and_lazy_http() {
+        use codec_h264::{
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit,
+        };
+        use wire_codec::{WireDecode, WireEncode};
+
+        let sample =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let bytes = sample
+            .tracks
+            .iter()
+            .find(|t| t.codec == CodecKind::H264)
+            .unwrap()
+            .decoder_config
+            .clone()
+            .unwrap();
+        let mut config = AvcDecoderConfigurationRecord::decode_from_bytes(bytes).unwrap();
+        let sps = &mut config.sequence_parameter_sets[0].parameter_set;
+        sps.log2_max_frame_num_minus4 = 0;
+        sps.pic_order_cnt_type = 2;
+        sps.log2_max_pic_order_cnt_lsb_minus4 = None;
+        let pps = &mut config.picture_parameter_sets[0].parameter_set;
+        pps.pic_init_qp_minus26 = 0;
+        pps.deblocking_filter_control_present_flag = true;
+        pps.redundant_pic_cnt_present_flag = false;
+        // Both IDRs reference PPS 0, with frame_num = 0, idr_pic_id = 0,
+        // slice_qp_delta = 0 and disable_deblocking_filter_idc = 1.
+        let short: &[u8] = &[0x65, 0xb8, 0x4a, 0x80];
+        let long: &[u8] = &[0x65, 0xb8, 0x04, 0xa8];
+        let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        let coded = |file: &mut Vec<u8>, units: &[&[u8]]| {
+            let mut payload = Vec::new();
+            for unit in units {
+                payload.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+                payload.extend_from_slice(unit);
+            }
+            push_video_tag(file, 0, b"\x17\x01\0\0\0", &payload);
+        };
+        // Same timestamp throughout. A future avcC must never supply missing state.
+        coded(&mut file, &[short]);
+        push_video_tag(
+            &mut file,
+            0,
+            b"\x17\0\0\0\0",
+            &config.encode_to_bytes().unwrap(),
+        );
+        coded(&mut file, &[short]);
+        let sps = &mut config.sequence_parameter_sets[0].parameter_set;
+        sps.log2_max_frame_num_minus4 = 4;
+        let updated = NalUnit::from(&*sps).encode_to_bytes().unwrap();
+        coded(&mut file, &[short, &updated, long]);
+        coded(&mut file, &[long]);
+        config.sequence_parameter_sets[0]
+            .parameter_set
+            .log2_max_frame_num_minus4 = 0;
+        config.picture_parameter_sets[0]
+            .parameter_set
+            .pic_init_qp_minus26 = 3;
+        push_video_tag(
+            &mut file,
+            0,
+            b"\x17\0\0\0\0",
+            &config.encode_to_bytes().unwrap(),
+        );
+        coded(&mut file, &[short]);
+
+        let source = ByteSource::from_bytes("slices.flv", file.into());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        let http = push_flv_chunk(&mut draft, source.as_slice(), 13..source.len());
+        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv)
+            .snapshot(source, &mut draft);
+        let stack = session.resolve_lineage(EntityAnchor::Transport(TransportId(0)));
+        let mut chunk = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        for (i, expected) in [
+            (6, &[(4, 29)][..]),
+            (4, &[(8, 26)][..]),
+            (3, &[(4, 26), (8, 26)][..]),
+            (2, &[(4, 26)][..]),
+            (0, &[][..]),
+        ] {
+            let packet = &session.packets[i];
+            let stack = session.resolve_lineage(EntityAnchor::Packet(packet.id));
+            let tag = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            let node = chunk
+                .transport_packet_nodes()
+                .find(|&(_, id)| id == packet.id)
+                .unwrap()
+                .0;
+            let before = chunk.tree.nodes.len();
+            assert!(chunk.expand_transport_packet(node));
+            let offset = http.data_range.start + packet.byte_range.start;
+            let fields = |nodes: &[wire_codec::SyntaxNode]| {
+                let widths = nodes
+                    .iter()
+                    .filter(|n| n.name() == "frame_num")
+                    .map(|n| n.span.effective_bits);
+                let qps =
+                    nodes
+                        .iter()
+                        .filter(|n| n.name() == "slice_qp_y")
+                        .map(|n| match n.value {
+                            SyntaxValue::Int(qp) => qp,
+                            _ => panic!("expected derived QP"),
+                        });
+                widths.zip(qps).collect::<Vec<_>>()
+            };
+            assert_eq!(fields(&tag.tree.nodes), expected, "tag {i}");
+            assert_eq!(
+                fields(&chunk.tree.nodes[before..]),
+                expected,
+                "HTTP packet {i}"
+            );
+            let slices = session
+                .sub_units_of(packet.frame_id.unwrap())
+                .into_iter()
+                .filter(|s| s.inspect_target == InspectTarget::H264Nalu);
+            for (index, slice) in slices.enumerate() {
+                let stack = session.resolve_lineage(EntityAnchor::SubUnit(slice.id));
+                let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+                assert!(view.tree.find_by_path("pic_parameter_set_id").is_some());
+                if i == 0 {
+                    assert!(view.tree.find_by_path("frame_num").is_none());
+                    continue;
+                }
+                assert_eq!(fields(&view.tree.nodes), [expected[index]]);
+                let field = view.tree.find_by_path("frame_num").unwrap();
+                let absolute = field.span.shifted_bytes(
+                    (offset + slice.byte_range.start - packet.byte_range.start) as u32,
+                );
+                let BitHit::Node(hit) = chunk.tree.node_at_bit(absolute.start) else {
+                    panic!("expected frame_num")
+                };
+                assert_eq!(chunk.tree.get(hit).unwrap().name(), "frame_num");
+                assert_eq!(chunk.tree.get(hit).unwrap().span, absolute);
+            }
+        }
+    }
+
+    #[test]
     fn enhanced_flv_hevc_exposes_hvcc_sps_and_two_byte_coded_frames_x() {
         use std::num::NonZeroU32;
 
         use codec_hevc::{
             hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize},
-            params::HevcSps,
+            params::{HevcPps, HevcSps},
         };
         use wire_codec::WireEncode;
 
@@ -423,7 +631,7 @@ mod tests {
         let mut hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
             vec![],
             vec![sps.to_nalu().encode_to_bytes().unwrap()],
-            vec![],
+            vec![HevcPps::default().to_nalu().encode_to_bytes().unwrap()],
             &sps,
         );
         hvcc.length_size = HevcNaluLengthSize::TwoBytes;
@@ -433,9 +641,9 @@ mod tests {
             &mut flv,
             40,
             b"\x93hvc1",
-            b"\0\x03\x46\x01\x50\0\x04\x26\x01\xaa\xbb",
+            b"\0\x03\x46\x01\x50\0\x04\x26\x01\xaf\xbb",
         );
-        let session = assert_video_packet_offsets(flv, CodecKind::Hevc, &[2]);
+        let session = assert_video_packet_offsets(flv.clone(), CodecKind::Hevc, &[2]);
         let config = session.resolve_lineage(EntityAnchor::Packet(PacketId(0)));
         let view = inspect_lineage_node(&session, config.active_node().unwrap()).unwrap();
         let width = view
@@ -443,6 +651,36 @@ mod tests {
             .find_by_path("sps_rbsp.pic_width_in_luma_samples")
             .unwrap();
         assert_eq!(width.value, SyntaxValue::UInt(640));
+        let coded = session.resolve_lineage(EntityAnchor::Packet(PacketId(1)));
+        let view = inspect_lineage_node(&session, coded.active_node().unwrap()).unwrap();
+        assert_eq!(
+            view.tree.find_by_path("slice_type").unwrap().value,
+            SyntaxValue::UInt(2)
+        );
+        assert_eq!(
+            view.tree.find_by_path("slice_qp_y").unwrap().value,
+            SyntaxValue::Int(26)
+        );
+        assert_eq!(
+            view.tree.find_by_path("pic_type").unwrap().value,
+            SyntaxValue::UInt(2)
+        );
+
+        // A truncated PPS has enough bits to change num_extra_slice_header_bits.
+        // It remains inspectable, but must not replace the last complete PPS.
+        push_video_tag(&mut flv, 80, b"\x93hvc1", b"\0\x08\x44\x01\xc2");
+        push_video_tag(&mut flv, 120, b"\x93hvc1", b"\0\x04\x26\x01\xaf\xbb");
+        let session = AnalysisSession::from_bytes("short.flv", flv.into(), None).unwrap();
+        assert!(session.frames[2].is_corrupted);
+        let partial = session.sub_units_of(session.frames[2].id)[0];
+        assert_eq!(partial.inspect_target, InspectTarget::HevcNalu);
+        assert_eq!(partial.byte_range.len(), 3);
+        let stack = session.resolve_lineage(EntityAnchor::Packet(PacketId(3)));
+        let next = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(
+            next.tree.find_by_path("slice_type").unwrap().value,
+            SyntaxValue::UInt(2)
+        );
     }
 
     #[test]

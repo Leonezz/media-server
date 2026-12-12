@@ -16,6 +16,7 @@ use crate::{
         HevcConstraintFlags, HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcProfileTierLevel,
         HevcTier,
     },
+    slice::HevcParameterSets,
 };
 
 pub const HVCC_CONFIGURATION_VERSION: u8 = 1;
@@ -69,6 +70,19 @@ impl WireInspectWith<u8> for HvccNaluStream {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, length_size: u8) -> HevcCodecResult<Self> {
+        Self::decode_wire_with(c, (length_size, &HevcParameterSets::default()))
+    }
+}
+
+impl WireInspectWith<(u8, &HevcParameterSets)> for HvccNaluStream {
+    type Error = HevcCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        (length_size, sets): (u8, &HevcParameterSets),
+    ) -> HevcCodecResult<Self> {
+        let mut active = Cow::Borrowed(sets);
         if !(1..=4).contains(&length_size) {
             return Err(WireCodecError::InvalidData("invalid HEVC NAL length field width").into());
         }
@@ -83,8 +97,14 @@ impl WireInspectWith<u8> for HvccNaluStream {
                     HevcNaluLengthSize::TwoBytes => usize::from(entry.u16_be(f.nalu_length)?),
                     HevcNaluLengthSize::FourBytes => entry.u32_be(f.nalu_length)? as usize,
                 };
-                entry.sub_bytes(f.nalu, len, HevcNalUnit::decode_wire)
+                entry.sub_bytes(f.nalu, len, |nc| {
+                    HevcNalUnit::decode_wire_with(nc, active.as_ref())
+                })
             })?;
+            if C::TRACING && nalu.header.nal_unit_type.is_parameter_set() {
+                // Only following NALs see an in-band update. Keep the caller's snapshot immutable.
+                active.to_mut().observe(&nalu);
+            }
             nalus.push(nalu);
         }
         Ok(Self { nalus })

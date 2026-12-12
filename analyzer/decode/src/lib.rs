@@ -251,6 +251,26 @@ mod tests {
             .expect("has recovery IDR");
         assert_ne!(first_idr.id, recovery_idr.id);
 
+        // Verify the same bytes consumed by the decoder can be inspected as
+        // complete I/P headers, including the second configuration epoch.
+        for frame in [first_idr, first_clean_p, recovery_idr] {
+            let stack = session.resolve_lineage(analyzer_core::EntityAnchor::Frame(frame.id));
+            let tag = stack.slots[0].active_node().unwrap();
+            let view = analyzer_core::inspect_lineage_node(&session, tag).unwrap();
+            for name in ["slice_type", "frame_num", "slice_qp_delta", "slice_qp_y"] {
+                assert!(
+                    view.tree.find_by_path(name).is_some(),
+                    "Missing {name} in frame {:?}: {:?}",
+                    frame.id,
+                    view.tree.diagnostics
+                );
+            }
+            assert_eq!(
+                view.tree.find_by_path("idr_pic_id").is_some(),
+                frame.kind == FrameKind::VideoKey
+            );
+        }
+
         let mut hybrid = HybridVideoDecoder::new();
 
         let DecodeState::Ready(f0) = hybrid.decode_frame(&session, first_idr.id) else {

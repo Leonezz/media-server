@@ -62,29 +62,35 @@ pub const H264_NALU_TYPE_U8_MASK: u8 = 0b11111;
 impl TryFrom<u8> for NALUType {
     type Error = H264CodecError;
     fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Ok(Self::from_header_byte(value))
+    }
+}
+
+impl NALUType {
+    /// Extract the type without requiring the rest of the NAL to be valid.
+    pub const fn from_header_byte(value: u8) -> Self {
         match value & H264_NALU_TYPE_U8_MASK {
-            1 => Ok(Self::NonIDRSlice),
-            2 => Ok(Self::DataPartitionASlice),
-            3 => Ok(Self::DataPartitionBSlice),
-            4 => Ok(Self::DataPartitionCSlice),
-            5 => Ok(Self::IDRSlice),
-            6 => Ok(Self::SEI),
-            7 => Ok(Self::SPS),
-            8 => Ok(Self::PPS),
-            9 => Ok(Self::AccessUnitDelimiter),
-            10 => Ok(Self::EndOfSequence),
-            11 => Ok(Self::EndOfStream),
-            12 => Ok(Self::FillerData),
-            13 => Ok(Self::SPSExtension),
-            14 => Ok(Self::PrefixNALU),
-            15 => Ok(Self::SubsetSPS),
-            16 => Ok(Self::DPS),
-            19 => Ok(Self::SliceWithoutPartitioning),
-            20 => Ok(Self::SliceExtension),
-            21 => Ok(Self::SliceExtensionForDepthViewOr3DAVCTextureView),
-            v if v == 0 || (24..=31).contains(&v) => Ok(Self::Unspecified(v)),
-            v if (17..=18).contains(&v) || (22..=23).contains(&v) => Ok(Self::Reserved(v)),
-            v => Err(H264CodecError::UnknownNaluType(v)),
+            1 => Self::NonIDRSlice,
+            2 => Self::DataPartitionASlice,
+            3 => Self::DataPartitionBSlice,
+            4 => Self::DataPartitionCSlice,
+            5 => Self::IDRSlice,
+            6 => Self::SEI,
+            7 => Self::SPS,
+            8 => Self::PPS,
+            9 => Self::AccessUnitDelimiter,
+            10 => Self::EndOfSequence,
+            11 => Self::EndOfStream,
+            12 => Self::FillerData,
+            13 => Self::SPSExtension,
+            14 => Self::PrefixNALU,
+            15 => Self::SubsetSPS,
+            16 => Self::DPS,
+            19 => Self::SliceWithoutPartitioning,
+            20 => Self::SliceExtension,
+            21 => Self::SliceExtensionForDepthViewOr3DAVCTextureView,
+            v @ (17..=18 | 22..=23) => Self::Reserved(v),
+            v => Self::Unspecified(v),
         }
     }
 }

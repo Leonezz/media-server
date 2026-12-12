@@ -7,6 +7,7 @@ pub mod nalu_type;
 pub mod pps;
 pub mod reader;
 pub mod scaling_list;
+pub mod slice;
 pub mod sps;
 pub mod sps_ext;
 pub mod vui;

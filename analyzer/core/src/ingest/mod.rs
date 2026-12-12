@@ -1,9 +1,15 @@
 use std::ops::Range;
 
+use codec_h264::nalu_type::NALUType;
+use codec_hevc::nalu::HevcNaluType;
+
 use crate::{
     detect::InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
-    model::{MediaFrame, MediaTrack, PacketRecord, SignalingEvent, SubUnit, TransportEvent},
+    model::{
+        FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketRecord, SignalingEvent,
+        SubUnit, SubUnitId, SubUnitKind, TransportEvent,
+    },
     source::ByteSource,
 };
 
@@ -51,4 +57,67 @@ pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult
             "unrecognized input format".to_owned(),
         )),
     }
+}
+
+/// Project a codec NAL onto the shared Annex B / length-prefixed media index.
+fn index_nalu(
+    id: SubUnitId,
+    frame_id: FrameId,
+    start: usize,
+    bytes: &[u8],
+    is_hevc: bool,
+) -> (SubUnit, FrameKind) {
+    let len = bytes.len();
+    let first = bytes[0];
+    let (kind, inspect_target, label, frame_kind) = if is_hevc {
+        let ty = HevcNaluType::from_header_byte(first);
+        let nal_type = ty.as_u8();
+        let frame_kind = if ty.is_parameter_set() {
+            FrameKind::Config
+        } else if ty.is_idr() || ty == HevcNaluType::CraNut {
+            FrameKind::VideoKey
+        } else {
+            FrameKind::VideoDelta
+        };
+        (
+            SubUnitKind::HevcNalu { nal_type },
+            InspectTarget::HevcNalu,
+            format!("HEVC NALU type {nal_type} ({len}B)"),
+            frame_kind,
+        )
+    } else {
+        let ty = NALUType::from_header_byte(first);
+        let nal_type = u8::from(ty);
+        let (target, name) = match ty {
+            NALUType::SPS => (InspectTarget::H264Sps, "SPS"),
+            NALUType::PPS => (InspectTarget::H264Pps, "PPS"),
+            NALUType::IDRSlice => (InspectTarget::H264Nalu, "IDR Slice"),
+            NALUType::NonIDRSlice => (InspectTarget::H264Nalu, "Non-IDR Slice"),
+            NALUType::SEI => (InspectTarget::H264Nalu, "SEI"),
+            NALUType::AccessUnitDelimiter => (InspectTarget::H264Nalu, "AUD"),
+            _ => (InspectTarget::H264Nalu, "NALU"),
+        };
+        let frame_kind = match ty {
+            NALUType::SPS | NALUType::PPS | NALUType::SPSExtension => FrameKind::Config,
+            NALUType::IDRSlice => FrameKind::VideoKey,
+            _ => FrameKind::VideoDelta,
+        };
+        (
+            SubUnitKind::H264Nalu { nal_type },
+            target,
+            format!("H.264 {name} (type {nal_type}, {len}B)"),
+            frame_kind,
+        )
+    };
+    (
+        SubUnit {
+            id,
+            frame_id,
+            kind,
+            label,
+            byte_range: start..start + len,
+            inspect_target,
+        },
+        frame_kind,
+    )
 }

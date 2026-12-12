@@ -80,8 +80,7 @@ pub struct Sps {
     pub gaps_in_frame_num_value_allowed_flag: bool, // u(1)
     pub pic_width_in_mbs_minus1: u64,               // ue(v)
     pub pic_height_in_map_units_minus1: u64,        // ue(v)
-    #[allow(unused)]
-    frame_mbs_only_flag: bool,  // u(1),
+    frame_mbs_only_flag: bool,                      // u(1),
     // if !frame_mbs_only_flag {
     pub mb_adaptive_frame_field_flag: Option<bool>, // u(1)
     // }
@@ -99,6 +98,10 @@ pub struct Sps {
 }
 
 impl Sps {
+    pub fn frame_mbs_only(&self) -> bool {
+        self.frame_mbs_only_flag
+    }
+
     pub fn get_video_height(&self) -> u64 {
         let field_factor = 2u64.saturating_sub(self.frame_mbs_only_flag as u64);
         let raw_h = self

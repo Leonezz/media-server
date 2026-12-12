@@ -1,11 +1,11 @@
-use std::ops::Range;
+use codec_h26x::annexb::find_annexb_nalu_ranges;
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
-    ingest::{IngestDraft, flv::push_nalu_subunit},
+    ingest::IngestDraft,
     model::{
         CodecKind, FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId,
-        PacketRecord, TrackId, TrackKind,
+        PacketRecord, SubUnitId, TrackId, TrackKind,
     },
     source::ByteSource,
 };
@@ -56,7 +56,7 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
     for (sc_range, nalu_range) in nalu_ranges {
         let nalu_bytes = &bytes[nalu_range.clone()];
         let packet_id = PacketId(draft.packets.len() as u32);
-        let Some(&first) = nalu_bytes.first() else {
+        if nalu_bytes.is_empty() {
             // Keep a dangling or consecutive start code addressable without
             // synthesizing a picture or advancing the media clock.
             draft.packets.push(PacketRecord {
@@ -72,41 +72,16 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
                 summary: "Missing NAL unit after Annex-B start code".into(),
             });
             continue;
-        };
-        let (is_config, is_key) = if is_hevc {
-            let t = (first & 0x7e) >> 1;
-            (matches!(t, 32..=34), matches!(t, 19..=21))
-        } else {
-            let t = first & 0x1f;
-            (matches!(t, 7 | 8 | 13), t == 5)
-        };
-
-        let kind = if is_config {
-            FrameKind::Config
-        } else if is_key {
-            gop_index = gop_index.saturating_add(1);
-            FrameKind::VideoKey
-        } else {
-            FrameKind::VideoDelta
-        };
-
+        }
         let frame_id = FrameId(draft.frames.len() as u32);
-        let mut sub_units = Vec::new();
-        push_nalu_subunit(
-            nalu_range.start,
-            nalu_bytes,
-            is_hevc,
-            frame_id,
-            &mut draft.sub_units,
-            &mut sub_units,
-        );
-
+        let id = SubUnitId(draft.sub_units.len() as u32);
+        let (unit, kind) = super::index_nalu(id, frame_id, nalu_range.start, nalu_bytes, is_hevc);
+        if kind == FrameKind::VideoKey {
+            gop_index = gop_index.saturating_add(1);
+        }
+        let summary = unit.label.clone();
+        draft.sub_units.push(unit);
         let full_range = sc_range.start..nalu_range.end;
-        let summary = draft
-            .sub_units
-            .last()
-            .map(|s| s.label.clone())
-            .unwrap_or_else(|| "Annex-B NALU".to_owned());
 
         draft.packets.push(PacketRecord {
             id: packet_id,
@@ -130,57 +105,21 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
             dts_ms: frame_dts_ms,
             pts_ms: frame_dts_ms,
             cts_ms: 0,
-            duration_ms: if is_config { None } else { Some(33) },
+            duration_ms: (kind != FrameKind::Config).then_some(33),
             byte_range: full_range,
             payload_range: nalu_range,
             gop_index,
-            sub_units,
+            sub_units: vec![id],
             packet_ids: vec![packet_id],
             is_corrupted: is_hevc && nalu_bytes.len() < 2,
             is_error_propagated: false,
             summary,
         });
 
-        if !is_config {
+        if kind != FrameKind::Config {
             frame_dts_ms += 33;
         }
     }
 
     Ok(draft)
-}
-
-pub(crate) fn start_code_len(data: &[u8]) -> usize {
-    match data {
-        [0, 0, 0, 1, ..] => 4,
-        [0, 0, 1, ..] => 3,
-        _ => 0,
-    }
-}
-
-/// Returns `(start_code_range, nalu_payload_range)` pairs for every Annex-B NALU in `data`.
-pub(crate) fn find_annexb_nalu_ranges(data: &[u8]) -> Vec<(Range<usize>, Range<usize>)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut active_sc: Option<(usize, usize)> = None;
-
-    while i + 3 <= data.len() {
-        let len = start_code_len(&data[i..]);
-        if len > 0 {
-            if let Some((sc_start, nalu_start)) = active_sc {
-                out.push((sc_start..nalu_start, nalu_start..i));
-            }
-            active_sc = Some((i, i + len));
-            i += len;
-        } else {
-            i += 1;
-        }
-    }
-
-    if let Some((sc_start, nalu_start)) = active_sc {
-        out.push((sc_start..nalu_start, nalu_start..data.len()));
-    } else if out.is_empty() && !data.is_empty() {
-        out.push((0..0, 0..data.len()));
-    }
-
-    out
 }
