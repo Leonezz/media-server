@@ -138,6 +138,7 @@ codec-av1 = { path = "codec/av1" }
 amf-formats = { path = "formats/amf" }
 flv-formats = { path = "formats/flv" }
 iana-formats = { path = "formats/iana" }
+ice-formats = { path = "formats/ice" }
 moq-formats = { path = "formats/moq" }
 rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp" }

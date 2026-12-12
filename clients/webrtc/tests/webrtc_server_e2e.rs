@@ -81,7 +81,7 @@ use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
 };
-use tokio_util::bytes::Bytes;
+use tokio_util::{bytes::Bytes, sync::CancellationToken};
 use turn_server::server::TurnServer;
 use webrtc_client::{
     client::{
@@ -129,10 +129,11 @@ impl TestWebRtcEnv {
             service_bus.clone(),
         )
         .unwrap()
-        .with_observability(hub.clone());
-        tokio::spawn(async move {
-            let _ = webrtc_server.run().await;
-        });
+        .with_observability(hub.clone())
+        .prepare()
+        .await
+        .unwrap();
+        tokio::spawn(webrtc_server.run_until(CancellationToken::new()));
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let http_port = listener.local_addr().unwrap().port();
@@ -154,8 +155,6 @@ impl TestWebRtcEnv {
             let _ = http_server.serve_with_listener(listener).await;
         });
 
-        // Give WebRtcServer a moment to register ServiceBus receivers
-        sleep(Duration::from_millis(40)).await;
         Self { http_port }
     }
 
@@ -294,9 +293,12 @@ fn build_video_opus_generator(
                 film_grain_params_present: false,
             };
             let cfg = VideoConfig::from(Av1VideoConfig::from_sequence_header(&seq, None));
+            let mut keyframe = vec![0x33; 1600];
+            // show_existing_frame = 0, frame_type = KEY_FRAME, show_frame = 1.
+            keyframe[0] = 0x10;
             let obus = encode_av1_obus(&[
                 seq.to_obu().unwrap(),
-                Av1Obu::new(Av1ObuType::Frame, Bytes::from(vec![0x33; 1600])),
+                Av1Obu::new(Av1ObuType::Frame, Bytes::from(keyframe)),
             ]);
             (
                 cfg,

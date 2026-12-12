@@ -5,9 +5,9 @@ use std::{
     any::{Any, TypeId, type_name},
     collections::HashMap,
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 /// Marker trait for strongly-typed cross-server request/response pairs.
 pub trait ServiceRequest: Send + 'static {
@@ -40,10 +40,38 @@ impl<R: ServiceRequest + fmt::Debug> fmt::Debug for ServiceCall<R> {
     }
 }
 
-/// Receiver side owned by a server handling requests of type `R`.
-pub type ServiceReceiver<R> = mpsc::UnboundedReceiver<ServiceCall<R>>;
+type Registry = Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>;
 
-type ErasedSender = Box<dyn Any + Send + Sync>;
+/// A handler owns its registration, including during partial startup and cancellation.
+/// The registry lock protects only short map operations and is never held across an await.
+pub struct ServiceReceiver<R: ServiceRequest> {
+    rx: mpsc::UnboundedReceiver<ServiceCall<R>>,
+    owner: mpsc::WeakUnboundedSender<ServiceCall<R>>,
+    registry: Weak<Registry>,
+}
+
+impl<R: ServiceRequest> ServiceReceiver<R> {
+    pub async fn recv(&mut self) -> Option<ServiceCall<R>> {
+        self.rx.recv().await
+    }
+}
+
+impl<R: ServiceRequest> Drop for ServiceReceiver<R> {
+    fn drop(&mut self) {
+        let (Some(registry), Some(owner)) = (self.registry.upgrade(), self.owner.upgrade()) else {
+            return;
+        };
+        let mut guard = registry.lock().expect("service registry poisoned");
+        let key = TypeId::of::<R>();
+        if guard
+            .get(&key)
+            .and_then(|tx| tx.downcast_ref::<mpsc::UnboundedSender<ServiceCall<R>>>())
+            .is_some_and(|current| current.same_channel(&owner))
+        {
+            guard.remove(&key);
+        }
+    }
+}
 
 /// Lightweight, protocol-agnostic in-process service bus for cross-server communication
 /// (e.g., `http-server` WHIP/WHEP routes invoking `webrtc-server`, or REST admin APIs).
@@ -51,7 +79,7 @@ type ErasedSender = Box<dyn Any + Send + Sync>;
 /// Cloning `ServiceBus` is cheap and shares the same underlying service registry.
 #[derive(Clone, Default)]
 pub struct ServiceBus {
-    services: Arc<RwLock<HashMap<TypeId, ErasedSender>>>,
+    services: Arc<Registry>,
 }
 
 impl fmt::Debug for ServiceBus {
@@ -63,40 +91,48 @@ impl fmt::Debug for ServiceBus {
 impl ServiceBus {
     pub fn new() -> Self {
         Self {
-            services: Arc::new(RwLock::new(HashMap::new())),
+            services: Arc::default(),
         }
     }
 
     /// Register a handler channel for request type `R`.
     pub async fn register<R: ServiceRequest>(&self) -> ServiceBusResult<ServiceReceiver<R>> {
-        let mut guard = self.services.write().await;
+        let mut guard = self.services.lock().expect("service registry poisoned");
         let type_id = TypeId::of::<R>();
         if guard.contains_key(&type_id) {
             return Err(ServiceBusError::DuplicateService(type_name::<R>()));
         }
         let (tx, rx) = mpsc::unbounded_channel::<ServiceCall<R>>();
+        let owner = tx.downgrade();
         guard.insert(type_id, Box::new(tx));
-        Ok(rx)
+        Ok(ServiceReceiver {
+            rx,
+            owner,
+            registry: Arc::downgrade(&self.services),
+        })
     }
 
     /// Unregister the handler for request type `R`. Returns `true` if a handler was removed.
     pub async fn unregister<R: ServiceRequest>(&self) -> bool {
         self.services
-            .write()
-            .await
+            .lock()
+            .expect("service registry poisoned")
             .remove(&TypeId::of::<R>())
             .is_some()
     }
 
     /// Check whether a handler is currently registered for request type `R`.
     pub async fn has_service<R: ServiceRequest>(&self) -> bool {
-        self.services.read().await.contains_key(&TypeId::of::<R>())
+        self.services
+            .lock()
+            .expect("service registry poisoned")
+            .contains_key(&TypeId::of::<R>())
     }
 
     /// Send a request of type `R` to the registered server and await its response.
     pub async fn request<R: ServiceRequest>(&self, request: R) -> ServiceBusResult<R::Response> {
         let sender = {
-            let guard = self.services.read().await;
+            let guard = self.services.lock().expect("service registry poisoned");
             let erased = guard
                 .get(&TypeId::of::<R>())
                 .ok_or_else(|| ServiceBusError::ServiceNotFound(type_name::<R>()))?;
@@ -176,7 +212,7 @@ mod tests {
         );
 
         server_task.await.unwrap();
-        assert!(bus.unregister::<MockWhipOffer>().await);
+        assert!(!bus.has_service::<MockWhipOffer>().await);
         assert!(matches!(
             bus.request(MockWhipOffer {
                 sdp: "v=0".to_string(),
@@ -187,7 +223,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_service_bus_channel_closed_and_response_dropped() {
+    async fn test_service_bus_closed_handler_and_response_dropped() {
         let bus = ServiceBus::new();
         let rx = bus.register::<MockWhipOffer>().await.unwrap();
         drop(rx);
@@ -197,11 +233,14 @@ mod tests {
                 sdp: "v=0".to_string(),
             })
             .await,
-            Err(ServiceBusError::ChannelClosed(_))
+            Err(ServiceBusError::ServiceNotFound(_))
         ));
 
-        bus.unregister::<MockWhipOffer>().await;
+        let old = bus.register::<MockWhipOffer>().await.unwrap();
+        assert!(bus.unregister::<MockWhipOffer>().await);
         let mut rx = bus.register::<MockWhipOffer>().await.unwrap();
+        drop(old);
+        assert!(bus.has_service::<MockWhipOffer>().await);
         let handler = tokio::spawn(async move {
             let call = rx.recv().await.unwrap();
             drop(call);

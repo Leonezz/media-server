@@ -9,4 +9,4 @@ pub mod ice;
 pub mod negotiate;
 pub mod srtp;
 pub mod transport;
-pub mod types;
+pub use ice_formats as types;
