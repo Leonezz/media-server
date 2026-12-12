@@ -1,9 +1,19 @@
 pub mod unified_canvas_lane;
 
-pub use unified_canvas_lane::{UnifiedCanvasLane, filtered_timeline_items};
+pub use unified_canvas_lane::UnifiedCanvasLane;
 
-use analyzer_app::SessionState;
-use gpui::{AnyElement, App, Window};
+use crate::{
+    stores::{ViewRevision, viewport::append_timeline_item},
+    theme::colors,
+};
+use analyzer_app::{AppCommand, SessionState, TimelineDimension, TimelineItem, TimelineTypeFilter};
+use analyzer_core::FrameId;
+use gpui::{AnyElement, App, IntoElement, Window};
+use gpui::{
+    Bounds, InteractiveElement, MouseButton, ParentElement, Styled, canvas, div, fill, point, px,
+    size,
+};
+use std::{cell::Cell, rc::Rc};
 
 use crate::{
     presenters::style::VisualStyleResolver,
@@ -14,6 +24,7 @@ use crate::{
 /// Shared read-only context supplied to every registered Zone 1 [`TimelineLanePresenter`].
 pub struct TimelineLaneContext<'a> {
     pub services: &'a AppServices,
+    pub layout: &'a Rc<TimelineLayout>,
     pub engine_store: &'a EngineStore,
     pub tab: &'a SessionState,
     pub viewport: &'a ViewportStore,
@@ -31,4 +42,438 @@ pub trait TimelineLanePresenter: Send + Sync {
     }
     fn is_visible(&self, ctx: &TimelineLaneContext<'_>) -> bool;
     fn render(&self, ctx: &TimelineLaneContext<'_>, window: &mut Window, cx: &App) -> AnyElement;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    revision: ViewRevision,
+    dimension: TimelineDimension,
+    categories: TimelineTypeFilter,
+}
+
+impl LayoutKey {
+    fn new(tab: &SessionState) -> Self {
+        Self {
+            revision: ViewRevision::new(tab),
+            dimension: tab.timeline_dimension,
+            categories: tab.timeline_type_filter,
+        }
+    }
+}
+
+const MAX_BINS: usize = 512;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Bin {
+    peak: usize,
+    issue: bool,
+    key: bool,
+}
+
+impl Bin {
+    fn merge(&mut self, other: Self) {
+        self.peak = self.peak.max(other.peak);
+        self.issue |= other.issue;
+        self.key |= other.key;
+    }
+}
+
+/// Geometry and membership change only when the analysis or filters change.
+/// Pointers, playhead and overlays reuse the same ordered rows and hit-test spans.
+#[derive(Clone)]
+pub struct TimelineLayout {
+    key: LayoutKey,
+    scanned: usize,
+    rows_per_bin: usize,
+    pub rows: Vec<usize>,
+    pub spans: Vec<(f32, f32)>,
+    pub total_width: f32,
+    pub max_bytes: usize,
+    bins: Vec<Bin>,
+}
+
+fn raw_items(tab: &SessionState) -> &[TimelineItem] {
+    match tab.timeline_dimension {
+        TimelineDimension::Frames => &tab.timeline_model.frame_items,
+        TimelineDimension::Packets => &tab.timeline_model.packet_items,
+    }
+}
+
+impl TimelineLayout {
+    pub fn cached(cache: &mut Option<Rc<Self>>, tab: &SessionState) -> Rc<Self> {
+        let key = LayoutKey::new(tab);
+        if let Some(layout) = cache
+            && layout.key == key
+        {
+            return layout.clone();
+        }
+        let raw = raw_items(tab);
+        if let Some(layout) = cache
+            && layout.key.revision.can_append_to(tab)
+            && layout.key.dimension == key.dimension
+            && layout.key.categories == key.categories
+            && layout.scanned <= raw.len()
+        {
+            // Mouse/paint callbacks only retain weak references. The previous
+            // frame therefore does not force a full clone of the index here.
+            let updated = Rc::make_mut(layout);
+            updated.key = key;
+            updated.extend(tab, raw);
+            return layout.clone();
+        }
+        let mut layout = Self {
+            key,
+            scanned: 0,
+            rows_per_bin: 1,
+            rows: Vec::new(),
+            spans: Vec::new(),
+            total_width: 0.,
+            max_bytes: 1,
+            bins: Vec::new(),
+        };
+        layout.extend(tab, raw);
+        let layout = Rc::new(layout);
+        *cache = Some(layout.clone());
+        layout
+    }
+
+    fn extend(&mut self, tab: &SessionState, raw: &[TimelineItem]) {
+        for (i, item) in raw.iter().enumerate().skip(self.scanned) {
+            if !tab.timeline_item_visible(item) {
+                continue;
+            }
+            self.push_overview(item);
+            self.rows.push(i);
+            self.total_width = append_timeline_item(&mut self.spans, item.category);
+            self.max_bytes = self.max_bytes.max(item.byte_len);
+        }
+        self.scanned = raw.len();
+    }
+
+    // Power-of-two bin widths keep the old boundaries stable as the recording
+    // grows. Only merge adjacent bins when the entire overview fills up.
+    fn push_overview(&mut self, item: &TimelineItem) {
+        let row = self.rows.len();
+        if row == MAX_BINS * self.rows_per_bin {
+            for i in 0..MAX_BINS / 2 {
+                let mut bin = self.bins[2 * i];
+                bin.merge(self.bins[2 * i + 1]);
+                self.bins[i] = bin;
+            }
+            self.bins.truncate(MAX_BINS / 2);
+            self.rows_per_bin *= 2;
+        }
+        if row.is_multiple_of(self.rows_per_bin) {
+            self.bins.push(Bin::default());
+        }
+        self.bins.last_mut().unwrap().merge(Bin {
+            peak: item.byte_len,
+            issue: item.has_issue,
+            key: item.is_keyframe,
+        });
+    }
+
+    fn matches(&self, tab: &SessionState) -> bool {
+        self.key == LayoutKey::new(tab)
+    }
+
+    pub fn item<'a>(&self, tab: &'a SessionState, row: usize) -> Option<&'a TimelineItem> {
+        raw_items(tab).get(*self.rows.get(row)?)
+    }
+
+    pub fn frame_position(&self, tab: &SessionState, fid: FrameId) -> Option<usize> {
+        let locate = |idx| self.rows.binary_search(&idx).ok();
+        match self.key.dimension {
+            TimelineDimension::Frames => locate(fid.0 as usize),
+            TimelineDimension::Packets => tab
+                .selection
+                .selected_packet
+                .and_then(|id| locate(id.0 as usize))
+                .or_else(|| {
+                    tab.session
+                        .frame(fid)?
+                        .packet_ids
+                        .iter()
+                        .find_map(|id| locate(id.0 as usize))
+                }),
+        }
+    }
+
+    pub fn visible(&self, scroll: f32, width: f32) -> std::ops::Range<usize> {
+        let start = self.spans.partition_point(|&(_, right)| right < scroll);
+        let end = self
+            .spans
+            .partition_point(|&(left, _)| left <= scroll + width);
+        start..end
+    }
+
+    /// Index overview. Each bin preserves errors and keyframes regardless of zoom.
+    pub fn overview(
+        self: &Rc<Self>,
+        services: &AppServices,
+        vp: &ViewportStore,
+    ) -> impl IntoElement + use<> {
+        let layout = Rc::downgrade(self);
+        let click_layout = layout.clone();
+        let services = services.clone();
+        let bounds = Rc::new(Cell::new(Bounds::<gpui::Pixels>::default()));
+        let click_bounds = bounds.clone();
+        let vw = f32::from(vp.timeline_bounds.get().size.width);
+        let window_rows = self.visible(
+            vp.timeline_scroll_x
+                .clamp(0., (self.total_width - vw).max(0.)),
+            vw,
+        );
+        div()
+            .w_full()
+            .h(px(15.))
+            .flex_shrink_0()
+            .bg(colors::bg_canvas())
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                let Some(click_layout) = click_layout.upgrade() else {
+                    return;
+                };
+                let area = click_bounds.get();
+                let w = f32::from(area.size.width);
+                if w <= 0. || click_layout.rows.is_empty() {
+                    return;
+                }
+                let ratio = (f32::from(ev.position.x - area.origin.x) / w).clamp(0., 1.);
+                let row = ((ratio * click_layout.rows.len() as f32) as usize)
+                    .min(click_layout.rows.len() - 1);
+                let tab = services.engine.read(cx).active_tab();
+                if !click_layout.matches(tab) {
+                    return;
+                }
+                if let Some(anchor) = click_layout.item(tab, row).map(|item| item.anchor) {
+                    services.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
+                }
+            })
+            .child(
+                canvas(
+                    move |area, _, _| bounds.set(area),
+                    move |area, _, window, _| {
+                        let Some(layout) = layout.upgrade() else {
+                            return;
+                        };
+                        if layout.bins.is_empty() {
+                            return;
+                        }
+                        let width = f32::from(area.size.width);
+                        let unit = width / layout.rows.len() as f32;
+                        let dx = unit * layout.rows_per_bin as f32;
+                        let height = f32::from(area.size.height);
+                        for (i, bin) in layout.bins.iter().enumerate() {
+                            let bin_width = dx.min(width - i as f32 * dx);
+                            let h = (bin.peak as f32 / layout.max_bytes as f32).sqrt()
+                                * (height - 3.).max(0.)
+                                + 2.;
+                            let color = if bin.issue {
+                                colors::error_crimson()
+                            } else if bin.key {
+                                colors::keyframe_indigo()
+                            } else {
+                                colors::text_muted()
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(
+                                        area.origin.x + px(i as f32 * dx),
+                                        area.origin.y + px(height - h),
+                                    ),
+                                    size(px((bin_width - 0.5).max(0.5).min(bin_width)), px(h)),
+                                ),
+                                color,
+                            ));
+                        }
+                        let w = (unit * window_rows.len() as f32).max(3.).min(width);
+                        let x = (window_rows.start as f32 * unit).min(width - w);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(area.origin.x + px(x), area.origin.y),
+                                size(px(w), px(2.)),
+                            ),
+                            colors::accent_blue(),
+                        ));
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::SessionId;
+    use analyzer_core::{AnalysisSession, TrackKind, demo};
+
+    #[test]
+    fn overview_and_viewport_use_filtered_rows_and_invalidate_on_session_change() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let audio = session
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .unwrap()
+            .id;
+        let (mut tab, _) =
+            SessionState::new(SessionId(1), session.name.clone(), None, false, session);
+        let mut cache = None;
+        let original = TimelineLayout::cached(&mut cache, &tab);
+        assert!(Rc::ptr_eq(
+            &original,
+            &TimelineLayout::cached(&mut cache, &tab)
+        ));
+        assert!(original.bins.iter().any(|bin| bin.issue));
+        assert!(original.bins.iter().any(|bin| bin.key));
+        let last = tab.session.frames.last().unwrap().id;
+        let pos = original.frame_position(&tab, last).unwrap();
+        assert!(
+            original
+                .visible(original.total_width - 200., 200.)
+                .contains(&pos)
+        );
+        assert!(!original.visible(0., 200.).contains(&pos));
+        tab.toggle_track_filter(audio);
+        let filtered = TimelineLayout::cached(&mut cache, &tab);
+        assert!(filtered.rows.len() < original.rows.len());
+        assert_eq!(filtered.rows.len(), tab.filter.visible_frame_ids.len());
+        tab.timeline_dimension = TimelineDimension::Packets;
+        let packets = TimelineLayout::cached(&mut cache, &tab);
+        assert!(!Rc::ptr_eq(&filtered, &packets));
+        tab.id = SessionId(2);
+        assert!(!Rc::ptr_eq(
+            &packets,
+            &TimelineLayout::cached(&mut cache, &tab)
+        ));
+    }
+
+    #[test]
+    fn growing_overview_preserves_peak_errors_and_keys_including_partial_tail() {
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut tab, _) =
+            SessionState::new(SessionId(1), session.name.clone(), None, false, session);
+        let template = tab.timeline_model.frame_items[0].clone();
+        tab.timeline_model.frame_items.clear();
+        let mut layout = Rc::unwrap_or_clone(TimelineLayout::cached(&mut None, &tab));
+        let mut raw = Vec::new();
+        for i in 0..(MAX_BINS * 4 + 3) {
+            let mut item = template.clone();
+            item.byte_len = i % 61;
+            item.has_issue = i % 67 == 0;
+            item.is_keyframe = i % 23 == 0;
+            raw.push(item);
+            layout.extend(&tab, &raw);
+            assert!(layout.bins.len() <= MAX_BINS);
+        }
+        assert_eq!(layout.rows.len(), raw.len());
+        assert_eq!(layout.spans.len(), raw.len());
+        assert_eq!(layout.max_bytes, 60);
+        assert_eq!(layout.rows_per_bin, 8);
+        assert_eq!(layout.bins.len(), raw.len().div_ceil(8));
+        for (items, bin) in raw.chunks(layout.rows_per_bin).zip(&layout.bins) {
+            assert_eq!(
+                bin.peak,
+                items.iter().map(|item| item.byte_len).max().unwrap()
+            );
+            assert_eq!(bin.key, items.iter().any(|item| item.is_keyframe));
+            assert_eq!(bin.issue, items.iter().any(|item| item.has_issue));
+        }
+    }
+
+    #[test]
+    fn live_frame_and_packet_layouts_append_in_place_and_match_a_rebuild() {
+        use std::sync::Arc;
+
+        use analyzer_app::{
+            AppEffect, AppEvent, FrontendCapabilities, PreparedSession, WorkspaceEngine,
+        };
+        use analyzer_core::{
+            ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
+        };
+
+        for dimension in [TimelineDimension::Frames, TimelineDimension::Packets] {
+            let raw = demo::build_demo_flv_bytes();
+            let recording = AnalysisSession::from_bytes("demo.flv", raw.clone(), None).unwrap();
+            let cuts: Vec<_> = recording
+                .frames
+                .iter()
+                .filter(|f| f.kind == FrameKind::Audio)
+                .take(2)
+                .map(|f| f.byte_range.end + 4)
+                .collect();
+            let audio = recording
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Audio)
+                .unwrap()
+                .id;
+            let (mut engine, _) = WorkspaceEngine::new(
+                vec![("demo".into(), None, recording)],
+                FrontendCapabilities::gpui(),
+            );
+            let effects = engine.reduce(AppCommand::StartLiveCapture(
+                "http://localhost/live.flv".into(),
+            ));
+            let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
+                panic!()
+            };
+            let mut builder =
+                SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
+            let mut snapshot = |end| {
+                let source = ByteSource::from_bytes("live.flv", raw.slice(..end));
+                let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+                builder.snapshot_appended(source, &mut draft)
+            };
+            engine.apply_event(AppEvent::LiveSessionStarted {
+                task_id,
+                title: "live".into(),
+                session: PreparedSession::new(snapshot(cuts[0])),
+            });
+            engine.reduce(AppCommand::ToggleTrackFilter(audio));
+            engine.reduce(AppCommand::SetTimelineDimension(dimension));
+            let mut cache = None;
+            let initial = TimelineLayout::cached(&mut cache, engine.active_tab());
+            let before = initial.rows.len();
+            drop(initial);
+            let layout = Rc::make_mut(cache.as_mut().unwrap());
+            layout.rows.reserve(128);
+            let buffer = layout.rows.as_ptr();
+            let old_callback = Rc::downgrade(cache.as_ref().unwrap());
+
+            // Several snapshots arrive while another tab is in the foreground.
+            let session_id = engine.active_tab;
+            engine.reduce(AppCommand::SwitchTab(engine.tabs[0].id));
+            for end in [cuts[1], raw.len()] {
+                let session = engine
+                    .tab_by_id(session_id)
+                    .unwrap()
+                    .live_snapshot_base()
+                    .prepare(Arc::new(snapshot(end)));
+                engine.apply_event(AppEvent::LiveSnapshot {
+                    session_id,
+                    session,
+                });
+            }
+            engine.reduce(AppCommand::SwitchTab(session_id));
+            let tab = engine.active_tab();
+            assert!(cache.as_ref().unwrap().key.revision.can_append_to(tab));
+            let appended = TimelineLayout::cached(&mut cache, tab);
+            assert!(old_callback.upgrade().is_none());
+            assert_eq!(buffer, appended.rows.as_ptr());
+            assert!(appended.rows.len() > before);
+            let fresh = TimelineLayout::cached(&mut None, tab);
+            assert_eq!(fresh.rows, appended.rows);
+            assert_eq!(fresh.spans, appended.spans);
+            assert_eq!(fresh.bins, appended.bins);
+            assert_eq!(fresh.total_width, appended.total_width);
+            assert_eq!(fresh.max_bytes, appended.max_bytes);
+            engine.reduce(AppCommand::ToggleTrackFilter(audio));
+            assert!(!appended.key.revision.can_append_to(engine.active_tab()));
+        }
+    }
 }

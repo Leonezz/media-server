@@ -13,6 +13,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio-util.workspace = true
 memmap2.workspace = true
+same-file.workspace = true
+tempfile.workspace = true
+imbl.workspace = true
 
 wire-codec.workspace = true
 flv-formats.workspace = true

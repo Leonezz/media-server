@@ -5,7 +5,8 @@ use std::{
 };
 
 use analyzer_app::InspectorDataMode;
-use analyzer_core::{ByteSource, InspectView, PayloadKind, StageDataKind};
+use analyzer_app::StageDataKind;
+use analyzer_core::{ByteSource, InspectView, PayloadKind};
 use gpui::{AnyElement, App, Global, UniformListScrollHandle, Window};
 use wire_codec::{BitSpan, SyntaxNode};
 
@@ -244,9 +245,9 @@ mod tests {
 
         let dummy_video = StageDataKind::Video {
             frame_id: analyzer_core::FrameId(0),
-            meta: analyzer_core::VideoMetaSummary {
+            meta: analyzer_app::VideoMetaSummary {
                 codec: "H264".into(),
-                kind_badge: "IDR",
+                kind_badge: "KEY",
                 dimensions: None,
                 dts_ms: 0,
                 pts_ms: 0,
@@ -279,7 +280,7 @@ mod tests {
             is_corrupted: false,
             is_propagated: false,
         });
-        assert_eq!(base_key.badge, "IDR");
+        assert_eq!(base_key.badge, "KEY");
 
         reg.register_style_rule(Arc::new(StubH264ColorRule));
         let overridden = reg

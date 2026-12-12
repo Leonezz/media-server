@@ -1,7 +1,8 @@
-use std::{ops::Range, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
-use analyzer_app::{AppCommand, SessionState, TimelineCurveOverlay, TimelineDimension};
-use analyzer_core::{FrameKind, TimelineItem, TimelineItemCategory};
+use analyzer_app::TimelineItemCategory;
+use analyzer_app::{AppCommand, TimelineCurveOverlay, TimelineDimension};
+use analyzer_core::FrameKind;
 use gpui::{
     AnyElement, App, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
     PathBuilder, RenderImage, ScrollDelta, Styled, Window, assets::IconName, canvas, div, fill,
@@ -15,36 +16,10 @@ use crate::{
         timeline::{TimelineLaneContext, TimelineLanePresenter},
     },
     slots::LaneHeightSpec,
-    stores::compute_timeline_layout,
     theme::colors,
 };
 
 pub struct UnifiedCanvasLane;
-
-/// Collect filtered items, max byte size (for bar scaling), and time span.
-pub fn filtered_timeline_items(tab: &SessionState) -> (Vec<&TimelineItem>, usize, Range<i64>) {
-    let tl = &tab.timeline_model;
-    let (raw, span) = match tab.timeline_dimension {
-        TimelineDimension::Frames => (&tl.frame_items, tl.frame_span_us.clone()),
-        TimelineDimension::Packets => (&tl.packet_items, tl.packet_span_us.clone()),
-    };
-    let filtered: Vec<&TimelineItem> = raw
-        .iter()
-        .filter(|item| {
-            tab.timeline_type_filter.matches(item.category)
-                && !item
-                    .track_id
-                    .is_some_and(|tid| tab.hidden_tracks.contains(&tid))
-        })
-        .collect();
-    let max_bytes = filtered
-        .iter()
-        .map(|i| i.byte_len)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    (filtered, max_bytes, span)
-}
 
 #[derive(Clone)]
 struct DrawItem {
@@ -83,19 +58,24 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
     fn render(&self, ctx: &TimelineLaneContext<'_>, _window: &mut Window, cx: &App) -> AnyElement {
         let tab = ctx.tab;
         let vp = ctx.viewport;
-        let (items, max_bytes, _span_us) = filtered_timeline_items(tab);
-        let (spans, total_width) = compute_timeline_layout(&items);
+        let layout = ctx.layout;
+        let total_width = layout.total_width;
+        let max_bytes = layout.max_bytes;
         let dim = tab.timeline_dimension;
         let hover_idx = vp.timeline_hover_idx;
         let mark_range = ctx.mark_range;
         let curve_mode = tab.timeline_curve;
 
-        let item_count = items.len();
-        let draw_items: Vec<DrawItem> = items
-            .iter()
-            .zip(spans.iter())
-            .enumerate()
-            .map(|(i, (item, &(x0, x1)))| {
+        let known_vw: f32 = vp.timeline_bounds.get().size.width.into();
+        let scroll_x = vp
+            .timeline_scroll_x
+            .clamp(0.0, (total_width - known_vw.max(0.0)).max(0.0));
+        let item_count = layout.rows.len();
+        let draw_items: Vec<DrawItem> = layout
+            .visible(scroll_x, if known_vw > 0. { known_vw } else { 2048. })
+            .map(|i| {
+                let item = layout.item(tab, i).expect("layout built from this session");
+                let (x0, x1) = layout.spans[i];
                 let frame_kind = match item.category {
                     TimelineItemCategory::Video if item.is_keyframe => FrameKind::VideoKey,
                     TimelineItemCategory::Video => FrameKind::VideoDelta,
@@ -114,13 +94,14 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
 
                 let is_selected = match dim {
                     TimelineDimension::Frames => {
-                        item.frame_id.is_some() && item.frame_id == tab.selected_frame
+                        item.frame_id.is_some() && item.frame_id == tab.selection.selected_frame
                     }
                     TimelineDimension::Packets => {
-                        (item.packet_id.is_some() && item.packet_id == tab.selected_packet)
-                            || (tab.selected_packet.is_none()
+                        (item.packet_id.is_some()
+                            && item.packet_id == tab.selection.selected_packet)
+                            || (tab.selection.selected_packet.is_none()
                                 && item.frame_id.is_some()
-                                && item.frame_id == tab.selected_frame)
+                                && item.frame_id == tab.selection.selected_frame)
                     }
                 };
                 let in_mark = item.frame_id.is_some_and(|fid| {
@@ -139,24 +120,9 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                         let dur_ms = (item.duration_us as f32 / 1000.0).max(1.0);
                         Some((item.byte_len as f32 * 8.0) / dur_ms)
                     }
-                    TimelineCurveOverlay::DeltaPtsMs => {
-                        let ts_ms = item.timestamp_us / 1000;
-                        tab.timeline_model
-                            .overlay_series
-                            .delta_pts_ms
-                            .iter()
-                            .find(|(t, _)| *t == ts_ms)
-                            .map(|(_, v)| *v)
-                    }
-                    TimelineCurveOverlay::CtsMs => {
-                        let ts_ms = item.timestamp_us / 1000;
-                        tab.timeline_model
-                            .overlay_series
-                            .cts_ms
-                            .iter()
-                            .find(|(t, _)| *t == ts_ms)
-                            .map(|(_, v)| *v)
-                    }
+                    TimelineCurveOverlay::DeltaPtsMs => item.delta_pts_ms.map(|v| v as f32),
+                    TimelineCurveOverlay::CtsMs => (item.category == TimelineItemCategory::Video)
+                        .then(|| item.pts_ms.saturating_sub(item.dts_ms) as f32),
                 };
 
                 let thumbnail = if item.category == TimelineItemCategory::Video {
@@ -208,10 +174,6 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
 
         let bounds_cell_prepaint = vp.timeline_bounds.clone();
         let bounds_cell_paint = vp.timeline_bounds.clone();
-        let known_vw: f32 = vp.timeline_bounds.get().size.width.into();
-        let scroll_x = vp
-            .timeline_scroll_x
-            .clamp(0.0, (total_width - known_vw.max(0.0)).max(0.0));
         let mono_font = cx.theme().mono_font_family.clone();
 
         // Build non-interactive Lucide badge & monospace #idx / DTS / PTS footer overlay
@@ -232,9 +194,9 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                         let (icon, icon_color, tag) = if d.is_corrupted || d.has_issue {
                             (IconName::TriangleAlert, colors::error_crimson(), "ERR")
                         } else if d.is_keyframe {
-                            (IconName::KeyRound, colors::text_primary(), "IDR")
+                            (IconName::KeyRound, colors::text_primary(), "KEY")
                         } else {
-                            (IconName::Film, colors::text_secondary(), "P")
+                            (IconName::Film, colors::text_secondary(), "Δ")
                         };
                         div()
                             .px(px(4.0))
@@ -373,6 +335,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
             }
         }
 
+        let move_layout = Rc::downgrade(layout);
+        let click_layout = move_layout.clone();
         let svc_move = ctx.services.clone();
         let svc_click = ctx.services.clone();
         let vp_up = ctx.services.viewport.clone();
@@ -389,14 +353,20 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 let (hit, drag_range_update) = {
                     let store = svc_move.engine.read(cx);
                     let tab = store.active_tab();
-                    let (items, _, _) = filtered_timeline_items(tab);
+
+                    let Some(move_layout) =
+                        move_layout.upgrade().filter(|layout| layout.matches(tab))
+                    else {
+                        return;
+                    };
                     let vp = svc_move.viewport.read(cx);
-                    let hit = vp.hit_test_timeline_items(&items, ev.position);
+                    let hit =
+                        vp.hit_test_timeline_items(&move_layout.spans, total_width, ev.position);
                     let drag_range = if ev.pressed_button == Some(MouseButton::Left)
                         && let Some(start_f) = vp.timeline_drag_start_frame
                         && let Some(hit_idx) = hit
-                        && let Some(end_f) = items
-                            .get(hit_idx)
+                        && let Some(end_f) = move_layout
+                            .item(tab, hit_idx)
                             .and_then(|it| it.frame_id)
                             .map(|id| id.0 as usize)
                     {
@@ -423,17 +393,18 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     let hit_info = {
                         let store = svc_click.engine.read(cx);
                         let tab = store.active_tab();
-                        let (items, _, _) = filtered_timeline_items(tab);
+
+                        let Some(click_layout) =
+                            click_layout.upgrade().filter(|layout| layout.matches(tab))
+                        else {
+                            return;
+                        };
                         svc_click
                             .viewport
                             .read(cx)
-                            .hit_test_timeline_items(&items, ev.position)
-                            .map(|idx| {
-                                (
-                                    items[idx].anchor,
-                                    items[idx].frame_id.map(|id| id.0 as usize),
-                                )
-                            })
+                            .hit_test_timeline_items(&click_layout.spans, total_width, ev.position)
+                            .and_then(|idx| click_layout.item(tab, idx))
+                            .map(|item| (item.anchor, item.frame_id.map(|id| id.0 as usize)))
                     };
                     if let Some((anchor, frame_idx)) = hit_info {
                         svc_click.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);

@@ -1,13 +1,19 @@
-use std::{ops::Range, time::Instant};
+use std::{collections::HashMap, ops::Range, time::Instant};
 
 use analyzer_core::{
-    AnalysisSession, ByteSource, CodecKind, FrameId, FrameKind, InputFormat, InspectTarget,
-    MediaFrame, MediaTrack, PacketId, PacketRecord, SignalingEvent, SignalingId, SubUnit,
-    SubUnitId, SubUnitKind, TrackId, TrackKind,
+    AnalysisSession, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind, FrameTime,
+    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, SessionBuilder,
+    SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
+    TrackKind,
+    ingest::{IngestDraft, flv::FlvTagIndexer},
+    source::ByteSourceBuilder,
 };
 use client_utils::{
     sink::SequencedMediaFrame,
-    tap::{TapEvent, TapHandshakeEvent, TapSignalingEvent, TapTransportKind},
+    tap::{
+        TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent, TapTransportKind,
+        TapUnitId,
+    },
 };
 use codec_common::{
     FrameType,
@@ -15,55 +21,192 @@ use codec_common::{
     video::{VideoCodecCommon, VideoConfig, VideoFrameUnit},
 };
 use stream_center::gop::MediaFrame as StreamMediaFrame;
-use tokio_util::bytes::{Bytes, BytesMut};
+use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::WireEncode;
 
-/// Incremental capture buffer accumulating live [`SequencedMediaFrame`]s and [`TapEvent`]s into
-/// snapshotable [`AnalysisSession`]s with real wire byte offsets for Zone 4 `WireInspect`/`TextInspect`.
-#[derive(Debug)]
+/// The sink and the wire tap can publish in either order. Session-local IDs refer to
+/// different address spaces, and one packet can be shared by several media frames.
+#[derive(Default)]
+struct PendingFrame {
+    frame: Option<FrameId>,
+    units: Option<Vec<TapUnitId>>,
+    missing_fragments: u16,
+}
+
+#[derive(Default)]
+struct Lineage {
+    packets: HashMap<TapUnitId, PacketId>,
+    frames: HashMap<u64, PendingFrame>,
+    waiting: HashMap<TapUnitId, Vec<u64>>,
+}
+
+/// Appending a batch never mutates the bytes seen by previously published sessions.
+/// Only the small reconstructed FLV preamble changes as new tracks appear.
+#[derive(Default)]
+struct CaptureBytes {
+    flv_header: Option<[u8; 13]>,
+    frozen: ByteSourceBuilder,
+    pending: BytesMut,
+}
+
+impl CaptureBytes {
+    fn len(&self) -> usize {
+        self.flv_header.as_ref().map_or(0, |h| h.len()) + self.frozen.len() + self.pending.len()
+    }
+
+    fn append(&mut self, data: &[u8]) -> Range<usize> {
+        let start = self.len();
+        self.pending.extend_from_slice(data);
+        start..self.len()
+    }
+
+    fn snapshot(&mut self, name: &str) -> ByteSource {
+        if !self.pending.is_empty() {
+            self.frozen.push(self.pending.split().freeze());
+        }
+        let header = self
+            .flv_header
+            .as_ref()
+            .map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h));
+        self.frozen.snapshot(name, header)
+    }
+}
+
+/// Incrementally index a single capture. The client supplies actual FLV tags for
+/// HTTP-FLV. Other transports retain packets and reconstructed media separately.
 pub struct LiveSessionAccumulator {
     name: String,
     format: InputFormat,
-    wire_buf: BytesMut,
+    wire_buf: CaptureBytes,
     start_instant: Instant,
-    tracks: Vec<MediaTrack>,
+    draft: IngestDraft,
+    builder: SessionBuilder,
+    flv: FlvTagIndexer,
+    lineage: Lineage,
     video_track_idx: Option<usize>,
     audio_track_idx: Option<usize>,
     sig_track_idx: Option<usize>,
-    frames: Vec<MediaFrame>,
-    sub_units: Vec<SubUnit>,
-    packets: Vec<PacketRecord>,
-    signaling: Vec<SignalingEvent>,
     gop_index: u32,
+    published_frames: usize,
+    published_packets: usize,
 }
 
 impl LiveSessionAccumulator {
     pub fn new(name: impl Into<String>, format: InputFormat) -> Self {
+        let name = name.into();
+        let name = if name.contains("://") {
+            crate::capture::redact_url(&name)
+        } else {
+            name
+        };
+        let mut draft = IngestDraft::default();
+        let mut wire_buf = CaptureBytes::default();
+        let origin = if format == InputFormat::Flv {
+            // The HTTP client consumes the preamble. Reconstruct the standard nine-byte
+            // header and PreviousTagSize0, updating the audio/video bits as tags arrive.
+            wire_buf.flv_header = Some(*b"FLV\x01\x00\x00\x00\x00\x09\x00\x00\x00\x00");
+            draft.container_header_range = Some(0..9);
+            SessionOrigin::ReconstructedFlv
+        } else {
+            SessionOrigin::LiveTransport
+        };
         Self {
-            name: name.into(),
+            name,
             format,
-            wire_buf: BytesMut::with_capacity(64 * 1024),
+            wire_buf,
             start_instant: Instant::now(),
-            tracks: Vec::new(),
+            draft,
+            builder: SessionBuilder::new(format, origin),
+            flv: FlvTagIndexer::default(),
+            lineage: Lineage::default(),
             video_track_idx: None,
             audio_track_idx: None,
             sig_track_idx: None,
-            frames: Vec::new(),
-            sub_units: Vec::new(),
-            packets: Vec::new(),
-            signaling: Vec::new(),
             gop_index: 0,
+            published_frames: 0,
+            published_packets: 0,
         }
     }
 
     pub fn stats(&self) -> (usize, usize, usize) {
-        (self.frames.len(), self.packets.len(), self.wire_buf.len())
+        (
+            self.draft.frames.len(),
+            self.draft.packets.len(),
+            self.wire_buf.len(),
+        )
     }
 
-    fn append_wire_bytes(&mut self, data: &[u8]) -> Range<usize> {
-        let start = self.wire_buf.len();
-        self.wire_buf.extend_from_slice(data);
-        start..self.wire_buf.len()
+    fn resolve_frame(&mut self, seq: u64) {
+        let Some(PendingFrame {
+            frame: Some(id),
+            units: Some(units),
+            missing_fragments,
+        }) = self.lineage.frames.get(&seq)
+        else {
+            return;
+        };
+        let frame = &mut self.draft.frames[id.0 as usize];
+        if *missing_fragments > 0 && !frame.is_corrupted {
+            frame.is_corrupted = true;
+            // A late loss report can change diagnostics for the rest of this GOP.
+            if frame.index < self.published_frames {
+                self.builder.reset_diagnostics();
+            }
+        }
+        // A new frame can refer to a previously published packet and vice versa.
+        // Invalidate the incremental indexes only when an old record actually changed.
+        let old_links =
+            (frame.index < self.published_frames).then(|| std::mem::take(&mut frame.packet_ids));
+        frame.packet_ids.clear();
+        let mut complete = true;
+        for unit in units {
+            let Some(&packet_id) = self.lineage.packets.get(unit) else {
+                complete = false;
+                continue;
+            };
+            frame.packet_ids.push(packet_id);
+            let pkt = &mut self.draft.packets[packet_id.0 as usize];
+            match pkt.frame_id {
+                None => pkt.frame_id = Some(*id),
+                Some(first) if first != *id && !pkt.extra_frame_ids.contains(id) => {
+                    pkt.extra_frame_ids.push(*id);
+                }
+                _ => continue,
+            }
+            if pkt.index < self.published_packets {
+                self.builder.mark_prefix_changed();
+            }
+        }
+        if old_links.is_some_and(|links| links != frame.packet_ids) {
+            self.builder.mark_prefix_changed();
+        }
+        if complete {
+            self.lineage.frames.remove(&seq);
+        }
+    }
+
+    fn push_flv_tag(&mut self, ts_us: i64, tag: &Bytes) {
+        let offset = self.wire_buf.len();
+        if let Err(err) = self.flv.push_tag(&mut self.draft, tag, offset) {
+            // Only successfully parsed whole tags belong to the reconstructed file.
+            tracing::warn!(%err, "skipping unindexable FLV tag");
+            return;
+        }
+        let header = self
+            .wire_buf
+            .flv_header
+            .as_mut()
+            .expect("initialized FLV header");
+        header[4] |= match tag[0] & 0x1f {
+            8 => 4,
+            9 => 1,
+            _ => 0,
+        };
+        self.wire_buf.append(tag);
+        self.wire_buf.pending.put_u32(tag.len() as u32);
+        if let Some(packet) = self.draft.packets.last_mut() {
+            packet.arrival_us = ts_us;
+        }
     }
 
     fn ensure_track(&mut self, slot_kind: TrackKind, codec: CodecKind, label: &str) -> TrackId {
@@ -73,11 +216,11 @@ impl LiveSessionAccumulator {
             TrackKind::Script | TrackKind::Signaling => &mut self.sig_track_idx,
         };
         if let Some(idx) = *slot {
-            return self.tracks[idx].id;
+            return self.draft.tracks[idx].id;
         }
-        let idx = self.tracks.len();
+        let idx = self.draft.tracks.len();
         let id = TrackId(idx as u32);
-        self.tracks.push(MediaTrack {
+        self.draft.tracks.push(MediaTrack {
             id,
             kind: slot_kind,
             codec,
@@ -101,12 +244,34 @@ impl LiveSessionAccumulator {
             TapEvent::Handshake(hs) => self.handle_handshake(ts_us, hs),
             TapEvent::Signaling(sig) => self.handle_signaling(ts_us, sig),
             TapEvent::TransportUnit {
-                direction: _,
+                id,
                 kind,
                 payload,
-                ..
+                direction,
             } => {
-                let range = self.append_wire_bytes(&payload);
+                if self.format == InputFormat::Flv {
+                    if matches!(kind, TapTransportKind::FlvTag { .. }) {
+                        self.push_flv_tag(ts_us, &payload);
+                    }
+                    return;
+                }
+                let range = if let TapTransportKind::RtmpChunk {
+                    raw_header,
+                    msg_type_id,
+                    ..
+                } = &kind
+                {
+                    let start = self.wire_buf.len();
+                    self.wire_buf.append(raw_header);
+                    // AMF connect/play can contain credentials and a signed stream key.
+                    // The same payload also appears in the AMF signaling callback.
+                    if direction != TapDir::Tx || !matches!(msg_type_id, 17 | 20) {
+                        self.wire_buf.append(&payload);
+                    }
+                    start..self.wire_buf.len()
+                } else {
+                    self.wire_buf.append(&payload)
+                };
                 let (protocol, seq, inspect_target, summary) = match kind {
                     TapTransportKind::FlvTag {
                         tag_type,
@@ -114,7 +279,7 @@ impl LiveSessionAccumulator {
                         ..
                     } => (
                         "FLV-Tag".to_owned(),
-                        Some(self.packets.len() as u32),
+                        Some(self.draft.packets.len() as u32),
                         InspectTarget::FlvTag,
                         format!("Live FLV tag type={tag_type} ts={timestamp_ms}ms"),
                     ),
@@ -145,7 +310,7 @@ impl LiveSessionAccumulator {
                         ..
                     } => (
                         "RTMP".to_owned(),
-                        Some(self.packets.len() as u32),
+                        Some(self.draft.packets.len() as u32),
                         InspectTarget::RawBytes,
                         format!("RTMP chunk type={msg_type_id} ts={timestamp}ms"),
                     ),
@@ -171,10 +336,10 @@ impl LiveSessionAccumulator {
                     ),
                 };
 
-                let pkt_id = PacketId(self.packets.len() as u32);
-                self.packets.push(PacketRecord {
+                let pkt_id = PacketId(self.draft.packets.len() as u32);
+                self.draft.packets.push(PacketRecord {
                     id: pkt_id,
-                    index: self.packets.len(),
+                    index: self.draft.packets.len(),
                     arrival_us: ts_us,
                     protocol,
                     seq,
@@ -184,6 +349,30 @@ impl LiveSessionAccumulator {
                     inspect_target,
                     summary,
                 });
+                self.lineage.packets.insert(id, pkt_id);
+                for seq in self.lineage.waiting.remove(&id).unwrap_or_default() {
+                    self.resolve_frame(seq);
+                }
+            }
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq,
+                units,
+                missing_fragments,
+                ..
+            }) if self.format != InputFormat::Flv => {
+                for &unit in &units {
+                    if !self.lineage.packets.contains_key(&unit) {
+                        self.lineage
+                            .waiting
+                            .entry(unit)
+                            .or_default()
+                            .push(frame_seq);
+                    }
+                }
+                let pending = self.lineage.frames.entry(frame_seq).or_default();
+                pending.units = Some(units.into_vec());
+                pending.missing_fragments = missing_fragments;
+                self.resolve_frame(frame_seq);
             }
             TapEvent::Qos(_) => {}
         }
@@ -222,7 +411,7 @@ impl LiveSessionAccumulator {
                 raw,
                 ..
             } => {
-                let r = self.append_wire_bytes(&raw);
+                let r = self.wire_buf.append(&raw);
                 (
                     "STUN".to_owned(),
                     format!("{direction:?}"),
@@ -236,7 +425,7 @@ impl LiveSessionAccumulator {
                 direction,
                 raw,
             } => {
-                let r = self.append_wire_bytes(&raw);
+                let r = self.wire_buf.append(&raw);
                 (
                     "RTMP".to_owned(),
                     format!("{direction:?}"),
@@ -289,10 +478,10 @@ impl LiveSessionAccumulator {
                 InspectTarget::RawBytes,
             ),
         };
-        let sig_id = SignalingId(self.signaling.len() as u32);
-        self.signaling.push(SignalingEvent {
+        let sig_id = SignalingId(self.draft.signaling.len() as u32);
+        self.draft.signaling.push(SignalingEvent {
             id: sig_id,
-            index: self.signaling.len(),
+            index: self.draft.signaling.len(),
             timestamp_us: ts_us,
             direction,
             protocol,
@@ -311,15 +500,28 @@ impl LiveSessionAccumulator {
                 status_code,
                 raw_head,
             } => {
-                let txt = String::from_utf8_lossy(&raw_head).into_owned();
-                let first = txt.lines().next().unwrap_or("HTTP").to_owned();
+                // Never store request paths, query tokens, cookies or credentials in
+                // the public session. The HTTP transcript is not FLV container data.
+                let first = match status_code {
+                    Some(status) => format!("HTTP {status}"),
+                    None => "HTTP request".to_owned(),
+                };
+                let mut txt = first.clone();
+                for line in String::from_utf8_lossy(&raw_head).lines().skip(1) {
+                    if let Some((name, _)) = line.split_once(':')
+                        && ["content-type", "content-length", "transfer-encoding"]
+                            .iter()
+                            .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        txt.push('\n');
+                        txt.push_str(line);
+                    }
+                }
                 (
                     "HTTP".to_owned(),
                     format!("{direction:?}"),
-                    status_code
-                        .map(|s| format!("HTTP {s}: {first}"))
-                        .unwrap_or(first),
-                    Some(raw_head),
+                    first,
+                    None,
                     InspectTarget::RawBytes,
                     Some(txt),
                 )
@@ -341,22 +543,42 @@ impl LiveSessionAccumulator {
             }
             TapSignalingEvent::RtspControl {
                 direction,
-                summary,
                 raw_bytes,
+                ..
             } => {
-                let txt = String::from_utf8(raw_bytes.to_vec()).ok();
-                let target = match txt.as_deref() {
-                    Some(s) if s.starts_with("RTSP/1.0") => InspectTarget::RtspResponse,
-                    Some(_) => InspectTarget::RtspRequest,
-                    None => InspectTarget::RawBytes,
+                // Both the request line and response headers (e.g. Content-Base)
+                // can carry the full stream URL. Keep only transaction metadata.
+                let text = String::from_utf8_lossy(&raw_bytes);
+                let mut lines = text.lines();
+                let mut parts = lines.next().unwrap_or_default().split_ascii_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let mut summary = if method.starts_with("RTSP/") {
+                    let status = parts.next().and_then(|s| s.parse::<u16>().ok());
+                    status.map_or_else(|| "RTSP response".into(), |code| format!("RTSP {code}"))
+                } else if !method.is_empty()
+                    && method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+                {
+                    method.to_owned()
+                } else {
+                    "RTSP request".to_owned()
                 };
+                if let Some(cseq) = lines.take_while(|line| !line.is_empty()).find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    if key.eq_ignore_ascii_case("CSeq") {
+                        value.trim().parse::<u32>().ok()
+                    } else {
+                        None
+                    }
+                }) {
+                    summary.push_str(&format!(" (CSeq={cseq})"));
+                }
                 (
                     "RTSP".to_owned(),
                     format!("{direction:?}"),
                     summary,
-                    Some(raw_bytes),
-                    target,
-                    txt,
+                    None,
+                    InspectTarget::RawBytes,
+                    None,
                 )
             }
             TapSignalingEvent::RtmpAmfCommand {
@@ -369,7 +591,7 @@ impl LiveSessionAccumulator {
                 "RTMP-AMF".to_owned(),
                 format!("{direction:?}"),
                 format!("AMF `{name}` (tx={transaction_id})"),
-                Some(raw_payload),
+                (direction == TapDir::Rx).then_some(raw_payload),
                 InspectTarget::RawBytes,
                 None,
             ),
@@ -404,12 +626,13 @@ impl LiveSessionAccumulator {
 
         let range = bytes_opt
             .as_ref()
-            .map(|b| self.append_wire_bytes(b))
+            .filter(|_| self.format != InputFormat::Flv)
+            .map(|b| self.wire_buf.append(b))
             .unwrap_or(0..0);
-        let sig_id = SignalingId(self.signaling.len() as u32);
-        self.signaling.push(SignalingEvent {
+        let sig_id = SignalingId(self.draft.signaling.len() as u32);
+        self.draft.signaling.push(SignalingEvent {
             id: sig_id,
-            index: self.signaling.len(),
+            index: self.draft.signaling.len(),
             timestamp_us: ts_us,
             direction,
             protocol,
@@ -422,10 +645,28 @@ impl LiveSessionAccumulator {
     }
 
     pub fn push_media_frame(&mut self, item: SequencedMediaFrame) {
+        // For HTTP-FLV each container tag is indexed once by the common file
+        // indexer. Never concatenate demuxed bytes with the original tag data.
+        if self.format == InputFormat::Flv {
+            return;
+        }
         let dts_ms = item.frame.get_decode_timestamp_ms() as i64;
         let pts_ms = item.frame.get_presentation_timestamp_ms() as i64;
         let cts_ms = pts_ms - dts_ms;
-        let frame_id = FrameId(self.frames.len() as u32);
+        let frame_id = FrameId(self.draft.frames.len() as u32);
+        let pts_ns = item.frame.get_presentation_timestamp_ns();
+        self.draft.frame_times.insert(
+            frame_id,
+            FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000_000,
+                },
+                ticks: pts_ns,
+                elapsed_ticks: pts_ns.into(),
+                numerator: 1,
+                denominator: 1_000_000_000,
+            },
+        );
 
         match item.frame {
             StreamMediaFrame::VideoConfig { config, .. } => {
@@ -436,7 +677,7 @@ impl LiveSessionAccumulator {
                     &format!("Live Video ({})", codec.short_name()),
                 );
                 if let Some((w, h)) = config.dimensions() {
-                    let trk = &mut self.tracks[tid.0 as usize];
+                    let trk = &mut self.draft.tracks[tid.0 as usize];
                     trk.width = Some(w);
                     trk.height = Some(h);
                 }
@@ -446,10 +687,10 @@ impl LiveSessionAccumulator {
                     && let Some(avcc) = &h264.avc_decoder_configuration_record
                     && let Ok(bytes) = avcc.encode_to_bytes()
                 {
-                    self.tracks[tid.0 as usize].decoder_config = Some(bytes.clone());
-                    range = self.append_wire_bytes(&bytes);
-                    let su_id = SubUnitId(self.sub_units.len() as u32);
-                    self.sub_units.push(SubUnit {
+                    self.draft.tracks[tid.0 as usize].decoder_config = Some(bytes.clone());
+                    range = self.wire_buf.append(&bytes);
+                    let su_id = SubUnitId(self.draft.sub_units.len() as u32);
+                    self.draft.sub_units.push(SubUnit {
                         id: su_id,
                         frame_id,
                         kind: SubUnitKind::AvcDecoderConfig,
@@ -460,10 +701,10 @@ impl LiveSessionAccumulator {
                     sub_units.push(su_id);
                 }
 
-                self.frames.push(MediaFrame {
+                self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
-                    index: self.frames.len(),
+                    index: self.draft.frames.len(),
                     kind: FrameKind::Config,
                     codec,
                     dts_ms,
@@ -502,10 +743,10 @@ impl LiveSessionAccumulator {
                     VideoFrameUnit::H264 { nal_units } => {
                         for nalu in nal_units {
                             if let Ok(encoded) = nalu.encode_to_bytes() {
-                                let r = self.append_wire_bytes(&encoded);
-                                let su_id = SubUnitId(self.sub_units.len() as u32);
+                                let r = self.wire_buf.append(&encoded);
+                                let su_id = SubUnitId(self.draft.sub_units.len() as u32);
                                 let nt = u8::from(nalu.header.nal_unit_type);
-                                self.sub_units.push(SubUnit {
+                                self.draft.sub_units.push(SubUnit {
                                     id: su_id,
                                     frame_id,
                                     kind: SubUnitKind::H264Nalu { nal_type: nt },
@@ -520,10 +761,10 @@ impl LiveSessionAccumulator {
                     VideoFrameUnit::Hevc { nal_units } => {
                         for nalu in nal_units {
                             if let Ok(encoded) = nalu.encode_to_bytes() {
-                                let r = self.append_wire_bytes(&encoded);
-                                let su_id = SubUnitId(self.sub_units.len() as u32);
+                                let r = self.wire_buf.append(&encoded);
+                                let su_id = SubUnitId(self.draft.sub_units.len() as u32);
                                 let nt = u8::from(nalu.header.nal_unit_type);
-                                self.sub_units.push(SubUnit {
+                                self.draft.sub_units.push(SubUnit {
                                     id: su_id,
                                     frame_id,
                                     kind: SubUnitKind::HevcNalu { nal_type: nt },
@@ -536,9 +777,9 @@ impl LiveSessionAccumulator {
                         }
                     }
                     VideoFrameUnit::Av1 { frame } => {
-                        let r = self.append_wire_bytes(frame);
-                        let su_id = SubUnitId(self.sub_units.len() as u32);
-                        self.sub_units.push(SubUnit {
+                        let r = self.wire_buf.append(frame);
+                        let su_id = SubUnitId(self.draft.sub_units.len() as u32);
+                        self.draft.sub_units.push(SubUnit {
                             id: su_id,
                             frame_id,
                             kind: SubUnitKind::Av1Obu { obu_type: 6 },
@@ -549,9 +790,9 @@ impl LiveSessionAccumulator {
                         sub_units.push(su_id);
                     }
                     VideoFrameUnit::Vp8 { frame } => {
-                        let r = self.append_wire_bytes(frame);
-                        let su_id = SubUnitId(self.sub_units.len() as u32);
-                        self.sub_units.push(SubUnit {
+                        let r = self.wire_buf.append(frame);
+                        let su_id = SubUnitId(self.draft.sub_units.len() as u32);
+                        self.draft.sub_units.push(SubUnit {
                             id: su_id,
                             frame_id,
                             kind: SubUnitKind::Vp8Frame,
@@ -562,9 +803,9 @@ impl LiveSessionAccumulator {
                         sub_units.push(su_id);
                     }
                     VideoFrameUnit::Vp9 { frame } => {
-                        let r = self.append_wire_bytes(frame);
-                        let su_id = SubUnitId(self.sub_units.len() as u32);
-                        self.sub_units.push(SubUnit {
+                        let r = self.wire_buf.append(frame);
+                        let su_id = SubUnitId(self.draft.sub_units.len() as u32);
+                        self.draft.sub_units.push(SubUnit {
                             id: su_id,
                             frame_id,
                             kind: SubUnitKind::Vp9Frame,
@@ -577,10 +818,10 @@ impl LiveSessionAccumulator {
                 }
 
                 let frame_range = frame_start..self.wire_buf.len();
-                self.frames.push(MediaFrame {
+                self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
-                    index: self.frames.len(),
+                    index: self.draft.frames.len(),
                     kind: if is_key {
                         FrameKind::VideoKey
                     } else {
@@ -605,19 +846,24 @@ impl LiveSessionAccumulator {
                     },
                 });
             }
-            StreamMediaFrame::AudioConfig { audio_format, .. } => {
-                let tid = self.ensure_track(TrackKind::Audio, CodecKind::Aac, "Live Audio");
+            StreamMediaFrame::AudioConfig {
+                audio_format,
+                config,
+                ..
+            } => {
+                let codec = map_audio_codec((&*config).into());
+                let tid = self.ensure_track(TrackKind::Audio, codec.clone(), "Live Audio");
                 {
-                    let trk = &mut self.tracks[tid.0 as usize];
+                    let trk = &mut self.draft.tracks[tid.0 as usize];
                     trk.sample_rate = Some(audio_format.sample_rate.as_hz());
                     trk.channels = Some(audio_format.channels.count() as u16);
                 }
-                self.frames.push(MediaFrame {
+                self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
-                    index: self.frames.len(),
+                    index: self.draft.frames.len(),
                     kind: FrameKind::Config,
-                    codec: CodecKind::Aac,
+                    codec,
                     dts_ms,
                     pts_ms,
                     cts_ms: 0,
@@ -642,11 +888,11 @@ impl LiveSessionAccumulator {
                     codec.clone(),
                     &format!("Live Audio ({})", codec.short_name()),
                 );
-                let range = self.append_wire_bytes(&payload);
-                self.frames.push(MediaFrame {
+                let range = self.wire_buf.append(&payload);
+                self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
-                    index: self.frames.len(),
+                    index: self.draft.frames.len(),
                     kind: FrameKind::Audio,
                     codec: codec.clone(),
                     dts_ms,
@@ -669,10 +915,10 @@ impl LiveSessionAccumulator {
                     CodecKind::Unknown("AMF".to_owned()),
                     "Live Metadata",
                 );
-                self.frames.push(MediaFrame {
+                self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
-                    index: self.frames.len(),
+                    index: self.draft.frames.len(),
                     kind: FrameKind::Script,
                     codec: CodecKind::Unknown("AMF".to_owned()),
                     dts_ms,
@@ -690,23 +936,15 @@ impl LiveSessionAccumulator {
                 });
             }
         }
+        self.lineage.frames.entry(item.frame_seq).or_default().frame = Some(frame_id);
+        self.resolve_frame(item.frame_seq);
     }
 
-    /// Snapshot the current accumulated wire buffer, tracks, frames, packets, signaling, and Stream
-    /// Doctor diagnostics into a self-contained [`AnalysisSession`].
-    pub fn snapshot(&self) -> AnalysisSession {
-        let source =
-            ByteSource::from_bytes(self.name.clone(), Bytes::copy_from_slice(&self.wire_buf));
-        AnalysisSession::from_assembled(
-            source,
-            self.format,
-            None,
-            self.tracks.clone(),
-            self.frames.clone(),
-            self.sub_units.clone(),
-            self.packets.clone(),
-            self.signaling.clone(),
-        )
+    pub fn snapshot(&mut self) -> AnalysisSession {
+        let source = self.wire_buf.snapshot(&self.name);
+        self.published_frames = self.draft.frames.len();
+        self.published_packets = self.draft.packets.len();
+        self.builder.snapshot_appended(source, &mut self.draft)
     }
 }
 

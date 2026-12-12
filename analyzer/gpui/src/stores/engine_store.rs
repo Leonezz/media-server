@@ -1,216 +1,251 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use analyzer_app::{
-    AppCommand, AppEffect, AppEvent, DecodeGen, DecodeSummary, FrontendCapabilities, ScrollRequest,
-    SessionId, SessionState, TaskId, WorkspaceEngine,
+    AppCommand, AppEffect, AppEvent, FrontendCapabilities, ScrollRequest, SessionId, SessionState,
+    StageDataKind, TaskId, WorkspaceEngine,
 };
-use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, InputFormat, export_doctor_json, export_doctor_markdown,
-    export_sample_bytes,
+use analyzer_core::{ExportCapability, FrameId, InputFormat};
+use analyzer_decode::{ChannelView, DecodeState, YuvHistogram};
+use analyzer_live::{LiveCaptureHandle, LiveStatus};
+use analyzer_runtime::{
+    Export, OpenedSession,
+    decode::{DecodeKey, DecodeQueue, DecodedPicture, RenderedPicture},
 };
-use analyzer_decode::{ChannelView, DecodeState, HybridVideoDecoder, VideoDecoder};
-use analyzer_live::LiveCaptureHandle;
 use gpui::{Context, PathPromptOptions, RenderImage, Window};
-use image::{Frame as ImageFrame, RgbaImage, imageops::FilterType};
+use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
 
-/// GPUI runtime adapter owning [`WorkspaceEngine`] plus platform effect caches & workers.
+struct DisplayFrame {
+    key: DecodeKey,
+    picture: DecodedPicture,
+    image: Option<Arc<RenderImage>>,
+}
+
+#[derive(Default)]
+struct SessionCache {
+    channel: ChannelView,
+    terminal_status: Option<LiveStatus>,
+    frame: Option<DisplayFrame>,
+    thumbnails: Option<HashMap<FrameId, Arc<RenderImage>>>,
+}
+
+fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new(SmallVec::from_buf([ImageFrame::new(
+        bgra,
+    )])))
+}
+
+/// Platform adapter. Pure decoding, pixel conversion, indexing and file work
+/// are dispatched to analyzer-runtime via the GPUI background executor.
 pub struct EngineStore {
     pub engine: WorkspaceEngine,
-    decoders: HashMap<SessionId, HybridVideoDecoder>,
-    decode_states: HashMap<SessionId, (DecodeGen, DecodeState)>,
-    render_images: HashMap<SessionId, (DecodeGen, Arc<RenderImage>)>,
-    thumbnails: HashMap<(SessionId, FrameId), Arc<RenderImage>>,
-    thumbnails_requested: HashSet<SessionId>,
+    initial_effects: Vec<AppEffect>,
+    decode: DecodeQueue,
+    caches: HashMap<SessionId, SessionCache>,
+    thumbnail_job: Option<(SessionId, Arc<AtomicBool>)>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
-    live_poller_running: bool,
     pub last_scroll: Option<ScrollRequest>,
 }
 
 impl EngineStore {
-    pub fn new(
-        initial_sessions: Vec<(String, Option<PathBuf>, AnalysisSession)>,
-        channel_view: ChannelView,
-    ) -> Self {
-        let (engine, init_effects) =
-            WorkspaceEngine::new(initial_sessions, FrontendCapabilities::gpui());
-        let mut store = Self {
+    pub fn new(initial_sessions: Vec<OpenedSession>) -> Self {
+        let (engine, initial_effects) =
+            WorkspaceEngine::from_prepared(initial_sessions, FrontendCapabilities::gpui());
+        Self {
             engine,
-            decoders: HashMap::new(),
-            decode_states: HashMap::new(),
-            render_images: HashMap::new(),
-            thumbnails: HashMap::new(),
-            thumbnails_requested: HashSet::new(),
+            initial_effects,
+            decode: DecodeQueue::default(),
+            caches: HashMap::new(),
+            thumbnail_job: None,
             live_handles: HashMap::new(),
-            live_poller_running: false,
             last_scroll: None,
-        };
-        for effect in init_effects {
-            store.exec_sync_effect(effect, channel_view, None);
         }
-        store
     }
 
-    #[inline]
+    pub fn start_background_tasks(&mut self, cx: &mut Context<Self>) {
+        let effects = std::mem::take(&mut self.initial_effects);
+        self.run_effects(effects, cx);
+    }
+
     pub fn active_tab(&self) -> &SessionState {
         self.engine.active_tab()
     }
 
-    #[inline]
+    pub fn active_channel_view(&self) -> ChannelView {
+        self.caches
+            .get(&self.engine.active_tab)
+            .map(|c| c.channel)
+            .unwrap_or_default()
+    }
+
+    fn active_frame(&self) -> Option<&DisplayFrame> {
+        let tab = self.active_tab();
+        let cache = self.caches.get(&tab.id)?;
+        let frame = cache.frame.as_ref()?;
+        (frame.key.channel == cache.channel && matches_target(tab, frame.key)).then_some(frame)
+    }
+
     pub fn active_decode_state(&self) -> Option<&DecodeState> {
-        let sid = self.engine.active_tab().id;
-        self.decode_states.get(&sid).map(|(_, st)| st)
+        self.active_frame().map(|frame| &*frame.picture.state)
     }
 
-    #[inline]
+    pub fn active_histogram(&self) -> Option<&YuvHistogram> {
+        self.active_frame()?.picture.histogram.as_deref()
+    }
+
     pub fn active_render_image(&self) -> Option<Arc<RenderImage>> {
-        let sid = self.engine.active_tab().id;
-        self.render_images.get(&sid).map(|(_, img)| img.clone())
+        self.active_frame()?.image.clone()
     }
 
-    #[inline]
     pub fn thumbnail(&self, session_id: SessionId, frame_id: FrameId) -> Option<Arc<RenderImage>> {
-        self.thumbnails.get(&(session_id, frame_id)).cloned()
+        self.caches
+            .get(&session_id)?
+            .thumbnails
+            .as_ref()?
+            .get(&frame_id)
+            .cloned()
     }
 
-    /// Spawn a background worker to decode & downscale up to 48 video thumbnails for the active
-    /// tab once, populating the timeline Filmstrip cache without stalling the UI thread.
-    pub fn ensure_thumbnails_for_active(&mut self, cx: &mut Context<Self>) {
-        let tab = self.engine.active_tab();
-        let sid = tab.id;
-        if tab.is_live || !self.thumbnails_requested.insert(sid) {
-            return;
-        }
-        let target_ids = select_thumbnail_frame_ids(&tab.session, 48);
-        if target_ids.is_empty() {
-            return;
-        }
-        let session = tab.session.clone();
-
-        cx.spawn(async move |this, cx| {
-            let decoded_thumbs = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut dec = HybridVideoDecoder::new();
-                    let mut out = Vec::with_capacity(target_ids.len());
-                    for fid in target_ids {
-                        let state = dec.decode_frame(&session, fid);
-                        let frame_opt = match state {
-                            DecodeState::Ready(f) => Some(f),
-                            DecodeState::CorruptedBestEffort { frame, .. } => Some(frame),
-                            DecodeState::Undecodable { .. } => None,
-                        };
-                        if let Some(frame) = frame_opt
-                            && let Some((tw, th, bgra)) = downscale_frame_bgra(&frame, 96, 54)
-                        {
-                            out.push((fid, tw, th, bgra));
-                        }
-                    }
-                    out
-                })
-                .await;
-
-            let _ = this.update(cx, |store, cx| {
-                if store.engine.tab_by_id(sid).is_none() {
-                    return;
-                }
-                for (fid, tw, th, bgra) in decoded_thumbs {
-                    if let Some(rgba_img) = RgbaImage::from_raw(tw, th, bgra) {
-                        let img =
-                            Arc::new(RenderImage::new(SmallVec::from_buf([ImageFrame::new(
-                                rgba_img,
-                            )])));
-                        store.thumbnails.insert((sid, fid), img);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn active_live_status(&self) -> Option<analyzer_live::LiveStatus> {
+    pub fn active_live_status(&self) -> Option<LiveStatus> {
         self.live_handles
-            .get(&self.engine.active_tab().id)
+            .get(&self.engine.active_tab)
             .map(|h| h.status())
+            .or_else(|| {
+                self.caches
+                    .get(&self.engine.active_tab)?
+                    .terminal_status
+                    .clone()
+            })
     }
 
     pub fn dispatch(
         &mut self,
         cmd: AppCommand,
-        channel_view: ChannelView,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let should_ensure_thumbs = matches!(cmd, AppCommand::SwitchTab(_));
-        let closed_tabs = matches!(cmd, AppCommand::CloseTab(_));
+        let closing = match &cmd {
+            AppCommand::CloseTab(sid) => Some(*sid),
+            _ => None,
+        };
         if matches!(cmd, AppCommand::ToggleLivePause)
-            && let Some(handle) = self.live_handles.get(&self.engine.active_tab().id)
+            && let Some(handle) = self.live_handles.get(&self.engine.active_tab)
         {
-            handle.set_paused(!self.engine.active_tab().live_paused);
+            handle.set_paused(!self.active_tab().live.paused);
         }
-
         let effects = self.engine.reduce(cmd);
-        self.run_effects(effects, channel_view, window, cx);
-        if closed_tabs {
-            let active_ids: HashSet<SessionId> = self.engine.tabs.iter().map(|t| t.id).collect();
-            self.thumbnails
-                .retain(|(sid, _), _| active_ids.contains(sid));
-            self.thumbnails_requested
-                .retain(|sid| active_ids.contains(sid));
+        if let Some(sid) = closing
+            && self.engine.tab_by_id(sid).is_none()
+        {
+            self.close_session(sid, window, cx);
         }
-        if should_ensure_thumbs {
-            self.ensure_thumbnails_for_active(cx);
-        }
+        self.run_effects(effects, cx);
         cx.notify();
+    }
+
+    fn close_session(
+        &mut self,
+        sid: SessionId,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.decode.close(sid);
+        if let Some(handle) = self.live_handles.remove(&sid) {
+            handle.stop();
+        }
+        if let Some(cache) = self.caches.remove(&sid) {
+            if let Some(img) = cache.frame.and_then(|frame| frame.image) {
+                cx.drop_image(img, window.as_deref_mut());
+            }
+            if let Some(images) = cache.thumbnails {
+                for img in images.into_values() {
+                    cx.drop_image(img, window.as_deref_mut());
+                }
+            }
+        }
+        if self
+            .last_scroll
+            .as_ref()
+            .is_some_and(|r| r.session_id == sid)
+        {
+            self.last_scroll = None;
+        }
     }
 
     pub fn refresh_channel_view(
         &mut self,
-        channel_view: ChannelView,
-        window: Option<&mut Window>,
+        channel: ChannelView,
+        _window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let sid = self.engine.active_tab().id;
-        if let Some((gen_tok, old)) = self.render_images.remove(&sid)
-            && let Some(w) = window
-        {
-            let _ = w.drop_image(old);
-            let _ = gen_tok;
+        let tab = self.engine.active_tab();
+        let cache = self.caches.entry(tab.id).or_default();
+        if cache.channel == channel {
+            return;
         }
-        if let Some((gen_tok, state)) = self.decode_states.get(&sid)
-            && let Some(img) = build_render_image(state, channel_view)
-        {
-            self.render_images.insert(sid, (*gen_tok, img));
+        cache.channel = channel;
+        if let StageDataKind::Video { frame_id, .. } = tab.stage_data {
+            let key = DecodeKey {
+                session_id: tab.id,
+                frame_id,
+                decode_gen: tab.decode_gen,
+                channel,
+            };
+            let cached = cache
+                .frame
+                .as_ref()
+                .filter(|f| matches_target(tab, f.key))
+                .map(|f| f.picture.clone());
+            self.decode.enqueue(key, tab.session.clone(), cached);
+            self.start_decodes(cx);
         }
         cx.notify();
     }
 
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.live_handles.get(&self.engine.active_tab().id) {
+        if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
             handle.request_keyframe();
-            self.engine.set_status("Sent RequestKeyFrame", false);
+            self.engine.set_status("Requested keyframe", false);
             cx.notify();
         }
     }
 
-    fn run_effects(
-        &mut self,
-        effects: Vec<AppEffect>,
-        channel_view: ChannelView,
-        mut window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_effects(&mut self, effects: Vec<AppEffect>, cx: &mut Context<Self>) {
+        self.decode.retain(|key| {
+            self.engine
+                .tab_by_id(key.session_id)
+                .is_some_and(|tab| matches_target(tab, key))
+        });
         for effect in effects {
             match effect {
-                AppEffect::DecodeFrame { .. } | AppEffect::Scroll(_) => {
-                    self.exec_sync_effect(effect, channel_view, window.as_deref_mut());
+                AppEffect::DecodeFrame {
+                    session_id,
+                    frame_id,
+                    decode_gen,
+                } => {
+                    let Some(tab) = self.engine.tab_by_id(session_id) else {
+                        continue;
+                    };
+                    let channel = self.caches.entry(session_id).or_default().channel;
+                    let key = DecodeKey {
+                        session_id,
+                        frame_id,
+                        decode_gen,
+                        channel,
+                    };
+                    if matches_target(tab, key) {
+                        self.decode.enqueue(key, tab.session.clone(), None);
+                    }
                 }
+                AppEffect::Scroll(request) => self.last_scroll = Some(request),
                 AppEffect::OpenFileDialog => {
                     let rx = cx.prompt_for_paths(PathPromptOptions {
                         files: true,
@@ -219,206 +254,256 @@ impl EngineStore {
                         prompt: Some("Open Media Stream or Capture".into()),
                     });
                     cx.spawn(async move |this, cx| {
-                        let Ok(Ok(Some(paths))) = rx.await else {
-                            return;
-                        };
-                        let _ = this.update(cx, |store, cx| {
-                            store.dispatch(AppCommand::OpenPaths(paths), channel_view, None, cx);
-                        });
+                        if let Ok(Ok(Some(paths))) = rx.await {
+                            let _ = this.update(cx, |store, cx| {
+                                store.dispatch(AppCommand::OpenPaths(paths), None, cx);
+                            });
+                        }
                     })
                     .detach();
                 }
                 AppEffect::OpenFiles { task_id, paths } => {
-                    let mut sessions = Vec::new();
-                    let mut errors = Vec::new();
-                    for path in paths {
-                        match AnalysisSession::open_file(&path) {
-                            Ok(session) => {
-                                let title = session.name.clone();
-                                sessions.push((title, Some(path), session));
-                            }
-                            Err(err) => {
-                                errors.push(format!("{}: {err}", path.display()));
-                            }
-                        }
-                    }
-                    let follow_up = self.engine.apply_event(AppEvent::FilesOpened {
-                        task_id,
-                        sessions,
-                        errors,
-                    });
-                    self.run_effects(follow_up, channel_view, window.as_deref_mut(), cx);
-                    self.ensure_thumbnails_for_active(cx);
+                    self.engine
+                        .set_status(format!("Opening {} file(s)…", paths.len()), false);
+                    cx.spawn(async move |this, cx| {
+                        let batch = cx
+                            .background_executor()
+                            .spawn(async move { analyzer_runtime::open_files(paths) })
+                            .await;
+                        let _ = this.update(cx, |store, cx| {
+                            let effects = store.engine.apply_event(AppEvent::FilesOpened {
+                                task_id,
+                                sessions: batch.sessions,
+                                errors: batch.errors,
+                            });
+                            store.run_effects(effects, cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
                 AppEffect::StartLiveCapture { task_id, url } => {
-                    self.start_live_capture(task_id, &url, channel_view, cx);
+                    self.start_live_capture(task_id, url, cx)
                 }
                 AppEffect::StopLiveCapture { session_id } => {
-                    if let Some(handle) = self.live_handles.remove(&session_id) {
+                    if let Some(handle) = self.live_handles.get(&session_id) {
                         handle.stop();
-                    }
-                    self.decoders.remove(&session_id);
-                    self.decode_states.remove(&session_id);
-                    self.thumbnails.retain(|(sid, _), _| *sid != session_id);
-                    self.thumbnails_requested.remove(&session_id);
-                    if let Some((_, img)) = self.render_images.remove(&session_id)
-                        && let Some(w) = window.as_deref_mut()
-                    {
-                        let _ = w.drop_image(img);
                     }
                 }
                 AppEffect::ExportSlice {
                     task_id,
                     session_id,
                 } => {
-                    self.prompt_export_slice(task_id, session_id, cx);
+                    self.prompt_export(task_id, session_id, true, cx);
                 }
                 AppEffect::ExportReport {
                     task_id,
                     session_id,
                 } => {
-                    self.prompt_export_report(task_id, session_id, cx);
+                    self.prompt_export(task_id, session_id, false, cx);
                 }
             }
         }
+        self.start_decodes(cx);
+        self.ensure_thumbnails(cx);
     }
 
-    fn exec_sync_effect(
-        &mut self,
-        effect: AppEffect,
-        channel_view: ChannelView,
-        window: Option<&mut Window>,
-    ) {
-        match effect {
-            AppEffect::DecodeFrame {
-                session_id,
-                frame_id,
-                decode_gen,
-            } => {
-                let Some(tab) = self.engine.tab_by_id(session_id) else {
-                    return;
-                };
-                if tab.decode_gen != decode_gen {
-                    return;
-                }
-                let session = tab.session.clone();
-                let decoder = self.decoders.entry(session_id).or_default();
-                let state = decoder.decode_frame(&session, frame_id);
-
-                let summary = match &state {
-                    DecodeState::Ready(frame) => DecodeSummary {
-                        session_id,
-                        frame_id,
-                        decode_gen,
-                        width: frame.width,
-                        height: frame.height,
-                        corrupted: false,
-                        error: None,
-                    },
-                    DecodeState::CorruptedBestEffort { frame, .. } => DecodeSummary {
-                        session_id,
-                        frame_id,
-                        decode_gen,
-                        width: frame.width,
-                        height: frame.height,
-                        corrupted: true,
-                        error: None,
-                    },
-                    DecodeState::Undecodable { missing_prereq, .. } => DecodeSummary {
-                        session_id,
-                        frame_id,
-                        decode_gen,
-                        width: 0,
-                        height: 0,
-                        corrupted: true,
-                        error: Some(missing_prereq.clone()),
-                    },
-                };
-
-                if let Some(w) = window
-                    && let Some((_, old)) = self.render_images.remove(&session_id)
-                {
-                    let _ = w.drop_image(old);
-                }
-                if let Some(img) = build_render_image(&state, channel_view) {
-                    self.render_images.insert(session_id, (decode_gen, img));
-                }
-                self.decode_states.insert(session_id, (decode_gen, state));
-                self.engine.apply_event(AppEvent::FrameDecoded(summary));
-            }
-            AppEffect::Scroll(req) => {
-                self.last_scroll = Some(req);
-            }
-            _ => {}
-        }
-    }
-
-    fn start_live_capture(
-        &mut self,
-        task_id: TaskId,
-        url: &str,
-        channel_view: ChannelView,
-        cx: &mut Context<Self>,
-    ) {
-        match LiveCaptureHandle::start(url) {
-            Ok(handle) => {
-                let initial = handle.snapshot();
-                let follow_up = self.engine.apply_event(AppEvent::LiveSessionStarted {
-                    task_id,
-                    title: format!("LIVE: {url}"),
-                    session: initial,
+    fn start_decodes(&mut self, cx: &mut Context<Self>) {
+        while let Some(job) = self.decode.next_job(self.engine.active_tab) {
+            cx.spawn(async move |this, cx| {
+                let done = cx
+                    .background_executor()
+                    .spawn(async move { job.run() })
+                    .await;
+                let _ = this.update(cx, |store, cx| {
+                    if let Some(result) = store.decode.finish(done) {
+                        store.publish_picture(result, cx);
+                    }
+                    store.start_decodes(cx);
                 });
-                let sid = self.engine.active_tab().id;
-                self.live_handles.insert(sid, handle);
-                self.run_effects(follow_up, channel_view, None, cx);
-                self.ensure_live_poller(cx);
-            }
-            Err(err) => {
-                self.engine.apply_event(AppEvent::LiveCaptureError {
-                    task_id,
-                    message: format!("Live pull error: {err}"),
-                });
-            }
+            })
+            .detach();
         }
     }
 
-    fn ensure_live_poller(&mut self, cx: &mut Context<Self>) {
-        if self.live_poller_running {
+    fn publish_picture(&mut self, result: RenderedPicture, cx: &mut Context<Self>) {
+        let key = result.key;
+        let Some(tab) = self.engine.tab_by_id(key.session_id) else {
+            return;
+        };
+        let Some(cache) = self.caches.get_mut(&key.session_id) else {
+            return;
+        };
+        if cache.channel != key.channel || !matches_target(tab, key) {
             return;
         }
-        self.live_poller_running = true;
+        if tab.pending_decode_frame == Some(key.frame_id) {
+            self.engine
+                .apply_event(AppEvent::FrameDecoded(result.summary()));
+        }
+        let new_frame = DisplayFrame {
+            key,
+            picture: result.picture,
+            image: result.bgra.map(render_image),
+        };
+        if let Some(old) = cache.frame.replace(new_frame).and_then(|frame| frame.image) {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
+    }
+
+    /// Only the foreground tab gets a thumbnail pass. A superseded worker
+    /// acknowledges cancellation before another one starts.
+    fn ensure_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let tab = self.engine.active_tab();
+        let sid = tab.id;
+        if let Some((running, flag)) = &self.thumbnail_job {
+            if *running != sid {
+                flag.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        if tab.live.is_live
+            || self.live_handles.contains_key(&sid)
+            || self.caches.entry(sid).or_default().thumbnails.is_some()
+        {
+            return;
+        }
+        let session = tab.session.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.thumbnail_job = Some((sid, stop.clone()));
         cx.spawn(async move |this, cx| {
+            let images = cx
+                .background_executor()
+                .spawn(async move { analyzer_runtime::thumbnails::build(&session, &stop) })
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                let Some((_, cancelled)) = store.thumbnail_job.take() else {
+                    return;
+                };
+                if !cancelled.load(Ordering::Relaxed)
+                    && let Some(cache) = store.caches.get_mut(&sid)
+                {
+                    cache.thumbnails = Some(
+                        images
+                            .into_iter()
+                            .map(|(id, img)| (id, render_image(img)))
+                            .collect(),
+                    );
+                    cx.notify();
+                }
+                store.ensure_thumbnails(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_live_capture(&mut self, task_id: TaskId, url: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { analyzer_runtime::start_capture(url) })
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                match result {
+                    Ok((handle, session)) => {
+                        let Some(sid) = store.engine.pending_live_session(task_id) else {
+                            handle.stop();
+                            return;
+                        };
+                        let effects = store.engine.apply_event(AppEvent::LiveSessionStarted {
+                            task_id,
+                            title: format!("LIVE: {}", handle.display_name()),
+                            session,
+                        });
+                        store.live_handles.insert(sid, handle.clone());
+                        store.run_effects(effects, cx);
+                        store.poll_capture(sid, handle, cx);
+                    }
+                    Err(message) => {
+                        store
+                            .engine
+                            .apply_event(AppEvent::LiveCaptureError { task_id, message });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn poll_capture(&self, sid: SessionId, handle: Arc<LiveCaptureHandle>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut status = LiveStatus::Connecting;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                let keep_going = this
+                // Use the last delivered revision, which may lag behind the collector
+                // if the user paused while a previous update was in flight.
+                let Ok(Some(base)) = this.update(cx, |store, _| {
+                    store
+                        .engine
+                        .tab_by_id(sid)
+                        .map(SessionState::live_snapshot_base)
+                }) else {
+                    break;
+                };
+                let worker = handle.clone();
+                let (next, snapshot) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        // Read status first to guarantee one final snapshot after the collector exits.
+                        let status = worker.status();
+                        let update =
+                            analyzer_runtime::poll_capture(&worker, base, status.is_terminal());
+                        (status, update)
+                    })
+                    .await;
+                let keep_polling = this
                     .update(cx, |store, cx| {
-                        let pairs: Vec<(SessionId, Arc<LiveCaptureHandle>)> = store
+                        if !store
                             .live_handles
-                            .iter()
-                            .map(|(sid, h)| (*sid, h.clone()))
-                            .collect();
-                        let mut any_active = false;
-                        for (sid, handle) in pairs {
-                            if !handle.status().is_terminal() {
-                                any_active = true;
-                            }
-                            let snapshot = handle.snapshot();
-                            let follow_up = store.engine.apply_event(AppEvent::LiveSnapshot {
-                                session_id: sid,
-                                session: snapshot,
-                            });
-                            store.run_effects(follow_up, ChannelView::Rgb, None, cx);
+                            .get(&sid)
+                            .is_some_and(|h| Arc::ptr_eq(h, &handle))
+                        {
+                            return false;
                         }
-                        if !any_active {
-                            store.live_poller_running = false;
+                        let paused = store
+                            .engine
+                            .tab_by_id(sid)
+                            .is_some_and(|tab| tab.live.paused);
+                        let changed = next != status;
+                        status = next;
+                        if let Some(session) = snapshot
+                            && (!paused || status.is_terminal())
+                        {
+                            let event = if status.is_terminal() {
+                                // Keep only the status for the toolbar. The collector and its
+                                // mutable buffers may be released after this last update.
+                                store.live_handles.remove(&sid);
+                                store.caches.entry(sid).or_default().terminal_status =
+                                    Some(status.clone());
+                                AppEvent::LiveEnded {
+                                    session_id: sid,
+                                    session,
+                                }
+                            } else {
+                                AppEvent::LiveSnapshot {
+                                    session_id: sid,
+                                    session,
+                                }
+                            };
+                            let effects = store.engine.apply_event(event);
+                            store.run_effects(effects, cx);
+                            cx.notify();
+                        } else if changed {
+                            cx.notify();
                         }
-                        cx.notify();
-                        any_active
+                        !status.is_terminal()
                     })
                     .unwrap_or(false);
-                if !keep_going {
+                if !keep_polling {
                     break;
                 }
             }
@@ -426,205 +511,131 @@ impl EngineStore {
         .detach();
     }
 
-    fn prompt_export_slice(
+    fn prompt_export(
         &mut self,
         task_id: TaskId,
-        session_id: SessionId,
+        sid: SessionId,
+        slice: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.engine.tab_by_id(session_id) else {
+        let Some(tab) = self.engine.tab_by_id(sid) else {
             return;
         };
-        let Some(range) = tab.effective_export_range() else {
-            self.engine.apply_event(AppEvent::ExportFinished {
-                task_id,
-                message: "No frame range available to export".to_owned(),
-                is_error: true,
-            });
-            return;
-        };
-        let format = tab.session.format;
-        let ext = match format {
-            InputFormat::Flv => "flv",
-            InputFormat::AnnexBH264 => "h264",
-            InputFormat::AnnexBHevc => "h265",
-            InputFormat::Av1Obu => "obu",
-            InputFormat::Ivf => "ivf",
-            InputFormat::AacAdts => "aac",
-            other => {
-                self.engine.apply_event(AppEvent::ExportFinished {
+        let (export, suggested) = if slice {
+            let Some(range) = tab.effective_export_range() else {
+                self.finish_export(
                     task_id,
-                    message: format!("Sample export not supported for {}", other.short_label()),
-                    is_error: true,
-                });
+                    "No frame range available to export".into(),
+                    true,
+                    cx,
+                );
+                return;
+            };
+            let ext = match tab.session.format {
+                InputFormat::Flv => "flv",
+                InputFormat::AnnexBH264 => "h264",
+                InputFormat::AnnexBHevc => "h265",
+                InputFormat::Av1Obu => "obu",
+                InputFormat::Ivf => "ivf",
+                InputFormat::AacAdts => "aac",
+                _ => "",
+            };
+            if ext.is_empty()
+                || matches!(
+                    tab.session.export_capability(),
+                    ExportCapability::Unavailable
+                )
+            {
+                self.finish_export(
+                    task_id,
+                    "Slice export unavailable for this source".into(),
+                    true,
+                    cx,
+                );
                 return;
             }
+            (
+                Export::Slice(range),
+                format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext),
+            )
+        } else {
+            (
+                Export::Report,
+                format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
+            )
         };
+        let session = tab.session.clone();
         let default_dir = tab
             .source_path
             .as_ref()
             .and_then(|p| p.parent())
             .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext);
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
-
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(dest))) = rx.await else {
+            let path = rx.await;
+            let Ok(Some(open_recordings)) = this.update(cx, |store, _| {
+                store.engine.tab_by_id(sid)?;
+                Some(
+                    store
+                        .engine
+                        .tabs
+                        .iter()
+                        .filter_map(|tab| tab.source_path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            }) else {
                 return;
             };
+            let (message, failed) = match path {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            match export.write(&session, &path, &open_recordings) {
+                                Ok(()) => (format!("Saved {}", path.display()), false),
+                                Err(err) => (format!("Export failed: {err}"), true),
+                            }
+                        })
+                        .await
+                }
+                Ok(Ok(None)) | Err(_) => ("Export cancelled".to_owned(), false),
+                Ok(Err(err)) => (format!("Save dialog failed: {err}"), true),
+            };
             let _ = this.update(cx, |store, cx| {
-                let res = store
-                    .engine
-                    .tab_by_id(session_id)
-                    .ok_or_else(|| {
-                        analyzer_core::AnalyzerError::InspectionUnavailable("session closed".into())
-                    })
-                    .and_then(|tab| export_sample_bytes(&tab.session, range))
-                    .and_then(|bytes| std::fs::write(&dest, &bytes).map_err(Into::into));
-                let (message, is_error) = match res {
-                    Ok(()) => (format!("Exported GOP slice to {}", dest.display()), false),
-                    Err(err) => (format!("Export failed: {err}"), true),
-                };
-                store.engine.apply_event(AppEvent::ExportFinished {
-                    task_id,
-                    message,
-                    is_error,
-                });
-                cx.notify();
+                store.finish_export(task_id, message, failed, cx)
             });
         })
         .detach();
     }
 
-    fn prompt_export_report(
+    fn finish_export(
         &mut self,
         task_id: TaskId,
-        session_id: SessionId,
+        message: String,
+        is_error: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.engine.tab_by_id(session_id) else {
-            return;
-        };
-        let default_dir = tab
-            .source_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = format!("{}_doctor.md", tab.title.replace(' ', "_"));
-        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
-
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(dest))) = rx.await else {
-                return;
-            };
-            let _ = this.update(cx, |store, cx| {
-                let content_res = store
-                    .engine
-                    .tab_by_id(session_id)
-                    .ok_or_else(|| {
-                        analyzer_core::AnalyzerError::InspectionUnavailable("session closed".into())
-                    })
-                    .and_then(|tab| {
-                        if dest
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                        {
-                            export_doctor_json(&tab.session)
-                        } else {
-                            Ok(export_doctor_markdown(&tab.session))
-                        }
-                    })
-                    .and_then(|txt| std::fs::write(&dest, txt).map_err(Into::into));
-                let (message, is_error) = match content_res {
-                    Ok(()) => (
-                        format!("Saved Stream Doctor report to {}", dest.display()),
-                        false,
-                    ),
-                    Err(err) => (format!("Report save failed: {err}"), true),
-                };
-                store.engine.apply_event(AppEvent::ExportFinished {
-                    task_id,
-                    message,
-                    is_error,
-                });
-                cx.notify();
-            });
-        })
-        .detach();
+        self.engine.apply_event(AppEvent::ExportFinished {
+            task_id,
+            message,
+            is_error,
+        });
+        cx.notify();
     }
 }
 
-fn build_render_image(state: &DecodeState, channel_view: ChannelView) -> Option<Arc<RenderImage>> {
-    let decoded = match state {
-        DecodeState::Ready(f) => Some(f),
-        DecodeState::CorruptedBestEffort { frame, .. } => Some(frame),
-        DecodeState::Undecodable { .. } => None,
-    }?;
-    let bgra = decoded.to_bgra(channel_view);
-    let rgba_img = RgbaImage::from_raw(decoded.width, decoded.height, bgra)?;
-    let img_frame = ImageFrame::new(rgba_img);
-    Some(Arc::new(RenderImage::new(SmallVec::from_buf([img_frame]))))
+fn matches_target(tab: &SessionState, key: DecodeKey) -> bool {
+    tab.decode_gen == key.decode_gen
+        && matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == key.frame_id)
 }
 
-fn select_thumbnail_frame_ids(session: &AnalysisSession, max_count: usize) -> Vec<FrameId> {
-    let clean_video: Vec<_> = session
-        .frames
-        .iter()
-        .filter(|f| {
-            matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta) && !f.is_corrupted
-        })
-        .collect();
-    if clean_video.len() <= max_count {
-        return clean_video.into_iter().map(|f| f.id).collect();
-    }
-
-    let mut chosen: HashSet<FrameId> = clean_video
-        .iter()
-        .filter(|f| f.kind == FrameKind::VideoKey)
-        .take(max_count)
-        .map(|f| f.id)
-        .collect();
-
-    if chosen.len() < max_count {
-        let deltas: Vec<_> = clean_video
-            .iter()
-            .filter(|f| f.kind == FrameKind::VideoDelta)
-            .collect();
-        let remaining = max_count - chosen.len();
-        let step = (deltas.len() as f32 / remaining.max(1) as f32).max(1.0);
-        let mut cursor = 0.0f32;
-        while chosen.len() < max_count && (cursor as usize) < deltas.len() {
-            chosen.insert(deltas[cursor as usize].id);
-            cursor += step;
+impl Drop for EngineStore {
+    fn drop(&mut self) {
+        if let Some((_, flag)) = &self.thumbnail_job {
+            flag.store(true, Ordering::Relaxed);
+        }
+        for handle in self.live_handles.values() {
+            handle.stop();
         }
     }
-
-    let mut ordered: Vec<FrameId> = chosen.into_iter().collect();
-    ordered.sort_by_key(|id| id.0);
-    ordered
-}
-
-fn downscale_frame_bgra(
-    decoded: &analyzer_decode::DecodedVideoFrame,
-    max_w: u32,
-    max_h: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
-    if decoded.width == 0 || decoded.height == 0 {
-        return None;
-    }
-    let bgra = decoded.to_bgra(ChannelView::Rgb);
-    let src = RgbaImage::from_raw(decoded.width, decoded.height, bgra)?;
-    let scale = (max_w as f32 / decoded.width as f32)
-        .min(max_h as f32 / decoded.height as f32)
-        .min(1.0);
-    let tw = ((decoded.width as f32 * scale).round() as u32).max(1);
-    let th = ((decoded.height as f32 * scale).round() as u32).max(1);
-    // `imageops::resize` interpolates the 4 byte lanes independently, preserving BGRA channel order.
-    let resized = image::imageops::resize(&src, tw, th, FilterType::Triangle);
-    Some((tw, th, resized.into_raw()))
 }

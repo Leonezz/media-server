@@ -1,8 +1,9 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use analyzer_core::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, ExportRange, FrameId, demo, export_doctor_json,
-    export_doctor_markdown, export_sample_bytes, format_syntax_tree_text, inspect_layer,
+    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, ExportRange,
+    FrameId, demo, export_doctor_json, export_doctor_markdown, export_sample_bytes,
+    format_syntax_tree_text, inspect_lineage_node,
 };
 use analyzer_live::LiveCaptureHandle;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -137,7 +138,12 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
                     snap_to_gop_idr: !no_snap_idr,
                 },
             )?;
-            fs::write(&output, &bytes)?;
+            let inputs = if input.demo {
+                &[][..]
+            } else {
+                input.file.as_slice()
+            };
+            analyzer_core::export::write_export(&output, &bytes, inputs)?;
             println!(
                 "Extracted {} bytes to {} (snap_to_gop_idr={})",
                 bytes.len(),
@@ -162,8 +168,12 @@ fn run(cli: Cli) -> AnalyzerResult<()> {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            handle.stop();
-            std::thread::sleep(Duration::from_millis(150));
+            handle
+                .stop_and_wait(Duration::from_secs(3))
+                .map_err(|err| AnalyzerError::ParseFailed {
+                    context: "live capture".to_owned(),
+                    detail: err.to_string(),
+                })?;
             let session = handle.snapshot();
             let output = render_doctor_report(&session, format)?;
             println!("{output}");
@@ -230,7 +240,7 @@ fn render_inspect_report(
     sub_unit_idx: Option<usize>,
     layer_idx: usize,
 ) -> AnalyzerResult<String> {
-    let breadcrumb = if let Some(su_idx) = sub_unit_idx {
+    let anchor = if let Some(su_idx) = sub_unit_idx {
         let subs = session.sub_units_of(frame_id);
         let sub = subs.get(su_idx).ok_or_else(|| {
             AnalyzerError::InvalidRange(format!(
@@ -239,26 +249,37 @@ fn render_inspect_report(
                 subs.len()
             ))
         })?;
-        session.lineage_for_sub_unit(sub.id)
+        EntityAnchor::SubUnit(sub.id)
     } else {
-        session.lineage_for_frame(frame_id)
+        EntityAnchor::Frame(frame_id)
     };
 
-    let layer = breadcrumb.layers.get(layer_idx).ok_or_else(|| {
-        AnalyzerError::InvalidRange(format!(
-            "layer index {layer_idx} out of range (available {})",
-            breadcrumb.layers.len()
-        ))
-    })?;
+    let stack = session.resolve_lineage(anchor);
+    let layer = stack
+        .slots
+        .get(layer_idx)
+        .and_then(|slot| slot.active_node())
+        .ok_or_else(|| {
+            AnalyzerError::InvalidRange(format!(
+                "layer index {layer_idx} out of range (available {})",
+                stack.slots.len()
+            ))
+        })?;
 
-    let view = inspect_layer(session, layer)?;
+    let view = inspect_lineage_node(session, layer)?;
+    let location = match &view.backing {
+        ByteBacking::StreamSlice { layer_range, .. } => {
+            format!("file offset {}..{}", layer_range.start, layer_range.end)
+        }
+        ByteBacking::Reassembled { source_ranges, .. } => {
+            format!("reassembled from {} fragments", source_ranges.len())
+        }
+    };
     let mut out = format!(
-        "Layer [{}]: {} ({} bytes @ file offset {}..{})\n",
+        "Layer [{}]: {} ({} bytes @ {location})\n",
         layer.badge,
         view.label,
-        view.raw_bytes.len(),
-        layer.byte_range.start,
-        layer.byte_range.end
+        view.raw_bytes.len()
     );
     if let Some(err) = &view.error_message {
         out.push_str(&format!("Parse status: ERROR ({err})\n"));

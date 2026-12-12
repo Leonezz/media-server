@@ -1,0 +1,581 @@
+use std::ops::Range;
+
+use crate::model::sub_unit_badge;
+use serde::{Deserialize, Serialize};
+use tokio_util::bytes::Bytes;
+
+use crate::{
+    detect::InputFormat,
+    model::{
+        AnalysisSession, DiagnosticId, FrameId, FrameKind, InspectTarget, PacketId, SignalingId,
+        SubUnitId, SubUnitKind, TrackId,
+    },
+};
+
+/// Unified selection anchor across Timeline, Multi-View List, Stage, and Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EntityAnchor {
+    ContainerHeader,
+    TrackConfig(TrackId),
+    Packet(PacketId),
+    Frame(FrameId),
+    SubUnit(SubUnitId),
+    Signaling(SignalingId),
+    Issue(DiagnosticId),
+}
+
+/// Semantic layer depth within a cross-layer lineage chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LayerRole {
+    Container,
+    Transport,
+    Frame,
+    CodecConfig,
+    CodecUnit,
+    Signaling,
+}
+
+impl LayerRole {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Container => "Container",
+            Self::Transport => "Transport",
+            Self::Frame => "Frame",
+            Self::CodecConfig => "Config",
+            Self::CodecUnit => "CodecUnit",
+            Self::Signaling => "Signaling",
+        }
+    }
+}
+
+/// Backing byte region for an inspected node, carrying both outer enclosing frame/packet
+/// boundaries and the active layer range inside the session's byte source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ByteBacking {
+    StreamSlice {
+        outer_range: Range<usize>,
+        layer_range: Range<usize>,
+    },
+    Reassembled {
+        bytes: Bytes,
+        source_ranges: Vec<Range<usize>>,
+    },
+}
+
+/// How Zone 4 should present the inspected payload by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PayloadKind {
+    Binary,
+    EbspNal,
+    TextUtf8,
+}
+
+impl PayloadKind {
+    pub const fn for_target(target: InspectTarget) -> Self {
+        match target {
+            InspectTarget::H264Nalu
+            | InspectTarget::H264Sps
+            | InspectTarget::H264Pps
+            | InspectTarget::HevcNalu => Self::EbspNal,
+            InspectTarget::RtspRequest
+            | InspectTarget::RtspResponse
+            | InspectTarget::SdpSession => Self::TextUtf8,
+            _ => Self::Binary,
+        }
+    }
+}
+
+/// Concrete inspectable item inside a [`LineageSlot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageNode {
+    pub label: String,
+    pub badge: String,
+    pub role: LayerRole,
+    pub byte_range: Range<usize>,
+    pub backing: ByteBacking,
+    pub target: InspectTarget,
+    pub payload_kind: PayloadKind,
+    pub frame_id: Option<FrameId>,
+    pub packet_id: Option<PacketId>,
+    pub sub_unit_id: Option<SubUnitId>,
+}
+
+/// A single depth level in [`LineageStack`] holding 1..=N sibling nodes (e.g., all RTP packets
+/// or all NALUs belonging to the same frame).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageSlot {
+    pub role: LayerRole,
+    pub active_idx: usize,
+    pub siblings: Vec<LineageNode>,
+}
+
+impl LineageSlot {
+    #[inline]
+    pub fn active_node(&self) -> Option<&LineageNode> {
+        self.siblings.get(self.active_idx)
+    }
+
+    pub fn step_sibling(&mut self, delta: isize) {
+        if self.siblings.is_empty() {
+            return;
+        }
+        let len = self.siblings.len() as isize;
+        let next = (self.active_idx as isize + delta).rem_euclid(len) as usize;
+        self.active_idx = next;
+    }
+}
+
+/// Ordered outer-to-inner lineage chain with 1:N sibling switching and role preference memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineageStack {
+    pub slots: Vec<LineageSlot>,
+    pub active_slot: usize,
+}
+
+impl LineageStack {
+    #[inline]
+    pub fn active_node(&self) -> Option<&LineageNode> {
+        self.slots
+            .get(self.active_slot)
+            .and_then(|s| s.active_node())
+    }
+
+    pub fn select_slot(&mut self, slot_idx: usize) {
+        if slot_idx < self.slots.len() {
+            self.active_slot = slot_idx;
+        }
+    }
+
+    pub fn step_sibling(&mut self, slot_idx: usize, delta: isize) {
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            slot.step_sibling(delta);
+            self.active_slot = slot_idx;
+        }
+    }
+
+    pub fn select_preferred_role(&mut self, preferred: LayerRole) {
+        if self.slots.is_empty() {
+            self.active_slot = 0;
+            return;
+        }
+        if let Some(pos) = self.slots.iter().position(|s| s.role == preferred) {
+            self.active_slot = pos;
+            return;
+        }
+        // Equivalent coarse mappings across container/frame/codec boundaries
+        let fallback_pos = match preferred {
+            LayerRole::CodecUnit | LayerRole::CodecConfig => self.slots.iter().rposition(|s| {
+                matches!(
+                    s.role,
+                    LayerRole::CodecUnit | LayerRole::CodecConfig | LayerRole::Signaling
+                )
+            }),
+            LayerRole::Container | LayerRole::Transport | LayerRole::Frame => {
+                self.slots.iter().position(|s| {
+                    matches!(
+                        s.role,
+                        LayerRole::Frame | LayerRole::Transport | LayerRole::Container
+                    )
+                })
+            }
+            LayerRole::Signaling => self
+                .slots
+                .iter()
+                .position(|s| s.role == LayerRole::Signaling),
+        };
+        self.active_slot = fallback_pos.unwrap_or_else(|| self.slots.len().saturating_sub(1));
+    }
+}
+
+impl AnalysisSession {
+    /// Resolve any [`EntityAnchor`] into a full outer-to-inner [`LineageStack`] with 1:N siblings.
+    pub fn resolve_lineage(&self, anchor: EntityAnchor) -> LineageStack {
+        match anchor {
+            EntityAnchor::ContainerHeader => self.resolve_container_header_lineage(),
+            EntityAnchor::TrackConfig(tid) => {
+                if let Some(cfg) = self
+                    .track_configs(tid)
+                    .first()
+                    .or_else(|| self.track_frames(tid).first())
+                {
+                    let mut stack = self.resolve_frame_lineage(*cfg);
+                    stack.select_preferred_role(LayerRole::CodecConfig);
+                    stack
+                } else {
+                    self.resolve_container_header_lineage()
+                }
+            }
+            EntityAnchor::Frame(fid) => self.resolve_frame_lineage(fid),
+            EntityAnchor::SubUnit(su_id) => {
+                let Some(sub) = self.sub_unit(su_id) else {
+                    return LineageStack::default();
+                };
+                let mut stack = self.resolve_frame_lineage(sub.frame_id);
+                if matches!(sub.kind, SubUnitKind::RtpPacket { .. })
+                    && let Some(slot) = stack
+                        .slots
+                        .iter_mut()
+                        .find(|s| s.role == LayerRole::Transport)
+                    && let Some(n) = slot
+                        .siblings
+                        .iter_mut()
+                        .find(|n| n.byte_range == sub.byte_range)
+                {
+                    n.sub_unit_id = Some(sub.id);
+                }
+                for (slot_idx, slot) in stack.slots.iter_mut().enumerate() {
+                    if let Some(sib_idx) = slot
+                        .siblings
+                        .iter()
+                        .position(|n| n.sub_unit_id == Some(su_id))
+                    {
+                        slot.active_idx = sib_idx;
+                        stack.active_slot = slot_idx;
+                        break;
+                    }
+                }
+                stack
+            }
+            EntityAnchor::Packet(pkt_id) => {
+                let Some(pkt) = self.packet(pkt_id) else {
+                    return LineageStack::default();
+                };
+                if let Some(fid) = pkt.frame_id {
+                    let mut stack = self.resolve_frame_lineage(fid);
+                    for (slot_idx, slot) in stack.slots.iter_mut().enumerate() {
+                        if let Some(sib_idx) = slot
+                            .siblings
+                            .iter()
+                            .position(|n| n.packet_id == Some(pkt_id))
+                        {
+                            slot.active_idx = sib_idx;
+                            stack.active_slot = slot_idx;
+                            return stack;
+                        }
+                    }
+                    // Prepend standalone packet slot if frame didn't include packets
+                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone());
+                    stack.slots.insert(
+                        0,
+                        LineageSlot {
+                            role: LayerRole::Transport,
+                            active_idx: 0,
+                            siblings: vec![pkt_node],
+                        },
+                    );
+                    stack.active_slot = 0;
+                    stack
+                } else {
+                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone());
+                    LineageStack {
+                        slots: vec![LineageSlot {
+                            role: LayerRole::Transport,
+                            active_idx: 0,
+                            siblings: vec![pkt_node],
+                        }],
+                        active_slot: 0,
+                    }
+                }
+            }
+            EntityAnchor::Signaling(sig_id) => {
+                let Some(sig) = self.signaling_event(sig_id) else {
+                    return LineageStack::default();
+                };
+                let outer = sig.byte_range.clone();
+                let mut slots = vec![LineageSlot {
+                    role: LayerRole::Signaling,
+                    active_idx: 0,
+                    siblings: vec![LineageNode {
+                        label: sig.summary.clone(),
+                        badge: sig.protocol.clone(),
+                        role: LayerRole::Signaling,
+                        byte_range: outer.clone(),
+                        backing: ByteBacking::StreamSlice {
+                            outer_range: outer.clone(),
+                            layer_range: outer.clone(),
+                        },
+                        target: sig.inspect_target,
+                        payload_kind: PayloadKind::for_target(sig.inspect_target),
+                        frame_id: sig.frame_id,
+                        packet_id: None,
+                        sub_unit_id: None,
+                    }],
+                }];
+                if let Some(fid) = sig.frame_id {
+                    let sub_nodes: Vec<LineageNode> = self
+                        .sub_units_of(fid)
+                        .into_iter()
+                        .filter(|s| s.byte_range != sig.byte_range)
+                        .map(|sub| LineageNode {
+                            label: sub.label.clone(),
+                            badge: sub_unit_badge(&sub.kind).to_owned(),
+                            role: LayerRole::CodecUnit,
+                            byte_range: sub.byte_range.clone(),
+                            backing: ByteBacking::StreamSlice {
+                                outer_range: outer.clone(),
+                                layer_range: sub.byte_range.clone(),
+                            },
+                            target: sub.inspect_target,
+                            payload_kind: PayloadKind::for_target(sub.inspect_target),
+                            frame_id: Some(fid),
+                            packet_id: None,
+                            sub_unit_id: Some(sub.id),
+                        })
+                        .collect();
+                    if !sub_nodes.is_empty() {
+                        slots.push(LineageSlot {
+                            role: LayerRole::CodecUnit,
+                            active_idx: 0,
+                            siblings: sub_nodes,
+                        });
+                    }
+                }
+                LineageStack {
+                    slots,
+                    active_slot: 0,
+                }
+            }
+            EntityAnchor::Issue(diag_id) => {
+                let Some(issue) = self.diagnostics.get(diag_id.0 as usize) else {
+                    return LineageStack::default();
+                };
+                if let Some(pkt_id) = issue.packet_id {
+                    self.resolve_lineage(EntityAnchor::Packet(pkt_id))
+                } else if let Some(fid) = issue.frame_id {
+                    self.resolve_lineage(EntityAnchor::Frame(fid))
+                } else {
+                    self.resolve_container_header_lineage()
+                }
+            }
+        }
+    }
+
+    fn resolve_container_header_lineage(&self) -> LineageStack {
+        let Some(range) = self.container_header_range.clone() else {
+            return LineageStack::default();
+        };
+        let (target, badge, label) = match self.format {
+            InputFormat::Flv => (
+                InspectTarget::FlvHeader,
+                "HDR".to_owned(),
+                "FLV Header".to_owned(),
+            ),
+            other => (
+                InspectTarget::RawBytes,
+                other.short_label().to_owned(),
+                format!("{} Header", other.short_label()),
+            ),
+        };
+        LineageStack {
+            slots: vec![LineageSlot {
+                role: LayerRole::Container,
+                active_idx: 0,
+                siblings: vec![LineageNode {
+                    label,
+                    badge,
+                    role: LayerRole::Container,
+                    byte_range: range.clone(),
+                    backing: ByteBacking::StreamSlice {
+                        outer_range: range.clone(),
+                        layer_range: range,
+                    },
+                    target,
+                    payload_kind: PayloadKind::for_target(target),
+                    frame_id: None,
+                    packet_id: None,
+                    sub_unit_id: None,
+                }],
+            }],
+            active_slot: 0,
+        }
+    }
+
+    fn resolve_frame_lineage(&self, frame_id: FrameId) -> LineageStack {
+        let Some(frame) = self.frame(frame_id) else {
+            return LineageStack::default();
+        };
+
+        let outer = frame.byte_range.clone();
+        let mut slots = Vec::new();
+
+        // Slot 0: outer Container Frame or 1:N Transport Packets
+        match self.format {
+            InputFormat::Flv if self.origin != crate::SessionOrigin::LiveTransport => {
+                slots.push(LineageSlot {
+                    role: LayerRole::Frame,
+                    active_idx: 0,
+                    siblings: vec![LineageNode {
+                        label: format!("FLV Tag #{}", frame.index),
+                        badge: "FLV".to_owned(),
+                        role: LayerRole::Frame,
+                        byte_range: outer.clone(),
+                        backing: ByteBacking::StreamSlice {
+                            outer_range: outer.clone(),
+                            layer_range: outer.clone(),
+                        },
+                        target: InspectTarget::FlvTag,
+                        payload_kind: PayloadKind::Binary,
+                        frame_id: Some(frame_id),
+                        packet_id: None,
+                        sub_unit_id: None,
+                    }],
+                });
+            }
+            InputFormat::Pcap | InputFormat::PcapNg => {
+                let pkts = self.packets_of(frame_id);
+                if !pkts.is_empty() {
+                    let siblings: Vec<LineageNode> = pkts
+                        .into_iter()
+                        .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone()))
+                        .collect();
+                    slots.push(LineageSlot {
+                        role: LayerRole::Transport,
+                        active_idx: 0,
+                        siblings,
+                    });
+                } else {
+                    slots.push(default_frame_slot(frame));
+                }
+            }
+            _ => {
+                slots.push(default_frame_slot(frame));
+            }
+        }
+
+        if self.origin == crate::SessionOrigin::LiveTransport && !frame.packet_ids.is_empty() {
+            let siblings = self
+                .packets_of(frame_id)
+                .into_iter()
+                .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone()))
+                .collect::<Vec<_>>();
+            if !siblings.is_empty() && !slots.iter().any(|slot| slot.role == LayerRole::Transport) {
+                slots.insert(
+                    0,
+                    LineageSlot {
+                        role: LayerRole::Transport,
+                        active_idx: 0,
+                        siblings,
+                    },
+                );
+            }
+        }
+        if let Some(units) = crate::ingest::pcap::h264_units(self, frame_id) {
+            let siblings = units
+                .into_iter()
+                .enumerate()
+                .map(|(i, backing)| {
+                    let byte_range = match &backing {
+                        ByteBacking::StreamSlice { layer_range, .. } => layer_range.clone(),
+                        ByteBacking::Reassembled { bytes, .. } => 0..bytes.len(),
+                    };
+                    LineageNode {
+                        label: format!("H.264 NAL #{} ({}B)", i, byte_range.len()),
+                        badge: "AVC".into(),
+                        role: LayerRole::CodecUnit,
+                        byte_range,
+                        backing,
+                        target: InspectTarget::H264Nalu,
+                        payload_kind: PayloadKind::EbspNal,
+                        frame_id: Some(frame_id),
+                        packet_id: None,
+                        sub_unit_id: None,
+                    }
+                })
+                .collect();
+            slots.push(LineageSlot {
+                role: LayerRole::CodecUnit,
+                active_idx: 0,
+                siblings,
+            });
+        }
+        // Packet records already appear in the transport slot.
+
+        let inner_subs: Vec<_> = self
+            .sub_units_of(frame_id)
+            .into_iter()
+            .filter(|s| {
+                s.inspect_target != InspectTarget::FlvTag
+                    && !matches!(s.kind, SubUnitKind::RtpPacket { .. })
+            })
+            .collect();
+        if !inner_subs.is_empty() {
+            let role = match frame.kind {
+                FrameKind::Config => LayerRole::CodecConfig,
+                FrameKind::Signaling | FrameKind::Script => LayerRole::Signaling,
+                _ => LayerRole::CodecUnit,
+            };
+            let siblings = inner_subs
+                .into_iter()
+                .map(|sub| LineageNode {
+                    label: sub.label.clone(),
+                    badge: sub_unit_badge(&sub.kind).to_owned(),
+                    role,
+                    byte_range: sub.byte_range.clone(),
+                    backing: ByteBacking::StreamSlice {
+                        outer_range: outer.clone(),
+                        layer_range: sub.byte_range.clone(),
+                    },
+                    target: sub.inspect_target,
+                    payload_kind: PayloadKind::for_target(sub.inspect_target),
+                    frame_id: Some(frame_id),
+                    packet_id: None,
+                    sub_unit_id: Some(sub.id),
+                })
+                .collect();
+            slots.push(LineageSlot {
+                role,
+                active_idx: 0,
+                siblings,
+            });
+        }
+
+        let active_slot = slots.len().saturating_sub(1);
+        LineageStack { slots, active_slot }
+    }
+}
+
+fn make_packet_node(pkt: &crate::model::PacketRecord, outer: Range<usize>) -> LineageNode {
+    let outer_range = if outer.is_empty() {
+        pkt.byte_range.clone()
+    } else {
+        outer
+    };
+    LineageNode {
+        label: format!("{} #{}", pkt.protocol, pkt.index),
+        badge: pkt.protocol.clone(),
+        role: LayerRole::Transport,
+        byte_range: pkt.byte_range.clone(),
+        backing: ByteBacking::StreamSlice {
+            outer_range,
+            layer_range: pkt.byte_range.clone(),
+        },
+        target: pkt.inspect_target,
+        payload_kind: PayloadKind::for_target(pkt.inspect_target),
+        frame_id: pkt.frame_id,
+        packet_id: Some(pkt.id),
+        sub_unit_id: None,
+    }
+}
+
+fn default_frame_slot(frame: &crate::model::MediaFrame) -> LineageSlot {
+    LineageSlot {
+        role: LayerRole::Frame,
+        active_idx: 0,
+        siblings: vec![LineageNode {
+            label: format!("Frame #{}", frame.index),
+            badge: frame.codec.short_name().to_owned(),
+            role: LayerRole::Frame,
+            byte_range: frame.byte_range.clone(),
+            backing: ByteBacking::StreamSlice {
+                outer_range: frame.byte_range.clone(),
+                layer_range: frame.byte_range.clone(),
+            },
+            target: InspectTarget::RawBytes,
+            payload_kind: PayloadKind::Binary,
+            frame_id: Some(frame.id),
+            packet_id: None,
+            sub_unit_id: None,
+        }],
+    }
+}

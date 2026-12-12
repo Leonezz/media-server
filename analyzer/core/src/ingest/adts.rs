@@ -24,7 +24,13 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     }
 
     let sf_idx = ((bytes[2] >> 2) & 0x0f) as usize;
-    let sample_rate = ADTS_SAMPLE_RATES[sf_idx].max(44_100);
+    let sample_rate = ADTS_SAMPLE_RATES[sf_idx];
+    if sample_rate == 0 {
+        return Err(AnalyzerError::ParseFailed {
+            context: "AAC ADTS".into(),
+            detail: format!("invalid sample frequency index {sf_idx}"),
+        });
+    }
     let channels = (((bytes[2] & 0x01) << 2) | ((bytes[3] >> 6) & 0x03)) as u16;
 
     let track_id = TrackId(0);
@@ -45,10 +51,21 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     };
 
     let mut offset = 0usize;
-    let mut pts_us = 0i64;
-    let frame_dur_us = (1024i64 * 1_000_000) / sample_rate as i64;
+    let mut samples = 0u64;
 
     while offset + 7 <= bytes.len() {
+        let time = crate::FrameTime {
+            domain: crate::ClockDomain::MediaPts {
+                timescale: sample_rate,
+            },
+            ticks: samples,
+            elapsed_ticks: samples.into(),
+            numerator: 1,
+            denominator: sample_rate,
+        };
+        let pts_us = time.micros();
+        let frame_samples = 1024 * (1 + u64::from(bytes[offset + 6] & 3));
+        let frame_dur_us = (frame_samples as i64 * 1_000_000) / sample_rate as i64;
         if bytes[offset] != 0xff || (bytes[offset + 1] & 0xf6) != 0xf0 {
             let frame_id = FrameId(draft.frames.len() as u32);
             let pkt_id = PacketId(draft.packets.len() as u32);
@@ -147,7 +164,8 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             summary,
         });
 
-        pts_us += frame_dur_us;
+        draft.frame_times.insert(frame_id, time);
+        samples += frame_samples;
         if truncated {
             break;
         }

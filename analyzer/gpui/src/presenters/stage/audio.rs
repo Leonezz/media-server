@@ -1,5 +1,6 @@
 use analyzer_app::AppCommand;
-use analyzer_core::{EntityAnchor, StageDataKind, SummaryRow, SummarySection};
+use analyzer_app::{StageDataKind, SummaryRow, SummarySection};
+use analyzer_core::EntityAnchor;
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, assets::IconName, div,

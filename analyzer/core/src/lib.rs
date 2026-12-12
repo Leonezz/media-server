@@ -1,3 +1,7 @@
+pub mod builder;
+mod index;
+pub use builder::{SessionBuilder, SessionOrigin, SourceId};
+pub use index::{FrameTime, SourceSpan};
 pub mod demo;
 pub mod detect;
 pub mod doctor;
@@ -6,30 +10,29 @@ pub mod export;
 pub mod filter;
 pub mod ingest;
 pub mod inspect;
+pub mod lineage;
 pub mod model;
-pub mod projection;
 pub mod schema;
+mod snapshot;
 pub mod source;
+pub use snapshot::SnapshotVec;
 
 pub use detect::{InputFormat, detect_format};
 pub use doctor::{DiagnosticIssue, DiagnosticSeverity, DoctorConfig, StreamDoctor};
 pub use errors::{AnalyzerError, AnalyzerResult};
-pub use export::{ExportRange, export_doctor_json, export_doctor_markdown, export_sample_bytes};
+pub use export::{
+    ExportCapability, ExportRange, export_doctor_json, export_doctor_markdown, export_sample_bytes,
+};
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{InspectView, format_syntax_tree_text, inspect_layer, inspect_lineage_node};
+pub use lineage::{
+    ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
+};
 pub use model::{
     AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, InspectTarget,
     LineageBreadcrumb, LineageLayer, MediaFrame, MediaTrack, PacketId, PacketRecord,
     ProtocolStateEvent, SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId,
     SubUnitKind, TrackId, TrackKind,
-};
-pub use projection::{
-    AudioEnvelopeBar, AudioEnvelopeWindow, AudioMetaSummary, AudioPulseItem, ByteBacking,
-    EntityAnchor, ErrorPropagationBand, EventPinItem, EventPinKind, FlowStep, LayerRole,
-    LineageNode, LineageSlot, LineageStack, PayloadKind, SemanticAction, SignalingDirection,
-    StageDataKind, SummaryRow, SummarySection, TelemetryPoint, TelemetrySeries, TimelineCurves,
-    TimelineItem, TimelineItemCategory, TimelineModel, VideoBarItem, VideoMetaSummary, ViewTarget,
-    actions_for_syntax_node, build_timeline_model, project_stage_data,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,
@@ -267,17 +270,40 @@ mod tests {
         ivf.extend_from_slice(b"VP80");
         ivf.put_u16_le(640);
         ivf.put_u16_le(360);
-        ivf.put_u32_le(30);
-        ivf.put_u32_le(1);
-        ivf.put_u32_le(1);
+        ivf.put_u32_le(30_000);
+        ivf.put_u32_le(1_001);
+        ivf.put_u32_le(2);
         ivf.put_u32_le(0);
         ivf.put_u32_le(vp8_frame.len() as u32);
         ivf.put_u64_le(0);
         ivf.extend_from_slice(&vp8_frame);
+        ivf.put_u32_le(vp8_frame.len() as u32);
+        ivf.put_u64_le(1);
+        ivf.extend_from_slice(&vp8_frame);
 
         let vp8_session = AnalysisSession::from_bytes("clip.ivf", ivf.freeze(), None).unwrap();
         assert_eq!(vp8_session.format, InputFormat::Ivf);
-        assert_eq!(vp8_session.summary.keyframe_count, 1);
+        assert_eq!(vp8_session.summary.keyframe_count, 2);
+        assert_eq!(vp8_session.frame_time(FrameId(1)).unwrap().micros(), 33_366);
+        assert_eq!(vp8_session.packets[1].arrival_us, 33_366);
+        assert_eq!(vp8_session.frames[0].kind.short_badge(), "KEY");
+        let sample = export_sample_bytes(
+            &vp8_session,
+            ExportRange {
+                start_frame: 1,
+                end_frame: 1,
+                snap_to_gop_idr: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(&sample[24..28], &1u32.to_le_bytes());
+        assert_eq!(
+            AnalysisSession::from_bytes("slice.ivf", sample, None)
+                .unwrap()
+                .frames
+                .len(),
+            1
+        );
         let vp8_view = inspect_layer(
             &vp8_session,
             vp8_session
@@ -392,7 +418,10 @@ RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {
         pcap.put_u32_le(65535);
         pcap.put_u32_le(1);
 
-        for (idx, payload) in [stun, rtp10, rtp11, rtp13].into_iter().enumerate() {
+        for (idx, payload) in [stun.clone(), rtp10, stun, rtp11, rtp13]
+            .into_iter()
+            .enumerate()
+        {
             let l2 = wrap_eth_ipv4_udp(&payload);
             pcap.put_u32_le(1000);
             pcap.put_u32_le((idx as u32) * 10_000);
@@ -403,8 +432,8 @@ RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {
 
         let session = AnalysisSession::from_bytes("capture.pcap", pcap.freeze(), None).unwrap();
         assert_eq!(session.format, InputFormat::Pcap);
-        assert_eq!(session.packets.len(), 4);
-        assert_eq!(session.signaling.len(), 1); // STUN
+        assert_eq!(session.packets.len(), 5);
+        assert_eq!(session.signaling.len(), 2); // STUN
         assert!(session.diagnostics.iter().any(|d| d.code == "RTP_SEQ_GAP"));
 
         // Verify FU-A packets 10 & 11 reassembled into 1 Keyframe linked to 2 PacketIds
@@ -414,6 +443,23 @@ RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {
             .find(|f| f.kind == FrameKind::VideoKey)
             .expect("reassembled H264 IDR keyframe");
         assert_eq!(key_frame.packet_ids.len(), 2);
+        assert_eq!(session.frame_byte_len(key_frame.id), 32);
+        assert_eq!(session.frame_spans(key_frame.id).count(), 2);
+        assert_eq!(session.frame_time(key_frame.id).unwrap().ticks, 90_000);
+        assert_eq!(
+            session.anchor_at_offset(session.signaling[1].byte_range.start),
+            Some(EntityAnchor::Signaling(session.signaling[1].id))
+        );
+        assert_eq!(
+            session.anchor_at_offset(session.packets[1].byte_range.end),
+            None
+        );
+        let stack = session.resolve_lineage(EntityAnchor::Frame(key_frame.id));
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.raw_bytes.as_ref(), &[0x65, 0x88, 0x84, 0xaa, 0xbb]);
+        assert!(
+            matches!(view.backing, ByteBacking::Reassembled { source_ranges, .. } if source_ranges.len() == 2)
+        );
 
         // Verify WireInspect on STUN signaling + RTP H264 packet
         let stun_view = inspect_layer(

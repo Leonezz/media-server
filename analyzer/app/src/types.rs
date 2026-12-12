@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
-use analyzer_core::{EntityAnchor, FrameId, LayerRole, TimelineItemCategory};
+use crate::TimelineItemCategory;
+use analyzer_core::{EntityAnchor, FrameId, LayerRole, PacketId};
 use serde::{Deserialize, Serialize};
 use wire_codec::NodeId;
 
@@ -191,6 +192,7 @@ pub struct SyncLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrollTarget {
     TimelineFrame(FrameId),
+    TimelinePacket(PacketId),
     ListRow(usize),
     SyntaxNode(NodeId),
     HexByte(usize),
@@ -199,6 +201,7 @@ pub enum ScrollTarget {
 /// Sequenced scroll request emitted by the headless engine for frontend viewports to consume once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrollRequest {
+    pub session_id: SessionId,
     pub seq: u64,
     pub target: ScrollTarget,
 }

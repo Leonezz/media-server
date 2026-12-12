@@ -63,6 +63,8 @@ impl RenderOnce for RowSlot {
             .id(self.id)
             .w_full()
             .h(px(28.))
+            .whitespace_nowrap()
+            .overflow_hidden()
             .mb(px(2.))
             .px_2()
             .py(px(4.))

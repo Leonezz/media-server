@@ -50,12 +50,19 @@ impl InspectorPresenter for HexAsciiPresenter {
             .items_center()
             .justify_between()
             .text_xs()
-            .child(div().text_color(colors::text_muted()).child(format!(
-                "{total_bytes} B stream · Selected {} B ({row_count} rows)",
-                layer_range.len(),
-            )))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors::text_muted())
+                    .child(format!(
+                        "{total_bytes} B · {} B selected · {row_count} rows",
+                        layer_range.len(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -124,9 +131,14 @@ impl InspectorPresenter for HexAsciiPresenter {
                     ),
             )
             .child(legend)
-            .when_some(ctx.selected_node, |el, node| {
-                el.child(render_bit_magnifier(view, ctx.base_addr, node))
-            })
+            .when_some(
+                ctx.selected_node.filter(|node| {
+                    node.span.effective_bits <= 32
+                        && node.span.effective_bits > 0
+                        && view.tree.root().is_none_or(|root| root.id != node.id)
+                }),
+                |el, node| el.child(render_bit_magnifier(view, ctx.base_addr, node)),
+            )
             .into_any_element()
     }
 }
@@ -156,9 +168,11 @@ fn render_hex_row(
     ebsp_set: &HashSet<u32>,
     services: &crate::stores::AppServices,
 ) -> impl IntoElement {
-    let display_bytes = display_source.as_slice();
     let row_start = row_idx * 16;
-    let row_end = (row_start + 16).min(display_bytes.len());
+    let row_end = (row_start + 16).min(display_source.len());
+    let display_bytes = display_source
+        .slice_bytes(row_start..row_end)
+        .unwrap_or_default();
     let row_len = row_end.saturating_sub(row_start);
     let abs_row = display_base + row_start;
 
@@ -189,7 +203,7 @@ fn render_hex_row(
                             .into_any_element();
                     }
                     let b_idx = row_start + col;
-                    let byte = display_bytes[b_idx];
+                    let byte = display_bytes[col];
                     let layer_off = layer_local_offset(b_idx, layer_range);
                     let in_layer = layer_off.is_some();
                     let is_ebsp = layer_off.is_some_and(|lo| ebsp_set.contains(&(lo as u32)));
@@ -241,7 +255,7 @@ fn render_hex_row(
                         return div().w(px(8.)).into_any_element();
                     }
                     let b_idx = row_start + col;
-                    let byte = display_bytes[b_idx];
+                    let byte = display_bytes[col];
                     let ch = if byte.is_ascii_graphic() || byte == b' ' {
                         (byte as char).to_string()
                     } else {

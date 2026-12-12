@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 
-use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId,
-    TimelineItemCategory, TrackId, ViewTarget,
-};
+use crate::{TimelineItemCategory, ViewTarget};
+use analyzer_core::{EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId, TrackId};
 use wire_codec::NodeId;
 
+use crate::session_state::PreparedSession;
 use crate::types::{
     DecodeGen, DecodeSummary, FilterPreset, InspectorDataMode, InspectorTab, ListViewTab,
     OverlayState, ScrollRequest, SessionId, SyncLink, TaskId, TimelineAxisMode,
@@ -16,13 +15,14 @@ use crate::types::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     // Session & File / Live I/O
-    SwitchTab(usize),
-    CloseTab(usize),
+    SwitchTab(SessionId),
+    CloseTab(SessionId),
     OpenPaths(Vec<PathBuf>),
     RequestOpenFileDialog,
     ToggleLiveBar,
     StartLiveCapture(String),
     ToggleLivePause,
+    SetLiveFollow(bool),
     StopLiveCapture,
 
     // Workspace Layout & Mode
@@ -36,7 +36,7 @@ pub enum AppCommand {
     SetTimelineCurve(TimelineCurveOverlay),
     SetInspectorDataMode(InspectorDataMode),
     SetSyncLink(SyncLink),
-    SetSecondaryTab(Option<usize>),
+    SetSecondaryTab(Option<SessionId>),
     SetOverlay(OverlayState),
     ClearStatus,
 
@@ -122,17 +122,22 @@ pub enum AppEvent {
     FrameDecoded(DecodeSummary),
     FilesOpened {
         task_id: TaskId,
-        sessions: Vec<(String, Option<PathBuf>, AnalysisSession)>,
+        sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,
         errors: Vec<String>,
     },
     LiveSessionStarted {
         task_id: TaskId,
         title: String,
-        session: AnalysisSession,
+        session: PreparedSession,
     },
     LiveSnapshot {
         session_id: SessionId,
-        session: AnalysisSession,
+        session: PreparedSession,
+    },
+    /// Last immutable snapshot after a natural end or explicit stop.
+    LiveEnded {
+        session_id: SessionId,
+        session: PreparedSession,
     },
     LiveCaptureError {
         task_id: TaskId,

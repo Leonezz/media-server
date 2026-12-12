@@ -1,9 +1,17 @@
-use std::{fs::File, ops::Range, path::Path, sync::Arc};
+use std::{
+    fs::File,
+    ops::Range,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
-use memmap2::{Mmap, MmapOptions};
-use tokio_util::bytes::Bytes;
+use memmap2::MmapOptions;
+use tokio_util::bytes::{Bytes, BytesMut};
 
-use crate::errors::{AnalyzerError, AnalyzerResult};
+use crate::{
+    SnapshotVec,
+    errors::{AnalyzerError, AnalyzerResult},
+};
 
 /// Backing byte buffer for an [`crate::model::AnalysisSession`].
 ///
@@ -18,8 +26,98 @@ pub struct ByteSource {
 
 #[derive(Debug, Clone)]
 enum Backing {
-    Mmap(Arc<Mmap>),
-    Owned(Bytes),
+    Contiguous(Bytes),
+    Chunks(Arc<Chunks>),
+}
+
+/// An append-only byte index. Offsets exclude the optional per-revision container
+/// preamble, so changes to the preamble never require reindexing the stream.
+#[derive(Debug, Default, Clone)]
+pub struct ByteSourceBuilder {
+    entries: SnapshotVec<(usize, Bytes)>,
+    len: usize,
+}
+
+impl ByteSourceBuilder {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn push(&mut self, bytes: Bytes) {
+        if !bytes.is_empty() {
+            let start = self.len;
+            self.len += bytes.len();
+            self.entries.push((start, bytes));
+        }
+    }
+
+    /// Freeze the current prefix while sharing previous batches and their offsets.
+    pub fn snapshot(&self, name: impl Into<String>, preamble: Bytes) -> ByteSource {
+        if self.is_empty() {
+            return ByteSource::from_bytes(name, preamble);
+        }
+        if preamble.is_empty() && self.entries.len() == 1 {
+            return ByteSource::from_bytes(name, self.entries[0].1.clone());
+        }
+        ByteSource {
+            name: name.into(),
+            backing: Backing::Chunks(Arc::new(Chunks {
+                preamble,
+                body: self.clone(),
+                contiguous: OnceLock::new(),
+            })),
+        }
+    }
+
+    fn locate(&self, offset: usize) -> usize {
+        self.entries
+            .partition_point(|(start, _)| *start <= offset)
+            .saturating_sub(1)
+    }
+}
+
+#[derive(Debug)]
+struct Chunks {
+    preamble: Bytes,
+    body: ByteSourceBuilder,
+    contiguous: OnceLock<Bytes>,
+}
+
+impl Chunks {
+    fn len(&self) -> usize {
+        self.preamble.len() + self.body.len()
+    }
+
+    fn containing_chunk(&self, offset: usize) -> (usize, &Bytes) {
+        let head = self.preamble.len();
+        if offset < head {
+            return (0, &self.preamble);
+        }
+        let (start, bytes) = &self.body.entries[self.body.locate(offset - head)];
+        (head + start, bytes)
+    }
+
+    fn collect(&self, range: Range<usize>) -> Bytes {
+        let mut out = BytesMut::with_capacity(range.len());
+        let head = self.preamble.len();
+        if range.start < head {
+            out.extend_from_slice(&self.preamble[range.start..range.end.min(head)]);
+        }
+        let range = range.start.saturating_sub(head)..range.end.saturating_sub(head);
+        for (start, bytes) in self.body.entries.range(self.body.locate(range.start)..) {
+            if *start >= range.end {
+                break;
+            }
+            out.extend_from_slice(
+                &bytes[range.start.saturating_sub(*start)..(range.end - start).min(bytes.len())],
+            );
+        }
+        out.freeze()
+    }
 }
 
 impl ByteSource {
@@ -36,7 +134,7 @@ impl ByteSource {
         if len == 0 {
             return Ok(Self {
                 name,
-                backing: Backing::Owned(Bytes::new()),
+                backing: Backing::Contiguous(Bytes::new()),
             });
         }
 
@@ -45,7 +143,7 @@ impl ByteSource {
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         Ok(Self {
             name,
-            backing: Backing::Mmap(Arc::new(mmap)),
+            backing: Backing::Contiguous(Bytes::from_owner(mmap)),
         })
     }
 
@@ -53,7 +151,7 @@ impl ByteSource {
     pub fn from_bytes(name: impl Into<String>, bytes: Bytes) -> Self {
         Self {
             name: name.into(),
-            backing: Backing::Owned(bytes),
+            backing: Backing::Contiguous(bytes),
         }
     }
 
@@ -62,48 +160,138 @@ impl ByteSource {
         &self.name
     }
 
-    #[inline]
+    /// Freeze a capture revision by sharing its already completed byte chunks.
+    pub fn from_chunks(name: impl Into<String>, chunks: Vec<Bytes>) -> Self {
+        let mut builder = ByteSourceBuilder::default();
+        for chunk in chunks {
+            builder.push(chunk);
+        }
+        builder.snapshot(name, Bytes::new())
+    }
+
     pub fn len(&self) -> usize {
-        self.as_slice().len()
+        match &self.backing {
+            Backing::Contiguous(bytes) => bytes.len(),
+            Backing::Chunks(chunks) => chunks.len(),
+        }
     }
 
-    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        self.len() == 0
     }
 
-    #[inline]
+    /// Request a single contiguous view. Only explicit whole-stream consumers (e.g. export)
+    /// or cross-chunk borrowed slices need to materialize the capture.
     pub fn as_slice(&self) -> &[u8] {
         match &self.backing {
-            Backing::Mmap(mmap) => &mmap[..],
-            Backing::Owned(bytes) => &bytes[..],
+            Backing::Contiguous(bytes) => bytes,
+            Backing::Chunks(chunks) => chunks
+                .contiguous
+                .get_or_init(|| chunks.collect(0..chunks.len())),
         }
     }
 
-    /// Borrow a sub-slice at `range` after bounds validation.
+    fn region(&self, range: &Range<usize>) -> AnalyzerResult<Option<(&Bytes, Range<usize>)>> {
+        let total = self.len();
+        if range.start > range.end || range.end > total {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "byte range {}..{} out of bounds (total {total})",
+                range.start, range.end
+            )));
+        }
+        Ok(match &self.backing {
+            Backing::Contiguous(bytes) => Some((bytes, range.clone())),
+            Backing::Chunks(chunks) => {
+                let (start, bytes) = chunks.containing_chunk(range.start);
+                (range.end - start <= bytes.len())
+                    .then(|| (bytes, range.start - start..range.end - start))
+            }
+        })
+    }
+
     pub fn slice(&self, range: Range<usize>) -> AnalyzerResult<&[u8]> {
-        let total = self.len();
-        if range.start > range.end || range.end > total {
-            return Err(AnalyzerError::InvalidRange(format!(
-                "byte range {}..{} out of bounds (total {total})",
-                range.start, range.end
-            )));
+        match self.region(&range)? {
+            Some((bytes, local)) => Ok(&bytes[local]),
+            None => Ok(&self.as_slice()[range]),
         }
-        Ok(&self.as_slice()[range])
     }
 
-    /// Extract a [`Bytes`] handle for `range` (zero-copy when backed by [`Bytes`]).
+    /// Most inspection requests share a mapping or one immutable capture chunk.
+    /// A cross-chunk request copies just the requested bytes.
     pub fn slice_bytes(&self, range: Range<usize>) -> AnalyzerResult<Bytes> {
-        let total = self.len();
-        if range.start > range.end || range.end > total {
-            return Err(AnalyzerError::InvalidRange(format!(
-                "byte range {}..{} out of bounds (total {total})",
-                range.start, range.end
-            )));
+        match self.region(&range)? {
+            Some((bytes, local)) => Ok(bytes.slice(local)),
+            None => match &self.backing {
+                Backing::Chunks(chunks) => Ok(chunks.collect(range)),
+                Backing::Contiguous(_) => unreachable!("contiguous ranges always fit"),
+            },
         }
-        match &self.backing {
-            Backing::Mmap(mmap) => Ok(Bytes::copy_from_slice(&mmap[range])),
-            Backing::Owned(bytes) => Ok(bytes.slice(range)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_revisions_share_the_index_and_preserve_their_preambles() {
+        let mut builder = ByteSourceBuilder::default();
+        assert!(builder.snapshot("empty", Bytes::new()).is_empty());
+        assert_eq!(
+            builder
+                .snapshot("header", Bytes::from_static(b"only"))
+                .as_slice(),
+            b"only"
+        );
+
+        for _ in 0..4096 {
+            builder.push(Bytes::from_static(b"abc"));
         }
+        let old = builder.snapshot("capture", Bytes::from_static(b"A"));
+        builder.push(Bytes::new());
+        builder.push(Bytes::from_static(b"de"));
+        let new = builder.snapshot("capture", Bytes::from_static(b"BC"));
+        let (Backing::Chunks(a), Backing::Chunks(b)) = (&old.backing, &new.backing) else {
+            panic!("expected chunked capture snapshots");
+        };
+        // Compare the actual descriptor addresses, not just the underlying byte data.
+        assert!(std::ptr::eq(&a.body.entries[0], &b.body.entries[0]));
+        assert_eq!(old.len(), 1 + 4096 * 3);
+        assert_eq!(new.len(), 2 + 4096 * 3 + 2);
+        assert_eq!(old.slice_bytes(0..5).unwrap().as_ref(), b"Aabca");
+        assert_eq!(new.slice_bytes(1..6).unwrap().as_ref(), b"Cabca");
+        assert_eq!(new.slice(2..5).unwrap(), b"abc");
+        assert_eq!(
+            new.slice_bytes(new.len() - 6..new.len()).unwrap().as_ref(),
+            b"cabcde"
+        );
+        assert!(new.slice_bytes(new.len()..new.len()).unwrap().is_empty());
+        assert!(old.slice_bytes(old.len()..new.len()).is_err());
+        assert!(a.contiguous.get().is_none());
+        assert!(b.contiguous.get().is_none());
+    }
+
+    #[test]
+    fn shared_chunks_handle_boundaries_without_materializing_the_stream() {
+        let chunk = Bytes::from_static(b"abcd");
+        let source = ByteSource::from_chunks(
+            "live",
+            vec![
+                chunk.clone(),
+                Bytes::new(),
+                Bytes::from_static(b"ef"),
+                Bytes::from_static(b"ghi"),
+            ],
+        );
+        assert_eq!(source.slice_bytes(0..3).unwrap().as_ptr(), chunk.as_ptr());
+        assert_eq!(source.slice_bytes(3..8).unwrap().as_ref(), b"defgh");
+        assert_eq!(source.slice(4..6).unwrap(), b"ef");
+        assert!(source.slice_bytes(9..9).unwrap().is_empty());
+        assert!(source.slice_bytes(0..10).is_err());
+        let Backing::Chunks(chunks) = &source.backing else {
+            panic!()
+        };
+        assert!(chunks.contiguous.get().is_none());
+        assert_eq!(source.as_slice(), b"abcdefghi");
     }
 }

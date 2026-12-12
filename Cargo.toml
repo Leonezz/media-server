@@ -60,6 +60,9 @@ tracing-subscriber = "0.3.23"
 tracing-appender = "0.2.5"
 clap = "4.6.10"
 thiserror = "2.0.21"
+same-file = "1"
+tempfile = "3"
+imbl = { version = "6.1", features = ["serde"] }
 serde = "1.0.229"
 serde_json = "1.0.154"
 config = "0.15.27"
@@ -117,6 +120,7 @@ analyzer-core = { path = "analyzer/core" }
 analyzer-app = { path = "analyzer/app" }
 analyzer-decode = { path = "analyzer/decode" }
 analyzer-live = { path = "analyzer/live" }
+analyzer-runtime = { path = "analyzer/runtime" }
 
 observability = { path = "observability" }
 

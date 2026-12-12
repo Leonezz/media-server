@@ -1,12 +1,12 @@
 pub mod demo;
-pub mod diagnostic;
+#[cfg(test)]
+mod diagnostic;
 pub mod errors;
 pub mod frame;
 pub mod openh264_backend;
 pub mod traits;
 
 pub use demo::build_decodable_demo_flv_bytes;
-pub use diagnostic::DiagnosticSoftwareDecoder;
 pub use errors::{DecodeError, DecodeResult};
 pub use frame::{
     ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample, YuvHistogram, yuv_bt709_to_rgb,
@@ -21,6 +21,7 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+    use crate::diagnostic::DiagnosticSoftwareDecoder;
 
     #[test]
     fn test_yuv_bt709_conversion_probe_and_histogram() {
@@ -82,7 +83,8 @@ mod tests {
             DecodeState::Undecodable {
                 nearest_keyframe, ..
             } => {
-                assert!(nearest_keyframe.is_some());
+                // A video keyframe on another track cannot recover an audio frame.
+                assert!(nearest_keyframe.is_none());
             }
             other => panic!("expected Undecodable for audio frame on video canvas, got {other:?}"),
         }
@@ -155,6 +157,37 @@ mod tests {
     }
 
     #[test]
+    fn changing_resolution_uses_the_configuration_before_each_keyframe() {
+        let mut stream = Vec::new();
+        for (w, h) in [(160, 96), (320, 192)] {
+            let mut encoder = Encoder::new().unwrap();
+            let y = vec![90; w * h];
+            let uv = vec![128; w * h / 4];
+            let planes = YUVSlices::new((&y, &uv, &uv), (w, h), (w, w / 2, w / 2));
+            encoder.encode(&planes).unwrap().write_vec(&mut stream);
+        }
+        let session = AnalysisSession::from_bytes(
+            "changing.h264",
+            Bytes::from(stream),
+            Some(std::path::Path::new("changing.h264")),
+        )
+        .unwrap();
+        let keys: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::VideoKey)
+            .collect();
+        assert_eq!(keys.len(), 2);
+        let mut decoder = HybridVideoDecoder::new();
+        for (key, dimensions) in [(keys[1], (320, 192)), (keys[0], (160, 96))] {
+            let DecodeState::Ready(frame) = decoder.decode_frame(&session, key.id) else {
+                panic!("expected picture for keyframe {}", key.id.0);
+            };
+            assert_eq!((frame.width, frame.height), dimensions);
+        }
+    }
+
+    #[test]
     fn test_decodable_demo_flv_real_openh264_decode() {
         let raw = build_decodable_demo_flv_bytes();
         let session = AnalysisSession::from_bytes("demo.flv", raw, None).unwrap();
@@ -200,10 +233,157 @@ mod tests {
             panic!("expected CorruptedBestEffort for error-propagated P-frame");
         };
         assert!(f_prop.label.contains("OpenH264"));
+        assert_eq!(f_prop.pts_ms, propagated_p.pts_ms);
 
         let DecodeState::Ready(f_rec) = hybrid.decode_frame(&session, recovery_idr.id) else {
             panic!("expected Ready decode for GOP 2 recovery IDR");
         };
         assert!(f_rec.label.contains("OpenH264"));
+    }
+
+    #[test]
+    fn fragmented_pcap_idr_matches_the_original_even_with_interleaved_traffic() {
+        use analyzer_core::{FrameId, SubUnitKind};
+        use tokio_util::bytes::{BufMut, BytesMut};
+
+        let source =
+            AnalysisSession::from_bytes("demo.flv", build_decodable_demo_flv_bytes(), None)
+                .unwrap();
+        let key = source
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let mut stap = vec![0x78];
+        for sub in &source.sub_units {
+            if matches!(sub.kind, SubUnitKind::H264Nalu { nal_type: 7 | 8 })
+                && sub.frame_id < key.id
+            {
+                let nal = source.source.slice(sub.byte_range.clone()).unwrap();
+                stap.put_u16(nal.len() as u16);
+                stap.extend_from_slice(nal);
+            }
+        }
+        let idr = source
+            .sub_units_of(key.id)
+            .into_iter()
+            .find(|sub| matches!(sub.kind, SubUnitKind::H264Nalu { nal_type: 5 }))
+            .unwrap();
+        let nal = source.source.slice(idr.byte_range.clone()).unwrap();
+        let split = nal.len() / 2;
+        let indicator = nal[0] & 0xe0 | 28;
+        let mut start = vec![indicator, 0x85];
+        let mut end = vec![indicator, 0x45];
+        start.extend_from_slice(&nal[1..split]);
+        end.extend_from_slice(&nal[split..]);
+
+        let mut pcap = BytesMut::new();
+        pcap.extend_from_slice(&[0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0]);
+        pcap.put_u64_le(0);
+        pcap.put_u32_le(65535);
+        pcap.put_u32_le(101); // LINKTYPE_RAW
+        for (ssrc, seq, payload) in [
+            (1, 0, stap),
+            (1, 1, start),
+            (2, 7, vec![0x41, 0xde, 0xad, 0xbe, 0xef]),
+            (1, 2, end),
+        ] {
+            let len = 20 + 8 + 12 + payload.len() as u16;
+            pcap.put_u64_le(0);
+            pcap.put_u32_le(len.into());
+            pcap.put_u32_le(len.into());
+            pcap.extend_from_slice(&[0x45, 0]);
+            pcap.put_u16(len);
+            pcap.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1]);
+            pcap.put_u32(0);
+            pcap.put_u16(len - 20);
+            pcap.put_u16(0);
+            pcap.extend_from_slice(&[0x80, if seq == 2 { 0xe0 } else { 0x60 }]);
+            pcap.put_u16(seq);
+            pcap.put_u32(90000);
+            pcap.put_u32(ssrc);
+            pcap.extend_from_slice(&payload);
+        }
+        let mut capture = AnalysisSession::from_bytes("test.pcap", pcap.freeze(), None).unwrap();
+        let mut decoder = HybridVideoDecoder::new();
+        let original = decoder.decode_frame(&source, key.id);
+        let decoded = decoder.decode_frame(&capture, FrameId(0));
+        assert_eq!(capture.frames[0].packet_ids.len(), 3);
+        assert_eq!(
+            decoded.frame().unwrap().y_plane,
+            original.frame().unwrap().y_plane
+        );
+
+        capture.frames[0].packet_ids.pop();
+        assert!(decoder.decode_frame(&capture, FrameId(0)).frame().is_none());
+    }
+
+    #[test]
+    fn production_decoder_refuses_synthetic_video_and_audio() {
+        let mut session =
+            AnalysisSession::from_bytes("sample.flv", build_decodable_demo_flv_bytes(), None)
+                .unwrap();
+        let mut decoder = HybridVideoDecoder::new();
+        let frame = session
+            .frames
+            .iter_mut()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        frame.codec = analyzer_core::CodecKind::Vp9;
+        let id = frame.id;
+        let DecodeState::Undecodable { missing_prereq, .. } = decoder.decode_frame(&session, id)
+        else {
+            panic!("unsupported video must have no pixels");
+        };
+        assert!(missing_prereq.contains("VP9"));
+        let audio = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap();
+        assert!(decoder.decode_audio(&session, audio.id).is_err());
+    }
+
+    #[test]
+    fn missing_target_output_never_reuses_an_earlier_picture() {
+        let mut session =
+            AnalysisSession::from_bytes("sample.flv", build_decodable_demo_flv_bytes(), None)
+                .unwrap();
+        let frame = session
+            .frames
+            .iter_mut()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap();
+        frame.sub_units.clear();
+        let id = frame.id;
+        let mut decoder = HybridVideoDecoder::new();
+        assert!(matches!(
+            decoder.decode_frame(&session, id),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+
+    #[test]
+    fn cancelled_gop_can_be_restarted() {
+        let session =
+            AnalysisSession::from_bytes("sample.flv", build_decodable_demo_flv_bytes(), None)
+                .unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap()
+            .id;
+        let mut decoder = HybridVideoDecoder::new();
+        let mut steps = 0;
+        let result = decoder.decode_cancellable(&session, id, || {
+            steps += 1;
+            steps > 1
+        });
+        assert!(matches!(result, DecodeState::Undecodable { .. }));
+        assert!(matches!(
+            decoder.decode_frame(&session, id),
+            DecodeState::Ready(_)
+        ));
     }
 }

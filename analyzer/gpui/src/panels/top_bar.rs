@@ -64,18 +64,19 @@ impl Render for TopBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.services.engine.read(cx);
         let engine = &store.engine;
-        let active_idx = engine.active_tab;
+        let active_id = engine.active_tab;
         let mode = engine.mode;
         let live_bar_open = engine.live_bar_open;
         let can_close = engine.tabs.len() > 1;
-        let can_back = engine.active_tab().nav_history.can_back();
-        let can_forward = engine.active_tab().nav_history.can_forward();
+        let can_back = engine.active_tab().navigation.history.can_back();
+        let can_forward = engine.active_tab().navigation.history.can_forward();
 
-        let tab_specs: Vec<(String, &'static str, usize)> = engine
+        let tab_specs: Vec<(analyzer_app::SessionId, String, &'static str, usize)> = engine
             .tabs
             .iter()
             .map(|t| {
                 (
+                    t.id,
                     t.title.clone(),
                     format_badge(t.session.format),
                     t.session.summary.error_count,
@@ -83,7 +84,9 @@ impl Render for TopBar {
             })
             .collect();
 
-        let active_live_paused = engine.active_tab().live_paused;
+        let following = engine.active_tab().live.following;
+        let svc_follow = self.services.clone();
+        let active_live_paused = engine.active_tab().live.paused;
         let live_status = store.active_live_status();
         let live_status_pill = live_status.as_ref().map(|s| match s {
             LiveStatus::Connecting => ("CONNECTING".to_owned(), colors::warn_amber()),
@@ -100,72 +103,77 @@ impl Render for TopBar {
         });
         let live_is_running = live_status.is_some_and(|s| !s.is_terminal());
 
-        let tabs = tab_specs
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (title, fmt_badge, err_count))| {
-                let is_active = idx == active_idx;
-                let svc_sel = self.services.clone();
-                let svc_close = self.services.clone();
-                div()
-                    .id(("session-tab", idx))
-                    .h(px(26.))
-                    .px_2()
-                    .rounded_md()
-                    .bg(if is_active {
-                        crate::theme::c(0x1e3a5f)
-                    } else {
-                        colors::bg_surface()
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        colors::accent_blue()
-                    } else {
-                        colors::border()
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(move |_ev, window, cx| {
-                        svc_sel.dispatch(AppCommand::SwitchTab(idx), Some(window), cx);
-                    })
-                    .child(StatusBadge::new(fmt_badge).config())
-                    .child(
-                        div()
-                            .max_w(px(220.))
-                            .font_weight(if is_active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if is_active {
-                                colors::text_primary()
-                            } else {
-                                colors::text_secondary()
-                            })
-                            .truncate()
-                            .child(title),
-                    )
-                    .when(err_count > 0, |el| {
-                        el.child(StatusBadge::new(format!("{err_count} err")).danger())
-                    })
-                    .when(can_close, |el| {
-                        el.child(
-                            Button::new(("close-tab", idx))
-                                .icon(IconName::X)
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .tooltip("Close tab")
-                                .on_click(move |_ev, window, cx| {
-                                    cx.stop_propagation();
-                                    svc_close.dispatch(AppCommand::CloseTab(idx), Some(window), cx);
-                                }),
+        let tabs =
+            tab_specs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (id, title, fmt_badge, err_count))| {
+                    let is_active = id == active_id;
+                    let svc_sel = self.services.clone();
+                    let svc_close = self.services.clone();
+                    div()
+                        .id(("session-tab", idx))
+                        .h(px(26.))
+                        .px_2()
+                        .rounded_md()
+                        .bg(if is_active {
+                            crate::theme::c(0x1e3a5f)
+                        } else {
+                            colors::bg_surface()
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            colors::accent_blue()
+                        } else {
+                            colors::border()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(move |_ev, window, cx| {
+                            svc_sel.dispatch(AppCommand::SwitchTab(id), Some(window), cx);
+                        })
+                        .child(StatusBadge::new(fmt_badge).config())
+                        .child(
+                            div()
+                                .max_w(px(220.))
+                                .font_weight(if is_active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    colors::text_primary()
+                                } else {
+                                    colors::text_secondary()
+                                })
+                                .truncate()
+                                .child(title),
                         )
-                    })
-            });
+                        .when(err_count > 0, |el| {
+                            el.child(StatusBadge::new(format!("{err_count} err")).danger())
+                        })
+                        .when(can_close, |el| {
+                            el.child(
+                                Button::new(("close-tab", idx))
+                                    .icon(IconName::X)
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .tooltip("Close tab")
+                                    .on_click(move |_ev, window, cx| {
+                                        cx.stop_propagation();
+                                        svc_close.dispatch(
+                                            AppCommand::CloseTab(id),
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                });
 
         let svc_back = self.services.clone();
         let svc_fwd = self.services.clone();
@@ -289,6 +297,22 @@ impl Render for TopBar {
                                         ButtonGroup::new("live-controls")
                                             .xsmall()
                                             .outline()
+                                            .child(
+                                                Button::new("live-follow-btn")
+                                                    .label(if following {
+                                                        "Following"
+                                                    } else {
+                                                        "Follow"
+                                                    })
+                                                    .tooltip("Follow the latest frame")
+                                                    .on_click(move |_, window, cx| {
+                                                        svc_follow.dispatch(
+                                                            AppCommand::SetLiveFollow(!following),
+                                                            Some(window),
+                                                            cx,
+                                                        )
+                                                    }),
+                                            )
                                             .child(
                                                 Button::new("live-pause-btn")
                                                     .icon(if active_live_paused {

@@ -1,7 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_core::{TimelineItem, TimelineItemCategory};
-use analyzer_decode::ChannelView;
+use analyzer_app::TimelineItemCategory;
 use gpui::{Bounds, Pixels, Point};
 
 pub const TIMELINE_ITEM_GAP: f32 = 4.0;
@@ -16,22 +15,14 @@ pub fn timeline_item_width(category: TimelineItemCategory) -> f32 {
     }
 }
 
-/// Compute content-space `[x0, x1]` bounds for each timeline item using fixed per-category
-/// card widths, returning `(spans, total_content_width)`.
-pub fn compute_timeline_layout(items: &[&TimelineItem]) -> (Vec<(f32, f32)>, f32) {
-    let mut spans = Vec::with_capacity(items.len());
-    let mut cursor = TIMELINE_PAD_X;
-    for item in items {
-        let w = timeline_item_width(item.category);
-        spans.push((cursor, cursor + w));
-        cursor += w + TIMELINE_ITEM_GAP;
-    }
-    let total_w = if items.is_empty() {
-        0.0
-    } else {
-        cursor - TIMELINE_ITEM_GAP + TIMELINE_PAD_X
-    };
-    (spans, total_w)
+/// Append one fixed-width card. The trailing pad is not a gap before the next card.
+pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemCategory) -> f32 {
+    let left = spans
+        .last()
+        .map_or(TIMELINE_PAD_X, |&(_, end)| end + TIMELINE_ITEM_GAP);
+    let right = left + timeline_item_width(category);
+    spans.push((left, right));
+    right + TIMELINE_PAD_X
 }
 
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
@@ -39,7 +30,6 @@ pub fn compute_timeline_layout(items: &[&TimelineItem]) -> (Vec<(f32, f32)>, f32
 /// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and horizontal
 /// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
-    pub channel_view: ChannelView,
     pub probe_coord: (u32, u32),
     pub probe_locked: bool,
     pub canvas_zoom: f32,
@@ -56,7 +46,6 @@ pub struct ViewportStore {
 impl Default for ViewportStore {
     fn default() -> Self {
         Self {
-            channel_view: ChannelView::Rgb,
             probe_coord: (96, 64),
             probe_locked: false,
             canvas_zoom: 1.0,
@@ -109,10 +98,11 @@ impl ViewportStore {
     /// Hit-test a window pointer coordinate against fixed-width scrollable timeline items.
     pub fn hit_test_timeline_items(
         &self,
-        items: &[&TimelineItem],
+        spans: &[(f32, f32)],
+        total_width: f32,
         pos: Point<Pixels>,
     ) -> Option<usize> {
-        if items.is_empty() {
+        if spans.is_empty() {
             return None;
         }
         let bounds = self.timeline_bounds.get();
@@ -129,22 +119,15 @@ impl ViewportStore {
             return None;
         }
 
-        let (spans, total_width) = compute_timeline_layout(items);
         let scroll_x = self
             .timeline_scroll_x
             .clamp(0.0, (total_width - vw).max(0.0));
         let content_x = (mx - ox) + scroll_x;
 
-        let mut best: Option<(usize, f32)> = None;
-        for (i, &(x0, x1)) in spans.iter().enumerate() {
-            if content_x >= x0 - 2.0 && content_x <= x1 + 2.0 {
-                let dist = (content_x - (x0 + x1) * 0.5).abs();
-                if best.map(|(_, d)| dist < d).unwrap_or(true) {
-                    best = Some((i, dist));
-                }
-            }
-        }
-        best.map(|(idx, _)| idx)
+        let index = spans.partition_point(|&(_, right)| right + 2. < content_x);
+        spans
+            .get(index)
+            .and_then(|&(left, _)| (left - 2. <= content_x).then_some(index))
     }
 
     /// Map a window mouse position inside the video viewport onto exact decoded pixel `(x, y)`,
@@ -241,40 +224,17 @@ mod tests {
 
     #[test]
     fn timeline_fixed_width_layout_scroll_and_hit_testing() {
-        use analyzer_core::{EntityAnchor, FrameId};
-
         let categories = [
             TimelineItemCategory::Config,
             TimelineItemCategory::Video,
             TimelineItemCategory::Audio,
             TimelineItemCategory::Video,
         ];
-        let items_owned: Vec<TimelineItem> = categories
-            .into_iter()
-            .enumerate()
-            .map(|(i, category)| TimelineItem {
-                anchor: EntityAnchor::Frame(FrameId(i as u32)),
-                index: i,
-                timestamp_us: (i as i64) * 33_000,
-                dts_ms: (i as i64) * 33,
-                pts_ms: (i as i64) * 33,
-                duration_us: 33_000,
-                byte_len: 1000 * (i + 1),
-                category,
-                is_keyframe: i == 1,
-                is_dtx: false,
-                is_corrupted: false,
-                is_error_propagated: false,
-                has_issue: false,
-                label: format!("#{i}"),
-                track_id: None,
-                frame_id: Some(FrameId(i as u32)),
-                packet_id: None,
-            })
-            .collect();
-        let refs: Vec<&TimelineItem> = items_owned.iter().collect();
-
-        let (spans, total_w) = compute_timeline_layout(&refs);
+        let mut spans = Vec::new();
+        let mut total_w = 0.;
+        for category in categories {
+            total_w = append_timeline_item(&mut spans, category);
+        }
         // Config (74) + Video (116) + Audio (62) + Video (116) + 3*4 gaps + 2*4 pads = 388px
         assert_eq!(spans.len(), 4);
         assert!((spans[0].1 - spans[0].0 - 74.0).abs() < 1e-4);
@@ -290,7 +250,7 @@ mod tests {
 
         // Window x = 20 + 95 -> rel_x = 95 -> inside Video #1 (spans[1] = 82..198)
         assert_eq!(
-            vp.hit_test_timeline_items(&refs, point(px(115.0), px(40.0))),
+            vp.hit_test_timeline_items(&spans, total_w, point(px(115.0), px(40.0))),
             Some(1)
         );
 
@@ -298,7 +258,7 @@ mod tests {
         vp.scroll_timeline_by(180.0, total_w);
         assert!((vp.timeline_scroll_x - 180.0).abs() < 1e-4);
         assert_eq!(
-            vp.hit_test_timeline_items(&refs, point(px(115.0), px(40.0))),
+            vp.hit_test_timeline_items(&spans, total_w, point(px(115.0), px(40.0))),
             Some(3)
         );
     }

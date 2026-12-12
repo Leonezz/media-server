@@ -1,4 +1,4 @@
-use analyzer_core::StageDataKind;
+use analyzer_app::StageDataKind;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, div, px,

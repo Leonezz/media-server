@@ -53,9 +53,24 @@ pub struct DiagnosticIssue {
     pub timestamp_ms: Option<i64>,
 }
 
-/// Phase-1 Stream Doctor engine detecting container/timestamp/GOP/sync anomalies and flagging
-/// reference-chain error propagation across GOP boundaries.
-pub struct StreamDoctor;
+/// State is scoped to one capture, with independent clocks and prediction chains per track.
+#[derive(Debug, Default)]
+struct TrackState {
+    last_dts: Option<i64>,
+    last_pts: Option<i64>,
+    last_keyframe_dts: Option<i64>,
+    seen_anchor: bool,
+    broken_gop: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct StreamDoctor {
+    tracks: HashMap<crate::TrackId, TrackState>,
+    last_seq_by_stream: HashMap<String, u16>,
+    first_video_pts: Option<i64>,
+    first_audio_pts: Option<i64>,
+    checked_sync: bool,
+}
 
 impl StreamDoctor {
     pub fn analyze(
@@ -64,16 +79,26 @@ impl StreamDoctor {
         config: &DoctorConfig,
     ) -> Vec<DiagnosticIssue> {
         let mut issues = Vec::new();
-        let mut last_dts_by_track: HashMap<u32, i64> = HashMap::new();
-        let mut last_pts_by_track: HashMap<u32, i64> = HashMap::new();
-        let mut last_keyframe_dts: Option<i64> = None;
-        let mut seen_video_key_or_config: HashMap<u32, bool> = HashMap::new();
-        let mut video_broken_gop = false;
+        Self::default().push_frames(tracks, frames, config, &mut issues);
+        issues
+    }
 
-        let mut first_video_pts: Option<i64> = None;
-        let mut first_audio_pts: Option<i64> = None;
+    pub fn analyze_packets(packets: &[PacketRecord]) -> Vec<DiagnosticIssue> {
+        let mut issues = Vec::new();
+        Self::default().push_packets(packets, &mut issues);
+        issues
+    }
 
-        for frame in frames.iter_mut() {
+    pub fn push_frames<'a>(
+        &mut self,
+        tracks: &[MediaTrack],
+        frames: impl IntoIterator<Item = &'a mut MediaFrame>,
+        config: &DoctorConfig,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
+        for frame in frames {
+            frame.is_error_propagated = false;
+            let state = self.tracks.entry(frame.track_id).or_default();
             let track_kind = tracks
                 .get(frame.track_id.0 as usize)
                 .map(|t| t.kind)
@@ -84,14 +109,14 @@ impl StreamDoctor {
             if track_kind == TrackKind::Video {
                 match frame.kind {
                     FrameKind::Config => {
-                        seen_video_key_or_config.insert(frame.track_id.0, true);
+                        state.seen_anchor = true;
                     }
                     FrameKind::VideoKey => {
-                        seen_video_key_or_config.insert(frame.track_id.0, true);
-                        video_broken_gop = frame.is_corrupted;
+                        state.seen_anchor = true;
+                        state.broken_gop = frame.is_corrupted;
 
-                        if let Some(prev_key_dts) = last_keyframe_dts {
-                            let gop_ms = frame.dts_ms - prev_key_dts;
+                        if let Some(prev_key_dts) = state.last_keyframe_dts {
+                            let gop_ms = frame.dts_ms.saturating_sub(prev_key_dts);
                             if gop_ms > config.max_gop_ms {
                                 issues.push(DiagnosticIssue {
                                     id: DiagnosticId(issues.len() as u32),
@@ -108,15 +133,11 @@ impl StreamDoctor {
                                 });
                             }
                         }
-                        last_keyframe_dts = Some(frame.dts_ms);
+                        state.last_keyframe_dts = Some(frame.dts_ms);
                     }
                     FrameKind::VideoDelta => {
-                        let has_anchor = seen_video_key_or_config
-                            .get(&frame.track_id.0)
-                            .copied()
-                            .unwrap_or(false);
-                        if !has_anchor {
-                            video_broken_gop = true;
+                        if !state.seen_anchor {
+                            state.broken_gop = true;
                             frame.is_error_propagated = true;
                             issues.push(DiagnosticIssue {
                                 id: DiagnosticId(issues.len() as u32),
@@ -128,7 +149,7 @@ impl StreamDoctor {
                                 packet_id,
                                 timestamp_ms: Some(frame.pts_ms),
                             });
-                        } else if video_broken_gop && !frame.is_corrupted {
+                        } else if state.broken_gop && !frame.is_corrupted {
                             frame.is_error_propagated = true;
                         }
                     }
@@ -139,7 +160,7 @@ impl StreamDoctor {
             // 2. Corrupted frame detection + poison downstream delta frames until next IDR
             if frame.is_corrupted {
                 if track_kind == TrackKind::Video {
-                    video_broken_gop = true;
+                    state.broken_gop = true;
                 }
                 issues.push(DiagnosticIssue {
                     id: DiagnosticId(issues.len() as u32),
@@ -158,8 +179,11 @@ impl StreamDoctor {
             }
 
             // 3. Per-track DTS rollback & PTS discontinuity
-            if frame.kind != FrameKind::Config && frame.kind != FrameKind::Script {
-                if let Some(&prev_dts) = last_dts_by_track.get(&frame.track_id.0)
+            if matches!(
+                frame.kind,
+                FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+            ) {
+                if let Some(prev_dts) = state.last_dts
                     && frame.dts_ms < prev_dts
                 {
                     issues.push(DiagnosticIssue {
@@ -173,17 +197,17 @@ impl StreamDoctor {
                         detail: format!(
                             "Track {} decoding timestamp rolled back by {}ms.",
                             frame.track_id.0,
-                            prev_dts - frame.dts_ms
+                            prev_dts.saturating_sub(frame.dts_ms)
                         ),
                         frame_id: Some(frame.id),
                         packet_id,
                         timestamp_ms: Some(frame.dts_ms),
                     });
                 }
-                last_dts_by_track.insert(frame.track_id.0, frame.dts_ms);
+                state.last_dts = Some(frame.dts_ms);
 
-                if let Some(&prev_pts) = last_pts_by_track.get(&frame.track_id.0) {
-                    let gap = frame.pts_ms - prev_pts;
+                if let Some(prev_pts) = state.last_pts {
+                    let gap = frame.pts_ms.saturating_sub(prev_pts);
                     if gap > config.pts_gap_ms {
                         issues.push(DiagnosticIssue {
                             id: DiagnosticId(issues.len() as u32),
@@ -200,21 +224,22 @@ impl StreamDoctor {
                         });
                     }
                 }
-                last_pts_by_track.insert(frame.track_id.0, frame.pts_ms);
+                state.last_pts = Some(frame.pts_ms);
 
-                if track_kind == TrackKind::Video && first_video_pts.is_none() {
-                    first_video_pts = Some(frame.pts_ms);
-                } else if track_kind == TrackKind::Audio && first_audio_pts.is_none() {
-                    first_audio_pts = Some(frame.pts_ms);
+                if track_kind == TrackKind::Video && self.first_video_pts.is_none() {
+                    self.first_video_pts = Some(frame.pts_ms);
+                } else if track_kind == TrackKind::Audio && self.first_audio_pts.is_none() {
+                    self.first_audio_pts = Some(frame.pts_ms);
                 }
             }
-        }
-
-        // 4. Initial A/V clock offset check
-        if let (Some(v_pts), Some(a_pts)) = (first_video_pts, first_audio_pts) {
-            let drift = (v_pts - a_pts).abs();
-            if drift > config.av_drift_ms {
-                issues.push(DiagnosticIssue {
+            // Emit once, as soon as the second clock becomes available.
+            if !self.checked_sync
+                && let (Some(v_pts), Some(a_pts)) = (self.first_video_pts, self.first_audio_pts)
+            {
+                self.checked_sync = true;
+                let drift = v_pts.saturating_sub(a_pts).saturating_abs();
+                if drift > config.av_drift_ms {
+                    issues.push(DiagnosticIssue {
                     id: DiagnosticId(issues.len() as u32),
                     code: "AV_SYNC_DRIFT".to_owned(),
                     severity: DiagnosticSeverity::Warning,
@@ -227,17 +252,16 @@ impl StreamDoctor {
                     packet_id: None,
                     timestamp_ms: Some(v_pts.min(a_pts)),
                 });
+                }
             }
         }
-
-        issues
     }
 
-    /// Analyze packet-level anomalies (such as RTP sequence gaps and reordering).
-    pub fn analyze_packets(packets: &[PacketRecord]) -> Vec<DiagnosticIssue> {
-        let mut issues = Vec::new();
-        let mut last_seq_by_stream: HashMap<&str, u16> = HashMap::new();
-
+    pub fn push_packets<'a>(
+        &mut self,
+        packets: impl IntoIterator<Item = &'a PacketRecord>,
+        issues: &mut Vec<DiagnosticIssue>,
+    ) {
         for pkt in packets {
             if !pkt.protocol.starts_with("RTP") {
                 continue;
@@ -246,7 +270,7 @@ impl StreamDoctor {
                 continue;
             };
             let seq = seq_u32 as u16;
-            if let Some(&prev) = last_seq_by_stream.get(pkt.protocol.as_str()) {
+            if let Some(&prev) = self.last_seq_by_stream.get(pkt.protocol.as_str()) {
                 let diff = seq.wrapping_sub(prev);
                 if diff == 0 {
                     issues.push(DiagnosticIssue {
@@ -295,9 +319,67 @@ impl StreamDoctor {
                     continue;
                 }
             }
-            last_seq_by_stream.insert(pkt.protocol.as_str(), seq);
+            self.last_seq_by_stream.insert(pkt.protocol.clone(), seq);
         }
+    }
+}
 
-        issues
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AnalysisSession, TrackId, demo};
+
+    #[test]
+    fn incremental_rules_match_offline_and_isolate_prediction_chains() {
+        let session =
+            AnalysisSession::from_bytes("test.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let key = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let mut first = session.track(key.track_id).unwrap().clone();
+        first.id = TrackId(0);
+        let mut second = first.clone();
+        second.id = TrackId(1);
+        let tracks = [first, second];
+        let mut frames: Vec<_> = [
+            (0, FrameKind::VideoKey, 0, true),
+            (1, FrameKind::VideoKey, 12_000, false),
+            (0, FrameKind::VideoDelta, 30, false),
+            (1, FrameKind::VideoDelta, 12_030, false),
+            (0, FrameKind::VideoKey, 60, false),
+            (0, FrameKind::VideoDelta, 45, false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (track, kind, ts, corrupted))| MediaFrame {
+            id: FrameId(i as u32),
+            index: i,
+            track_id: TrackId(track),
+            dts_ms: ts,
+            pts_ms: ts,
+            kind,
+            is_corrupted: corrupted,
+            ..key.clone()
+        })
+        .collect();
+        let mut offline_frames = frames.clone();
+        let config = DoctorConfig::default();
+        let offline = StreamDoctor::analyze(&tracks, &mut offline_frames, &config);
+        let mut doctor = StreamDoctor::default();
+        let mut issues = Vec::new();
+        for batch in frames.chunks_mut(2) {
+            doctor.push_frames(&tracks, batch, &config, &mut issues);
+        }
+        assert_eq!(issues, offline);
+        assert_eq!(frames, offline_frames);
+        assert_eq!(
+            issues.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            ["CORRUPTED_FRAME", "DTS_ROLLBACK"]
+        );
+        assert!(frames[2].is_error_propagated);
+        assert!(!frames[3].is_error_propagated);
+        assert!(!frames[5].is_error_propagated);
     }
 }

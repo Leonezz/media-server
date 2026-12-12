@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use analyzer_app::{AppCommand, InspectorDataMode, InspectorTab, SessionState};
+use analyzer_app::{SemanticAction, actions_for_syntax_node};
 use analyzer_core::{
     ByteBacking, ByteSource, DiagnosticSeverity, EntityAnchor, InspectTarget, InspectView,
-    PayloadKind, SemanticAction, actions_for_syntax_node,
+    PayloadKind,
 };
 use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -33,7 +34,7 @@ use crate::{
 pub struct InspectorPanel {
     services: AppServices,
     hex_scroll_handle: UniformListScrollHandle,
-    last_hex_scroll_key: Option<(InspectTarget, usize, usize)>,
+    last_hex_scroll_key: Option<(analyzer_app::SessionId, InspectTarget, usize, usize)>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -87,16 +88,11 @@ impl InspectorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (tab_arc, inspect_view_opt, inspect_error) = {
+        let (inspect_view_opt, inspect_error) = {
             let store = self.services.engine.read(cx);
             let tab = store.active_tab();
-            (
-                tab.session.clone(),
-                tab.inspect_view.clone(),
-                tab.inspect_error.clone(),
-            )
+            (tab.inspect_view.clone(), tab.inspect_error.clone())
         };
-        let _ = tab_arc;
 
         let breadcrumb = {
             let store = self.services.engine.read(cx);
@@ -105,8 +101,10 @@ impl InspectorPanel {
         };
         let sticky_watch = {
             let store = self.services.engine.read(cx);
-            self.render_sticky_watch(store.active_tab())
-                .into_any_element()
+            (!store.active_tab().watched_fields.is_empty()).then(|| {
+                self.render_sticky_watch(store.active_tab())
+                    .into_any_element()
+            })
         };
 
         let inspect_body = match inspect_view_opt {
@@ -132,7 +130,7 @@ impl InspectorPanel {
             .flex()
             .flex_col()
             .child(breadcrumb)
-            .child(sticky_watch)
+            .when_some(sticky_watch, |el, watch| el.child(watch))
             .child(inspect_body)
     }
 
@@ -146,6 +144,7 @@ impl InspectorPanel {
                 ByteBacking::Reassembled { .. } => 0,
             };
             let target_id = tab
+                .selection
                 .selected_node_id
                 .or_else(|| view.tree.root().map(|r| r.id));
             if let Some(sel_id) = target_id {
@@ -298,6 +297,7 @@ impl InspectorPanel {
             let tab = store.active_tab();
             let visible_nodes = compute_visible_nodes(tab, view);
             let selected_node = tab
+                .selection
                 .selected_node_id
                 .and_then(|id| view.tree.get(id))
                 .or_else(|| view.tree.root());
@@ -330,7 +330,7 @@ impl InspectorPanel {
                                 n.id,
                                 n.display_name().into_owned(),
                                 n.span.effective_bits,
-                                tab.selected_node_id == Some(n.id),
+                                tab.selection.selected_node_id == Some(n.id),
                                 color,
                             )
                         })
@@ -341,7 +341,7 @@ impl InspectorPanel {
             let node_rows: Vec<NodeRowSpec> = visible_nodes
                 .into_iter()
                 .map(|node| {
-                    let is_selected = tab.selected_node_id == Some(node.id);
+                    let is_selected = tab.selection.selected_node_id == Some(node.id);
                     let is_scope = matches!(node.value, SyntaxValue::Group);
                     let has_children = children_map.get(&node.id).copied().unwrap_or(0) > 0;
                     let full_path = view.tree.node_path(node.id);
@@ -399,7 +399,7 @@ impl InspectorPanel {
                 .collect();
 
             (
-                tab.selected_node_id,
+                tab.selection.selected_node_id,
                 tab.inspector_data_mode,
                 node_rows,
                 highlight_span,
@@ -828,7 +828,12 @@ impl InspectorPanel {
                 .start
                 .saturating_add(node.span.byte_range().start);
             let target_row = byte_off / 16;
-            let key = (view.target, display_base, target_row);
+            let key = (
+                self.services.engine.read(cx).active_tab().id,
+                view.target,
+                base_addr,
+                target_row,
+            );
             if self.last_hex_scroll_key != Some(key) {
                 self.last_hex_scroll_key = Some(key);
                 self.hex_scroll_handle
@@ -957,37 +962,20 @@ impl InspectorPanel {
     fn render_problems_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let selected_issue = tab.selected_issue;
-        let cards: Vec<_> = tab
-            .session
-            .diagnostics
-            .iter()
-            .enumerate()
-            .map(|(idx, issue)| {
-                (
-                    idx,
-                    issue.id,
-                    issue.severity,
-                    issue.code.clone(),
-                    issue.title.clone(),
-                    issue.detail.clone(),
-                    issue.timestamp_ms,
-                )
-            })
-            .collect();
-
-        div()
-            .id("problems-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(cards.into_iter().map(
-                |(idx, diag_id, severity, code, title, detail, timestamp_ms)| {
+        let selected_issue = tab.selection.selected_issue;
+        let session = tab.session.clone();
+        let services = self.services.clone();
+        let list_id = ("problems", tab.id.0);
+        gpui::uniform_list(list_id, session.diagnostics.len(), move |range, _, _| {
+            range
+                .map(|idx| {
+                    let issue = &session.diagnostics[idx];
+                    let diag_id = issue.id;
+                    let severity = issue.severity;
+                    let timestamp_ms = issue.timestamp_ms;
+                    let code = issue.code.clone();
+                    let title = issue.title.clone();
+                    let detail = issue.detail.clone();
                     let is_sel = selected_issue == Some(diag_id);
                     let (border_col, badge) = match severity {
                         DiagnosticSeverity::Error => (
@@ -1003,7 +991,7 @@ impl InspectorPanel {
                             StatusBadge::new(severity.label()).accent(),
                         ),
                     };
-                    let svc = self.services.clone();
+                    let svc = services.clone();
 
                     div()
                         .id(("problem-card", idx))
@@ -1066,8 +1054,12 @@ impl InspectorPanel {
                                 .text_color(colors::text_secondary())
                                 .child(detail),
                         )
-                },
-            ))
+                })
+                .collect()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
     }
 }
 

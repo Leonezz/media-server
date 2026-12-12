@@ -84,9 +84,17 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
         let payload_end = declared_end.min(bytes.len());
         let frame_range = offset..payload_end;
         let payload_range = payload_start..payload_end;
-        let pts_ms = ((pts_ticks as u128 * tb_num as u128 * 1000) / tb_den as u128) as i64;
+        let time = crate::FrameTime {
+            domain: crate::ClockDomain::MediaPts { timescale: tb_den },
+            ticks: pts_ticks,
+            elapsed_ticks: pts_ticks.into(),
+            numerator: tb_num,
+            denominator: tb_den,
+        };
+        let pts_ms = time.micros() / 1000;
 
         let frame_id = FrameId(draft.frames.len() as u32);
+        draft.frame_times.insert(frame_id, time);
         let packet_id = PacketId(draft.packets.len() as u32);
         let payload = &bytes[payload_range.clone()];
 
@@ -172,7 +180,7 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
         draft.packets.push(PacketRecord {
             id: packet_id,
             index: draft.packets.len(),
-            arrival_us: pts_ms.saturating_mul(1000),
+            arrival_us: time.micros(),
             protocol: "IVF".to_owned(),
             seq: Some(draft.packets.len() as u32),
             byte_range: frame_range.clone(),
@@ -394,7 +402,7 @@ fn collect_av1_subunits(
     source: &ByteSource,
     payload_range: Range<usize>,
     frame_id: FrameId,
-    sub_units: &mut Vec<SubUnit>,
+    sub_units: &mut crate::SnapshotVec<SubUnit>,
     out_ids: &mut Vec<SubUnitId>,
 ) -> (bool, bool) {
     let Ok(buf) = source.slice_bytes(payload_range.clone()) else {

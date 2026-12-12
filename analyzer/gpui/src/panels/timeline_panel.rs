@@ -1,11 +1,11 @@
+use analyzer_app::TimelineItemCategory;
 use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension};
-use analyzer_core::TimelineItemCategory;
 use gpui::{
     Anchor, Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Selectable as _, Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     checkbox::Checkbox,
     popover::Popover,
@@ -15,14 +15,15 @@ use gpui_kit::component::{
 use crate::{
     actions::ClearMarks,
     components::StatusBadge,
-    presenters::{PresenterRegistry, TimelineLaneContext, timeline::filtered_timeline_items},
+    presenters::{PresenterRegistry, TimelineLaneContext, timeline::TimelineLayout},
     slots::LaneSlot,
-    stores::{AppServices, compute_timeline_layout},
+    stores::{AppServices, PanelCache},
     theme::colors,
 };
 
 pub struct TimelinePanel {
     services: AppServices,
+    layouts: PanelCache<Option<std::rc::Rc<TimelineLayout>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -32,6 +33,7 @@ impl TimelinePanel {
         let sub_vp = cx.observe(&services.viewport, |_, _, cx| cx.notify());
         Self {
             services,
+            layouts: PanelCache::default(),
             _subscriptions: vec![sub_engine, sub_vp],
         }
     }
@@ -39,6 +41,11 @@ impl TimelinePanel {
 
 impl Render for TimelinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let engine = &self.services.engine.read(cx).engine;
+        let tab = engine.active_tab();
+        let layout = TimelineLayout::cached(self.layouts.active(engine), tab);
+        let exportable =
+            tab.session.export_capability() != analyzer_core::ExportCapability::Unavailable;
         // Auto-scroll fixed-width timeline to keep newly selected frame visible.
         if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
             let consumed = self
@@ -47,26 +54,26 @@ impl Render for TimelinePanel {
                 .read(cx)
                 .last_consumed_timeline_scroll_seq
                 >= req.seq;
-            if !consumed {
+            if !consumed && req.session_id == self.services.engine.read(cx).active_tab().id {
                 self.services.viewport.update(cx, |vp, _| {
                     vp.last_consumed_timeline_scroll_seq = req.seq;
                 });
-                if let ScrollTarget::TimelineFrame(target_fid) = req.target {
-                    let target_span = {
-                        let store = self.services.engine.read(cx);
-                        let tab = store.active_tab();
-                        let (items, _, _) = filtered_timeline_items(tab);
-                        let (spans, total_w) = compute_timeline_layout(&items);
-                        items
-                            .iter()
-                            .position(|it| it.frame_id == Some(target_fid))
-                            .map(|idx| (spans[idx], total_w))
-                    };
-                    if let Some(((x0, x1), total_w)) = target_span {
-                        self.services.viewport.update(cx, |vp, _| {
-                            vp.ensure_timeline_item_visible(x0, x1, total_w);
-                        });
+                let target = {
+                    let tab = self.services.engine.read(cx).active_tab();
+                    match req.target {
+                        ScrollTarget::TimelineFrame(fid) => layout.frame_position(tab, fid),
+                        ScrollTarget::TimelinePacket(pid)
+                            if tab.timeline_dimension == TimelineDimension::Packets =>
+                        {
+                            layout.rows.binary_search(&(pid.0 as usize)).ok()
+                        }
+                        _ => None,
                     }
+                };
+                if let Some((x0, x1)) = target.and_then(|i| layout.spans.get(i).copied()) {
+                    self.services.viewport.update(cx, |vp, _| {
+                        vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
+                    });
                 }
             }
         }
@@ -76,19 +83,18 @@ impl Render for TimelinePanel {
             let vp = self.services.viewport.read(cx);
             let tab = store.active_tab();
             let tl = &tab.timeline_model;
-            let (filtered_items, _, _) = filtered_timeline_items(tab);
             let mark_range = tab.normalized_mark_range();
             let summary_txt = match tab.timeline_dimension {
                 TimelineDimension::Frames => format!(
                     "{}/{} frames · {} ms · {} B",
-                    filtered_items.len(),
+                    layout.rows.len(),
                     tl.frame_items.len(),
                     tab.session.summary.duration_ms,
                     tab.session.summary.total_bytes
                 ),
                 TimelineDimension::Packets => format!(
                     "{}/{} pkts · {} ms · {} B",
-                    filtered_items.len(),
+                    layout.rows.len(),
                     tl.packet_items.len(),
                     tab.session.summary.duration_ms,
                     tab.session.summary.total_bytes
@@ -96,7 +102,7 @@ impl Render for TimelinePanel {
             };
             let hover_readout = vp
                 .timeline_hover_idx
-                .and_then(|idx| filtered_items.get(idx))
+                .and_then(|idx| layout.item(tab, idx))
                 .map(|item| {
                     format!(
                         "{} · D:{}ms P:{}ms · {} B",
@@ -119,6 +125,7 @@ impl Render for TimelinePanel {
             let tab = store.active_tab();
             let reg = cx.global::<PresenterRegistry>();
             let ctx = TimelineLaneContext {
+                layout: &layout,
                 services: &self.services,
                 engine_store: store,
                 tab,
@@ -163,7 +170,7 @@ impl Render for TimelinePanel {
 
         div()
             .w_full()
-            .h(px(144.))
+            .h(px(160.))
             .bg(colors::bg_panel())
             .border_b_1()
             .border_color(colors::border())
@@ -374,6 +381,7 @@ impl Render for TimelinePanel {
                                     Button::new("tl-export-slice")
                                         .icon(IconName::Download)
                                         .label("Export Slice")
+                                        .disabled(!exportable)
                                         .xsmall()
                                         .primary()
                                         .tooltip("Export marked range slice")
@@ -409,7 +417,7 @@ impl Render for TimelinePanel {
                                 el.child(
                                     div()
                                         .text_color(colors::text_muted())
-                                        .child("Scroll to pan · Shift+Drag to mark range"),
+                                        .child("Click overview to seek · Shift+Drag to mark"),
                                 )
                             }),
                     ),
@@ -428,6 +436,7 @@ impl Render for TimelinePanel {
                     .flex_col()
                     .justify_between()
                     .gap(px(2.))
+                    .child(layout.overview(&self.services, self.services.viewport.read(cx)))
                     .children(rendered_lanes),
             )
     }

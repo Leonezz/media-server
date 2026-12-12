@@ -34,8 +34,8 @@ use wire_codec::{InspectReport, SyntaxTree, TextInspect, WireInspect, WireInspec
 
 use crate::{
     errors::AnalyzerResult,
+    lineage::{ByteBacking, LineageNode, PayloadKind},
     model::{AnalysisSession, InspectTarget, LineageLayer},
-    projection::{ByteBacking, LineageNode, PayloadKind},
 };
 
 /// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageLayer`].
@@ -51,19 +51,13 @@ pub struct InspectView {
     pub error_message: Option<String>,
 }
 
-/// Inspect a specific [`LineageNode`] from a [`crate::projection::LineageStack`], preserving outer
+/// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
 /// enclosing boundaries so continuous Hex viewers can render nested ranges simultaneously.
 pub fn inspect_lineage_node(
     session: &AnalysisSession,
     node: &LineageNode,
 ) -> AnalyzerResult<InspectView> {
-    inspect_target_bytes(
-        session,
-        node.target,
-        &node.label,
-        node.byte_range.clone(),
-        node.backing.clone(),
-    )
+    inspect_target_bytes(session, node.target, &node.label, node.backing.clone())
 }
 
 /// Inspect a specific [`LineageLayer`] on demand, returning the exact byte slice, populated
@@ -76,23 +70,21 @@ pub fn inspect_layer(
         outer_range: layer.byte_range.clone(),
         layer_range: layer.byte_range.clone(),
     };
-    inspect_target_bytes(
-        session,
-        layer.target,
-        &layer.label,
-        layer.byte_range.clone(),
-        backing,
-    )
+    inspect_target_bytes(session, layer.target, &layer.label, backing)
 }
 
 fn inspect_target_bytes(
     session: &AnalysisSession,
     target: InspectTarget,
     label: &str,
-    range: std::ops::Range<usize>,
     mut backing: ByteBacking,
 ) -> AnalyzerResult<InspectView> {
-    let slice = session.source.slice_bytes(range)?;
+    let slice = match &backing {
+        ByteBacking::StreamSlice { layer_range, .. } => {
+            session.source.slice_bytes(layer_range.clone())?
+        }
+        ByteBacking::Reassembled { bytes, .. } => bytes.clone(),
+    };
     let (raw_bytes, tree, error_message) = match target {
         InspectTarget::FlvHeader => from_report(&slice, FLVHeader::inspect_bytes(slice.clone())),
         InspectTarget::FlvTag => inspect_flv_tag_tree(&slice),

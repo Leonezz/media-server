@@ -19,6 +19,15 @@ pub enum DecodeState {
     },
 }
 
+impl DecodeState {
+    pub fn frame(&self) -> Option<&DecodedVideoFrame> {
+        match self {
+            Self::Ready(frame) | Self::CorruptedBestEffort { frame, .. } => Some(frame),
+            Self::Undecodable { .. } => None,
+        }
+    }
+}
+
 pub trait VideoDecoder {
     fn decode_frame(&mut self, session: &AnalysisSession, frame_id: FrameId) -> DecodeState;
 }

@@ -28,7 +28,7 @@ impl FilterBar {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_value = {
             let store = services.engine.read(cx);
-            store.active_tab().filter_input.clone()
+            store.active_tab().filter.filter_input.clone()
         };
         let last_sync_rev = services.engine.read(cx).engine.filter_sync_rev;
 
@@ -83,7 +83,7 @@ impl FilterBar {
             let store = self.services.engine.read(cx);
             (
                 store.engine.editing_input,
-                store.active_tab().filter_input.clone(),
+                store.active_tab().filter.filter_input.clone(),
             )
         };
         if !editing {
@@ -182,19 +182,19 @@ impl Render for FilterBar {
                         _ => String::new(),
                     };
                     let label = format!("{prefix}#{} {}{extra}", t.id.0, t.codec.short_name());
-                    let is_visible = !tab.hidden_tracks.contains(&t.id);
+                    let is_visible = !tab.filter.hidden_tracks.contains(&t.id);
                     (t.id, t.kind, label, is_visible)
                 })
                 .collect();
             (
                 store.engine.filter_sync_rev,
-                tab.filter_input.clone(),
-                tab.filter_error.clone(),
-                tab.filter_preset,
-                tab.filter_mode,
-                tab.visible_frame_ids.len(),
-                tab.filter_matches.len(),
-                tab.filter_match_cursor,
+                tab.filter.filter_input.clone(),
+                tab.filter.filter_error.clone(),
+                tab.filter.filter_preset,
+                tab.filter.filter_mode,
+                tab.filter.visible_frame_ids.len(),
+                tab.filter.filter_matches.len(),
+                tab.filter.filter_match_cursor,
                 store.engine.editing_input,
                 track_specs,
             )

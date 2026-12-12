@@ -10,7 +10,6 @@ repository.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
-futures.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 tokio-util.workspace = true
 
