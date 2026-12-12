@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_common::audio::{AudioConfig, AudioFormat, OpusConfig, SampleFormat};
+use codec_common::audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat};
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use media_core::MediaFrame;
 use rtp_formats::{
@@ -40,8 +40,7 @@ use utils::traits::buffer::GenericSequencer;
 
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},
-    extract_inband_video_config, media_frame_to_rtp_packetizer_item,
-    rtp_buffer_item_to_media_frame,
+    extract_inband_video_config, frame_from_rtp, media_frame_to_rtp_packetizer_item,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +115,7 @@ pub struct RtpIngestTrackEngine {
     first_rtp_timestamp: Option<u32>,
     timestamp_offset_ns: u64,
     pending_initial_config: Option<MediaFrame>,
+    aac_channels: ChannelLayout,
     last_inband_config_sig: Option<Vec<u8>>,
     last_dimensions: Option<(u32, u32)>,
 }
@@ -137,6 +137,14 @@ impl RtpIngestTrackEngine {
         let (depacketizer, pending_initial_config) =
             Self::build_depacketizer_and_initial_config(media_type, rtpmap, fmtp)?;
 
+        let aac_channels = match &pending_initial_config {
+            Some(MediaFrame::AudioConfig { audio_format, .. }) => audio_format.channels,
+            _ => rtpmap
+                .encoding_params
+                .and_then(|count| u8::try_from(count).ok())
+                .map(ChannelLayout::from_count)
+                .unwrap_or(ChannelLayout::Mono),
+        };
         let last_dimensions = match &pending_initial_config {
             Some(MediaFrame::VideoConfig { config, .. }) => config.dimensions(),
             _ => None,
@@ -151,6 +159,7 @@ impl RtpIngestTrackEngine {
             first_rtp_timestamp: None,
             timestamp_offset_ns: 0,
             pending_initial_config,
+            aac_channels,
             last_inband_config_sig: None,
             last_dimensions,
         })
@@ -271,7 +280,7 @@ impl RtpIngestTrackEngine {
                 }
             }
 
-            let mut frame = rtp_buffer_item_to_media_frame(item, ts_base, self.clock_rate)
+            let mut frame = frame_from_rtp(item, ts_base, self.clock_rate, self.aac_channels)
                 .with_video_layer(self.layer_id.clone());
             if self.timestamp_offset_ns > 0 {
                 let shifted_pts = frame

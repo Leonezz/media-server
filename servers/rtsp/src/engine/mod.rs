@@ -11,24 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codec_common::{audio::AudioConfig, video::VideoConfig};
-use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestTrackEngine};
+use rtp_adapter::{
+    engine::{RtpEgressTrackEngine, RtpIngestTrackEngine},
+    sdp::RtpMediaParameters,
+};
 use rtp_formats::{
-    codec::{
-        av1::RtpAv1Fmtp,
-        h264::paramters::{
-            builder::RtpH264FmtpBuilder, packetization_mode::PacketizationMode,
-            rfc6184::RtpH264Fmtp,
-        },
-        hevc::RtpHevcFmtp,
-        mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp,
-        opus::RtpOpusFmtp,
-    },
     packet::RtpTrivialPacket,
-    payload_types::rtp_payload_type::{
-        audio_get_rtp_clockrate, audio_get_rtp_encoding_name, get_audio_rtp_payload_type,
-        get_video_rtp_payload_type, video_get_rtp_clockrate, video_get_rtp_encoding_name,
-    },
     rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket},
 };
 use rtp_session::{
@@ -51,11 +39,11 @@ use rtsp_formats::{
     sdp_extension::control::RtspSDPControl,
 };
 use sdp_formats::{
-    attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
-    builder::{SdpBuilder, SdpMediaBuilder},
+    attributes::{SDPAttribute, rtpmap::RtpMap},
+    builder::SdpBuilder,
     session::{
-        SDPAddrType, SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaProtocol,
-        SDPMediaType, SDPNetType, Sdp,
+        SDPAddrType, SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType,
+        SDPNetType, Sdp,
     },
 };
 use server_utils::stream_properities::StreamProperties;
@@ -1038,113 +1026,21 @@ pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerRe
     if media_description.has_audio
         && let Some(ref audio_config) = media_description.audio_conifg
     {
-        let codec_id = audio_config.into();
-        let payload_type = get_audio_rtp_payload_type(codec_id).ok_or_else(|| {
-            RtspServerError::CodecParametersError(format!("unsupported audio codec: {codec_id:?}"))
-        })?;
-        let encoding_name = audio_get_rtp_encoding_name(codec_id).ok_or_else(|| {
-            RtspServerError::CodecParametersError(format!("missing audio encoding: {codec_id:?}"))
-        })?;
-        let clock_rate = audio_get_rtp_clockrate(codec_id).ok_or_else(|| {
-            RtspServerError::CodecParametersError(format!("missing audio clockrate: {codec_id:?}"))
-        })?;
-        let encoding_params =
-            (codec_id == codec_common::audio::AudioCodecCommon::OPUS).then_some(2);
-
-        let mut audio_sdp = SdpMediaBuilder::new()
-            .media_type(SDPMediaType::Audio)
-            .port(0.into())
-            .protocol(SDPMediaProtocol::RtpAvp)
-            .media_format(payload_type.to_string())
+        let audio = RtpMediaParameters::from_audio_config(audio_config)?
+            .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()))
-            .rtpmap(RtpMap {
-                payload_type,
-                encoding_name: encoding_name.to_owned(),
-                clock_rate,
-                encoding_params,
-            });
-
-        match audio_config {
-            AudioConfig::AAC(aac_config) => {
-                let audio_fmtp: RtpMpeg4Fmtp = aac_config.as_ref().try_into()?;
-                audio_sdp = audio_sdp.fmtp(FormatParameters {
-                    fmt: payload_type,
-                    params: format!("{}", audio_fmtp),
-                });
-            }
-            AudioConfig::Opus(opus_config) => {
-                let audio_fmtp = RtpOpusFmtp::from(opus_config);
-                audio_sdp = audio_sdp.fmtp(FormatParameters {
-                    fmt: payload_type,
-                    params: audio_fmtp.to_string(),
-                });
-            }
-        }
-        sdp_builder = sdp_builder.media_description(audio_sdp.build());
+            .build();
+        sdp_builder = sdp_builder.media_description(audio);
     }
 
     if media_description.has_video
         && let Some(ref video_config) = media_description.video_config
     {
-        let codec_id = video_config.into();
-        let payload_type = get_video_rtp_payload_type(codec_id).ok_or_else(|| {
-            RtspServerError::CodecParametersError(format!("unsupported video codec: {codec_id:?}"))
-        })?;
-        let encoding_name = video_get_rtp_encoding_name(codec_id).ok_or_else(|| {
-            RtspServerError::CodecParametersError(format!("missing video encoding: {codec_id:?}"))
-        })?;
-        let clock_rate = video_get_rtp_clockrate(codec_id).ok_or_else(|| {
-            RtspServerError::CodecParametersError(format!("missing video clockrate: {codec_id:?}"))
-        })?;
-
-        let mut video_sdp = SdpMediaBuilder::new()
-            .media_type(SDPMediaType::Video)
-            .port(0.into())
-            .protocol(SDPMediaProtocol::RtpAvp)
-            .media_format(payload_type.to_string())
+        let video = RtpMediaParameters::from_video_config(video_config)?
+            .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()))
-            .rtpmap(RtpMap {
-                payload_type,
-                encoding_name: encoding_name.to_owned(),
-                clock_rate,
-                encoding_params: None,
-            });
-
-        match video_config {
-            VideoConfig::H264(h264_config) => {
-                let mut video_fmtp: RtpH264Fmtp = RtpH264FmtpBuilder::from(h264_config.as_ref())
-                    .packetization_mode(PacketizationMode::NonInterleaved)
-                    .build();
-                video_fmtp.fmt = payload_type;
-                video_sdp = video_sdp.fmtp(FormatParameters::from(video_fmtp));
-            }
-            VideoConfig::Hevc(hevc_config) => {
-                let params = RtpHevcFmtp::from(hevc_config.as_ref()).to_string();
-                if !params.is_empty() {
-                    video_sdp = video_sdp.fmtp(FormatParameters {
-                        fmt: payload_type,
-                        params,
-                    });
-                }
-            }
-            VideoConfig::Av1(av1_config) => {
-                let params = RtpAv1Fmtp::from(&av1_config.av1c).to_string();
-                if !params.is_empty() {
-                    video_sdp = video_sdp.fmtp(FormatParameters {
-                        fmt: payload_type,
-                        params,
-                    });
-                }
-            }
-            VideoConfig::Vp8(_) => {}
-            VideoConfig::Vp9(vp9_config) => {
-                video_sdp = video_sdp.fmtp(FormatParameters {
-                    fmt: payload_type,
-                    params: format!("profile-id={}", vp9_config.vpcc.profile.as_u8()),
-                });
-            }
-        }
-        sdp_builder = sdp_builder.media_description(video_sdp.build());
+            .build();
+        sdp_builder = sdp_builder.media_description(video);
     }
 
     Ok(sdp_builder.build())

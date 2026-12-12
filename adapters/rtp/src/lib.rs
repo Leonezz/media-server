@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod errors;
+pub mod sdp;
 
 pub use engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
 
@@ -148,6 +149,15 @@ pub fn rtp_buffer_item_to_media_frame(
     timestamp_base: u32,
     clock_rate: u64,
 ) -> MediaFrame {
+    frame_from_rtp(value, timestamp_base, clock_rate, ChannelLayout::Stereo)
+}
+
+fn frame_from_rtp(
+    value: RtpBufferItem,
+    timestamp_base: u32,
+    clock_rate: u64,
+    aac_channels: ChannelLayout,
+) -> MediaFrame {
     let pts_nano = {
         let timestamp_diff = value
             .get_presentation_timestamp_ms()
@@ -165,7 +175,7 @@ pub fn rtp_buffer_item_to_media_frame(
                     FrameType::CodedFrames,
                     SampleRate::from_hz(clock_rate as u32),
                     SampleFormat::S16,
-                    ChannelLayout::Stereo,
+                    aac_channels,
                     pts_nano,
                 ),
                 payload: aac.access_unit.body,

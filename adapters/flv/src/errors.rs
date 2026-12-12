@@ -21,6 +21,8 @@ pub enum FlvAdapterError {
     Av1Codec(#[from] codec_av1::errors::Av1CodecError),
     #[error("codec common error: {0}")]
     CodecCommon(#[from] codec_common::errors::CodecCommonError),
+    #[error("multiple FLV {0} tracks cannot be represented by this output")]
+    MultipleTracks(&'static str),
     #[error("remux failed: {0}")]
     RemuxFailed(String),
 }
