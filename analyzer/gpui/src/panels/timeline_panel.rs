@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 
 use crate::{
-    actions::{ClearMarks, MarkIn, MarkOut},
+    actions::ClearMarks,
     components::StatusBadge,
     presenters::{PresenterRegistry, TimelineLaneContext, timeline::filtered_timeline_items},
     slots::LaneSlot,
@@ -46,7 +46,6 @@ impl Render for TimelinePanel {
             curve,
             axis_mode,
             mark_range,
-            has_marks,
             summary_txt,
             hover_readout,
             zoom,
@@ -57,7 +56,6 @@ impl Render for TimelinePanel {
             let tl = &tab.timeline_model;
             let (filtered_items, _, _) = filtered_timeline_items(tab);
             let mark_range = tab.normalized_mark_range();
-            let has_marks = tab.mark_in.is_some() || tab.mark_out.is_some();
             let summary_txt = match tab.timeline_dimension {
                 TimelineDimension::Frames => format!(
                     "{}/{} frames · {} ms · {} B",
@@ -91,7 +89,6 @@ impl Render for TimelinePanel {
                 tab.timeline_curve,
                 tab.timeline_axis,
                 mark_range,
-                has_marks,
                 summary_txt,
                 hover_readout,
                 vp.timeline_zoom,
@@ -145,8 +142,7 @@ impl Render for TimelinePanel {
         let svc_dim_p = self.services.clone();
         let svc_view_pop = self.services.clone();
         let vp_reset = self.services.viewport.clone();
-        let svc_in = self.services.clone();
-        let svc_out = self.services.clone();
+        let svc_export = self.services.clone();
         let svc_clr = self.services.clone();
 
         div()
@@ -334,9 +330,6 @@ impl Render for TimelinePanel {
                             .child(div().text_color(colors::text_muted()).child(summary_txt))
                             .when_some(hover_readout, |el, txt| {
                                 el.child(StatusBadge::new(txt).config())
-                            })
-                            .when_some(mark_range, |el, (s, e)| {
-                                el.child(StatusBadge::new(format!("[I:#{s}..O:#{e}]")).accent())
                             }),
                     )
                     .child(
@@ -359,52 +352,34 @@ impl Render for TimelinePanel {
                                         }),
                                 )
                             })
-                            .child(
-                                ButtonGroup::new("tl-marks-group")
-                                    .xsmall()
-                                    .outline()
-                                    .child(
-                                        Button::new("tl-mark-in")
-                                            .label("In")
-                                            .tooltip_with_action(
-                                                "Mark range In",
-                                                &MarkIn,
-                                                Some("AnalyzerWorkbench"),
-                                            )
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_in.dispatch(
-                                                    AppCommand::MarkIn,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("tl-mark-out")
-                                            .label("Out")
-                                            .tooltip_with_action(
-                                                "Mark range Out",
-                                                &MarkOut,
-                                                Some("AnalyzerWorkbench"),
-                                            )
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_out.dispatch(
-                                                    AppCommand::MarkOut,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }),
-                                    ),
-                            )
-                            .when(has_marks, |el| {
+                            .when_some(mark_range, |el, (s, e)| {
                                 el.child(
+                                    StatusBadge::new(format!("Range #{s}..#{e} ({}f)", e - s + 1))
+                                        .accent(),
+                                )
+                                .child(
+                                    Button::new("tl-export-slice")
+                                        .icon(IconName::Download)
+                                        .label("Export Slice")
+                                        .xsmall()
+                                        .primary()
+                                        .tooltip("Export marked range slice")
+                                        .on_click(move |_ev, window, cx| {
+                                            svc_export.dispatch(
+                                                AppCommand::RequestExportSlice,
+                                                Some(window),
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(
                                     Button::new("tl-mark-clr")
                                         .icon(IconName::X)
                                         .xsmall()
                                         .ghost()
                                         .compact()
                                         .tooltip_with_action(
-                                            "Clear In/Out marks",
+                                            "Clear export range",
                                             &ClearMarks,
                                             Some("AnalyzerWorkbench"),
                                         )
@@ -415,6 +390,13 @@ impl Render for TimelinePanel {
                                                 cx,
                                             );
                                         }),
+                                )
+                            })
+                            .when(mark_range.is_none(), |el| {
+                                el.child(
+                                    div()
+                                        .text_color(colors::text_muted())
+                                        .child("Shift+Drag to mark range"),
                                 )
                             }),
                     ),

@@ -7,7 +7,7 @@ use std::{
 use analyzer_core::{
     AnalysisSession, DiagnosticId, EntityAnchor, ExportRange, FilterExpr, FilterMode, FrameId,
     FrameKind, InspectTarget, InspectView, LayerRole, LineageStack, PacketId, QuickFilter,
-    SignalingId, StageDataKind, SubUnitId, TimelineModel, build_timeline_model,
+    SignalingId, StageDataKind, SubUnitId, TimelineModel, TrackId, build_timeline_model,
     inspect_lineage_node, project_stage_data,
 };
 use wire_codec::NodeId;
@@ -56,6 +56,7 @@ pub struct SessionState {
     pub decode_summary: Option<DecodeSummary>,
 
     pub filter_mode: FilterMode,
+    pub hidden_tracks: HashSet<TrackId>,
     pub quick_filter: QuickFilter,
     pub filter_preset: FilterPreset,
     pub filter_input: String,
@@ -131,6 +132,7 @@ impl SessionState {
             pending_decode_frame: None,
             decode_summary: None,
             filter_mode: FilterMode::Highlight,
+            hidden_tracks: HashSet::new(),
             quick_filter: QuickFilter::default(),
             filter_preset: FilterPreset::None,
             filter_input: String::new(),
@@ -504,10 +506,20 @@ impl SessionState {
         }
     }
 
+    pub fn toggle_track_filter(&mut self, track_id: TrackId) {
+        if !self.hidden_tracks.remove(&track_id) {
+            self.hidden_tracks.insert(track_id);
+        }
+        self.recompute_visible_frames();
+    }
+
     pub fn recompute_visible_frames(&mut self) {
         self.visible_frame_ids.clear();
         self.filter_matches.clear();
         for frame in &self.session.frames {
+            if self.hidden_tracks.contains(&frame.track_id) {
+                continue;
+            }
             let quick_ok = self.quick_filter.matches(frame, &self.session);
             let expr_ok = self
                 .compiled_expr
@@ -644,13 +656,40 @@ impl SessionState {
 
     pub fn set_mark_in(&mut self) {
         if let Some(fid) = self.selected_frame {
-            self.mark_in = Some(fid.0 as usize);
+            self.set_mark_in_at(fid.0 as usize);
         }
     }
 
     pub fn set_mark_out(&mut self) {
         if let Some(fid) = self.selected_frame {
-            self.mark_out = Some(fid.0 as usize);
+            self.set_mark_out_at(fid.0 as usize);
+        }
+    }
+
+    pub fn set_mark_in_at(&mut self, frame_idx: usize) {
+        if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
+            self.mark_in = Some(frame_idx.min(max_idx));
+        }
+    }
+
+    pub fn set_mark_out_at(&mut self, frame_idx: usize) {
+        if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
+            self.mark_out = Some(frame_idx.min(max_idx));
+        }
+    }
+
+    pub fn set_mark_range(&mut self, range: Option<(usize, usize)>) {
+        match range {
+            Some((a, b)) if !self.session.frames.is_empty() => {
+                let max_idx = self.session.frames.len() - 1;
+                let lo = a.min(b).min(max_idx);
+                let hi = a.max(b).min(max_idx);
+                self.mark_in = Some(lo);
+                self.mark_out = Some(hi);
+            }
+            _ => {
+                self.clear_marks();
+            }
         }
     }
 

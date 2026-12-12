@@ -22,8 +22,8 @@ use crate::{
         ToggleReviewMode, ZoomIn, ZoomOut,
     },
     panels::{
-        FilterBar, InspectorPanel, ListPanel, LiveBar, StagePanel, StatusBar, StreamOverviewBar,
-        TimelinePanel, TopBar, TopBarEvent,
+        FilterBar, InspectorPanel, ListPanel, LiveBar, StagePanel, StatusBar, TimelinePanel,
+        TopBar, TopBarEvent,
     },
     stores::{AppServices, EngineStore, ViewportStore},
     theme::colors,
@@ -33,7 +33,6 @@ pub struct AnalyzerWorkbench {
     services: AppServices,
     focus_handle: FocusHandle,
     top_bar: Entity<TopBar>,
-    stream_overview: Entity<StreamOverviewBar>,
     live_bar: Entity<LiveBar>,
     filter_bar: Entity<FilterBar>,
     timeline: Entity<TimelinePanel>,
@@ -54,7 +53,6 @@ impl AnalyzerWorkbench {
         let services = AppServices { engine, viewport };
 
         let top_bar = cx.new(|cx| TopBar::new(services.clone(), cx));
-        let stream_overview = cx.new(|cx| StreamOverviewBar::new(services.clone(), cx));
         let live_bar = cx.new(|cx| LiveBar::new(services.clone(), window, cx));
         let filter_bar = cx.new(|cx| FilterBar::new(services.clone(), window, cx));
         let timeline = cx.new(|cx| TimelinePanel::new(services.clone(), cx));
@@ -93,7 +91,6 @@ impl AnalyzerWorkbench {
             services,
             focus_handle: cx.focus_handle(),
             top_bar,
-            stream_overview,
             live_bar,
             filter_bar,
             timeline,
@@ -599,7 +596,6 @@ impl Render for AnalyzerWorkbench {
             .flex_col()
             .overflow_hidden()
             .child(self.top_bar.clone())
-            .child(self.stream_overview.clone())
             .child(self.live_bar.clone())
             .child(self.filter_bar.clone())
             .child(self.timeline.clone())

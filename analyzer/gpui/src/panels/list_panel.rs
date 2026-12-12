@@ -8,6 +8,7 @@ use gpui::{
 use gpui_kit::component::{
     Sizable as _,
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
+    menu::{ContextMenuExt as _, PopupMenuItem},
     tab::{Tab, TabBar},
 };
 
@@ -262,6 +263,7 @@ impl ListPanel {
 
         let is_selected = tab.selected_frame == Some(frame_id);
         let is_expanded = tab.expanded_frame == Some(frame_id);
+        let has_marks = tab.mark_in.is_some() || tab.mark_out.is_some();
 
         let issues = tab.session.issues_for_frame(frame_id);
         let has_issue = frame.is_corrupted || !issues.is_empty();
@@ -301,6 +303,10 @@ impl ListPanel {
 
         let svc_sel = self.services.clone();
         let svc_exp = self.services.clone();
+        let svc_in = self.services.clone();
+        let svc_out = self.services.clone();
+        let svc_export = self.services.clone();
+        let svc_clr = self.services.clone();
 
         let left = div()
             .flex()
@@ -347,7 +353,7 @@ impl ListPanel {
             .child(format!("P:{pts_ms}ms"))
             .child(format!("{byte_len}B"));
 
-        RowSlot::new(("frame-row", row_idx), left, right)
+        let row = RowSlot::new(("frame-row", row_idx), left, right)
             .bg(row_bg)
             .border_color(if is_selected {
                 colors::accent_blue()
@@ -361,6 +367,43 @@ impl ListPanel {
                     Some(window),
                     cx,
                 );
+            });
+
+        div()
+            .id(("frame-row-ctx", row_idx))
+            .w_full()
+            .child(row)
+            .context_menu(move |mut menu, _w, _cx| {
+                let s_in = svc_in.clone();
+                let s_out = svc_out.clone();
+                menu = menu
+                    .item(PopupMenuItem::new("Set Export Range Start (In)").on_click(
+                        move |_, w, cx| {
+                            s_in.dispatch(AppCommand::SetMarkIn(frame_idx), Some(w), cx);
+                        },
+                    ))
+                    .item(PopupMenuItem::new("Set Export Range End (Out)").on_click(
+                        move |_, w, cx| {
+                            s_out.dispatch(AppCommand::SetMarkOut(frame_idx), Some(w), cx);
+                        },
+                    ));
+                if has_marks {
+                    let s_exp = svc_export.clone();
+                    let s_clr = svc_clr.clone();
+                    menu = menu
+                        .separator()
+                        .item(PopupMenuItem::new("Export Marked Slice…").on_click(
+                            move |_, w, cx| {
+                                s_exp.dispatch(AppCommand::RequestExportSlice, Some(w), cx);
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Clear Export Range").on_click(
+                            move |_, w, cx| {
+                                s_clr.dispatch(AppCommand::ClearMarks, Some(w), cx);
+                            },
+                        ));
+                }
+                menu
             })
             .into_any_element()
     }

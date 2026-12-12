@@ -21,6 +21,7 @@ pub struct ViewportStore {
     pub timeline_pan: f32,
     pub timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub timeline_hover_idx: Option<usize>,
+    pub timeline_drag_start_frame: Option<usize>,
 }
 
 impl Default for ViewportStore {
@@ -37,6 +38,7 @@ impl Default for ViewportStore {
             timeline_pan: 0.0,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             timeline_hover_idx: None,
+            timeline_drag_start_frame: None,
         }
     }
 }
@@ -293,6 +295,7 @@ mod tests {
                 is_error_propagated: false,
                 has_issue: false,
                 label: format!("#{i}"),
+                track_id: None,
                 frame_id: Some(FrameId(i as u32)),
                 packet_id: None,
             })

@@ -11,7 +11,8 @@ mod theme;
 
 use std::path::PathBuf;
 
-use analyzer_core::{AnalysisSession, demo};
+use analyzer_core::AnalysisSession;
+use analyzer_decode::build_decodable_demo_flv_bytes;
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 
@@ -40,7 +41,7 @@ fn main() {
 
     if sessions.is_empty() {
         let demo_session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+            AnalysisSession::from_bytes("demo.flv", build_decodable_demo_flv_bytes(), None)
                 .expect("built-in demo stream loads");
         sessions.push(("demo.flv (built-in)".to_owned(), None, demo_session));
     }

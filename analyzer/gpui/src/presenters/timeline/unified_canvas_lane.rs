@@ -27,7 +27,12 @@ pub fn filtered_timeline_items(tab: &SessionState) -> (Vec<&TimelineItem>, usize
     };
     let filtered: Vec<&TimelineItem> = raw
         .iter()
-        .filter(|item| tab.timeline_type_filter.matches(item.category))
+        .filter(|item| {
+            tab.timeline_type_filter.matches(item.category)
+                && !item
+                    .track_id
+                    .is_some_and(|tid| tab.hidden_tracks.contains(&tid))
+        })
         .collect();
     let max_bytes = filtered
         .iter()
@@ -111,8 +116,9 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                 && item.frame_id == tab.selected_frame)
                     }
                 };
-                let in_mark = dim == TimelineDimension::Frames
-                    && mark_range.is_some_and(|(s, e)| item.index >= s && item.index <= e);
+                let in_mark = item.frame_id.is_some_and(|fid| {
+                    mark_range.is_some_and(|(s, e)| (fid.0 as usize) >= s && (fid.0 as usize) <= e)
+                });
 
                 let height_frac = if item.is_dtx {
                     0.12
@@ -187,23 +193,36 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
 
         let svc_move = ctx.services.clone();
         let svc_click = ctx.services.clone();
+        let vp_up = ctx.services.viewport.clone();
+        let vp_up_out = ctx.services.viewport.clone();
         let vp_scroll = ctx.services.viewport.clone();
 
         div()
             .id("unified-timeline-canvas")
             .size_full()
             .cursor_pointer()
-            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _w, cx| {
-                let hit = {
+            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, window, cx| {
+                let (hit, drag_range_update) = {
                     let store = svc_move.engine.read(cx);
                     let tab = store.active_tab();
                     let (items, _, span) = filtered_timeline_items(tab);
-                    svc_move.viewport.read(cx).hit_test_timeline_items(
-                        &items,
-                        tab.timeline_axis,
-                        &span,
-                        ev.position,
-                    )
+                    let vp = svc_move.viewport.read(cx);
+                    let hit =
+                        vp.hit_test_timeline_items(&items, tab.timeline_axis, &span, ev.position);
+                    let drag_range = if ev.pressed_button == Some(MouseButton::Left)
+                        && let Some(start_f) = vp.timeline_drag_start_frame
+                        && let Some(hit_idx) = hit
+                        && let Some(end_f) = items
+                            .get(hit_idx)
+                            .and_then(|it| it.frame_id)
+                            .map(|id| id.0 as usize)
+                    {
+                        let next_range = (start_f.min(end_f), start_f.max(end_f));
+                        (tab.normalized_mark_range() != Some(next_range)).then_some(next_range)
+                    } else {
+                        None
+                    };
+                    (hit, drag_range)
                 };
                 if svc_move.viewport.read(cx).timeline_hover_idx != hit {
                     svc_move.viewport.update(cx, |v, cx| {
@@ -211,11 +230,14 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                         cx.notify();
                     });
                 }
+                if let Some(next_range) = drag_range_update {
+                    svc_move.dispatch(AppCommand::SetMarkRange(Some(next_range)), Some(window), cx);
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,
                 move |ev: &gpui::MouseDownEvent, window, cx| {
-                    let selected = {
+                    let hit_info = {
                         let store = svc_click.engine.read(cx);
                         let tab = store.active_tab();
                         let (items, _, span) = filtered_timeline_items(tab);
@@ -223,16 +245,48 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                             .viewport
                             .read(cx)
                             .hit_test_timeline_items(&items, tab.timeline_axis, &span, ev.position)
-                            .map(|idx| items[idx].anchor)
+                            .map(|idx| {
+                                (
+                                    items[idx].anchor,
+                                    items[idx].frame_id.map(|id| id.0 as usize),
+                                )
+                            })
                     };
-                    if let Some(anchor) = selected {
+                    if let Some((anchor, frame_idx)) = hit_info {
                         svc_click.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
                         if ev.modifiers.shift {
-                            svc_click.dispatch(AppCommand::MarkOut, Some(window), cx);
+                            svc_click.viewport.update(cx, |vp, _| {
+                                vp.timeline_drag_start_frame = frame_idx;
+                            });
+                            if let Some(f) = frame_idx {
+                                svc_click.dispatch(
+                                    AppCommand::SetMarkRange(Some((f, f))),
+                                    Some(window),
+                                    cx,
+                                );
+                            }
+                        } else {
+                            svc_click.viewport.update(cx, |vp, _| {
+                                vp.timeline_drag_start_frame = None;
+                            });
                         }
                     }
                 },
             )
+            .on_mouse_up(MouseButton::Left, move |_ev, _w, cx| {
+                if vp_up.read(cx).timeline_drag_start_frame.is_some() {
+                    vp_up.update(cx, |vp, _| {
+                        vp.timeline_drag_start_frame = None;
+                    });
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_ev, _w, cx| {
+                if vp_up_out.read(cx).timeline_drag_start_frame.is_some() {
+                    vp_up_out.update(cx, |vp, _| {
+                        vp.timeline_drag_start_frame = None;
+                    });
+                }
+            })
             .on_scroll(move |ev: &gpui::ScrollEvent, _w, cx| {
                 let (dx, dy): (f32, f32) = match ev.delta {
                     ScrollDelta::Pixels(p) => (p.x.into(), p.y.into()),

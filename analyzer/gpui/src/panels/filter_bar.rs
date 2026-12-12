@@ -1,5 +1,5 @@
 use analyzer_app::{AppCommand, FilterPreset};
-use analyzer_core::{FieldRegistry, FilterMode};
+use analyzer_core::{EntityAnchor, FieldRegistry, FilterMode, TrackKind};
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     Render, Styled, Subscription, Window, assets::IconName, div, prelude::FluentBuilder, px,
@@ -8,7 +8,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     separator::Separator,
 };
 
@@ -161,9 +161,31 @@ impl Render for FilterBar {
             match_count,
             match_cursor,
             editing_input,
+            track_specs,
         ) = {
             let store = self.services.engine.read(cx);
             let tab = store.active_tab();
+            let track_specs: Vec<_> = tab
+                .session
+                .tracks
+                .iter()
+                .map(|t| {
+                    let prefix = match t.kind {
+                        TrackKind::Video => "V",
+                        TrackKind::Audio => "A",
+                        TrackKind::Script => "M",
+                        TrackKind::Signaling => "S",
+                    };
+                    let extra = match (t.width, t.height, t.sample_rate) {
+                        (Some(w), Some(h), _) => format!(" {w}×{h}"),
+                        (_, _, Some(sr)) => format!(" {}k", sr / 1000),
+                        _ => String::new(),
+                    };
+                    let label = format!("{prefix}#{} {}{extra}", t.id.0, t.codec.short_name());
+                    let is_visible = !tab.hidden_tracks.contains(&t.id);
+                    (t.id, t.kind, label, is_visible)
+                })
+                .collect();
             (
                 store.engine.filter_sync_rev,
                 tab.filter_input.clone(),
@@ -174,6 +196,7 @@ impl Render for FilterBar {
                 tab.filter_matches.len(),
                 tab.filter_match_cursor,
                 store.engine.editing_input,
+                track_specs,
             )
         };
 
@@ -230,6 +253,8 @@ impl Render for FilterBar {
             _ => format!("{match_count} matches"),
         };
 
+        let has_tracks = !track_specs.is_empty();
+
         div()
             .w_full()
             .capture_key_down(cx.listener(Self::on_key_down))
@@ -244,15 +269,92 @@ impl Render for FilterBar {
             .text_xs()
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap_2()
+                    .when(has_tracks, |el| {
+                        el.child(
+                            div().flex_none().flex().items_center().gap_1().children(
+                                track_specs
+                                    .into_iter()
+                                    .map(|(tid, kind, label, is_visible)| {
+                                        let svc_toggle = self.services.clone();
+                                        let svc_ctx = self.services.clone();
+                                        let svc_cfg = self.services.clone();
+                                        let icon = match kind {
+                                            TrackKind::Video => IconName::Video,
+                                            TrackKind::Audio => IconName::AudioLines,
+                                            TrackKind::Script | TrackKind::Signaling => {
+                                                IconName::Layers
+                                            }
+                                        };
+                                        let btn = Button::new(("filter-track", tid.0 as usize))
+                                            .icon(icon)
+                                            .label(label)
+                                            .selected(is_visible)
+                                            .tooltip(
+                                                "Click to show/hide track · Right-click for config",
+                                            )
+                                            .xsmall()
+                                            .on_click(move |_ev, window, cx| {
+                                                svc_toggle.dispatch(
+                                                    AppCommand::ToggleTrackFilter(tid),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            });
+                                        let styled_btn = if is_visible {
+                                            btn.outline()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        div()
+                                            .id(("track-chip-ctx", tid.0 as usize))
+                                            .when(!is_visible, |d| d.opacity(0.45))
+                                            .child(styled_btn)
+                                            .context_menu(move |menu, _w, _cx| {
+                                                let s1 = svc_ctx.clone();
+                                                let s2 = svc_cfg.clone();
+                                                let toggle_lbl = if is_visible {
+                                                    "Hide Track"
+                                                } else {
+                                                    "Show Track"
+                                                };
+                                                menu.item(PopupMenuItem::new(toggle_lbl).on_click(
+                                                    move |_, w, cx| {
+                                                        s1.dispatch(
+                                                            AppCommand::ToggleTrackFilter(tid),
+                                                            Some(w),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .item(
+                                                    PopupMenuItem::new("Inspect Track Config")
+                                                        .on_click(move |_, w, cx| {
+                                                            s2.dispatch(
+                                                                AppCommand::SelectAnchor(
+                                                                    EntityAnchor::TrackConfig(tid),
+                                                                ),
+                                                                Some(w),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                )
+                                            })
+                                    }),
+                            ),
+                        )
+                        .child(Separator::vertical().h(px(14.)))
+                    })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(200.))
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 Icon::new(IconName::Search)
                                     .xsmall()
@@ -260,7 +362,8 @@ impl Render for FilterBar {
                             )
                             .child(
                                 div()
-                                    .w(px(340.))
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(Input::new(&self.filter_input).xsmall().cleanable(true)),
                             )
                             .child({
@@ -304,6 +407,7 @@ impl Render for FilterBar {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()

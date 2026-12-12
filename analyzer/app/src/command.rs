@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, InspectTarget, TimelineItemCategory, ViewTarget,
+    AnalysisSession, EntityAnchor, FrameId, InspectTarget, TimelineItemCategory, TrackId,
+    ViewTarget,
 };
 use wire_codec::NodeId;
 
@@ -63,6 +64,7 @@ pub enum AppCommand {
     SetFilterInput(String),
     ApplyFilterPreset(FilterPreset),
     ToggleFilterMode,
+    ToggleTrackFilter(TrackId),
     ToggleQuickKeyframes,
     ToggleQuickErrors,
     ToggleQuickVideo,
@@ -72,6 +74,9 @@ pub enum AppCommand {
     // Marks & Export
     MarkIn,
     MarkOut,
+    SetMarkIn(usize),
+    SetMarkOut(usize),
+    SetMarkRange(Option<(usize, usize)>),
     ClearMarks,
     RequestExportSlice,
     RequestExportReport,

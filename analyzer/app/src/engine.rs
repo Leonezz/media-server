@@ -454,6 +454,9 @@ impl WorkspaceEngine {
             AppCommand::ToggleFilterMode => {
                 self.active_tab_mut().toggle_filter_mode();
             }
+            AppCommand::ToggleTrackFilter(track_id) => {
+                self.active_tab_mut().toggle_track_filter(track_id);
+            }
             AppCommand::ToggleQuickKeyframes => {
                 let tab = self.active_tab_mut();
                 tab.quick_filter.only_keyframes = !tab.quick_filter.only_keyframes;
@@ -476,6 +479,7 @@ impl WorkspaceEngine {
             }
             AppCommand::ClearFilter => {
                 let tab = self.active_tab_mut();
+                tab.hidden_tracks.clear();
                 tab.quick_filter = Default::default();
                 tab.filter_preset = FilterPreset::None;
                 tab.filter_input.clear();
@@ -489,6 +493,15 @@ impl WorkspaceEngine {
             }
             AppCommand::MarkOut => {
                 self.active_tab_mut().set_mark_out();
+            }
+            AppCommand::SetMarkIn(idx) => {
+                self.active_tab_mut().set_mark_in_at(idx);
+            }
+            AppCommand::SetMarkOut(idx) => {
+                self.active_tab_mut().set_mark_out_at(idx);
+            }
+            AppCommand::SetMarkRange(range) => {
+                self.active_tab_mut().set_mark_range(range);
             }
             AppCommand::ClearMarks => {
                 self.active_tab_mut().clear_marks();

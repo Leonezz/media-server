@@ -1,9 +1,11 @@
+pub mod demo;
 pub mod diagnostic;
 pub mod errors;
 pub mod frame;
 pub mod openh264_backend;
 pub mod traits;
 
+pub use demo::build_decodable_demo_flv_bytes;
 pub use diagnostic::DiagnosticSoftwareDecoder;
 pub use errors::{DecodeError, DecodeResult};
 pub use frame::{
@@ -150,5 +152,58 @@ mod tests {
             "decoded P-frame luma {} should match encoded 160",
             p_last.luma_y
         );
+    }
+
+    #[test]
+    fn test_decodable_demo_flv_real_openh264_decode() {
+        let raw = build_decodable_demo_flv_bytes();
+        let session = AnalysisSession::from_bytes("demo.flv", raw, None).unwrap();
+
+        let first_idr = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
+            .expect("has clean IDR");
+        let first_clean_p = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoDelta && !f.is_corrupted && !f.is_error_propagated)
+            .expect("has clean P-frame");
+        let propagated_p = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoDelta && !f.is_corrupted && f.is_error_propagated)
+            .expect("has propagated P-frame");
+        let recovery_idr = session
+            .frames
+            .iter()
+            .rfind(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
+            .expect("has recovery IDR");
+        assert_ne!(first_idr.id, recovery_idr.id);
+
+        let mut hybrid = HybridVideoDecoder::new();
+
+        let DecodeState::Ready(f0) = hybrid.decode_frame(&session, first_idr.id) else {
+            panic!("expected Ready decode for real OpenH264 demo IDR");
+        };
+        assert_eq!((f0.width, f0.height), (320, 192));
+        assert!(f0.label.contains("OpenH264"), "label: {}", f0.label);
+
+        let DecodeState::Ready(fp) = hybrid.decode_frame(&session, first_clean_p.id) else {
+            panic!("expected Ready decode for real OpenH264 demo P-frame");
+        };
+        assert!(fp.label.contains("OpenH264"));
+
+        let DecodeState::CorruptedBestEffort { frame: f_prop, .. } =
+            hybrid.decode_frame(&session, propagated_p.id)
+        else {
+            panic!("expected CorruptedBestEffort for error-propagated P-frame");
+        };
+        assert!(f_prop.label.contains("OpenH264"));
+
+        let DecodeState::Ready(f_rec) = hybrid.decode_frame(&session, recovery_idr.id) else {
+            panic!("expected Ready decode for GOP 2 recovery IDR");
+        };
+        assert!(f_rec.label.contains("OpenH264"));
     }
 }

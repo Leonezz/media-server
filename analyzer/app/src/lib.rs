@@ -164,4 +164,46 @@ mod tests {
             TimelineCurveOverlay::BitrateKbps
         );
     }
+
+    #[test]
+    fn engine_track_filter_and_mark_range() {
+        let mut engine = make_demo_engine();
+        let total_frames = engine.active_tab().visible_frame_ids.len();
+        let video_tid = engine
+            .active_tab()
+            .session
+            .tracks
+            .iter()
+            .find(|t| t.kind == analyzer_core::TrackKind::Video)
+            .expect("demo has video track")
+            .id;
+
+        // Toggling video track hides all frames belonging to that track even in Highlight mode.
+        engine.reduce(AppCommand::ToggleTrackFilter(video_tid));
+        let hidden_vis = &engine.active_tab().visible_frame_ids;
+        assert!(hidden_vis.len() < total_frames);
+        assert!(hidden_vis.iter().all(|(fid, _)| {
+            engine
+                .active_tab()
+                .session
+                .frame(*fid)
+                .is_some_and(|f| f.track_id != video_tid)
+        }));
+
+        // ClearFilter restores hidden tracks too.
+        engine.reduce(AppCommand::ClearFilter);
+        assert!(engine.active_tab().hidden_tracks.is_empty());
+        assert_eq!(engine.active_tab().visible_frame_ids.len(), total_frames);
+
+        // Explicit SetMarkIn / SetMarkOut / SetMarkRange normalization
+        engine.reduce(AppCommand::SetMarkIn(5));
+        engine.reduce(AppCommand::SetMarkOut(2));
+        assert_eq!(engine.active_tab().normalized_mark_range(), Some((2, 5)));
+
+        engine.reduce(AppCommand::SetMarkRange(Some((4, 1))));
+        assert_eq!(engine.active_tab().normalized_mark_range(), Some((1, 4)));
+
+        engine.reduce(AppCommand::SetMarkRange(None));
+        assert_eq!(engine.active_tab().normalized_mark_range(), None);
+    }
 }
