@@ -186,7 +186,7 @@ impl DecodeQueue {
             matches!(key.mode, DecodeMode::Video(_))
                 && picture.source == session.source_id
                 && (picture.revision == session.revision
-                    || session.append_base_revision() == Some(picture.revision))
+                    || session.extends_revision(picture.revision))
                 && picture.decoded_for.session_id == key.session_id
                 && picture.decoded_for.decode_gen == key.decode_gen
                 && picture.decoded_for.frame_id == key.frame_id
@@ -435,6 +435,8 @@ mod tests {
         assert!(matches!(&*picture.state, DecodeState::Ready(_)));
         let original = picture.state.clone();
         for view in [ChannelView::LumaY, ChannelView::ChromaV] {
+            // The decoder may not be polled at every publication.
+            builder.snapshot_appended(source.clone(), &mut draft);
             let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
             picture = render(snapshot, view, Some(picture)).picture;
             assert!(Arc::ptr_eq(&original, &picture.state));
@@ -443,7 +445,10 @@ mod tests {
         // A late report damages the IDR referenced by the selected delta picture.
         draft.frames[3].is_corrupted = true;
         builder.reset_diagnostics();
+        let repair = builder.snapshot_appended(source.clone(), &mut draft);
         let replay = builder.snapshot_appended(source, &mut draft);
+        assert!(replay.extends_revision(repair.revision));
+        assert!(!replay.extends_revision(picture.revision));
         let damaged = render(replay, ChannelView::Rgb, Some(picture));
         assert!(!Arc::ptr_eq(&original, &damaged.picture.state));
         assert!(damaged.summary().corrupted);

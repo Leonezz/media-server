@@ -4,7 +4,7 @@ use analyzer_decode::{
     Prediction, VideoDecoder,
 };
 use codec_h264::reconstruct::{AccessUnit, Preview, Reconstructor};
-use tokio_util::bytes::Bytes;
+use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 
 // libx264 r3108, medium, I420 at 25 fps, U=V=128. Strip SEI with filter_units=remove_types=6.
 // threads=1:scenecut=0:keyint=24:ref=1:weightp=0:weightb=0:8x8dct=0:partitions=none:no-deblock=1:qp=24
@@ -261,4 +261,120 @@ fn a_one_sample_chroma_difference_rejects_a_replayed_reference() {
             assert_eq!(result.unwrap(), None);
         }
     }
+}
+
+#[test]
+fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
+    // Same CAVLC picture pair, with pic_parameter_set_id changed from ue(0)
+    // to ue(1) in the second PPS and P slice. The IDR still requires PPS 0.
+    let sps = &CAVLC[4..25];
+    let pps0 = &CAVLC[29..34];
+    let idr = &CAVLC[37..209];
+    let pps1 = &[0x68, 0x53, 0x82, 0xcb, 0x20];
+    let p1 = &[
+        0x41, 0x99, 0x08, 0xac, 0x10, 0x84, 0x7f, 0xff, 0xfe, 0x4f, 0x27, 0x92,
+    ];
+    let (original, [_, p, _]) = stream(CAVLC);
+    let expected = ready(HybridVideoDecoder::new().decode_frame(&original, p));
+    let check = |session: &AnalysisSession| {
+        let last = session.frames.last().unwrap().id;
+        let key = session.nearest_keyframe_before(last).unwrap();
+        let mut decoder = HybridVideoDecoder::new();
+        for id in [last, key, last] {
+            let actual = ready(decoder.decode_frame(session, id));
+            assert!(actual.avc_blocks().is_some(), "{:?}", actual.block_error);
+            if id == last {
+                assert_eq!(actual.y_plane, expected.y_plane);
+                assert_eq!(actual.blocks, expected.blocks);
+            }
+        }
+    };
+    for units in [
+        vec![sps, pps0, sps, pps1, idr, p1],
+        vec![sps, pps0, idr, pps1, p1],
+    ] {
+        let mut bytes = Vec::new();
+        for nal in units {
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            bytes.extend_from_slice(nal);
+        }
+        let session = AnalysisSession::from_source(
+            ByteSource::from_bytes("switch.h264", bytes.into()),
+            InputFormat::AnnexBH264,
+        )
+        .unwrap();
+        check(&session);
+    }
+
+    // A live avcC may be indexed as a single parent with no nested NALs.
+    let config = |pps: &[u8]| {
+        [
+            &[0x17, 0, 0, 0, 0, 1, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0, 21],
+            sps,
+            &[1, 0, 5],
+            pps,
+        ]
+        .concat()
+    };
+    let picture = |kind: u8, nal: &[u8]| {
+        [
+            &[kind, 1, 0, 0, 0],
+            &(nal.len() as u32).to_be_bytes()[..],
+            nal,
+        ]
+        .concat()
+    };
+    let mut flv = BytesMut::from(&b"FLV\x01\x01\0\0\0\x09\0\0\0\0"[..]);
+    let tags = [
+        config(pps0),
+        picture(0x17, idr),
+        config(pps1),
+        picture(0x27, p1),
+    ];
+    for (i, tag) in tags.iter().enumerate() {
+        flv.put_u8(9);
+        flv.put_uint(tag.len() as u64, 3);
+        flv.put_uint(i as u64 * 33, 3);
+        flv.put_u32(0);
+        flv.extend_from_slice(tag);
+        flv.put_u32(tag.len() as u32 + 11);
+    }
+    let mut session = AnalysisSession::from_bytes("switch.flv", flv.freeze(), None).unwrap();
+    session.frames[2].sub_units.truncate(1);
+    check(&session);
+}
+
+#[test]
+fn damaged_target_never_advances_the_prediction_cursor() {
+    let (mut session, [_, p, b]) = stream(CABAC);
+    session.frames[p.0 as usize].is_corrupted = true;
+    let mut decoder = HybridVideoDecoder::new();
+    assert!(matches!(
+        decoder.decode_frame(&session, p),
+        DecodeState::CorruptedBestEffort { .. }
+    ));
+    // A cold seek skips the damaged P. A stale cursor would decode just B.
+    let mut visits = 0;
+    let _ = decoder.decode_cancellable(&session, b, || {
+        visits += 1;
+        false
+    });
+    assert_eq!(visits, 3);
+}
+
+#[test]
+fn missing_avc_configuration_reports_the_specific_prerequisite() {
+    let (session, [idr, _, _]) = stream(CABAC);
+    let offset = session.frame(idr).unwrap().byte_range.start;
+    let bare = AnalysisSession::from_source(
+        ByteSource::from_bytes("bare.h264", Bytes::from_static(&CABAC[offset..])),
+        InputFormat::AnnexBH264,
+    )
+    .unwrap();
+    let DecodeState::Undecodable { missing_prereq, .. } =
+        HybridVideoDecoder::new().decode_frame(&bare, FrameId(0))
+    else {
+        panic!("an IDR alone has no parameter sets")
+    };
+    assert!(missing_prereq.contains("SPS or PPS"), "{missing_prereq}");
 }

@@ -1,11 +1,11 @@
 use analyzer_core::{AnalysisSession, CodecKind, FrameId, FrameKind, TrackKind};
 
-use crate::{DecodeState, VideoDecoder, hevc::HevcDecoder, openh264_backend::OpenH264Decoder};
+use crate::{DecodeState, VideoDecoder, avc::AvcDecoder, hevc::HevcDecoder};
 
 /// One prediction context per codec, owned by a single decode worker.
 #[derive(Default)]
 pub struct HybridVideoDecoder {
-    h264: OpenH264Decoder,
+    avc: AvcDecoder,
     hevc: HevcDecoder,
 }
 
@@ -78,19 +78,7 @@ impl HybridVideoDecoder {
         let decoded = if frame.codec == CodecKind::Hevc {
             self.hevc.decode(session, frame, inspect_blocks, cancelled)
         } else {
-            if session
-                .issues_for_frame(frame_id)
-                .iter()
-                .any(|i| i.code == "MISSING_DECODER_CONFIG")
-            {
-                return DecodeState::Undecodable {
-                    missing_prereq: "Missing antecedent Decoder Config / Keyframe (IDR)".to_owned(),
-                    nearest_keyframe: None,
-                };
-            }
-            self.h264
-                .decode(session, frame_id, inspect_blocks, cancelled)
-                .ok_or_else(|| format!("OpenH264 produced no picture for frame #{}.", frame.index))
+            self.avc.decode(session, frame, inspect_blocks, cancelled)
         };
         match decoded {
             Ok(pixels) if frame.is_corrupted || frame.is_error_propagated => {

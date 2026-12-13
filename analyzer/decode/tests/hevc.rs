@@ -364,3 +364,27 @@ fn skipped_cus_can_select_the_second_reference() {
         assert_eq!(slice.lists[0][usize::from(mv.ref_idx)], Some(ids[0]));
     }
 }
+
+#[test]
+fn sequential_cra_rasl_and_trailing_pictures_reuse_the_previous_gop() {
+    let (session, ids) = stream(OPEN_GOP);
+    let mut decoder = HybridVideoDecoder::new();
+    check_picture(&mut decoder, &session, ids[4], POCS[4]);
+    check_picture(&mut decoder, &session, ids[5], POCS[5]);
+    // Count cancellation checkpoints to distinguish a single access unit
+    // from a replay of the prefix without relying on wall-clock timing.
+    for &id in &ids[6..] {
+        let mut visits = 0;
+        let stepped = decoder.decode_cancellable(&session, id, || {
+            visits += 1;
+            false
+        });
+        let mut cold_visits = 0;
+        let fresh = HybridVideoDecoder::new().decode_cancellable(&session, id, || {
+            cold_visits += 1;
+            false
+        });
+        assert!(visits < cold_visits, "frame {id:?} redecoded the GOP");
+        assert_eq!(stepped.frame().unwrap(), fresh.frame().unwrap());
+    }
+}

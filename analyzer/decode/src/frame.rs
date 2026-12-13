@@ -60,6 +60,13 @@ pub struct DecodedVideoFrame {
 }
 
 impl DecodedVideoFrame {
+    pub fn avc_blocks(&self) -> Option<&crate::AvcBlockMap> {
+        match self.blocks.as_deref()? {
+            crate::VideoBlockMap::Avc(map) => Some(map),
+            crate::VideoBlockMap::Hevc(_) => None,
+        }
+    }
+
     pub fn hevc_blocks(&self) -> Option<&crate::HevcBlockMap> {
         match self.blocks.as_deref()? {
             crate::VideoBlockMap::Hevc(map) => Some(map),

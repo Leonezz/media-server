@@ -13,9 +13,7 @@ use codec_hevc::{
 };
 use wire_codec::WireDecode;
 
-use crate::{
-    AnalysisSession, ByteSource, EntityAnchor, FrameId, SnapshotVec, SubUnit, SubUnitKind,
-};
+use crate::{AnalysisSession, ByteSource, EntityAnchor, FrameId, SubUnit, SubUnitKind};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum VideoParameters {
@@ -62,22 +60,19 @@ pub(super) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
 /// One entry per change, shared across snapshots and projected onto the local
 /// offsets of an HTTP chunk when its packet list becomes available.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ParameterTimeline(SnapshotVec<(usize, VideoParameters)>);
+pub(crate) struct ParameterTimeline(imbl::OrdMap<usize, VideoParameters>);
 
 impl ParameterTimeline {
     pub(crate) fn at(&self, start: usize) -> &VideoParameters {
-        let end = self.0.partition_point(|(offset, _)| *offset <= start);
-        match end.checked_sub(1) {
-            Some(i) => &self.0[i].1,
-            None => &VideoParameters::Missing,
-        }
+        self.0
+            .get_prev(&start)
+            .map_or(&VideoParameters::Missing, |(_, params)| params)
     }
 
     pub(crate) fn record(&mut self, offset: usize, next: &VideoParameters) {
-        let previous = self
-            .0
-            .last()
-            .map_or(&VideoParameters::Missing, |(_, old)| old);
+        // An in-band NAL can end at the start of a configuration record.
+        // The later snapshot owns that offset. Late inserts stay in wire order.
+        let previous = self.at(offset);
         let unchanged = match (previous, next) {
             (VideoParameters::Missing, VideoParameters::Missing) => true,
             (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
@@ -85,7 +80,7 @@ impl ParameterTimeline {
             _ => false,
         };
         if !unchanged {
-            self.0.push((offset, next.clone()));
+            self.0.insert(offset, next.clone());
         }
     }
 
@@ -148,5 +143,29 @@ impl AnalysisSession {
             .and_then(|id| self.frame(id))
             .and_then(|frame| self.index.parameters.get(&frame.track_id))
             .map_or(&VideoParameters::Missing, |changes| changes.at(start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_offset_has_one_effective_snapshot() {
+        let mut timeline = ParameterTimeline::default();
+        let initial = VideoParameters::Avc(Arc::default());
+        let update = VideoParameters::Hevc(Arc::default());
+        timeline.record(7, &initial);
+        timeline.record(11, &initial);
+        timeline.record(11, &update);
+        timeline.record(11, &initial);
+        timeline.record(11, &update);
+        assert_eq!(timeline.0.len(), 2);
+        timeline.record(8, &VideoParameters::Missing);
+        timeline.record(10, &initial);
+        assert!(matches!(timeline.at(9), VideoParameters::Missing));
+        assert!(matches!(timeline.at(6), VideoParameters::Missing));
+        assert!(matches!(timeline.at(10), VideoParameters::Avc(_)));
+        assert!(matches!(timeline.at(11), VideoParameters::Hevc(_)));
     }
 }

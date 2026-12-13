@@ -616,7 +616,12 @@ impl AnalysisSession {
             }
         }
 
-        if self.origin == crate::SessionOrigin::LiveTransport && !frame.packet_ids.is_empty() {
+        // A grouped Annex B frame already has one packet node per NAL.
+        // A duplicate transport slot would break the packet/codec pairing.
+        if !grouped_annex_b
+            && self.origin == crate::SessionOrigin::LiveTransport
+            && !frame.packet_ids.is_empty()
+        {
             let siblings = self
                 .packets_of(frame_id)
                 .into_iter()
@@ -694,6 +699,16 @@ impl AnalysisSession {
                 FrameKind::Signaling | FrameKind::Script => LayerRole::Signaling,
                 _ => LayerRole::CodecUnit,
             };
+            // Keep explicit sub-unit navigation intact. For a frame selection,
+            // start on the indexed slice even when AUD/SEI or SPS/PPS precede it.
+            let active_idx = if grouped_annex_b {
+                slots[0].active_idx
+            } else {
+                self.picture_references(frame_id)
+                    .and_then(|picture| picture.slices.first())
+                    .and_then(|slice| inner_subs.iter().position(|s| s.id == slice.sub_unit_id))
+                    .unwrap_or(0)
+            };
             let siblings = inner_subs
                 .into_iter()
                 .enumerate()
@@ -719,11 +734,7 @@ impl AnalysisSession {
                 .collect();
             slots.push(LineageSlot {
                 role,
-                active_idx: if grouped_annex_b {
-                    slots[0].active_idx
-                } else {
-                    0
-                },
+                active_idx,
                 siblings,
             });
         }

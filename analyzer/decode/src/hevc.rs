@@ -2,8 +2,8 @@
 //! access-unit boundaries and open-GOP dependencies, independently of pixels.
 
 use analyzer_core::{
-    AnalysisSession, CodecKind, FrameId, MediaFrame, PictureDetails, PictureReferences, SourceId,
-    TrackId,
+    AnalysisSession, CodecKind, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
+    SourceId, TrackId,
 };
 use codec_hevc::{
     picture::Reference,
@@ -50,6 +50,24 @@ impl HevcDecoder {
         let start = decode_start(picture)
             .ok_or("HEVC RASL skipped at random access: preceding GOP unavailable")?;
 
+        let ids = session.track_frames(target.track_id);
+        let anchor = ids.partition_point(|&id| id < start);
+        // Retain the previous GOP across a sequential CRA, including any
+        // intervening parameter sets. Jumping over a picture invalidates that
+        // history, even when the new anchor can decode without it.
+        let continuous = |last| {
+            last >= start
+                || ids
+                    .range(..anchor)
+                    .rev()
+                    .take_while(|&&id| id > last)
+                    .all(|&id| {
+                        session.frame(id).is_some_and(|frame| {
+                            !frame.is_corrupted
+                                && matches!(frame.kind, FrameKind::Config | FrameKind::Signaling)
+                        })
+                    })
+        };
         // Taking the cursor makes cancellation or a partially decoded slice
         // discard the entire prediction state. Publish only after a full AU.
         let mut replay = self
@@ -58,10 +76,10 @@ impl HevcDecoder {
             .filter(|r| {
                 r.source == session.source_id
                     && r.track == target.track_id
-                    && (r.revision == session.revision
-                        || session.append_base_revision() == Some(r.revision))
-                    && r.start == start
-                    && r.last.is_some_and(|id| id < target.id)
+                    && (r.revision == session.revision || session.extends_revision(r.revision))
+                    && r.start <= start
+                    && r.last
+                        .is_some_and(|last| last < target.id && continuous(last))
             })
             .unwrap_or_else(|| {
                 Box::new(Replay {
@@ -73,13 +91,18 @@ impl HevcDecoder {
                     last: None,
                 })
             });
-        let ids = session.track_frames(target.track_id);
-        let begin = ids.partition_point(|&id| replay.last.map_or(id < start, |last| id <= last));
+        let begin = replay
+            .last
+            .filter(|&last| last >= start)
+            .map_or(anchor, |last| ids.partition_point(|&id| id <= last));
         for &id in ids.range(begin..).take_while(|&&id| id <= target.id) {
             if cancelled() {
                 return Err("HEVC seek cancelled".into());
             }
             let frame = session.frame(id).ok_or("Missing HEVC access unit")?;
+            if frame.kind == FrameKind::Signaling {
+                continue;
+            }
             if frame.is_corrupted || frame.codec != CodecKind::Hevc {
                 return Err(format!(
                     "Cannot replay HEVC across damaged or incompatible frame #{}",
@@ -96,6 +119,8 @@ impl HevcDecoder {
             // Starting at a CRA omits its leading RASLs. Seeking directly to
             // one of them instead starts at the previous IRAP, when available.
             if decode_start(picture).is_none_or(|anchor| anchor < start) {
+                // A later RASL may need the picture we just omitted.
+                replay.start = start;
                 continue;
             }
             let unit = access_unit(session, id, picture)?;

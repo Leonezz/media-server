@@ -1,4 +1,5 @@
 mod aac;
+mod avc;
 mod blocks;
 mod context;
 pub mod demo;
@@ -7,15 +8,16 @@ mod diagnostic;
 pub mod errors;
 pub mod frame;
 mod hevc;
-pub mod openh264_backend;
 mod opus;
 mod spectrum;
 pub mod traits;
 mod video;
 
 pub use aac::AacDecoder;
+pub use analyzer_core::model::{BlockRect, MotionVector, Prediction};
 pub use blocks::{BlockDetails, VideoBlock, VideoBlockMap};
-pub use codec_hevc::reconstruct::{BlockRect, HevcBlock, HevcBlockMap, MotionVector, Prediction};
+pub use codec_h264::reconstruct::{AvcBlock, AvcBlockMap};
+pub use codec_hevc::reconstruct::{HevcBlock, HevcBlockMap};
 pub use context::{AudioContext, AudioSpan, analyze_audio_context};
 pub use demo::build_decodable_demo_flv_bytes;
 pub use errors::{DecodeError, DecodeResult};
@@ -27,6 +29,12 @@ pub use opus::OpusDecoder;
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 pub use video::HybridVideoDecoder;
+
+/// Compatibility path for callers that imported the original backend.
+#[doc(hidden)]
+pub mod openh264_backend {
+    pub use crate::HybridVideoDecoder;
+}
 
 /// Codec state belongs to one session. Each backend validates its own input
 /// framing and restores its prediction state after non-sequential selections.

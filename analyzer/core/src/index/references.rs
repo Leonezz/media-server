@@ -4,7 +4,10 @@
 use std::{fmt, sync::Arc};
 
 use codec_h264::{errors::H264CodecError, nalu_type::NALUType, picture as avc};
-use codec_hevc::{nalu::HevcNaluType, picture as hevc};
+use codec_hevc::{
+    nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType},
+    picture as hevc,
+};
 use imbl::HashMap;
 use wire_codec::WireCodecError;
 
@@ -215,7 +218,17 @@ impl ReferenceIndex {
         {
             let vcl = match unit.kind {
                 SubUnitKind::AvcDecoderConfig | SubUnitKind::HevcDecoderConfig => {
-                    self.tracks.remove(&track);
+                    // A publisher can repeat its sequence header between pictures.
+                    // The tracker checks the SPS in use at the next slice and
+                    // applies IDR/IRAP semantics there, including open-GOP CRA.
+                    let config = parameters.map(|p| p.at(unit.byte_range.start));
+                    if !matches!(
+                        (self.tracks.get(&track), config),
+                        (Some(Tracker::Avc(_)), Some(VideoParameters::Avc(_)))
+                            | (Some(Tracker::Hevc(_)), Some(VideoParameters::Hevc(_)))
+                    ) {
+                        self.tracks.remove(&track);
+                    }
                     return;
                 }
                 SubUnitKind::H264Nalu { nal_type } => {
@@ -227,6 +240,17 @@ impl ReferenceIndex {
                     let Ok(ty) = HevcNaluType::try_from_u8(nal_type) else {
                         continue;
                     };
+                    // Enhancement-layer slices and end markers do not advance
+                    // the base-layer DPB. Leave malformed headers to the parser.
+                    let range = &unit.byte_range;
+                    if range.len() >= HevcNaluHeader::LEN
+                        && let Ok(bytes) =
+                            source.slice_bytes(range.start..range.start + HevcNaluHeader::LEN)
+                        && let Ok(header) = HevcNaluHeader::from_bytes([bytes[0], bytes[1]])
+                        && header.layer_id != HevcLayerId::BASE
+                    {
+                        continue;
+                    }
                     sequence_end |= matches!(ty, HevcNaluType::EosNut | HevcNaluType::EobNut);
                     ty.is_vcl()
                 }
@@ -395,15 +419,21 @@ impl AnalysisSession {
     /// Use the parameter snapshot visible at the first coded slice, including
     /// any SPS/PPS preceding it inside the same access unit.
     pub fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::ParameterSets> {
-        let picture = self.picture_references(id)?;
-        let PictureDetails::Avc { .. } = picture.details else {
-            return None;
-        };
-        let first = self.sub_unit(picture.slices.first()?.sub_unit_id)?;
-        Some(
-            self.video_parameters(Some(id), first.byte_range.start)
-                .avc(),
-        )
+        // A preview backend may support slice syntax the tracker cannot index.
+        // Locate the first VCL independently of reference reconstruction.
+        let first = self
+            .frame(id)?
+            .sub_units
+            .iter()
+            .filter_map(|&id| self.sub_unit(id))
+            .find(|unit| {
+                matches!(unit.kind, SubUnitKind::H264Nalu { nal_type }
+                if NALUType::from_header_byte(nal_type).is_vcl())
+            })?;
+        match self.video_parameters(Some(id), first.byte_range.start) {
+            VideoParameters::Avc(sets) => Some(sets),
+            _ => None,
+        }
     }
 
     /// Resolve the active PPS and its dependencies at the first slice. A
@@ -469,6 +499,62 @@ mod tests {
             raw.extend_from_slice(nal);
         }
         ByteSource::from_bytes("bframes.h264", raw.into())
+    }
+
+    #[test]
+    fn repeated_avcc_preserves_the_dpb_and_defaults_to_the_first_slice() {
+        use crate::{EntityAnchor, LayerRole};
+        let mut bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        let mut tag = |time: u8, body: &[u8]| {
+            bytes.extend_from_slice(&[9, 0, 0, body.len() as u8, 0, 0, time, 0, 0, 0, 0]);
+            bytes.extend_from_slice(body);
+            bytes.extend_from_slice(&(11 + body.len() as u32).to_be_bytes());
+        };
+        let mut config = vec![0x17, 0, 0, 0, 0, 1, SPS[1], SPS[2], SPS[3], 0xff, 0xe1];
+        config.extend_from_slice(&(SPS.len() as u16).to_be_bytes());
+        config.extend_from_slice(SPS);
+        config.extend_from_slice(&[1, 0, PPS.len() as u8]);
+        config.extend_from_slice(PPS);
+        let sample = |header, units: &[&[u8]]| {
+            let mut body = vec![header, 1, 0, 0, 0];
+            for unit in units {
+                body.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+                body.extend_from_slice(unit);
+            }
+            body
+        };
+        tag(0, &config);
+        tag(0, &sample(0x17, &[IDR]));
+        tag(33, &config);
+        tag(33, &sample(0x27, &[AUD, &[6, 6, 1, 0xc4, 0x80], P]));
+        let session = AnalysisSession::from_bytes("again.flv", bytes.into(), None).unwrap();
+        let id = FrameId(3);
+        let picture = session.picture_references(id).unwrap();
+        assert_eq!(picture.slices[0].lists[0], [Some(FrameId(1))]);
+        let mut stack = session.resolve_lineage(EntityAnchor::Frame(id));
+        stack.select_preferred_role(LayerRole::CodecUnit);
+        assert_eq!(
+            stack.active_node().unwrap().sub_unit_id,
+            Some(picture.slices[0].sub_unit_id)
+        );
+        for &prefix in &session.frames[3].sub_units[..2] {
+            let selected = session.resolve_lineage(EntityAnchor::SubUnit(prefix));
+            assert_eq!(selected.active_node().unwrap().sub_unit_id, Some(prefix));
+        }
+    }
+
+    #[test]
+    fn live_annex_b_keeps_packet_and_slice_selection_paired() {
+        use crate::EntityAnchor;
+        let bytes = source(&[SPS, PPS, AUD, IDR, P]);
+        let session = AnalysisSession::from_source(bytes, InputFormat::AnnexBH264)
+            .unwrap()
+            .with_origin(SessionOrigin::LiveTransport);
+        let mut stack = session.resolve_lineage(EntityAnchor::Frame(FrameId(2)));
+        assert_eq!(stack.slots.len(), 2);
+        assert!(stack.slots.iter().all(|slot| slot.active_idx == 1));
+        stack.step_sibling(1, -1);
+        assert!(stack.slots.iter().all(|slot| slot.active_idx == 0));
     }
 
     #[test]
@@ -590,6 +676,17 @@ mod tests {
         let analyze =
             |nals| AnalysisSession::from_source(source(nals), InputFormat::AnnexBHevc).unwrap();
         let full = analyze(nalus);
+        // Insert an enhancement-layer copy of the IDR and an enhancement EOS.
+        // Neither may clear the base layer before its first trailing picture.
+        let mut other_idr = nalus[2].to_vec();
+        other_idr[1] |= 8;
+        let with_layer = [sps, pps, nalus[2], &other_idr, &[0x48, 9], nalus[3]];
+        let layered = analyze(&with_layer);
+        let last = layered.frames.last().unwrap().id;
+        assert_eq!(
+            layered.picture_references(last).unwrap().slices[0].lists[0],
+            [Some(FrameId(2))]
+        );
         let pic = |id| full.picture_references(FrameId(id)).unwrap();
         let f = |id| Some(FrameId(id));
         assert_eq!(pic(9).poc, 8);
@@ -746,6 +843,11 @@ mod tests {
             let session = AnalysisSession::from_source(bytes, InputFormat::AnnexBH264).unwrap();
             let last = session.frames.last().unwrap().id;
             assert!(session.reference_error(FrameId(last.0 - 2)).is_some());
+            assert!(
+                session
+                    .avc_decoder_parameters(FrameId(last.0 - 2))
+                    .is_some()
+            );
             let picture = session.picture_references(last).unwrap();
             assert_eq!(picture.slices[0].lists[0], [Some(FrameId(last.0 - 1))]);
         }

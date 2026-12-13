@@ -1,5 +1,6 @@
 use std::{ops::Range, path::Path};
 
+pub use codec_h26x::block::{BlockRect, MotionVector, Prediction};
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 
@@ -12,6 +13,38 @@ use crate::{
     ingest,
     source::ByteSource,
 };
+
+/// One decoded probe sample shared by the decoder and headless projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockDetails {
+    Avc {
+        transform_8x8: Option<bool>,
+        cbp: Option<u8>,
+        cabac: bool,
+    },
+    Hevc {
+        tile_id: u32,
+        cell: BlockRect,
+        intra_mode: Option<u8>,
+        luma_cbf: Option<bool>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoBlock {
+    /// Raster grid (MB or CTU) and actual coding unit, clipped to the preview.
+    pub grid: BlockRect,
+    pub grid_size: u32,
+    pub address: u32,
+    pub unit: BlockRect,
+    pub unit_size: u32,
+    pub slice_index: usize,
+    pub qp_y: i8,
+    pub slice_qp_y: i8,
+    pub mode: Prediction,
+    pub motion: [Option<MotionVector>; 2],
+    pub details: BlockDetails,
+}
 
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -464,7 +497,7 @@ pub struct SessionSummary {
 pub struct AnalysisSession {
     pub source_id: SourceId,
     pub revision: u64,
-    pub(crate) append_base: Option<u64>,
+    pub(crate) stable_since: u64,
     pub origin: SessionOrigin,
     pub(crate) index: SessionIndex,
     pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
@@ -488,7 +521,13 @@ impl AnalysisSession {
     /// The immediately preceding revision when previously published records,
     /// their issue links and track metadata are unchanged. Compare source IDs too.
     pub fn append_base_revision(&self) -> Option<u64> {
-        self.append_base
+        (self.stable_since < self.revision).then(|| self.revision - 1)
+    }
+
+    /// True if all snapshots since this earlier revision preserved their prefix.
+    /// The caller must also match the source ID. Replays start a new chain.
+    pub fn extends_revision(&self, revision: u64) -> bool {
+        (self.stable_since..self.revision).contains(&revision)
     }
 
     /// Open and index a media recording or capture from disk via `memmap2`.

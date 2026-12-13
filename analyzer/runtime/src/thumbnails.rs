@@ -57,9 +57,13 @@ fn sample_ids(session: &AnalysisSession, cancelled: impl Fn() -> bool) -> Vec<Fr
                 f.kind == kind
                     && !f.is_corrupted
                     && matches!(f.codec, CodecKind::H264 | CodecKind::Hevc)
-                    // Leading pictures skipped at random access have no output.
-                    && !(f.codec == CodecKind::Hevc
-                        && session.picture_references(f.id).is_some_and(|p| p.skipped_rasl()))
+                    // HEVC replay requires an indexed access point and every
+                    // active list slot. Do not spend the budget on known failures.
+                    && (f.codec != CodecKind::Hevc
+                        || session.picture_references(f.id).is_some_and(|p| {
+                            matches!(p.details, analyzer_core::PictureDetails::Hevc { decode_start: Some(_), .. })
+                                && !p.skipped_rasl() && p.missing_slot_count() == 0
+                        }))
             })
             .map(|f| f.id)
     };
@@ -122,6 +126,24 @@ mod tests {
         session.frames[7].is_corrupted = true;
         assert_eq!(sample_ids(&session, || false), [FrameId(3)]);
         assert!(sample_ids(&session, || true).is_empty());
+    }
+
+    #[test]
+    fn hevc_thumbnails_ignore_pictures_before_the_first_irap() {
+        let stream = include_bytes!("../../decode/tests/translation.h265");
+        let source = ByteSource::from_bytes("full.h265", stream.as_slice().into());
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let key = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let mut partial = stream.to_vec();
+        partial.drain(key.byte_range.clone());
+        let source = ByteSource::from_bytes("partial.h265", partial.into());
+        let gap = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        assert!(gap.frames.iter().any(|f| f.kind == FrameKind::VideoDelta));
+        assert!(sample_ids(&gap, || false).is_empty());
     }
 
     #[test]
