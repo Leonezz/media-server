@@ -131,6 +131,13 @@ pub trait BitCursor: BitRead {
         f(raw)
     }
 
+    /// Reject a previously read field after a later field makes validation
+    /// possible. Tracing pins the error to the latest matching field in scope.
+    #[inline(always)]
+    fn field_error<E: fmt::Display>(&mut self, _field: FieldSpec, error: E) -> E {
+        error
+    }
+
     #[inline(always)]
     fn scope<S, T, E, F>(&mut self, _scope: S, f: F) -> Result<T, E>
     where

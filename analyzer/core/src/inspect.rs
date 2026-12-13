@@ -22,12 +22,7 @@ use codec_vp8::frame::Vp8Frame;
 use dash_formats::mpd::Mpd;
 use flv_formats::{
     header::FLVHeader,
-    tag::{
-        FLVTag,
-        audio_tag_header::AudioTagHeader,
-        enhanced::ex_audio::ex_audio_header::{AudioFourCC, AudioPacketType},
-        flv_tag_body::FLVTagBody,
-    },
+    tag::{FLVTag, flv_tag_body::FLVTagBody},
 };
 use hls_formats::playlist::HlsPlaylist;
 use mp4_formats::mp4_box::Mp4Box;
@@ -50,7 +45,7 @@ use wire_codec::{
 use crate::{
     CodecKind, FrameKind,
     errors::AnalyzerResult,
-    ingest::flv::{FlvConfig, classify_video_header},
+    ingest::flv::{FlvConfig, classify_audio_header, classify_video_header},
     lineage::{ByteBacking, LineageNode, PayloadKind},
     model::{AnalysisSession, InspectTarget, LineageLayer},
 };
@@ -75,7 +70,13 @@ pub fn inspect_lineage_node(
     session: &AnalysisSession,
     node: &LineageNode,
 ) -> AnalyzerResult<InspectView> {
-    inspect_target_bytes(session, node.target, &node.label, node.backing.clone())
+    inspect_target_bytes(
+        session,
+        node.target,
+        &node.label,
+        node.backing.clone(),
+        node.frame_id,
+    )
 }
 
 /// Inspect a specific [`LineageLayer`] on demand, returning the exact byte slice, populated
@@ -88,7 +89,7 @@ pub fn inspect_layer(
         outer_range: layer.byte_range.clone(),
         layer_range: layer.byte_range.clone(),
     };
-    inspect_target_bytes(session, layer.target, &layer.label, backing)
+    inspect_target_bytes(session, layer.target, &layer.label, backing, None)
 }
 
 fn inspect_target_bytes(
@@ -96,6 +97,7 @@ fn inspect_target_bytes(
     target: InspectTarget,
     label: &str,
     mut backing: ByteBacking,
+    frame: Option<crate::FrameId>,
 ) -> AnalyzerResult<InspectView> {
     let slice = match &backing {
         ByteBacking::StreamSlice { layer_range, .. } => {
@@ -117,7 +119,7 @@ fn inspect_target_bytes(
             inspect_flv_tag_tree(&slice, context)
         }
         InspectTarget::AnnexB | InspectTarget::IvfHeader | InspectTarget::IvfFrame => {
-            framing::inspect(session, target, &slice)
+            framing::inspect(session, target, &slice, frame)
         }
         InspectTarget::AacAdtsFrame => from_report(&slice, AdtsFrame::inspect_bytes(slice.clone())),
         InspectTarget::OpusHead => from_report(&slice, OpusHead::inspect_bytes(slice.clone())),
@@ -313,24 +315,14 @@ fn inspect_flv_payload(
                 _ => return None,
             }
         }
-        FLVTagBody::Audio {
-            header: AudioTagHeader::Legacy(ah),
-            body,
-        } if ah.is_aac() && ah.is_aac_sequence_header() => {
-            trace(AudioSpecificConfig::inspect_bytes(body))
-        }
-        FLVTagBody::Audio {
-            header: AudioTagHeader::Enhanced(ex),
-            body,
-        } if ex.track_type.is_none() && ex.tracks.len() == 1 => {
-            match (ex.tracks.values().next()?.codec, ex.packet_type) {
-                (AudioFourCC::AAC, AudioPacketType::SequenceStart) => {
+        FLVTagBody::Audio { header, body } => {
+            let audio = classify_audio_header(&header);
+            match (audio.codec, audio.kind) {
+                (CodecKind::Aac, FrameKind::Config) => {
                     trace(AudioSpecificConfig::inspect_bytes(body))
                 }
-                (AudioFourCC::OPUS, AudioPacketType::SequenceStart) => {
-                    trace(OpusHead::inspect_bytes(body))
-                }
-                (AudioFourCC::OPUS, AudioPacketType::CodedFrames) if !config.opus_multistream => {
+                (CodecKind::Opus, FrameKind::Config) => trace(OpusHead::inspect_bytes(body)),
+                (CodecKind::Opus, FrameKind::Audio) if !config.opus_multistream => {
                     trace(OpusPacket::inspect_bytes(body))
                 }
                 _ => return None,

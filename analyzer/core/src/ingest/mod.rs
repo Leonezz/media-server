@@ -11,6 +11,7 @@ pub mod adts;
 pub mod annexb;
 pub mod av1;
 pub mod flv;
+pub mod ivf;
 pub mod pcap;
 pub mod signaling;
 
@@ -32,7 +33,7 @@ pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult
         InputFormat::Flv => flv::ingest_flv(source),
         InputFormat::AnnexBH264 => annexb::ingest_annexb(source, false),
         InputFormat::AnnexBHevc => annexb::ingest_annexb(source, true),
-        InputFormat::Ivf => av1::ingest_ivf(source),
+        InputFormat::Ivf => ivf::ingest_ivf(source),
         InputFormat::Av1Obu => av1::ingest_av1_obu(source),
         InputFormat::AacAdts => adts::ingest_aac_adts(source),
         InputFormat::Pcap => pcap::ingest_pcap(source),

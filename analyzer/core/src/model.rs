@@ -160,6 +160,24 @@ pub enum InspectTarget {
     Http(HttpPartKind),
 }
 
+impl InspectTarget {
+    /// The outer inspector already mounts the syntax of enclosed codec units.
+    pub fn embeds_sub_units(self) -> bool {
+        matches!(
+            self,
+            Self::FlvTag
+                | Self::AnnexB
+                | Self::IvfFrame
+                | Self::H264AvccConfig
+                | Self::H264Nalu
+                | Self::HevcHvccConfig
+                | Self::HevcNalu
+                | Self::Av1Config
+                | Self::Av1Obu
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubUnitKind {
     FlvHeader,

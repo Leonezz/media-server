@@ -373,6 +373,15 @@ fn process_decoded_flv_tag(
                 &format!("Video ({})", codec.short_name()),
             );
 
+            // A command can precede the first tag carrying a FourCC.
+            let track = &mut draft.tracks[track_id.0 as usize];
+            if matches!(track.codec, CodecKind::Unknown(_))
+                && !matches!(codec, CodecKind::Unknown(_))
+            {
+                track.codec = codec.clone();
+                track.label = format!("Video ({})", codec.short_name());
+            }
+
             if frame_kind == FrameKind::VideoKey {
                 *current_gop_index = current_gop_index.saturating_add(1);
             }
@@ -569,13 +578,15 @@ fn process_decoded_flv_tag(
             });
         }
         FLVTagBody::Audio { header, body } => {
-            // Even OneTrack wrappers may interleave different track IDs. Keep the
-            // tag available for inspection/export without assigning one stream's
-            // header or the first HashMap payload to every contained track.
-            let multitrack = matches!(header, AudioTagHeader::Enhanced(ex)
-                if ex.track_type.is_some() || ex.tracks.len() != 1);
-            let (codec, is_seq_hdr, sample_rate, channels, summary) =
-                classify_audio_header(header, multitrack);
+            let AudioClassification {
+                codec,
+                kind,
+                multitrack,
+                sample_rate,
+                channels,
+                summary,
+            } = classify_audio_header(header);
+            let is_seq_hdr = kind == FrameKind::Config;
             let slot = if multitrack {
                 multitrack_audio_idx
             } else {
@@ -643,15 +654,6 @@ fn process_decoded_flv_tag(
                 sub_unit_ids.push(sub_id);
             }
 
-            let kind = if is_seq_hdr {
-                FrameKind::Config
-            } else if matches!(header, AudioTagHeader::Enhanced(ex) if
-                (codec == CodecKind::Opus || multitrack) && ex.packet_type != AudioPacketType::CodedFrames)
-            {
-                FrameKind::Signaling
-            } else {
-                FrameKind::Audio
-            };
             let mut arrival_us = dts_ms.saturating_mul(1000);
             let mut duration_ms = None;
             if codec == CodecKind::Opus && !tag.tag_header.filter_enabled {
@@ -907,7 +909,9 @@ pub(crate) fn classify_video_header(
                 None => CodecKind::Unknown("Enhanced".to_owned()),
             };
             let cts_ms = track_info.and_then(|t| t.composition_time).unwrap_or(0) as i64;
-            let is_seq_hdr = matches!(ex.packet_type, VideoPacketType::SequenceStart);
+            // A seek command uses the same low nibble as SequenceStart.
+            let is_seq_hdr = ex.frame_type != FrameTypeFLV::CommandFrame
+                && ex.packet_type == VideoPacketType::SequenceStart;
             let kind = if is_seq_hdr {
                 FrameKind::Config
             } else if !matches!(
@@ -921,16 +925,25 @@ pub(crate) fn classify_video_header(
             } else {
                 FrameKind::VideoDelta
             };
-            let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
+            let summary = match ex.video_command {
+                Some(command) => format!("Enhanced Video Command {command:?}"),
+                None => format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type),
+            };
             (codec, kind, cts_ms, is_seq_hdr, summary)
         }
     }
 }
 
-fn classify_audio_header(
-    header: &AudioTagHeader,
+pub(crate) struct AudioClassification {
+    pub(crate) codec: CodecKind,
+    pub(crate) kind: FrameKind,
     multitrack: bool,
-) -> (CodecKind, bool, Option<u32>, Option<u16>, String) {
+    sample_rate: Option<u32>,
+    channels: Option<u16>,
+    summary: String,
+}
+
+pub(crate) fn classify_audio_header(header: &AudioTagHeader) -> AudioClassification {
     match header {
         AudioTagHeader::Legacy(leg) => {
             let codec = match leg.sound_format {
@@ -953,29 +966,53 @@ fn classify_audio_header(
             } else {
                 format!("{} Audio Frame", codec.short_name())
             };
-            (codec, is_seq_hdr, sample_rate, channels, summary)
+            AudioClassification {
+                codec,
+                kind: if is_seq_hdr {
+                    FrameKind::Config
+                } else {
+                    FrameKind::Audio
+                },
+                multitrack: false,
+                sample_rate,
+                channels,
+                summary,
+            }
         }
-        AudioTagHeader::Enhanced(ex) if multitrack => (
-            CodecKind::Unknown("Enhanced multitrack audio".into()),
-            ex.packet_type == AudioPacketType::SequenceStart,
-            None,
-            None,
-            format!(
-                "Enhanced multitrack audio {:?} (not decoded)",
-                ex.packet_type
-            ),
-        ),
         AudioTagHeader::Enhanced(ex) => {
-            let fourcc = ex.tracks.values().next().map(|t| t.codec);
-            let codec = match fourcc {
-                Some(AudioFourCC::AAC) => CodecKind::Aac,
-                Some(AudioFourCC::OPUS) => CodecKind::Opus,
-                Some(other) => CodecKind::Unknown(format!("{other:?}")),
-                None => CodecKind::Unknown("EnhancedAudio".to_owned()),
+            // Even OneTrack wrappers may interleave different track IDs. Never
+            // assign the first HashMap entry's codec to an entire wrapper.
+            let multitrack = ex.track_type.is_some() || ex.tracks.len() != 1;
+            let (codec, summary) = if multitrack {
+                (
+                    CodecKind::Unknown("Enhanced multitrack audio".into()),
+                    format!(
+                        "Enhanced multitrack audio {:?} (not decoded)",
+                        ex.packet_type
+                    ),
+                )
+            } else {
+                let codec = match ex.tracks.values().next().map(|t| t.codec) {
+                    Some(AudioFourCC::AAC) => CodecKind::Aac,
+                    Some(AudioFourCC::OPUS) => CodecKind::Opus,
+                    Some(other) => CodecKind::Unknown(format!("{other:?}")),
+                    None => CodecKind::Unknown("EnhancedAudio".to_owned()),
+                };
+                let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
+                (codec, summary)
             };
-            let is_seq_hdr = matches!(ex.packet_type, AudioPacketType::SequenceStart);
-            let summary = format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type);
-            (codec, is_seq_hdr, None, None, summary)
+            AudioClassification {
+                codec,
+                kind: match ex.packet_type {
+                    AudioPacketType::SequenceStart => FrameKind::Config,
+                    AudioPacketType::CodedFrames => FrameKind::Audio,
+                    _ => FrameKind::Signaling,
+                },
+                multitrack,
+                sample_rate: None,
+                channels: None,
+                summary,
+            }
         }
     }
 }
@@ -1261,6 +1298,27 @@ mod tests {
         }
         assert!(draft.frames[5].is_corrupted);
         assert!(draft.frames[6].is_corrupted);
+    }
+
+    #[test]
+    fn enhanced_seek_commands_do_not_create_decoder_configs_or_mask_the_track_codec() {
+        let mut draft = IngestDraft::default();
+        let mut indexer = FlvTagIndexer::default();
+        let mut offset = 13;
+        for (command, name) in [(0, "StartSeek"), (1, "EndSeek")] {
+            let bytes = Bytes::from(vec![9, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0xd0, command]);
+            indexer.push_tag(&mut draft, &bytes, offset).unwrap();
+            let frame = draft.frames.last().unwrap();
+            assert_eq!(frame.kind, FrameKind::Signaling);
+            assert!(frame.summary.contains(name));
+            assert!(frame.sub_units.is_empty() && !frame.is_corrupted);
+            assert_eq!(frame.gop_index, 0);
+            offset += bytes.len() + 4;
+        }
+        let bytes = Bytes::from_static(&[9, 0, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0x17, 2, 0, 0, 0]);
+        indexer.push_tag(&mut draft, &bytes, offset).unwrap();
+        assert_eq!(draft.tracks.len(), 1);
+        assert_eq!(draft.tracks[0].codec, CodecKind::H264);
     }
 
     #[test]

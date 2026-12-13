@@ -43,19 +43,19 @@ impl AdtsHeader {
 
     /// Read the fixed and variable headers only, even when the frame is incomplete.
     pub fn parse(bytes: &[u8]) -> AACCodecResult<Self> {
-        Self::read(&mut ByteReader::new(bytes))
+        Self::read(&mut ByteReader::new(bytes), false)
     }
 
-    fn read<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
+    fn read<C: ByteCursor>(c: &mut C, check_length: bool) -> AACCodecResult<Self> {
         let field = AdtsFrame::F.header;
         if c.remaining() < Self::LEN {
             // Keep all complete prefix fields and mark the first short one.
-            return c.msb_bits(field, c.remaining(), Self::read_bits);
+            return c.msb_bits(field, c.remaining(), |b| Self::read_bits(b, check_length));
         }
-        c.msb_fields::<7, _, _, _, _>(field, Self::read_bits)
+        c.msb_fields::<7, _, _, _, _>(field, |b| Self::read_bits(b, check_length))
     }
 
-    fn read_bits<B: BitCursor>(b: &mut B) -> AACCodecResult<Self> {
+    fn read_bits<B: BitCursor>(b: &mut B, check_length: bool) -> AACCodecResult<Self> {
         let f = &Self::F;
         let mut h = Self::default();
         b.scope(f.adts_fixed_header, |b| -> AACCodecResult<()> {
@@ -89,6 +89,19 @@ impl AdtsHeader {
             h.adts_buffer_fullness = b.u16_bits(f.adts_buffer_fullness, 11)?;
             h.number_of_raw_data_blocks_in_frame =
                 b.u8_bits(f.number_of_raw_data_blocks_in_frame, 2)?;
+            // A header-only parse keeps the declared boundary available for
+            // recovery. A complete frame must accommodate every block and CRC.
+            if check_length
+                && h.aac_frame_length
+                    < h.payload_offset() + h.block_count() * h.minimum_block_size()
+            {
+                return Err(b.field_error(
+                    f.aac_frame_length,
+                    AACCodecError::InvalidSyntax(
+                        "ADTS frame too short for its block count and CRCs",
+                    ),
+                ));
+            }
             Ok(())
         })?;
         Ok(h)
@@ -104,6 +117,15 @@ impl AdtsHeader {
             Self::LEN
         } else {
             Self::LEN + 2 * self.block_count()
+        }
+    }
+
+    fn minimum_block_size(self) -> usize {
+        // ID_END and alignment occupy one byte, plus an optional 16-bit CRC.
+        if !self.protection_absent && self.block_count() > 1 {
+            3
+        } else {
+            1
         }
     }
 
@@ -158,7 +180,7 @@ impl WireInspect for AdtsFrame {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
         let f = &Self::F;
-        let header = AdtsHeader::read(c)?;
+        let header = AdtsHeader::read(c, true)?;
         let count = header.block_count();
         let mut frame = Self {
             header,
@@ -166,17 +188,9 @@ impl WireInspect for AdtsFrame {
             crc_check: None,
             raw_data_block_crc: [None; 4],
         };
-        let len = header
-            .aac_frame_length
-            .saturating_sub(header.payload_offset());
+        let len = header.aac_frame_length - header.payload_offset();
         let block_crcs = !header.protection_absent && count > 1;
-        // Even an empty raw_data_block needs a byte for ID_END and alignment.
-        let minimum_block_size = if block_crcs { 3 } else { 1 };
-        if len < count * minimum_block_size {
-            return Err(AACCodecError::InvalidSyntax(
-                "ADTS frame too short for its block count and CRCs",
-            ));
-        }
+        let minimum_block_size = header.minimum_block_size();
         if !block_crcs {
             if !header.protection_absent {
                 frame.crc_check = Some(c.u16_be(f.crc_check)?);
@@ -386,6 +400,25 @@ mod tests {
                         .is_some()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn too_short_frame_points_at_length_and_retains_the_header_for_recovery() {
+        for (bytes, len) in [(SINGLE.as_slice(), 7usize), (MULTI.as_slice(), 16)] {
+            let mut bytes = bytes.to_vec();
+            bytes[4] = (len >> 3) as u8;
+            bytes[5] = (bytes[5] & 0x1f) | ((len & 7) << 5) as u8;
+            assert_eq!(AdtsHeader::parse(&bytes).unwrap().aac_frame_length, len);
+            let report = AdtsFrame::inspect_slice(&bytes);
+            assert!(report.parsed.is_err() && AdtsFrame::parse(&bytes).is_err());
+            let field = report.tree.find_by_path("aac_frame_length").unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics.len(), 1);
+            assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+            assert_eq!(report.tree.diagnostics[0].span, field.span);
+            assert_eq!(field.span.start.to_wire_bits(), 30);
+            assert_eq!(field.span.effective_bits, 13);
         }
     }
 

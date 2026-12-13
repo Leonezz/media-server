@@ -18,15 +18,19 @@ impl WireInspectWith<u8> for AvccNaluStream {
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, length_size: u8) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let ls = usize::from(length_size.clamp(1, 4));
+        if !matches!(length_size, 1 | 2 | 4) {
+            return Err(wire_codec::WireCodecError::InvalidData(
+                "invalid AVC NAL length field width",
+            )
+            .into());
+        }
         let mut nalus = Vec::new();
         let mut idx = 0u32;
         while c.has_remaining() {
             let nalu = c.scope_indexed(f.entry, idx, |ec| {
-                let len = match ls {
+                let len = match length_size {
                     1 => usize::from(ec.u8(f.nalu_length)?),
                     2 => usize::from(ec.u16_be(f.nalu_length)?),
-                    3 => ec.u24_be(f.nalu_length)? as usize,
                     _ => ec.u32_be(f.nalu_length)? as usize,
                 };
                 ec.sub_bytes(f.nalu, len, NalUnit::decode_wire)
@@ -44,6 +48,20 @@ mod tests {
     use wire_codec::WireInspectWith;
 
     use super::*;
+
+    #[test]
+    fn avcc_rejects_reserved_or_invalid_widths_even_without_a_nalu() {
+        for width in [0, 3, 5, u8::MAX] {
+            let report = AvccNaluStream::inspect_bytes_with(Bytes::new(), width);
+            assert!(report.parsed.is_err(), "width {width}");
+        }
+        for width in [1u8, 2, 4] {
+            let sample = Bytes::from_static(&[0, 0, 0, 2, 0x09, 0xf0]);
+            let report =
+                AvccNaluStream::inspect_bytes_with(sample.slice(4 - usize::from(width)..), width);
+            assert_eq!(report.parsed.unwrap().nalus.len(), 1);
+        }
+    }
 
     #[test]
     fn incomplete_length_after_a_complete_nalu_is_reported() {

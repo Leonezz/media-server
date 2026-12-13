@@ -13,7 +13,7 @@ use crate::{
     AnalysisSession, CodecKind, InspectTarget,
     ingest::{
         annexb::start_code_len,
-        av1::{IvfFrame, IvfHeader},
+        ivf::{IvfFrame, IvfHeader},
     },
 };
 
@@ -21,6 +21,7 @@ pub(super) fn inspect(
     session: &AnalysisSession,
     target: InspectTarget,
     slice: &Bytes,
+    frame: Option<crate::FrameId>,
 ) -> (Bytes, SyntaxTree, Option<String>) {
     let (raw, mut tree, error) = match target {
         InspectTarget::IvfHeader => {
@@ -37,13 +38,21 @@ pub(super) fn inspect(
         return (raw, tree, error);
     };
     let range = payload.span.byte_range();
-    if range.is_empty() {
+    if range.is_empty() && error.is_some() {
         return (raw, tree, error);
     }
     let offset = range.start as u32;
     let body = raw.slice(range);
-    // Annex B and IVF each have exactly one video track.
-    let (subtree, codec_error) = match session.tracks.first().map(|t| &t.codec) {
+    // Legacy layer-only requests lack a frame ID. Their codec is
+    // unambiguous only when the container has exactly one track.
+    let codec = match frame {
+        Some(id) => session.frame(id).map(|f| &f.codec),
+        None => match session.tracks.as_slice() {
+            [track] => Some(&track.codec),
+            _ => None,
+        },
+    };
+    let (subtree, codec_error) = match codec {
         Some(CodecKind::H264) => codec_tree::<NalUnit>(body),
         Some(CodecKind::Hevc) => codec_tree::<HevcNalUnit>(body),
         Some(CodecKind::Vp8) => codec_tree::<Vp8Frame>(body),
@@ -288,6 +297,47 @@ mod tests {
     }
 
     #[test]
+    fn ivf_rejects_a_declared_header_smaller_than_its_fixed_fields() {
+        for size in [0u16, 16, 31] {
+            let mut raw = ivf(b"VP90", &[0x88]).to_vec();
+            raw[6..8].copy_from_slice(&size.to_le_bytes());
+            let error = AnalysisSession::from_bytes("bad.ivf", raw.into(), None).unwrap_err();
+            assert!(error.to_string().contains("header_size"));
+        }
+    }
+
+    #[test]
+    fn ivf_packet_and_frame_agree_on_invalid_vp_samples() {
+        for (fourcc, payload) in [
+            (b"VP80", &[][..]),
+            (b"VP90", &[][..]),
+            (b"VP90", &[0x88, 0, 0xc1, 1, 1, 0xc1][..]), // invalid second header
+            (b"VP90", &[0x88, 0x8b, 0xc1, 1, 2, 0xc1][..]), // inconsistent sizes
+        ] {
+            let session =
+                AnalysisSession::from_bytes("bad.ivf", ivf(fourcc, payload), None).unwrap();
+            assert!(session.frames[0].is_corrupted, "{fourcc:?} {payload:?}");
+            let view = packet(&session, 0);
+            assert!(view.error_message.is_some(), "{fourcc:?} {payload:?}");
+            assert_eq!(span(&view, "payload"), 12..12 + payload.len());
+        }
+    }
+
+    #[test]
+    fn ivf_uses_the_indexed_frame_codec_even_if_another_track_comes_first() {
+        let mut session =
+            AnalysisSession::from_bytes("clip.ivf", ivf(b"VP90", &[0x88]), None).unwrap();
+        let mut vp9 = session.tracks[0].clone();
+        vp9.id = crate::TrackId(1);
+        session.frames[0].track_id = vp9.id;
+        session.tracks[0].codec = CodecKind::Vp8;
+        session.tracks.push(vp9);
+        let view = packet(&session, 0);
+        assert!(view.error_message.is_none());
+        assert_eq!(span(&view, "frame_marker"), 12..13);
+    }
+
+    #[test]
     fn ivf_routes_vp8_vp9_and_preserves_unknown_payloads() {
         for (fourcc, data, path) in [
             (b"VP80", &[0x31, 0, 0, 0][..], "frame_type"),
@@ -315,6 +365,7 @@ mod tests {
         let data = [0x88, 0x8b, 0xc1, 1, 1, 0xc1];
         let session = AnalysisSession::from_bytes("vp9.ivf", ivf(b"VP90", &data), None).unwrap();
         let frame = packet(&session, 0);
+        assert!(!session.frames[0].is_corrupted);
         assert!(frame.error_message.is_none());
         assert_eq!(span(&frame, "frames[0]"), 12..13);
         assert_eq!(span(&frame, "frames[1]"), 13..14);

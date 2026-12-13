@@ -534,6 +534,7 @@ mod tests {
             InspectTarget::Http(kind),
             kind.label(),
             backing,
+            None,
         )
         .unwrap();
         assert_eq!(view.target, InspectTarget::Http(kind));

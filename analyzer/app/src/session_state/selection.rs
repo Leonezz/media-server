@@ -119,14 +119,8 @@ impl SelectionState {
                 .first()
                 .and_then(|s| s.active_node())
                 .filter(|outer| {
-                    matches!(
-                        outer.target,
-                        InspectTarget::FlvTag
-                            | InspectTarget::AnnexB
-                            | InspectTarget::IvfFrame
-                            | InspectTarget::H264AvccConfig
-                            | InspectTarget::H264Nalu
-                    ) && outer.byte_range.start <= active.byte_range.start
+                    outer.target.embeds_sub_units()
+                        && outer.byte_range.start <= active.byte_range.start
                         && active.byte_range.end <= outer.byte_range.end
                 })
                 .unwrap_or(active),

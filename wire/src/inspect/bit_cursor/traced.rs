@@ -398,6 +398,11 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         self.trace_mapped(field, BitCoding::Se, SyntaxValue::Int, |s| s.read_se(), f)
     }
 
+    fn field_error<E: fmt::Display>(&mut self, field: FieldSpec, error: E) -> E {
+        self.builder.invalidate_field(field, error.to_string());
+        error
+    }
+
     fn scope<Sc, T, E, F>(&mut self, scope: Sc, f: F) -> Result<T, E>
     where
         Sc: ScopeTarget,

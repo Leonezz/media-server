@@ -78,6 +78,34 @@ fn invalid_byte_mapping_preserves_wire_value_and_diagnostic_when_mounted() {
 }
 
 #[test]
+fn deferred_validation_only_marks_the_latest_matching_field_in_the_current_scope() {
+    let field = FieldSpec::from_static(&PAYLOAD_DESC);
+    let report = inspect_rbsp(ScopeSpec::from_static(&ROOT_DESC), &[1, 2, 3], |bits| {
+        bits.u8_bits(field, 8)?;
+        bits.u8_bits(field, 8)?;
+        bits.scope(ScopeSpec::from_static(&CHILD_ROOT_DESC), |inner| {
+            inner.u8_bits(field, 8)
+        })?;
+        Err::<(), _>(bits.field_error(field, WireCodecError::InvalidData("invalid payload")))
+    });
+    assert!(report.parsed.is_err());
+    let fields = report
+        .tree
+        .nodes
+        .iter()
+        .filter(|node| node.name() == "payload")
+        .collect::<Vec<_>>();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0].status, NodeStatus::Ok);
+    assert_eq!(fields[1].status, NodeStatus::Invalid);
+    assert_eq!(fields[1].value, SyntaxValue::UInt(2));
+    assert_eq!(fields[2].status, NodeStatus::Ok);
+    assert_eq!(report.tree.diagnostics.len(), 1);
+    assert_eq!(report.tree.diagnostics[0].node_id, fields[1].id);
+    assert_eq!(report.tree.diagnostics[0].span.byte_range(), 1..2);
+}
+
+#[test]
 fn truncated_byte_and_rbsp_mappings_skip_conversion_and_report_available_bits() {
     let root = ScopeSpec::from_static(&ROOT_DESC);
     let field = FieldSpec::from_static(&TAIL_DESC);
