@@ -2,7 +2,7 @@
 use std::time::Instant;
 
 use server_utils::auth::{
-    AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta, authorize,
+    AuthCredential, AuthProtocol, Grant, PlayIntent, PublishIntent, RequestMeta, authorize,
 };
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -53,6 +53,24 @@ pub(super) fn reject_subscription(
         _ => "could not subscribe to stream",
     };
     engine.reject_play(now, reason)
+}
+
+// FMLE reauthorizes the same publication on several successive commands.
+// A relative TTL can move on each lookup. Compare all other grant fields and
+// intersect the deadlines, so confirmation never renews an active publisher.
+pub(super) fn confirm_publish_grant(active: &mut Grant, next: &Grant) -> bool {
+    if !active.subject.same_owner(&next.subject) || active.is_expired() || next.is_expired() {
+        return false;
+    }
+    let mut comparable = next.clone();
+    comparable.expires_at = active.expires_at;
+    if active != &comparable {
+        return false;
+    }
+    if let Some(limit) = next.expires_at {
+        active.expires_at = Some(active.expires_at.map_or(limit, |old| old.min(limit)));
+    }
+    true
 }
 
 impl RtmpSession {
@@ -173,10 +191,8 @@ impl RtmpSession {
         if let ActiveStreamRole::Publishing(publication) = &self.role
             && publication.key().stream_id == intent.stream
             && publication.lifetime().is_active()
-            && self
-                .grant
-                .as_ref()
-                .is_some_and(|active| !active.is_expired() && active == &grant)
+            && let Some(active) = self.grant.as_mut()
+            && confirm_publish_grant(active, &grant)
         {
             return self.engine.confirm_publish(Instant::now(), &reply);
         }

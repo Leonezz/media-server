@@ -40,7 +40,7 @@ async fn serve_mixed_tracks(listener: TcpListener) {
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_port = udp.local_addr().unwrap().port();
     let (tcp, _) = listener.accept().await.unwrap();
-    let mut dialog = Framed::new(tcp, RtspMessageFramed);
+    let mut dialog = Framed::new(tcp, RtspMessageFramed::default());
     let mut video_port = None;
     let mut audio_channel = None;
     let mut rejected_udp = false;

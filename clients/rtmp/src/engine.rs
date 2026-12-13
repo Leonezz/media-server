@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::{Buf, BytesMut};
 
 use crate::{
-    errors::RtmpClientResult,
+    errors::{RtmpClientError, RtmpClientResult},
     handshake::{
         RtmpClientHandshakeEngine, RtmpClientHandshakePolicy, RtmpNegotiatedHandshakeMode,
     },
@@ -246,6 +246,16 @@ impl RtmpClientEngine {
     #[inline]
     pub fn has_pending_outbound(&self) -> bool {
         !self.out_buf.is_empty()
+    }
+
+    pub(crate) fn finish_play_input(&self) -> RtmpClientResult<()> {
+        if !self.is_playing() {
+            return Err(RtmpClientError::UnexpectedEof("play negotiation"));
+        }
+        if !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() != 0 {
+            return Err(RtmpClientError::UnexpectedEof("partial chunk or message"));
+        }
+        Ok(())
     }
 
     pub fn feed_inbound(&mut self, now: Instant, bytes: &[u8]) {

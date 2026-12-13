@@ -162,29 +162,66 @@ impl<T: WireTap> RtmpClient<T> {
         let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
         let mut drain = true;
 
-        // Kick off initial C0+C1 generation before entering the select loop.
-        let _ = engine.step(
-            Instant::now(),
-            current_epoch_ms(),
-            &c1_entropy,
-            &c2_entropy,
-            &mut self.tap,
-        )?;
-
+        // Keep at most one unsubmitted frame. Resume decoding buffered
+        // chunks before issuing a new socket read.
+        let mut pending = None;
         loop {
+            if pending
+                .as_ref()
+                .is_some_and(|item| delivery.can_accept(item))
+            {
+                delivery.offer(pending.take().unwrap())?;
+            }
+            if pending.is_none() {
+                let now = Instant::now();
+                let mut stream_ended = false;
+                while let Some(ev) = engine.step(
+                    now,
+                    current_epoch_ms(),
+                    &c1_entropy,
+                    &c2_entropy,
+                    &mut self.tap,
+                )? {
+                    match ev {
+                        RtmpClientEvent::HandshakeCompleted { mode } => {
+                            handshake_mode = Some(mode);
+                        }
+                        RtmpClientEvent::PlayStarted { stream_id } => {
+                            active_stream_id = Some(stream_id);
+                        }
+                        RtmpClientEvent::MediaFrame(item) => {
+                            if !delivery.can_accept(&item) {
+                                pending = Some(item);
+                                break;
+                            }
+                            delivery.offer(item)?;
+                        }
+                        RtmpClientEvent::ReconnectRequested { tc_url } => {
+                            reconnect_tc_url = tc_url;
+                        }
+                        RtmpClientEvent::StreamEnded { .. } => {
+                            stream_ended = true;
+                        }
+                        RtmpClientEvent::Connected | RtmpClientEvent::PublishStarted { .. } => {}
+                    }
+                }
+                if stream_ended || engine.phase() == RtmpClientPhase::Closed {
+                    break;
+                }
+            }
             let deadline = engine.poll_timeout();
             tokio::select! {
                 _=session.cancellation.cancelled()=> {
                     engine.initiate_close(Instant::now(),&mut self.tap)?;
-                    let _=finish(&mut engine,&mut transport).await;
+                    let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
                     drain=false;
                     break;
                 }
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     if let Some(ClientControl::Stop) = maybe_ctrl {
                         engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        let _=finish(&mut engine,&mut transport).await;
-                    drain=false;
+                        let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
+                        drain = false;
                         break;
                     }
                 }
@@ -196,7 +233,7 @@ impl<T: WireTap> RtmpClient<T> {
                 result=delivery.progress()=>{
                     if result?==DeliveryProgress::ConsumerClosed {
                         engine.initiate_close(Instant::now(),&mut self.tap)?;
-                        let _=finish(&mut engine,&mut transport).await;
+                        let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
                         drain=false;
                         break;
                     }
@@ -213,47 +250,14 @@ impl<T: WireTap> RtmpClient<T> {
                         });
                     }
                 }
-                read_res = reader.read(&mut rx_scratch) => {
+                read_res = reader.read(&mut rx_scratch), if pending.is_none() => {
                     let n = read_res?;
                     if n == 0 {
-                        if !engine.is_playing() {
-                            return Err(RtmpClientError::UnexpectedEof("play negotiation"));
-                        }
+                        engine.finish_play_input()?;
                         break;
                     }
                     let now = Instant::now();
                     engine.feed_inbound(now, &rx_scratch[..n]);
-                    let mut stream_ended = false;
-                    while let Some(ev) = engine.step(
-                        now,
-                        current_epoch_ms(),
-                        &c1_entropy,
-                        &c2_entropy,
-                        &mut self.tap,
-                    )? {
-                        match ev {
-                            RtmpClientEvent::HandshakeCompleted { mode } => {
-                                handshake_mode = Some(mode);
-                            }
-                            RtmpClientEvent::PlayStarted { stream_id } => {
-                                active_stream_id = Some(stream_id);
-                            }
-                            RtmpClientEvent::MediaFrame(item) => {
-                                delivery.offer(item)?;
-                            }
-                            RtmpClientEvent::ReconnectRequested { tc_url } => {
-                                reconnect_tc_url = tc_url;
-                            }
-                            RtmpClientEvent::StreamEnded { .. } => {
-                                stream_ended = true;
-                            }
-                            RtmpClientEvent::Connected
-                            | RtmpClientEvent::PublishStarted { .. } => {}
-                        }
-                    }
-                    if stream_ended || engine.phase() == RtmpClientPhase::Closed {
-                        break;
-                    }
                 }
             }
         }
@@ -348,13 +352,13 @@ impl<T: WireTap> RtmpClient<T> {
             tokio::select! {
                 _=session.cancellation.cancelled()=> {
                     engine.initiate_close(Instant::now(),&mut self.tap)?;
-                    let _=finish(&mut engine,&mut transport).await;
+                    let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
                     break;
                 }
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     if let Some(ClientControl::Stop) = maybe_ctrl {
                         engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        let _=finish(&mut engine,&mut transport).await;
+                        let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
                         break;
                     }
                 }

@@ -90,6 +90,7 @@ pub struct DeliveryDriver<S> {
     sink: S,
     queue: Queue,
     policy: DeliveryPolicy,
+    ready_due: Option<Instant>,
     flush_due: Option<Instant>,
     feedback: bool,
     submitted: u64,
@@ -112,6 +113,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
             sink,
             queue,
             policy,
+            ready_due: None,
             flush_due: None,
             feedback: false,
             submitted: 0,
@@ -174,11 +176,17 @@ impl<S: FrameSink> DeliveryDriver<S> {
                 .front()
                 .map(|(at, _)| *at + self.policy.limits().max_age()),
         };
-        queued.into_iter().chain(self.flush_due).min()
+        queued
+            .into_iter()
+            .chain(self.ready_due)
+            .chain(self.flush_due)
+            .min()
     }
     fn poll_sink(&mut self, cx: &mut Context<'_>) -> Poll<ClientUtilsResult<DeliveryProgress>> {
         let now = tokio::time::Instant::now().into_std();
-        if self.flush_due.is_some_and(|due| due <= now) {
+        if self.flush_due.is_some_and(|due| due <= now)
+            || self.ready_due.is_some_and(|due| due <= now)
+        {
             return Poll::Ready(Err(ClientUtilsError::DeliveryTimeout));
         }
         if self.deadline().is_some_and(|due| due <= now) {
@@ -199,6 +207,7 @@ impl<S: FrameSink> DeliveryDriver<S> {
             return Poll::Pending;
         }
         std::task::ready!(Pin::new(&mut self.sink).poll_ready(cx)).map_err(Into::into)?;
+        self.ready_due = None;
         let item = match &mut self.queue {
             Queue::Live(q) => q.pop_front().unwrap(),
             Queue::Ordered { items, bytes } => {
@@ -223,6 +232,15 @@ impl<S: FrameSink> DeliveryDriver<S> {
     }
     pub async fn progress(&mut self) -> ClientUtilsResult<DeliveryProgress> {
         loop {
+            // Keep the original readiness deadline across cancelled progress
+            // futures. Waiting for capacity is part of an ordered sink stall.
+            if self.flush_due.is_none()
+                && !self.empty()
+                && let DeliveryPolicy::Ordered { stall_timeout, .. } = self.policy
+            {
+                self.ready_due
+                    .get_or_insert_with(|| tokio::time::Instant::now().into_std() + stall_timeout);
+            }
             let deadline = self.deadline();
             tokio::select! {
                 result=poll_fn(|cx|self.poll_sink(cx))=>return match result{
@@ -326,6 +344,25 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn ordered_stall_covers_poll_ready_before_any_frame_is_submitted() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(frame(0).frame).unwrap();
+        let sink = crate::sink::TokioMpscMediaSink::new(tx);
+        let policy = DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(1, 4096, Duration::from_secs(2)).unwrap(),
+            stall_timeout: Duration::from_millis(20),
+        };
+        let mut driver = DeliveryDriver::new(sink, policy, false).unwrap();
+        driver.offer(frame(1)).unwrap();
+        assert!(!driver.can_accept(&frame(2)));
+        assert!(matches!(
+            driver.progress().await,
+            Err(ClientUtilsError::DeliveryTimeout)
+        ));
+        assert_eq!(driver.submitted(), 0);
+    }
+
     #[tokio::test]
     async fn no_next_frame_is_required_to_drive_flush_or_timeout() {
         let sink = Box::pin(futures::sink::unfold((), |(), _: SequencedMediaFrame| {

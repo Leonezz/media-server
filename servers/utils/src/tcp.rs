@@ -73,3 +73,27 @@ fn observe_session_exit(result: Result<(), JoinError>) {
         tracing::warn!(%err, "TCP session task failed");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accept_disables_nagle_before_starting_the_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let server = tokio::spawn(serve_tcp(listener, shutdown, move |socket, _, _| {
+            assert!(socket.nodelay().unwrap());
+            stop.cancel();
+            async {}
+        }));
+        let _client = TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}

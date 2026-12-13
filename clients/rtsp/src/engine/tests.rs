@@ -28,7 +28,7 @@ use crate::errors::RtspClientError;
 fn drain_client_messages(engine: &mut RtspClientEngine, now: Instant) -> Vec<RtspMessage> {
     let mut raw = BytesMut::from(engine.out_buf());
     engine.on_outbound_written(now, raw.len());
-    let mut codec = RtspMessageFramed;
+    let mut codec = RtspMessageFramed::default();
     let mut out = Vec::new();
     while let Some(msg) = codec.decode(&mut raw).unwrap() {
         out.push(msg);
@@ -39,7 +39,7 @@ fn drain_client_messages(engine: &mut RtspClientEngine, now: Instant) -> Vec<Rts
 
 fn encode_server_msg(msg: RtspMessage) -> BytesMut {
     let mut dst = BytesMut::new();
-    RtspMessageFramed.encode(msg, &mut dst).unwrap();
+    RtspMessageFramed::default().encode(msg, &mut dst).unwrap();
     dst
 }
 
@@ -586,7 +586,7 @@ fn publish_batches_wait_for_writes_and_keep_one_lineage_and_clock_per_frame() {
                 assert_eq!(engine.out_buf(), &raw[2..]);
                 engine.on_outbound_written(now, raw.len() - 2);
                 while let Some(RtspMessage::Interleaved(data)) =
-                    RtspMessageFramed.decode(&mut raw).unwrap()
+                    RtspMessageFramed::default().decode(&mut raw).unwrap()
                 {
                     packets.push(RtpTrivialPacket::decode_exact(data.into_payload()).unwrap());
                 }
@@ -663,4 +663,24 @@ fn publish_batches_wait_for_writes_and_keep_one_lineage_and_clock_per_frame() {
             first.sequence_number.wrapping_add(packets.len() as u16)
         );
     }
+}
+
+#[test]
+fn truncated_interleaved_frame_is_an_error_at_tcp_eof() {
+    let now = Instant::now();
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsp://127.0.0.1/live/cam").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Default::default(),
+        ClockAnchor::now(),
+        now,
+    );
+    engine.phase = RtspClientPhase::Playing;
+    engine.finish_play_input().unwrap();
+    engine.feed_inbound(now, b"$\x00\x00\x04ab");
+    assert!(engine.step(now, &mut MemoryTap::new()).unwrap().is_none());
+    assert!(matches!(
+        engine.finish_play_input(),
+        Err(RtspClientError::UnexpectedEof(_))
+    ));
 }

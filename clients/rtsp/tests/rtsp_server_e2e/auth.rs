@@ -48,7 +48,10 @@ impl Authenticator for DigestChallengeAuthenticator {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_rtsp_digest_auth_401_challenge_pli_and_teardown_e2e() {
-    let auth_mw = AdmissionService::authenticated(Arc::new(DigestChallengeAuthenticator));
+    let auth_mw = AdmissionService::new(
+        Arc::new(DigestChallengeAuthenticator),
+        std::sync::Arc::new(server_utils::auth::RequireIdentity),
+    );
     let env = TestRtspEnv::start_with_auth(Some(auth_mw)).await;
 
     let url = format!("rtsp://{}/live/protected", env.addr);

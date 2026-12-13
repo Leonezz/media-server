@@ -27,7 +27,7 @@ a=control:streamid=0\r\n";
 fn take_all_outbound_messages(engine: &mut RtspServerEngine) -> Vec<RtspMessage> {
     let mut buf = BytesMut::from(engine.out_buf());
     engine.on_outbound_written(Instant::now(), buf.len());
-    let mut codec = RtspMessageFramed;
+    let mut codec = RtspMessageFramed::default();
     let mut msgs = Vec::new();
     while let Some(m) = codec.decode(&mut buf).unwrap() {
         msgs.push(m);
@@ -38,7 +38,7 @@ fn take_all_outbound_messages(engine: &mut RtspServerEngine) -> Vec<RtspMessage>
 
 fn encode_client_msg(msg: RtspMessage) -> BytesMut {
     let mut buf = BytesMut::new();
-    RtspMessageFramed.encode(msg, &mut buf).unwrap();
+    RtspMessageFramed::default().encode(msg, &mut buf).unwrap();
     buf
 }
 
@@ -165,7 +165,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     engine.send_response(&req, commit.response).unwrap();
     let _ = take_all_outbound_messages(&mut engine);
 
-    // 4. RECORD handled synchronously inside engine
+    // 4. RECORD waits for publication and credential checks
     let record_req = RtspRequest::builder(
         RtspMethod::Record,
         "rtsp://127.0.0.1:8554/live/vp8"
@@ -180,7 +180,13 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     .build()
     .unwrap();
     engine.feed_inbound(&encode_client_msg(RtspMessage::Request(record_req)));
-    assert!(engine.step(t0).unwrap().is_none());
+    let Some(RtspEngineEvent::ControlRequest(request)) = engine.step(t0).unwrap() else {
+        panic!("RECORD bypassed admission");
+    };
+    assert_eq!(engine.mode(), RtspEngineMode::PublishSetup);
+    engine
+        .send_response(&request, rtsp_server_simple_response(RtspStatus::OK))
+        .unwrap();
     assert_eq!(engine.mode(), RtspEngineMode::Recording);
     let _ = take_all_outbound_messages(&mut engine);
 
@@ -225,6 +231,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
             .rr_tx_count,
         0
     );
+    engine.request_publisher_keyframe(deadline, 1.0).unwrap();
     let partial = engine.pending_outbound_len() - 1;
     let prefix = engine.out_buf()[..partial].to_vec();
     engine.on_outbound_written(t0 + Duration::from_millis(2500), partial);
@@ -245,7 +252,22 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
             .rr_tx_count,
         1
     );
-    let rtcp_msg = RtspMessageFramed.decode(&mut buf).unwrap().unwrap();
+    engine.handle_timeout(deadline, 1.0).unwrap();
+    let pending = take_all_outbound_messages(&mut engine);
+    let [RtspMessage::Interleaved(feedback)] = pending.as_slice() else {
+        panic!("queued PLI lost")
+    };
+    assert!(
+        RtcpCompoundPacket::decode_exact(feedback.payload().as_ref())
+            .unwrap()
+            .packets()
+            .iter()
+            .any(|packet| matches!(packet, RtcpPacket::PayloadFeedback(_)))
+    );
+    let rtcp_msg = RtspMessageFramed::default()
+        .decode(&mut buf)
+        .unwrap()
+        .unwrap();
     assert!(buf.is_empty());
     match &rtcp_msg {
         RtspMessage::Interleaved(pkt) => {

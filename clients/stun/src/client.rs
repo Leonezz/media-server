@@ -250,7 +250,7 @@ impl<T: WireTap> StunClient<T> {
                         None => return Err(StunClientError::Timeout),
                     }
                 }
-                _ = tokio::time::sleep_until(deadline.into()) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     return Err(StunClientError::Timeout);
                 }
             }

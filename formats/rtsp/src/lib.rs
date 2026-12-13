@@ -128,7 +128,70 @@ impl fmt::Display for RtspMessage {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct RtspMessageFramed;
+pub struct RtspMessageFramed {
+    scanned: usize,
+    line_start: usize,
+    header_start: Option<usize>,
+    header_count: usize,
+    content_len: Option<usize>,
+    frame_len: Option<usize>,
+}
+
+impl RtspMessageFramed {
+    // Only scan new octets. Decode the URL and allocate header strings once,
+    // after the complete entity has arrived.
+    fn text_length(&mut self, src: &[u8]) -> Result<Option<usize>, RtspMessageError> {
+        if let Some(len) = self.frame_len {
+            return Ok(Some(len));
+        }
+        while self.scanned < src.len() {
+            let pos = self.scanned;
+            self.scanned += 1;
+            if self.scanned - self.line_start > util::MAX_LINE_BYTES {
+                return Err(RtspMessageError::LimitExceeded("line"));
+            }
+            if self
+                .header_start
+                .is_some_and(|start| self.scanned - start > util::MAX_HEADER_BYTES)
+            {
+                return Err(RtspMessageError::LimitExceeded("headers"));
+            }
+            if src[pos] != b'\n' {
+                continue;
+            }
+            let raw = &src[self.line_start..pos];
+            self.line_start = self.scanned;
+            if self.header_start.is_none() {
+                self.header_start = Some(self.scanned);
+                continue;
+            }
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if line.is_empty() {
+                self.frame_len = Some(self.scanned + self.content_len.unwrap_or(0));
+                break;
+            }
+            self.header_count += 1;
+            if self.header_count > 128 {
+                return Err(RtspMessageError::LimitExceeded("headers"));
+            }
+            let (key, value) = std::str::from_utf8(line)?
+                .trim()
+                .split_once(':')
+                .ok_or_else(|| {
+                    RtspMessageError::InvalidRtspMessageFormat("invalid header".into())
+                })?;
+            if key.eq_ignore_ascii_case(header::header_names::CONTENT_LENGTH) {
+                if self.content_len.is_some() {
+                    return Err(RtspMessageError::InvalidHeaderValue(
+                        header::RtspHeader::ContentLength,
+                    ));
+                }
+                self.content_len = Some(header::parse_content_length(value.trim())?);
+            }
+        }
+        Ok(self.frame_len)
+    }
+}
 
 impl Encoder<RtspMessage> for RtspMessageFramed {
     type Error = RtspMessageError;
@@ -143,7 +206,19 @@ impl Decoder for RtspMessageFramed {
     type Item = RtspMessage;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        FramedWireCodec::<RtspMessage>::new().decode(src)
+        if src.first() == Some(&DOLLAR_SIGN) {
+            return FramedWireCodec::<RtspMessage>::new().decode(src);
+        }
+        let Some(len) = self.text_length(src)? else {
+            return Ok(None);
+        };
+        if src.len() < len {
+            return Ok(None);
+        }
+        let message = RtspMessage::decode_exact(&src[..len])?;
+        src.advance(len);
+        *self = Self::default();
+        Ok(Some(message))
     }
 }
 
@@ -178,6 +253,28 @@ a=tool:libavformat 61.7.100\r\n\
 m=video 0 RTP/AVP 96\r\n";
 
     #[test]
+    fn incremental_headers_handle_extensions_and_case_insensitive_lengths() {
+        let mut codec = RtspMessageFramed::default();
+        let mut buf = BytesMut::new();
+        for b in
+            b"RTSP/1.0 200 OK\r\ncseq: 8\r\nX-SessionCookie: token\r\ncontent-LENGTH: 2\r\n\r\na"
+        {
+            buf.extend_from_slice(&[*b]);
+            assert!(codec.decode(&mut buf).unwrap().is_none());
+        }
+        assert_eq!(codec.scanned, buf.len() - 1);
+        buf.extend_from_slice(b"bRTSP/1.0 200 OK\r\n\r\n");
+        let Some(RtspMessage::Response(response)) = codec.decode(&mut buf).unwrap() else {
+            panic!()
+        };
+        assert_eq!(response.headers().cseq(), Some(8));
+        assert_eq!(response.body_text().unwrap(), Some("ab"));
+        assert!(codec.decode(&mut buf).unwrap().is_some());
+        buf.extend_from_slice(b"RTSP/1.0 200 OK\r\n   \r\n\r\n");
+        assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
     fn rejects_oversize_before_waiting_for_body_or_line_ending() {
         for bytes in [
             vec![b'A'; 8193],
@@ -195,7 +292,7 @@ m=video 0 RTP/AVP 96\r\n";
     fn decode_announce_split_headers_and_sdp_body() {
         assert_eq!(ANNOUNCE_BODY.len(), 120);
 
-        let mut codec = RtspMessageFramed;
+        let mut codec = RtspMessageFramed::default();
         let mut buf = BytesMut::new();
 
         // Segment 1: only headers arrive
@@ -224,7 +321,7 @@ m=video 0 RTP/AVP 96\r\n";
         let full = format!("{}{}", ANNOUNCE_HEADERS, ANNOUNCE_BODY);
 
         for split in 1..full.len() {
-            let mut codec = RtspMessageFramed;
+            let mut codec = RtspMessageFramed::default();
             let mut buf = BytesMut::new();
 
             buf.extend_from_slice(&full.as_bytes()[..split]);
@@ -256,7 +353,7 @@ m=video 0 RTP/AVP 96\r\n";
 CSeq: 1\r\n\
 Content-Length: 0\r\n\r\n";
 
-        let mut codec = RtspMessageFramed;
+        let mut codec = RtspMessageFramed::default();
         let mut buf = BytesMut::from(raw);
         let msg = codec.decode(&mut buf).unwrap();
         assert!(buf.is_empty());
@@ -280,7 +377,7 @@ CSeq: 3\r\n\
 Content-Type: application/sdp\r\n\
 Content-Length: 120\r\n\r\n";
 
-        let mut codec = RtspMessageFramed;
+        let mut codec = RtspMessageFramed::default();
         let mut buf = BytesMut::new();
 
         buf.extend_from_slice(headers.as_bytes());
@@ -301,7 +398,7 @@ Content-Length: 120\r\n\r\n";
     #[test]
     fn decode_interleaved_split_across_segments() {
         let packet: [u8; 8] = [b'$', 0, 0, 4, 0x80, 0x60, 0x00, 0x01];
-        let mut codec = RtspMessageFramed;
+        let mut codec = RtspMessageFramed::default();
         let mut buf = BytesMut::new();
 
         buf.extend_from_slice(&packet[..5]);
@@ -325,7 +422,7 @@ Content-Length: 120\r\n\r\n";
         use tokio_util::{bytes::Bytes, codec::Encoder};
 
         let raw_rtp = vec![0x80, 0xe0, 0x12, 0x34, 0xff, 0xfe, 0x00, 0xab, 0xcd, 0xef];
-        let mut codec = RtspMessageFramed;
+        let mut codec = RtspMessageFramed::default();
         let mut buf = BytesMut::new();
         codec
             .encode(
@@ -395,14 +492,17 @@ Content-Length: 120\r\n\r\n";
             let request = || RtspRequest::builder(RtspMethod::Options, RtspTarget::Asterisk);
             let response = || RtspResponse::builder(RtspStatus::OK);
             assert!(matches!(
-                request().header(header, "1"),
+                request().header(header.clone(), "1"),
                 Err(RtspMessageError::ReservedHeader(_))
             ));
             assert!(matches!(
-                response().header(header, "1"),
+                response().header(header.clone(), "1"),
                 Err(RtspMessageError::ReservedHeader(_))
             ));
-            let batch = [(RtspHeader::CSeq, "1".to_owned()), (header, "1".to_owned())];
+            let batch = [
+                (RtspHeader::CSeq, "1".to_owned()),
+                (header.clone(), "1".to_owned()),
+            ];
             assert!(request().headers(batch.clone()).is_err());
             assert!(response().headers(batch).is_err());
             let mut reply = response().body(ContentType::Sdp, "abc").build().unwrap();

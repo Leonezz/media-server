@@ -77,7 +77,7 @@ fn spawn_authenticated_session(
         let _ = session.run().await;
     });
 
-    Framed::new(client_io, RtspMessageFramed)
+    Framed::new(client_io, RtspMessageFramed::default())
 }
 
 async fn send_and_recv_response(
@@ -364,7 +364,10 @@ async fn rtsp_observability_introspection_and_topology() {
             stream_center_tx.clone(),
             server_io,
             "127.0.0.1:50001".parse().unwrap(),
-            server_utils::auth::AdmissionService::authenticated(std::sync::Arc::new(TestIdentity)),
+            server_utils::auth::AdmissionService::new(
+                std::sync::Arc::new(TestIdentity),
+                std::sync::Arc::new(server_utils::auth::RequireIdentity),
+            ),
         )
         .with_observability(session_obs);
 
@@ -372,7 +375,7 @@ async fn rtsp_observability_introspection_and_topology() {
             let _ = session.run().await;
             session.finish_observability("closed");
         });
-        Framed::new(client_io, RtspMessageFramed)
+        Framed::new(client_io, RtspMessageFramed::default())
     };
 
     let mut pub_client = spawn_obs_session("rtsp-pub-1");
@@ -615,6 +618,19 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
             .status(),
         RtspStatus::MethodNotValidInThisState
     );
+    let malformed = control(RtspMethod::Record, "source")
+        .header(RtspHeader::Session, &sid)
+        .unwrap()
+        .header(RtspHeader::Authorization, "Bearer")
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, malformed)
+            .await
+            .status(),
+        RtspStatus::BadRequest
+    );
     let record = |path| {
         control(RtspMethod::Record, path)
             .header(RtspHeader::Session, &sid)
@@ -706,6 +722,49 @@ fn play(sid: &str) -> RtspRequest {
         .unwrap()
 }
 
+#[tokio::test]
+async fn udp_play_flushes_the_control_response_before_returning_to_media_polling() {
+    let center = spawn_stream_center();
+    let _source = video_source(&center).await;
+    let (io, peer) = tokio::io::duplex(64 * 1024);
+    // Without an explicit flush, all three responses stay in the writer.
+    let mut session = RtspSession::new(
+        center,
+        tokio::io::BufStream::new(io),
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    );
+    let mut peer = Framed::new(peer, RtspMessageFramed::default());
+    let setup = control(RtspMethod::Setup, "source/control=video")
+        .header(
+            RtspHeader::Transport,
+            "RTP/AVP;unicast;client_port=52000-52001",
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    session
+        .respond(control(RtspMethod::Describe, "source").build().unwrap())
+        .await
+        .unwrap();
+    session.respond(setup).await.unwrap();
+    let request = play(session.engine.session_id().unwrap());
+    session.respond(request).await.unwrap();
+    assert!(session.engine.is_playing());
+    assert!(!session.engine.has_pending_outbound());
+    for _ in 0..3 {
+        let Some(Ok(RtspMessage::Response(res))) =
+            tokio::time::timeout(Duration::from_secs(1), peer.next())
+                .await
+                .expect("PLAY must flush before polling UDP media")
+        else {
+            panic!("expected an RTSP response");
+        };
+        assert_eq!(res.status(), RtspStatus::OK);
+    }
+    session.cleanup_stream_role().await.unwrap();
+}
+
 #[derive(Debug)]
 struct PlayAuth {
     describe_expiry: Option<tokio::time::Instant>,
@@ -748,9 +807,12 @@ async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
     let _source = video_source(&center).await;
     let mut client = spawn_authenticated_session(
         center.clone(),
-        server_utils::auth::AdmissionService::authenticated(std::sync::Arc::new(PlayAuth {
-            describe_expiry: None,
-        })),
+        server_utils::auth::AdmissionService::new(
+            std::sync::Arc::new(PlayAuth {
+                describe_expiry: None,
+            }),
+            std::sync::Arc::new(server_utils::auth::RequireIdentity),
+        ),
     );
     let target = "RTSP://127.0.0.1:8554/live/./source";
     for (claimed, expected) in [
@@ -765,6 +827,19 @@ async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
             expected
         );
     }
+    let conflicting_setup = control(RtspMethod::Setup, "source/control=video")
+        .header(RtspHeader::Transport, PLAY_TRANSPORT)
+        .unwrap()
+        .header(RtspHeader::Authorization, "Bearer bob")
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, conflicting_setup)
+            .await
+            .status(),
+        RtspStatus::Forbidden
+    );
     let setup = control(RtspMethod::Setup, "source/control=video")
         .header(RtspHeader::Transport, PLAY_TRANSPORT)
         .unwrap()
@@ -804,9 +879,12 @@ async fn expired_describe_during_play_returns_forbidden_and_releases_setup() {
     let _source = video_source(&center).await;
     let mut client = spawn_authenticated_session(
         center.clone(),
-        server_utils::auth::AdmissionService::authenticated(std::sync::Arc::new(PlayAuth {
-            describe_expiry: Some(tokio::time::Instant::now() + Duration::from_millis(250)),
-        })),
+        server_utils::auth::AdmissionService::new(
+            std::sync::Arc::new(PlayAuth {
+                describe_expiry: Some(tokio::time::Instant::now() + Duration::from_millis(250)),
+            }),
+            std::sync::Arc::new(server_utils::auth::RequireIdentity),
+        ),
     );
     let sid = session_id(&setup_player(&mut client, PLAY_TRANSPORT).await);
     for expected in [RtspStatus::Forbidden, RtspStatus::SessionNotFound] {
@@ -949,4 +1027,33 @@ async fn missing_source_at_play_invalidates_setup() {
             .status(),
         RtspStatus::SessionNotFound
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_deadline_and_truncated_input_are_distinct() {
+    for partial in [false, true] {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let mut session = RtspSession::new(
+            spawn_stream_center(),
+            server,
+            "127.0.0.1:50000".parse().unwrap(),
+            AdmissionService::local_development(),
+        );
+        if partial {
+            client.write_all(b"OPTIONS * RTSP/1.0\r\n").await.unwrap();
+            client.shutdown().await.unwrap();
+        }
+        let error = session.run().await.unwrap_err();
+        let crate::errors::RtspServerError::IoError(err) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            err.kind(),
+            if partial {
+                io::ErrorKind::UnexpectedEof
+            } else {
+                io::ErrorKind::TimedOut
+            }
+        );
+    }
 }

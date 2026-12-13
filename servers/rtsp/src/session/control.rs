@@ -105,7 +105,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 rtsp_server_simple_response(RtspStatus::InternalServerError)
             }
         };
-        self.engine.send_response(&request, response)
+        let starting_play =
+            request.method() == RtspMethod::Play && response.status() == RtspStatus::OK;
+        self.engine.send_response(&request, response)?;
+        if starting_play {
+            // Do not poll the subscription (including cached GOPs) until the
+            // PLAY response has crossed the TCP flush boundary.
+            tokio::time::timeout_at(
+                self.expires_at.map_or(timeout, |d| d.min(timeout)),
+                self.flush_tcp(),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PLAY response stalled"))??;
+        }
+        Ok(())
     }
 
     fn endpoint(&self) -> EndpointInfo {
@@ -123,6 +136,23 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         {
             return Ok(rtsp_server_simple_response(RtspStatus::BadRequest));
         }
+        if matches!(request.method(), RtspMethod::Setup | RtspMethod::Record) {
+            let provided = request
+                .headers()
+                .get_unique(RtspHeader::Authorization)
+                .is_some();
+            match &self.role {
+                ActiveRtspRole::Announced(publisher) | ActiveRtspRole::Publishing(_, publisher) => {
+                    self.verify_bound_grant(request, publisher, provided)
+                        .await?
+                }
+                ActiveRtspRole::Described { description, .. } => {
+                    self.verify_bound_grant(request, description, provided)
+                        .await?
+                }
+                _ => {}
+            }
+        }
         match request.method() {
             RtspMethod::Describe | RtspMethod::Announce
                 if self.engine.mode() != RtspEngineMode::Idle =>
@@ -135,6 +165,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             RtspMethod::Announce => self.handle_announce(request).await,
             RtspMethod::Setup => self.handle_setup(request).await,
             RtspMethod::Play => self.handle_play(request).await,
+            RtspMethod::Record => {
+                if !matches!(&self.role, ActiveRtspRole::Publishing(publication, _) if !publication.is_closed() && publication.lifetime().is_active())
+                {
+                    return Ok(rtsp_server_simple_response(
+                        RtspStatus::MethodNotValidInThisState,
+                    ));
+                }
+                let mut response = RtspResponse::builder(RtspStatus::OK);
+                if let Some(range) = request.headers().get_unique(RtspHeader::Range) {
+                    response = response.header(RtspHeader::Range, range)?;
+                }
+                Ok(response.build()?)
+            }
             RtspMethod::TearDown => {
                 self.cleanup_stream_role().await?;
                 Ok(rtsp_server_simple_response(RtspStatus::OK))
@@ -278,7 +321,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 return Err(AuthError::forbidden("expired grant").into());
             }
             self.obs.on_stream_bound(id);
-            self.role = ActiveRtspRole::Publishing(publication);
+            self.role = ActiveRtspRole::Publishing(publication, publisher.clone());
         }
         let commit = staged.commit();
         if let Some(pair) = pair {
@@ -374,6 +417,28 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         self.role = ActiveRtspRole::Playing(subscription);
         self.engine.mark_playing(video);
         Ok(rtsp_server_simple_response(RtspStatus::OK))
+    }
+
+    fn verify_bound_grant<'a, T: Intent + Send + Clone + 'a>(
+        &self,
+        request: &'a RtspRequest,
+        bound: &AuthorizedRequest<T>,
+        provided: bool,
+    ) -> impl Future<Output = RtspServerResult<()>> + Send + 'a {
+        let grant = bound.grant().clone();
+        let check = provided.then(|| self.check_auth(request, bound.payload().clone()));
+        async move {
+            if let Some(check) = check {
+                let current = check.await?;
+                if current.grant().subject != grant.subject || current.grant().is_expired() {
+                    return Err(AuthError::forbidden("conflicting RTSP grant").into());
+                }
+            }
+            if grant.is_expired() {
+                return Err(AuthError::forbidden("expired RTSP grant").into());
+            }
+            Ok(())
+        }
     }
 
     fn check_auth<'a, T: Intent + Send + 'a>(

@@ -419,3 +419,40 @@ impl AccessPolicy for LoopbackPolicy {
         }))
     }
 }
+
+#[tokio::test]
+async fn repeated_publish_authorization_can_only_shorten_the_active_grant() {
+    use server_utils::auth::{PublishIntent, RequestMeta, Subject, authorize};
+    let service = AdmissionService::new(Arc::new(LoopbackPolicy), Arc::new(LoopbackPolicy));
+    let request = authorize(
+        &service,
+        RequestMeta::new(
+            AuthProtocol::Rtmp,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+        ),
+        PublishIntent {
+            stream: StreamIdentifier::new("live".into(), "test_stream".into()).unwrap(),
+        },
+        &AuthCredential::QueryToken("PRIVATE-publisher".into()),
+    )
+    .await
+    .unwrap();
+    let mut active = request.grant().clone();
+    let expiry = tokio::time::Instant::now() + Duration::from_secs(60);
+    active.expires_at = Some(expiry);
+    let mut next = active.clone();
+    next.expires_at = Some(expiry + Duration::from_millis(1));
+    assert!(binding::confirm_publish_grant(&mut active, &next));
+    assert_eq!(active.expires_at, Some(expiry));
+    next.expires_at = Some(expiry - Duration::from_secs(1));
+    assert!(binding::confirm_publish_grant(&mut active, &next));
+    assert_eq!(active.expires_at, next.expires_at);
+    next.attributes = PublicAttributes::default();
+    assert!(!binding::confirm_publish_grant(&mut active, &next));
+    active.subject = Subject::Anonymous;
+    assert!(!binding::confirm_publish_grant(
+        &mut active.clone(),
+        &active
+    ));
+}

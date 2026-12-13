@@ -153,7 +153,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
             };
             let _ = c.take_bytes(consumed)?;
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if line.is_empty() {
                 break;
             }
             let pair = c.scope_str_indexed(f.header, hdr_idx, trimmed, |ec| {

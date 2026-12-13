@@ -109,7 +109,6 @@ pub struct RtspServerEngine {
     tcp_completions: VecDeque<(u64, usize, egress::Completion)>,
     events: VecDeque<RtspEngineEvent>,
     presentation: Option<Presentation>,
-    range: Option<String>,
     session_id: Option<String>,
     timeout_ms: u64,
     mode: RtspEngineMode,
@@ -136,7 +135,7 @@ impl RtspServerEngine {
         Self {
             response_observer: None,
             anchor,
-            codec: RtspMessageFramed,
+            codec: RtspMessageFramed::default(),
             in_buf: BytesMut::with_capacity(16 * 1024),
             input_generation: 0,
             resume_input: false,
@@ -149,7 +148,6 @@ impl RtspServerEngine {
             tcp_completions: VecDeque::new(),
             events: VecDeque::new(),
             presentation: None,
-            range: None,
             session_id: None,
             timeout_ms: 60_000,
             mode: RtspEngineMode::Idle,
@@ -225,7 +223,6 @@ impl RtspServerEngine {
         self.tcp_completions.clear();
         self.udp_bytes = 0;
         self.events.clear();
-        self.range = None;
         self.waiting_for_video_keyframe = false;
         self.mode = RtspEngineMode::Idle;
     }
@@ -332,18 +329,8 @@ impl RtspServerEngine {
                                 rtsp_server_simple_response(RtspStatus::MethodNotValidInThisState),
                             )?;
                         }
-                        RtspMethod::Record => {
-                            if let Some(range) = request.headers().get_unique(RtspHeader::Range) {
-                                self.range = Some(range.to_owned());
-                            }
-                            self.mode = RtspEngineMode::Recording;
-                            let mut builder = RtspResponse::builder(RtspStatus::OK);
-                            if let Some(ref range) = self.range {
-                                builder = builder.header(RtspHeader::Range, range)?;
-                            }
-                            self.encode_response_for_request(&request, builder.build()?)?;
-                        }
-                        RtspMethod::Describe
+                        RtspMethod::Record
+                        | RtspMethod::Describe
                         | RtspMethod::Announce
                         | RtspMethod::Setup
                         | RtspMethod::Play
@@ -404,12 +391,17 @@ impl RtspServerEngine {
         {
             response.set_header(RtspHeader::Session, session_id)?;
         }
+        let recording =
+            request.method() == RtspMethod::Record && response.status() == RtspStatus::OK;
         let status = response.status().into();
         let mut reply = BytesMut::new();
         self.codec
             .encode(RtspMessage::Response(response), &mut reply)?;
         self.reserve_output(reply.len(), true)?;
         self.out_buf.extend_from_slice(&reply);
+        if recording {
+            self.mode = RtspEngineMode::Recording;
+        }
         if let Some(obs) = &self.response_observer {
             obs.on_response(
                 request,

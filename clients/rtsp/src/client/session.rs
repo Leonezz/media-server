@@ -40,6 +40,9 @@ pub(super) trait Media: Send {
     }
 
     fn progress(&mut self) -> impl Future<Output = RtspClientResult<MediaProgress>> + Send;
+    fn can_accept(&self, _item: &SequencedMediaFrame) -> bool {
+        true
+    }
     fn deliver(&mut self, _item: SequencedMediaFrame) -> RtspClientResult<()> {
         Ok(())
     }
@@ -55,6 +58,9 @@ pub(super) enum MediaProgress {
     End,
 }
 impl<S: FrameSink> Media for DeliveryDriver<S> {
+    fn can_accept(&self, item: &SequencedMediaFrame) -> bool {
+        DeliveryDriver::can_accept(self, item)
+    }
     fn deliver(&mut self, item: SequencedMediaFrame) -> RtspClientResult<()> {
         Ok(self.offer(item)?)
     }
@@ -84,6 +90,7 @@ struct Session {
     peer_addr: SocketAddr,
     negotiated: Vec<RtspNegotiatedTransport>,
     fell_back: bool,
+    pending: Option<SequencedMediaFrame>,
     play_started: Option<Instant>,
 }
 
@@ -118,7 +125,12 @@ impl<T: WireTap> RtspClient<T> {
             let exit = match exit {
                 Ok(exit) => exit,
                 Err(error) => {
-                    session.teardown(&mut [0; 8192], &mut self.tap).await;
+                    let mut scratch = [0; 8192];
+                    tokio::select! {
+                        biased;
+                        _ = self.config.session.cancellation.cancelled() => {},
+                        _ = session.teardown(&mut scratch, &mut self.tap) => {},
+                    }
                     return Err(error);
                 }
             };
@@ -179,6 +191,7 @@ impl Session {
             peer_addr,
             negotiated: Vec::new(),
             fell_back: false,
+            pending: None,
             play_started: None,
         })
     }
@@ -229,12 +242,27 @@ impl Session {
         let mut udp_scratch = vec![0u8; 2048];
 
         let mut flush_pending = false;
+        let mut tcp_eof = false;
         let exit = loop {
             if config.session.cancellation.is_cancelled() {
                 break Exit::Complete;
             }
             self.drain_events(media, tap).await?;
-            if self.engine.phase() == RtspClientPhase::Closed {
+            let reading = self.pending.is_none();
+            if reading
+                && tcp_eof
+                && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)
+            {
+                self.engine.handle_udp_datagram(
+                    Instant::now(),
+                    index,
+                    is_rtcp,
+                    &udp_scratch[..n],
+                    tap,
+                )?;
+                continue;
+            }
+            if reading && (tcp_eof || self.engine.phase() == RtspClientPhase::Closed) {
                 config.session.until_cancelled(media.finish()).await?;
                 return Ok(Exit::Complete);
             }
@@ -271,11 +299,11 @@ impl Session {
                         return Err(timeout_to_err(kind, &config.engine));
                     }
                 }
-                result = self.udp.receive(&mut udp_scratch) => {
+                result = self.udp.receive(&mut udp_scratch), if reading => {
                     let (index, is_rtcp, n) = result?;
                     self.engine.handle_udp_datagram(Instant::now(), index, is_rtcp, &udp_scratch[..n], tap)?;
                 }
-                result = self.reader.read(&mut tcp_scratch) => {
+                result = self.reader.read(&mut tcp_scratch), if reading => {
                     let n = result?;
                     if n == 0 {
                         if publishing {
@@ -283,16 +311,9 @@ impl Session {
                                 "active rtsp publish stream"
                             } else { "rtsp publish negotiation" }));
                         }
-                        if !self.engine.is_playing() {
-                            return Err(RtspClientError::UnexpectedEof("rtsp play negotiation"));
-                        }
-                        // UDP may have already delivered the last datagrams before TCP EOF.
-                        while let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch) {
-                            self.engine.handle_udp_datagram(Instant::now(), index, is_rtcp, &udp_scratch[..n], tap)?;
-                        }
-                        self.drain_events(media, tap).await?;
-                        config.session.until_cancelled(media.finish()).await?;
-                        return Ok(Exit::Complete);
+                        self.engine.finish_play_input()?;
+                        tcp_eof = true;
+                        continue;
                     }
                     self.engine.feed_inbound(Instant::now(), &tcp_scratch[..n]);
                 }
@@ -312,7 +333,11 @@ impl Session {
                 }
             }
         };
-        self.teardown(&mut tcp_scratch, tap).await;
+        tokio::select! {
+            biased;
+            _ = config.session.cancellation.cancelled() => {},
+            _ = self.teardown(&mut tcp_scratch, tap) => {},
+        }
         Ok(exit)
     }
 
@@ -321,6 +346,13 @@ impl Session {
         media: &mut impl Media,
         tap: &mut T,
     ) -> RtspClientResult<()> {
+        if let Some(item) = self.pending.take() {
+            if !media.can_accept(&item) {
+                self.pending = Some(item);
+                return Ok(());
+            }
+            media.deliver(item)?;
+        }
         while let Some(event) = self.engine.step(Instant::now(), tap)? {
             match event {
                 RtspClientEvent::NeedUdpPorts { track_index } => {
@@ -342,7 +374,13 @@ impl Session {
                 }
                 RtspClientEvent::PlayStarted { .. } => self.play_started = Some(Instant::now()),
                 RtspClientEvent::PublishStarted { .. } => {}
-                RtspClientEvent::MediaFrame(item) => media.deliver(item)?,
+                RtspClientEvent::MediaFrame(item) => {
+                    if !media.can_accept(&item) {
+                        self.pending = Some(item);
+                        break;
+                    }
+                    media.deliver(item)?;
+                }
                 RtspClientEvent::KeyFrameRequested | RtspClientEvent::TeardownCompleted => {}
             }
         }

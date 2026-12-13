@@ -25,7 +25,7 @@ use tokio_util::{
 use wire_codec::{WireEncode, WireFrame};
 
 use crate::{
-    errors::RtspClientResult,
+    errors::{RtspClientError, RtspClientResult},
     sdp::{RtspPresentationPlan, RtspPublishTracks, build_announce_presentation},
     url::RtspTargetUrl,
 };
@@ -273,7 +273,7 @@ impl RtspClientEngine {
             role,
             config,
             anchor,
-            codec: RtspMessageFramed,
+            codec: RtspMessageFramed::default(),
             in_buf: BytesMut::with_capacity(16 * 1024),
             out_buf: BytesMut::with_capacity(16 * 1024),
             udp_out: VecDeque::new(),
@@ -368,6 +368,18 @@ impl RtspClientEngine {
     #[inline]
     pub fn has_pending_udp(&self) -> bool {
         !self.udp_out.is_empty()
+    }
+
+    pub(crate) fn finish_play_input(&self) -> RtspClientResult<()> {
+        if !self.is_playing() {
+            return Err(RtspClientError::UnexpectedEof("rtsp play negotiation"));
+        }
+        if !self.in_buf.is_empty() {
+            return Err(RtspClientError::UnexpectedEof(
+                "partial RTSP message or interleaved frame",
+            ));
+        }
+        Ok(())
     }
 
     #[inline]

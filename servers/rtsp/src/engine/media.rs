@@ -43,6 +43,7 @@ pub(super) struct RtspTrackState {
     pub(super) interleaved: Option<(u8, u8)>,
     pub(super) rtp_engine: RtpTrackEngine,
     pub(super) report_pending: bool,
+    pli_pending: bool,
     pipeline: TrackCodecPipeline,
     remote_ssrc: Option<u32>,
     pub(super) track_obs: Arc<RtspTrackObs>,
@@ -122,6 +123,7 @@ impl RtspTrackState {
             },
             rtp_engine,
             report_pending: false,
+            pli_pending: false,
             pipeline,
             remote_ssrc: None,
             track_obs,
@@ -205,7 +207,10 @@ impl RtspServerEngine {
         let mut flushed_frames = Vec::new();
 
         for idx in 0..self.tracks.len() {
-            if !self.tracks[idx].report_pending && now >= self.tracks[idx].rtp_engine.poll_timeout()
+            if !self.tracks[idx].report_pending && self.tracks[idx].pli_pending {
+                self.queue_pli(idx, now, rtcp_jitter_factor)?;
+            } else if !self.tracks[idx].report_pending
+                && now >= self.tracks[idx].rtp_engine.poll_timeout()
             {
                 self.enqueue_report(idx, now, rtcp_jitter_factor, Vec::new())?;
             }
@@ -249,26 +254,38 @@ impl RtspServerEngine {
         rtcp_jitter_factor: f64,
     ) -> RtspServerResult<()> {
         for idx in 0..self.tracks.len() {
-            let Some(remote_ssrc) = self.tracks[idx].remote_ssrc else {
-                continue;
-            };
             if !self.tracks[idx].is_record()
                 || !matches!(self.tracks[idx].media_type, SDPMediaType::Video)
             {
                 continue;
             }
-            if !self.tracks[idx].report_pending {
-                let pli = rtp_formats::rtcp::feedback::RtcpPliPacket::new(
-                    self.tracks[idx].rtp_engine.local_ssrc(),
-                    remote_ssrc,
-                );
-                self.enqueue_report(
-                    idx,
-                    now,
-                    rtcp_jitter_factor,
-                    vec![RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli))],
-                )?;
+            if self.tracks[idx].report_pending {
+                self.tracks[idx].pli_pending = true;
+            } else {
+                self.queue_pli(idx, now, rtcp_jitter_factor)?;
             }
+        }
+        Ok(())
+    }
+
+    fn queue_pli(
+        &mut self,
+        idx: usize,
+        now: Instant,
+        rtcp_jitter_factor: f64,
+    ) -> RtspServerResult<()> {
+        self.tracks[idx].pli_pending = false;
+        if let Some(remote_ssrc) = self.tracks[idx].remote_ssrc {
+            let pli = rtp_formats::rtcp::feedback::RtcpPliPacket::new(
+                self.tracks[idx].rtp_engine.local_ssrc(),
+                remote_ssrc,
+            );
+            self.enqueue_report(
+                idx,
+                now,
+                rtcp_jitter_factor,
+                vec![RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli))],
+            )?;
         }
         Ok(())
     }
