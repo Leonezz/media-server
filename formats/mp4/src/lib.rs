@@ -1,0 +1,11 @@
+//! Strongly-typed ISO BMFF / MP4 container boxes and MPEG-4 descriptors.
+//!
+//! Covers ISO/IEC 14496-12 (ISOBMFF), ISO/IEC 14496-14 & 14496-1 (`esds`),
+//! ISO/IEC 14496-15 (`avc1`/`avc3`/`hvc1`/`hev1`), AV1-ISOBMFF (`av01`),
+//! VPCodec-ISOBMFF (`vp08`/`vp09`), and Opus-in-ISOBMFF (`Opus`).
+
+pub mod boxes;
+pub mod descriptors;
+pub mod errors;
+pub mod fourcc;
+pub mod header;

@@ -163,6 +163,7 @@ flv-formats = { path = "formats/flv" }
 iana-formats = { path = "formats/iana" }
 ice-formats = { path = "formats/ice" }
 moq-formats = { path = "formats/moq" }
+mp4-formats = { path = "formats/mp4" }
 rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp", default-features = false }
 rtsp-formats = { path = "formats/rtsp" }
