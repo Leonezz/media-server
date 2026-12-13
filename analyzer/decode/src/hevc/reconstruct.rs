@@ -98,13 +98,10 @@ impl Reconstructor {
         }
 
         if let Some(capture) = capture {
-            for (c, plane) in cur.pic.planes.iter().enumerate() {
-                capture
-                    .reconstruction
-                    .pre_filter(c, &plane.data, plane.stride);
-            }
+            super::trace::filter_picture(&mut cur, &mut self.scratch, capture, &mut cancelled)?;
+        } else {
+            apply_in_loop_filters(&mut cur, &mut self.scratch);
         }
-        apply_in_loop_filters(&mut cur, &mut self.scratch);
         let preview = if output == Output::ReferenceOnly {
             None
         } else {

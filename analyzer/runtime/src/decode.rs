@@ -539,6 +539,26 @@ mod tests {
             analyzer_app::MatrixStage::PreFilter
         );
         assert!(reconstruction.coefficients.is_err());
+        let filters = analyzer_app::project_filters(&trace, Default::default()).unwrap();
+        assert_eq!(filters.choices.len(), 3);
+        assert_eq!(filters.changed, 0);
+        assert_eq!(filters.adjacent_changes, None);
+        assert_eq!(filters.selected, filters.locked);
+        assert_eq!(filters.sample, "Coded Y (32, 32)");
+        assert_eq!(filters.matrices[0].values, filters.matrices[1].values);
+        assert!(filters.matrices[2].values.iter().all(|&v| v == 0));
+        let cb = analyzer_app::ReconstructionSelection::default()
+            .component(analyzer_core::reconstruction::Component::Cb);
+        let chroma = analyzer_app::project_filters(&trace, cb).unwrap();
+        assert_eq!(chroma.sample, "Coded Cb (16, 16)");
+        assert!(chroma.locked_settings.contains("SAO Off"));
+        let mut missing = trace.clone();
+        missing.filters = Err("Incomplete filter window");
+        assert_eq!(
+            analyzer_app::project_filters(&missing, cb).err(),
+            Some("Incomplete filter window")
+        );
+        assert!(analyzer_app::project_prediction(&input, &missing).is_some());
         assert!(
             reconstruction
                 .samples

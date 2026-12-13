@@ -737,21 +737,23 @@ fn describe_hevc_filters(filters: HevcFilters, label: &mut String, tooltip: &mut
     tooltip.push_str("\nCTU sample adaptive offsets");
     for (plane, sao) in ["Y", "Cb", "Cr"].into_iter().zip(filters.sao) {
         tooltip.push_str(&format!("\n{plane} · "));
-        match sao {
-            HevcSao::Off => tooltip.push_str("Off"),
-            HevcSao::Band { start, offsets } => {
-                tooltip.push_str(&format!("Start band {start} · {offsets:?}"));
-            }
-            HevcSao::Edge { class, offsets } => {
-                let direction = match class {
-                    0 => "horizontal",
-                    1 => "vertical",
-                    2 => "top-left to bottom-right",
-                    3 => "top-right to bottom-left",
-                    _ => "unknown",
-                };
-                tooltip.push_str(&format!("Edge class {class} ({direction}) · {offsets:?}"));
-            }
+        tooltip.push_str(&describe_sao(sao));
+    }
+}
+
+pub(super) fn describe_sao(sao: HevcSao) -> String {
+    match sao {
+        HevcSao::Off => "Off".into(),
+        HevcSao::Band { start, offsets } => format!("Start band {start} · {offsets:?}"),
+        HevcSao::Edge { class, offsets } => {
+            let direction = match class {
+                0 => "horizontal",
+                1 => "vertical",
+                2 => "top-left to bottom-right",
+                3 => "top-right to bottom-left",
+                _ => "unknown",
+            };
+            format!("Edge class {class} ({direction}) · {offsets:?}")
         }
     }
 }

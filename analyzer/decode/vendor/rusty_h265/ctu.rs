@@ -498,6 +498,16 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
                 merge_up = self.cab.decode(CTX_SAO_MERGE) == 1;
             }
         }
+        let n = self.sps.ctb_size as usize;
+        if self.probe.capture.contains(rect(rx * n, ry * n, n, n)) {
+            self.probe.capture.filters.sao_merge = if merge_left {
+                Some(super::SaoMerge::Left((rs - 1) as u32))
+            } else if merge_up {
+                Some(super::SaoMerge::Above((rs - w) as u32))
+            } else {
+                None
+            };
+        }
         if merge_left {
             self.st.sao[rs] = self.st.sao[rs - 1];
             return Ok(());

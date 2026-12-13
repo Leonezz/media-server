@@ -7,7 +7,7 @@ use analyzer_core::{
         AvcMethod, AvcPredictor, AvcRule, Collocated, Decision, Neighbor, PredictionUnit,
         TemporalScale, Weight, Weighting,
     },
-    reconstruction::{DcGroup, ResidualSource, Scan, Transform, TransformKind},
+    reconstruction::{DcGroup, FilterSettings, ResidualSource, Scan, Transform, TransformKind},
 };
 use h264r_common::{
     frame::FrameBuf,
@@ -164,9 +164,21 @@ impl<'a> Probe<'a> {
         } else if state.mb_skip[my * state.mb_w + mx] {
             capture.coding_unit(mx * 16, my * 16, 16, ResidualSource::Skip);
         }
-        capture.pre_filter(0, &frame.y, frame.y_stride());
-        capture.pre_filter(1, &frame.u, frame.c_stride());
-        capture.pre_filter(2, &frame.v, frame.c_stride());
+        self.capture.pre_filter(0, &frame.y, frame.y_stride());
+        self.capture.pre_filter(1, &frame.u, frame.c_stride());
+        self.capture.pre_filter(2, &frame.v, frame.c_stride());
+    }
+
+    pub fn deblocked(&mut self, frame: &FrameBuf, sh: &SliceHeader) {
+        let filters = &mut self.capture.filters;
+        filters.settings = Some(FilterSettings::Avc {
+            disable_idc: sh.disable_deblocking_filter_idc,
+            alpha_c0: sh.slice_alpha_c0_offset,
+            beta: sh.slice_beta_offset,
+        });
+        filters.deblocked(0, &frame.y, frame.y_stride());
+        filters.deblocked(1, &frame.u, frame.c_stride());
+        filters.deblocked(2, &frame.v, frame.c_stride());
     }
 
     fn intra(&mut self, x: usize, y: usize, size: usize, index: usize, mode: u8, pred: Option<u8>) {

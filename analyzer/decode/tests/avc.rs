@@ -1,5 +1,7 @@
 use analyzer_core::prediction::{AvcMethod, AvcRule, Decision, TemporalScale, Weight, Weighting};
-use analyzer_core::reconstruction::{ResidualSource, Scan, TransformKind};
+use analyzer_core::reconstruction::{
+    Component, FilterSettings, ResidualSource, Scan, TransformKind,
+};
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat, SliceKind};
 use analyzer_decode::{
     AvcLuma, BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, HybridVideoDecoder,
@@ -48,6 +50,117 @@ fn ready(state: DecodeState) -> DecodedVideoFrame {
         DecodeState::CorruptedBestEffort { reason, .. } => panic!("{reason}"),
         DecodeState::Undecodable { missing_prereq, .. } => panic!("{missing_prereq}"),
     }
+}
+
+#[test]
+fn loop_filter_windows_span_both_sides_of_avc_edges() {
+    // libx264 QP 32, ipratio=1, keyint=1, 8x8dct=0, partitions=none,
+    // deblock=1,1. Y/Cb/Cr = 64/96/170 and 72/104/162 on the two sides.
+    // CABAC 32×16 (vertical MB edge) and CAVLC 16×16 (horizontal inner edge).
+    const VERTICAL: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x4d, 0x40, 0x0a, 0xdc, 0xba, 0x10, 0x00, 0x00, 0x03, 0x00,
+        0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xf1, 0x22, 0x78, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee,
+        0x06, 0x4b, 0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0xd2, 0xfe, 0x5e, 0x1e, 0x04, 0xfe,
+        0x34, 0x81, 0x3a, 0x1a, 0x5b, 0x23, 0x50, 0x6f, 0xa0, 0xe1,
+    ];
+    const HORIZONTAL: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xdd, 0xe8, 0x40, 0x00, 0x00, 0x03, 0x00,
+        0x40, 0x00, 0x00, 0x0c, 0x83, 0xc4, 0x89, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x06,
+        0x4b, 0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0xd2, 0x11, 0x83, 0xa0, 0x00, 0x20, 0x57,
+        0x82, 0x20, 0x03, 0x42, 0x40, 0x00, 0x40, 0x09, 0x40,
+    ];
+    let inspect = |data: Bytes, point| {
+        let source = ByteSource::from_bytes("edge.h264", data);
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+        let id = session.frames.last().unwrap().id;
+        let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
+        HybridVideoDecoder::new()
+            .trace_prediction(&session, id, &frame, point, || false)
+            .unwrap()
+            .filters
+            .unwrap()
+    };
+    // FFmpeg raw I420 with and without -skip_loop_filter all.
+    for (data, point, neighbor, before, after) in [
+        (
+            VERTICAL,
+            (16, 0),
+            (15, 0),
+            [[72, 104, 162], [65, 97, 171]],
+            [[69, 102, 164], [68, 99, 169]],
+        ),
+        (
+            HORIZONTAL,
+            (0, 8),
+            (0, 7),
+            [[71, 106, 162], [65, 97, 171]],
+            [[69, 103, 165], [67, 100, 168]],
+        ),
+    ] {
+        let filters = inspect(Bytes::from_static(data), point);
+        assert_eq!(
+            filters.settings,
+            FilterSettings::Avc {
+                disable_idc: 0,
+                alpha_c0: 2,
+                beta: 2
+            }
+        );
+        for (c, region) in filters.planes.iter().enumerate() {
+            assert!(region.after_sao.is_none());
+            for (k, pos) in [point, neighbor].into_iter().enumerate() {
+                let i = region.index_at(Component::ALL[c].point(pos)).unwrap();
+                assert_eq!(
+                    (region.pre_filter[i], region.output()[i]),
+                    (before[k][c], after[k][c])
+                );
+            }
+        }
+    }
+    // Only change the last header byte, including cabac_alignment_one_bit.
+    // idc=2 still permits filtering within the single slice. idc=1 disables it.
+    for (header, idc, alpha_c0, beta) in [(0xba, 2, 0, 2), (0xaf, 1, 0, 0)] {
+        let mut data = VERTICAL.to_vec();
+        assert_eq!(data[39], 0xd2);
+        data[39] = header;
+        let filters = inspect(data.into(), (16, 0));
+        assert_eq!(
+            filters.settings,
+            FilterSettings::Avc {
+                disable_idc: idc,
+                alpha_c0,
+                beta
+            }
+        );
+        if idc == 2 {
+            assert_eq!(
+                filters.planes[0].deblocked[..8],
+                [65, 66, 67, 68, 69, 70, 71, 72]
+            );
+        } else {
+            for region in &filters.planes {
+                assert_eq!(region.pre_filter, region.deblocked);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelling_before_deblocking_discards_the_avc_trace_and_allows_a_retry() {
+    let (session, [idr, _, _]) = stream(CABAC);
+    let picture = ready(HybridVideoDecoder::new().decode_frame(&session, idr));
+    let mut replay = HybridVideoDecoder::new();
+    // The single IDR checks before OpenH264, before inspection, then before deblocking.
+    let mut polls = 0;
+    let cancelled = replay.trace_prediction(&session, idr, &picture, (16, 8), || {
+        polls += 1;
+        polls >= 3
+    });
+    assert!(cancelled.unwrap_err().contains("cancelled"));
+    let retry = replay
+        .trace_prediction(&session, idr, &picture, (16, 8), || false)
+        .unwrap();
+    assert!(retry.filters.is_ok());
 }
 
 #[test]

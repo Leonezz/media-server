@@ -4,7 +4,7 @@
 use crate::{
     FrameId, SubUnitId,
     model::{BlockRect, MotionVector, VideoBlock},
-    reconstruction::Reconstruction,
+    reconstruction::{FilterTrace, Reconstruction},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct PredictionTrace {
     pub block: VideoBlock,
     pub unit: PredictionUnit,
     pub reconstruction: Box<Reconstruction>,
+    /// An incomplete comparison must not hide valid prediction decisions.
+    pub filters: Result<Box<FilterTrace>, &'static str>,
 }
 
 impl PredictionTrace {

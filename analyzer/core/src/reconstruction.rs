@@ -101,3 +101,56 @@ pub struct DcGroup {
     /// Raster entry routed to coefficient zero of this 4×4 block.
     pub selected: usize,
 }
+
+/// A window straddling the locked sample, independent of transform and CTU
+/// boundaries. The same visible samples are observed at every filter stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterRegion {
+    /// Coded component coordinates, restricted to the conformance window.
+    pub rect: BlockRect,
+    pub pre_filter: Vec<u16>,
+    pub deblocked: Vec<u16>,
+    /// Absent on AVC. An HEVC picture with SAO disabled still has an output.
+    pub after_sao: Option<Vec<u16>>,
+}
+
+impl FilterRegion {
+    pub fn index_at(&self, (x, y): (u32, u32)) -> Option<usize> {
+        let (x, y) = (x.checked_sub(self.rect.x)?, y.checked_sub(self.rect.y)?);
+        (x < self.rect.width && y < self.rect.height).then(|| (y * self.rect.width + x) as usize)
+    }
+
+    pub fn output(&self) -> &[u16] {
+        self.after_sao.as_deref().unwrap_or(&self.deblocked)
+    }
+}
+
+/// Direct source of the selected CTU's SAO parameters in raster order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaoMerge {
+    Left(u32),
+    Above(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterSettings {
+    Avc {
+        disable_idc: u8,
+        /// Effective offsets (twice the signed values in the slice header).
+        alpha_c0: i8,
+        beta: i8,
+    },
+    Hevc {
+        /// Picture-wide enablement. The locked cell's bypass flag, boundary
+        /// strengths and resolved offsets belong to the existing block map.
+        picture_deblock: bool,
+        picture_sao: bool,
+        merge: Option<SaoMerge>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterTrace {
+    pub settings: FilterSettings,
+    pub planes: [FilterRegion; 3],
+}

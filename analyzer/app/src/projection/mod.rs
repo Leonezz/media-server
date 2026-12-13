@@ -1,11 +1,13 @@
 use analyzer_core::{EntityAnchor, LayerRole};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+mod filters;
 mod prediction;
 mod reconstruction;
 mod reference_usage;
 mod stage;
 mod timeline;
+pub use filters::{FilterMatrix, FilterReport, FilterStep, project_filters};
 pub use prediction::{
     DecisionGroup, DecisionLink, DecisionRow, PredictionReport, project_prediction,
 };

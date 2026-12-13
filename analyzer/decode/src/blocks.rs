@@ -198,10 +198,18 @@ mod tests {
                     .trace_prediction(&session, id, frame, (u, v), || false)
                     .unwrap();
                 assert_eq!(trace.coded, (x + u, y + v));
+                let filters = trace.filters.as_ref().unwrap();
                 for (c, plane) in trace.reconstruction.planes.iter().enumerate() {
                     let block = plane.as_ref().unwrap();
                     let shift = usize::from(c != 0);
                     let (px, py) = ((x + u) >> shift, (y + v) >> shift);
+                    let window = &filters.planes[c];
+                    let area = window.rect;
+                    assert!(area.x >= x >> shift && area.y >= y >> shift);
+                    assert!(area.x + area.width <= (x + width) >> shift);
+                    assert!(area.y + area.height <= (y + height) >> shift);
+                    let i = window.index_at((px, py)).unwrap();
+                    assert_eq!(i, if u == 0 { 0 } else { 63 });
                     assert!(px.wrapping_sub(block.rect.x) < block.rect.width);
                     assert!(py.wrapping_sub(block.rect.y) < block.rect.height);
                 }

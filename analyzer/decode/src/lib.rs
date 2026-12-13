@@ -6,6 +6,7 @@ pub mod demo;
 #[cfg(test)]
 mod diagnostic;
 pub mod errors;
+mod filters;
 pub mod frame;
 mod hevc;
 mod opus;

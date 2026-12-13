@@ -1,7 +1,7 @@
 mod prediction;
 mod scan;
 
-pub(crate) use prediction::PredictionView;
+pub(crate) use prediction::{PredictionView, TracePage};
 
 use std::{
     cell::OnceCell,

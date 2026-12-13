@@ -5,6 +5,8 @@ use analyzer_core::reconstruction::{
     Component, Reconstruction, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
 };
 
+use super::FilterStep;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatrixStage {
     Prediction,
@@ -56,6 +58,9 @@ pub struct ReconstructionSelection {
     dc_output: Option<usize>,
     pub zoom_samples: bool,
     pub zoom_coefficients: bool,
+    /// The filter window can extend beyond the transform block.
+    pub filter_cell: Option<usize>,
+    pub filter_step: Option<FilterStep>,
 }
 
 impl ReconstructionSelection {
@@ -65,6 +70,7 @@ impl ReconstructionSelection {
         }
         Self {
             component,
+            filter_step: self.filter_step,
             ..Self::default()
         }
     }

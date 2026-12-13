@@ -104,8 +104,16 @@ impl AvcDecoder {
             if bytes.is_empty() {
                 continue;
             }
+            // A trace can be superseded during either full-frame decode.
+            // Drop the replay cursor on cancellation, even if the preview
+            // decoder already returned a complete picture.
+            let mut interrupted = false;
             let result = decode_unit(&mut replay.decoder, &bytes, id, |image| {
-                if !has_picture {
+                let mut stop = || {
+                    interrupted = cancelled();
+                    interrupted
+                };
+                if !has_picture || (capture.is_some() && stop()) {
                     return None;
                 }
                 let blocks = replay.inspection.as_mut().map(|state| {
@@ -117,6 +125,7 @@ impl AvcDecoder {
                         image,
                         selected,
                         capture.as_deref_mut().filter(|_| selected),
+                        &mut stop,
                     );
                     if let Err(reason) = &result
                         && session
@@ -127,7 +136,7 @@ impl AvcDecoder {
                     }
                     result
                 });
-                if !selected {
+                if !selected || interrupted {
                     return None;
                 }
                 let mut preview = copy_yuv_source(
@@ -144,6 +153,9 @@ impl AvcDecoder {
                 }
                 Some(preview)
             })?;
+            if interrupted {
+                return Err("AVC seek cancelled".into());
+            }
             if let Some(preview) = result {
                 // Direct seeks skip damaged pictures. Stepping from a
                 // best-effort preview must produce the same subsequent pixels.
@@ -171,7 +183,18 @@ fn decode_unit<T>(
     id: FrameId,
     consume: impl FnOnce(Option<&DecodedYUV<'_>>) -> T,
 ) -> Result<T, String> {
-    let failed = |e| format!("OpenH264 frame #{}: {e}", id.0);
+    let failed = |e: openh264::Error| {
+        // OpenH264 can report dsOutOfMemory when its reorder queue runs
+        // out of pictures. A delayed output cannot stand in for this AU.
+        if e.native_code() == 0x4000 {
+            format!(
+                "OpenH264 frame #{} · decoder buffer allocation failed (native 16384)",
+                id.0
+            )
+        } else {
+            format!("OpenH264 frame #{}: {e}", id.0)
+        }
+    };
     let multiple = || format!("Multiple pictures for AVC frame #{}", id.0);
     if let Some(image) = decoder.decode(bytes).map_err(failed)? {
         let result = consume(Some(&image));
@@ -197,6 +220,7 @@ fn inspect_picture(
     decoded: Option<&impl YUVSource>,
     selected: bool,
     capture: Option<&mut crate::prediction::Capture>,
+    cancelled: impl FnMut() -> bool,
 ) -> Result<Option<AvcBlockMap>, String> {
     let picture = session.picture_references(id).ok_or_else(|| {
         session
@@ -247,6 +271,7 @@ fn inspect_picture(
             preview,
             selected,
             capture,
+            cancelled,
         )
         .map_err(|error| format!("AVC frame #{} · {error}", id.0))
 }

@@ -1,5 +1,6 @@
 //! A trace owns one prediction decision and the corresponding reconstruction
-//! blocks. Only the selected slice enters the instrumented entropy readers.
+//! blocks and filter neighborhoods. Only the selected slice enters the
+//! instrumented entropy readers.
 
 use analyzer_core::{
     AnalysisSession, FrameId,
@@ -8,7 +9,7 @@ use analyzer_core::{
 };
 
 use crate::{
-    DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap,
+    DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap, filters::FilterCapture,
     reconstruction::ReconstructionCapture,
 };
 
@@ -17,6 +18,7 @@ pub(crate) struct Capture {
     pub slice: usize,
     pub unit: Option<PredictionUnit>,
     pub reconstruction: ReconstructionCapture,
+    pub filters: FilterCapture,
     duplicate: bool,
 }
 
@@ -30,6 +32,11 @@ pub(crate) fn rect(x: usize, y: usize, width: usize, height: usize) -> BlockRect
 }
 
 impl Capture {
+    pub fn pre_filter<T: Copy + Into<u16>>(&mut self, c: usize, plane: &[T], stride: usize) {
+        self.reconstruction.pre_filter(c, plane, stride);
+        self.filters.pre_filter(c, plane, stride);
+    }
+
     pub fn contains(&self, area: BlockRect) -> bool {
         self.point.0.wrapping_sub(area.x) < area.width
             && self.point.1.wrapping_sub(area.y) < area.height
@@ -217,6 +224,7 @@ impl HybridVideoDecoder {
             slice: block.slice_index,
             unit: None,
             reconstruction: ReconstructionCapture::new(coded, expected.source_bit_depth),
+            filters: FilterCapture::new(coded, crop),
             duplicate: false,
         };
         let replay = self.decode(session, frame, true, Some(&mut capture), &mut cancelled);
@@ -259,6 +267,8 @@ impl HybridVideoDecoder {
                 return Err("Missing selected reference slot".into());
             }
         }
+        let reconstruction = capture.reconstruction.finish();
+        let filters = capture.filters.finish(map, expected, &reconstruction);
         Ok(PredictionTrace {
             frame,
             slice: slice.sub_unit_id,
@@ -266,7 +276,8 @@ impl HybridVideoDecoder {
             coded,
             block,
             unit,
-            reconstruction: capture.reconstruction.finish(),
+            reconstruction,
+            filters,
         })
     }
 }

@@ -155,6 +155,7 @@ impl Reconstructor {
         preview: Preview<'_>,
         capture_map: bool,
         capture: Option<&mut crate::prediction::Capture>,
+        mut cancelled: impl FnMut() -> bool,
     ) -> ReconstructionResult<Option<AvcBlockMap>> {
         let nal = NalUnit::parse(unit.nal)?;
         let ParsedSlice {
@@ -284,11 +285,17 @@ impl Reconstructor {
                 &unit.lists[0],
             )?;
         }
-        if let Some(mut probe) = probe {
+        if let Some(probe) = probe.as_mut() {
+            if cancelled() {
+                return Err(Invalid("AVC seek cancelled"));
+            }
             probe.pre_filter(&frame, &state);
-            probe.finish(&sh, &pps, &state, &self.dpb, [&l0, &l1]);
         }
         deblock_picture(&mut frame, &state, &pps, &sh);
+        if let Some(mut probe) = probe {
+            probe.deblocked(&frame, &sh);
+            probe.finish(&sh, &pps, &state, &self.dpb, [&l0, &l1]);
+        }
         let crop = BlockRect {
             x: sps.crop.left,
             y: sps.crop.top,
@@ -515,7 +522,7 @@ mod tests {
             strides: [64, 32, 32],
         };
         let error = Reconstructor::default()
-            .decode(partial, preview, false, None)
+            .decode(partial, preview, false, None, || false)
             .unwrap_err();
         assert!(
             error
@@ -555,7 +562,7 @@ mod tests {
                 strides: [64, 32, 32],
                 planes: [&[16; 64 * 46], &[128; 32 * 23], &chroma],
             };
-            let result = decoder.decode(input(), preview, false, None);
+            let result = decoder.decode(input(), preview, false, None, || false);
             if mismatch {
                 assert!(
                     result

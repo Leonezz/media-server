@@ -18,7 +18,11 @@ use gpui_kit::component::{
 use crate::{
     actions::ToggleReviewMode,
     slots::{StageShell, StageSlotContribution},
-    stores::{AppServices, EngineStore, engine_store::PredictionView, viewport::VideoGeometry},
+    stores::{
+        AppServices, EngineStore,
+        engine_store::{PredictionView, TracePage},
+        viewport::VideoGeometry,
+    },
     theme::colors,
 };
 
@@ -271,12 +275,15 @@ pub(super) fn render(
             view.point.0, view.point.1
         )),
         Some(Err(error)) => message(error.clone()),
-        Some(Ok(trace)) if view.show_reconstruction => {
-            super::reconstruction::render(services, trace, view.selection)
-        }
-        Some(Ok(trace)) => match project_prediction(&store.active_tab().session, trace) {
-            Some(report) => detail(services, store, trace, report),
-            None => message("The selected slice is no longer available".into()),
+        Some(Ok(trace)) => match view.page {
+            TracePage::Prediction => match project_prediction(&store.active_tab().session, trace) {
+                Some(report) => detail(services, store, trace, report),
+                None => message("The selected slice is no longer available".into()),
+            },
+            TracePage::Reconstruction => {
+                super::reconstruction::render(services, trace, view.selection)
+            }
+            TracePage::Filters => super::filters::render(services, trace, view.selection),
         },
     };
     let engine = services.engine.clone();
@@ -291,17 +298,20 @@ pub(super) fn render(
     if let Some(Ok(trace)) = &view.result {
         let mut tabs = ButtonGroup::new("trace-page").xsmall();
         for (label, page) in [
-            ("Prediction", None),
-            ("Reconstruction", Some(view.selection)),
+            ("Prediction", TracePage::Prediction),
+            ("Reconstruction", TracePage::Reconstruction),
+            ("Filters", TracePage::Filters),
         ] {
             let engine = services.engine.clone();
-            let selected = page.is_some() == view.show_reconstruction;
+            let selected = page == view.page;
             let button =
                 Button::new(label)
                     .label(label)
                     .selected(selected)
                     .on_click(move |_, _, cx| {
-                        engine.update(cx, |store, cx| store.show_prediction_page(page, cx));
+                        engine.update(cx, |store, cx| {
+                            store.update_trace_view(cx, |active, _| *active = page)
+                        });
                     });
             tabs = tabs.child(if selected {
                 button.primary()

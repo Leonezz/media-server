@@ -13,6 +13,13 @@ use gpui::Context;
 
 use super::{EngineStore, matches_target};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TracePage {
+    Prediction,
+    Reconstruction,
+    Filters,
+}
+
 pub(crate) struct PredictionView {
     key: DecodeKey,
     source: SourceId,
@@ -20,7 +27,7 @@ pub(crate) struct PredictionView {
     stop: Arc<AtomicBool>,
     pub point: (u32, u32),
     pub result: Option<Result<PredictionTrace, String>>,
-    pub show_reconstruction: bool,
+    pub page: TracePage,
     pub selection: ReconstructionSelection,
 }
 
@@ -33,7 +40,7 @@ impl PredictionView {
             stop: Arc::new(AtomicBool::new(false)),
             point,
             result: None,
-            show_reconstruction: false,
+            page: TracePage::Prediction,
             selection: ReconstructionSelection::default(),
         }
     }
@@ -64,21 +71,18 @@ impl EngineStore {
         self.prediction.as_ref().is_some_and(|v| v.result.is_none())
     }
 
-    /// Both pages inspect a single immutable replay. Keep the plane and
-    /// cursors when switching back to the motion decision.
-    pub(crate) fn show_prediction_page(
+    /// All three pages inspect one immutable replay. Keep the plane and
+    /// independent matrix cursors across page switches.
+    pub(crate) fn update_trace_view(
         &mut self,
-        reconstruction: Option<ReconstructionSelection>,
         cx: &mut Context<Self>,
+        update: impl FnOnce(&mut TracePage, &mut ReconstructionSelection),
     ) {
         if let Some(view) = self.prediction.as_mut()
             && matches!(view.result, Some(Ok(_)))
             && !view.stop.load(Ordering::Relaxed)
         {
-            view.show_reconstruction = reconstruction.is_some();
-            if let Some(selection) = reconstruction {
-                view.selection = selection;
-            }
+            update(&mut view.page, &mut view.selection);
             cx.notify();
         }
     }

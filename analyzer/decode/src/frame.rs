@@ -74,7 +74,7 @@ impl DecodedVideoFrame {
         }
     }
 
-    pub fn probe_pixel(&self, x: u32, y: u32) -> Option<PixelSample> {
+    pub(crate) fn yuv_at(&self, x: u32, y: u32) -> Option<[u8; 3]> {
         if x >= self.width || y >= self.height || self.width == 0 || self.height == 0 {
             return None;
         }
@@ -86,7 +86,11 @@ impl DecodedVideoFrame {
         let luma_y = *self.y_plane.get(py * w + px)?;
         let chroma_u = *self.u_plane.get((py / 2) * uv_w + (px / 2))?;
         let chroma_v = *self.v_plane.get((py / 2) * uv_w + (px / 2))?;
+        Some([luma_y, chroma_u, chroma_v])
+    }
 
+    pub fn probe_pixel(&self, x: u32, y: u32) -> Option<PixelSample> {
+        let [luma_y, chroma_u, chroma_v] = self.yuv_at(x, y)?;
         let (r, g, b) = yuv_bt709_to_rgb(luma_y, chroma_u, chroma_v);
         Some(PixelSample {
             x,

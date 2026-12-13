@@ -7,10 +7,12 @@ use analyzer_core::{
         Amvp, CandidateOrigin, Collocated, Decision, MergeCandidate, PredictionUnit, Weight,
         Weighting,
     },
-    reconstruction::{Scan, Transform, TransformKind},
+    reconstruction::{FilterSettings, SaoMerge, Scan, Transform, TransformKind},
 };
 use rusty_h265::{
     ctu::{PartMode, SliceInputs},
+    decoder::{CurrentPicture, FilterScratch},
+    filters::apply_in_loop_filters,
     frame::Plane,
     itx::TransformKind as Inverse,
     slice::SliceHeader,
@@ -59,6 +61,66 @@ struct Probe<'a> {
     merge: Option<Decision>,
     amvp: [Option<Amvp>; 2],
     temporal: Vec<Collocated>,
+}
+
+/// The pinned backend has one public entry point and two independent
+/// picture gates. Run each enabled kernel once on the real picture, keeping
+/// the precomputed edge strengths, offsets and bypass map intact. Only a
+/// traced picture with both stages needs a temporary copy of the CTU flags.
+pub(super) fn filter_picture(
+    cur: &mut CurrentPicture,
+    scratch: &mut FilterScratch,
+    capture: &mut Capture,
+    cancelled: &mut impl FnMut() -> bool,
+) -> rusty_h265::Result<()> {
+    for (c, plane) in cur.pic.planes.iter().enumerate() {
+        capture.pre_filter(c, &plane.data, plane.stride);
+    }
+    let flags = &mut cur.state.ctb_filter;
+    let picture_deblock = flags.iter().any(|f| !f.deblock_disabled);
+    let picture_sao = cur.sps.sao_enabled && flags.iter().any(|f| f.sao_luma || f.sao_chroma);
+    let saved = (picture_deblock && picture_sao).then(|| {
+        let saved = flags.clone();
+        for f in flags {
+            f.sao_luma = false;
+            f.sao_chroma = false;
+        }
+        saved
+    });
+    if picture_deblock {
+        apply_in_loop_filters(cur, scratch);
+    }
+    for (c, plane) in cur.pic.planes.iter().enumerate() {
+        capture.filters.deblocked(c, &plane.data, plane.stride);
+    }
+    if cancelled() {
+        if let Some(original) = saved {
+            cur.state.ctb_filter = original;
+        }
+        return Err(rusty_h265::Error::invalid("HEVC seek cancelled"));
+    }
+
+    if let Some(original) = &saved {
+        for (f, &params) in cur.state.ctb_filter.iter_mut().zip(original) {
+            *f = params;
+            f.deblock_disabled = true;
+        }
+    }
+    if picture_sao {
+        apply_in_loop_filters(cur, scratch);
+    }
+    if let Some(original) = saved {
+        cur.state.ctb_filter = original;
+    }
+    for (c, plane) in cur.pic.planes.iter().enumerate() {
+        capture.filters.after_sao(c, &plane.data, plane.stride);
+    }
+    capture.filters.settings = Some(FilterSettings::Hevc {
+        picture_deblock,
+        picture_sao,
+        merge: capture.filters.sao_merge,
+    });
+    Ok(())
 }
 
 /// The decoder clears only a bounding box in its reusable coefficient buffer.

@@ -198,6 +198,11 @@ blocks can span several cells.
   and CAVLC P slices with 8×8 transforms enabled. A missing reference, unsupported
   syntax or pixel mismatch leaves the OpenH264 preview available with a reason
   in the toolbar. A failed reference disables the map for the rest of that replay.
+  The preview itself can fail on longer runs of reordered B pictures. With
+  openh264 0.9.10, draining after each access unit can exhaust the picture
+  queue (`PrefetchPic`, native error 16384). The inspector requires a verified
+  preview. Substituting the next display-order output can associate a different
+  picture with the selected slice.
 - **HEVC** retains [CTU and CU geometry](decode/src/hevc/blocks.rs)
   from the same decoder that produces the preview. A cell carries the intra mode,
   luma coded-block flag, left and top deblocking strengths and local filter bypass.
@@ -352,8 +357,8 @@ block map against the displayed picture, then checks the selected reference
 slots, candidate arithmetic and every visible 4×4 cell in the reported
 partition, including partially cropped cells. A missing map, unsupported slice,
 damaged picture or disagreement leaves the ordinary preview intact. A
-[trace](core/src/prediction.rs) retains one decision, its inputs and the
-selected reconstruction blocks. Frames, decoder scratch and reference
+[trace](core/src/prediction.rs) retains one decision, its inputs, the
+selected reconstruction blocks and three small filter windows. Frames, decoder scratch and reference
 handles stay with the decoder.
 
 * [AVC](decode/src/avc/trace.rs) captures macroblock and subpartition
@@ -423,6 +428,45 @@ component error while the original presence flags remain available in
 apply. AVC transform bypass is unsupported by the pinned decoder. HEVC
 supports 8-, 10- and 12-bit 4:2:0 here.
 
+### In-loop filters
+
+Open **Trace pixel → Filters** to compare **Y**, **Cb** or **Cr** at native
+precision. **Deblock** compares the reconstructed samples with the deblocked
+samples. HEVC also offers **SAO** (sample adaptive offset) and **Total**
+(final output minus pre-filter). The [projection](app/src/projection/filters.rs)
+computes signed differences and counts changed samples for the active comparison.
+The readout always shows the entire path, including changes that cancel out.
+
+Click or drag in any of the [three matrices](gpui/src/presenters/stage/video/filters.rs)
+to move their shared cursor. **Next change** wraps through nonzero differences
+in raster order. **Locked sample** returns to the gold marker. The slice or
+CTU settings refer to that lock, even when inspecting a neighbor. The
+[canvas](gpui/src/presenters/stage/video/matrix.rs) is shared with Reconstruction.
+Changing pages, stages or components uses the same replay. Each page keeps its
+own sample selection because a filter window can span several transforms.
+
+The [capture](decode/src/filters.rs) adds the crop origin before chroma
+subsampling. Each [window](core/src/reconstruction.rs) covers up to 8×8
+visible samples in coded component coordinates. At the picture edges the
+window shifts inward. The decoder copies just those samples at each boundary.
+
+* [AVC](decode/src/avc/trace.rs) observes the real deblocking call and records
+  the slice disable mode and effective αC0 and β offsets.
+* [HEVC](decode/src/hevc/trace.rs) observes reconstruction, deblocking and SAO
+  after all segments have decoded. The pinned backend exposes one combined
+  call. When both stages are enabled, the replay masks SAO for the first call
+  and deblocking for the second. Each kernel runs once. The replay restores
+  the flags before building the block map or retaining the reference. The
+  [CTU reader](decode/vendor/rusty_h265/ctu.rs) records an explicit left or
+  above SAO merge at the lock. Resolved offsets, bypass and boundary strengths
+  come from the verified block map.
+
+The capture checks sample ranges and agreement with overlapping reconstructed
+blocks, verifies disabled stages and per-sample bypass, then compares the
+output with the displayed YUV planes after bit-depth conversion. A failed
+check leaves the other trace pages available. Ordinary replay, thumbnail
+generation and the primary decoder cursor do not collect these windows.
+
 ### Data ownership and acquisition
 
 | Lifetime | Producer and contract | Consumer |
@@ -432,7 +476,7 @@ supports 8-, 10- and 12-bit 4:2:0 here.
 | Requested GOPs | Runtime aggregates a bounded replay into per-picture status, sparse reference measurements and a reverse index. | Decode and display timeline, direct users, listed candidates and overlap estimates. |
 | Locked prediction unit | Decode replays the picture, copying the decision and inputs for one selected luma position. App resolves the owning slice and final references. | Prediction trace and paired viewer. |
 | Locked reconstruction | Decode copies the selected component blocks, scan positions, inverse stages and native samples during the prediction replay. App projects independent sample and coefficient cursors. | Reconstruction inspector. |
-| Locked filter region (planned) | Copy requested rectangles at the filter boundaries. Keep decoder scratch and DPB handles private. | Filter inspector. |
+| Locked filter region | Decode retains bounded native windows at each filter boundary. App compares stages, computes signed deltas and locates changed samples. | Filters inspector. |
 
 **Request identity.** Bind a detail request to source, revision, track, frame,
 decode generation and requested data. A pixel replay includes all three planes
@@ -466,7 +510,7 @@ inferring transform boundaries from identical cells or pixel changes from filter
 | 3 · GOP and reverse queries (implemented) | [Scan GOPs](#gop-scans-and-reverse-queries), follow direct users, compare decode and display order, inspect reference and prediction overlays and estimate cell overlap. | [Scan tests](runtime/src/reference_scan.rs) cover cross-GOP edges, reordered pictures, zero use, cancellation, damage and range limits. [Store tests](gpui/src/stores/engine_store/scan.rs) cover navigation, appends and late damage. |
 | 4 · Prediction decisions (implemented) | [Inspect reference marking and replay a locked prediction unit](#prediction-decisions). | [AVC](decode/tests/avc.rs) checks subpartitions, prediction rules, Skip and Direct. [HEVC](decode/tests/hevc.rs) checks asymmetric splits, duplicate candidates and unused temporal inputs. Both verify weights and bidirectional motion against ordinary replay. |
 | 5 · Residual and reconstruction (implemented) | [Inspect native samples and coefficients](#residual-and-reconstruction) for the locked Y, Cb and Cr blocks. | [AVC](decode/tests/avc.rs) covers 4×4, 8×8, DC routing, weighted Skip, CAVLC scans and PCM. [HEVC](decode/tests/hevc.rs) covers clipping, uncoded blocks, transform skip, transquant bypass, chroma, 10/12-bit sources and pre-filter differences. |
-| 6 · In-loop filters | Capture AVC samples around [deblocking](decode/src/avc/reconstruct.rs). Instrument the [combined HEVC filter call](decode/src/hevc/reconstruct.rs) to capture pre-filter, post-deblock and post-SAO planes. Compare stages and signed deltas at the same point. | Verify disabled stages are identical and final native samples match ordinary replay before preview conversion. Check edges, bypass and SAO merges on [HEVC fixtures](decode/tests/hevc.rs). |
+| 6 · In-loop filters (implemented) | [Compare native filter stages](#in-loop-filters) and step through changed samples at a locked point. | [AVC](decode/tests/avc.rs) checks inner and macroblock edges and all three disable modes. [HEVC](decode/tests/hevc.rs) checks both merge directions, bypass, disabled stages and native output against ordinary single-call filtering before preview conversion. |
 | 7 · Dependency tracing | For a selected region, record actual reference reads, interpolation taps, intra neighbors and filter inputs. Traverse typed edges under depth and byte limits. Export source identity, coordinates, observations and incomplete paths. | Compare traced inputs to decoder reads on small fixtures. Keep potential dependencies distinct from measured pixel changes. Report the first unsupported stage on an incomplete path. |
 
 For each new observation, compare trace-on and trace-off output, random seeks
