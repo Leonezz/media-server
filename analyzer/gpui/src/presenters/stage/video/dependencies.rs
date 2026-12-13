@@ -10,6 +10,7 @@ use gpui::{
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
+    tooltip::Tooltip,
 };
 
 use super::matrix::component_picker;
@@ -34,7 +35,7 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         let engine = services.engine.clone();
         let button = button
             .selected(limits == next)
-            .disabled(pending.is_some())
+            .disabled(!state.can_replay())
             .on_click(move |_, _, cx| {
                 if limits != next {
                     engine.update(cx, |store, cx| store.follow_dependencies(next, cx));
@@ -245,7 +246,7 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .px_2()
                 .py_1()
                 .text_color(colors::text_secondary())
-                .child(div().w(px(144.)).child("Coded input"))
+                .child(div().w(px(144.)).flex_none().child("Coded input"))
                 .child(div().w(px(54.)).child("Value"))
                 .child(div().flex_1().child("Role / weights"))
                 .child(div().w(px(104.)).child("Source")),
@@ -284,14 +285,18 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .child(read.status)
                 .into_any_element()
         };
+        let position = read.position.clone();
         row()
             .px_2()
             .min_h(px(24.))
             .when(i % 2 == 0, |el| el.bg(colors::bg_panel()))
             .child(
                 div()
+                    .id(("coded-position", index * 256 + i))
                     .w(px(144.))
                     .flex_none()
+                    .truncate()
+                    .tooltip(move |window, cx| Tooltip::new(position.clone()).build(window, cx))
                     .when(read.extended, |el| el.text_color(colors::warn_amber()))
                     .child(read.position),
             )
@@ -401,12 +406,10 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
         );
     } else {
         body = body.child(
-            div().p_2().text_color(colors::text_secondary()).child(
-                state
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "No input observations".into()),
-            ),
+            div()
+                .p_2()
+                .text_color(colors::text_secondary())
+                .child(state.empty_message().to_owned()),
         );
     }
     div()

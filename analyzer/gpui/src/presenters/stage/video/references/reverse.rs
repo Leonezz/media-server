@@ -95,7 +95,7 @@ pub(super) fn controls(
     }
     let region = store.scan_cell(services.viewport.read(cx).video.locked);
     let mut hint = format!(
-        "Decode the current and next GOP on this track, up to {MAX_PICTURES} pictures. Measure which later pictures use this one."
+        "Measure which later pictures use this one. Scan up to {MAX_PICTURES} pictures, including the next GOP when references can cross its boundary."
     );
     if let Some(cell) = region {
         hint.push_str(&format!(

@@ -36,16 +36,19 @@ fn controls(
     services: &AppServices,
     trace: &PredictionTrace,
     selection: ReconstructionSelection,
-    report: &FilterReport,
+    report: Option<&FilterReport>,
 ) -> Div {
     let (x, y) = trace.visible;
-    let side = report.area.width;
-    let depth = trace.reconstruction.bit_depth;
     let mut controls = row().child(component_picker(services, selection)).child(
         div()
             .text_color(colors::warn_amber())
             .child(format!("Pixel ({x}, {y})")),
     );
+    let Some(report) = report else {
+        return controls;
+    };
+    let side = report.area.width;
+    let depth = trace.reconstruction.bit_depth;
     if report.choices.len() > 1 {
         let mut stages = ButtonGroup::new("filter-step").xsmall();
         for &step in report.choices {
@@ -170,9 +173,10 @@ pub(super) fn render(
         .flex_col()
         .gap_1()
         .text_xs();
-    let content = match project_filters(trace, selection) {
+    let report = project_filters(trace, selection);
+    let content = content.child(controls(services, trace, selection, report.as_ref().ok()));
+    let content = match report {
         Ok(report) => {
-            let toolbar = controls(services, trace, selection, &report);
             let side = report.area.width as usize;
             let (locked, selected) = (report.locked, report.selected);
             let color = if selected == locked {
@@ -204,7 +208,6 @@ pub(super) fn render(
                 )
             });
             content
-                .child(toolbar)
                 .child(
                     row()
                         .child(div().text_color(color).child(report.sample))

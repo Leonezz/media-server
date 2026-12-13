@@ -29,7 +29,7 @@ use crate::{
     theme::colors,
 };
 
-pub(super) fn buttons(services: &AppServices, video: &VideoViewport) -> AnyElement {
+pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bool) -> AnyElement {
     const MODES: [(BlockOverlay, &str, &str); 4] = [
         (
             BlockOverlay::Grid,
@@ -53,7 +53,7 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport) -> AnyEleme
         ),
     ];
     let selected = video.blocks;
-    if video.viewport_width() < px(580.) {
+    if compact {
         let viewport = services.viewport.clone();
         let label = MODES
             .iter()

@@ -82,7 +82,7 @@ impl StageShell {
 
 impl RenderOnce for StageShell {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let mut header = PanelHeader::new();
+        let mut header = PanelHeader::new().scrollable();
         for el in self.header_left {
             header = header.left(el);
         }

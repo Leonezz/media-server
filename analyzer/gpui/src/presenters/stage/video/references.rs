@@ -166,13 +166,11 @@ fn missing(graph: &ReferenceGraph<'_>, slot: String, compact: bool) -> AnyElemen
 }
 
 fn initial_view(tab: &SessionState, graph: &ReferenceGraph<'_>) -> ReferenceViewport {
-    ReferenceViewport {
-        source: tab.session.source_id,
-        frame: graph.frame,
-        slice: graph.slice().map(|s| s.sub_unit_id),
-        pages: [0, 0],
-        show_all_candidates: false,
-    }
+    ReferenceViewport::new(
+        tab.session.source_id,
+        graph.frame,
+        graph.slice().map(|s| s.sub_unit_id),
+    )
 }
 
 pub(super) fn render_strip(
@@ -513,14 +511,11 @@ pub(super) fn render_graph(
     tab: &SessionState,
     graph: &ReferenceGraph<'_>,
     usage: Option<&ReferenceUsage>,
-    mut view: ReferenceViewport,
+    view: ReferenceViewport,
     contributions: Vec<StageSlotContribution>,
     cx: &App,
 ) -> AnyElement {
-    let current = initial_view(tab, graph);
-    if view.frame != current.frame || view.slice != current.slice {
-        view = current;
-    }
+    let view = view.follow(graph.frame, graph.slice().map(|s| s.sub_unit_id));
     let viewport = services.viewport.clone();
     let store = services.engine.read(cx);
     let scan = store.active_reference_scan();

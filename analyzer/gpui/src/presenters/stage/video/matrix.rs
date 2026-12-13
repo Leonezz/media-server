@@ -67,7 +67,10 @@ struct Scale {
 }
 
 impl Scale {
-    fn new(signed: bool, values: &[i32], depth: u8) -> Self {
+    fn new(signed: bool, values: &[i32], depth: u8) -> Option<Self> {
+        if !(1..32).contains(&depth) {
+            return None;
+        }
         let peak = if signed {
             values
                 .iter()
@@ -78,10 +81,10 @@ impl Scale {
         } else {
             (1u32 << depth) - 1
         };
-        Self {
+        Some(Self {
             signed,
             peak: peak as f32,
-        }
+        })
     }
 
     fn color(self, value: i32) -> (Hsla, Hsla) {
@@ -114,6 +117,9 @@ impl Scale {
 }
 
 fn hit(bounds: Bounds<Pixels>, position: Point<Pixels>, n: usize) -> Option<usize> {
+    if bounds.is_empty() || n == 0 {
+        return None;
+    }
     let col = f32::from(position.x - bounds.origin.x) / f32::from(bounds.size.width);
     let row = f32::from(position.y - bounds.origin.y) / f32::from(bounds.size.height);
     if !(0.0..1.0).contains(&col) || !(0.0..1.0).contains(&row) {
@@ -132,15 +138,20 @@ struct GridWindow {
 }
 
 impl GridWindow {
-    fn new(stride: usize, selected: usize, zoom: bool) -> Self {
+    fn new(stride: usize, count: usize, selected: usize, zoom: bool) -> Option<Self> {
+        let pixels = stride.checked_mul(stride)?;
+        if selected >= pixels || count < pixels {
+            return None;
+        }
         let side = if zoom { stride.min(4) } else { stride };
-        let x = selected % stride / side * side;
-        let y = selected / stride / side * side;
-        Self {
+        let origin = |i: usize| (i / side * side).min(stride - side);
+        let x = origin(selected % stride);
+        let y = origin(selected / stride);
+        Some(Self {
             stride,
             side,
             start: y * stride + x,
-        }
+        })
     }
 
     fn raster(self, i: usize) -> usize {
@@ -150,7 +161,7 @@ impl GridWindow {
     fn local(self, i: usize) -> Option<usize> {
         let offset = i.checked_sub(self.start)?;
         let (x, y) = (offset % self.stride, offset / self.stride);
-        (x < self.side && y < self.side).then_some(y * self.side + x)
+        (x < self.side && y < self.side).then(|| y * self.side + x)
     }
 }
 
@@ -205,10 +216,21 @@ impl Grid {
         depth: u8,
         on_select: impl Fn(usize, &mut App) + Clone + 'static,
     ) -> impl IntoElement {
-        let scale = Scale::new(signed, &self.values, depth);
+        let panel = div()
+            .w(px(self.width))
+            .h(px(self.height))
+            .flex_none()
+            .bg(colors::bg_canvas());
+        let (Some(scale), Some(view)) = (
+            Scale::new(signed, &self.values, depth),
+            GridWindow::new(self.side, self.values.len(), self.selected, self.zoom),
+        ) else {
+            return panel
+                .text_color(colors::warn_amber())
+                .child("Matrix unavailable");
+        };
         let bounds = Rc::new(Cell::new(None));
         let target = bounds.clone();
-        let view = GridWindow::new(self.side, self.selected, self.zoom);
         let n = view.side;
         let values = self.values;
         let separate_dc = self.separate_dc;
@@ -222,12 +244,8 @@ impl Grid {
             }
         };
         let down = inspect.clone();
-        div()
-            .w(px(self.width))
-            .h(px(self.height))
-            .flex_none()
+        panel
             .cursor_crosshair()
-            .bg(colors::bg_canvas())
             .on_mouse_down(MouseButton::Left, move |ev, _, cx| down(ev.position, cx))
             .on_mouse_move(move |ev, _, cx| {
                 if ev.pressed_button == Some(MouseButton::Left) {
@@ -310,7 +328,7 @@ fn legend(color: Hsla, label: &'static str) -> impl IntoElement {
 }
 
 pub(super) fn sign_key() -> impl IntoElement {
-    let signed = Scale::new(true, &[-1, 1], 8);
+    let signed = Scale::new(true, &[-1, 1], 8).unwrap();
     div()
         .flex()
         .gap_3()
@@ -340,17 +358,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_grid_inputs_do_not_reach_paint_or_hit_testing() {
+        for (side, count, selected) in [(0, 0, 0), (4, 15, 0), (4, 16, 16), (usize::MAX, 0, 0)] {
+            assert!(GridWindow::new(side, count, selected, true).is_none());
+        }
+        for depth in [0, 32, u8::MAX] {
+            assert!(Scale::new(false, &[0], depth).is_none());
+        }
+    }
+
+    #[test]
     fn zoomed_indices_follow_the_selected_tile_without_wrapping_rows() {
-        for n in [2, 4, 8, 16, 32, 64] {
+        for n in [1, 2, 4, 5, 7, 8, 9, 16, 32, 64] {
             for selected in 0..n * n {
-                let view = GridWindow::new(n, selected, true);
+                let view = GridWindow::new(n, n * n, selected, true).unwrap();
                 assert_eq!(view.raster(view.local(selected).unwrap()), selected);
                 for i in 0..view.side * view.side {
+                    assert!(view.raster(i) < n * n);
                     assert_eq!(view.local(view.raster(i)), Some(i));
                 }
             }
         }
-        let view = GridWindow::new(8, 47, true);
+        let view = GridWindow::new(8, 64, 47, true).unwrap();
         assert_eq!(view.raster(0), 36);
         assert_eq!(view.local(40), None);
         assert_eq!(view.local(35), None);
@@ -359,9 +388,9 @@ mod tests {
 
     #[test]
     fn signed_and_unsigned_legend_endpoints_match_the_native_matrix() {
-        let signed = Scale::new(true, &[-10, 0, 10], 10);
+        let signed = Scale::new(true, &[-10, 0, 10], 10).unwrap();
         assert_ne!(signed.color(-10).0, signed.color(10).0);
-        let samples = Scale::new(false, &[0, 255], 10);
+        let samples = Scale::new(false, &[0, 255], 10).unwrap();
         assert_eq!(samples.color(0).0, rgb(0).into());
         assert_eq!(samples.color(1023).0, rgb(0xffffff).into());
         assert_ne!(samples.color(255).0, samples.color(1023).0);

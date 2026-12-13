@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
-    div, px,
+    AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use smallvec::SmallVec;
 
@@ -56,6 +56,7 @@ impl RenderOnce for KeyValueRow {
 pub struct PanelHeader {
     left: SmallVec<[AnyElement; 4]>,
     right: SmallVec<[AnyElement; 4]>,
+    scrollable: bool,
 }
 
 impl PanelHeader {
@@ -63,11 +64,17 @@ impl PanelHeader {
         Self {
             left: SmallVec::new(),
             right: SmallVec::new(),
+            scrollable: false,
         }
     }
 
     pub fn left(mut self, element: impl IntoElement) -> Self {
         self.left.push(element.into_any_element());
+        self
+    }
+
+    pub fn scrollable(mut self) -> Self {
+        self.scrollable = true;
         self
     }
 
@@ -79,7 +86,7 @@ impl PanelHeader {
 
 impl RenderOnce for PanelHeader {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        div()
+        let row = div()
             .h(px(34.))
             .w_full()
             .px_2()
@@ -89,8 +96,18 @@ impl RenderOnce for PanelHeader {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .child(div().flex().items_center().gap_2().children(self.left))
-            .child(div().flex().items_center().gap_1().children(self.right))
+            .gap_2();
+        let left = div().flex().items_center().gap_2().children(self.left);
+        let right = div().flex().items_center().gap_1().children(self.right);
+        if self.scrollable {
+            row.id("panel-header-scroll")
+                .overflow_x_scroll()
+                .flex_none()
+                .child(left.flex_none().whitespace_nowrap())
+                .child(right.flex_none().whitespace_nowrap())
+                .into_any_element()
+        } else {
+            row.child(left).child(right).into_any_element()
+        }
     }
 }

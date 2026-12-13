@@ -198,7 +198,8 @@ impl EngineStore {
     /// Repainting and moving the probe never schedule work.
     pub(crate) fn active_reference(&self) -> Option<ReferenceView<'_>> {
         let pair = self.reference.as_ref()?;
-        if !pair.current(self.active_tab(), self.active_channel_view())
+        if self.engine.secondary_tab().is_some()
+            || !pair.current(self.active_tab(), self.active_channel_view())
             || !matches!(self.active_decode_state(), Some(DecodeState::Ready(_)))
         {
             return None;
@@ -213,6 +214,9 @@ impl EngineStore {
     }
 
     pub fn compare_reference(&mut self, slot: ReferenceSlot, cx: &mut Context<Self>) {
+        if self.engine.secondary_tab().is_some() {
+            return;
+        }
         let Some(primary) = self.frame_for(self.active_tab()) else {
             return;
         };
@@ -221,9 +225,21 @@ impl EngineStore {
         }
     }
 
+    fn take_reference(&mut self) -> Option<ReferencePair> {
+        let pair = self.reference.take()?;
+        self.reference_decode.close(pair.primary.session_id);
+        Some(pair)
+    }
+
+    fn reference_is_stale(&self) -> bool {
+        self.reference.as_ref().is_some_and(|pair| {
+            self.engine.secondary_tab().is_some()
+                || !pair.current(self.active_tab(), self.active_channel_view())
+        })
+    }
+
     pub fn clear_reference(&mut self, cx: &mut Context<Self>) {
-        if let Some(pair) = self.reference.take() {
-            self.reference_decode.close(pair.primary.session_id);
+        if let Some(pair) = self.take_reference() {
             for image in pair.frame.into_iter().flat_map(DisplayFrame::images) {
                 cx.drop_image(image, None);
             }
@@ -249,6 +265,9 @@ impl EngineStore {
     }
 
     fn queue_reference(&mut self, primary: DecodeKey, slot: ReferenceSlot) -> Option<DisplayFrame> {
+        if self.engine.secondary_tab().is_some() {
+            return None;
+        }
         let tab = self.engine.active_tab();
         let target = slot.target(tab.session.picture_references(primary.frame_id)?)?;
         let DecodeMode::Video(channel) = primary.mode else {
@@ -301,6 +320,9 @@ impl EngineStore {
     }
 
     fn publish_reference(&mut self, result: RenderedPicture) -> bool {
+        if self.engine.secondary_tab().is_some() {
+            return false;
+        }
         let channel = self.active_channel_view();
         let Some(pair) = &mut self.reference else {
             return false;
@@ -410,6 +432,7 @@ impl EngineStore {
         cx: &mut Context<Self>,
     ) {
         self.decode.close(sid);
+        self.reference_decode.close(sid);
         if let Some(handle) = self.live_handles.remove(&sid) {
             handle.stop();
         }
@@ -457,7 +480,9 @@ impl EngineStore {
                 .filter(|f| matches_target(tab, f.key))
                 .map(|f| f.picture.clone());
             self.decode.enqueue(key, tab.session.clone(), cached);
-            if let Some(pair) = &self.reference {
+            if self.engine.secondary_tab().is_none()
+                && let Some(pair) = &self.reference
+            {
                 self.request_reference(key, pair.slot, cx);
             }
             self.start_decodes(cx);
@@ -484,9 +509,7 @@ impl EngineStore {
             self.engine.secondary_tab().is_some(),
         );
         self.reconcile_prediction();
-        if let Some(pair) = &self.reference
-            && !pair.current(self.active_tab(), self.active_channel_view())
-        {
+        if self.reference_is_stale() {
             self.clear_reference(cx);
         }
         self.decode.retain(|key| {
@@ -1020,6 +1043,56 @@ mod tests {
     use analyzer_core::{
         ByteSource, EntityAnchor, FrameKind, SessionBuilder, SessionOrigin, demo, ingest,
     };
+
+    #[test]
+    fn comparing_tabs_discards_the_pair_and_cancels_its_in_flight_decode() {
+        let open = || {
+            let source = ByteSource::from_bytes(
+                "test.h265",
+                include_bytes!("../../../decode/tests/translation.h265")
+                    .as_slice()
+                    .into(),
+            );
+            let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+            ("video".into(), None, PreparedSession::new(session))
+        };
+        let mut store = EngineStore::new(vec![open(), open()]);
+        let frame_id = FrameId(4);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)));
+        let other = store
+            .engine
+            .tabs
+            .iter()
+            .find(|t| t.id != store.engine.active_tab)
+            .unwrap()
+            .id;
+        let key = DecodeKey {
+            session_id: store.engine.active_tab,
+            frame_id,
+            decode_gen: store.active_tab().decode_gen,
+            mode: DecodeMode::Video(store.active_channel_view()),
+        };
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 0,
+        };
+        store.queue_reference(key, slot);
+        let done = store.reference_decode.next_reference_job().unwrap().run();
+        assert!(!store.reference_is_stale());
+        store
+            .engine
+            .reduce(AppCommand::SetSecondaryTab(Some(other)));
+        assert!(store.reference_is_stale());
+        assert!(store.take_reference().is_some());
+        assert!(store.reference_decode.finish(done).is_none());
+        store.queue_reference(key, slot);
+        assert!(store.reference_decode.next_reference_job().is_none());
+        store.engine.reduce(AppCommand::SetSecondaryTab(None));
+        assert!(store.reference.is_none());
+    }
 
     #[test]
     fn paired_replay_shares_a_target_across_slices_but_rejects_late_damage() {

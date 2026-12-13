@@ -341,7 +341,11 @@ fn render_video_stage(
         );
     if let Some(frame) = decoded {
         if frame.blocks.is_some() {
-            shell = shell.header_left(blocks::buttons(services, &vp.video));
+            shell = shell.header_left(blocks::buttons(
+                services,
+                &vp.video,
+                vp.compact_overlay.get(),
+            ));
         } else if let Some(reason) = frame.block_error.clone() {
             shell = shell.header_left(
                 div()
@@ -648,8 +652,11 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
         .gap_1()
         .child(
             div()
+                .id("video-probe-controls")
                 .w_full()
                 .h(px(24.))
+                .flex_none()
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -683,7 +690,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                         div()
                             .id("probe-values")
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(76.))
                             .truncate()
                             .text_color(colors::text_secondary())
                             .child(values.clone())
@@ -707,6 +714,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                 .when_some(trace_point, |el, point| {
                     el.child(
                         Button::new("trace-prediction")
+                            .flex_none()
                             .label("Trace pixel")
                             .tooltip(
                                 "Inspect prediction, reconstruction, loop filters and sample dependencies",
@@ -722,6 +730,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                 .when(locked && vp.video.can_pan(), |el| {
                     el.child(
                         Button::new("probe-center")
+                            .flex_none()
                             .label("Center")
                             .tooltip("Bring the locked pixel into view")
                             .xsmall()
@@ -734,6 +743,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                 .when(locked, |el| {
                     el.child(
                         Button::new("probe-unlock")
+                            .flex_none()
                             .label("Unlock")
                             .tooltip("Resume sampling under the pointer")
                             .xsmall()

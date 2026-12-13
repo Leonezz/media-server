@@ -102,8 +102,8 @@ impl ScanState {
         }
     }
 
-    fn finish(&mut self, tab: &SessionState, scan: ReferenceScan) {
-        self.reconcile(tab, false);
+    fn finish(&mut self, tab: &SessionState, comparing_tabs: bool, scan: ReferenceScan) {
+        self.reconcile(tab, comparing_tabs);
         if let Self::Running(job) = std::mem::take(self)
             && !job.discard
             && job.anchor == scan.anchor
@@ -143,6 +143,9 @@ impl EngineStore {
         region: Option<BlockRect>,
         cx: &mut Context<Self>,
     ) {
+        if self.engine.secondary_tab().is_some() {
+            return;
+        }
         let tab = self.engine.active_tab();
         let Some(stop) = self.scan.begin(tab, anchor) else {
             return;
@@ -156,7 +159,11 @@ impl EngineStore {
                 })
                 .await;
             let _ = this.update(cx, |store, cx| {
-                store.scan.finish(store.engine.active_tab(), result);
+                store.scan.finish(
+                    store.engine.active_tab(),
+                    store.engine.secondary_tab().is_some(),
+                    result,
+                );
                 cx.notify();
             });
         })
@@ -221,7 +228,7 @@ mod tests {
         let result = scan_references(&store.active_tab().session, anchor, None, || false);
         store.engine.active_tab_mut().session =
             Arc::new(builder.snapshot_appended(source.clone(), &mut draft));
-        store.scan.finish(store.engine.active_tab(), result);
+        store.scan.finish(store.engine.active_tab(), false, result);
         assert_eq!(
             store.active_reference_scan().unwrap().users(anchor),
             &[FrameId(4), FrameId(5)]
@@ -244,6 +251,18 @@ mod tests {
     }
 
     #[test]
+    fn entering_tab_comparison_before_publication_discards_the_scan() {
+        let (_, _, _, mut store) = fixture();
+        let anchor = FrameId(3);
+        let stop = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
+        let result = scan_references(&store.active_tab().session, anchor, None, || false);
+        store.scan.finish(store.engine.active_tab(), true, result);
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(store.active_reference_scan().is_none());
+        assert!(!store.scan_running());
+    }
+
+    #[test]
     fn manual_stop_publishes_partial_evidence_but_seek_and_return_rejects_a_late_reply() {
         let (_, _, _, mut store) = fixture();
         let anchor = FrameId(3);
@@ -253,7 +272,7 @@ mod tests {
         let partial = scan_references(&store.active_tab().session, anchor, None, || {
             stop.load(Ordering::Relaxed)
         });
-        store.scan.finish(store.engine.active_tab(), partial);
+        store.scan.finish(store.engine.active_tab(), false, partial);
         assert!(store.active_reference_scan().unwrap().cancelled);
         let old = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
         let result = scan_references(&store.active_tab().session, anchor, None, || false);
@@ -266,7 +285,7 @@ mod tests {
                 .begin(store.engine.active_tab(), anchor)
                 .is_none()
         );
-        store.scan.finish(store.engine.active_tab(), result);
+        store.scan.finish(store.engine.active_tab(), false, result);
         assert!(store.active_reference_scan().is_none());
         assert!(!store.scan_running());
     }

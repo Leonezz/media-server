@@ -29,8 +29,7 @@ pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemC
     right + TIMELINE_PAD_X
 }
 
-/// Follow jumps within one recording. Paging belongs to a particular slice,
-/// including when a live snapshot adds more reverse links to a pinned frame.
+/// The left column follows the active slice. The right column follows the picture.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceViewport {
     pub source: SourceId,
@@ -40,12 +39,37 @@ pub struct ReferenceViewport {
     pub show_all_candidates: bool,
 }
 
+impl ReferenceViewport {
+    pub(crate) fn new(source: SourceId, frame: FrameId, slice: Option<SubUnitId>) -> Self {
+        Self {
+            source,
+            frame,
+            slice,
+            pages: [0, 0],
+            show_all_candidates: false,
+        }
+    }
+
+    pub(crate) fn follow(mut self, frame: FrameId, slice: Option<SubUnitId>) -> Self {
+        if self.frame != frame {
+            return Self::new(self.source, frame, slice);
+        }
+        if self.slice != slice {
+            self.slice = slice;
+            self.pages[0] = 0;
+        }
+        self
+    }
+}
+
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
 ///
 /// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and horizontal
 /// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
     pub video: VideoViewport,
+    /// Measure the entire stage, even when the paired pictures split its canvas.
+    pub compact_overlay: Rc<Cell<bool>>,
     pub show_histogram: bool,
     pub show_audio_spectrum: bool,
     pub last_consumed_scroll_seq: u64,
@@ -64,6 +88,7 @@ impl Default for ViewportStore {
     fn default() -> Self {
         Self {
             video: VideoViewport::default(),
+            compact_overlay: Rc::default(),
             show_histogram: false,
             show_audio_spectrum: false,
             last_consumed_scroll_seq: 0,
@@ -220,10 +245,6 @@ struct VideoDrag {
 }
 
 impl VideoViewport {
-    pub(crate) fn viewport_width(&self) -> Pixels {
-        self.viewport.size.width
-    }
-
     pub fn layout(&mut self, viewport: Bounds<Pixels>, dims: (u32, u32), device_scale: f32) {
         if (self.viewport, self.dims, self.device_scale) == (viewport, dims, device_scale) {
             return;
@@ -453,7 +474,19 @@ pub(crate) struct VideoGeometry {
 impl VideoGeometry {
     /// Center the visible coding unit in the prediction detail without
     /// moving the primary picture or changing its zoom.
-    pub(crate) fn fit_block(viewport: Bounds<Pixels>, dims: (u32, u32), block: BlockRect) -> Self {
+    pub(crate) fn fit_block(
+        viewport: Bounds<Pixels>,
+        dims: (u32, u32),
+        block: BlockRect,
+    ) -> Option<Self> {
+        if viewport.is_empty()
+            || dims.0 == 0
+            || dims.1 == 0
+            || block.width == 0
+            || block.height == 0
+        {
+            return None;
+        }
         let scale = (f32::from(viewport.size.width) / block.width as f32)
             .min(f32::from(viewport.size.height) / block.height as f32)
             * 0.8;
@@ -462,11 +495,11 @@ impl VideoGeometry {
             edge(block.x) + edge(block.width) / 2.,
             edge(block.y) + edge(block.height) / 2.,
         );
-        Self {
+        Some(Self {
             bounds: Bounds::new(viewport.center() - offset, size(edge(dims.0), edge(dims.1))),
             scale,
             dims,
-        }
+        })
     }
 
     /// Block edges and pixel centers share the same snapped image origin.
@@ -528,6 +561,31 @@ mod tests {
     }
 
     #[test]
+    fn slice_steps_preserve_reverse_links_and_picture_steps_forget_both_pages() {
+        use analyzer_core::{AnalysisSession, ByteSource, InputFormat};
+        let bytes = include_bytes!("../../../decode/tests/translation.h265");
+        let session = AnalysisSession::from_source(
+            ByteSource::from_bytes("translation.h265", bytes.as_slice().into()),
+            InputFormat::AnnexBHevc,
+        )
+        .unwrap();
+        let first = Some(SubUnitId(3));
+        let mut view = ReferenceViewport::new(session.source_id, FrameId(3), first);
+        view.pages = [1, 2];
+        view.show_all_candidates = true;
+        assert!(view.follow(FrameId(3), first) == view);
+        for slice in [Some(SubUnitId(4)), None, first] {
+            view = view.follow(FrameId(3), slice);
+            assert_eq!(view.pages, [0, 2]);
+            assert!(view.show_all_candidates);
+        }
+        view.pages[0] = 1;
+        view = view.follow(FrameId(4), None).follow(FrameId(3), first);
+        assert_eq!(view.pages, [0, 0]);
+        assert!(!view.show_all_candidates);
+    }
+
+    #[test]
     fn prediction_detail_centers_the_visible_unit_and_keeps_an_edge_sample_in_view() {
         let viewport = Bounds::new(point(px(20.), px(80.)), size(px(144.), px(100.)));
         let parent = BlockRect {
@@ -536,7 +594,21 @@ mod tests {
             width: 14,
             height: 14,
         };
-        let geometry = VideoGeometry::fit_block(viewport, (62, 46), parent);
+        let fit = VideoGeometry::fit_block;
+        assert!(fit(Bounds::default(), (62, 46), parent).is_none());
+        for dims in [(0, 46), (62, 0)] {
+            assert!(fit(viewport, dims, parent).is_none());
+        }
+        for block in [
+            BlockRect { width: 0, ..parent },
+            BlockRect {
+                height: 0,
+                ..parent
+            },
+        ] {
+            assert!(fit(viewport, (62, 46), block).is_none());
+        }
+        let geometry = fit(viewport, (62, 46), parent).unwrap();
         let coding = geometry.block_bounds(parent);
         assert!((f32::from(coding.center().x - viewport.center().x)).abs() < 0.001);
         assert!((f32::from(coding.center().y - viewport.center().y)).abs() < 0.001);

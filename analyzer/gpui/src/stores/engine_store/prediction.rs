@@ -40,6 +40,20 @@ pub(crate) struct DependencyView {
 }
 
 impl DependencyView {
+    pub fn can_replay(&self) -> bool {
+        self.graph.is_some() && self.pending.is_none()
+    }
+
+    pub fn empty_message(&self) -> &str {
+        if self.stopping() {
+            "Stopping…"
+        } else if self.pending.is_some() {
+            "Replaying inputs…"
+        } else {
+            self.error.as_deref().unwrap_or("No input observations")
+        }
+    }
+
     pub fn pending(&self) -> Option<Limits> {
         self.pending.as_ref().map(|(limits, _)| *limits)
     }
@@ -131,9 +145,17 @@ impl Drop for PredictionView {
 
 impl EngineStore {
     pub(crate) fn active_prediction(&self) -> Option<&PredictionView> {
+        if self.engine.secondary_tab().is_some() {
+            return None;
+        }
         self.prediction
             .as_ref()
             .filter(|v| v.current(self.active_tab()))
+    }
+
+    fn active_prediction_mut(&mut self) -> Option<&mut PredictionView> {
+        self.active_prediction()?;
+        self.prediction.as_mut()
     }
 
     pub(crate) fn prediction_busy(&self) -> bool {
@@ -150,9 +172,8 @@ impl EngineStore {
         update: impl FnOnce(&mut TracePage, &mut ReconstructionSelection),
     ) {
         let session = self.active_tab().session.clone();
-        if let Some(view) = self.prediction.as_mut()
+        if let Some(view) = self.active_prediction_mut()
             && let Some(Ok(trace)) = view.result.as_ref()
-            && !view.stop.load(Ordering::Relaxed)
         {
             let previous = view.selection.component;
             update(&mut view.page, &mut view.selection);
@@ -192,7 +213,7 @@ impl EngineStore {
         }) {
             self.prediction_replay = None;
         }
-        if self.engine.secondary_tab().is_some() || self.active_prediction().is_none() {
+        if self.active_prediction().is_none() {
             self.cancel_prediction();
         }
     }
@@ -203,7 +224,7 @@ impl EngineStore {
     }
 
     pub(crate) fn select_dependency(&mut self, node: usize, cx: &mut Context<Self>) {
-        if let Some(view) = self.prediction.as_mut()
+        if let Some(view) = self.active_prediction_mut()
             && view
                 .dependencies
                 .graph
@@ -223,7 +244,7 @@ impl EngineStore {
     }
 
     pub(crate) fn restore_dependencies(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = self.prediction.as_mut() {
+        if let Some(view) = self.active_prediction_mut() {
             view.dependencies.restore();
             cx.notify();
         }
@@ -249,13 +270,13 @@ impl EngineStore {
 
     pub(crate) fn follow_dependencies(&mut self, limits: Limits, cx: &mut Context<Self>) {
         let session = self.active_tab().session.clone();
-        let Some(view) = self.prediction.as_mut() else {
+        let Some(view) = self.active_prediction_mut() else {
             return;
         };
         let Some(Ok(trace)) = view.result.as_ref() else {
             return;
         };
-        if view.stop.load(Ordering::Relaxed) || view.dependencies.pending.is_some() {
+        if !view.dependencies.can_replay() {
             return;
         }
         let component = view.selection.component;
@@ -284,9 +305,12 @@ impl EngineStore {
         task: impl FnOnce(&AtomicBool) -> Result<DependencyGraph, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = self.prediction.as_mut() else {
+        let Some(view) = self.active_prediction_mut() else {
             return;
         };
+        if !view.dependencies.can_replay() {
+            return;
+        }
         let token = Arc::new(AtomicBool::new(false));
         view.dependencies.pending = Some((limits, token.clone()));
         view.dependencies.error = None;
@@ -444,6 +468,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_initial_graph_preserves_the_error_and_cannot_trigger_replay() {
+        let mut state = DependencyView::default();
+        state.publish(Err("No chroma inputs".into()));
+        assert!(!state.can_replay());
+        assert_eq!(state.empty_message(), "No chroma inputs");
+        state.pending = Some((Limits::default(), Arc::new(AtomicBool::new(false))));
+        assert_eq!(state.empty_message(), "Replaying inputs…");
+        state.stop();
+        assert_eq!(state.empty_message(), "Stopping…");
+        state.pending = None;
+        assert_eq!(state.empty_message(), "No chroma inputs");
+    }
+
+    #[test]
     fn stopped_and_stale_dependency_workers_cannot_replace_the_visible_graph() {
         let bytes = include_bytes!("../../../../decode/tests/translation.h265");
         let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
@@ -494,7 +532,9 @@ mod tests {
                 .limits
                 .depth
         };
+        assert!(store.active_prediction().unwrap().dependencies.can_replay());
         let cancelled = pending(&mut store);
+        assert!(!store.active_prediction().unwrap().dependencies.can_replay());
         store.active_prediction().unwrap().dependencies.stop();
         assert!(store.prediction_busy());
         store.finish_dependencies(&cancelled, Ok(deeper.clone()));
@@ -565,6 +605,7 @@ mod tests {
         assert!(store.prediction.is_none());
         begin(&mut store);
         store.engine.reduce(select(3));
+        assert!(store.active_prediction_mut().is_none());
         store.reconcile_prediction();
         store.engine.reduce(select(4));
         store.finish_prediction(Err("Late".into()));

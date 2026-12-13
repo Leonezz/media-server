@@ -101,10 +101,12 @@ fn matrix_panel(
     }
     let heading = div()
         .w_full()
+        .min_w_0()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_1()
-        .child(div().flex_1().child(matrix.heading.clone()))
+        .child(div().flex_1().min_w_0().child(matrix.heading.clone()))
         .when(matrix.side > 4, |el| {
             let mut next = selection;
             let zoom = if samples {

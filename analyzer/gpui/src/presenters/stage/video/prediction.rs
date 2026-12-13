@@ -3,7 +3,7 @@
 use analyzer_app::{
     AppCommand, DecisionGroup, DecisionLink, PredictionReport, WorkspaceMode, project_prediction,
 };
-use analyzer_core::{EntityAnchor, prediction::PredictionTrace};
+use analyzer_core::{EntityAnchor, FrameId, prediction::PredictionTrace};
 use analyzer_decode::DecodeState;
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, InteractiveElement, IntoElement, ParentElement,
@@ -11,7 +11,7 @@ use gpui::{
     prelude::FluentBuilder, px, size,
 };
 use gpui_kit::component::{
-    Selectable as _, Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
 };
 
@@ -45,6 +45,7 @@ fn detail_image(store: &EngineStore, trace: &PredictionTrace) -> Option<AnyEleme
                 canvas(
                     move |bounds, _, _| VideoGeometry::fit_block(bounds, dims, parent),
                     move |_, geometry, window, _| {
+                        let Some(geometry) = geometry else { return };
                         let bounds = geometry.bounds;
                         let _ = window.paint_image(
                             bounds,
@@ -58,6 +59,9 @@ fn detail_image(store: &EngineStore, trace: &PredictionTrace) -> Option<AnyEleme
                             (parent, colors::accent_blue()),
                             (part, colors::config_cyan()),
                         ] {
+                            if area.width == 0 || area.height == 0 {
+                                continue;
+                            }
                             window.paint_quad(outline(
                                 geometry.block_bounds(area),
                                 color,
@@ -254,6 +258,15 @@ fn detail(
         .into_any_element()
 }
 
+fn slice_label(root: FrameId, target: FrameId, index: Option<usize>) -> String {
+    let label = index.map_or_else(|| "Slice".to_string(), |i| format!("Slice {}", i + 1));
+    if root == target {
+        label
+    } else {
+        format!("#{} · {label}", target.0)
+    }
+}
+
 pub(super) fn render(
     services: &AppServices,
     view: &PredictionView,
@@ -329,21 +342,25 @@ pub(super) fn render(
             .as_ref()
             .filter(|_| view.page == TracePage::Dependencies)
             .and_then(|graph| graph.nodes.get(view.dependencies.selected));
-        let target = EntityAnchor::SubUnit(selected.map_or(trace.slice, |node| node.slice));
-        let slice = selected
-            .and_then(|node| {
-                store
-                    .active_tab()
-                    .session
-                    .picture_references(node.address.frame)?
+        let session = &store.active_tab().session;
+        let (frame, unit, index) = if let Some(node) = selected {
+            let frame = node.address.frame;
+            let index = session.picture_references(frame).and_then(|picture| {
+                picture
                     .slices
                     .iter()
                     .position(|s| s.sub_unit_id == node.slice)
-            })
-            .unwrap_or(trace.block.slice_index);
+            });
+            (frame, node.slice, index)
+        } else {
+            (trace.frame, trace.slice, Some(trace.block.slice_index))
+        };
+        let target = EntityAnchor::SubUnit(unit);
+        let valid = session.sub_unit(unit).is_some_and(|s| s.frame_id == frame);
         shell = shell.header_right(
             Button::new("prediction-slice")
-                .label(format!("Slice {}", slice + 1))
+                .label(slice_label(trace.frame, frame, index))
+                .disabled(!valid)
                 .tooltip("Inspect the slice that owns this sample")
                 .xsmall()
                 .outline()
@@ -358,4 +375,16 @@ pub(super) fn render(
         );
     }
     shell.with_contributions(contributions).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_slices_identify_their_picture_without_guessing_the_index() {
+        assert_eq!(slice_label(FrameId(5), FrameId(5), Some(0)), "Slice 1");
+        assert_eq!(slice_label(FrameId(5), FrameId(3), Some(1)), "#3 · Slice 2");
+        assert_eq!(slice_label(FrameId(5), FrameId(3), None), "#3 · Slice");
+    }
 }
