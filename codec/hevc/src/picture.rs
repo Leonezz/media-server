@@ -241,23 +241,24 @@ impl PictureTracker {
         // A random-access RASL may reference pictures outside this capture.
         // Inspect its lists without changing the random-access anchor.
         next.insert(&first, poc, id);
-        let update_tid0 = tid == 0 && !ty.is_slnr() && !ty.is_radl() && !ty.is_rasl();
-        if update_tid0 {
-            seq.prev_tid0 = poc;
-            self.recent.clear();
-        }
-        for value in next.pocs().filter(|v| update_tid0 || *v == poc) {
-            let old = self
-                .recent
-                .entry(value.rem_euclid(modulus) as u16)
-                .or_insert(Some(value));
-            if *old != Some(value) {
-                *old = None;
-            }
-        }
         if skipped_rasl {
             self.skipped_dpb = Some(next);
         } else {
+            // Only decoded pictures participate in long-term LSB ambiguity.
+            let update_tid0 = tid == 0 && !ty.is_slnr() && !ty.is_radl() && !ty.is_rasl();
+            if update_tid0 {
+                seq.prev_tid0 = poc;
+                self.recent.clear();
+            }
+            for value in next.pocs().filter(|v| update_tid0 || *v == poc) {
+                let old = self
+                    .recent
+                    .entry(value.rem_euclid(modulus) as u16)
+                    .or_insert(Some(value));
+                if *old != Some(value) {
+                    *old = None;
+                }
+            }
             // Decoding order can interleave RADL and RASL for one IRAP.
             if !ty.is_radl() {
                 self.skipped_dpb = None;
@@ -348,6 +349,19 @@ mod tests {
         assert!(tracker.push(1, [Ok(segment(CraNut, 5, &[]))]).is_err());
         // After discontinuity this is a new random access point.
         assert_eq!(push(&mut tracker, 2, segment(CraNut, 5, &[])).poc, 5);
+    }
+
+    #[test]
+    fn skipped_rasl_never_enters_the_decoded_poc_history() {
+        let mut t = PictureTracker::default();
+        push(&mut t, 0, segment(CraNut, 6, &[]));
+        assert!(push(&mut t, 1, segment(RaslR, 2, &[(4, true)])).skipped_rasl);
+        assert_eq!(t.recent, HashMap::from([(6, Some(6))]));
+        push(&mut t, 2, segment(RadlR, 5, &[(1, true)]));
+        let decoded = t.recent.clone();
+        assert!(decoded.contains_key(&5));
+        assert!(push(&mut t, 3, segment(RaslN, 3, &[(-1, true)])).skipped_rasl);
+        assert_eq!(t.recent, decoded);
     }
 
     #[test]

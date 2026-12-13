@@ -54,6 +54,7 @@ impl PictureBoundary {
         match ty {
             VpsNut | SpsNut | PpsNut => {
                 self.sets.observe_bytes(nal);
+                return Start;
             }
             AudNut | PrefixSeiNut | ReservedNonVcl(41..=44) | Unspecified(48..=55) => {
                 self.state = UnitState::Prefix;

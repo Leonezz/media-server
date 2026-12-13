@@ -4,7 +4,7 @@
 use codec_h26x::SeiReader;
 use wire_codec::{BitCursor, FieldSpec, SyntaxTree, WireCodecError, WireCodecResult, WireSchema};
 
-use crate::{slice::ParameterSets, sps::Sps, vui::hrd_parameters::HrdParameters};
+use crate::{slice::AvcParameterSets, sps::Sps, vui::hrd_parameters::HrdParameters};
 
 #[derive(WireSchema)]
 #[wire_transient(seq_parameter_set_id)]
@@ -78,14 +78,14 @@ impl Timing {
         }
     }
 
-    fn common(sets: &ParameterSets) -> Option<Self> {
+    fn common(sets: &AvcParameterSets) -> Option<Self> {
         let mut layouts = sets.sequences().map(Self::from_sps);
         let first = layouts.next()??;
         layouts.all(|layout| layout == Some(first)).then_some(first)
     }
 }
 
-pub(crate) fn inspect(ebsp: &[u8], sets: Option<&ParameterSets>) -> SyntaxTree {
+pub(crate) fn inspect(ebsp: &[u8], sets: Option<&AvcParameterSets>) -> SyntaxTree {
     // A buffering period narrows the context for subsequent messages within
     // this NAL. Never leak that choice into a different random-access lookup.
     let mut timing = sets.and_then(Timing::common);
@@ -252,7 +252,7 @@ mod tests {
     }
 
     fn inspect_payload(sps: &Sps, kind: u8, mut payload: MsbBitWriter) -> SyntaxTree {
-        let mut sets = ParameterSets::default();
+        let mut sets = AvcParameterSets::default();
         assert!(sets.observe_bytes(NalUnit::from(sps).encode_to_bytes().unwrap()));
         if !payload.is_byte_aligned() {
             payload.write_rbsp_trailing_bits();
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn x264_hrd_selects_delay_widths_and_uses_nal_offsets() {
-        let mut sets = ParameterSets::default();
+        let mut sets = AvcParameterSets::default();
         assert!(sets.observe_bytes(Bytes::from_static(SPS)));
         let period = [6, 0, 6, 0x93, 0xc6, 0x78, 0x23, 0x28, 0xc0, 0x80];
         let tree = NalUnit::inspect_slice_with(&period, &sets).tree;
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn ambiguous_timing_waits_for_explicit_selection_and_does_not_mutate_snapshot() {
-        let mut sets = ParameterSets::default();
+        let mut sets = AvcParameterSets::default();
         assert!(sets.observe_bytes(Bytes::from_static(SPS)));
         // Explicitly naming missing SPS 1 must suppress the SPS 0 fallback.
         let missing = [6, 0, 1, 0x50, 1, 4, 0, 0x10, 0xa0, 0x40, 0x80];
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn damaged_payloads_stay_bounded_and_recovery_point_needs_no_sps() {
-        let mut sets = ParameterSets::default();
+        let mut sets = AvcParameterSets::default();
         assert!(sets.observe_bytes(Bytes::from_static(SPS)));
         for (payload, bad) in [
             (&[6, 1, 0][..], "recovery_frame_cnt"),

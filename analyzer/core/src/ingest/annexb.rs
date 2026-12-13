@@ -215,13 +215,14 @@ mod tests {
             &[10, 0x80],
         ];
         let session = stream(InputFormat::AnnexBH264, &units);
-        assert_eq!(session.frames.len(), 4);
+        assert_eq!(session.frames.len(), 5);
         assert_eq!(session.summary.keyframe_count, 1);
         assert_eq!(session.packets.len(), units.len());
         assert_eq!(session.sub_units.len(), units.len());
         let mut offset = 0;
         for (i, (kind, dts, count)) in [
-            (FrameKind::Config, 0, 2),
+            (FrameKind::Script, 0, 1),
+            (FrameKind::Config, 0, 1),
             (FrameKind::Config, 0, 1),
             (FrameKind::VideoKey, 0, 3),
             (FrameKind::VideoDelta, 33, 4),
@@ -231,7 +232,7 @@ mod tests {
         {
             let frame = &session.frames[i];
             assert_eq!((frame.kind, frame.dts_ms), (kind, dts));
-            assert_eq!(frame.gop_index, u32::from(i >= 2));
+            assert_eq!(frame.gop_index, u32::from(i >= 3));
             assert_eq!(frame.packet_ids.len(), count);
             assert_eq!(frame.sub_units.len(), count);
             let start = offset;
@@ -254,15 +255,15 @@ mod tests {
         let export = export_sample_bytes(
             &session,
             ExportRange {
-                start_frame: 3,
-                end_frame: 3,
+                start_frame: 4,
+                end_frame: 4,
                 snap_to_gop_idr: true,
             },
         )
         .unwrap();
         assert_eq!(export.as_ref(), session.source.as_slice());
 
-        let mut stack = session.resolve_lineage(EntityAnchor::Frame(FrameId(2)));
+        let mut stack = session.resolve_lineage(EntityAnchor::Frame(FrameId(3)));
         assert_eq!(stack.active_node().unwrap().packet_id, Some(PacketId(4)));
         stack.step_sibling(0, 1);
         for mut selected in [
@@ -291,6 +292,35 @@ mod tests {
                 Some(PacketId(4))
             );
         }
+    }
+
+    #[test]
+    fn annex_b_export_includes_only_the_selected_pictures_leading_delimiter() {
+        let session = stream(
+            InputFormat::AnnexBH264,
+            &[
+                AUD, SPS, PPS, IDR_0, IDR_1, P_0, AUD, SPS, PPS, SEI, IDR_0, IDR_1,
+            ],
+        );
+        let key = session.frames.last().unwrap();
+        assert_eq!(
+            (key.kind, key.dts_ms, key.gop_index),
+            (FrameKind::VideoKey, 66, 2)
+        );
+        let bytes = export_sample_bytes(
+            &session,
+            ExportRange {
+                start_frame: key.index,
+                end_frame: key.index,
+                snap_to_gop_idr: true,
+            },
+        )
+        .unwrap();
+        let raw = session.source.as_slice();
+        let prior_config =
+            &raw[session.packets[1].byte_range.start..session.packets[2].byte_range.end];
+        let selected = &raw[session.packets[6].byte_range.start..];
+        assert_eq!(bytes.as_ref(), [prior_config, selected].concat());
     }
 
     #[test]
@@ -429,14 +459,24 @@ mod tests {
             &[],                    // dangling start code
         ];
         let session = stream(InputFormat::AnnexBHevc, units);
-        assert_eq!(session.frames.len(), 5);
+        assert_eq!(session.frames.len(), 6);
         assert_eq!(session.summary.keyframe_count, 1);
         assert_eq!(session.packets.len(), units.len());
         assert_eq!(session.sub_units.len(), units.len() - 1);
-        assert_eq!(session.frames[0].packet_ids, [PacketId(0), PacketId(1)]);
+        for i in 0..4 {
+            let frame = &session.frames[i];
+            let kind = if i == 0 {
+                FrameKind::Script
+            } else {
+                FrameKind::Config
+            };
+            assert_eq!((frame.kind, frame.duration_ms), (kind, None));
+            assert_eq!(frame.packet_ids, [PacketId(i as u32)]);
+            assert_eq!(frame.sub_units, [SubUnitId(i as u32)]);
+        }
         for (index, kind, dts, poc, start, end, bit) in [
-            (3, FrameKind::VideoKey, 0, 0, 4, 8, 3),
-            (4, FrameKind::VideoDelta, 33, 1, 8, 14, 2),
+            (4, FrameKind::VideoKey, 0, 0, 4, 8, 3),
+            (5, FrameKind::VideoDelta, 33, 1, 8, 14, 2),
         ] {
             let frame = &session.frames[index];
             assert_eq!((frame.kind, frame.dts_ms, frame.gop_index), (kind, dts, 1));
@@ -446,7 +486,7 @@ mod tests {
             for (slice, id) in picture.slices.iter().zip([start + 1, start + 2]) {
                 assert_eq!(slice.sub_unit_id, SubUnitId(id));
                 if kind == FrameKind::VideoDelta {
-                    assert_eq!(slice.lists[0], [Some(FrameId(3))]);
+                    assert_eq!(slice.lists[0], [Some(FrameId(4))]);
                 } else {
                     assert!(slice.lists[0].is_empty());
                 }
@@ -484,8 +524,8 @@ mod tests {
         let export = export_sample_bytes(
             &session,
             ExportRange {
-                start_frame: 4,
-                end_frame: 4,
+                start_frame: 5,
+                end_frame: 5,
                 snap_to_gop_idr: true,
             },
         )

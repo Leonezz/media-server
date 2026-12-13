@@ -418,7 +418,10 @@ impl AnalysisSession {
 
     /// Use the parameter snapshot visible at the first coded slice, including
     /// any SPS/PPS preceding it inside the same access unit.
-    pub fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::ParameterSets> {
+    pub fn avc_decoder_parameters(
+        &self,
+        id: FrameId,
+    ) -> Option<&codec_h264::slice::AvcParameterSets> {
         // A preview backend may support slice syntax the tracker cannot index.
         // Locate the first VCL independently of reference reconstruction.
         let first = self

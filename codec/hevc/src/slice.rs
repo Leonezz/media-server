@@ -111,6 +111,13 @@ impl HevcParameterSets {
 
     pub fn from_hvcc(record: &HevcDecoderConfigurationRecord) -> Self {
         let mut sets = Self::default();
+        sets.update_from_hvcc(record);
+        sets
+    }
+
+    /// Apply the supplied parameter sets by ID, retaining absent IDs for
+    /// incremental updates. Use `from_hvcc` for a complete replacement.
+    pub fn update_from_hvcc(&mut self, record: &HevcDecoderConfigurationRecord) {
         for array in &record.arrays {
             if array.nal_unit_type.is_parameter_set() {
                 for raw in &array.nalus {
@@ -118,12 +125,11 @@ impl HevcParameterSets {
                         .first()
                         .is_some_and(|v| HevcNaluType::from_header_byte(*v) == array.nal_unit_type)
                     {
-                        sets.observe_bytes(raw.clone());
+                        self.observe_bytes(raw.clone());
                     }
                 }
             }
         }
-        sets
     }
 
     pub(crate) fn sequences(&self) -> impl Iterator<Item = &SliceSps> {

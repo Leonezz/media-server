@@ -1,0 +1,66 @@
+//! Picture boundaries for unframed AVC.
+
+use tokio_util::bytes::Bytes;
+
+use super::NalPlacement;
+use crate::{
+    nalu_type::NALUType,
+    slice::{AvcParameterSets, SliceHeader},
+};
+
+/// Incremental picture boundaries for elementary streams without container
+/// framing (H.264 §7.4.1.2). Keep configuration units independently addressable.
+#[derive(Default)]
+pub struct PictureBoundary {
+    sets: AvcParameterSets,
+    previous: Option<SliceHeader>,
+    prefix: bool,
+    suffix_allowed: bool,
+}
+
+impl PictureBoundary {
+    /// Consume a NAL without its length or start code. A missing NAL breaks
+    /// grouping without discarding the stream's parameter sets.
+    pub fn observe(&mut self, nal: Bytes) -> NalPlacement {
+        use NALUType::*;
+        use NalPlacement::*;
+
+        let previous = self.previous.take();
+        let after_prefix = std::mem::take(&mut self.prefix);
+        let suffix_allowed = std::mem::take(&mut self.suffix_allowed);
+        let Some(&header) = nal.first() else {
+            return Start;
+        };
+        let ty = NALUType::from_header_byte(header);
+        match ty {
+            SPS | PPS | SPSExtension => {
+                self.sets.observe_bytes(nal);
+                return Start;
+            }
+            AccessUnitDelimiter | SEI => {
+                self.prefix = true;
+                if ty == AccessUnitDelimiter {
+                    return Start;
+                }
+            }
+            IDRSlice | NonIDRSlice => {
+                self.suffix_allowed = true;
+                // Never guess picture identity from first_mb_in_slice alone.
+                if let Ok((slice, _)) = self.sets.parse_slice(&nal) {
+                    let same = previous.is_some_and(|prev| prev.same_picture(&slice));
+                    self.previous = Some(slice);
+                    if same {
+                        return SamePicture;
+                    }
+                }
+            }
+            FillerData | EndOfSequence | EndOfStream if suffix_allowed => {
+                self.suffix_allowed = true;
+                return SamePicture;
+            }
+            _ if !ty.is_vcl() => return Start,
+            _ => {}
+        }
+        if after_prefix { AfterPrefix } else { Start }
+    }
+}

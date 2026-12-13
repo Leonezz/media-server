@@ -2,76 +2,20 @@
 //! A caller supplies complete access units in decoding order and assigns the
 //! opaque picture IDs. No decoded pixels or container timestamps are needed.
 
+mod boundary;
 mod dpb;
 
 use std::sync::Arc;
 
+pub use boundary::PictureBoundary;
 pub use codec_h26x::annexb::NalPlacement;
-use tokio_util::bytes::Bytes;
 
 use crate::{
     errors::{H264CodecError, H264CodecResult},
-    nalu_type::NALUType,
-    slice::{Mmco, ParameterSets, RefMarking, SliceHeader, SliceType},
+    slice::{Mmco, RefMarking, SliceHeader, SliceType},
     sps::Sps,
 };
 use dpb::Dpb;
-
-/// Incremental picture boundaries for elementary streams without container
-/// framing (H.264 §7.4.1.2). Keep configuration units independently addressable.
-#[derive(Default)]
-pub struct PictureBoundary {
-    sets: ParameterSets,
-    previous: Option<SliceHeader>,
-    prefix: bool,
-    suffix_allowed: bool,
-}
-
-impl PictureBoundary {
-    /// Consume a NAL without its length or start code. A missing NAL breaks
-    /// grouping without discarding the stream's parameter sets.
-    pub fn observe(&mut self, nal: Bytes) -> NalPlacement {
-        use NALUType::*;
-        use NalPlacement::*;
-
-        let previous = self.previous.take();
-        let after_prefix = std::mem::take(&mut self.prefix);
-        let suffix_allowed = std::mem::take(&mut self.suffix_allowed);
-        let Some(&header) = nal.first() else {
-            return Start;
-        };
-        let ty = NALUType::from_header_byte(header);
-        match ty {
-            SPS | PPS | SPSExtension => {
-                self.sets.observe_bytes(nal);
-            }
-            AccessUnitDelimiter | SEI => {
-                self.prefix = true;
-                if ty == AccessUnitDelimiter {
-                    return Start;
-                }
-            }
-            IDRSlice | NonIDRSlice => {
-                self.suffix_allowed = true;
-                // Never guess picture identity from first_mb_in_slice alone.
-                if let Ok((slice, _)) = self.sets.parse_slice(&nal) {
-                    let same = previous.is_some_and(|prev| prev.same_picture(&slice));
-                    self.previous = Some(slice);
-                    if same {
-                        return SamePicture;
-                    }
-                }
-            }
-            FillerData | EndOfSequence | EndOfStream if suffix_allowed => {
-                self.suffix_allowed = true;
-                return SamePicture;
-            }
-            _ if !ty.is_vcl() => return Start,
-            _ => {}
-        }
-        if after_prefix { AfterPrefix } else { Start }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
@@ -353,10 +297,11 @@ impl OrderState {
 
 #[cfg(test)]
 mod tests {
+    use tokio_util::bytes::Bytes;
     use wire_codec::{BitWrite, MsbBitWriter, RbspBitReader};
 
     use super::*;
-    use crate::sps::PicOrderCntType1;
+    use crate::{slice::AvcParameterSets, sps::PicOrderCntType1};
 
     // libx264, 128x96, ref=2, bframes=2, b-pyramid=none and slices=2.
     // Only the NAL prefixes through the end of slice_header are needed.
@@ -364,8 +309,8 @@ mod tests {
     const P: &[u8] = &[0x41, 0x9a, 0x26, 0xc8, 0x4b, 0xff];
     const B: &[u8] = &[0x01, 0x9e, 0x42, 0xf2, 0x16, 0xff];
 
-    fn sets() -> ParameterSets {
-        let mut sets = ParameterSets::default();
+    fn sets() -> AvcParameterSets {
+        let mut sets = AvcParameterSets::default();
         for nal in [
             &[
                 0x67, 0x64, 0, 0x0a, 0xac, 0xd3, 8, 0x36, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0,

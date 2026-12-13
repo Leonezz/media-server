@@ -110,7 +110,7 @@ impl SessionIndex {
                             .parameters
                             .entry(frame.track_id)
                             .or_default()
-                            .observe(source, unit);
+                            .observe(format, source, unit);
                         // The record already includes the SPS/PPS sub-units exposed
                         // for navigation. Do not apply them a second time.
                         if matches!(

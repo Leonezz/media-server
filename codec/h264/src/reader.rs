@@ -9,7 +9,7 @@ use crate::{
     nalu_header::NaluHeader,
     nalu_type::NALUType,
     pps::Pps,
-    slice::{ParameterSets, SliceHeader},
+    slice::{AvcParameterSets, SliceHeader},
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 
@@ -23,13 +23,13 @@ impl WireInspect for NalUnit {
     }
 }
 
-impl WireInspectWith<&ParameterSets> for NalUnit {
+impl WireInspectWith<&AvcParameterSets> for NalUnit {
     type Error = H264CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
-        sets: &ParameterSets,
+        sets: &AvcParameterSets,
     ) -> Result<Self, Self::Error> {
         Self::read_nalu(cursor, Some(sets))
     }
@@ -38,14 +38,14 @@ impl WireInspectWith<&ParameterSets> for NalUnit {
 impl NalUnit {
     pub(crate) fn read_nalu<C: ByteCursor>(
         cursor: &mut C,
-        sets: Option<&ParameterSets>,
+        sets: Option<&AvcParameterSets>,
     ) -> Result<Self, H264CodecError> {
         Self::read_with_chroma(cursor, sets, |body| sets.and_then(|s| s.pps_chroma(body)))
     }
 
     pub(crate) fn read_with_chroma<C: ByteCursor>(
         cursor: &mut C,
-        sets: Option<&ParameterSets>,
+        sets: Option<&AvcParameterSets>,
         chroma: impl FnOnce(&[u8]) -> Option<ChromaFormatIdc>,
     ) -> Result<Self, H264CodecError> {
         let f = &Self::F;

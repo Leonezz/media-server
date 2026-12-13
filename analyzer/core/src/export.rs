@@ -7,7 +7,7 @@ use crate::{
     SessionOrigin,
     detect::InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
-    model::{AnalysisSession, FrameKind},
+    model::{AnalysisSession, FrameKind, SubUnitKind},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +115,12 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
             }
         }
         InputFormat::AnnexBH264 | InputFormat::AnnexBHevc | InputFormat::Av1Obu => {
-            for frame in session.frames.range(..snapped_start) {
+            let start_frame = if session.format.is_annex_b() {
+                annex_b_prefix_start(session, snapped_start)
+            } else {
+                snapped_start
+            };
+            for frame in session.frames.range(..start_frame) {
                 if frame.kind == FrameKind::Config {
                     out.extend_from_slice(session.source.slice(frame.byte_range.clone())?);
                 }
@@ -124,10 +129,10 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
                 // The selected access units occupy one contiguous source
                 // span. Preserve empty start codes between pictures and at
                 // the file edges, even though they have no media frame.
-                let start = if snapped_start == 0 {
+                let start = if start_frame == 0 {
                     0
                 } else {
-                    session.frames[snapped_start].byte_range.start
+                    session.frames[start_frame].byte_range.start
                 };
                 let end = if range.end_frame + 1 == session.frames.len() {
                     session.source.len()
@@ -173,6 +178,42 @@ pub fn export_sample_bytes(session: &AnalysisSession, range: ExportRange) -> Ana
     }
 
     Ok(out.freeze())
+}
+
+// An AUD or prefix SEI separated from its picture by parameter sets has its
+// own index entry. Preserve that prefix in wire order without collecting
+// delimiters from older pictures along with the configuration history.
+fn annex_b_prefix_start(session: &AnalysisSession, mut start: usize) -> usize {
+    if !matches!(
+        session.frames[start].kind,
+        FrameKind::VideoKey | FrameKind::VideoDelta
+    ) {
+        return start;
+    }
+    while start > 0 && session.frames[start - 1].kind == FrameKind::Config {
+        start -= 1;
+        if start == 0 {
+            break;
+        }
+        let prev = &session.frames[start - 1];
+        if prev.kind != FrameKind::Script {
+            continue;
+        }
+        let Some(unit) = prev.sub_units.first().and_then(|id| session.sub_unit(*id)) else {
+            break;
+        };
+        match unit.kind {
+            SubUnitKind::H264Nalu { nal_type: 9 } | SubUnitKind::HevcNalu { nal_type: 35 } => {
+                start -= 1;
+                break;
+            }
+            SubUnitKind::H264Nalu { nal_type: 6 } | SubUnitKind::HevcNalu { nal_type: 39 } => {
+                start -= 1;
+            }
+            _ => break,
+        }
+    }
+    start
 }
 
 fn append_flv_tag_with_prev_size(out: &mut BytesMut, tag: &[u8]) -> AnalyzerResult<()> {

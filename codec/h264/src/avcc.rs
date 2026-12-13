@@ -1,6 +1,6 @@
 use wire_codec::{ByteCursor, StructSchema, WireInspectWith, WireSchema};
 
-use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::ParameterSets};
+use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets};
 
 /// AVCC length-prefixed H.264 NALU sample sequence (ISO/IEC 14496-15).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -21,13 +21,13 @@ impl WireInspectWith<u8> for AvccNaluStream {
     }
 }
 
-impl WireInspectWith<(u8, &ParameterSets)> for AvccNaluStream {
+impl WireInspectWith<(u8, &AvcParameterSets)> for AvccNaluStream {
     type Error = H264CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         c: &mut C,
-        (length_size, sets): (u8, &ParameterSets),
+        (length_size, sets): (u8, &AvcParameterSets),
     ) -> Result<Self, Self::Error> {
         Self::read_sample(c, length_size, Some(sets))
     }
@@ -37,7 +37,7 @@ impl AvccNaluStream {
     fn read_sample<C: ByteCursor>(
         c: &mut C,
         length_size: u8,
-        sets: Option<&ParameterSets>,
+        sets: Option<&AvcParameterSets>,
     ) -> Result<Self, H264CodecError> {
         let mut local = None;
         let f = &Self::F;
