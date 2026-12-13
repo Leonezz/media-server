@@ -519,18 +519,14 @@ impl ByteCursor for InspectByteReader {
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     {
-        if let Some(node) = self.builder.last_field_mut(field) {
-            (node.value, node.meaning) = f();
-        }
+        self.builder.annotate_field(field, f);
     }
 
     fn label_scope<F>(&mut self, label: F)
     where
         F: FnOnce() -> Cow<'static, str>,
     {
-        if let Some(scope) = self.builder.current_scope_mut() {
-            scope.meaning = Some(label());
-        }
+        self.builder.label_scope(label);
     }
 
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)

@@ -46,6 +46,28 @@ impl InspectByteReader {
         self.builder.finish(end, self.logical_bits, parsed)
     }
 
+    pub(crate) fn finish_exact<T, E: fmt::Display + From<WireCodecError>>(
+        self,
+        parsed: Result<T, E>,
+    ) -> InspectReport<T, E> {
+        let parsed = parsed.and_then(|value| {
+            if self.remaining() == 0 {
+                Ok(value)
+            } else {
+                Err(WireCodecError::TrailingBytes(self.remaining()).into())
+            }
+        });
+        self.finish(parsed)
+    }
+
+    pub(crate) fn finish_prefix<T, E: fmt::Display>(
+        self,
+        parsed: Result<T, E>,
+    ) -> (InspectReport<T, E>, Bytes) {
+        let suffix = self.root.slice(self.pos..);
+        (self.finish(parsed), suffix)
+    }
+
     #[inline]
     pub fn position(&self) -> usize {
         self.pos
@@ -62,9 +84,8 @@ impl InspectByteReader {
         if rem < len {
             let start = self.pos;
             let end = self.limit;
-            self.pos = self.limit;
-            let partial_bits = ((end - start) * 8) as u32;
-            self.logical_bits += partial_bits;
+            // Preserve the attempted diagnostic span without consuming bytes.
+            // Plain ByteReader also commits a fixed-width field only on success.
             let span = BitSpan::from_byte_range(start, end);
             let err = WireCodecError::eof_bytes(len, rem);
             let node_id = self.builder.push_node(

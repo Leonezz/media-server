@@ -8,10 +8,51 @@ use super::{
     NodeId, NodeStatus, ScopeSpec, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
 };
 
+// Diagnostic output is best effort. Hitting its budget must not change the
+// decoder result, its input position, or the stack of already open scopes.
+const MAX_NODES: usize = 32 * 1024;
+const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
+const MAX_DISPLAY_BYTES: usize = 1024 * 1024;
+const OMITTED: NodeId = NodeId(u32::MAX);
+
+#[derive(Debug, Default)]
+struct Usage {
+    nodes: usize,
+    diagnostics: usize,
+    display: usize,
+}
+
+impl Usage {
+    fn include_tree(&mut self, tree: &SyntaxTree) {
+        self.nodes += tree.nodes.len();
+        for node in &tree.nodes {
+            self.display += display_bytes(&node.value, node.meaning.as_deref());
+        }
+        for diag in &tree.diagnostics {
+            self.diagnostics += size_of::<SyntaxDiagnostic>() + diag.message.len();
+        }
+        for attachment in &tree.attachments {
+            self.display += size_of::<super::SyntaxAttachment>() + attachment.bytes.len();
+            self.include_tree(&attachment.tree);
+        }
+    }
+}
+
+fn display_bytes(value: &SyntaxValue, meaning: Option<&str>) -> usize {
+    let text = if let SyntaxValue::Text(s) = value {
+        s.len()
+    } else {
+        0
+    };
+    text.saturating_add(meaning.map_or(0, str::len))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SyntaxTreeBuilder {
     tree: SyntaxTree,
     scope_stack: Vec<NodeId>,
+    usage: Usage,
+    omitted: bool,
 }
 
 impl SyntaxTreeBuilder {
@@ -22,6 +63,7 @@ impl SyntaxTreeBuilder {
                 ..Default::default()
             },
             scope_stack: Vec::with_capacity(8),
+            ..Default::default()
         };
         this.enter_scope(root_scope.descriptor(), None, BitPos::new(0, 0), bit_order);
         this
@@ -40,22 +82,62 @@ impl SyntaxTreeBuilder {
         self.scope_stack.last().copied()
     }
 
-    pub(in crate::inspect) fn current_scope_mut(&mut self) -> Option<&mut SyntaxNode> {
-        let id = self.current_parent()?;
-        self.tree.nodes.get_mut(id.index())
+    fn reserve(&mut self, usage: Usage) -> bool {
+        if self.omitted
+            || usage.nodes > MAX_NODES - self.usage.nodes
+            || usage.diagnostics > MAX_DIAGNOSTIC_BYTES - self.usage.diagnostics
+            || usage.display > MAX_DISPLAY_BYTES - self.usage.display
+        {
+            self.omitted = true;
+            return false;
+        }
+        self.usage.nodes += usage.nodes;
+        self.usage.diagnostics += usage.diagnostics;
+        self.usage.display += usage.display;
+        true
     }
 
-    pub(in crate::inspect) fn last_field_mut(
+    pub(in crate::inspect) fn label_scope(&mut self, label: impl FnOnce() -> Cow<'static, str>) {
+        if self.omitted {
+            return;
+        }
+        let Some(id) = self.current_parent() else {
+            return;
+        };
+        let text = label();
+        if self.reserve(Usage {
+            display: text.len(),
+            ..Default::default()
+        }) {
+            self.tree.nodes[id.index()].meaning = Some(text);
+        }
+    }
+
+    pub(in crate::inspect) fn annotate_field(
         &mut self,
         field: FieldSpec,
-    ) -> Option<&mut SyntaxNode> {
-        let parent = self.current_parent()?;
-        self.tree.nodes.last_mut().filter(|node| {
-            node.parent == Some(parent)
+        f: impl FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
+    ) {
+        if self.omitted {
+            return;
+        }
+        let Some(node) = self.tree.nodes.last().filter(|node| {
+            node.parent == self.current_parent()
                 && node.status == NodeStatus::Ok
                 && node.coding != BitCoding::Group
                 && std::ptr::eq(node.desc, field.descriptor())
-        })
+        }) else {
+            return;
+        };
+        let index = node.id.index();
+        let (value, meaning) = f();
+        if self.reserve(Usage {
+            display: display_bytes(&value, meaning.as_deref()),
+            ..Default::default()
+        }) {
+            let node = &mut self.tree.nodes[index];
+            (node.value, node.meaning) = (value, meaning);
+        }
     }
 
     #[inline]
@@ -74,6 +156,13 @@ impl SyntaxTreeBuilder {
         meaning: Option<Cow<'static, str>>,
         status: NodeStatus,
     ) -> NodeId {
+        if !self.reserve(Usage {
+            nodes: 1,
+            display: display_bytes(&value, meaning.as_deref()),
+            ..Default::default()
+        }) {
+            return OMITTED;
+        }
         let id = NodeId(self.tree.nodes.len() as u32);
         let parent = self.current_parent();
         let depth = self.current_depth();
@@ -113,6 +202,14 @@ impl SyntaxTreeBuilder {
     }
 
     pub(crate) fn push_diagnostic(&mut self, node_id: NodeId, span: BitSpan, message: String) {
+        if node_id == OMITTED
+            || !self.reserve(Usage {
+                diagnostics: size_of::<SyntaxDiagnostic>() + message.len(),
+                ..Default::default()
+            })
+        {
+            return;
+        }
         self.tree.diagnostics.push(SyntaxDiagnostic {
             node_id,
             span,
@@ -151,7 +248,9 @@ impl SyntaxTreeBuilder {
             None,
             NodeStatus::Ok,
         );
-        self.scope_stack.push(id);
+        if id != OMITTED {
+            self.scope_stack.push(id);
+        }
         id
     }
 
@@ -162,6 +261,18 @@ impl SyntaxTreeBuilder {
         effective_bits: u32,
         failed_status: Option<NodeStatus>,
     ) {
+        if scope_id == OMITTED {
+            return;
+        }
+        // Failed reads may describe more bytes than they committed.
+        let end = if failed_status == Some(NodeStatus::Truncated) {
+            self.tree
+                .nodes
+                .last()
+                .map_or(end, |node| end.max(node.span.end))
+        } else {
+            end
+        };
         while let Some(top) = self.scope_stack.pop() {
             if let Some(node) = self.tree.nodes.get_mut(top.index()) {
                 node.span.end = end;
@@ -181,6 +292,9 @@ impl SyntaxTreeBuilder {
     }
 
     pub(crate) fn latest_child_failure_since(&self, scope_id: NodeId) -> NodeStatus {
+        if scope_id == OMITTED {
+            return NodeStatus::Truncated;
+        }
         for n in &self.tree.nodes[(scope_id.index() + 1)..] {
             if n.status == NodeStatus::Truncated {
                 return NodeStatus::Truncated;
@@ -193,7 +307,11 @@ impl SyntaxTreeBuilder {
     }
 
     pub(crate) fn mount_at_current_scope(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
-        if let Some(parent) = self.current_parent() {
+        let mut usage = Usage::default();
+        usage.include_tree(&subtree);
+        if let Some(parent) = self.current_parent()
+            && self.reserve(usage)
+        {
             self.tree.mount_subtree(parent, base_byte_offset, subtree);
         }
     }
@@ -204,6 +322,14 @@ impl SyntaxTreeBuilder {
         bytes: Bytes,
         tree: SyntaxTree,
     ) {
+        let mut usage = Usage {
+            display: size_of::<super::SyntaxAttachment>() + bytes.len(),
+            ..Default::default()
+        };
+        usage.include_tree(&tree);
+        if !self.reserve(usage) {
+            return;
+        }
         let parent_node = self.tree.nodes.last().map(|n| n.id).unwrap_or(NodeId(0));
         self.tree.attach_decoded(parent_node, label, bytes, tree);
     }
@@ -232,9 +358,67 @@ impl SyntaxTreeBuilder {
 
         self.exit_scope(NodeId(0), end, effective_bits, err_status);
 
+        if self.omitted {
+            self.tree.diagnostics.push(SyntaxDiagnostic {
+                node_id: NodeId(0),
+                span: BitSpan::empty(end, BitOrder::Msb0),
+                message: "inspection output budget exhausted".into(),
+            });
+        }
         InspectReport {
             parsed,
             tree: self.tree,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WireCodecError;
+
+    #[test]
+    fn output_limits_preserve_parse_result_and_scope_stack() {
+        const ROOT: FieldDescriptor = FieldDescriptor {
+            name: "test",
+            rust_name: "test",
+            role: super::super::FieldRole::Scope,
+            display: super::super::DisplayHint::Default,
+            unit: None,
+            doc: None,
+        };
+        let root = ScopeSpec::from_static(&ROOT);
+        for nodes in [true, false] {
+            let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            let pos = BitPos::from_byte(12);
+            if nodes {
+                for _ in 0..MAX_NODES + 2 {
+                    builder.push_node(
+                        &ROOT,
+                        None,
+                        BitSpan::empty(pos, BitOrder::Msb0),
+                        BitCoding::Group,
+                        SyntaxValue::Group,
+                        None,
+                        NodeStatus::Ok,
+                    );
+                }
+            } else {
+                builder.push_diagnostic(
+                    NodeId(0),
+                    BitSpan::empty(pos, BitOrder::Msb0),
+                    "x".repeat(MAX_DIAGNOSTIC_BYTES + 1),
+                );
+            }
+            let omitted = builder.enter_scope(&ROOT, None, pos, BitOrder::Msb0);
+            assert_eq!(omitted, OMITTED);
+            builder.exit_scope(omitted, pos, 0, None);
+            let report = builder.finish(pos, 96, Ok::<_, WireCodecError>(42));
+            assert_eq!(report.parsed.unwrap(), 42);
+            assert_eq!(report.tree.root().unwrap().span.end, pos);
+            assert!(report.tree.nodes.len() <= MAX_NODES);
+            assert_eq!(report.tree.diagnostics.len(), 1);
+            assert!(report.tree.diagnostics[0].message.contains("budget"));
         }
     }
 }

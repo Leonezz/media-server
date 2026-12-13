@@ -137,7 +137,7 @@ fn inspect_target_bytes(
         }
         InspectTarget::Vp8Frame => from_report(&slice, Vp8Frame::inspect_bytes(slice.clone())),
         InspectTarget::Vp9FrameHeader => {
-            from_report(&slice, Vp9FrameHeader::inspect_bytes(slice.clone()))
+            from_report(&slice, Vp9FrameHeader::inspect_prefix(slice.clone()).0)
         }
         InspectTarget::AacAudioSpecificConfig => {
             from_report(&slice, AudioSpecificConfig::inspect_bytes(slice.clone()))

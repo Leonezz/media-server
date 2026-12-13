@@ -238,8 +238,10 @@ impl WireInspectWith<(HttpPartKind, &[u8])> for Http {
                 Ok(())
             }
         };
-        if c.has_remaining() {
-            // On a malformed or truncated part retain the exact failing suffix
+        // A truncated field already owns the available suffix in the diagnostic
+        // tree, although the failed read did not consume it.
+        if c.has_remaining() && !matches!(parsed, Err(WireCodecError::UnexpectedEof { .. })) {
+            // On a malformed part retain the exact failing suffix
             // so Hex can still resolve every byte, even after the last parsed field.
             c.remaining_bytes(f.unparsed);
             parsed?;
