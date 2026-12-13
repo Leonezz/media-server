@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { validHttpBase, type PlayRequest } from './media/media-request';
 import type {
   EventRecord,
   NodeReport,
@@ -22,11 +23,12 @@ function loadSavedTargets(): { targets: ServerTarget[]; activeId: string } {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { targets: [DEFAULT_TARGET], activeId: DEFAULT_TARGET.id };
     const parsed = JSON.parse(raw) as { targets?: ServerTarget[]; activeId?: string };
-    if (Array.isArray(parsed.targets) && parsed.targets.length > 0) {
-      const activeId = parsed.targets.some((t) => t.id === parsed.activeId)
+    const targets = parsed.targets?.filter((target) => validHttpBase(target.httpBaseUrl));
+    if (targets?.length) {
+      const activeId = targets.some((t) => t.id === parsed.activeId)
         ? parsed.activeId!
-        : parsed.targets[0].id;
-      return { targets: parsed.targets, activeId };
+        : targets[0].id;
+      return { targets, activeId };
     }
   } catch {
     // ignore storage errors
@@ -74,15 +76,7 @@ export interface StudioState {
   // Global UI controls
   commandOpen: boolean;
   drawer: DrawerContext;
-  activePlayerRequest: {
-    app: string;
-    stream: string;
-    protocol: 'whep' | 'moq' | 'httpflv';
-    backtrackGopCnt: number;
-    videoOnly: boolean;
-    audioOnly: boolean;
-    nonce: number;
-  } | null;
+  activePlayerRequest: (PlayRequest & { nonce: number }) | null;
 
   // Actions
   setActiveTarget: (id: string) => void;
@@ -102,14 +96,7 @@ export interface StudioState {
   setCommandOpen: (open: boolean) => void;
   openDrawer: (opts?: Partial<Omit<DrawerContext, 'open'>>) => void;
   closeDrawer: () => void;
-  requestStreamPlay: (req: {
-    app: string;
-    stream: string;
-    protocol: 'whep' | 'moq' | 'httpflv';
-    backtrackGopCnt?: number;
-    videoOnly?: boolean;
-    audioOnly?: boolean;
-  }) => void;
+  requestStreamPlay: (req: Omit<PlayRequest, 'httpBaseUrl'>) => void;
 }
 
 const initialTargets = loadSavedTargets();
@@ -227,15 +214,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     })),
 
   requestStreamPlay: (req) =>
-    set({
-      activePlayerRequest: {
-        app: req.app,
-        stream: req.stream,
-        protocol: req.protocol,
-        backtrackGopCnt: req.backtrackGopCnt ?? 1,
-        videoOnly: req.videoOnly ?? false,
-        audioOnly: req.audioOnly ?? false,
-        nonce: Date.now(),
-      },
+    set(({ targets, activeTargetId }) => {
+      const target = targets.find((item) => item.id === activeTargetId) ?? targets[0];
+      const httpBaseUrl = target.httpBaseUrl.replace(/\/+$/, '');
+      return { activePlayerRequest: { ...req, httpBaseUrl, nonce: Date.now() } };
     }),
 }));

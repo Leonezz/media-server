@@ -7,7 +7,7 @@ use std::{
 };
 
 use client_utils::{
-    http::{HttpClientBackend, HttpClientConnection},
+    http::{HttpClient, HttpClientBackend, HttpClientConnection},
     sink::ClientControl,
     tap::{TapDir, WireTap},
 };
@@ -121,9 +121,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         controls: Option<mpsc::Receiver<C>>,
     ) -> WebRtcClientResult<()> {
         let target = Url::parse(url)?;
+        let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
         let mut controls = Inbox::new(controls);
         let Some(options_servers) = controls
-            .during_setup(self.discover_ice_servers(&target))
+            .during_setup(self.discover_ice_servers(&http, &target))
             .await?
         else {
             return Ok(());
@@ -144,9 +145,11 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             ice_servers,
             mut response,
         }) = controls
-            .during_setup(
-                self.post_sdp_offer(&target, offer.as_ref().map(|s| s.local_sdp.as_str())),
-            )
+            .during_setup(self.post_sdp_offer(
+                http,
+                &target,
+                offer.as_ref().map(|s| s.local_sdp.as_str()),
+            ))
             .await?
         else {
             return Ok(());
@@ -166,7 +169,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                     "whep-answer"
                 };
                 self.emit_sdp_tap(kind, TapDir::Rx, &remote_sdp);
-                apply_client_offer_answer(&mut offer, &remote_sdp)?;
+                apply_client_offer_answer(&mut offer, &remote_sdp)
+                    .map_err(|_| WebRtcClientError::InvalidRemoteSdp)?;
                 offer
             } else {
                 self.emit_sdp_tap("whep-server-offer", TapDir::Rx, &remote_sdp);
@@ -178,7 +182,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                     local_candidates: &candidates,
                     want_video: self.config.want_video,
                     want_audio: self.config.want_audio,
-                })?;
+                })
+                .map_err(|_| WebRtcClientError::InvalidRemoteSdp)?;
                 ice.set_role(if answer.remote_ice_lite {
                     IceRole::Controlling
                 } else {
@@ -228,7 +233,7 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     async fn drive<B: HttpClientBackend>(
         mut self,
         client: &WebRtcClient<B, T>,
-        resource: &mut Resource,
+        resource: &mut Resource<B, T>,
     ) -> WebRtcClientResult<()> {
         self.media.prefeed(&mut self.engine)?;
         self.transport.configure_tcp(&client.config, &self.engine);
@@ -276,7 +281,12 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         }
                         WebRtcControl::Client(ClientControl::SelectLayer(rid)) => {
                             if playback {
-                                queue.select_layer(rid)?;
+                                queue.select_layer(Some(rid))?;
+                            }
+                        }
+                        WebRtcControl::AutoLayer => {
+                            if playback {
+                                queue.select_layer(None)?;
                             }
                         }
                         WebRtcControl::IceRestart => queue.restart(false)?,

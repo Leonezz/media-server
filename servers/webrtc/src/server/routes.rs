@@ -2,7 +2,10 @@
 //! tables. No operation here waits for a session or the stream center.
 use std::{collections::HashMap, net::SocketAddr};
 
-use server_utils::contracts::webrtc::WebRtcSignalingError;
+use server_utils::{
+    auth::{AuthProtocol, AuthorizedRequest, ResourceAction, ResourceIntent},
+    contracts::webrtc::WebRtcSignalingError,
+};
 use stun_proto::tx_pool::extract_transaction_tag;
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,6 +25,7 @@ type Reply<T> = oneshot::Sender<Result<T, WebRtcSignalingError>>;
 
 #[derive(Clone)]
 struct SessionEntry {
+    subject: Option<std::sync::Arc<str>>,
     session_id: String,
     cmd_tx: mpsc::Sender<SessionCommand>,
 }
@@ -53,15 +57,38 @@ impl SessionRoutes {
         tag: u32,
         session_id: String,
         local_ufrag: String,
+        subject: Option<String>,
         cmd_tx: mpsc::Sender<SessionCommand>,
     ) {
         let entry = SessionEntry {
+            subject: subject.map(Into::into),
             session_id: session_id.clone(),
             cmd_tx,
         };
         self.tag_routes.insert(tag, entry.clone());
         self.ufrag_routes.insert(local_ufrag, entry.clone());
         self.sessions.insert(session_id, entry);
+    }
+
+    // Check the same session and action the policy approved. A fresh grant
+    // for another subject must not confer ownership of an existing session.
+    pub fn authorized_session(
+        &self,
+        authorization: AuthorizedRequest<ResourceIntent>,
+        expected: ResourceAction,
+    ) -> Result<String, WebRtcSignalingError> {
+        let (meta, intent, grant) = authorization.into_parts();
+        if meta.protocol != AuthProtocol::WebRtcResource
+            || intent.action != expected
+            || grant.is_expired()
+            || self
+                .sessions
+                .get(&intent.session_id)
+                .is_some_and(|entry| entry.subject.as_deref() != grant.subject.as_deref())
+        {
+            return Err(WebRtcSignalingError::Forbidden);
+        }
+        Ok(intent.session_id)
     }
 
     pub fn tcp_closed(&mut self, conn_id: u64) {
@@ -81,13 +108,11 @@ impl SessionRoutes {
                     return;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    WebRtcSignalingError::NotFound(format!("session closed: {session_id}"))
+                    WebRtcSignalingError::NotFound("session closed".into())
                 }
-                _ => WebRtcSignalingError::Internal(format!(
-                    "session command queue busy: {session_id}"
-                )),
+                _ => WebRtcSignalingError::Internal("session command queue busy".into()),
             },
-            None => WebRtcSignalingError::NotFound(format!("session not found: {session_id}")),
+            None => WebRtcSignalingError::NotFound("session not found".into()),
         };
         let _ = responder.send(Err(error));
     }
@@ -144,10 +169,9 @@ impl SessionRoutes {
                     }
                     entry.packet(pkt);
                 } else {
-                    WebRtcServerObs::on_unknown_ufrag(pkt.src_addr, &ufrag);
+                    WebRtcServerObs::on_unknown_ufrag(pkt.src_addr);
                     tracing::warn!(
                         src = %pkt.src_addr,
-                        ufrag = %ufrag,
                         "WebRtcServer STUN packet for unknown ufrag"
                     );
                 }
@@ -224,7 +248,7 @@ mod tests {
     fn packet_bursts_leave_room_for_control_and_delete() {
         let mut routes = SessionRoutes::default();
         let (tx, mut rx) = mpsc::channel(CONTROL_RESERVE + 1);
-        routes.register(42, "active".into(), "user".into(), tx);
+        routes.register(42, "active".into(), "user".into(), None, tx);
         let peer_addr = "127.0.0.1:9000".parse().unwrap();
         routes.handle_session_notify(SessionNotify::PeerAddrBound {
             session_id: "active".into(),
@@ -286,7 +310,7 @@ mod tests {
                 // DELETE must revoke every producer even when no slot remains.
                 tx.try_send(SessionCommand::Close).unwrap();
             }
-            routes.register(7, id.into(), "reused".into(), tx);
+            routes.register(7, id.into(), "reused".into(), None, tx);
             routes.handle_session_notify(SessionNotify::PeerAddrBound {
                 session_id: id.into(),
                 peer_addr,

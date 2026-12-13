@@ -415,15 +415,15 @@ pub(super) async fn switch_layers() {
     let layer_path = format!("/webrtc/v1/resource/{whep_id}/layer");
     let (bad_code, _, _) = send_http_request(
         http_port,
-        "POST",
+        "PATCH",
         &layer_path,
         Some("application/json"),
-        r#"{"encodingId":"nonexistent"}"#,
+        r#"{"layer":"nonexistent"}"#,
     )
     .await;
     assert_eq!(bad_code, 400);
 
-    // 5. Switch WHEP subscriber to `"l"` via POST `/webrtc/v1/resource/{whep_id}/layer`
+    // 5. Switch WHEP subscriber to `"l"` via PATCH `/webrtc/v1/resource/{whep_id}/layer`
     //    Drain any stale RTCP packets on `whip_sock` first so we observe the fresh targeted PLI!
     while tokio::time::timeout(Duration::from_millis(10), whip_sock.recv(&mut recv_buf))
         .await
@@ -432,10 +432,10 @@ pub(super) async fn switch_layers() {
 
     let (sel_code, _, sel_body) = send_http_request(
         http_port,
-        "POST",
+        "PATCH",
         &layer_path,
         Some("application/json"),
-        r#"{"encodingId":"l"}"#,
+        r#"{"layer":"l"}"#,
     )
     .await;
     assert_eq!(sel_code, 200);

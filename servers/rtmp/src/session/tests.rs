@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -9,14 +9,18 @@ use rtmp_formats::{
     chunk::{RtmpChunkMessageBody, errors::ChunkMessageError, reader::Reader, writer::Writer},
     commands::{
         ConnectCommandRequest, ConnectCommandRequestObject, CreateStreamCommandRequest,
-        PlayCommand, PublishCommand,
+        OnStatusCommand, PlayCommand, PublishCommand, RtmpS2CCommands,
     },
     handshake::{C0S0Packet, C1S1Packet, Version, consts::RTMP_HANDSHAKE_SIZE},
     message::RtmpUserMessageBody,
     protocol_control::{ProtocolControlMessage, SetChunkSize},
     user_control::UserControlEvent,
 };
+use server_utils::auth::{
+    Action, AuthCredential, AuthFuture, AuthMiddleware, AuthProtocol, AuthRequest, Grant,
+};
 use stream_center::{gop::MediaFrame, stream_center::StreamCenter};
+use stream_types::{PublicAttributes, ReplayPolicy, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -25,6 +29,98 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::*;
+use crate::consts::response_code;
+
+fn read_status(reader: &mut Reader, bytes: &mut BytesMut) -> Option<OnStatusCommand> {
+    loop {
+        match reader.read(bytes, false) {
+            Ok(Some(msg)) => match msg.chunk_message_body {
+                RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(
+                    SetChunkSize { chunk_size },
+                )) => {
+                    reader.set_chunk_size(chunk_size as usize);
+                }
+                RtmpChunkMessageBody::RtmpUserMessage(body) => {
+                    if let RtmpUserMessageBody::S2Command(RtmpS2CCommands::OnStatus(status)) = *body
+                    {
+                        return Some(status);
+                    }
+                }
+                _ => {}
+            },
+            Ok(None) => return None,
+            Err(ChunkMessageError::IncompleteChunk) => continue,
+            Err(err) => panic!("could not decode onStatus: {err:?}"),
+        }
+    }
+}
+
+async fn expect_status(
+    socket: &mut TcpStream,
+    reader: &mut Reader,
+    bytes: &mut BytesMut,
+    code: &str,
+) {
+    loop {
+        if let Some(status) = read_status(reader, bytes) {
+            assert_eq!(status.info_object["code"].try_as_str(), Some(code));
+            return;
+        }
+        assert!(
+            socket.read_buf(bytes).await.unwrap() > 0,
+            "EOF before {code}"
+        );
+    }
+}
+
+#[test]
+fn only_a_missing_stream_returns_play_stream_not_found() {
+    use response_code::{NET_STREAM_PLAY_FAILED, NET_STREAM_PLAY_NOT_FOUND};
+    use stream_center::errors::StreamCenterError;
+
+    for (error, code, description) in [
+        (
+            StreamCenterError::StreamNotFound(
+                StreamIdentifier::new("live".into(), "missing".into()).unwrap(),
+            ),
+            NET_STREAM_PLAY_NOT_FOUND,
+            "stream not found",
+        ),
+        (
+            StreamCenterError::Busy,
+            NET_STREAM_PLAY_FAILED,
+            "stream service is busy",
+        ),
+        (
+            StreamCenterError::Closed,
+            NET_STREAM_PLAY_FAILED,
+            "stream service is unavailable",
+        ),
+        (
+            StreamCenterError::SourceFailed,
+            NET_STREAM_PLAY_FAILED,
+            "could not subscribe to stream",
+        ),
+    ] {
+        let now = Instant::now();
+        let mut engine = RtmpSessionEngine::new(
+            RtmpSessionConfig {
+                chunk_size: 4096,
+                write_timeout_ms: 5000,
+                read_timeout_ms: 5000,
+            },
+            now,
+        );
+        binding::reject_subscription(&mut engine, error).unwrap();
+        let status = read_status(&mut Reader::new(), &mut engine.take_outbound(now))
+            .expect("missing onStatus");
+        assert_eq!(status.info_object["code"].try_as_str(), Some(code));
+        assert_eq!(
+            status.info_object["description"].try_as_str(),
+            Some(description)
+        );
+    }
+}
 
 async fn client_simple_handshake(stream: &mut TcpStream) -> BytesMut {
     let mut c0c1 = BytesMut::new();
@@ -62,9 +158,39 @@ async fn tcp_loopback_publish_and_full_duplex_play_with_live_ping() {
         .expect("tcp_loopback timed out");
 }
 
+#[derive(Debug)]
+struct LoopbackPolicy;
+
+impl AuthMiddleware for LoopbackPolicy {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(request.meta.protocol, AuthProtocol::Rtmp);
+            assert!(request.meta.peer_addr.unwrap().ip().is_loopback());
+            let (stream, role) = match request.action {
+                Action::Publish(intent) => (&intent.stream, "publisher"),
+                Action::Play(intent) => {
+                    assert_eq!(intent.options.replay(), ReplayPolicy::LiveOnly);
+                    (&intent.stream, "player")
+                }
+                _ => panic!("unexpected RTMP action"),
+            };
+            assert_eq!(stream.to_string(), "live/test_stream");
+            assert_eq!(
+                request.credential,
+                &AuthCredential::QueryToken(format!("PRIVATE-{role}"))
+            );
+            Ok(Grant {
+                subject: Some("PRIVATE-subject".into()),
+                attributes: PublicAttributes::new(role.into()).unwrap(),
+                ..Default::default()
+            })
+        })
+    }
+}
+
 async fn tcp_loopback_inner() {
     let mut center = StreamCenter::default();
-    let center_tx = center.get_event_sender();
+    let center_tx = center.handle();
     let center_task = tokio::spawn(async move {
         let _ = center.run().await;
     });
@@ -86,7 +212,8 @@ async fn tcp_loopback_inner() {
                         write_timeout_ms: 5_000,
                         read_timeout_ms: 5_000,
                     },
-                );
+                )
+                .with_auth(Arc::new(LoopbackPolicy));
                 let _ = sess.run().await;
                 let _ = sess.clean_up().await;
             });
@@ -102,8 +229,8 @@ async fn tcp_loopback_inner() {
     pub_writer.write_set_chunk_size(4096).unwrap();
     pub_writer
         .write_connect_request(ConnectCommandRequest::new(ConnectCommandRequestObject {
-            app: "live".to_owned(),
-            tc_url: format!("rtmp://{addr}/live"),
+            app: "live?token=PRIVATE-publisher".to_owned(),
+            tc_url: format!("rtmp://{addr}/live?token=PRIVATE-ignored"),
             ..Default::default()
         }))
         .unwrap();
@@ -115,38 +242,13 @@ async fn tcp_loopback_inner() {
         .unwrap();
     pub_sock.write_all(&pub_writer.take_bytes()).await.unwrap();
 
-    // Wait until publisher receives `onStatus(NetStream.Publish.Start)`
-    let mut publish_ready = false;
-    while !publish_ready {
-        loop {
-            match pub_reader.read(&mut pub_rx, false) {
-                Ok(Some(msg)) => {
-                    if let RtmpChunkMessageBody::ProtocolControl(
-                        ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
-                    ) = &msg.chunk_message_body
-                    {
-                        pub_reader.set_chunk_size(*chunk_size as usize);
-                    }
-                    if let RtmpChunkMessageBody::RtmpUserMessage(body) = &msg.chunk_message_body
-                        && matches!(
-                            **body,
-                            RtmpUserMessageBody::S2Command(
-                                rtmp_formats::commands::RtmpS2CCommands::OnStatus(_)
-                            )
-                        )
-                    {
-                        publish_ready = true;
-                    }
-                }
-                Ok(None) => break,
-                Err(ChunkMessageError::IncompleteChunk) => continue,
-                Err(e) => panic!("pub decode error: {e:?}"),
-            }
-        }
-        if !publish_ready {
-            pub_sock.read_buf(&mut pub_rx).await.unwrap();
-        }
-    }
+    expect_status(
+        &mut pub_sock,
+        &mut pub_reader,
+        &mut pub_rx,
+        response_code::NET_STREAM_PUBLISH_START_SUCCESS,
+    )
+    .await;
 
     // 2. Connect Player
     let mut play_sock = TcpStream::connect(addr).await.unwrap();
@@ -156,7 +258,7 @@ async fn tcp_loopback_inner() {
     let mut play_writer = Writer::new();
     play_writer
         .write_connect_request(ConnectCommandRequest::new(ConnectCommandRequestObject {
-            app: "live".to_owned(),
+            app: "live?token=PRIVATE-connection".to_owned(),
             tc_url: format!("rtmp://{addr}/live"),
             ..Default::default()
         }))
@@ -165,45 +267,41 @@ async fn tcp_loopback_inner() {
         .write_create_stream_request(CreateStreamCommandRequest::new(2.0))
         .unwrap();
     play_writer
-        .write_play_request(PlayCommand::new("test_stream", -2, -1, false))
+        .write_play_request(PlayCommand::new(
+            "test_stream?replayGops=0&token=PRIVATE-player",
+            -2,
+            -1,
+            false,
+        ))
         .unwrap();
     play_sock
         .write_all(&play_writer.take_bytes())
         .await
         .unwrap();
 
-    // Wait until player receives `NetStream.Play.Start`
-    let mut play_ready = false;
-    while !play_ready {
-        loop {
-            match play_reader.read(&mut play_rx, false) {
-                Ok(Some(msg)) => {
-                    if let RtmpChunkMessageBody::ProtocolControl(
-                        ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
-                    ) = &msg.chunk_message_body
-                    {
-                        play_reader.set_chunk_size(*chunk_size as usize);
-                    }
-                    if let RtmpChunkMessageBody::RtmpUserMessage(body) = &msg.chunk_message_body
-                        && matches!(
-                            **body,
-                            RtmpUserMessageBody::S2Command(
-                                rtmp_formats::commands::RtmpS2CCommands::OnStatus(_)
-                            )
-                        )
-                    {
-                        play_ready = true;
-                    }
-                }
-                Ok(None) => break,
-                Err(ChunkMessageError::IncompleteChunk) => continue,
-                Err(e) => panic!("play decode error: {e:?}"),
-            }
-        }
-        if !play_ready {
-            play_sock.read_buf(&mut play_rx).await.unwrap();
-        }
-    }
+    expect_status(
+        &mut play_sock,
+        &mut play_reader,
+        &mut play_rx,
+        response_code::NET_STREAM_PLAY_START,
+    )
+    .await;
+
+    let stream = StreamIdentifier::new("live".into(), "test_stream".into()).unwrap();
+    let description = center_tx.describe(&stream).await.unwrap();
+    assert!(!format!("{description:?}").contains("PRIVATE"));
+    assert_eq!(description.publisher_attributes.label(), Some("publisher"));
+    assert_eq!(
+        description.publisher_endpoint.peer_addr,
+        Some(pub_sock.local_addr().unwrap())
+    );
+    let player = description.subscribers.values().next().unwrap();
+    assert_eq!(player.attributes.label(), Some("player"));
+    assert_eq!(
+        player.endpoint.peer_addr,
+        Some(play_sock.local_addr().unwrap())
+    );
+    assert_eq!(player.options.replay(), ReplayPolicy::LiveOnly);
 
     // 3. Publisher sends Enhanced-RTMP VP8 video + Opus audio (so MixQueue has both A+V and pops immediately!),
     // AND Player simultaneously sends PingRequest(4242)!

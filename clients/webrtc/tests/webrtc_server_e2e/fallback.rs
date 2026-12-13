@@ -12,7 +12,7 @@ use server_utils::contracts::webrtc::IceMode;
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::mpsc,
-    time::{sleep, timeout},
+    time::timeout,
 };
 use webrtc_client::client::{IceTransportPolicy, WebRtcClient, WebRtcClientConfig, WebRtcControl};
 
@@ -139,7 +139,10 @@ pub(super) async fn udp_blocked() {
         }
     });
 
-    sleep(Duration::from_millis(80)).await;
+    // This test sends exactly one WHEP POST. Wait for WHIP admission before
+    // measuring transport fallback so an early 404 cannot masquerade as ICE failure.
+    env.wait_for_publication("live", "udp_blocked_tcp_fallback")
+        .await;
 
     // Subscriber uses DEFAULT `IceTransportPolicy::UdpAndTcp` (does NOT force TcpOnly)!
     let whep_proxy_url = format!("http://127.0.0.1:{proxy_port}{whep_direct_path}");

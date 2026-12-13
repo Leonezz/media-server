@@ -11,16 +11,15 @@ use std::{
 };
 
 use client_utils::{
-    auth::ClientAuth,
     sink::{ClientControl, MediaSink, TokioMpscMediaSink},
     tap::{NoopTap, WireTap},
 };
 use media_core::MediaFrame;
 use moq_formats::{
-    primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, Location, TrackNamespace},
+    primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, Location},
     transport::{
         messages::FetchMode,
-        params::{GroupOrder, SubscriptionFilter},
+        params::{AuthToken, GroupOrder, SubscriptionFilter},
     },
 };
 use moq_proto::{
@@ -90,8 +89,8 @@ pub struct MoqClientConfig {
     pub cert_verification: MoqCertVerification,
     pub sni_server_name_override: Option<String>,
     pub bind_address: Option<SocketAddr>,
-    pub auth: Option<ClientAuth>,
-    pub namespace_override: Option<TrackNamespace>,
+    /// Native USE_VALUE credential, sent only on requests for the selected namespace.
+    pub auth: Option<AuthToken>,
     pub setup_timeout: Duration,
     pub idle_timeout: Duration,
     pub keep_alive_interval: Option<Duration>,
@@ -112,7 +111,6 @@ impl Default for MoqClientConfig {
             sni_server_name_override: None,
             bind_address: None,
             auth: None,
-            namespace_override: None,
             setup_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(30),
             keep_alive_interval: Some(Duration::from_secs(10)),
@@ -239,13 +237,13 @@ impl<T: WireTap> MoqClient<T> {
                             return Ok(());
                         }
                     }
-                    MoqClientEngineEvent::RequestRejected { code, reason, .. } => {
+                    MoqClientEngineEvent::RequestRejected { code, .. } => {
                         engine.close(Instant::now(), "request rejected");
                         let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Err(MoqClientError::RequestRejected { code, reason });
+                        return Err(MoqClientError::RequestRejected { code });
                     }
-                    MoqClientEngineEvent::Closed { reason } => {
-                        return Err(MoqClientError::ConnectionClosed(reason));
+                    MoqClientEngineEvent::Closed => {
+                        return Err(MoqClientError::ConnectionClosed);
                     }
                     MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::FetchCompleted(_)
@@ -325,13 +323,13 @@ impl<T: WireTap> MoqClient<T> {
                         let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Ok(batch);
                     }
-                    MoqClientEngineEvent::RequestRejected { code, reason, .. } => {
+                    MoqClientEngineEvent::RequestRejected { code, .. } => {
                         engine.close(Instant::now(), "fetch rejected");
                         let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Err(MoqClientError::RequestRejected { code, reason });
+                        return Err(MoqClientError::RequestRejected { code });
                     }
-                    MoqClientEngineEvent::Closed { reason } => {
-                        return Err(MoqClientError::ConnectionClosed(reason));
+                    MoqClientEngineEvent::Closed => {
+                        return Err(MoqClientError::ConnectionClosed);
                     }
                     MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::Frame(_)
@@ -404,16 +402,16 @@ impl<T: WireTap> MoqClient<T> {
                             let _ = tx.send(());
                         }
                     }
-                    MoqClientEngineEvent::RequestRejected { code, reason, .. } => {
+                    MoqClientEngineEvent::RequestRejected { code, .. } => {
                         engine.close(Instant::now(), "publish rejected");
                         let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Err(MoqClientError::RequestRejected { code, reason });
+                        return Err(MoqClientError::RequestRejected { code });
                     }
-                    MoqClientEngineEvent::Closed { reason } => {
+                    MoqClientEngineEvent::Closed => {
                         if active_frame_rx.is_none() {
                             return Ok(());
                         }
-                        return Err(MoqClientError::ConnectionClosed(reason));
+                        return Err(MoqClientError::ConnectionClosed);
                     }
                     MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::Frame(_)
@@ -554,12 +552,6 @@ impl<T: WireTap> MoqClient<T> {
             .sni_server_name_override
             .clone()
             .unwrap_or_else(|| target.host.clone());
-        let namespace = self
-            .config
-            .namespace_override
-            .clone()
-            .unwrap_or(target.namespace);
-
         let engine = MoqClientEngine::connect(
             Instant::now(),
             quic_cfg,
@@ -568,14 +560,15 @@ impl<T: WireTap> MoqClient<T> {
                 remote_addr,
                 server_name,
                 authority: target.authority,
-                path_and_query: target.path_and_query,
-                namespace,
+                transport_path: target.transport_path,
+                namespace: target.namespace,
                 mode,
                 auth: self.config.auth.clone(),
                 moqt_cfg: MoqtEngineConfig {
                     setup_timeout: self.config.setup_timeout,
                     max_pending_video_groups: self.config.max_pending_video_groups,
                     server_implementation: format!("yams-moq-client/{}", env!("CARGO_PKG_VERSION")),
+                    ..Default::default()
                 },
             },
             self.tap.clone(),

@@ -16,9 +16,9 @@ use server_utils::contracts::webrtc::{
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::{
     control::StreamControl,
-    events::{PublishResponse, StreamCenterEvent, SubscribeResponse},
+    errors::{StreamCenterError, StreamCenterResult},
+    events::{Publication, PublishError, Subscription, TryRecvError},
     gop::MediaFrame,
-    stream_source::StreamIdentifier,
 };
 use tokio::{
     net::UdpSocket,
@@ -36,8 +36,10 @@ use crate::{
     transport::{BoundUdpSockets, TransportId, WriteError, WriteQueue},
 };
 
+mod answer;
 mod selection;
 
+use answer::PendingAnswer;
 use selection::LayerSelections;
 
 /// Incoming UDP or ICE-TCP packet delivered from `WebRtcServer` to a specific `WebRtcSession`.
@@ -50,7 +52,6 @@ pub struct IncomingPacket {
 }
 
 /// Control messages sent from `WebRtcServer` to a running `WebRtcSession`.
-#[derive(Debug)]
 pub enum SessionCommand {
     Packet(IncomingPacket),
     Patch {
@@ -63,6 +64,18 @@ pub enum SessionCommand {
         responder: oneshot::Sender<Result<WebRtcSelectLayerResponse, WebRtcSignalingError>>,
     },
     Close,
+}
+
+// Command data can include a client-supplied If-Match value or a full packet.
+impl std::fmt::Debug for SessionCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Packet(_) => "Packet(..)",
+            Self::Patch { .. } => "Patch { .. }",
+            Self::SelectLayer { .. } => "SelectLayer { .. }",
+            Self::Close => "Close",
+        })
+    }
 }
 
 /// Notification sent by `WebRtcSession` back to `WebRtcServer` for routing table maintenance.
@@ -89,20 +102,18 @@ pub enum SessionNotify {
 }
 
 pub enum StreamHandle {
-    Publish(PublishResponse),
-    Subscribe(Box<SubscribeResponse>),
+    Publish(Publication),
+    Subscribe(Box<Subscription>),
 }
 
 pub struct WebRtcSession {
     session_id: String,
-    stream_id: StreamIdentifier,
     engine: WebRtcPeerEngine,
     udp_sockets: BoundUdpSockets,
     /// Dedicated per-session ephemeral UDP socket used only for `Client <-> TURN Server` legs
     /// in `IceMode::Full`, avoiding `437 Allocation Mismatch` across concurrent sessions.
     turn_udp_v4: Option<Arc<UdpSocket>>,
     tcp_senders: HashMap<u64, mpsc::Sender<Bytes>>,
-    stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
     notify_tx: mpsc::UnboundedSender<SessionNotify>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     stream_handle: StreamHandle,
@@ -112,21 +123,20 @@ impl WebRtcSession {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: String,
-        stream_id: StreamIdentifier,
         ice: IceAgent,
         cert: DtlsCertificate,
         negotiated: NegotiatedSession,
         udp_sockets: BoundUdpSockets,
-        stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
         notify_tx: mpsc::UnboundedSender<SessionNotify>,
         cmd_rx: mpsc::Receiver<SessionCommand>,
         stream_handle: StreamHandle,
         obs: WebRtcSessionObs,
     ) -> WebRtcServerResult<Self> {
         let whep_initial_layers = match &stream_handle {
-            StreamHandle::Subscribe(sub) => {
-                (sub.available_layers.clone(), sub.selected_layer.clone())
-            }
+            StreamHandle::Subscribe(sub) => (
+                sub.available_layers().to_vec(),
+                sub.selected_layer().map(str::to_owned),
+            ),
             StreamHandle::Publish(_) => (Vec::new(), None),
         };
         let mut engine = WebRtcPeerEngine::new(
@@ -147,20 +157,21 @@ impl WebRtcSession {
         // Drain any initial Opus `AudioConfig` queued at construction time.
         while let Some(ev) = engine.pop_event() {
             if let WebRtcPeerEvent::IngressMediaFrame(frame) = ev
-                && let StreamHandle::Publish(ref pub_resp) = stream_handle
+                && let StreamHandle::Publish(ref publication) = stream_handle
             {
-                let _ = pub_resp.frame_sender.try_send(frame);
+                publication.try_send(frame).map_err(|error| match error {
+                    PublishError::Full(_) => StreamCenterError::Busy,
+                    PublishError::Closed(_) => StreamCenterError::Closed,
+                })?;
             }
         }
 
         Ok(Self {
             session_id,
-            stream_id,
             engine,
             udp_sockets,
             turn_udp_v4,
             tcp_senders: HashMap::new(),
-            stream_center_tx,
             notify_tx,
             cmd_rx,
             stream_handle,
@@ -169,8 +180,8 @@ impl WebRtcSession {
 
     pub async fn run(mut self) {
         let mut selections = LayerSelections::default();
+        let mut answer = None;
         let mut outbound = WriteQueue::default();
-        let mut stream_open = true;
 
         if let Err(err) = self.engine.start(Instant::now()) {
             tracing::warn!(session_id = %self.session_id, "engine start error: {}", err);
@@ -196,6 +207,9 @@ impl WebRtcSession {
             // A continuously ready packet channel must not starve media or timers.
             tokio::select! {
                 reply = selections.next() => selections.complete(&mut self, reply),
+                result = PendingAnswer::wait(&mut answer) => {
+                    answer.take().expect("validation has a pending answer").complete(&mut self.engine, result);
+                }
                 result = outbound.flush_one() => {
                     if let Err(reason) = self.check_write(&mut outbound, result) {
                         tracing::warn!(session_id = %self.session_id, reason, "session transport failed");
@@ -218,10 +232,15 @@ impl WebRtcSession {
                                 tracing::warn!(session_id = %self.session_id, "packet handling error: {}", err);
                             }
                         }
-                        Some(SessionCommand::Patch { if_match, payload, responder }) => {
-                            let res = self.engine.handle_patch(Instant::now(), if_match, payload);
-                            let _ = responder.send(res);
-                        }
+                        Some(SessionCommand::Patch { if_match, payload, responder }) => match payload {
+                            WebRtcPatchPayload::AnswerSdp(sdp) => {
+                                PendingAnswer::start(&mut answer, &self, if_match.as_deref(), &sdp, responder);
+                            }
+                            WebRtcPatchPayload::TrickleIceSdpFrag(body) => {
+                                let res = self.engine.handle_trickle(Instant::now(), if_match.as_deref(), &body);
+                                let _ = responder.send(res);
+                            }
+                        },
                         Some(SessionCommand::SelectLayer { encoding_id, responder }) => {
                             selections.enqueue(&self, encoding_id, responder);
                         }
@@ -250,7 +269,7 @@ impl WebRtcSession {
                         tracing::debug!(session_id = %self.session_id, "timeout error: {}", err);
                     }
                 }
-                stream_ev = recv_stream_event(&mut self.stream_handle), if stream_open => {
+                stream_ev = recv_stream_event(&mut self.stream_handle) => {
                     match stream_ev {
                         StreamLoopEvent::PublishControl(Some(StreamControl::RequestKeyFrame)) => {
                             if let Err(err) = self.engine.request_publisher_keyframe(Instant::now(), None) {
@@ -262,12 +281,19 @@ impl WebRtcSession {
                                 tracing::debug!(session_id = %self.session_id, "send layer PLI failed: {}", err);
                             }
                         }
-                        StreamLoopEvent::PublishControl(None) => stream_open = false,
+                        StreamLoopEvent::PublishControl(None) => break Some("publication_closed"),
                         StreamLoopEvent::PublishControl(Some(_)) => {}
-                        StreamLoopEvent::SubscribeFrame(Some(media_frame)) => {
-                            self.handle_whep_egress_batch(media_frame);
+                        StreamLoopEvent::SubscribeFrame(Ok(Some(media_frame))) => {
+                            if let Err(err) = self.handle_whep_egress_batch(media_frame) {
+                                tracing::warn!(session_id = %self.session_id, %err, "WHEP subscription failed");
+                                break Some("stream_error");
+                            }
                         }
-                        StreamLoopEvent::SubscribeFrame(None) => {
+                        StreamLoopEvent::SubscribeFrame(Err(err)) => {
+                            tracing::warn!(session_id = %self.session_id, %err, "WHEP subscription failed");
+                            break Some("stream_error");
+                        }
+                        StreamLoopEvent::SubscribeFrame(Ok(None)) => {
                             tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
                             break Some("stream_closed");
                         }
@@ -276,21 +302,32 @@ impl WebRtcSession {
             }
         };
 
-        selections.fail_all(WebRtcSignalingError::NotFound("session closed".into()));
-        self.cleanup(close_override);
+        let closed = WebRtcSignalingError::NotFound("session closed".into());
+        selections.fail_all(closed.clone());
+        if let Some(answer) = answer {
+            answer.complete(&mut self.engine, Err(closed));
+        }
+        self.cleanup(close_override).await;
     }
 
     fn drain_engine(&mut self, outbound: &mut WriteQueue) -> Result<(), &'static str> {
         while let Some(ev) = self.engine.pop_event() {
             match ev {
                 WebRtcPeerEvent::IngressMediaFrame(frame) => {
-                    if let StreamHandle::Publish(ref pub_resp) = self.stream_handle {
-                        let _ = pub_resp.frame_sender.try_send(frame);
+                    if let StreamHandle::Publish(ref publication) = self.stream_handle {
+                        match publication.try_send(frame) {
+                            Ok(()) => {}
+                            Err(PublishError::Full(frame)) if !frame.is_sequence_header() => {
+                                tracing::debug!(session_id = %self.session_id, "WHIP publisher queue full, frame dropped");
+                            }
+                            Err(PublishError::Full(_)) => return Err("publication_config_full"),
+                            Err(PublishError::Closed(_)) => return Err("publication_closed"),
+                        }
                     }
                 }
                 WebRtcPeerEvent::RequestKeyFrame => {
                     if let StreamHandle::Subscribe(ref sub) = self.stream_handle {
-                        let _ = sub.control_sender.try_send(StreamControl::RequestKeyFrame);
+                        let _ = sub.request_keyframe();
                     }
                 }
                 WebRtcPeerEvent::PeerAddrBound(peer_addr) => {
@@ -371,7 +408,7 @@ impl WebRtcSession {
         }
     }
 
-    fn handle_whep_egress_batch(&mut self, first_frame: MediaFrame) {
+    fn handle_whep_egress_batch(&mut self, first_frame: MediaFrame) -> StreamCenterResult<()> {
         const MAX_NORMAL_BATCH: usize = 16;
         const LAG_FAST_FORWARD_THRESHOLD: usize = 180;
 
@@ -379,7 +416,7 @@ impl WebRtcSession {
         frames.push(first_frame);
 
         if let StreamHandle::Subscribe(sub) = &mut self.stream_handle {
-            let pending = sub.media_receiver.len();
+            let pending = sub.len();
             // Skipping ahead to a video keyframe would also discard audio from
             // an audio-only answer if the subscription still carries both tracks.
             let fast_forward = self.engine.has_whep_video() && pending > LAG_FAST_FORWARD_THRESHOLD;
@@ -389,9 +426,10 @@ impl WebRtcSession {
                 pending.min(MAX_NORMAL_BATCH - 1)
             };
             for _ in 0..drain_limit {
-                match sub.media_receiver.try_recv() {
-                    Ok(f) => frames.push(f),
-                    Err(_) => break,
+                match sub.try_recv() {
+                    Ok(Some(f)) => frames.push(f),
+                    Ok(None) | Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Failed(err)) => return Err(err),
                 }
             }
             if fast_forward {
@@ -404,7 +442,7 @@ impl WebRtcSession {
                     }
                     frames = compacted;
                 } else if pending > LAG_FAST_FORWARD_THRESHOLD * 2 {
-                    let _ = sub.control_sender.try_send(StreamControl::RequestKeyFrame);
+                    let _ = sub.request_keyframe();
                 }
             }
         }
@@ -415,14 +453,20 @@ impl WebRtcSession {
                 tracing::debug!(session_id = %self.session_id, "push_egress_frame error: {}", err);
             }
         }
+        Ok(())
     }
 
-    fn cleanup(mut self, reason_override: Option<&'static str>) {
+    async fn cleanup(mut self, reason_override: Option<&'static str>) {
         let summary = self.engine.finish(Instant::now(), reason_override);
 
-        // Dropping the last frame sender lets StreamCenter retire just this publication
-        // by ID. Unpublishing by name could tear down a newer source after a restart.
-        drop(self.stream_handle);
+        // Do not advertise a closed session while the source still owns its subscription.
+        let result = match self.stream_handle {
+            StreamHandle::Publish(publication) => publication.close().await,
+            StreamHandle::Subscribe(subscription) => subscription.close().await,
+        };
+        if let Err(error) = result {
+            tracing::warn!(session_id = %self.session_id, %error, "failed to release WebRTC stream");
+        }
         let _ = self.notify_tx.send(SessionNotify::Closed {
             session_id: self.session_id.clone(),
             session_tag: summary.session_tag,
@@ -453,16 +497,16 @@ async fn recv_optional_udp(
 
 enum StreamLoopEvent {
     PublishControl(Option<StreamControl>),
-    SubscribeFrame(Option<MediaFrame>),
+    SubscribeFrame(StreamCenterResult<Option<MediaFrame>>),
 }
 
 async fn recv_stream_event(handle: &mut StreamHandle) -> StreamLoopEvent {
     match handle {
-        StreamHandle::Publish(pub_resp) => {
-            StreamLoopEvent::PublishControl(pub_resp.control_receiver.recv().await)
+        StreamHandle::Publish(publication) => {
+            StreamLoopEvent::PublishControl(publication.recv_control().await)
         }
-        StreamHandle::Subscribe(sub_resp) => {
-            StreamLoopEvent::SubscribeFrame(sub_resp.media_receiver.recv().await)
+        StreamHandle::Subscribe(subscription) => {
+            StreamLoopEvent::SubscribeFrame(subscription.recv().await)
         }
     }
 }

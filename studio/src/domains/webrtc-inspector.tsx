@@ -30,11 +30,11 @@ export function WebRtcSessionInspector({
   const [layerBusy, setLayerBusy] = useState(false);
   const [layerErr, setLayerErr] = useState<string | null>(null);
 
-  const handleSelectWhepLayer = async (encodingId: string | null) => {
+  const handleSelectWhepLayer = async (layer: string | null) => {
     setLayerBusy(true);
     setLayerErr(null);
     try {
-      await selectWhepSessionLayer(endpoints.httpBaseUrl, report.meta.key, encodingId);
+      await selectWhepSessionLayer(endpoints.httpBaseUrl, report.meta.key, layer);
     } catch (err) {
       setLayerErr(err instanceof Error ? err.message : String(err));
     } finally {
@@ -99,11 +99,6 @@ export function WebRtcSessionInspector({
               msid: {s.signaling.video_msid ? `V(${s.signaling.video_msid})` : ''}
               {s.signaling.video_msid && s.signaling.audio_msid ? ' · ' : ''}
               {s.signaling.audio_msid ? `A(${s.signaling.audio_msid})` : ''}
-            </div>
-          )}
-          {s.signaling.video_fmtp && (
-            <div className="text-[10px] text-zinc-500 truncate" title={s.signaling.video_fmtp}>
-              fmtp: {s.signaling.video_fmtp}
             </div>
           )}
         </div>

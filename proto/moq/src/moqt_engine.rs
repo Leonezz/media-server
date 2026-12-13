@@ -26,6 +26,8 @@ use wire_codec::WireEncode;
 
 use crate::underlay_engine::{MoqEndpointRole, MoqUnderlayKind};
 
+mod auth;
+pub use auth::TokenScope;
 mod data_streams;
 mod local_requests;
 mod peer_requests;
@@ -112,8 +114,6 @@ pub enum MoqtTransportAction {
 pub enum MoqtSessionEvent {
     SetupCompleted {
         version: MoqtVersion,
-        path: Option<String>,
-        peer_implementation: Option<String>,
     },
     PublishNamespaceRequested {
         stream_id: StreamId,
@@ -231,6 +231,8 @@ struct ActiveOutboundSubgroup {
 #[derive(Debug, Clone)]
 pub struct MoqtEngineConfig {
     pub setup_timeout: Duration,
+    /// Maximum inbound token cache in bytes. Zero disables alias registration.
+    pub max_auth_token_cache_size: u64,
     pub max_pending_video_groups: usize,
     pub server_implementation: String,
 }
@@ -239,6 +241,7 @@ impl Default for MoqtEngineConfig {
     fn default() -> Self {
         Self {
             setup_timeout: Duration::from_secs(5),
+            max_auth_token_cache_size: 0,
             max_pending_video_groups: 2,
             server_implementation: format!("yams/{}", env!("CARGO_PKG_VERSION")),
         }
@@ -252,9 +255,9 @@ pub struct MoqtSessionEngine {
     role: MoqEndpointRole,
     cfg: MoqtEngineConfig,
     version: MoqtVersion,
-    underlay_path: Option<String>,
     setup_deadline: Option<Instant>,
     setup_completed: bool,
+    tokens: auth::TokenCache,
 
     control_stream: Option<StreamId>,
     control_rx_buf: BytesMut,
@@ -295,19 +298,14 @@ pub struct MoqtSessionEngine {
 
 impl MoqtSessionEngine {
     /// Construct a server-role MOQT session engine waiting for the client's `SETUP` message.
-    pub fn new(
-        now: Instant,
-        version: MoqtVersion,
-        underlay_path: Option<String>,
-        cfg: MoqtEngineConfig,
-    ) -> Self {
+    pub fn new(now: Instant, version: MoqtVersion, cfg: MoqtEngineConfig) -> Self {
         Self::new_with_role(
             MoqEndpointRole::Server,
             now,
             MoqUnderlayKind::RawQuic,
             version,
             None,
-            underlay_path,
+            None,
             None,
             false,
             cfg,
@@ -357,8 +355,8 @@ impl MoqtSessionEngine {
             setup_deadline: Some(now + cfg.setup_timeout),
             cfg,
             version,
-            underlay_path: underlay_path.clone(),
             setup_completed: false,
+            tokens: auth::TokenCache::default(),
             control_stream: None,
             control_rx_buf: BytesMut::new(),
             pending_tx_setup_trace: None,
@@ -610,15 +608,16 @@ impl MoqtSessionEngine {
                                 );
                                 return;
                             }
+                            if let Err(code) = self
+                                .tokens
+                                .setup(&peer_setup.options, self.cfg.max_auth_token_cache_size)
+                            {
+                                self.fail_session(code, "invalid SETUP authorization token");
+                                return;
+                            }
                             if let Some(max_id) = peer_setup.max_request_id() {
                                 self.local.limit = max_id;
                             }
-                            let eff_path = self
-                                .underlay_path
-                                .clone()
-                                .or_else(|| peer_setup.path().map(str::to_owned));
-                            let peer_impl = peer_setup.implementation().map(str::to_owned);
-
                             self.setup_completed = true;
                             self.setup_deadline = None;
 
@@ -630,6 +629,9 @@ impl MoqtSessionEngine {
                                         )),
                                         SetupOption::MoqtImplementation(
                                             self.cfg.server_implementation.clone(),
+                                        ),
+                                        SetupOption::MaxAuthTokenCacheSize(
+                                            self.cfg.max_auth_token_cache_size,
                                         ),
                                     ],
                                 });
@@ -647,8 +649,6 @@ impl MoqtSessionEngine {
 
                             self.pending_events.push(MoqtSessionEvent::SetupCompleted {
                                 version: self.version,
-                                path: eff_path,
-                                peer_implementation: peer_impl,
                             });
                         }
                         ControlStreamMessage::MaxRequestId(max_id) => {

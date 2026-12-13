@@ -166,6 +166,27 @@ fn connect_whep<T: WireTap>(mtu: usize, enable_trickle: bool, tap: T) -> WhepPai
 }
 
 #[test]
+fn malformed_restart_fragment_never_returns_remote_credentials_or_candidate() {
+    let WhepPair {
+        mut cli_engine,
+        now,
+        ..
+    } = connect_whep(1200, true, client_utils::tap::NoopTap);
+    let old_pwd = cli_engine.negotiated().remote_pwd.clone();
+    let marker = "PRIVATE_ICE_CANDIDATE_MARKER";
+    let fragment = format!("a=ice-ufrag:test\r\na=ice-pwd:{marker}\r\na=candidate:{marker}\r\n");
+    let error = cli_engine
+        .apply_ice_restart_response(now, &fragment)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::errors::WebRtcClientError::InvalidIceRestartFragment
+    ));
+    assert!(!format!("{error:?} {error}").contains(marker));
+    assert_eq!(cli_engine.negotiated().remote_pwd, old_pwd);
+}
+
+#[test]
 fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
     for export_keylog in [false, true] {
         let tap = MemoryTap::new().with_keylog(export_keylog);

@@ -83,6 +83,11 @@ impl<T: WireTap> MoqClientEngine<T> {
         mode: FetchMode,
         group_order: GroupOrder,
     ) -> Option<RequestId> {
+        if let FetchMode::Standalone { track, .. } = &mode
+            && track.namespace != self.namespace
+        {
+            return None;
+        }
         let params = self.auth_params();
         let req_id = self.driver.moqt_mut()?.send_fetch(
             mode,

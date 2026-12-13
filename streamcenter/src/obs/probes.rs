@@ -3,16 +3,16 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
 
 use observability::{NodeGuard, ObservabilityHub};
-use uuid::Uuid;
 
 use crate::{
-    events::EndpointInfo,
+    events::SubscriptionId,
     gop::{GopQueue, MediaFrame},
     metadata::StreamMetadata,
     mix_queue::MixQueue,
-    stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier, SubscribeHandler},
+    stream_source::{PlayProtocol, PublishProtocol, SubscribeHandler},
 };
 
 use super::{
@@ -30,7 +30,7 @@ const OBS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 pub struct StreamCenterObs {
     stream_key: String,
     publish_protocol: PublishProtocol,
-    guard: NodeGuard<StreamNode>,
+    guard: Option<NodeGuard<StreamNode>>,
 }
 
 impl StreamCenterObs {
@@ -44,16 +44,16 @@ impl StreamCenterObs {
         let proto_label = publish_protocol_label(protocol).to_owned();
         let initial_topology = StreamTopologySnapshot::build(protocol, endpoint, &HashMap::new());
         let mut labels = BTreeMap::new();
-        labels.insert("app".to_owned(), stream_id.app.clone());
-        labels.insert("stream".to_owned(), stream_id.stream_name.clone());
+        labels.insert("app".to_owned(), stream_id.app().to_owned());
+        labels.insert("stream".to_owned(), stream_id.stream_name().to_owned());
         labels.insert("protocol".to_owned(), proto_label.clone());
 
         let guard = hub.register(
             &stream_key,
             labels,
             StreamNode::new(
-                stream_id.app.clone(),
-                stream_id.stream_name.clone(),
+                stream_id.app().to_owned(),
+                stream_id.stream_name().to_owned(),
                 initial_topology,
             ),
         );
@@ -76,12 +76,19 @@ impl StreamCenterObs {
         let center_obs = Self {
             stream_key,
             publish_protocol: protocol.clone(),
-            guard,
+            guard: Some(guard),
         };
         (center_obs, source_obs)
     }
 
-    pub fn close(self, reason: &str) {
+    pub fn close(mut self, reason: &str) {
+        self.finish(reason);
+    }
+
+    fn finish(&mut self, reason: &str) {
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
         let proto_label = publish_protocol_label(&self.publish_protocol).to_owned();
         observability::gauge!("yams.streams.active", "protocol" => proto_label.clone())
             .decrement(1.0);
@@ -93,7 +100,13 @@ impl StreamCenterObs {
             kind = "stream.unpublished",
             protocol = %proto_label,
         );
-        self.guard.close_with(reason);
+        guard.close_with(reason);
+    }
+}
+
+impl Drop for StreamCenterObs {
+    fn drop(&mut self) {
+        self.finish("center_dropped");
     }
 }
 
@@ -123,12 +136,12 @@ pub struct StreamSourceObs {
 }
 
 impl StreamSourceObs {
-    pub fn on_subscriber_joined(
+    pub(crate) fn on_subscriber_joined(
         &self,
-        uuid: Uuid,
+        uuid: SubscriptionId,
         protocol: &PlayProtocol,
         endpoint: &EndpointInfo,
-        subs: &HashMap<Uuid, SubscribeHandler>,
+        subs: &HashMap<SubscriptionId, SubscribeHandler>,
     ) {
         self.refresh_topology(subs);
         let sub_proto_label = play_protocol_label(protocol);
@@ -144,7 +157,11 @@ impl StreamSourceObs {
         );
     }
 
-    pub fn on_subscriber_left(&self, uuid: Uuid, subs: &HashMap<Uuid, SubscribeHandler>) {
+    pub(crate) fn on_subscriber_left(
+        &self,
+        uuid: SubscriptionId,
+        subs: &HashMap<SubscriptionId, SubscribeHandler>,
+    ) {
         self.refresh_topology(subs);
         observability::obs_event!(
             info,
@@ -439,7 +456,7 @@ impl StreamSourceObs {
         }
     }
 
-    pub fn refresh_topology(&self, subs: &HashMap<Uuid, SubscribeHandler>) {
+    pub(crate) fn refresh_topology(&self, subs: &HashMap<SubscriptionId, SubscribeHandler>) {
         self.node.topology.set(StreamTopologySnapshot::build(
             &self.publish_protocol,
             &self.publisher_endpoint,

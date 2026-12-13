@@ -15,7 +15,10 @@ use std::{
 use observability::ObservabilityHub;
 use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent, Transmit};
 use server_utils::auth::SharedAuthMiddleware;
-use stream_center::{control::StreamControl, events::StreamCenterEvent, gop::MediaFrame};
+use stream_center::{
+    control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
+    stream_center::StreamCenterHandle,
+};
 use tokio::{net::UdpSocket, sync::mpsc, time};
 
 use self::{binding::SessionBindings, egress::Egress, ingest::Ingest};
@@ -57,7 +60,7 @@ impl MoqSessionTask {
         udp_v6: Option<Arc<UdpSocket>>,
         rx: mpsc::Receiver<SessionInput>,
         ep_tx: mpsc::UnboundedSender<EndpointFeedback>,
-        stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+        center: StreamCenterHandle,
         auth: SharedAuthMiddleware,
         obs_hub: ObservabilityHub,
     ) -> Self {
@@ -69,7 +72,7 @@ impl MoqSessionTask {
             rx,
             ep_tx,
             obs_hub,
-            bindings: SessionBindings::new(peer_addr, stream_center_tx, auth),
+            bindings: SessionBindings::new(peer_addr, center, auth),
         }
     }
 
@@ -78,13 +81,12 @@ impl MoqSessionTask {
         let mut stats_tick = time::interval(Duration::from_millis(250));
         stats_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
-        let mut close_reason = "closed".to_owned();
+        let mut close_reason = "closed";
 
         // Initial drive for server handshake flight
-        let (terminated, mut next_deadline) =
-            self.step_and_flush(&mut tx_buf, &mut close_reason).await;
+        let (terminated, mut next_deadline) = self.step_and_flush(&mut tx_buf).await;
         if terminated {
-            self.cleanup(&close_reason).await;
+            self.cleanup(close_reason).await;
             return;
         }
 
@@ -106,19 +108,29 @@ impl MoqSessionTask {
                             self.driver.handle_connection_event(*ev);
                         }
                         Some(SessionInput::Shutdown) | None => {
-                            close_reason = "server_shutdown".to_owned();
+                            close_reason = "server_shutdown";
                             break;
                         }
                     }
                 }
                 maybe_frame = recv_egress_frame(egress) => {
-                    if let Some(frame) = maybe_frame {
-                        if let Some(moqt) = self.driver.moqt_mut() {
-                            self.bindings.dispatch_batch(moqt, frame);
+                    let frame = match maybe_frame {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            close_reason = "upstream_ended";
+                            break;
                         }
-                    } else {
-                        // Upstream stream ended
-                        close_reason = "upstream_ended".to_owned();
+                        Err(error) => {
+                            tracing::warn!(%error, "MoQ subscription failed");
+                            close_reason = "upstream_failed";
+                            break;
+                        }
+                    };
+                    if let Some(moqt) = self.driver.moqt_mut()
+                        && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
+                    {
+                        tracing::warn!(%error, "MoQ subscription failed");
+                        close_reason = "upstream_failed";
                         break;
                     }
                 }
@@ -127,7 +139,7 @@ impl MoqSessionTask {
                         Some(StreamControl::RequestKeyFrame) => tracing::debug!(session = %self.bindings.session_id, "MoQ publisher received a keyframe request"),
                         Some(_) => {}
                         None => {
-                            close_reason = "publication_ended".to_owned();
+                            close_reason = "publication_ended";
                             break;
                         }
                     }
@@ -140,23 +152,19 @@ impl MoqSessionTask {
                 }
             }
 
-            let (done, dl) = self.step_and_flush(&mut tx_buf, &mut close_reason).await;
+            let (done, dl) = self.step_and_flush(&mut tx_buf).await;
             next_deadline = dl;
             if done {
                 break;
             }
         }
 
-        self.cleanup(&close_reason).await;
+        self.cleanup(close_reason).await;
     }
 
     /// Drive Sans-I/O engines, process high-level MOQT events, and transmit outgoing UDP datagrams.
     /// Returns `(terminated, next_timeout)`.
-    async fn step_and_flush(
-        &mut self,
-        tx_buf: &mut Vec<u8>,
-        close_reason: &mut String,
-    ) -> (bool, Option<Instant>) {
+    async fn step_and_flush(&mut self, tx_buf: &mut Vec<u8>) -> (bool, Option<Instant>) {
         let mut last_deadline;
         loop {
             let now = Instant::now();
@@ -188,9 +196,6 @@ impl MoqSessionTask {
                     event: ep_ev,
                 });
                 if is_drained {
-                    if let Some(r) = poll.close_reason {
-                        *close_reason = r;
-                    }
                     return (true, None);
                 }
             }
@@ -208,9 +213,6 @@ impl MoqSessionTask {
             self.flush_udp_transmits(Instant::now(), tx_buf).await;
 
             if poll.is_closed {
-                if let Some(r) = poll.close_reason {
-                    *close_reason = r;
-                }
                 return (true, None);
             }
 
@@ -298,16 +300,16 @@ impl MoqSessionTask {
     }
 }
 
-async fn recv_egress_frame(egress: Option<&mut Egress>) -> Option<MediaFrame> {
+async fn recv_egress_frame(egress: Option<&mut Egress>) -> StreamCenterResult<Option<MediaFrame>> {
     match egress {
-        Some(eg) => eg.media_rx.recv().await,
+        Some(eg) => eg.subscription.recv().await,
         None => std::future::pending().await,
     }
 }
 
 async fn recv_ingest_control(ingest: Option<&mut Ingest>) -> Option<StreamControl> {
     match ingest {
-        Some(ing) => ing.control_rx.recv().await,
+        Some(ing) => ing.publication.recv_control().await,
         None => std::future::pending().await,
     }
 }

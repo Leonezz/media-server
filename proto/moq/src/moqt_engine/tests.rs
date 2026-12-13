@@ -21,7 +21,7 @@ fn pair() -> (MoqtSessionEngine, MoqtSessionEngine) {
         true,
         Default::default(),
     );
-    let mut server = MoqtSessionEngine::new(now, MoqtVersion::V1, None, Default::default());
+    let mut server = MoqtSessionEngine::new(now, MoqtVersion::V1, Default::default());
     let ctrl = StreamId::new(Side::Client, Dir::Bi, 0);
     let MoqtTransportAction::OpenControlBiStream { initial_bytes } =
         client.poll().actions.pop().unwrap()
@@ -310,4 +310,134 @@ fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
     assert!(late.actions.is_empty() && late.events.is_empty());
     assert!(!client.egress_track_aliases.contains_key(&track()));
     assert!(!client.send_request_update(id, vec![]));
+}
+
+#[test]
+fn token_cache_budget_is_advertised_and_includes_each_entry_overhead() {
+    let mut server = MoqtSessionEngine::new(
+        Instant::now(),
+        MoqtVersion::V1,
+        MoqtEngineConfig {
+            max_auth_token_cache_size: 17,
+            ..Default::default()
+        },
+    );
+    let register = |alias, value| AuthToken::Register {
+        alias,
+        token_type: 9,
+        token_value: Bytes::from_static(value),
+    };
+    let setup = ControlStreamMessage::Setup(SetupMessage {
+        options: vec![
+            SetupOption::Path("/moq?token=PRIVATE".into()),
+            SetupOption::MoqtImplementation("PRIVATE".into()),
+            SetupOption::AuthorizationToken(register(1, b"PRIVATE")),
+        ],
+    });
+    let sid = StreamId::new(Side::Client, Dir::Bi, 0);
+    server.handle_bi_stream_data(sid, &setup.encode_to_bytes().unwrap(), false);
+    let mut poll = server.poll();
+    assert!(!format!("{:?}", poll.events).contains("PRIVATE"));
+    let MoqtTransportAction::WriteStream { bytes, .. } = poll.actions.pop().unwrap() else {
+        panic!("missing SETUP")
+    };
+    let Some(ControlStreamMessage::Setup(reply)) =
+        ControlStreamMessage::try_decode(&mut BytesMut::from(bytes.as_ref())).unwrap()
+    else {
+        panic!("invalid SETUP")
+    };
+    assert!(
+        reply
+            .options
+            .contains(&SetupOption::MaxAuthTokenCacheSize(17))
+    );
+    let resolve = |engine: &mut MoqtSessionEngine, token| {
+        engine.resolve_authorization(
+            TokenScope::Play(track().namespace),
+            &[MessageParameter::AuthorizationToken(token)],
+        )
+    };
+    // A malformed request must not consume the alias or the only 17 bytes
+    // available for the valid registration below.
+    assert_eq!(
+        resolve(&mut server, register(1, b"")),
+        Err(RequestErrorCode::MalformedAuthToken)
+    );
+    // Over-budget registrations in SETUP never become active aliases.
+    assert_eq!(
+        resolve(&mut server, AuthToken::UseAlias { alias: 1 }),
+        Err(RequestErrorCode::UnknownAuthTokenAlias)
+    );
+    assert_eq!(
+        resolve(&mut server, register(1, b"x")).unwrap(),
+        Some((9, Bytes::from_static(b"x")))
+    );
+    assert_eq!(
+        resolve(&mut server, AuthToken::Delete { alias: 1 }).unwrap(),
+        None
+    );
+    assert!(resolve(&mut server, register(2, b"y")).is_ok());
+    assert_eq!(
+        resolve(&mut server, register(3, b"z")),
+        Err(RequestErrorCode::GoingAway)
+    );
+    assert!(matches!(
+        server.poll().actions.as_slice(),
+        [MoqtTransportAction::CloseSession {
+            code: SessionErrorCode::AuthTokenCacheOverflow,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn setup_rejects_alias_references_and_duplicate_registrations() {
+    let token = AuthToken::Register {
+        alias: 1,
+        token_type: 2,
+        token_value: Bytes::from_static(b"value"),
+    };
+    for (tokens, expected) in [
+        (
+            vec![AuthToken::Register {
+                alias: 1,
+                token_type: 2,
+                token_value: Bytes::new(),
+            }],
+            SessionErrorCode::MalformedAuthToken,
+        ),
+        (
+            vec![token.clone(), token],
+            SessionErrorCode::DuplicateAuthTokenAlias,
+        ),
+        (
+            vec![AuthToken::Delete { alias: 1 }],
+            SessionErrorCode::ProtocolViolation,
+        ),
+        (
+            vec![AuthToken::UseAlias { alias: 1 }],
+            SessionErrorCode::ProtocolViolation,
+        ),
+    ] {
+        let mut server = MoqtSessionEngine::new(
+            Instant::now(),
+            MoqtVersion::V1,
+            MoqtEngineConfig {
+                max_auth_token_cache_size: 100,
+                ..Default::default()
+            },
+        );
+        let setup = ControlStreamMessage::Setup(SetupMessage {
+            options: tokens
+                .into_iter()
+                .map(SetupOption::AuthorizationToken)
+                .collect(),
+        });
+        let sid = StreamId::new(Side::Client, Dir::Bi, 0);
+        server.handle_bi_stream_data(sid, &setup.encode_to_bytes().unwrap(), false);
+        assert!(!server.is_setup_completed());
+        assert!(
+            matches!(server.poll().actions.as_slice(), [MoqtTransportAction::CloseSession {code, ..}] if *code == expected)
+        );
+    }
 }

@@ -98,7 +98,7 @@ async fn execute(
     });
     SCRIPT
         .scope(script, async {
-            let client = HttpClient::<ScriptedBackend>::new(config);
+            let client = HttpClient::<ScriptedBackend>::new(config, &url)?;
             let (final_url, head, mut conn) = client
                 .execute_with_tap(
                     &url,
@@ -143,77 +143,119 @@ fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
 }
 
 #[tokio::test]
-async fn test_cross_origin_and_https_downgrade_redirect_strips_auth_headers() {
+async fn cross_origin_and_downgrade_redirects_are_rejected_before_dialing() {
+    use HttpMethod::{Delete, Get, Options, Patch, Post};
     for target in [
-        "http://other.example/b",
+        "https://other.example/b",
+        "//other.example/b",
         "http://origin.example/b",
         "https://origin.example:8443/b",
+        "https://viewer:password@origin.example/b",
     ] {
-        let config = HttpClientConfig {
-            auth: Some(ClientAuth::Bearer {
-                token: "super-secret".into(),
-            }),
-            ..Default::default()
-        };
-        let req = HttpRequest::new(HttpMethod::Get, "https://origin.example/a")
-            .with_header("Cookie", "sid=secret")
-            .with_header("Proxy-Authorization", "Basic secret")
-            .with_header("X-Trace", "keep-me");
-        let script = execute(
-            config,
-            req,
-            vec![
-                response(307, &[("Location", target)]),
-                final_response(401, &[("WWW-Authenticate", "Basic realm=\"x\"")]),
-            ],
-        )
-        .await
-        .unwrap();
-        let [(0, first), (1, second)] = script.requests.as_slice() else {
-            panic!("expected two connections")
-        };
-        assert_eq!(script.connections[0].host, "origin.example");
-        assert!(script.connections[0].is_tls);
-        assert_eq!(
-            script.connections[1],
-            HttpEndpoint::from_url(&Url::parse(target).unwrap()).unwrap()
-        );
-        assert_eq!(first.target, "/a");
-        assert_eq!(second.target, "/b");
-        assert_eq!(header(first, "Authorization"), Some("Bearer super-secret"));
-        assert!(first.has_header("Cookie"));
-        for name in ["Authorization", "Cookie", "Proxy-Authorization"] {
-            assert!(!second.has_header(name));
+        for method in [Get, Options, Post, Patch, Delete] {
+            // No second response is provided. Contacting the redirected host would fail the test.
+            let req = HttpRequest::new(method, "https://origin.example/a")
+                .with_header("If-Match", "sensitive")
+                .with_body("sdp");
+            for config in [
+                HttpClientConfig::default(),
+                HttpClientConfig {
+                    auth: Some(ClientAuth::Bearer {
+                        token: "super-secret".into(),
+                    }),
+                    ..Default::default()
+                },
+            ] {
+                let err = execute(
+                    config,
+                    req.clone(),
+                    vec![response(307, &[("Location", target)])],
+                )
+                .await;
+                assert!(matches!(err, Err(ClientUtilsError::InvalidUrl(_))));
+            }
         }
-        assert_eq!(header(second, "X-Trace"), Some("keep-me"));
     }
 }
 
 #[tokio::test]
-async fn explicit_authorization_and_reactive_credentials_stay_on_initial_origin() {
-    let req = HttpRequest::new(HttpMethod::Get, "https://origin.example/a")
-        .with_header("authorization", "Bearer extra-tok");
-    let script = execute(
+async fn redirected_basic_challenge_cannot_rebind_the_origin() {
+    let req = HttpRequest::new(HttpMethod::Patch, "https://origin.example/a");
+    let err = execute(
         credentials(),
         req,
         vec![
-            response(
-                307,
-                &[
-                    ("Location", "http://origin.example/b"),
-                    ("Connection", "close"),
-                ],
-            ),
-            final_response(401, &[("WWW-Authenticate", "Basic realm=\"x\"")]),
+            response(401, &[("WWW-Authenticate", r#"Basic realm="x""#)]),
+            response(308, &[("Location", "//other.example/resource")]),
         ],
     )
-    .await
-    .unwrap();
+    .await;
+    assert!(matches!(err, Err(ClientUtilsError::InvalidUrl(_))));
+}
+
+#[tokio::test]
+async fn followup_requests_and_relative_references_share_the_initial_scope() {
+    let initial = Url::parse("https://origin.example/path/offer").unwrap();
+    let client = HttpClient::<ScriptedBackend>::new(credentials(), &initial).unwrap();
+    let effective = Url::parse("https://ORIGIN.example:443/redirected/offer").unwrap();
+    let resolved = client.scope().resolve(&effective, "./resource").unwrap();
     assert_eq!(
-        header(&script.requests[0].1, "Authorization"),
-        Some("Bearer extra-tok")
+        resolved.as_str(),
+        "https://origin.example/redirected/resource"
     );
-    assert!(!script.requests[1].1.has_header("Authorization"));
+    let foreign = Url::parse("https://other.example/resource").unwrap();
+    for reference in [
+        "",
+        "//other.example/resource",
+        "http://origin.example/resource",
+        "https://origin.example:444/resource",
+    ] {
+        assert!(client.scope().resolve(&effective, reference).is_err());
+    }
+    assert!(client.scope().resolve(&foreign, "/resource").is_err());
+    // A new exchange must fail even before the scripted backend looks for its task-local state.
+    let result = client
+        .execute_with_tap(
+            &foreign,
+            HttpMethod::Delete,
+            Vec::new(),
+            Bytes::new(),
+            Arc::new(Mutex::new(NoopTap)),
+        )
+        .await;
+    assert!(matches!(result, Err(ClientUtilsError::InvalidUrl(_))));
+}
+
+#[tokio::test]
+async fn reject_ambiguous_credentials_and_redirect_targets() {
+    let req = HttpRequest::new(HttpMethod::Get, "https://origin.example/a");
+    let manual = req.clone().with_header("Authorization", "Bearer secret");
+    for (config, req) in [
+        (credentials(), manual.clone()),
+        (
+            HttpClientConfig::default(),
+            manual.with_header("authorization", "Bearer second"),
+        ),
+        (
+            HttpClientConfig::default(),
+            req.clone().with_header("Host", "other.example"),
+        ),
+        (
+            HttpClientConfig::default(),
+            req.clone()
+                .with_header("X-Key", "bad\r\nAuthorization: secret"),
+        ),
+    ] {
+        let err = execute(config, req, vec![final_response(200, &[])]).await;
+        assert!(matches!(err, Err(ClientUtilsError::HttpProtocol(_))));
+    }
+    let err = execute(
+        credentials(),
+        req,
+        vec![response(307, &[("Location", "/a"), ("Location", "/b")])],
+    )
+    .await;
+    assert!(matches!(err, Err(ClientUtilsError::HttpProtocol(_))));
 }
 
 #[tokio::test]

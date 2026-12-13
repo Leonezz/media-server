@@ -17,7 +17,11 @@ use server_utils::{
     contracts::webrtc::{IceMode, IceServerConfig},
     service_bus::ServiceBus,
 };
-use stream_center::stream_center::StreamCenter;
+use stream_center::{
+    errors::StreamCenterError,
+    stream_center::{StreamCenter, StreamCenterHandle},
+};
+use stream_types::StreamIdentifier;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
 use webrtc_client::{
@@ -30,6 +34,7 @@ use super::media::{build_video_opus_generator, make_opus_frame};
 
 pub(super) struct TestWebRtcEnv {
     pub(super) http_port: u16,
+    center: StreamCenterHandle,
 }
 
 impl TestWebRtcEnv {
@@ -41,7 +46,7 @@ impl TestWebRtcEnv {
     ) -> Self {
         let hub = ObservabilityHub::noop();
         let mut stream_center = StreamCenter::with_observability(hub.clone());
-        let sc_tx = stream_center.get_event_sender();
+        let sc_tx = stream_center.handle();
         tokio::spawn(async move {
             let _ = stream_center.run().await;
         });
@@ -77,7 +82,7 @@ impl TestWebRtcEnv {
                 port: http_port,
                 workers: 2,
             },
-            sc_tx,
+            sc_tx.clone(),
             service_bus,
         )
         .with_observability(hub)
@@ -89,7 +94,30 @@ impl TestWebRtcEnv {
             let _ = http_server.serve_with_listener(listener).await;
         });
 
-        Self { http_port }
+        Self {
+            http_port,
+            center: sc_tx,
+        }
+    }
+
+    pub(super) async fn wait_for_publication(&self, app: &str, name: &str) {
+        let stream = StreamIdentifier::new(app.to_owned(), name.to_owned()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match self.center.describe(&stream).await {
+                    Ok(description) => {
+                        assert!(description.has_audio && description.has_video);
+                        return;
+                    }
+                    Err(StreamCenterError::StreamNotFound(_)) => {
+                        sleep(Duration::from_millis(10)).await
+                    }
+                    Err(error) => panic!("failed to describe WHIP publication: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("WHIP publication was not registered");
     }
 
     pub(super) fn whip_url(&self, app: &str, stream: &str) -> String {

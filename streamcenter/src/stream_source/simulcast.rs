@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+use stream_types::StreamIdentifier;
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -13,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    StreamIdentifier, SubscribeHandler, SubscriberLayerState,
+    SubscribeHandler, SubscriberLayerState,
     timeline::{FrameUpdate, Timeline, VideoContinuity},
 };
 
@@ -64,10 +65,6 @@ impl Layers {
             );
         }
         self.0.get_mut(rid).unwrap()
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     pub(super) fn id(&self, rid: &str) -> Option<&str> {
@@ -164,8 +161,8 @@ impl SubscribeHandler {
         now: Instant,
         requests: &mut Vec<String>,
     ) -> bool {
-        if (self.parsed_context.audio_only && frame.is_video())
-            || (self.parsed_context.video_only && frame.is_audio())
+        if (!self.options.tracks().video() && frame.is_video())
+            || (!self.options.tracks().audio() && frame.is_audio())
         {
             return true;
         }
@@ -190,11 +187,12 @@ impl SubscribeHandler {
             } else if state.pending_layer.is_none()
                 && let Some(active) = &state.active_layer
             {
-                if !timeline
-                    .layers
-                    .0
-                    .get(active)
-                    .is_some_and(|layer| layer.active(now))
+                if state.preferred_layer.is_none()
+                    && !timeline
+                        .layers
+                        .0
+                        .get(active)
+                        .is_some_and(|layer| layer.active(now))
                     && let Some(best) = &update.best
                     && best != active
                     && state.codec.is_none_or(|codec| {

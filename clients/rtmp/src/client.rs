@@ -56,7 +56,7 @@ impl Default for RtmpClientConfig {
 
 #[derive(Debug, Clone)]
 pub struct RtmpSessionReport {
-    pub target: RtmpTargetUrl,
+    pub is_tls: bool,
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
     pub handshake_mode: Option<RtmpNegotiatedHandshakeMode>,
@@ -65,7 +65,7 @@ pub struct RtmpSessionReport {
     pub frames_published: u64,
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
-    pub reconnect_tc_url: Option<String>,
+    pub reconnect_tc_url: Option<crate::url::ReconnectTarget>,
 }
 
 enum RtmpTransportStream {
@@ -227,7 +227,7 @@ impl<T: WireTap> RtmpClient<T> {
 
         let (c1_entropy, c2_entropy) = generate_handshake_entropy();
         let mut engine = RtmpClientEngine::new(
-            target.clone(),
+            target,
             RtmpClientMode::Play {
                 buffer_length_ms: self.config.play_buffer_length_ms,
             },
@@ -302,7 +302,7 @@ impl<T: WireTap> RtmpClient<T> {
                             RtmpClientEvent::MediaFrame(item) => {
                                 sink.send_frame(item).await?;
                             }
-                            RtmpClientEvent::ReconnectRequested { tc_url, .. } => {
+                            RtmpClientEvent::ReconnectRequested { tc_url } => {
                                 reconnect_tc_url = tc_url;
                             }
                             RtmpClientEvent::StreamEnded { .. } => {
@@ -321,7 +321,7 @@ impl<T: WireTap> RtmpClient<T> {
         }
 
         Ok(RtmpSessionReport {
-            target,
+            is_tls: engine.target().is_tls,
             local_addr,
             peer_addr,
             handshake_mode,
@@ -361,7 +361,7 @@ impl<T: WireTap> RtmpClient<T> {
 
         let (c1_entropy, c2_entropy) = generate_handshake_entropy();
         let mut engine = RtmpClientEngine::new(
-            target.clone(),
+            target,
             RtmpClientMode::Publish {
                 publishing_type: self.config.publishing_type.clone(),
                 send_fc_publish: self.config.send_fc_publish,
@@ -433,7 +433,7 @@ impl<T: WireTap> RtmpClient<T> {
                             RtmpClientEvent::PublishStarted { stream_id } => {
                                 active_stream_id = Some(stream_id);
                             }
-                            RtmpClientEvent::ReconnectRequested { tc_url, .. } => {
+                            RtmpClientEvent::ReconnectRequested { tc_url } => {
                                 reconnect_tc_url = tc_url;
                             }
                             _ => {}
@@ -460,7 +460,7 @@ impl<T: WireTap> RtmpClient<T> {
         }
 
         Ok(RtmpSessionReport {
-            target,
+            is_tls: engine.target().is_tls,
             local_addr,
             peer_addr,
             handshake_mode,

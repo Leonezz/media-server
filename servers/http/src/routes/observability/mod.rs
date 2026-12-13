@@ -62,7 +62,6 @@ mod tests {
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpStream,
-        sync::mpsc,
     };
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -77,7 +76,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(layer);
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let (sc_tx, _sc_rx) = mpsc::unbounded_channel();
+        let center = stream_center::stream_center::StreamCenter::new();
         let cfg = HttpServerConfig {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
@@ -104,7 +103,7 @@ mod tests {
             moq: Default::default(),
             monitoring: None,
         };
-        let server = HttpServer::new(cfg, sc_tx, ServiceBus::new())
+        let server = HttpServer::new(cfg, center.handle(), ServiceBus::new())
             .with_protocols_info(info)
             .with_observability(hub);
 

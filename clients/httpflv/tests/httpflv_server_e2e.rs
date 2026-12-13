@@ -2,12 +2,11 @@
 //!
 //! Exercises both `NativeHttp1Backend` and `HyperHttpBackend` (when `hyper-client` is enabled) across:
 //! - Legacy H.264 (`AVC`) + AAC live stream
-//! - Enhanced FLV v2 `HEVC` (`hvc1`), `AV1` (`av01`), `VP9` (`vp09`), `VP8` (`vp08`) + `Opus` with `?modEx=1`
+//! - Enhanced FLV v2 `HEVC` (`hvc1`), `AV1` (`av01`), `VP9` (`vp09`), `VP8` (`vp08`) + `Opus` with `?flv=enhanced-modex`
 //! - `ClientControl::Stop` graceful mid-stream cancellation
 //! - HTTP `404` error handling and full `WireTap` (`TcpConnected`, `HttpRawHead`, `FlvTag`, `FrameLineage`) verification.
 
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     time::Duration,
@@ -61,29 +60,28 @@ use httpflv_client::{
 };
 use server_utils::service_bus::ServiceBus;
 use stream_center::{
-    events::{EndpointInfo, PublishResponse, StreamCenterEvent, StreamTrackIds},
+    control::StreamControl,
+    events::{Publication, PublishRequest},
     gop::MediaFrame,
     metadata::StreamMetadata,
-    stream_center::StreamCenter,
-    stream_source::{PublishProtocol, StreamIdentifier},
+    stream_center::{StreamCenter, StreamCenterHandle},
+    stream_source::PublishProtocol,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{mpsc, oneshot},
-};
+use stream_types::{EndpointInfo, StreamIdentifier};
+use tokio::{net::TcpListener, sync::mpsc};
 use tokio_util::bytes::Bytes;
 use url::Url;
 use wire_codec::WireDecode;
 
 struct TestHttpFlvEnv {
     addr: SocketAddr,
-    sc_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
 }
 
 impl TestHttpFlvEnv {
     async fn start() -> Self {
         let mut stream_center = StreamCenter::new();
-        let sc_tx = stream_center.get_event_sender();
+        let center = stream_center.handle();
         tokio::spawn(async move {
             let _ = stream_center.run().await;
         });
@@ -96,50 +94,37 @@ impl TestHttpFlvEnv {
                 port: addr.port(),
                 workers: 1,
             },
-            sc_tx.clone(),
+            center.clone(),
             ServiceBus::default(),
         );
         tokio::spawn(async move {
             let _ = srv.serve_with_listener(listener).await;
         });
 
-        Self { addr, sc_tx }
+        Self { addr, center }
     }
 
-    async fn open_publisher(
-        &self,
-        app: &str,
-        stream_name: &str,
-    ) -> (StreamIdentifier, PublishResponse) {
-        let stream_id = StreamIdentifier {
-            app: app.to_owned(),
-            stream_name: stream_name.to_owned(),
-        };
-        let (tx, rx) = oneshot::channel();
-        self.sc_tx
-            .send(StreamCenterEvent::Publish {
-                protocol: PublishProtocol::RTMP,
-                stream_id: stream_id.clone(),
+    async fn open_publisher(&self, app: &str, stream_name: &str) -> Publication {
+        let stream_id = StreamIdentifier::new(app.to_owned(), stream_name.to_owned()).unwrap();
+        self.center
+            .publish(PublishRequest {
                 endpoint: EndpointInfo::new(Some(format!("pub-{stream_name}")), None),
-                track_ids: Box::new(StreamTrackIds::default()),
-                context: HashMap::new(),
-                result_sender: tx,
+                ..PublishRequest::new(PublishProtocol::RTMP, stream_id)
             })
-            .unwrap();
-        let resp = rx.await.unwrap().unwrap();
-        (stream_id, resp)
+            .await
+            .unwrap()
     }
+}
 
-    async fn close_publisher(&self, stream_id: StreamIdentifier, resp: PublishResponse) {
-        drop(resp);
-        let (tx, rx) = oneshot::channel();
-        self.sc_tx
-            .send(StreamCenterEvent::Unpublish {
-                stream_id,
-                result_sender: tx,
-            })
-            .unwrap();
-        let _ = rx.await;
+// The HTTP-FLV body asks for a keyframe after it owns a subscription. Wait for that
+// signal before sending the live tail so slow test machines cannot miss the publisher.
+async fn send_live_tail(publication: &mut Publication, live: Vec<MediaFrame>) {
+    let signal = tokio::time::timeout(Duration::from_secs(3), publication.recv_control())
+        .await
+        .expect("client failed to subscribe");
+    assert!(matches!(signal, Some(StreamControl::RequestKeyFrame)));
+    for frame in live {
+        publication.send(frame).await.unwrap();
     }
 }
 
@@ -403,13 +388,12 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
 
     // 1. Legacy AVC + AAC live pull
     {
-        let (stream_id, pub_resp) = env.open_publisher("live", "avc_aac").await;
+        let mut publication = env.open_publisher("live", "avc_aac").await;
         let mut seq = build_h264_aac_live_sequence();
         let trailing_live = seq.split_off(5);
         for f in seq {
-            pub_resp.frame_sender.send(f).await.unwrap();
+            publication.send(f).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         let url = Url::parse(&format!(
             "http://{}/live_stream/v1/live/avc_aac.flv",
@@ -419,20 +403,9 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
         let tap = MemoryTap::new();
         let (mut sink, mut rx) = FuturesMpscMediaSink::channel(32);
 
-        let close_env_addr = env.sc_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            for f in trailing_live {
-                pub_resp.frame_sender.send(f).await.unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            drop(pub_resp);
-            let (tx, rx_done) = oneshot::channel();
-            let _ = close_env_addr.send(StreamCenterEvent::Unpublish {
-                stream_id,
-                result_sender: tx,
-            });
-            let _ = rx_done.await;
+        let publisher = tokio::spawn(async move {
+            send_live_tail(&mut publication, trailing_live).await;
+            publication.close().await.unwrap();
         });
 
         let report = HttpFlvClient::<B>::default()
@@ -440,6 +413,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             .pull_into_sink(&url, &mut sink)
             .await
             .unwrap();
+        publisher.await.unwrap();
         drop(sink);
 
         assert_eq!(report.response_head.status, 200);
@@ -513,48 +487,37 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
         assert_eq!(lineages, report.frames_emitted);
     }
 
-    // 2. Enhanced FLV v2 multi-codec matrix (HEVC, AV1, VP9, VP8 + Opus with ?modEx=1)
+    // 2. Enhanced FLV v2 multi-codec matrix (HEVC, AV1, VP9, VP8 + Opus with ?flv=enhanced-modex)
     for (slug, codec) in [
         ("hevc_opus", VideoCodecCommon::HEVC),
         ("av1_opus", VideoCodecCommon::AV1),
         ("vp9_opus", VideoCodecCommon::VP9),
         ("vp8_opus", VideoCodecCommon::VP8),
     ] {
-        let (stream_id, pub_resp) = env.open_publisher("live", slug).await;
+        let mut publication = env.open_publisher("live", slug).await;
         let mut seq = build_enhanced_gop(codec);
         let trailing_live = seq.split_off(4);
         for f in seq {
-            pub_resp.frame_sender.send(f).await.unwrap();
+            publication.send(f).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         let url = Url::parse(&format!(
-            "http://{}/live_stream/v1/live/{slug}.flv?modEx=1",
+            "http://{}/live_stream/v1/live/{slug}.flv?flv=enhanced-modex",
             env.addr
         ))
         .unwrap();
         let (mut sink, mut rx) = FuturesMpscMediaSink::channel(16);
 
-        let sc_tx = env.sc_tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            for f in trailing_live {
-                pub_resp.frame_sender.send(f).await.unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            drop(pub_resp);
-            let (tx, rx_done) = oneshot::channel();
-            let _ = sc_tx.send(StreamCenterEvent::Unpublish {
-                stream_id,
-                result_sender: tx,
-            });
-            let _ = rx_done.await;
+        let publisher = tokio::spawn(async move {
+            send_live_tail(&mut publication, trailing_live).await;
+            publication.close().await.unwrap();
         });
 
         let report = HttpFlvClient::<B>::default()
             .pull_into_sink(&url, &mut sink)
             .await
             .unwrap();
+        publisher.await.unwrap();
         drop(sink);
 
         assert!(
@@ -599,16 +562,15 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
 
     // 3. ClientControl::Stop graceful cancellation on an active unending live stream + 404 check
     {
-        let (stream_id, pub_resp) = env.open_publisher("live", "ongoing").await;
+        let mut publication = env.open_publisher("live", "ongoing").await;
         let mut seq = build_enhanced_gop(VideoCodecCommon::VP8);
         let trailing_live = seq.split_off(4);
         for f in seq {
-            pub_resp.frame_sender.send(f).await.unwrap();
+            publication.send(f).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         let url = Url::parse(&format!(
-            "http://{}/live_stream/v1/live/ongoing.flv?enhanced=1",
+            "http://{}/live_stream/v1/live/ongoing.flv?flv=enhanced",
             env.addr
         ))
         .unwrap();
@@ -624,10 +586,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             .await
         });
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        for f in trailing_live {
-            pub_resp.frame_sender.send(f).await.unwrap();
-        }
+        send_live_tail(&mut publication, trailing_live).await;
 
         // Wait until first keyframe arrives on sink, then send ClientControl::Stop
         let mut saw_video = false;
@@ -647,7 +606,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             .unwrap();
         assert!(report.frames_emitted >= 3);
 
-        env.close_publisher(stream_id, pub_resp).await;
+        publication.close().await.unwrap();
 
         // Non-existent stream returns typed 404 UnexpectedHttpStatus
         let missing_url = Url::parse(&format!(

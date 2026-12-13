@@ -250,12 +250,7 @@ pub(super) async fn layer_switch_and_udp_restart() {
     );
 
     // Also test resetting layer selection back to automatic (`DELETE /layer`)
-    play_ctrl_tx
-        .send(WebRtcControl::Client(ClientControl::SelectLayer(
-            "auto".to_owned(),
-        )))
-        .await
-        .unwrap();
+    play_ctrl_tx.send(WebRtcControl::AutoLayer).await.unwrap();
     sleep(Duration::from_millis(30)).await;
 
     let _ = play_ctrl_tx

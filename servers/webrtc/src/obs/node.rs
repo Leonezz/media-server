@@ -40,7 +40,6 @@ pub struct WebRtcSessionNode {
     pub stream_id: String,
     pub signaling: StateCell<WebRtcSignalingSnapshot>,
     pub local_ufrag: StateCell<String>,
-    pub remote_ufrag: StateCell<String>,
     pub ice_role: StateCell<String>,
     pub ice_state: StateCell<String>,
 
@@ -122,7 +121,6 @@ impl WebRtcSessionNode {
                 })
             }),
             video_msid: negotiated.video.as_ref().and_then(|v| v.msid_summary()),
-            video_fmtp: negotiated.video.as_ref().and_then(|v| v.fmtp.clone()),
             audio_mid: negotiated.audio.as_ref().map(|a| a.mid.clone()),
             audio_codec: negotiated
                 .audio
@@ -131,7 +129,6 @@ impl WebRtcSessionNode {
             audio_pt: negotiated.audio.as_ref().map(|a| a.payload_type),
             audio_ssrc: negotiated.audio.as_ref().map(|a| a.ssrc),
             audio_msid: negotiated.audio.as_ref().and_then(|a| a.msid_summary()),
-            audio_fmtp: negotiated.audio.as_ref().and_then(|a| a.fmtp.clone()),
             candidate_ips,
         }
     }
@@ -152,7 +149,6 @@ impl WebRtcSessionNode {
             stream_id,
             signaling: StateCell::with_initial(signaling),
             local_ufrag: StateCell::with_initial(local_ufrag),
-            remote_ufrag: StateCell::with_initial(negotiated.remote_ufrag.clone()),
             ice_role: StateCell::with_initial(initial_ice_role.as_str().to_owned()),
             ice_state: StateCell::with_initial(IceState::New.as_str().to_owned()),
             stun_rx: Counter::new(),
@@ -214,7 +210,6 @@ impl Introspectable for WebRtcSessionNode {
                 .get_cloned()
                 .unwrap_or_else(|| "new".to_owned()),
             local_ufrag: self.local_ufrag.get_cloned().unwrap_or_default(),
-            remote_ufrag: self.remote_ufrag.get_cloned().unwrap_or_default(),
             peer_addr: peer_info.as_ref().map(|p| p.peer_addr.clone()),
             selected_transport: peer_info.as_ref().map(|p| p.transport.clone()),
             selected_pair_types: peer_info.as_ref().map(|p| p.pair_types.clone()),

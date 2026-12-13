@@ -25,16 +25,16 @@ impl RtmpSessionEngine {
         raw: &str,
         reply: RtmpPublishReply,
     ) -> RtmpServerResult<()> {
-        let (stream_name, query) = Self::parse_stream_target(raw)?;
-        if self.is_publishing() && self.stream_properties.stream_name == stream_name {
+        let scope = self.publish_target(raw)?;
+        if self.is_publishing() && self.publish_scope.as_ref() == Some(&scope) {
             return self.write_publish_success(&reply);
         }
-        self.apply_stream_target(&stream_name, query);
         self.phase = RtmpEnginePhase::PendingPublish;
+        self.publish_scope = Some(scope.clone());
+        let (intent, credential) = scope;
         self.events.push_back(RtmpEngineEvent::PublishRequested {
-            app: self.stream_properties.app.clone(),
-            stream_name,
-            stream_context: self.stream_properties.stream_context.clone(),
+            intent,
+            credential,
             reply,
         });
         Ok(())
@@ -58,7 +58,7 @@ impl RtmpSessionEngine {
                 self.chunk_writer
                     .write_call_response(true, *transaction_id, None, None)?;
             }
-            RtmpPublishReply::PublishCommand { .. } => {
+            RtmpPublishReply::PublishCommand => {
                 self.chunk_writer.write_on_status_response(
                     response_level::STATUS,
                     response_code::NET_STREAM_PUBLISH_START_SUCCESS,
@@ -78,12 +78,13 @@ impl RtmpSessionEngine {
         reason: &str,
     ) -> RtmpServerResult<()> {
         self.phase = RtmpEnginePhase::Connected;
+        self.publish_scope = None;
         match reply {
             RtmpPublishReply::Call { transaction_id } => {
                 self.chunk_writer
                     .write_call_response(false, *transaction_id, None, None)?;
             }
-            RtmpPublishReply::PublishCommand { .. } => {
+            RtmpPublishReply::PublishCommand => {
                 self.chunk_writer.write_on_status_response(
                     response_level::ERROR,
                     response_code::NET_STREAM_PUBLISH_REJECTED,
@@ -138,7 +139,7 @@ impl RtmpSessionEngine {
         Ok(())
     }
 
-    pub fn reject_play_auth(&mut self, now: Instant, reason: &str) -> RtmpServerResult<()> {
+    pub fn reject_play(&mut self, now: Instant, reason: &str) -> RtmpServerResult<()> {
         self.phase = RtmpEnginePhase::Connected;
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,
@@ -178,8 +179,8 @@ impl RtmpSessionEngine {
         request: PlayCommand,
         header: &ChunkMessageCommonHeader,
     ) -> RtmpServerResult<()> {
-        let (stream_name, query) = Self::parse_stream_target(&request.stream_name)?;
-        self.apply_stream_target(&stream_name, query);
+        let (intent, credential) = self.play_target(&request.stream_name)?;
+        self.publish_scope = None;
         let message_stream_id = header.message_stream_id;
         let reset = request.reset;
 
@@ -188,9 +189,8 @@ impl RtmpSessionEngine {
             reset,
         };
         self.events.push_back(RtmpEngineEvent::PlayRequested {
-            app: self.stream_properties.app.clone(),
-            stream_name,
-            stream_context: self.stream_properties.stream_context.clone(),
+            intent,
+            credential,
             message_stream_id,
             reset,
         });
@@ -208,10 +208,7 @@ impl RtmpSessionEngine {
             return self.handle_play(PlayCommand::new(stream_str, -2, -1, false), header);
         }
 
-        tracing::warn!(
-            "unsupported play2 request without streamName: {:?}",
-            request
-        );
+        tracing::warn!("unsupported play2 request without streamName");
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,
             response_code::NET_STREAM_PLAY_FAILED,
@@ -224,9 +221,9 @@ impl RtmpSessionEngine {
 
     pub(super) fn handle_delete_stream(
         &mut self,
-        request: DeleteStreamCommand,
+        _request: DeleteStreamCommand,
     ) -> RtmpServerResult<()> {
-        tracing::info!("rtmp deleteStream request: {:?}", request);
+        tracing::info!("rtmp deleteStream request");
         let was_publishing = matches!(self.phase, RtmpEnginePhase::Publishing);
         let was_playing = matches!(self.phase, RtmpEnginePhase::Playing(_));
         if was_publishing || was_playing {
@@ -241,12 +238,8 @@ impl RtmpSessionEngine {
             None,
         )?;
 
-        self.events.push_back(RtmpEngineEvent::StreamDeleted {
-            app: self.stream_properties.app.clone(),
-            stream_name: self.stream_properties.stream_name.clone(),
-            was_publishing,
-            was_playing,
-        });
+        self.publish_scope = None;
+        self.events.push_back(RtmpEngineEvent::StreamDeleted);
         Ok(())
     }
 
@@ -286,16 +279,13 @@ impl RtmpSessionEngine {
                 None,
             )?;
         } else {
-            tracing::debug!(
-                "ignoring pause request outside Playing phase: {:?}",
-                request
-            );
+            tracing::debug!("ignoring pause request outside Playing phase");
         }
         Ok(())
     }
 
-    pub(super) fn handle_seek(&mut self, request: SeekCommand) -> RtmpServerResult<()> {
-        tracing::debug!("rejecting seek on live rtmp stream: {:?}", request);
+    pub(super) fn handle_seek(&mut self, _request: SeekCommand) -> RtmpServerResult<()> {
+        tracing::debug!("rejecting seek on live rtmp stream");
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,
             response_code::NET_STREAM_SEEK_FAILED,

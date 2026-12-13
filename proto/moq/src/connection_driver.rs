@@ -467,22 +467,18 @@ impl QuicMoqConnectionDriver {
 
         for ev in poll.events {
             match ev {
-                UnderlayEvent::SessionReady {
-                    kind,
-                    version,
-                    path,
-                } => {
+                UnderlayEvent::SessionReady { kind, version } => {
                     if self.moqt.is_none() {
                         let engine = match self.role {
                             MoqEndpointRole::Server => {
-                                MoqtSessionEngine::new(now, version, path, self.moqt_cfg.clone())
+                                MoqtSessionEngine::new(now, version, self.moqt_cfg.clone())
                             }
                             MoqEndpointRole::Client => MoqtSessionEngine::new_client(
                                 now,
                                 kind,
                                 version,
                                 Some(self.client_authority.clone()),
-                                path,
+                                Some(self.client_path.clone()),
                                 self.client_setup_auth.take(),
                                 self.record_wire_traces,
                                 self.moqt_cfg.clone(),

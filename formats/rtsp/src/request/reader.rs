@@ -24,6 +24,16 @@ use crate::{
 
 use super::RtspRequest;
 
+fn original_target(raw: &str, uri: &Url) -> Result<Option<Box<str>>, RtspMessageError> {
+    // A lossy decoding or ignored control character cannot be a Digest input.
+    if raw.contains(char::is_control) || raw.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(RtspMessageError::InvalidRtspMessageFormat(
+            "invalid request target".into(),
+        ));
+    }
+    Ok((raw != uri.as_str()).then(|| raw.into()))
+}
+
 impl RtspRequest {
     pub(crate) fn try_decode_after_first_line<B: Buf + Clone>(
         method: RtspMethod,
@@ -69,6 +79,7 @@ impl RtspRequest {
 
         Ok(Some(Self {
             method,
+            original_target: original_target(trimmed_parts[0], &uri)?,
             uri,
             version,
             headers,
@@ -130,35 +141,37 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
         let first_line = c.next_line().ok_or_else(|| {
             RtspMessageError::InvalidRtspMessageFormat("rtsp request is not complete".into())
         })?;
-        let (method, uri, version) = c.scope_str(f.request_line, first_line, |rc| {
-            let Some((method_tok, rest)) = rc.remaining_str().split_once(SPACE_STR) else {
-                return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                    "message is not rtsp request, first line: {}",
-                    first_line
-                )));
-            };
-            let method = rc.parse_from_str::<RtspMethod, _, _>(f.method, method_tok, |_| {
-                RtspMessageError::InvalidRtspMessageFormat(format!(
-                    "message is not rtsp request, first line: {}",
-                    first_line
-                ))
+        let (method, uri, original_target, version) =
+            c.scope_str(f.request_line, first_line, |rc| {
+                let Some((method_tok, rest)) = rc.remaining_str().split_once(SPACE_STR) else {
+                    return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
+                        "message is not rtsp request, first line: {}",
+                        first_line
+                    )));
+                };
+                let method = rc.parse_from_str::<RtspMethod, _, _>(f.method, method_tok, |_| {
+                    RtspMessageError::InvalidRtspMessageFormat(format!(
+                        "message is not rtsp request, first line: {}",
+                        first_line
+                    ))
+                })?;
+                let parts: Vec<&'a str> = rest.trim().split(SPACE_STR).collect();
+                if parts.len() != 2 {
+                    return Err(RtspMessageError::InvalidRtspMessageFormat(rest.to_owned()));
+                }
+                struct ParsedUrl(Url);
+                impl wire_codec::InspectLabel for ParsedUrl {}
+                let uri = rc
+                    .try_map_str(f.uri, parts[0], |u| {
+                        u.parse::<Url>()
+                            .map(ParsedUrl)
+                            .map_err(RtspMessageError::from)
+                    })?
+                    .0;
+                let version = rc.parse_from_str::<RtspVersion, _, _>(f.version, parts[1], |e| e)?;
+                let original_target = original_target(parts[0], &uri)?;
+                Ok((method, uri, original_target, version))
             })?;
-            let parts: Vec<&'a str> = rest.trim().split(SPACE_STR).collect();
-            if parts.len() != 2 {
-                return Err(RtspMessageError::InvalidRtspMessageFormat(rest.to_owned()));
-            }
-            struct ParsedUrl(Url);
-            impl wire_codec::InspectLabel for ParsedUrl {}
-            let uri = rc
-                .try_map_str(f.uri, parts[0], |u| {
-                    u.parse::<Url>()
-                        .map(ParsedUrl)
-                        .map_err(RtspMessageError::from)
-                })?
-                .0;
-            let version = rc.parse_from_str::<RtspVersion, _, _>(f.version, parts[1], |e| e)?;
-            Ok((method, uri, version))
-        })?;
 
         let mut entries = Vec::new();
         let mut hdr_idx = 0u32;
@@ -229,6 +242,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
 
         Ok(Self {
             method,
+            original_target,
             uri,
             version,
             headers,

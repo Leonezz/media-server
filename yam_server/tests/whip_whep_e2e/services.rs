@@ -32,7 +32,7 @@ pub(super) async fn start_with(
     configure_http: impl FnOnce(HttpServer) -> HttpServer,
 ) -> u16 {
     let mut center = StreamCenter::with_observability(hub.clone());
-    let sc_tx = center.get_event_sender();
+    let sc_tx = center.handle();
     tokio::spawn(async move { center.run().await.unwrap() });
     let bus = ServiceBus::new();
     let server = WebRtcServer::new(config, sc_tx.clone(), bus.clone())

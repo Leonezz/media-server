@@ -1,16 +1,15 @@
 use std::{
     collections::HashMap,
-    fmt,
     time::{Duration, Instant, SystemTime},
 };
+use stream_types::StreamIdentifier;
 
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 use crate::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
-    events::{LayerSelectionResult, TrackSnapshot},
+    events::{LayerSelectionResult, SubscriptionId, TrackSnapshot},
     gop::MediaFrame,
     mix_queue::MixQueue,
     obs::StreamSourceObs,
@@ -23,17 +22,11 @@ mod simulcast;
 mod subscriber;
 mod timeline;
 
-pub use subscriber::{ParsedContext, PlayStat, SubscribeHandler, SubscriberLayerState};
+pub use subscriber::PlayStat;
+pub(crate) use subscriber::{SubscribeHandler, SubscriberLayerState};
 use timeline::Timeline;
 
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
-
-#[derive(Debug, PartialEq, Eq)]
-enum StreamStatus {
-    NotStarted,
-    Running,
-    Stopped,
-}
 
 #[derive(Debug, Hash, Clone, PartialEq, Eq)]
 pub enum PublishProtocol {
@@ -54,27 +47,14 @@ pub enum PlayProtocol {
     Custom(String),
 }
 
-#[derive(Debug, Hash, Clone, PartialEq, Eq)]
-pub struct StreamIdentifier {
-    pub stream_name: String,
-    pub app: String,
-}
-
-impl fmt::Display for StreamIdentifier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.app, self.stream_name)
-    }
-}
-
 #[derive(Debug)]
-pub struct StreamSource {
+pub(crate) struct StreamSource {
     pub(crate) identifier: StreamIdentifier,
     pub(crate) publish_start_time: SystemTime,
 
     data_receiver: mpsc::Receiver<MediaFrame>,
-    subscribers: HashMap<Uuid, SubscribeHandler>,
+    subscribers: HashMap<SubscriptionId, SubscribeHandler>,
     timeline: Timeline,
-    status: StreamStatus,
     signal_receiver: mpsc::Receiver<StreamSignal>,
     subscriber_control_receiver: mpsc::Receiver<StreamControl>,
     publisher_control_sender: mpsc::Sender<StreamControl>,
@@ -100,7 +80,6 @@ impl StreamSource {
             data_receiver,
             subscribers: HashMap::new(),
             timeline: Timeline::new(snapshot),
-            status: StreamStatus::NotStarted,
             signal_receiver,
             subscriber_control_receiver,
             publisher_control_sender,
@@ -139,13 +118,16 @@ impl StreamSource {
 
     fn handle_select_layer(
         &mut self,
-        subscribe_id: Uuid,
+        subscribe_id: SubscriptionId,
         target_layer: Option<String>,
     ) -> StreamCenterResult<LayerSelectionResult> {
         let handler = self
             .subscribers
             .get_mut(&subscribe_id)
             .ok_or(StreamCenterError::SubscriberNotFound(subscribe_id))?;
+        if !handler.options.tracks().video() {
+            return Err(StreamCenterError::TrackUnavailable);
+        }
         let result = handler
             .layer_state
             .select(&self.timeline, target_layer, Instant::now())?;
@@ -156,41 +138,47 @@ impl StreamSource {
     }
 
     pub async fn run(&mut self) -> StreamCenterResult<()> {
-        if self.status == StreamStatus::Running {
-            return Ok(());
-        }
-        self.status = StreamStatus::Running;
         tracing::info!("stream is running, stream id: {:?}", self.identifier);
         loop {
             let deadline = self.mix_queue.poll_timeout();
             tokio::select! {
                 signal = self.signal_receiver.recv() => match signal {
                     Some(StreamSignal::Stop) | None => {
-                        // Unpublish uses a different channel. Close ingress before draining
-                        // to include accepted frames even if Stop won the select.
+                        // Server shutdown can race ingress. Drain all accepted frames
+                        // even if Stop won the select.
                         self.data_receiver.close();
-                        while let Ok(frame) = self.data_receiver.try_recv() {
+                        while let Some(frame) = self.data_receiver.recv().await {
                             self.ingest(frame)?;
                         }
                         break;
                     }
-                    Some(StreamSignal::Describe { responder }) => {
-                        let view = self.timeline.primary(Instant::now());
-                        let _ = responder.send(StreamSourceDynamicInfo {
-                            snapshot: view.snapshot(),
-                            subscribers: self.subscribers.iter().map(|(id, handler)| (*id, handler.into())).collect(),
-                            video_config: view.video.video_config.clone(),
-                            audio_config: view.shared.audio_config.as_ref().map(|(cfg, _)| cfg.clone()),
-                        });
-                    }
-                    Some(StreamSignal::Unsubscribe { uuid, result_sender }) => {
-                        if self.subscribers.remove(&uuid).is_some() {
-                            self.obs.on_subscriber_left(uuid, &self.subscribers);
+                    Some(StreamSignal::Describe { preferred_layer, responder }) => {
+                        if !responder.is_closed() {
+                            let _ = responder.send(self.describe(preferred_layer.as_deref()));
                         }
-                        if let Some(sender) = result_sender { let _ = sender.send(Ok(())); }
+                    }
+                    Some(StreamSignal::Unsubscribe(id)) => {
+                        if self.subscribers.remove(&id).is_some() {
+                            self.obs.on_subscriber_left(id, &self.subscribers);
+                        }
                     }
                     Some(StreamSignal::Subscribe { handler, responder }) => {
+                        if responder.is_closed() { continue; }
                         let result = self.subscribe(*handler);
+                        let _ = responder.send(result);
+                    }
+                    Some(StreamSignal::Validate { subscribe_id, audio, video, responder }) => {
+                        let result = self.subscribers.get(&subscribe_id)
+                            .ok_or(StreamCenterError::SubscriberNotFound(subscribe_id))
+                            .and_then(|handler| {
+                                if !video && handler.options.preferred_layer().is_some() {
+                                    return Err(StreamCenterError::TrackUnavailable);
+                                }
+                                let plan = handler.negotiation.as_ref().ok_or(StreamCenterError::NegotiationStale)?;
+                                let layer = &handler.layer_state;
+                                plan.validate_subset(audio, video, &self.timeline.snapshot,
+                                    layer.active_layer.as_deref(), layer.pending_layer.as_deref())
+                            });
                         let _ = responder.send(result);
                     }
                     Some(StreamSignal::SelectLayer { subscribe_id, target_layer, responder }) => {
@@ -211,7 +199,6 @@ impl StreamSource {
         }
         let pending = self.mix_queue.flush();
         self.dispatch(pending);
-        self.status = StreamStatus::Stopped;
         Ok(())
     }
 
@@ -338,6 +325,28 @@ impl StreamSource {
         }
     }
 
+    fn describe(
+        &self,
+        preferred_layer: Option<&str>,
+    ) -> StreamCenterResult<StreamSourceDynamicInfo> {
+        let view = self.timeline.select(preferred_layer, Instant::now())?;
+        Ok(StreamSourceDynamicInfo {
+            snapshot: view.snapshot(),
+            selected_layer: view.rid.map(str::to_owned),
+            subscribers: self
+                .subscribers
+                .iter()
+                .map(|(id, handler)| (*id, handler.into()))
+                .collect(),
+            video_config: view.video.video_config.clone(),
+            audio_config: view
+                .shared
+                .audio_config
+                .as_ref()
+                .map(|(cfg, _)| cfg.clone()),
+        })
+    }
+
     /// The source serializes registration with ingest. Replay precedes all later live
     /// frames, including when the publisher is quiet. No shared lock is needed.
     fn subscribe(
@@ -345,10 +354,28 @@ impl StreamSource {
         mut handler: SubscribeHandler,
     ) -> StreamCenterResult<(TrackSnapshot, Option<String>)> {
         let now = Instant::now();
-        let view = self.timeline.select(&handler, now)?;
+        let view = if !handler.options.tracks().video() {
+            self.timeline.view(None)
+        } else {
+            match self
+                .timeline
+                .select(handler.layer_state.preferred_layer.as_deref(), now)
+            {
+                Err(StreamCenterError::InvalidLayer(_)) if handler.negotiation.is_some() => {
+                    return Err(StreamCenterError::NegotiationStale);
+                }
+                result => result?,
+            }
+        };
         let snapshot = view.snapshot();
         let rid = view.rid.map(str::to_owned);
+        if let Some(plan) = &handler.negotiation {
+            plan.validate(&snapshot, view.rid)?;
+        }
         view.replay(&self.identifier, &mut handler, now)?;
+        if handler.data_sender.is_closed() {
+            return Err(StreamCenterError::Closed);
+        }
         handler.layer_state.codec = rid.as_ref().and_then(|_| snapshot.video.codec());
         if handler.stat.first_key_frame_sent {
             handler.layer_state.active_layer = rid.clone();

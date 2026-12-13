@@ -17,12 +17,12 @@ use rtsp_formats::{
     response::RtspResponse,
 };
 use sdp_formats::session::Sdp;
-use server_utils::stream_properities::StreamProperties;
 use stream_center::gop::MediaFrame;
 use tokio_util::{
     bytes::{Buf, Bytes, BytesMut},
     codec::{Decoder, Encoder},
 };
+use url::Url;
 
 use crate::{errors::RtspServerResult, middleware::RtspMiddleware, rtsp_server_simple_response};
 
@@ -31,7 +31,7 @@ mod setup;
 
 use media::RtspTrackState;
 use setup::InterleavedChannels;
-pub use setup::{RtspSetupCommit, RtspSetupPlan, build_describe_sdp};
+pub use setup::{RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtspEngineMode {
@@ -40,7 +40,34 @@ pub enum RtspEngineMode {
     Playing,
     PublishSetup,
     Recording,
-    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtspDirection {
+    Play,
+    Record,
+}
+
+struct Presentation {
+    sdp: Sdp,
+    aggregate: Url,
+    direction: RtspDirection,
+}
+
+impl Presentation {
+    fn same_authority(&self, uri: &Url) -> bool {
+        // The url crate has no built-in default ports for RTSP or RTSPS.
+        fn port(uri: &Url) -> Option<u16> {
+            uri.port().or(match uri.scheme() {
+                "rtsp" => Some(554),
+                "rtsps" => Some(322),
+                _ => None,
+            })
+        }
+        self.aggregate.scheme() == uri.scheme()
+            && self.aggregate.host() == uri.host()
+            && port(&self.aggregate) == port(uri)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,13 +96,12 @@ pub struct RtspServerEngine {
     udp_out: VecDeque<RtspUdpDatagram>,
     events: VecDeque<RtspEngineEvent>,
     middlewares: Vec<Box<dyn RtspMiddleware + Send>>,
-    sdp: Option<Sdp>,
+    presentation: Option<Presentation>,
     range: Option<String>,
     session_id: Option<String>,
     timeout_ms: u64,
-    stream_properties: Option<StreamProperties>,
     mode: RtspEngineMode,
-    first_video_keyframe_sent: bool,
+    waiting_for_video_keyframe: bool,
     awaiting_control_response: bool,
     tracks: Vec<RtspTrackState>,
     interleaved_channels: InterleavedChannels,
@@ -103,13 +129,12 @@ impl RtspServerEngine {
             udp_out: VecDeque::new(),
             events: VecDeque::new(),
             middlewares: Vec::new(),
-            sdp: None,
+            presentation: None,
             range: None,
             session_id: None,
             timeout_ms: 60_000,
-            stream_properties: None,
             mode: RtspEngineMode::Idle,
-            first_video_keyframe_sent: false,
+            waiting_for_video_keyframe: false,
             awaiting_control_response: false,
             tracks: Vec::new(),
             interleaved_channels: InterleavedChannels::default(),
@@ -135,46 +160,55 @@ impl RtspServerEngine {
         self.session_id.as_deref()
     }
 
-    #[inline]
-    pub fn sdp(&self) -> Option<&Sdp> {
-        self.sdp.as_ref()
-    }
-
-    pub fn set_sdp(&mut self, sdp: Sdp) {
-        self.sdp = Some(sdp);
-    }
-
-    #[inline]
-    pub fn stream_properties(&self) -> Option<&StreamProperties> {
-        self.stream_properties.as_ref()
-    }
-
-    /// Validate that `props` matches any previously bound stream on this RTSP connection,
-    /// storing it if not yet bound. Returns `Err(RtspResponse)` on conflict.
-    pub fn bind_stream_properties(&mut self, props: StreamProperties) -> Result<(), RtspResponse> {
-        if let Some(existing) = self.stream_properties.as_ref()
-            && (existing.app != props.app || existing.stream_name != props.stream_name)
-        {
-            return Err(rtsp_server_simple_response(RtspStatus::SessionNotFound));
+    /// Bind SDP, aggregate resource and direction together. A successful SETUP
+    /// freezes this presentation until teardown or failed PLAY invalidates it.
+    pub fn set_presentation(
+        &mut self,
+        sdp: Sdp,
+        mut aggregate: Url,
+        direction: RtspDirection,
+    ) -> Result<(), RtspResponse> {
+        if self.mode != RtspEngineMode::Idle {
+            return Err(rtsp_server_simple_response(
+                RtspStatus::MethodNotValidInThisState,
+            ));
         }
-        self.stream_properties = Some(props);
+        aggregate.set_query(None);
+        aggregate.set_fragment(None);
+        let _ = aggregate.set_username("");
+        let _ = aggregate.set_password(None);
+        self.presentation = Some(Presentation {
+            sdp,
+            aggregate,
+            direction,
+        });
         Ok(())
     }
 
-    pub fn mark_playing(&mut self) {
+    fn matches_aggregate(&self, uri: &Url) -> bool {
+        self.presentation.as_ref().is_some_and(|p| {
+            p.same_authority(uri)
+                && p.aggregate.path().trim_end_matches('/') == uri.path().trim_end_matches('/')
+        })
+    }
+
+    /// PLAY can exclude video even when SETUP installed a video transport.
+    pub fn mark_playing(&mut self, video_enabled: bool) {
+        self.waiting_for_video_keyframe = video_enabled;
         self.mode = RtspEngineMode::Playing;
     }
 
     /// Tear down all active RTP/RTCP tracks and reset session state.
-    pub fn reset_on_teardown(&mut self) {
+    pub fn reset_presentation(&mut self) {
         self.tracks.clear();
         self.interleaved_channels = InterleavedChannels::default();
         self.session_id = None;
-        self.sdp = None;
+        self.presentation = None;
+        self.udp_out.clear();
+        self.events.clear();
         self.range = None;
-        self.stream_properties = None;
-        self.first_video_keyframe_sent = false;
-        self.mode = RtspEngineMode::Closed;
+        self.waiting_for_video_keyframe = false;
+        self.mode = RtspEngineMode::Idle;
     }
 
     #[inline]
@@ -232,7 +266,7 @@ impl RtspServerEngine {
                     self.handle_interleaved_packet(now, interleaved)?;
                 }
                 RtspMessage::Response(response) => {
-                    tracing::debug!("received rtsp response from peer: {:?}", response);
+                    tracing::debug!(status = ?response.status(), "received rtsp response from peer");
                 }
                 RtspMessage::Request(request) => {
                     let request = self.run_pre_request(request)?;
@@ -244,6 +278,18 @@ impl RtspServerEngine {
                         continue;
                     }
 
+                    if matches!(
+                        request.method(),
+                        RtspMethod::Record | RtspMethod::Play | RtspMethod::TearDown
+                    ) && self.presentation.is_some()
+                        && !self.matches_aggregate(request.uri())
+                    {
+                        self.encode_response_for_request(
+                            &request,
+                            rtsp_server_simple_response(RtspStatus::SessionNotFound),
+                        )?;
+                        continue;
+                    }
                     match request.method() {
                         RtspMethod::Options => {
                             let resp = RtspResponse::builder()
@@ -260,6 +306,12 @@ impl RtspServerEngine {
                             self.encode_response_for_request(
                                 &request,
                                 rtsp_server_simple_response(RtspStatus::OK),
+                            )?;
+                        }
+                        RtspMethod::Record if self.mode != RtspEngineMode::PublishSetup => {
+                            self.encode_response_for_request(
+                                &request,
+                                rtsp_server_simple_response(RtspStatus::MethodNotValidInThisState),
                             )?;
                         }
                         RtspMethod::Record => {

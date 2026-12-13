@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::{Duration, Instant},
@@ -31,15 +30,16 @@ use moq_server::{config::MoqServerConfig, server::MoqServer};
 use observability::ObservabilityHub;
 use server_utils::service_bus::ServiceBus;
 use stream_center::{
-    events::{EndpointInfo, StreamCenterEvent, StreamTrackIds},
+    events::{PublishRequest, SubscribeRequest},
     gop::MediaFrame,
     stream_center::StreamCenter,
-    stream_source::{PlayProtocol, PublishProtocol, StreamIdentifier},
+    stream_source::{PlayProtocol, PublishProtocol},
 };
+use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
+    sync::mpsc,
     time::{interval, timeout},
 };
 use tokio_util::bytes::Bytes;
@@ -78,7 +78,7 @@ fn test_example_config_parses_moq_section() {
 async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability() {
     let (obs_hub, _obs_layer) = ObservabilityHub::with_defaults();
     let mut stream_center = StreamCenter::with_observability(obs_hub.clone());
-    let sc_tx = stream_center.get_event_sender();
+    let sc_tx = stream_center.handle();
     tokio::spawn(async move {
         let _ = stream_center.run().await;
     });
@@ -224,20 +224,18 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     let mut flv_sub = {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let (flv_tx, flv_rx) = oneshot::channel();
-            sc_tx
-                .send(StreamCenterEvent::Subscribe {
-                    stream_id: StreamIdentifier {
-                        app: "live".to_owned(),
-                        stream_name: "moq_e2e".to_owned(),
-                    },
-                    protocol: PlayProtocol::HTTPFLV,
-                    endpoint: EndpointInfo::new(Some("flv-bridge-check".to_owned()), None),
-                    context: HashMap::from([("backtraceGopCnt".to_owned(), "1".to_owned())]),
-                    result_sender: flv_tx,
+            if let Ok(sub) = sc_tx
+                .subscribe({
+                    let mut request = SubscribeRequest::current(
+                        PlayProtocol::HTTPFLV,
+                        StreamIdentifier::new("live".to_owned(), "moq_e2e".to_owned()).unwrap(),
+                        Default::default(),
+                    );
+                    request.endpoint = EndpointInfo::new(Some("flv-bridge-check".to_owned()), None);
+                    request
                 })
-                .unwrap();
-            if let Ok(Ok(sub)) = flv_rx.await {
+                .await
+            {
                 break sub;
             }
             assert!(
@@ -317,7 +315,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                 });
                 ts_ms += 33;
 
-                while let Ok(f) = flv_sub.media_receiver.try_recv() {
+                while let Ok(Some(f)) = flv_sub.try_recv() {
                     match f {
                         MediaFrame::VideoConfig { .. } => flv_got_vcfg = true,
                         MediaFrame::Video { .. } => flv_got_video += 1,
@@ -455,7 +453,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
 #[tokio::test]
 async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     let mut stream_center = StreamCenter::new();
-    let sc_tx = stream_center.get_event_sender();
+    let sc_tx = stream_center.handle();
     tokio::spawn(async move {
         let _ = stream_center.run().await;
     });
@@ -477,22 +475,17 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     });
 
     // 1. Publish into StreamCenter simulating an RTMP upstream source
-    let stream_id = StreamIdentifier {
-        app: "live".to_owned(),
-        stream_name: "rtmp_src".to_owned(),
-    };
-    let (pub_tx, pub_rx) = oneshot::channel();
-    sc_tx
-        .send(StreamCenterEvent::Publish {
+    let stream_id = StreamIdentifier::new("live".to_owned(), "rtmp_src".to_owned()).unwrap();
+    let pub_resp = sc_tx
+        .publish(PublishRequest {
             protocol: PublishProtocol::RTMP,
             stream_id,
             endpoint: EndpointInfo::new(Some("rtmp-pub-1".to_owned()), None),
-            track_ids: Box::new(StreamTrackIds::default()),
-            context: HashMap::new(),
-            result_sender: pub_tx,
+            attributes: Default::default(),
+            track_ids: Default::default(),
         })
+        .await
         .unwrap();
-    let pub_resp = pub_rx.await.unwrap().unwrap();
 
     let (sps_nal, pps_nal, idr_nal, p_nal, vcfg) = make_test_video_config();
     let acfg = AudioConfig::Opus(OpusConfig::default());
@@ -503,7 +496,6 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     };
 
     pub_resp
-        .frame_sender
         .send(MediaFrame::VideoConfig {
             timestamp_nano: 0,
             config: Box::new(vcfg),
@@ -512,7 +504,6 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         .await
         .unwrap();
     pub_resp
-        .frame_sender
         .send(MediaFrame::AudioConfig {
             timestamp_nano: 0,
             audio_format: afmt,
@@ -521,7 +512,6 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         .await
         .unwrap();
     pub_resp
-        .frame_sender
         .send(MediaFrame::Video {
             frame_info: VideoFrameInfo::new(
                 VideoCodecCommon::AVC,
@@ -535,7 +525,6 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         .await
         .unwrap();
     pub_resp
-        .frame_sender
         .send(MediaFrame::Audio {
             frame_info: AudioFrameInfo::new(
                 AudioCodecCommon::OPUS,
@@ -585,7 +574,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
                 }
             }
             _ = tick.tick() => {
-                let _ = pub_resp.frame_sender.try_send(MediaFrame::Video {
+                let _ = pub_resp.try_send(MediaFrame::Video {
                     frame_info: VideoFrameInfo::new(
                         VideoCodecCommon::AVC,
                         FrameType::CodedFrames,
@@ -595,7 +584,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
                         nal_units: vec![p_nal.clone()],
                     },
                 });
-                let _ = pub_resp.frame_sender.try_send(MediaFrame::Audio {
+                let _ = pub_resp.try_send(MediaFrame::Audio {
                     frame_info: AudioFrameInfo::new(
                         AudioCodecCommon::OPUS,
                         FrameType::CodedFrames,

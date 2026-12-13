@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, io};
+use std::io;
 
 use flv_adapter::errors::FlvAdapterError;
 use rtmp_formats::{chunk::errors::ChunkMessageError, handshake::errors::HandshakeError};
@@ -14,26 +14,27 @@ pub enum RtmpServerError {
     Wire(#[from] WireCodecError),
     #[error("handshake failed: {0:?}")]
     HandshakeFailed(#[from] HandshakeError),
-    #[error("chunk message read failed: {0:?}")]
-    ChunkMessageReadFailed(#[from] ChunkMessageError),
+    #[error("RTMP chunk processing failed")]
+    ChunkMessage,
     #[error("flv tag demux error: {0}")]
     FlvDemuxError(#[from] flv_formats::errors::FLVError),
     #[error("flv adapter error: {0}")]
     FlvAdapterError(#[from] FlvAdapterError),
-    #[error("stream center operation error")]
+    #[error("stream center operation error: {0}")]
     StreamCenterError(#[from] StreamCenterError),
-    #[error("channel send data failed, {backtrace}")]
-    ChannelSendFailed { backtrace: Backtrace },
+    #[error("media publication failed: {0}")]
+    Publish(#[from] stream_center::events::PublishError),
     #[error("invalid stream param: {0}")]
-    InvalidStreamParam(String),
-    #[error("stream is gone")]
-    StreamIsGone,
-    #[error("video codec demux failed: {0}")]
-    VideoCodecDemuxFailed(String),
-    #[error("video codec mux failed: {0}")]
-    VideoCodecMuxFailed(String),
-    #[error("authentication denied: {0}")]
-    AuthDenied(String),
+    InvalidStreamParam(#[from] server_utils::params::ParamError),
+    #[error(transparent)]
+    AuthDenied(#[from] server_utils::auth::AuthError),
 }
 
 pub type RtmpServerResult<T> = Result<T, RtmpServerError>;
+
+// AMF errors may contain arbitrary names, decoded objects or credential-bearing URLs.
+impl From<ChunkMessageError> for RtmpServerError {
+    fn from(_: ChunkMessageError) -> Self {
+        Self::ChunkMessage
+    }
+}

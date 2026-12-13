@@ -1,18 +1,17 @@
 use std::{
     cmp::min,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     time::{Duration, Instant},
 };
 
 use flv_adapter::FlvDemuxState;
 use rtmp_formats::{
     chunk::{self, ChunkMessage, RtmpChunkMessageBody, errors::ChunkMessageError},
-    commands::ConnectCommandRequestObject,
     flow_control::RtmpFlowControl,
     message::RtmpUserMessageBody,
     user_control::UserControlEvent,
 };
-use server_utils::stream_properities::StreamProperties;
+use server_utils::auth::{AuthCredential, PlayIntent, PublishIntent};
 use stream_center::gop::MediaFrame;
 use tokio_util::bytes::{Buf, BytesMut};
 
@@ -30,7 +29,7 @@ pub enum RtmpPublishReply {
     /// Triggered by `releaseStream` or `FCPublish` RPC call; reply is `_result` / `_error`.
     Call { transaction_id: f64 },
     /// Triggered by `publish` command; reply is `onStatus(NetStream.Publish.Start | Rejected)`.
-    PublishCommand { publishing_type: String },
+    PublishCommand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,35 +69,33 @@ pub struct RtmpEngineStats {
     pub peer_bandwidth: Option<u32>,
 }
 
+/// Safe projection of Connect. Client URLs and free-form strings stay on the wire.
+#[derive(Debug, Clone, Default)]
+pub struct RtmpConnectInfo {
+    pub app: String,
+    pub object_encoding: amf_formats::Version,
+    pub four_cc_list: Vec<String>,
+}
+
 #[derive(Debug)]
 pub enum RtmpEngineEvent {
     HandshakeCompleted {
         mode: RtmpHandshakeMode,
     },
-    Connected(ConnectCommandRequestObject),
+    Connected(RtmpConnectInfo),
     PublishRequested {
-        app: String,
-        stream_name: String,
-        stream_context: HashMap<String, String>,
+        intent: PublishIntent,
+        credential: AuthCredential,
         reply: RtmpPublishReply,
     },
-    UnpublishRequested {
-        app: String,
-        stream_name: String,
-    },
+    UnpublishRequested,
     PlayRequested {
-        app: String,
-        stream_name: String,
-        stream_context: HashMap<String, String>,
+        intent: PlayIntent,
+        credential: AuthCredential,
         message_stream_id: u32,
         reset: bool,
     },
-    StreamDeleted {
-        app: String,
-        stream_name: String,
-        was_publishing: bool,
-        was_playing: bool,
-    },
+    StreamDeleted,
     IngressMediaFrames(Vec<MediaFrame>),
 }
 
@@ -107,7 +104,6 @@ pub enum RtmpEngineEvent {
 /// Owns C0/C1/C2 handshake, Chunk Stream mux/demux, Window Ack & Peer Bandwidth flow control,
 /// NetConnection / NetStream command state transitions, FLV / Enhanced-RTMP multi-codec media
 /// framing, and monotonic `Instant` read/write deadlines without performing any socket I/O or syscalls.
-#[derive(Debug)]
 pub struct RtmpSessionEngine {
     handshake: RtmpServerHandshakeEngine,
     chunk_reader: chunk::reader::Reader,
@@ -121,9 +117,10 @@ pub struct RtmpSessionEngine {
     total_tx_bytes: u64,
 
     phase: RtmpEnginePhase,
-    connect_info: ConnectCommandRequestObject,
-    connection_context: HashMap<String, String>,
-    stream_properties: StreamProperties,
+    connect_info: RtmpConnectInfo,
+    connection_credential: AuthCredential,
+    // FMLE confirmations and late FCUnpublish must match the authorization scope.
+    publish_scope: Option<(PublishIntent, AuthCredential)>,
     ingress_demux: FlvDemuxState,
     egress_nalu_length: Option<u8>,
     client_receive_audio: bool,
@@ -159,9 +156,9 @@ impl RtmpSessionEngine {
             total_rx_bytes: 0,
             total_tx_bytes: 0,
             phase: RtmpEnginePhase::Handshaking,
-            connect_info: ConnectCommandRequestObject::default(),
-            connection_context: HashMap::new(),
-            stream_properties: StreamProperties::default(),
+            connect_info: RtmpConnectInfo::default(),
+            connection_credential: AuthCredential::None,
+            publish_scope: None,
             ingress_demux: FlvDemuxState::single_video_track(),
             egress_nalu_length: None,
             client_receive_audio: true,
@@ -196,16 +193,6 @@ impl RtmpSessionEngine {
             RtmpEnginePhase::Playing(state) => Some(state),
             _ => None,
         }
-    }
-
-    #[inline]
-    pub fn connect_info(&self) -> &ConnectCommandRequestObject {
-        &self.connect_info
-    }
-
-    #[inline]
-    pub fn stream_properties(&self) -> &StreamProperties {
-        &self.stream_properties
     }
 
     #[inline]
@@ -411,12 +398,8 @@ impl RtmpSessionEngine {
                     self.flush_writer_to_out_buf(now);
                     continue;
                 }
-                Err(ChunkMessageError::UnknownMessageType { type_id, backtrace }) => {
-                    tracing::warn!(
-                        "ignoring unknown rtmp message type_id={}, backtrace={}",
-                        type_id,
-                        backtrace
-                    );
+                Err(ChunkMessageError::UnknownMessageType { type_id, .. }) => {
+                    tracing::warn!(type_id, "ignoring unknown rtmp message");
                 }
                 Err(err) => {
                     return Err(err.into());
@@ -453,8 +436,8 @@ impl RtmpSessionEngine {
                 RtmpUserMessageBody::C2SCommand(command) => {
                     self.handle_c2s_command(command, &header)?
                 }
-                RtmpUserMessageBody::S2Command(command) => {
-                    tracing::warn!("ignoring unexpected s2c command from client: {:?}", command);
+                RtmpUserMessageBody::S2Command(_) => {
+                    tracing::warn!("ignoring unexpected s2c command from client");
                 }
                 RtmpUserMessageBody::SharedObject() => {
                     tracing::debug!("ignoring rtmp shared object message");
@@ -483,8 +466,8 @@ impl RtmpSessionEngine {
             UserControlEvent::PingResponse { timestamp } => {
                 tracing::trace!("rtmp ping response timestamp={}", timestamp);
             }
-            other => {
-                tracing::debug!("ignoring rtmp user control event: {:?}", other);
+            _ => {
+                tracing::debug!("ignoring unsupported rtmp user control event");
             }
         }
         Ok(())

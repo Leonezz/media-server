@@ -1,8 +1,11 @@
 //! HTTP signaling and ownership of the remote WHIP/WHEP resource.
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use client_utils::{
-    http::{HttpClientBackend, HttpClientConnection, HttpMethod, HttpResponseHead},
+    http::{HttpClient, HttpClientBackend, HttpClientConnection, HttpMethod, HttpResponseHead},
     tap::{TapDir, TapEvent, TapSignalingEvent, WireTap},
 };
 use iana_formats::media_types::MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
@@ -26,35 +29,55 @@ pub(super) const MAX_SIGNALING_BODY_BYTES: usize = 256 * 1024;
 
 /// A successful POST allocates a resource as soon as its Location is known,
 /// even if reading the body or negotiating SDP subsequently fails.
-pub(super) struct Resource {
+#[must_use = "dropping the resource starts session cleanup"]
+pub(super) struct Resource<B: HttpClientBackend, T: WireTap> {
+    http: Arc<HttpClient<B>>,
+    tap: Arc<Mutex<T>>,
     resource_url: Url,
     etag: Option<String>,
     layer_url: Option<Url>,
-    delete: Option<Box<dyn FnOnce() -> JoinHandle<()> + Send + Sync>>,
+    cleanup: Option<Handle>,
 }
 
-impl Resource {
-    /// Await normal cleanup. If this future is cancelled, the bounded request
-    /// continues in its own task and Drop cannot send a second DELETE.
+impl<B: HttpClientBackend, T: WireTap> Resource<B, T> {
+    /// Transfer ownership of cleanup before spawning. Cancelling close() cannot
+    /// cancel this bounded task or start another DELETE through Drop.
+    fn start_delete(&mut self) -> Option<JoinHandle<()>> {
+        let runtime = self.cleanup.take()?;
+        let http = self.http.clone();
+        let tap = self.tap.clone();
+        let url = self.resource_url.clone();
+        Some(runtime.spawn(async move {
+            let request =
+                http.execute_with_tap(&url, HttpMethod::Delete, Vec::new(), Bytes::new(), tap);
+            match time::timeout(http.config().connect_timeout, request).await {
+                Ok(Ok((_, head, _))) if (200..300).contains(&head.status) => {}
+                Ok(Ok((_, head, _))) => {
+                    tracing::debug!(status = head.status, "session DELETE rejected")
+                }
+                Ok(Err(_)) => tracing::debug!("session DELETE failed"),
+                Err(_) => tracing::debug!("session DELETE timed out"),
+            }
+        }))
+    }
+
     pub(super) async fn close(mut self) {
-        if let Some(delete) = self.delete.take() {
-            let _ = delete().await;
+        if let Some(task) = self.start_delete() {
+            let _ = task.await;
         }
     }
 }
 
-impl Drop for Resource {
+impl<B: HttpClientBackend, T: WireTap> Drop for Resource<B, T> {
     fn drop(&mut self) {
-        if let Some(delete) = self.delete.take() {
-            drop(delete());
-        }
+        drop(self.start_delete());
     }
 }
 
-pub(super) struct Created<C> {
-    pub(super) resource: Resource,
+pub(super) struct Created<B: HttpClientBackend, T: WireTap> {
+    pub(super) resource: Resource<B, T>,
     pub(super) ice_servers: Vec<IceServerConfig>,
-    pub(super) response: C,
+    pub(super) response: B::Connection<T>,
 }
 
 impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
@@ -75,6 +98,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
     pub(super) async fn discover_ice_servers(
         &self,
+        http: &HttpClient<B>,
         url: &Url,
     ) -> WebRtcClientResult<Vec<IceServerConfig>> {
         let need_preflight = self.config.preflight_options
@@ -84,8 +108,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             return Ok(Vec::new());
         }
 
-        let (_, head, mut conn) = self
-            .http
+        let (_, head, mut conn) = http
             .execute_with_tap(
                 url,
                 HttpMethod::Options,
@@ -105,9 +128,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
     pub(super) async fn post_sdp_offer(
         &self,
+        http: Arc<HttpClient<B>>,
         url: &Url,
         offer_sdp: Option<&str>,
-    ) -> WebRtcClientResult<Created<impl HttpClientConnection>> {
+    ) -> WebRtcClientResult<Created<B, T>> {
         let mut headers = vec![("Accept".to_owned(), MIME_APPLICATION_SDP.to_owned())];
         let body = match offer_sdp {
             Some(sdp) => {
@@ -117,63 +141,42 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             None => Bytes::new(),
         };
 
-        let (effective_url, head, mut conn) = self
-            .http
+        let (effective_url, head, response) = http
             .execute_with_tap(url, HttpMethod::Post, headers, body, self.tap.clone())
             .await?;
         if head.status != 201 && head.status != 200 {
-            let body = conn.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
             return Err(WebRtcClientError::UnexpectedHttpStatus {
                 status: head.status,
-                reason: head.reason,
-                body: String::from_utf8_lossy(&body).into_owned(),
             });
         }
 
         let location = head
-            .header("Location")
+            .location()?
             .ok_or(WebRtcClientError::MissingLocationHeader)?;
-        let resource_url = effective_url.join(location)?;
-        let etag = head.header("ETag").map(ToOwned::to_owned);
+        let resource_url = http.scope().resolve(&effective_url, location)?;
+        // Arm cleanup before validating optional extensions or reading the SDP body.
+        let mut resource = Resource {
+            http,
+            tap: self.tap.clone(),
+            resource_url,
+            etag: head.header("ETag").map(ToOwned::to_owned),
+            layer_url: None,
+            cleanup: Some(Handle::current()),
+        };
+        if let Some(link) = find_link_uri_by_rel(head.header_values("Link"), WHEP_EXT_LAYER_REL) {
+            resource.layer_url = Some(resource.http.scope().resolve(&effective_url, &link)?);
+        }
         let ice_servers = IceServerConfig::parse_from_link_headers(head.header_values("Link"));
-        let layer_url = find_link_uri_by_rel(head.header_values("Link"), WHEP_EXT_LAYER_REL)
-            .and_then(|u| effective_url.join(&u).ok());
-
-        let url = resource_url.clone();
-        let http = self.http.clone();
-        let tap = self.tap.clone();
-        let runtime = Handle::current();
-        let delete = Box::new(move || {
-            runtime.spawn(async move {
-                let request =
-                    http.execute_with_tap(&url, HttpMethod::Delete, Vec::new(), Bytes::new(), tap);
-                // A stalled peer must not prevent local teardown. Only the
-                // response status matters here. The connection is not reused.
-                match time::timeout(http.config().connect_timeout, request).await {
-                    Ok(Ok((_, head, _))) if (200..300).contains(&head.status) => {}
-                    Ok(Ok((_, head, _))) => {
-                        tracing::debug!(status = head.status, "session DELETE rejected")
-                    }
-                    Ok(Err(error)) => tracing::debug!(%error, "session DELETE failed"),
-                    Err(_) => tracing::debug!("session DELETE timed out"),
-                }
-            })
-        });
         Ok(Created {
-            resource: Resource {
-                resource_url,
-                etag,
-                layer_url,
-                delete: Some(delete),
-            },
+            resource,
             ice_servers,
-            response: conn,
+            response,
         })
     }
 
     async fn patch_resource(
         &self,
-        resource: &Resource,
+        resource: &Resource<B, T>,
         mime: &str,
         if_match: Option<&str>,
         payload: &str,
@@ -182,7 +185,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         if let Some(etag) = if_match {
             headers.push(("If-Match".to_owned(), etag.to_owned()));
         }
-        let (_, head, mut conn) = self
+        let (_, head, mut conn) = resource
             .http
             .execute_with_tap(
                 &resource.resource_url,
@@ -192,20 +195,17 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 self.tap.clone(),
             )
             .await?;
-        let body = conn.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
         if !(200..300).contains(&head.status) {
             return Err(WebRtcClientError::UnexpectedHttpStatus {
                 status: head.status,
-                reason: head.reason,
-                body: String::from_utf8_lossy(&body).into_owned(),
             });
         }
-        Ok((head, body))
+        Ok((head, conn.collect_body(MAX_SIGNALING_BODY_BYTES).await?))
     }
 
     pub(super) async fn patch_sdp_answer(
         &self,
-        resource: &Resource,
+        resource: &Resource<B, T>,
         answer_sdp: &str,
     ) -> WebRtcClientResult<()> {
         self.patch_resource(
@@ -218,11 +218,11 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         Ok(())
     }
 
-    pub(super) async fn send_trickle_sdpfrag(&self, resource: &Resource, sdpfrag: &str) {
+    pub(super) async fn send_trickle_sdpfrag(&self, resource: &Resource<B, T>, sdpfrag: &str) {
         self.emit_sdp_tap("trickle-ice-sdpfrag", TapDir::Tx, sdpfrag);
         // Regular Trickle ICE updates are best effort. A failed restart or
         // server-offer answer must instead be reported to the caller.
-        if let Err(WebRtcClientError::UnexpectedHttpStatus { status, .. }) = self
+        if let Err(WebRtcClientError::UnexpectedHttpStatus { status }) = self
             .patch_resource(
                 resource,
                 MIME_APPLICATION_TRICKLE_ICE_SDPFRAG,
@@ -237,7 +237,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
     pub(super) async fn exchange_ice_restart_http(
         &self,
-        resource: &mut Resource,
+        resource: &mut Resource<B, T>,
         req_body: String,
     ) -> WebRtcClientResult<String> {
         self.emit_sdp_tap("ice-restart-request", TapDir::Tx, &req_body);
@@ -261,8 +261,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
     pub(super) async fn select_whep_layer(
         &self,
-        resource: &Resource,
-        rid: &str,
+        resource: &Resource<B, T>,
+        rid: Option<&str>,
     ) -> WebRtcClientResult<()> {
         let target_url = match &resource.layer_url {
             Some(u) => u.clone(),
@@ -270,32 +270,32 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 let mut fallback = resource.resource_url.clone();
                 let base_path = fallback.path().trim_end_matches('/').to_owned();
                 fallback.set_path(&format!("{base_path}/layer"));
+                fallback.set_query(None);
                 fallback
             }
         };
 
-        let is_auto = rid.trim().is_empty() || rid.eq_ignore_ascii_case("auto");
-        let (method, headers, body) = if is_auto {
-            (HttpMethod::Delete, Vec::new(), Bytes::new())
-        } else {
-            let payload = json!({ "encodingId": rid }).to_string();
-            (
-                HttpMethod::Post,
+        let (method, headers, body) = match rid {
+            None => (HttpMethod::Delete, Vec::new(), Bytes::new()),
+            Some(rid) if rid.trim().is_empty() => {
+                return Err(WebRtcClientError::Protocol(
+                    "missing layer identifier".into(),
+                ));
+            }
+            Some(rid) => (
+                HttpMethod::Patch,
                 vec![("Content-Type".to_owned(), MIME_APPLICATION_JSON.to_owned())],
-                Bytes::from(payload),
-            )
+                Bytes::from(json!({ "layer": rid }).to_string()),
+            ),
         };
 
-        let (_, head, mut conn) = self
+        let (_, head, _) = resource
             .http
             .execute_with_tap(&target_url, method, headers, body, self.tap.clone())
             .await?;
-        let resp_body = conn.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
         if !(200..300).contains(&head.status) {
             return Err(WebRtcClientError::UnexpectedHttpStatus {
                 status: head.status,
-                reason: head.reason,
-                body: String::from_utf8_lossy(&resp_body).into_owned(),
             });
         }
         Ok(())

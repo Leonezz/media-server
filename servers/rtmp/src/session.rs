@@ -5,11 +5,10 @@ use std::{
 };
 
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
-use stream_center::events::StreamCenterEvent;
+use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::mpsc,
 };
 
 use crate::{
@@ -29,23 +28,18 @@ const OUT_BUF_HIGH_WATERMARK: usize = 512 * 1024;
 const EGRESS_BATCH_CAP: usize = 64;
 
 /// Async Tokio TCP I/O & `StreamCenter` driver around the pure Sans-I/O [`RtmpSessionEngine`].
-#[derive(Debug)]
 pub struct RtmpSession {
     peer_addr: Option<SocketAddr>,
     io: TcpStream,
     engine: RtmpSessionEngine,
     role: ActiveStreamRole,
-    stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     obs: RtmpSessionObs,
     auth: SharedAuthMiddleware,
 }
 
 impl RtmpSession {
-    pub fn new(
-        io: TcpStream,
-        stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
-        config: RtmpSessionConfig,
-    ) -> Self {
+    pub fn new(io: TcpStream, center: StreamCenterHandle, config: RtmpSessionConfig) -> Self {
         let peer_addr = io.peer_addr().ok();
         let _ = io.set_nodelay(true);
         Self {
@@ -53,7 +47,7 @@ impl RtmpSession {
             io,
             engine: RtmpSessionEngine::new(config, Instant::now()),
             role: ActiveStreamRole::Idle,
-            stream_center_event_sender,
+            center,
             obs: RtmpSessionObs::noop(),
             auth: noop_auth_middleware(),
         }
@@ -123,7 +117,7 @@ impl RtmpSession {
             let has_outbound = self.engine.has_pending_outbound();
             let can_pull_play = self.engine.is_playing()
                 && self.engine.pending_outbound_len() < OUT_BUF_HIGH_WATERMARK
-                && matches!(self.role, ActiveStreamRole::Playing { .. });
+                && matches!(self.role, ActiveStreamRole::Playing(_));
             let next_deadline = self.engine.poll_timeout();
 
             enum LoopAction {
@@ -165,7 +159,7 @@ impl RtmpSession {
                         }
                     }
                     count = role.recv_play_batch(&mut egress_batch), if can_pull_play => {
-                        LoopAction::PlayFramesReceived(count)
+                        LoopAction::PlayFramesReceived(count?)
                     }
                     _ = Self::sleep_until_opt(next_deadline), if next_deadline.is_some() => {
                         LoopAction::DeadlineReached
@@ -220,7 +214,7 @@ impl RtmpSession {
     pub async fn log_stats(&self) {
         let stats = self.engine.stats();
         match &self.role {
-            ActiveStreamRole::Playing { play_id, .. } => {
+            ActiveStreamRole::Playing(subscription) => {
                 let (rx_audio, rx_video, paused, buf_len) = self
                     .engine
                     .play_state()
@@ -235,7 +229,7 @@ impl RtmpSession {
                     .unwrap_or((true, true, false, None));
                 tracing::info!(
                     "play stats: play_id={}, receive_audio={}, receive_video={}, paused={}, buffer_length={:?}, rx_bytes={}, tx_bytes={}",
-                    play_id,
+                    subscription.id(),
                     rx_audio,
                     rx_video,
                     paused,
@@ -244,10 +238,10 @@ impl RtmpSession {
                     stats.total_tx_bytes
                 );
             }
-            ActiveStreamRole::Publishing { stream_id, .. } => {
+            ActiveStreamRole::Publishing(publication) => {
                 tracing::info!(
                     "publish stats: stream={}, rx_bytes={}, tx_bytes={}",
-                    stream_id,
+                    publication.key().stream_id,
                     stats.total_rx_bytes,
                     stats.total_tx_bytes
                 );

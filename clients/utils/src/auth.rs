@@ -8,7 +8,7 @@ use sha2::Sha256;
 use crate::errors::{ClientUtilsError, ClientUtilsResult};
 
 /// Client credentials applicable to HTTP (`HTTP-FLV`, `WHIP`/`WHEP`) and `RTSP` sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ClientAuth {
     /// RFC 6750 `Authorization: Bearer <token>` (sent preemptively).
     Bearer { token: String },
@@ -16,6 +16,16 @@ pub enum ClientAuth {
     Basic { username: String, password: String },
     /// Reactive `401 Unauthorized` challenge-response supporting both `Digest` (RFC 7616) and `Basic`.
     UsernamePassword { username: String, password: String },
+}
+
+impl std::fmt::Debug for ClientAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Basic { .. } => "Basic(<redacted>)",
+            Self::Bearer { .. } => "Bearer(<redacted>)",
+            Self::UsernamePassword { .. } => "UsernamePassword(<redacted>)",
+        })
+    }
 }
 
 impl ClientAuth {
@@ -139,9 +149,9 @@ impl WwwAuthenticateChallenge {
                     } else if v.eq_ignore_ascii_case("SHA-256-sess") {
                         DigestAlgorithm::Sha256Sess
                     } else {
-                        return Err(ClientUtilsError::AuthChallenge(format!(
-                            "unsupported Digest algorithm: {v}"
-                        )));
+                        return Err(ClientUtilsError::AuthChallenge(
+                            "unsupported Digest algorithm".into(),
+                        ));
                     };
                 } else if k.eq_ignore_ascii_case("qop") {
                     qop_auth = v
@@ -166,9 +176,9 @@ impl WwwAuthenticateChallenge {
             });
         }
 
-        Err(ClientUtilsError::AuthChallenge(format!(
-            "unsupported WWW-Authenticate scheme: {scheme}"
-        )))
+        Err(ClientUtilsError::AuthChallenge(
+            "unsupported WWW-Authenticate scheme".into(),
+        ))
     }
 
     /// Build an `Authorization` header value responding to this challenge.
@@ -312,6 +322,25 @@ fn parse_auth_params(input: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_are_redacted_in_debug_output() {
+        for auth in [
+            ClientAuth::Bearer {
+                token: "unique-token".into(),
+            },
+            ClientAuth::Basic {
+                username: "unique-login".into(),
+                password: "unique-password".into(),
+            },
+            ClientAuth::UsernamePassword {
+                username: "unique-login".into(),
+                password: "unique-password".into(),
+            },
+        ] {
+            assert!(!format!("{auth:?}").contains("unique-"));
+        }
+    }
 
     #[test]
     fn test_rfc2617_and_rfc7616_digest_vectors() {

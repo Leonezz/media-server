@@ -1,5 +1,6 @@
 //! Borrow a single source generation for headers, replay and the subscription reply.
-use std::{num::NonZeroUsize, time::Instant};
+use std::time::Instant;
+use stream_types::{ReplayPolicy, StreamIdentifier};
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -7,18 +8,7 @@ use crate::{
     gop::{GopQueue, MediaFrame},
 };
 
-use super::{StreamIdentifier, SubscribeHandler, timeline::Timeline};
-
-enum ReplayPolicy {
-    LiveOnly,
-    LatestGops(NonZeroUsize),
-}
-
-impl From<usize> for ReplayPolicy {
-    fn from(count: usize) -> Self {
-        NonZeroUsize::new(count).map_or(Self::LiveOnly, Self::LatestGops)
-    }
-}
+use super::{SubscribeHandler, timeline::Timeline};
 
 pub(super) struct View<'a> {
     pub(super) rid: Option<&'a str>,
@@ -28,28 +18,19 @@ pub(super) struct View<'a> {
 }
 
 impl Timeline {
-    pub(super) fn primary(&self, now: Instant) -> View<'_> {
-        self.view(self.layers.best(now))
-    }
-
     pub(super) fn select(
         &self,
-        handler: &SubscribeHandler,
+        preferred_layer: Option<&str>,
         now: Instant,
     ) -> StreamCenterResult<View<'_>> {
-        if handler.parsed_context.audio_only {
-            return Ok(self.view(None));
-        }
-        if let Some(requested) = &handler.layer_state.preferred_layer
-            && !self.layers.is_empty()
-        {
+        if let Some(requested) = preferred_layer {
             let rid = self
                 .layers
                 .id(requested)
-                .ok_or_else(|| StreamCenterError::InvalidLayer(requested.clone()))?;
+                .ok_or_else(|| StreamCenterError::InvalidLayer(requested.to_owned()))?;
             return Ok(self.view(Some(rid)));
         }
-        Ok(self.primary(now))
+        Ok(self.view(self.layers.best(now)))
     }
 
     pub(super) fn view<'a>(&'a self, rid: Option<&'a str>) -> View<'a> {
@@ -92,9 +73,9 @@ impl View<'_> {
         handler: &mut SubscribeHandler,
         now: Instant,
     ) -> StreamCenterResult<()> {
-        let policy = ReplayPolicy::from(handler.parsed_context.backtrack_gop_cnt);
-        let audio_only = handler.parsed_context.audio_only;
-        let video_only = handler.parsed_context.video_only;
+        let policy = handler.options.replay();
+        let audio_only = !handler.options.tracks().video();
+        let video_only = !handler.options.tracks().audio();
         let mut send = |mut frame: MediaFrame| {
             frame.set_ingested_at(now);
             if handler.deliver(stream, &frame, now) {

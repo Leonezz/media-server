@@ -81,7 +81,7 @@ fn enqueue<T>(queue: &mut VecDeque<T>, item: T) -> WebRtcClientResult<()> {
 }
 
 enum Change {
-    Layer(String),
+    Layer(Option<String>),
     Restart { rebind: bool },
 }
 
@@ -102,7 +102,7 @@ impl ControlQueue {
         }
     }
 
-    pub(super) fn select_layer(&mut self, rid: String) -> WebRtcClientResult<()> {
+    pub(super) fn select_layer(&mut self, rid: Option<String>) -> WebRtcClientResult<()> {
         enqueue(&mut self.changes, Change::Layer(rid))
     }
 
@@ -150,7 +150,7 @@ impl ControlQueue {
 }
 
 pub(super) enum Request {
-    Layer(String),
+    Layer(Option<String>),
     Restart(String),
     Trickle(String),
 }
@@ -159,12 +159,12 @@ impl Request {
     pub(super) async fn execute<B: HttpClientBackend, T: WireTap>(
         request: Option<Self>,
         client: &WebRtcClient<B, T>,
-        resource: &mut Resource,
+        resource: &mut Resource<B, T>,
     ) -> WebRtcClientResult<Option<String>> {
         let timeout = client.config.http.connect_timeout;
         match request {
             Some(Self::Layer(rid)) => {
-                time::timeout(timeout, client.select_whep_layer(resource, &rid))
+                time::timeout(timeout, client.select_whep_layer(resource, rid.as_deref()))
                     .await
                     .map_err(|_| WebRtcClientError::Timeout("layer selection"))??;
             }

@@ -8,9 +8,8 @@ use crate::errors::{RtspClientError, RtspClientResult};
 pub const DEFAULT_RTSP_PORT: u16 = 554;
 pub const DEFAULT_RTSPS_PORT: u16 = 322;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RtspTargetUrl {
-    pub raw_url: String,
     pub is_tls: bool,
     pub host: String,
     pub port: u16,
@@ -20,24 +19,32 @@ pub struct RtspTargetUrl {
     pub url_credentials: Option<(String, String)>,
 }
 
+impl std::fmt::Debug for RtspTargetUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspTargetUrl")
+            .field("is_tls", &self.is_tls)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RtspTargetUrl {
     pub fn parse(raw: &str) -> RtspClientResult<Self> {
-        let parsed =
-            Url::parse(raw).map_err(|e| RtspClientError::InvalidUrl(format!("{raw}: {e}")))?;
+        let parsed = Url::parse(raw).map_err(|e| RtspClientError::InvalidUrl(e.to_string()))?;
         let is_tls = match parsed.scheme() {
             "rtsp" => false,
             "rtsps" => true,
-            other => {
-                return Err(RtspClientError::InvalidUrl(format!(
-                    "unsupported RTSP scheme '{other}' in '{raw}' (expected rtsp:// or rtsps://)"
-                )));
+            _ => {
+                return Err(RtspClientError::InvalidUrl(
+                    "expected rtsp:// or rtsps://".into(),
+                ));
             }
         };
 
         let host = parsed
             .host_str()
             .filter(|h| !h.is_empty())
-            .ok_or_else(|| RtspClientError::InvalidUrl(format!("missing host in '{raw}'")))?
+            .ok_or_else(|| RtspClientError::InvalidUrl("missing host".into()))?
             .to_owned();
         let default_port = if is_tls {
             DEFAULT_RTSPS_PORT
@@ -59,7 +66,6 @@ impl RtspTargetUrl {
         let _ = request_uri.set_password(None);
 
         Ok(Self {
-            raw_url: raw.to_owned(),
             is_tls,
             host,
             port,
@@ -176,6 +182,11 @@ mod tests {
         let plain =
             RtspTargetUrl::parse("rtsp://alice:p%40ss@127.0.0.1:8554/live/cam1?token=xyz").unwrap();
         assert!(!plain.is_tls);
+        for secret in ["alice", "p@ss", "xyz"] {
+            assert!(!format!("{plain:?}").contains(secret));
+        }
+        let error = RtspTargetUrl::parse("https://never_log:password@localhost").unwrap_err();
+        assert!(!format!("{error:?}").contains("never_log"));
         assert_eq!(plain.host, "127.0.0.1");
         assert_eq!(plain.port, 8554);
         assert_eq!(

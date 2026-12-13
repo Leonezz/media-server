@@ -14,7 +14,6 @@ use super::models::{
 
 pub struct RtspTrackObs {
     pub node_key: StateCell<String>,
-    pub control_uri: String,
     pub media_type: String,
     pub codec: String,
     pub payload_type: u8,
@@ -30,7 +29,7 @@ pub struct RtspTrackObs {
 impl std::fmt::Debug for RtspTrackObs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RtspTrackObs")
-            .field("control_uri", &self.control_uri)
+            .field("media_type", &self.media_type)
             .field("codec", &self.codec)
             .finish()
     }
@@ -38,7 +37,6 @@ impl std::fmt::Debug for RtspTrackObs {
 
 impl RtspTrackObs {
     pub fn new(
-        control_uri: String,
         media_type: String,
         codec: String,
         payload_type: u8,
@@ -47,7 +45,6 @@ impl RtspTrackObs {
     ) -> Self {
         Self {
             node_key: StateCell::new(),
-            control_uri,
             media_type,
             codec,
             payload_type,
@@ -102,14 +99,14 @@ impl RtspTrackObs {
                 node = %node_key,
                 domain = "rtsp",
                 kind = "rtsp.inband_config_updated",
-                control_uri = %self.control_uri,
+                media_type = %self.media_type,
             );
         } else {
             observability::obs_event!(
                 info,
                 domain = "rtsp",
                 kind = "rtsp.inband_config_updated",
-                control_uri = %self.control_uri,
+                media_type = %self.media_type,
             );
         }
     }
@@ -138,7 +135,6 @@ impl RtspTrackObs {
         };
 
         RtspTrackSnapshot {
-            control_uri: self.control_uri.clone(),
             media_type: self.media_type.clone(),
             codec: self.codec.clone(),
             payload_type: self.payload_type,
@@ -183,6 +179,15 @@ impl RtspSessionNode {
             teardown_cnt: Counter::new(),
             error_cnt: Counter::new(),
             tracks: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn reset_presentation(&self) {
+        self.rtsp_session_id.clear();
+        self.stream_id.clear();
+        self.state.set(RtspStandardState::Init);
+        if let Ok(mut tracks) = self.tracks.lock() {
+            tracks.clear();
         }
     }
 

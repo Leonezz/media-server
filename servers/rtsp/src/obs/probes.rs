@@ -7,7 +7,8 @@ use rtsp_formats::{
     request::RtspRequest,
     response::RtspResponse,
 };
-use stream_center::stream_source::StreamIdentifier;
+use stream_types::StreamIdentifier;
+
 use uuid::Uuid;
 
 use crate::{errors::RtspServerResult, middleware::RtspMiddleware};
@@ -66,7 +67,6 @@ impl RtspMiddleware for RtspObservabilityMiddleware {
                 kind = "rtsp.error",
                 method = %method_str,
                 status = status_code as u64,
-                uri = %request.uri(),
             );
         } else {
             if let Some(sess_hdr) = response.headers().get_unique(RtspHeader::Session) {
@@ -87,7 +87,6 @@ impl RtspMiddleware for RtspObservabilityMiddleware {
                 kind = "rtsp.method",
                 method = %method_str,
                 status = status_code as u64,
-                uri = %request.uri(),
             );
         }
 
@@ -147,6 +146,12 @@ impl RtspSessionObs {
                 Arc::clone(node),
             )) as Box<dyn RtspMiddleware + Send>
         })
+    }
+
+    pub(crate) fn reset_presentation(&self) {
+        if let Some(node) = &self.node {
+            node.reset_presentation();
+        }
     }
 
     pub fn on_stream_bound(&self, stream_id: &StreamIdentifier) {

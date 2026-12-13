@@ -16,7 +16,7 @@ use iana_formats::{
     protocol_numbers::{Protocol, ProtocolNumberStatic, UDP},
 };
 use server_utils::auth::{
-    AuthAction, AuthCredential, AuthDecision, AuthProtocol, AuthRequest, StunSecret,
+    AuthProtocol, RequestMeta, StunAction, StunAuthError, StunAuthRequest, StunSecret,
 };
 use stun_formats::{
     attributes::{
@@ -187,20 +187,19 @@ impl<R> TurnServerSessionEngine<R> {
             .build()?)
     }
 
-    /// Extract an [`AuthRequest`] and candidate `USERNAME` from an incoming STUN/TURN request.
+    /// Extract an [`StunAuthRequest`] and candidate `USERNAME` from an incoming STUN/TURN request.
     pub fn build_auth_request(
         &self,
         message: &stun_formats::message::Message,
-        action: AuthAction,
-    ) -> (AuthRequest, Option<String>) {
+        action: StunAction,
+    ) -> (StunAuthRequest, Option<String>) {
         let cred = StunServerEngine::extract_stun_credential(message);
-        let req_username = match &cred {
-            AuthCredential::Stun { username, .. } => username.clone(),
-            _ => None,
+        let req_username = cred.username.clone();
+        let auth_req = StunAuthRequest {
+            meta: RequestMeta::new(AuthProtocol::Turn, Some(self.fivetuple.remote_addr()), None),
+            action,
+            credential: cred,
         };
-        let auth_req = AuthRequest::new(AuthProtocol::Turn, action)
-            .with_peer_addr(Some(self.fivetuple.remote_addr()))
-            .with_credential(cred);
         (auth_req, req_username)
     }
 
@@ -210,7 +209,7 @@ impl<R> TurnServerSessionEngine<R> {
         &self,
         message: &stun_formats::message::Message,
         req_username: Option<String>,
-        auth_result: Result<Option<StunSecret>, AuthDecision>,
+        auth_result: Result<Option<StunSecret>, StunAuthError>,
     ) -> TurnSessionResult<TurnAuthVerdict> {
         let raw = message.encode()?;
         match auth_result {
@@ -224,10 +223,8 @@ impl<R> TurnServerSessionEngine<R> {
                 Ok(TurnAuthVerdict::Reject(err_msg))
             }
             Ok(secret) => {
-                if secret.is_some()
-                    && let Some(ref alloc_user) = self.authenticated_username
-                    && let Some(ref req_u) = req_username
-                    && req_u != alloc_user
+                if let Some(ref alloc_user) = self.authenticated_username
+                    && (secret.is_none() || req_username.as_ref() != Some(alloc_user))
                 {
                     let err_msg = MessageBuilder::new()
                         .method(message.message_method())
@@ -637,15 +634,12 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let (_, req_user) = engine.build_auth_request(&unauth_alloc, AuthAction::Allocate);
+        let (_, req_user) = engine.build_auth_request(&unauth_alloc, StunAction::Allocate);
         let verdict = engine
             .verify_authenticated_request(
                 &unauth_alloc,
                 req_user,
-                Err(AuthDecision::Unauthorized {
-                    reason: "missing credentials".into(),
-                    challenge: Some("Nonce realm=\"yams.local\", nonce=\"n1\"".into()),
-                }),
+                Err(StunAuthError::challenge("yams.local", "n1")),
             )
             .unwrap();
         match verdict {
@@ -675,7 +669,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let (_, req_user) = engine.build_auth_request(&alloc_req, AuthAction::Allocate);
+        let (_, req_user) = engine.build_auth_request(&alloc_req, StunAction::Allocate);
         let TurnAuthVerdict::Authorized {
             signing_key,
             username,
@@ -765,7 +759,7 @@ mod tests {
             .with_fingerprint()
             .build()
             .unwrap();
-        let (_, bob_user) = engine.build_auth_request(&bob_refresh, AuthAction::Manage);
+        let (_, bob_user) = engine.build_auth_request(&bob_refresh, StunAction::Manage);
         match engine
             .verify_authenticated_request(
                 &bob_refresh,

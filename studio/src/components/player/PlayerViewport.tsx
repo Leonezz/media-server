@@ -2,13 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Square } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
+import type { PlaybackOptions, PlayProto } from '@/core/media/media-request';
+import { useStudioStore } from '@/core/store';
+import type { WebRtcSessionSnapshot } from '@/types/observability';
 import {
   getOrCreateSession,
   getParkingContainer,
   selectPersistentWhepLayer,
   startPersistentSession,
   stopPersistentSession,
-  type PlayProto,
   type ViewportSnapshot,
 } from './player-registry';
 
@@ -17,9 +19,8 @@ export interface PlayerViewportProps {
   app: string;
   stream: string;
   protocol: PlayProto;
-  backtrackGopCnt: number;
+  playback?: PlaybackOptions;
   preferredVideoCodec?: string;
-  forceFlvVideoOnly?: boolean;
   unsupportedHint?: string;
   showHud: boolean;
   muted: boolean;
@@ -32,9 +33,8 @@ export function PlayerViewport({
   app,
   stream,
   protocol,
-  backtrackGopCnt,
+  playback,
   preferredVideoCodec,
-  forceFlvVideoOnly = false,
   unsupportedHint,
   showHud,
   muted,
@@ -42,9 +42,23 @@ export function PlayerViewport({
   onStateChange,
 }: PlayerViewportProps) {
   const slotRef = useRef<HTMLDivElement | null>(null);
-  const lastNonceRef = useRef(0);
-  const sess = useMemo(() => getOrCreateSession(protocol, app, stream), [app, protocol, stream]);
+  const sess = useMemo(
+    () => getOrCreateSession(httpBaseUrl, protocol, app, stream),
+    [httpBaseUrl, app, protocol, stream],
+  );
   const [snap, setSnap] = useState<ViewportSnapshot>(() => sess.state);
+
+  // Read the existing selection from telemetry. A DELETE used as a query
+  // would reset an explicitly requested RID to automatic selection.
+  const media = useStudioStore((state) => {
+    const handle = sess.whepHandle;
+    if (!handle?.hasSimulcast) return undefined;
+    const node = state.sessions.find((node) => node.meta.key === handle.sessionId);
+    const snapshot = node?.snapshot as WebRtcSessionSnapshot | undefined;
+    return snapshot?.media?.mode === 'whep_play' ? snapshot.media : undefined;
+  });
+  const layers = media?.available_layers ?? snap.simulcastLayers;
+  const activeLayer = media?.active_layer ?? snap.activeLayer;
 
   // Subscribe to persistent session updates & mount/park its <video> element without stopping playback
   useEffect(() => {
@@ -81,21 +95,19 @@ export function PlayerViewport({
   }, [onStateChange, protocol, snap]);
 
   useEffect(() => {
-    if (autoStartNonce > 0 && autoStartNonce !== lastNonceRef.current) {
-      lastNonceRef.current = autoStartNonce;
-      if (!unsupportedHint && !sess.state.playing && !sess.state.connecting) {
+    if (autoStartNonce > 0 && autoStartNonce !== sess.lastPlayNonce) {
+      sess.lastPlayNonce = autoStartNonce;
+      if (!unsupportedHint) {
         void startPersistentSession(sess, {
           httpBaseUrl,
-          backtrackGopCnt,
+          playback,
           preferredVideoCodec,
-          forceFlvVideoOnly,
         });
       }
     }
   }, [
     autoStartNonce,
-    backtrackGopCnt,
-    forceFlvVideoOnly,
+    playback,
     httpBaseUrl,
     preferredVideoCodec,
     sess,
@@ -143,7 +155,7 @@ export function PlayerViewport({
             </span>
           </div>
 
-          {snap.playing && protocol === 'whep' && snap.simulcastLayers.length > 0 && (
+          {snap.playing && protocol === 'whep' && layers.length > 0 && (
             <div className="flex items-center gap-0.5 p-0.5 rounded bg-zinc-950/90 border border-zinc-800 text-[9px] mono-num">
               <button
                 type="button"
@@ -156,11 +168,11 @@ export function PlayerViewport({
                     : 'text-zinc-400 hover:text-zinc-200',
                 )}
               >
-                {snap.selectedLayer === null && snap.activeLayer
-                  ? `Auto(${snap.activeLayer})`
+                {snap.selectedLayer === null && activeLayer
+                  ? `Auto(${activeLayer})`
                   : 'Auto'}
               </button>
-              {snap.simulcastLayers.map((rid) => (
+              {layers.map((rid) => (
                 <button
                   key={rid}
                   type="button"
@@ -208,9 +220,8 @@ export function PlayerViewport({
               onClick={() =>
                 void startPersistentSession(sess, {
                   httpBaseUrl,
-                  backtrackGopCnt,
+                  playback,
                   preferredVideoCodec,
-                  forceFlvVideoOnly,
                 })
               }
             >

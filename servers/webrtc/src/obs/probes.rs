@@ -37,13 +37,12 @@ const TRACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 pub struct WebRtcServerObs;
 
 impl WebRtcServerObs {
-    pub fn on_unknown_ufrag(src_addr: SocketAddr, ufrag: &str) {
+    pub fn on_unknown_ufrag(src_addr: SocketAddr) {
         observability::obs_event!(
             warn,
             domain = "webrtc",
             kind = "ice.unknown_ufrag",
             src = %src_addr,
-            ufrag = %ufrag,
         );
     }
 
@@ -177,7 +176,6 @@ impl WebRtcSessionObs {
     pub fn on_signaling_updated(&self, etag: &str, negotiated: &NegotiatedSession) {
         if let Some(n) = self.node() {
             n.local_ufrag.set(etag.to_owned());
-            n.remote_ufrag.set(negotiated.remote_ufrag.clone());
             n.signaling.set(WebRtcSessionNode::build_signaling_snapshot(
                 etag.to_owned(),
                 negotiated,
@@ -186,11 +184,10 @@ impl WebRtcSessionObs {
         }
     }
 
-    pub fn on_ice_restarted(&self, old_ufrag: &str, new_ufrag: &str, remote_ufrag: &str) {
+    pub fn on_ice_restarted(&self, new_ufrag: &str) {
         if let Some(n) = self.node() {
             n.ice_restarts.inc();
             n.local_ufrag.set(new_ufrag.to_owned());
-            n.remote_ufrag.set(remote_ufrag.to_owned());
         }
         observability::counter!("yams.ice.restarts_total").increment(1);
         observability::obs_event!(
@@ -199,8 +196,6 @@ impl WebRtcSessionObs {
             stream = %self.stream_key,
             domain = "webrtc",
             kind = "ice.restarted",
-            old_ufrag = %old_ufrag,
-            new_ufrag = %new_ufrag,
         );
     }
 

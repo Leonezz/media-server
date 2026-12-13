@@ -12,24 +12,20 @@ pub enum RtmpClientError {
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
     #[error("rtmp handshake error: {0}")]
     Handshake(#[from] rtmp_formats::handshake::errors::HandshakeError),
-    #[error("rtmp chunk message error: {0}")]
-    ChunkMessage(#[from] rtmp_formats::chunk::errors::ChunkMessageError),
+    #[error("RTMP chunk processing failed")]
+    ChunkMessage,
     #[error("flv format error: {0}")]
     FlvFormat(#[from] flv_formats::errors::FLVError),
     #[error("flv adapter error: {0}")]
     FlvAdapter(#[from] flv_adapter::errors::FlvAdapterError),
-    #[error("amf error: {0:?}")]
-    Amf(#[from] amf_formats::errors::AmfError),
+    #[error("AMF processing failed")]
+    Amf,
     #[error("wire codec error: {0}")]
     WireCodec(#[from] wire_codec::WireCodecError),
     #[error("invalid RTMP URL: {0}")]
-    InvalidUrl(String),
-    #[error("RTMP server rejected command ({stage}): code={code}, description={description}")]
-    CommandRejected {
-        stage: &'static str,
-        code: String,
-        description: String,
-    },
+    InvalidUrl(&'static str),
+    #[error("RTMP server rejected command ({stage}): code={code}")]
+    CommandRejected { stage: &'static str, code: String },
     #[error("RTMP protocol violation: {0}")]
     Protocol(String),
     #[error("RTMP read idle timeout after {0:?}")]
@@ -41,3 +37,16 @@ pub enum RtmpClientError {
 }
 
 pub type RtmpClientResult<T> = Result<T, RtmpClientError>;
+
+// Neither diagnostics nor source chains may include untrusted AMF fields.
+impl From<rtmp_formats::chunk::errors::ChunkMessageError> for RtmpClientError {
+    fn from(_: rtmp_formats::chunk::errors::ChunkMessageError) -> Self {
+        Self::ChunkMessage
+    }
+}
+
+impl From<amf_formats::errors::AmfError> for RtmpClientError {
+    fn from(_: amf_formats::errors::AmfError) -> Self {
+        Self::Amf
+    }
+}

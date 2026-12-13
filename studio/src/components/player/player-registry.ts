@@ -8,7 +8,7 @@ import {
   type WhepPlayerHandle,
 } from '@/core/media-clients';
 
-export type PlayProto = 'whep' | 'moq' | 'httpflv';
+import type { PlaybackOptions, PlayProto } from '@/core/media/media-request';
 
 export interface ViewportSnapshot {
   playing: boolean;
@@ -37,6 +37,7 @@ export interface PersistentPlayerSession {
   meterCleanup: (() => void) | null;
   statsTimer: number | null;
   attempt: number;
+  lastPlayNonce: number;
   state: ViewportSnapshot;
   listeners: Set<() => void>;
 }
@@ -59,11 +60,12 @@ export function getParkingContainer(): HTMLDivElement {
 }
 
 export function getOrCreateSession(
+  httpBaseUrl: string,
   protocol: PlayProto,
   app: string,
   stream: string,
 ): PersistentPlayerSession {
-  const key = `${protocol}:${app}/${stream}`;
+  const key = JSON.stringify([httpBaseUrl, protocol, app, stream]);
   const existing = persistentSessions.get(key);
   if (existing) return existing;
 
@@ -86,6 +88,7 @@ export function getOrCreateSession(
     meterCleanup: null,
     statsTimer: null,
     attempt: 0,
+    lastPlayNonce: 0,
     state: {
       playing: false,
       connecting: false,
@@ -158,7 +161,7 @@ function startStatsLoop(sess: PersistentPlayerSession) {
 }
 
 export async function stopPersistentSession(sess: PersistentPlayerSession) {
-  sess.attempt += 1;
+  const attempt = ++sess.attempt;
   if (sess.statsTimer !== null) {
     window.clearInterval(sess.statsTimer);
     sess.statsTimer = null;
@@ -170,11 +173,13 @@ export async function stopPersistentSession(sess: PersistentPlayerSession) {
     const h = sess.whepHandle;
     sess.whepHandle = null;
     await h.stop().catch(() => {});
+    if (attempt !== sess.attempt) return;
   }
   if (sess.moqHandle) {
     const h = sess.moqHandle;
     sess.moqHandle = null;
     await h.stop().catch(() => {});
+    if (attempt !== sess.attempt) return;
   }
   if (sess.flvHandle) {
     const h = sess.flvHandle;
@@ -202,14 +207,13 @@ export async function stopPersistentSession(sess: PersistentPlayerSession) {
 
 export async function selectPersistentWhepLayer(
   sess: PersistentPlayerSession,
-  encodingId: string | null,
+  layer: string | null,
 ) {
-  if (!sess.whepHandle) return;
-  sess.state = { ...sess.state, selectedLayer: encodingId };
-  notifySession(sess);
+  const handle = sess.whepHandle;
+  if (!handle) return;
   try {
-    const info = await sess.whepHandle.selectLayer(encodingId);
-    if (info) {
+    const info = await handle.selectLayer(layer);
+    if (info && handle === sess.whepHandle) {
       sess.state = {
         ...sess.state,
         simulcastLayers: info.available_layers ?? sess.state.simulcastLayers,
@@ -219,6 +223,7 @@ export async function selectPersistentWhepLayer(
       notifySession(sess);
     }
   } catch (err) {
+    if (handle !== sess.whepHandle) return;
     sess.state = {
       ...sess.state,
       error: err instanceof Error ? err.message : String(err),
@@ -231,13 +236,14 @@ export async function startPersistentSession(
   sess: PersistentPlayerSession,
   opts: {
     httpBaseUrl: string;
-    backtrackGopCnt: number;
+    playback?: PlaybackOptions;
     preferredVideoCodec?: string;
-    forceFlvVideoOnly: boolean;
   },
 ) {
-  await stopPersistentSession(sess);
-  const myAttempt = ++sess.attempt;
+  const stopping = stopPersistentSession(sess);
+  const myAttempt = sess.attempt;
+  await stopping;
+  if (sess.attempt !== myAttempt) return;
   sess.state = {
     ...sess.state,
     connecting: true,
@@ -271,6 +277,7 @@ export async function startPersistentSession(
         httpBaseUrl: opts.httpBaseUrl,
         app: sess.app,
         stream: sess.stream,
+        ...opts.playback,
         preferredVideoCodec: opts.preferredVideoCodec,
       });
       if (sess.attempt !== myAttempt) {
@@ -280,29 +287,15 @@ export async function startPersistentSession(
       sess.whepHandle = handle;
       vEl.srcObject = handle.stream;
       await vEl.play().catch(() => {});
-      if (sess.attempt !== myAttempt) {
-        await stopPersistentSession(sess);
-        return;
-      }
-      sess.state = { ...sess.state, playing: true, connecting: false };
+      if (sess.attempt !== myAttempt) return;
+      sess.state = {
+        ...sess.state,
+        playing: true,
+        connecting: false,
+        selectedLayer: opts.playback?.layer ?? null,
+      };
       startStatsLoop(sess);
       notifySession(sess);
-
-      if (handle.hasSimulcast) {
-        void handle
-          .selectLayer(null)
-          .then((info) => {
-            if (sess.attempt !== myAttempt || !info) return;
-            sess.state = {
-              ...sess.state,
-              simulcastLayers: info.available_layers ?? [],
-              activeLayer: info.active_layer ?? null,
-              selectedLayer: info.target_layer ?? null,
-            };
-            notifySession(sess);
-          })
-          .catch(() => {});
-      }
 
       window.setTimeout(() => {
         if (sess.attempt !== myAttempt) return;
@@ -315,6 +308,7 @@ export async function startPersistentSession(
       }, 350);
     } else if (sess.protocol === 'moq') {
       const handle = await startMoqPlay({
+        tracks: opts.playback?.tracks,
         httpBaseUrl: opts.httpBaseUrl,
         app: sess.app,
         stream: sess.stream,
@@ -326,10 +320,7 @@ export async function startPersistentSession(
       sess.moqHandle = handle;
       vEl.srcObject = handle.stream;
       await vEl.play().catch(() => {});
-      if (sess.attempt !== myAttempt) {
-        await stopPersistentSession(sess);
-        return;
-      }
+      if (sess.attempt !== myAttempt) return;
       sess.state = { ...sess.state, playing: true, connecting: false };
       startStatsLoop(sess);
       notifySession(sess);
@@ -349,8 +340,7 @@ export async function startPersistentSession(
         app: sess.app,
         stream: sess.stream,
         videoElement: vEl,
-        backtrackGopCnt: opts.backtrackGopCnt,
-        videoOnly: opts.forceFlvVideoOnly,
+        ...opts.playback,
         onError: (e) => {
           if (sess.attempt === myAttempt) {
             sess.state = { ...sess.state, error: e };

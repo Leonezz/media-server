@@ -17,11 +17,8 @@ export function RtmpSessionInspector({ report }: { report: NodeReport<RtmpSessio
           </div>
           {s.connect ? (
             <>
-              <div className="text-zinc-300 truncate" title={s.connect.tc_url}>
-                tcUrl: {s.connect.tc_url}
-              </div>
-              <div className="text-zinc-400">
-                客户端: {s.connect.flash_version || '-'} · {s.connect.object_encoding}
+              <div className="text-zinc-300 truncate">
+                应用 {s.connect.app} · {s.connect.object_encoding}
               </div>
               {s.connect.four_cc_list && s.connect.four_cc_list.length > 0 && (
                 <div className="flex flex-wrap gap-1 pt-1">

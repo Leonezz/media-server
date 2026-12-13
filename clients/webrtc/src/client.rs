@@ -10,13 +10,15 @@
 //! - Dual-Stack UDP, Full-ICE TURN Relay (`RelayOnly` or automatic), and RFC 6544 / RFC 4571 `ICE-TCP`
 
 use std::{
+    fmt,
+    marker::PhantomData,
     net::IpAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use client_utils::{
-    http::{DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig},
+    http::{DefaultHttpBackend, HttpClientBackend, HttpClientConfig},
     sink::{ClientControl, MediaSink, TokioMpscMediaSink},
     tap::{NoopTap, WireTap},
 };
@@ -70,6 +72,8 @@ pub enum WhepSignalingMode {
 pub enum WebRtcControl {
     /// Standard cross-protocol control (`Stop`, `RequestKeyFrame`, `SelectLayer`).
     Client(ClientControl),
+    /// Resume automatic WHEP selection. Every SelectLayer value is a literal RID.
+    AutoLayer,
     /// Perform an RFC 9725 §4.2 zero-downtime ICE Restart on the current UDP socket.
     IceRestart,
     /// Bind a brand-new local ephemeral UDP port (simulating NAT rebinding / network migration)
@@ -95,7 +99,7 @@ pub struct WhipPublishSpec {
     pub keyframe_request_tx: Option<mpsc::UnboundedSender<Option<String>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebRtcClientConfig {
     pub http: HttpClientConfig,
     pub bind_address: String,
@@ -112,6 +116,17 @@ pub struct WebRtcClientConfig {
     pub trickle_ice: bool,
     pub ice_timeout: Duration,
     pub mtu: usize,
+}
+
+impl fmt::Debug for WebRtcClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebRtcClientConfig")
+            .field("http", &self.http)
+            .field("ice_server_count", &self.ice_servers.len())
+            .field("transport_policy", &self.transport_policy)
+            .field("whep_mode", &self.whep_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for WebRtcClientConfig {
@@ -147,7 +162,7 @@ impl WebRtcClientConfig {
 /// Dual-backend WebRTC WHIP (push) & WHEP (pull) client with zero-cost [`WireTap`] introspection.
 pub struct WebRtcClient<B: HttpClientBackend = DefaultHttpBackend, T: WireTap = NoopTap> {
     config: WebRtcClientConfig,
-    http: Arc<HttpClient<B>>,
+    backend: PhantomData<B>,
     tap: Arc<Mutex<T>>,
 }
 
@@ -165,10 +180,9 @@ impl WebRtcClient<DefaultHttpBackend, NoopTap> {
 
 impl<B: HttpClientBackend> WebRtcClient<B, NoopTap> {
     pub fn with_backend(config: WebRtcClientConfig) -> Self {
-        let http = Arc::new(HttpClient::new(config.http.clone()));
         Self {
             config,
-            http,
+            backend: PhantomData,
             tap: Arc::new(Mutex::new(NoopTap)),
         }
     }
@@ -178,7 +192,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
     pub fn with_tap<T2: WireTap>(self, tap: T2) -> WebRtcClient<B, T2> {
         WebRtcClient {
             config: self.config,
-            http: self.http,
+            backend: self.backend,
             tap: Arc::new(Mutex::new(tap)),
         }
     }

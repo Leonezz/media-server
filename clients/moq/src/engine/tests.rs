@@ -15,6 +15,7 @@ use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfTrack, MsfTrackRole},
     primitives::{ALPN_H3, ALPN_MOQT},
+    transport::messages::FetchMode,
 };
 use moq_proto::tls::{MoqCertVerification, build_quic_client_config};
 use moq_server::{cert::build_quic_server_config, config::MoqServerConfig};
@@ -68,7 +69,7 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                 remote_addr: srv_addr,
                 server_name: "localhost".to_owned(),
                 authority: "localhost:4443".to_owned(),
-                path_and_query: "/moq/live/sans_io".to_owned(),
+                transport_path: "/moq".to_owned(),
                 namespace: ns.clone(),
                 mode: MoqSessionMode::PullSubscribe {
                     want_video: true,
@@ -76,7 +77,10 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                     filter: SubscriptionFilter::LatestObject,
                     group_order: GroupOrder::Ascending,
                 },
-                auth: None,
+                auth: Some(AuthToken::UseValue {
+                    token_type: 7,
+                    token_value: Bytes::from_static(b"PRIVATE_MOQ_WIRE"),
+                }),
                 moqt_cfg: MoqtEngineConfig::default(),
             },
             tap.clone(),
@@ -222,7 +226,47 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             std::str::from_utf8(alpn)
         );
 
+        assert!(
+            cli.send_fetch(
+                now,
+                FetchMode::Standalone {
+                    track: FullTrackName::new(
+                        TrackNamespace::from_yams_stream("live", "another"),
+                        "video"
+                    ),
+                    start: Location::ZERO,
+                    end: Location::ZERO,
+                },
+                GroupOrder::Ascending
+            )
+            .is_none()
+        );
         let tap_events = tap.snapshot();
+        // Explicit raw capture retains the actual credential on media
+        // requests, never on the connection's SETUP.
+        let mut saw_subscribe = false;
+        for (_, event) in &tap_events {
+            if let TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction: TapDir::Tx,
+                msg_kind,
+                raw_bytes,
+                ..
+            }) = event
+            {
+                let has_token = raw_bytes
+                    .windows(b"PRIVATE_MOQ_WIRE".len())
+                    .any(|w| w == b"PRIVATE_MOQ_WIRE");
+                match *msg_kind {
+                    "SETUP" => assert!(!has_token),
+                    "SUBSCRIBE" => {
+                        assert!(has_token);
+                        saw_subscribe = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_subscribe);
         assert!(tap_events.iter().any(|(_, e)| matches!(
             e,
             TapEvent::Handshake(TapHandshakeEvent::QuicEstablished { .. })
@@ -365,7 +409,7 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
             remote_addr: srv_addr,
             server_name: "localhost".to_owned(),
             authority: "localhost:4443".to_owned(),
-            path_and_query: "/moq/live/multirate".to_owned(),
+            transport_path: "/moq".to_owned(),
             namespace: ns,
             mode: MoqSessionMode::PullSubscribe {
                 want_video: true,

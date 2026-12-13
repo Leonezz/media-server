@@ -128,3 +128,85 @@ export function tuneOpusOfferSdp(sdp: string, mode: WebRtcAudioMode): string {
   }
   return out.join('\r\n');
 }
+
+class SignalingError extends Error {}
+
+// A redirect could forward the SDP or repeat a mutation outside the configured origin.
+export async function signalingRequest(url: URL, init: RequestInit): Promise<Response> {
+  const response = await fetch(url, {
+    ...init,
+    redirect: 'error',
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    signal: AbortSignal.timeout(init.method === 'DELETE' ? 3000 : 12000),
+  }).catch(() => {
+    throw new SignalingError('WebRTC 信令请求失败');
+  });
+  if (!response.ok) throw new SignalingError(`WebRTC 信令请求失败 (HTTP ${response.status})`);
+  return response;
+}
+
+function scopedUrl(value: string, base: URL, origin: string): URL {
+  const url = new URL(value, base);
+  if (url.origin !== origin || url.protocol !== base.protocol || url.username || url.password ||
+      url.hash) {
+    throw new SignalingError('WebRTC 会话资源地址无效');
+  }
+  return url;
+}
+
+function layerLink(headers: Headers, base: URL, origin: string): URL | null {
+  const links = headers.get('Link') ?? '';
+  for (const [, value, params] of links.matchAll(/<([^>]+)>([^,]*)/g)) {
+    const rel = params.match(/;\s*rel\s*=\s*"([^"]+)"/i)?.[1];
+    if (rel?.split(/\s+/).includes('urn:ietf:params:whep:ext:core:layer')) {
+      return scopedUrl(value, base, origin);
+    }
+  }
+  return null;
+}
+
+// Register the validated Location before consuming the SDP. One owner covers
+// setup failure, cancellation by the caller and normal teardown.
+export async function openWebRtcResource(
+  pc: RTCPeerConnection,
+  endpoint: string,
+  prepareOffer: () => Promise<string>,
+) {
+  const initial = new URL(endpoint);
+  let resource: URL | undefined;
+  const close = async () => {
+    const url = resource;
+    resource = undefined;
+    pc.close();
+    if (url) await signalingRequest(url, { method: 'DELETE' }).catch(() => {});
+  };
+
+  try {
+    const response = await signalingRequest(initial, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: await prepareOffer(),
+    });
+    const base = scopedUrl(response.url || endpoint, initial, initial.origin);
+    const location = response.headers.get('Location');
+    if (!location?.trim()) throw new SignalingError('WebRTC 响应缺少 Location');
+    const candidate = scopedUrl(location, base, initial.origin);
+    const sessionId = candidate.pathname.split('/').pop();
+    if (!sessionId || candidate.pathname === base.pathname) {
+      throw new SignalingError('WebRTC 会话 ID 无效');
+    }
+    resource = candidate;
+    const layerUrl = layerLink(response.headers, base, initial.origin);
+    const sdp = await response.text();
+    await pc.setRemoteDescription({ type: 'answer', sdp });
+    const transportCc = sdp.includes('transport-cc')
+      || sdp.includes('draft-holmer-rmcat-transport-wide-cc-extensions-01');
+    return { sessionId, layerUrl, close, transportCc };
+  } catch (error) {
+    await close();
+    // Browser SDP errors may quote an entire SDP line, including ICE credentials.
+    if (error instanceof SignalingError) throw error;
+    throw new SignalingError('WebRTC 会话协商失败');
+  }
+}

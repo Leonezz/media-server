@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Normative `AUTHORIZATION_TOKEN` alias mode (`draft-ietf-moq-transport` §9.2.1.1).
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "auth_token")]
 #[wire_transient(alias_type)]
 #[wire_transient(alias)]
@@ -34,6 +34,12 @@ pub enum AuthToken {
     UseAlias { alias: u64 },
     /// `USE_VALUE` (`0x3`): Inline one-off `(token_type, token_value)`.
     UseValue { token_type: u64, token_value: Bytes },
+}
+
+impl std::fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthToken([redacted])")
+    }
 }
 
 impl AuthToken {

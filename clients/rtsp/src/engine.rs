@@ -249,7 +249,7 @@ impl RtspClientEngine {
     }
 
     fn new_inner(
-        target: RtspTargetUrl,
+        mut target: RtspTargetUrl,
         peer_ip: IpAddr,
         role: DialogRole,
         presentation: Option<RtspPresentationPlan>,
@@ -257,14 +257,10 @@ impl RtspClientEngine {
         anchor: ClockAnchor,
         now: Instant,
     ) -> Self {
+        let credentials = target.url_credentials.take();
         let auth = config.auth.clone().or_else(|| {
-            target
-                .url_credentials
-                .as_ref()
-                .map(|(u, p)| ClientAuth::UsernamePassword {
-                    username: u.clone(),
-                    password: p.clone(),
-                })
+            credentials
+                .map(|(username, password)| ClientAuth::UsernamePassword { username, password })
         });
         let use_udp = matches!(
             config.transport,
@@ -611,7 +607,7 @@ impl RtspClientEngine {
                             now,
                             TapEvent::Signaling(TapSignalingEvent::RtspControl {
                                 direction: TapDir::Rx,
-                                summary: format!("{} {}", request.method(), request.uri()),
+                                summary: request.method().to_string(),
                                 raw_bytes,
                             }),
                         );

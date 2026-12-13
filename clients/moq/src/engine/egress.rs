@@ -337,7 +337,9 @@ impl<T: WireTap> MoqClientEngine<T> {
     pub(super) fn on_peer_fetch_requested(&mut self, req: FetchRequest) {
         let (track_kind, start, end) = match &req.mode {
             FetchMode::Standalone { track, start, end } => {
-                let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name) else {
+                let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name)
+                    .filter(|_| track.namespace == self.namespace)
+                else {
                     if let Some(moqt) = self.driver.moqt_mut() {
                         moqt.reject_request(
                             req.request_id,

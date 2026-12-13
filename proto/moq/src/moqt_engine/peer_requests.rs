@@ -124,6 +124,9 @@ impl MoqtSessionEngine {
         error_code: RequestErrorCode,
         reason: impl Into<String>,
     ) {
+        if self.closed {
+            return;
+        }
         let Some(stream_id) = self.peer_req_id_to_stream.remove(&request_id) else {
             return;
         };

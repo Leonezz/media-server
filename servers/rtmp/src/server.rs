@@ -3,8 +3,7 @@ use server_utils::{
     auth::{SharedAuthMiddleware, noop_auth_middleware},
     tcp::serve_tcp,
 };
-use stream_center::events::StreamCenterEvent;
-use tokio::sync::mpsc;
+use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{config::RtmpSessionConfig, obs::RtmpSessionObs};
@@ -14,19 +13,16 @@ use super::{config::RtmpServerConfig, errors::RtmpServerResult, session::RtmpSes
 #[derive(Debug)]
 pub struct RtmpServer {
     config: RtmpServerConfig,
-    stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
 }
 
 impl RtmpServer {
-    pub fn new(
-        config: RtmpServerConfig,
-        stream_center_event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
-    ) -> Self {
+    pub fn new(config: RtmpServerConfig, center: StreamCenterHandle) -> Self {
         Self {
             config,
-            stream_center_event_sender,
+            center,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
         }
@@ -72,7 +68,7 @@ impl RtmpServer {
 
             let mut session = RtmpSession::new(
                 tcp_stream,
-                self.stream_center_event_sender.clone(),
+                self.center.clone(),
                 RtmpSessionConfig {
                     chunk_size: self.config.chunk_size,
                     write_timeout_ms: self.config.write_timeout_ms,
@@ -94,7 +90,7 @@ impl RtmpServer {
                             "graceful"
                         }
                         Err(err) => {
-                            tracing::error!("{:?}", err);
+                            tracing::error!(%err, "rtmp session failed");
                             "error"
                         }
                     }

@@ -19,8 +19,11 @@ pub enum WebRtcClientError {
     #[error("webrtc proto error: {0}")]
     Proto(#[from] webrtc_proto::errors::WebRtcProtoError),
 
-    #[error("sdp error: {0}")]
-    Sdp(#[from] sdp_formats::errors::SDPError),
+    #[error("invalid remote session description")]
+    InvalidRemoteSdp,
+
+    #[error("invalid ICE restart response fragment")]
+    InvalidIceRestartFragment,
 
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] rtp_formats::errors::RtpError),
@@ -31,12 +34,8 @@ pub enum WebRtcClientError {
     #[error("rtp adapter error: {0}")]
     RtpAdapter(#[from] rtp_adapter::errors::RtpAdapterError),
 
-    #[error("unexpected HTTP status {status} {reason}: {body}")]
-    UnexpectedHttpStatus {
-        status: u16,
-        reason: String,
-        body: String,
-    },
+    #[error("unexpected HTTP status {status}")]
+    UnexpectedHttpStatus { status: u16 },
 
     #[error("WHIP/WHEP 201 Created response missing Location header")]
     MissingLocationHeader,

@@ -3,6 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import { Dices, Square } from 'lucide-react';
 import { Button, Sheet, SheetContent } from '@/components/ui/primitives';
 import { resolveEndpoints } from '@/core/api-client';
+import {
+  MAX_REPLAY_GOPS, mediaUrl, streamPath, validLayer, validSegment,
+  type FlvMode, type PlaybackOptions, type PlayProto, type TrackSelection,
+} from '@/core/media/media-request';
 import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { useBrowserPublishStore } from './browser-publish-store';
@@ -57,10 +61,11 @@ export function StreamLaunchPanel({
   const [mode, setMode] = useState<'whip' | 'moq' | 'play' | 'cli'>(initialMode);
 
   // Browser Play options
-  const [playProto, setPlayProto] = useState<'whep' | 'moq' | 'httpflv'>('whep');
-  const [gopCnt, setGopCnt] = useState<number>(1);
-  const [videoOnly, setVideoOnly] = useState(false);
-  const [audioOnly, setAudioOnly] = useState(false);
+  const [playProto, setPlayProto] = useState<PlayProto>('whep');
+  const [tracks, setTracks] = useState<TrackSelection>('auto');
+  const [replayGops, setReplayGops] = useState('1');
+  const [layer, setLayer] = useState('');
+  const [flv, setFlv] = useState<FlvMode>('enhanced');
 
   useEffect(() => {
     setApp(initialApp);
@@ -83,17 +88,16 @@ export function StreamLaunchPanel({
     [app, stream, streams],
   );
 
-  const flvPreviewUrl = useMemo(() => {
-    const q = new URLSearchParams();
-    q.set('backtrackGopCnt', String(gopCnt));
-    if (videoOnly) q.set('videoOnly', 'true');
-    if (audioOnly) q.set('audioOnly', 'true');
-    return `${endpoints.httpBaseUrl}/live_stream/v1/${app}/${stream}.flv?${q.toString()}`;
-  }, [app, audioOnly, endpoints.httpBaseUrl, gopCnt, stream, videoOnly]);
+  const validTarget = validSegment(app) && validSegment(stream);
+  const fixedLayer = tracks === 'audio' || !layer ? undefined : layer;
+  const playback: PlaybackOptions = { tracks, replayGops: Number(replayGops), layer: fixedLayer, flv };
+  const validOptions = /^\d+$/.test(replayGops) && Number(replayGops) <= MAX_REPLAY_GOPS &&
+    (fixedLayer === undefined || validLayer(fixedLayer));
+  const target = { app, stream, httpBaseUrl: endpoints.httpBaseUrl };
 
   const handleNavigateStream = () => {
     onDoneNavigate?.();
-    navigate(`/streams/${app}/${stream}`);
+    navigate(`/streams/${streamPath(app, stream)}`);
   };
 
   return (
@@ -116,7 +120,7 @@ export function StreamLaunchPanel({
             <label className="block text-[11px] text-zinc-400 mb-1">App</label>
             <input
               value={app}
-              onChange={(e) => setApp(e.target.value.trim() || 'live')}
+              onChange={(e) => setApp(e.target.value)}
               className="w-full h-8 px-2.5 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 mono-num focus:outline-none focus:border-sky-500"
             />
           </div>
@@ -125,7 +129,7 @@ export function StreamLaunchPanel({
             <div className="flex">
               <input
                 value={stream}
-                onChange={(e) => setStream(e.target.value.trim())}
+                onChange={(e) => setStream(e.target.value)}
                 className="w-full h-8 px-2.5 rounded-l-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 mono-num focus:outline-none focus:border-sky-500 min-w-0"
               />
               <button
@@ -177,7 +181,10 @@ export function StreamLaunchPanel({
         </div>
       </div>
 
-      {mode === 'whip' && (
+      {!validTarget && (
+        <p className="p-4 text-amber-300">请输入有效的应用名和流名，每项对应一个路径段。</p>
+      )}
+      {validTarget && mode === 'whip' && (
         <WhipPublishTab
           app={app}
           stream={stream}
@@ -186,7 +193,7 @@ export function StreamLaunchPanel({
         />
       )}
 
-      {mode === 'moq' && (
+      {validTarget && mode === 'moq' && (
         <MoqPublishTab
           app={app}
           stream={stream}
@@ -197,7 +204,7 @@ export function StreamLaunchPanel({
         />
       )}
 
-      {mode === 'play' && (
+      {validTarget && mode === 'play' && (
         <div className="p-4 space-y-3.5">
           <div className="grid grid-cols-3 gap-2">
             <div
@@ -256,64 +263,63 @@ export function StreamLaunchPanel({
           </div>
 
           <div className="p-3 rounded-lg bg-zinc-950 border border-zinc-800 space-y-2.5">
-            {playProto === 'httpflv' && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-300">
-                  GOP 回溯数 (<code className="text-teal-300 mono-num">backtrackGopCnt</code>)
-                </span>
-                <div className="flex gap-1 mono-num">
-                  {[0, 1, 2].map((n) => (
-                    <button
-                      key={n}
-                      onClick={() => setGopCnt(n)}
-                      className={cn(
-                        'px-2 py-0.5 rounded border text-[11px] cursor-pointer',
-                        gopCnt === n
-                          ? 'bg-teal-500/20 border-teal-500/40 text-teal-300'
-                          : 'bg-zinc-900 border-zinc-800 text-zinc-400',
-                      )}
+            <label className="flex items-center justify-between gap-2 text-zinc-300">
+              轨道
+              <select
+                value={tracks}
+                onChange={(e) => setTracks(e.target.value as TrackSelection)}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
+              >
+                <option value="auto">自动</option>
+                <option value="audio">仅音频</option>
+                <option value="video">仅视频</option>
+              </select>
+            </label>
+            {playProto !== 'moq' && (
+              <>
+                <label className="flex items-center justify-between gap-2 text-zinc-300">
+                  回放 GOP 数量（0 仅直播，最多 {MAX_REPLAY_GOPS}）
+                  <input
+                    inputMode="numeric"
+                    value={replayGops}
+                    onChange={(e) => setReplayGops(e.target.value)}
+                    className="w-16 rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
+                  />
+                </label>
+                {tracks !== 'audio' && (
+                  <label className="flex items-center justify-between gap-2 text-zinc-300">
+                    视频层 RID（区分大小写）
+                    <input
+                      value={layer}
+                      onChange={(e) => setLayer(e.target.value)}
+                      placeholder="留空自动选择"
+                      className="w-32 rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
+                    />
+                  </label>
+                )}
+                {playProto === 'httpflv' && (
+                  <label className="flex items-center justify-between gap-2 text-zinc-300">
+                    FLV 封装
+                    <select
+                      value={flv}
+                      onChange={(e) => setFlv(e.target.value as FlvMode)}
+                      className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
                     >
-                      {n === 1 ? '1 (默认)' : n}
-                    </button>
-                  ))}
-                </div>
-              </div>
+                      <option value="enhanced">Enhanced</option>
+                      <option value="standard">Standard</option>
+                      <option value="enhanced-modex">Enhanced + ModEx</option>
+                    </select>
+                  </label>
+                )}
+              </>
             )}
 
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-400">轨道过滤</span>
-              <div className="flex gap-3 mono-num text-zinc-300">
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={videoOnly}
-                    onChange={(e) => {
-                      setVideoOnly(e.target.checked);
-                      if (e.target.checked) setAudioOnly(false);
-                    }}
-                  />
-                  <span>videoOnly</span>
-                </label>
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={audioOnly}
-                    onChange={(e) => {
-                      setAudioOnly(e.target.checked);
-                      if (e.target.checked) setVideoOnly(false);
-                    }}
-                  />
-                  <span>audioOnly</span>
-                </label>
-              </div>
-            </div>
-
-            <div className="p-2 rounded bg-zinc-900/90 border border-zinc-800 text-[11px] mono-num text-sky-300 truncate">
-              {playProto === 'whep'
-                ? `POST ${endpoints.httpBaseUrl}/webrtc/v1/whep/${app}/${stream}`
-                : playProto === 'moq'
-                  ? `WT ${endpoints.moqWebTransportUrl}/${app}/${stream}`
-                  : `GET ${flvPreviewUrl}`}
+            <div className="p-2 rounded bg-zinc-900/90 border border-zinc-800 text-[11px] mono-num text-sky-300 break-all">
+              {playProto === 'moq'
+                ? `WT ${endpoints.moqWebTransportUrl} · yams/${app}/${stream}`
+                : validOptions
+                  ? `${playProto === 'whep' ? 'POST' : 'GET'} ${mediaUrl(playProto, target, playback)}`
+                  : '请输入有效的 GOP 数量和视频层 RID'}
             </div>
           </div>
 
@@ -322,14 +328,13 @@ export function StreamLaunchPanel({
               className="flex-1"
               size="md"
               variant="primary"
+              disabled={playProto !== 'moq' && !validOptions}
               onClick={() => {
                 requestStreamPlay({
                   app,
                   stream,
                   protocol: playProto,
-                  backtrackGopCnt: gopCnt,
-                  videoOnly,
-                  audioOnly,
+                  options: playProto === 'moq' ? { tracks } : playback,
                 });
                 handleNavigateStream();
               }}
@@ -350,8 +355,9 @@ export function StreamLaunchPanel({
         </div>
       )}
 
-      {mode === 'cli' && (
+      {validTarget && mode === 'cli' && (
         <CliCommandsTab
+          playback={validOptions ? playback : undefined}
           app={app}
           stream={stream}
           endpoints={endpoints}

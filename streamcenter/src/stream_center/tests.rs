@@ -1,4 +1,6 @@
 use super::*;
+use crate::{events::SubscribeRequest, stream_source::PlayProtocol};
+
 use crate::{control::OpaqueControl, gop::MediaFrame};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -8,35 +10,27 @@ struct CustomProtoFeedback(u32);
 async fn test_reverse_control_channel_and_throttling() {
     let (hub, _layer) = ObservabilityHub::with_defaults();
     let mut center = StreamCenter::with_observability(hub.clone());
-    let tx = center.get_event_sender();
+    let tx = center.handle();
     let handle = tokio::spawn(async move {
         let _ = center.run().await;
     });
 
-    let stream_id = StreamIdentifier {
-        app: "live".to_string(),
-        stream_name: "test".to_string(),
-    };
+    let stream_id = source_id("test");
 
-    let mut pub_res = StreamCenter::publish_with_endpoint(
-        &tx,
-        PublishProtocol::WebRTC,
-        &stream_id,
-        EndpointInfo::new(Some("whip-sess-1".into()), None),
-        &HashMap::new(),
-    )
-    .await
-    .unwrap();
-
-    let sub_res = StreamCenter::subscribe_with_endpoint(
-        &tx,
-        PlayProtocol::WebRTC,
-        &stream_id,
-        EndpointInfo::new(Some("whep-sess-1".into()), None),
-        &HashMap::new(),
-    )
-    .await
-    .unwrap();
+    let mut pub_res = tx
+        .publish(PublishRequest {
+            endpoint: EndpointInfo::new(Some("whip-sess-1".into()), None),
+            ..PublishRequest::new(PublishProtocol::WebRTC, stream_id.clone())
+        })
+        .await
+        .unwrap();
+    let sub_res = tx
+        .subscribe(SubscribeRequest {
+            endpoint: EndpointInfo::new(Some("whep-sess-1".into()), None),
+            ..SubscribeRequest::current(PlayProtocol::WebRTC, stream_id.clone(), Default::default())
+        })
+        .await
+        .unwrap();
 
     // Verify StreamNode topology reflects publisher + subscriber session_ids!
     let stream_report = hub
@@ -52,31 +46,21 @@ async fn test_reverse_control_channel_and_throttling() {
     );
 
     // First RequestKeyFrame should be forwarded; immediate duplicate should be throttled
-    sub_res
-        .control_sender
-        .send(StreamControl::RequestKeyFrame)
-        .await
-        .unwrap();
-    sub_res
-        .control_sender
-        .send(StreamControl::RequestKeyFrame)
-        .await
-        .unwrap();
+    sub_res.request_keyframe().unwrap();
+    sub_res.request_keyframe().unwrap();
 
     // Opaque protocol-specific control should always pass through untouched
     sub_res
-        .control_sender
-        .send(StreamControl::Opaque(OpaqueControl::new(
+        .try_control(StreamControl::Opaque(OpaqueControl::new(
             "webrtc",
             CustomProtoFeedback(42),
         )))
-        .await
         .unwrap();
 
-    let first = pub_res.control_receiver.recv().await.unwrap();
+    let first = pub_res.recv_control().await.unwrap();
     assert!(matches!(first, StreamControl::RequestKeyFrame));
 
-    let second = pub_res.control_receiver.recv().await.unwrap();
+    let second = pub_res.recv_control().await.unwrap();
     match second {
         StreamControl::Opaque(ctrl) => {
             assert_eq!(ctrl.domain, "webrtc");
@@ -91,25 +75,27 @@ async fn test_reverse_control_channel_and_throttling() {
         ),
     }
 
-    StreamCenter::unpublish(&tx, &stream_id).await.unwrap();
+    pub_res.close().await.unwrap();
     assert!(hub.get_node(Some("stream"), "live/test", false).is_none());
-    assert!(hub.get_node(Some("stream"), "live/test", true).is_some());
+    assert!(matches!(
+        hub.get_node(Some("stream"), "live/test", true).unwrap().lifecycle,
+        observability::NodeLifecycle::Closed { reason, .. } if reason == "unpublished"
+    ));
     handle.abort();
 }
 
-#[tokio::test]
-async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
-    use codec_common::{
-        FrameType, MediaFrameTimestamp,
-        audio::{
-            AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
-            SampleRate,
-        },
-        video::{H264VideoConfig, VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
-    };
-    use tokio_util::bytes::Bytes;
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    audio::{
+        AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
+        SampleRate,
+    },
+    video::{H264VideoConfig, VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+};
+use tokio_util::bytes::Bytes;
 
-    let make_vconfig = |ts_ms: u64, layer: &str| MediaFrame::VideoConfig {
+fn make_vconfig(ts_ms: u64, layer: &str) -> MediaFrame {
+    MediaFrame::VideoConfig {
         timestamp_nano: ts_ms * 1_000_000,
         config: Box::new(VideoConfig::from(H264VideoConfig {
             sps: None,
@@ -118,8 +104,10 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
             avc_decoder_configuration_record: None,
         })),
         layer_id: Some(layer.to_string()),
-    };
-    let make_vframe = |ts_ms: u64, is_key: bool, layer: &str| MediaFrame::Video {
+    }
+}
+fn make_vframe(ts_ms: u64, is_key: bool, layer: &str) -> MediaFrame {
+    MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
             VideoCodecCommon::AVC,
             if is_key {
@@ -133,7 +121,10 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
         payload: VideoFrameUnit::H264 {
             nal_units: Vec::new(),
         },
-    };
+    }
+}
+#[tokio::test]
+async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     let make_aframe = |ts_ms: u64| MediaFrame::Audio {
         frame_info: AudioFrameInfo::new(
             AudioCodecCommon::OPUS,
@@ -147,34 +138,29 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     };
 
     let mut center = StreamCenter::new();
-    let tx = center.get_event_sender();
+    let tx = center.handle();
     let handle = tokio::spawn(async move {
         let _ = center.run().await;
     });
 
-    let stream_id = StreamIdentifier {
-        app: "live".to_string(),
-        stream_name: "sim".to_string(),
-    };
+    let stream_id = source_id("sim");
 
-    let (pub_tx, pub_rx) = oneshot::channel();
-    tx.send(StreamCenterEvent::Publish {
-        protocol: PublishProtocol::WebRTC,
-        stream_id: stream_id.clone(),
-        endpoint: EndpointInfo::new(Some("whip-sim".into()), None),
-        track_ids: Box::new(StreamTrackIds {
-            simulcast_rids: vec!["h".into(), "m".into(), "l".into()],
-            ..Default::default()
-        }),
-        context: HashMap::new(),
-        result_sender: pub_tx,
-    })
-    .unwrap();
-    let mut pub_res = pub_rx.await.unwrap().unwrap();
+    let mut pub_res = tx
+        .publish(PublishRequest {
+            protocol: PublishProtocol::WebRTC,
+            stream_id: stream_id.clone(),
+            endpoint: EndpointInfo::new(Some("whip-sim".into()), None),
+            attributes: Default::default(),
+            track_ids: StreamTrackIds {
+                simulcast_rids: vec!["h".into(), "m".into(), "l".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
 
     // Seed initial configs + keyframes for `h` and `l`, plus audio so MixQueue flushes immediately
     pub_res
-        .frame_sender
         .send(MediaFrame::AudioConfig {
             timestamp_nano: 0,
             audio_format: AudioFormat {
@@ -186,62 +172,51 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
         })
         .await
         .unwrap();
-    pub_res
-        .frame_sender
-        .send(make_vconfig(0, "h"))
-        .await
-        .unwrap();
-    pub_res
-        .frame_sender
-        .send(make_vconfig(0, "l"))
-        .await
-        .unwrap();
-    pub_res
-        .frame_sender
-        .send(make_vframe(0, true, "h"))
-        .await
-        .unwrap();
-    pub_res
-        .frame_sender
-        .send(make_vframe(0, true, "l"))
-        .await
-        .unwrap();
-    pub_res.frame_sender.send(make_aframe(0)).await.unwrap();
-    pub_res.frame_sender.send(make_aframe(20)).await.unwrap();
+    pub_res.send(make_vconfig(0, "h")).await.unwrap();
+    pub_res.send(make_vconfig(0, "l")).await.unwrap();
+    pub_res.send(make_vframe(0, true, "h")).await.unwrap();
+    pub_res.send(make_vframe(0, true, "l")).await.unwrap();
+    pub_res.send(make_aframe(0)).await.unwrap();
+    pub_res.send(make_aframe(20)).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
     // 1. Default subscriber (`auto`) gets `h`; explicit `?layer=l` subscriber gets `l`
-    let mut sub_auto =
-        StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &stream_id, &HashMap::new())
-            .await
-            .unwrap();
-    assert_eq!(sub_auto.available_layers, vec!["h", "m", "l"]);
-
-    let mut low_ctx = HashMap::new();
-    low_ctx.insert("layer".to_string(), "l".to_string());
-    let mut sub_low = StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &stream_id, &low_ctx)
+    let mut sub_auto = tx
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            stream_id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
-    assert_eq!(sub_low.selected_layer.as_deref(), Some("l"));
+    assert_eq!(sub_auto.available_layers(), vec!["h", "m", "l"]);
+
+    let low_options = stream_types::PlaybackOptions::new(
+        Default::default(),
+        Default::default(),
+        stream_types::LayerSelection::Fixed(stream_types::LayerId::new("l".into()).unwrap()),
+    )
+    .unwrap();
+    let mut sub_low = tx
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            stream_id.clone(),
+            low_options,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sub_low.selected_layer(), Some("l"));
 
     // Initial replay is available before either layer produces another packet.
-    assert!(!sub_auto.media_receiver.is_empty());
-    assert!(!sub_low.media_receiver.is_empty());
-    pub_res
-        .frame_sender
-        .send(make_vframe(20, false, "h"))
-        .await
-        .unwrap();
-    pub_res
-        .frame_sender
-        .send(make_vframe(20, false, "l"))
-        .await
-        .unwrap();
-    pub_res.frame_sender.send(make_aframe(25)).await.unwrap();
+    assert!(!sub_auto.is_empty());
+    assert!(!sub_low.is_empty());
+    pub_res.send(make_vframe(20, false, "h")).await.unwrap();
+    pub_res.send(make_vframe(20, false, "l")).await.unwrap();
+    pub_res.send(make_aframe(25)).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
     let mut auto_layers = Vec::new();
-    while let Ok(f) = sub_auto.media_receiver.try_recv() {
+    while let Ok(Some(f)) = sub_auto.try_recv() {
         if f.is_video() {
             auto_layers.push((
                 f.video_layer().map(str::to_owned),
@@ -261,7 +236,7 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     assert!(auto_layers.iter().any(|(_, _, kf)| *kf));
 
     let mut low_layers = Vec::new();
-    while let Ok(f) = sub_low.media_receiver.try_recv() {
+    while let Ok(Some(f)) = sub_low.try_recv() {
         if f.is_video() {
             low_layers.push(f.video_layer().map(str::to_owned));
         }
@@ -273,36 +248,22 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     );
 
     // 2. Invalid layer selection must fail with `InvalidLayer`
-    let (bad_tx, bad_rx) = oneshot::channel();
-    tx.send(StreamCenterEvent::SelectLayer {
-        stream_id: stream_id.clone(),
-        subscribe_id: sub_auto.subscribe_id,
-        target_layer: Some("nonexistent".into()),
-        result_sender: bad_tx,
-    })
-    .unwrap();
+
     assert!(matches!(
-        bad_rx.await.unwrap(),
+        sub_auto.select_layer(Some("nonexistent".into())).await,
         Err(StreamCenterError::InvalidLayer(_))
     ));
 
     // 3. Switch `sub_auto` to `"l"`: must request keyframe for `"l"` and hold `"h"` until `"l"` IDR arrives!
-    let (sel_tx, sel_rx) = oneshot::channel();
-    tx.send(StreamCenterEvent::SelectLayer {
-        stream_id: stream_id.clone(),
-        subscribe_id: sub_auto.subscribe_id,
-        target_layer: Some("l".into()),
-        result_sender: sel_tx,
-    })
-    .unwrap();
-    let sel_info = sel_rx.await.unwrap().unwrap();
+
+    let sel_info = sub_auto.select_layer(Some("l".into())).await.unwrap();
     assert_eq!(sel_info.active_layer.as_deref(), Some("h"));
     assert_eq!(sel_info.target_layer.as_deref(), Some("l"));
     assert_eq!(sel_info.switch_count, 0);
 
     let ctrl = tokio::time::timeout(
         std::time::Duration::from_millis(200),
-        pub_res.control_receiver.recv(),
+        pub_res.recv_control(),
     )
     .await
     .unwrap()
@@ -313,21 +274,13 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     ));
 
     // Send non-keyframe P-frame on `"l"` + P-frame on `"h"`: `"l"` P-frame MUST NOT leak before IDR!
-    pub_res
-        .frame_sender
-        .send(make_vframe(40, false, "l"))
-        .await
-        .unwrap();
-    pub_res
-        .frame_sender
-        .send(make_vframe(40, false, "h"))
-        .await
-        .unwrap();
-    pub_res.frame_sender.send(make_aframe(40)).await.unwrap();
-    pub_res.frame_sender.send(make_aframe(50)).await.unwrap();
+    pub_res.send(make_vframe(40, false, "l")).await.unwrap();
+    pub_res.send(make_vframe(40, false, "h")).await.unwrap();
+    pub_res.send(make_aframe(40)).await.unwrap();
+    pub_res.send(make_aframe(50)).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    while let Ok(f) = sub_auto.media_receiver.try_recv() {
+    while let Ok(Some(f)) = sub_auto.try_recv() {
         if f.is_video() {
             assert_eq!(
                 f.video_layer(),
@@ -338,22 +291,14 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     }
 
     // Now send `"l"` IDR KeyFrame: `sub_auto` must receive `"l"` VideoConfig + `"l"` KeyFrame!
-    pub_res
-        .frame_sender
-        .send(make_vframe(60, true, "l"))
-        .await
-        .unwrap();
-    pub_res
-        .frame_sender
-        .send(make_vframe(60, false, "h"))
-        .await
-        .unwrap();
-    pub_res.frame_sender.send(make_aframe(60)).await.unwrap();
-    pub_res.frame_sender.send(make_aframe(80)).await.unwrap();
+    pub_res.send(make_vframe(60, true, "l")).await.unwrap();
+    pub_res.send(make_vframe(60, false, "h")).await.unwrap();
+    pub_res.send(make_aframe(60)).await.unwrap();
+    pub_res.send(make_aframe(80)).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
     let mut switched_video = Vec::new();
-    while let Ok(f) = sub_auto.media_receiver.try_recv() {
+    while let Ok(Some(f)) = sub_auto.try_recv() {
         if f.is_video() {
             switched_video.push((
                 f.video_layer().map(str::to_owned),
@@ -377,15 +322,7 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
         switched_video
     );
 
-    let (q_tx, q_rx) = oneshot::channel();
-    tx.send(StreamCenterEvent::SelectLayer {
-        stream_id: stream_id.clone(),
-        subscribe_id: sub_auto.subscribe_id,
-        target_layer: Some("l".into()),
-        result_sender: q_tx,
-    })
-    .unwrap();
-    let after_switch = q_rx.await.unwrap().unwrap();
+    let after_switch = sub_auto.select_layer(Some("l".into())).await.unwrap();
     assert_eq!(after_switch.active_layer.as_deref(), Some("l"));
     assert_eq!(after_switch.switch_count, 1);
 
@@ -395,29 +332,17 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
 #[tokio::test]
 async fn stalled_source_requests_do_not_block_another_publication() {
     let mut center = StreamCenter::new();
-    let slow = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "slow".into(),
-    };
-    let fast = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "fast".into(),
-    };
+    let slow = source_id("slow");
+    let fast = source_id("fast");
     let publish = |center: &mut StreamCenter, id: &StreamIdentifier| {
         let (reply, mut result) = oneshot::channel();
-        center
-            .process_publish_event(
-                PublishProtocol::WebRTC,
-                id.clone(),
-                EndpointInfo::default(),
-                StreamTrackIds::default(),
-                HashMap::new(),
-                reply,
-            )
-            .unwrap();
+        center.process_publish_event(
+            PublishRequest::new(PublishProtocol::WebRTC, id.clone()),
+            reply,
+        );
         result.try_recv().unwrap().unwrap()
     };
-    let _slow_publication = publish(&mut center, &slow);
+    let slow_publication = publish(&mut center, &slow);
     let _fast_publication = publish(&mut center, &fast);
     // Hold only the first source's mailbox. It cannot answer a single request.
     let (signals, mut blocked) = mpsc::channel(4);
@@ -429,40 +354,60 @@ async fn stalled_source_requests_do_not_block_another_publication() {
     let (subscribe_tx, mut subscription) = oneshot::channel();
     let (select_tx, mut selection) = oneshot::channel();
     let (other_tx, other) = oneshot::channel();
-    let removed = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    let removed = [
+        SubscriptionId::new(),
+        SubscriptionId::new(),
+        SubscriptionId::new(),
+    ];
     let (busy_tx, busy) = oneshot::channel();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         for event in [
             StreamCenterEvent::Describe {
+                preferred_layer: None,
                 stream_id: slow.clone(),
                 result_sender: describe_tx,
             },
             StreamCenterEvent::Subscribe {
-                stream_id: slow.clone(),
-                protocol: PlayProtocol::WebRTC,
-                endpoint: EndpointInfo::default(),
-                context: HashMap::new(),
+                request: SubscribeRequest::current(
+                    PlayProtocol::WebRTC,
+                    slow.clone(),
+                    Default::default(),
+                ),
                 result_sender: subscribe_tx,
             },
             StreamCenterEvent::SelectLayer {
-                stream_id: slow.clone(),
-                subscribe_id: Uuid::now_v7(),
+                key: slow_publication.key().clone(),
+                subscribe_id: SubscriptionId::new(),
                 target_layer: None,
                 result_sender: select_tx,
             },
-            StreamCenterEvent::Unsubscribe { stream_id: slow.clone(), uuid: removed[0], result_sender: None },
-            StreamCenterEvent::Unsubscribe { stream_id: slow.clone(), uuid: removed[1], result_sender: None },
-            StreamCenterEvent::Unsubscribe { stream_id: slow.clone(), uuid: removed[2], result_sender: None },
-            StreamCenterEvent::Describe { stream_id: slow.clone(), result_sender: busy_tx },
+            StreamCenterEvent::Unsubscribe {
+                key: slow_publication.key().clone(),
+                id: removed[0],
+            },
+            StreamCenterEvent::Unsubscribe {
+                key: slow_publication.key().clone(),
+                id: removed[1],
+            },
+            StreamCenterEvent::Unsubscribe {
+                key: slow_publication.key().clone(),
+                id: removed[2],
+            },
             StreamCenterEvent::Describe {
+                preferred_layer: None,
+                stream_id: slow.clone(),
+                result_sender: busy_tx,
+            },
+            StreamCenterEvent::Describe {
+                preferred_layer: None,
                 stream_id: fast.clone(),
                 result_sender: other_tx,
             },
         ] {
-            center.process_event(event).await.unwrap();
+            center.process_event(event);
         }
         assert_eq!(other.await.unwrap().unwrap().stream_id, fast);
-        assert!(matches!(busy.await.unwrap(), Err(StreamCenterError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(matches!(busy.await.unwrap(), Err(StreamCenterError::Busy)));
     })
     .await
     .expect("one stalled source blocked the registry");
@@ -494,8 +439,380 @@ async fn stalled_source_requests_do_not_block_another_publication() {
         let signal = tokio::time::timeout(std::time::Duration::from_secs(2), blocked.recv())
             .await
             .unwrap();
-        assert!(matches!(signal, Some(StreamSignal::Unsubscribe { uuid, .. }) if uuid == expected));
+        assert!(matches!(signal, Some(StreamSignal::Unsubscribe(id)) if id == expected));
     }
     center.streams.get_mut(&slow).unwrap().signal_sender = previous;
+    center.shutdown().await;
+}
+
+#[tokio::test]
+async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair() {
+    use crate::{
+        obs::{StreamNode, StreamSourceObs},
+        signal::StreamSignal,
+        stream_source::{StreamSource, SubscribeHandler},
+    };
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    let id = source_id("layer");
+    let node = Arc::new(StreamNode::new(
+        id.app().to_owned(),
+        id.stream_name().to_owned(),
+        Default::default(),
+    ));
+    let obs = StreamSourceObs::new(
+        node.clone(),
+        id.to_string(),
+        PublishProtocol::WebRTC,
+        EndpointInfo::default(),
+    );
+    let (frames, data) = mpsc::channel(8);
+    let (signals, commands) = mpsc::channel(8);
+    let mut source = StreamSource::new(
+        id,
+        data,
+        commands,
+        mpsc::channel(1).1,
+        mpsc::channel(1).0,
+        Default::default(),
+        obs,
+    )
+    .with_simulcast_rids(vec!["low".into()]);
+    let task = tokio::spawn(async move { source.run().await.unwrap() });
+
+    let mut receivers = Vec::new();
+    for capacity in [1, 2] {
+        let (data_sender, receiver) = mpsc::channel(capacity);
+        let (responder, reply) = oneshot::channel();
+        signals
+            .send(StreamSignal::Subscribe {
+                handler: Box::new(SubscribeHandler {
+                    id: SubscriptionId::new(),
+                    negotiation: None,
+                    _on_remove: tokio_util::sync::CancellationToken::new().drop_guard(),
+                    endpoint: Default::default(),
+                    attributes: Default::default(),
+                    options: Default::default(),
+                    data_sender,
+                    stat: Default::default(),
+                    play_protocol: PlayProtocol::WebRTC,
+                    layer_state: Default::default(),
+                }),
+                responder,
+            })
+            .await
+            .unwrap();
+        reply.await.unwrap().unwrap();
+        receivers.push(receiver);
+    }
+    // Reject the initial delta. The first keyframe has no config, so only
+    // the second one can activate the layer.
+    for frame in [
+        make_vframe(0, false, "low"),
+        make_vframe(10, true, "low"),
+        make_vconfig(0, "low"),
+        make_vframe(40, true, "low"),
+    ] {
+        frames.send(frame).await.unwrap();
+    }
+    signals.send(StreamSignal::Stop).await.unwrap();
+    task.await.unwrap();
+    assert!(
+        receivers[0].recv().await.is_none(),
+        "partial switch reached a slow subscriber"
+    );
+    assert!(matches!(
+        receivers[1].recv().await,
+        Some(MediaFrame::VideoConfig { .. })
+    ));
+    let first = receivers[1].recv().await.unwrap();
+    assert!(first.is_video_key_frame());
+    assert_eq!(first.get_decode_timestamp_ms(), 40);
+    assert!(receivers[1].recv().await.is_none());
+    assert_eq!(
+        node.gop_and_sync.get_cloned().unwrap().non_keyframe_drops,
+        1
+    );
+}
+
+fn source_id(name: &str) -> StreamIdentifier {
+    StreamIdentifier::new("live".into(), name.into()).unwrap()
+}
+
+fn local_publish(center: &mut StreamCenter, id: &StreamIdentifier) -> Publication {
+    let (tx, mut rx) = oneshot::channel();
+    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
+    rx.try_recv().unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn stale_shutdown_cannot_close_a_reused_name() {
+    let mut center = StreamCenter::new();
+    let id = source_id("reused");
+    let a = local_publish(&mut center, &id);
+    let key = a.key().clone();
+    let old_task = center.streams[&id].task_id;
+    let (ack, mut done) = oneshot::channel();
+    center.process_event(StreamCenterEvent::Unpublish {
+        key: key.clone(),
+        writer: a.frames.clone(),
+        result_sender: ack,
+    });
+    assert!(matches!(
+        done.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let (tx, mut rx) = oneshot::channel();
+    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Err(StreamCenterError::DuplicateStream(_)))
+    ));
+    // The registry can still process unrelated publications while this one drains.
+    let _other = local_publish(&mut center, &source_id("other"));
+    drop(a);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false);
+    done.await.unwrap().unwrap();
+    let b = local_publish(&mut center, &id);
+    assert_ne!(key.id, b.id());
+    for _ in 0..2 {
+        let (ack, done) = oneshot::channel();
+        center.process_event(StreamCenterEvent::Unpublish {
+            key: key.clone(),
+            writer: mpsc::channel(1).0,
+            result_sender: ack,
+        });
+        done.await.unwrap().unwrap();
+        center.finish_source(Ok((old_task, Ok(()))), false);
+    }
+    assert_eq!(center.streams[&id].publication_id, b.id());
+    assert!(!b.is_closed(), "A's late cleanup stopped B");
+    center.shutdown().await;
+    assert!(center.source_keys.is_empty() && center.streams.is_empty());
+    assert!(matches!(b.close().await, Err(StreamCenterError::Closed)));
+}
+
+#[tokio::test]
+async fn publication_cancellation_before_delivery_and_after_reply_releases_the_name() {
+    let id = source_id("cancel");
+    let mut center = StreamCenter::new();
+    let (tx, rx) = oneshot::channel();
+    drop(rx);
+    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
+    assert!(center.streams.is_empty());
+    let (tx, rx) = oneshot::channel();
+    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
+    assert!(center.streams.contains_key(&id));
+    drop(rx);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false);
+    assert!(center.streams.is_empty());
+    let publisher = local_publish(&mut center, &id);
+    let mut close = Box::pin(publisher.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    let event = center.event_receiver.try_recv().unwrap();
+    // A queued close holds the sole writer until the registry marks it closing.
+    assert!(!center.streams[&id].clean_exit.load(Ordering::Acquire));
+    assert!(
+        matches!(&event, StreamCenterEvent::Unpublish { writer, .. } if writer.strong_count() == 1)
+    );
+    center.process_event(event);
+    drop(close);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false);
+    let _replacement = local_publish(&mut center, &id);
+    center.shutdown().await;
+}
+
+#[tokio::test]
+async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name() {
+    let id = source_id("aborted");
+    let mut center = StreamCenter::new();
+    let publisher = local_publish(&mut center, &id);
+    let (tx, rx) = oneshot::channel();
+    center.process_subscribe_event(
+        SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default()),
+        tx,
+    );
+    let mut sub = rx.await.unwrap().unwrap();
+    center.sources.abort_all();
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    assert!(joined.is_err());
+    center.finish_source(joined, false);
+    assert!(publisher.is_closed());
+    assert!(matches!(
+        sub.recv().await,
+        Err(StreamCenterError::SourceFailed)
+    ));
+    assert!(sub.recv().await.unwrap().is_none());
+    assert!(sub.try_recv().unwrap().is_none());
+    let b = local_publish(&mut center, &id);
+    let mut close = Box::pin(publisher.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    let event = center.event_receiver.try_recv().unwrap();
+    center.process_event(event);
+    assert!(matches!(close.await, Err(StreamCenterError::SourceFailed)));
+    drop(sub);
+    assert!(center.event_receiver.is_empty());
+    assert_eq!(center.streams[&id].publication_id, b.id());
+    center.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_whep_controls_distinguish_a_missing_source_from_a_replacement() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let id = source_id("late-control");
+    let publish = || handle.publish(PublishRequest::new(PublishProtocol::WebRTC, id.clone()));
+    let publisher = publish().await.unwrap();
+    let sub = handle
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    publisher.close().await.unwrap();
+    assert!(
+        matches!(sub.select_layer(None).await, Err(StreamCenterError::StreamNotFound(name)) if name == id)
+    );
+    assert!(
+        matches!(sub.begin_validate(true, false).unwrap().await, Err(StreamCenterError::StreamNotFound(name)) if name == id)
+    );
+    let next = publish().await.unwrap();
+    assert!(matches!(
+        sub.select_layer(None).await,
+        Err(StreamCenterError::PublicationChanged)
+    ));
+    assert!(matches!(
+        sub.begin_validate(true, false).unwrap().await,
+        Err(StreamCenterError::PublicationChanged)
+    ));
+    next.close().await.unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn subscription_close_transfers_cleanup_once_even_when_cancelled() {
+    let mut center = StreamCenter::new();
+    let id = source_id("quiet");
+    let _publisher = local_publish(&mut center, &id);
+    let (tx, rx) = oneshot::channel();
+    center.process_subscribe_event(
+        SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default()),
+        tx,
+    );
+    let sub = rx.await.unwrap().unwrap();
+    let mut close = Box::pin(sub.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    drop(close);
+    let event = center.event_receiver.try_recv().unwrap();
+    center.process_event(event);
+    let (tx, rx) = oneshot::channel();
+    center.process_describe_event(id, None, tx);
+    assert!(rx.await.unwrap().unwrap().subscribers.is_empty());
+    assert!(center.event_receiver.is_empty());
+    center.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_close_waits_for_release_when_publication_is_closing() {
+    for close_first in [true, false] {
+        let mut center = StreamCenter::new();
+        let id = source_id("simultaneous-close");
+        let publisher = local_publish(&mut center, &id);
+        let (tx, rx) = oneshot::channel();
+        center.process_subscribe_event(
+            SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default()),
+            tx,
+        );
+        let sub = rx.await.unwrap().unwrap();
+
+        // Keep the source alive and its unsubscribe command undelivered.
+        // In both orders only the source exiting can release this handler.
+        let (blocked_tx, blocked) = mpsc::channel(4);
+        let _source = std::mem::replace(
+            &mut center.streams.get_mut(&id).unwrap().signal_sender,
+            blocked_tx,
+        );
+        let (tx, ack) = oneshot::channel();
+        let stop = StreamCenterEvent::Unpublish {
+            key: publisher.key().clone(),
+            writer: publisher.frames.clone(),
+            result_sender: tx,
+        };
+        let mut close = Box::pin(sub.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        let remove = center.event_receiver.try_recv().unwrap();
+        let events = if close_first {
+            [stop, remove]
+        } else {
+            [remove, stop]
+        };
+        for event in events {
+            center.process_event(event);
+        }
+        assert_eq!(blocked.len(), usize::from(!close_first));
+        assert!(futures::poll!(&mut close).is_pending());
+
+        drop(publisher);
+        let joined = center.sources.join_next_with_id().await.unwrap();
+        center.finish_source(joined, false);
+        ack.await.unwrap().unwrap();
+        assert!(matches!(
+            futures::poll!(&mut close),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn cancelled_registration_does_not_request_a_keyframe_or_register() {
+    let mut center = StreamCenter::new();
+    let id = source_id("cancel-before-registration");
+    let (tx, rx) = oneshot::channel();
+    let mut request = PublishRequest::new(PublishProtocol::WebRTC, id.clone());
+    request.track_ids.simulcast_rids = vec!["high".into()];
+    center.process_publish_event(request, tx);
+    let mut publisher = rx.await.unwrap().unwrap();
+
+    let (blocked_tx, mut blocked) = mpsc::channel(4);
+    let source = std::mem::replace(
+        &mut center.streams.get_mut(&id).unwrap().signal_sender,
+        blocked_tx,
+    );
+    let (tx, rx) = oneshot::channel();
+    center.process_subscribe_event(
+        SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default()),
+        tx,
+    );
+    let mut signal = blocked.recv().await.unwrap();
+    drop(rx);
+    let StreamSignal::Subscribe { responder, .. } = &mut signal else {
+        unreachable!()
+    };
+    responder.closed().await;
+
+    // Deliver the cancelled subscribe before its queued cleanup. Describe is
+    // a barrier on the same FIFO, so any registration or PLI is observable.
+    source.send(signal).await.unwrap();
+    let (responder, info) = oneshot::channel();
+    source
+        .send(StreamSignal::Describe {
+            preferred_layer: None,
+            responder,
+        })
+        .await
+        .unwrap();
+    assert!(info.await.unwrap().unwrap().subscribers.is_empty());
+    assert!(matches!(
+        publisher.control.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    center.streams.get_mut(&id).unwrap().signal_sender = source;
     center.shutdown().await;
 }

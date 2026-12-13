@@ -44,6 +44,38 @@ fn encode_client_msg(msg: RtspMessage) -> BytesMut {
 }
 
 #[test]
+fn setup_and_aggregate_match_explicit_and_implicit_default_ports() {
+    for (scheme, port) in [("rtsp", 554), ("rtsps", 322)] {
+        let base = format!("{scheme}://cam/live/test");
+        let explicit = format!("{scheme}://cam:{port}/live/test");
+        let other = format!("{scheme}://cam:8554/live/test");
+        let mut engine = RtspServerEngine::new(ClockAnchor::now());
+        let sdp = VP8_ANNOUNCE_SDP.replace("streamid=0", &format!("{base}/streamid=0"));
+        engine
+            .set_presentation(
+                sdp.parse().unwrap(),
+                base.parse().unwrap(),
+                RtspDirection::Record,
+            )
+            .unwrap();
+        let setup = |url: &str| {
+            RtspRequest::builder()
+                .method(RtspMethod::Setup)
+                .version(RtspVersion::V1)
+                .uri(format!("{url}/streamid=0").parse().unwrap())
+                .header(RtspHeader::CSeq, "1")
+                .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
+                .build()
+                .unwrap()
+        };
+        assert!(engine.prepare_setup(&setup(&explicit)).is_ok());
+        assert!(engine.matches_aggregate(&explicit.parse().unwrap()));
+        assert!(engine.prepare_setup(&setup(&other)).is_err());
+        assert!(!engine.matches_aggregate(&other.parse().unwrap()));
+    }
+}
+
+#[test]
 fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_rtcp() {
     let t0 = Instant::now();
     let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
@@ -67,7 +99,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
         other => panic!("expected OPTIONS 200 OK, got {other:?}"),
     }
 
-    // 2. ANNOUNCE -> ControlRequest -> set_sdp + send_response
+    // 2. ANNOUNCE -> ControlRequest -> set_presentation + send_response
     let announce_req = RtspRequest::builder()
         .method(RtspMethod::Announce)
         .uri("rtsp://127.0.0.1:8554/live/vp8".parse().unwrap())
@@ -85,7 +117,9 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
         panic!("expected ControlRequest(ANNOUNCE)");
     };
     let parsed_sdp: Sdp = req.body().as_ref().unwrap().parse().unwrap();
-    engine.set_sdp(parsed_sdp);
+    engine
+        .set_presentation(parsed_sdp, req.uri().clone(), RtspDirection::Record)
+        .unwrap();
     engine
         .send_response(&req, rtsp_server_simple_response(RtspStatus::OK))
         .unwrap();
@@ -106,9 +140,10 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     };
     let plan = engine.prepare_setup(&req).expect("valid SETUP plan");
     assert!(plan.is_record && plan.is_tcp);
-    let commit = engine
-        .commit_setup(t0, plan, 0x7777_0001, "sess-1".to_owned(), None, 1.0)
-        .unwrap();
+    let commit = plan
+        .stage(t0, 0x7777_0001, "sess-1".to_owned(), None, 1.0)
+        .unwrap()
+        .commit();
     assert_eq!(commit.server_transport.interleaved, Some((0, 1)));
     engine.send_response(&req, commit.response).unwrap();
     let _ = take_all_outbound_messages(&mut engine);
@@ -201,7 +236,13 @@ a=rtpmap:96 VP8/90000\r\n\
 a=control:control=video\r\n"
         .parse()
         .unwrap();
-    engine.set_sdp(sdp);
+    engine
+        .set_presentation(
+            sdp,
+            "rtsp://127.0.0.1:8554/live/play".parse().unwrap(),
+            RtspDirection::Play,
+        )
+        .unwrap();
 
     let setup_req = RtspRequest::builder()
         .method(RtspMethod::Setup)
@@ -222,18 +263,18 @@ a=control:control=video\r\n"
     assert!(!plan.is_record && !plan.is_tcp);
     assert_eq!(plan.client_ports, Some((50000, 50001)));
 
-    let commit = engine
-        .commit_setup(
+    let commit = plan
+        .stage(
             t0,
-            plan,
             0x1234_5678,
             "play-sess".to_owned(),
             Some((60000, 60001)),
             1.0,
         )
-        .unwrap();
+        .unwrap()
+        .commit();
     assert_eq!(commit.server_transport.server_port, Some((60000, 60001)));
-    engine.mark_playing();
+    engine.mark_playing(true);
 
     // Non-keyframe before first keyframe must be gated
     let inter = MediaFrame::Video {

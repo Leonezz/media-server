@@ -10,7 +10,7 @@ use observability::ObservabilityHub;
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
 use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use socket2::{Domain, Protocol, Socket, Type};
-use stream_center::events::StreamCenterEvent;
+use stream_center::stream_center::StreamCenterHandle;
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time};
 use tokio_util::{bytes::BytesMut, sync::CancellationToken};
 
@@ -39,23 +39,20 @@ pub struct MoqServer {
     quic_server_cfg: Arc<ServerConfig>,
     cert_resolver: Arc<DynamicMoqCertResolver>,
     sockets: Option<BoundMoqSockets>,
-    stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
     obs_hub: ObservabilityHub,
     auth: SharedAuthMiddleware,
 }
 
 impl MoqServer {
-    pub fn new(
-        config: MoqServerConfig,
-        stream_center_tx: mpsc::UnboundedSender<StreamCenterEvent>,
-    ) -> MoqServerResult<Self> {
+    pub fn new(config: MoqServerConfig, center: StreamCenterHandle) -> MoqServerResult<Self> {
         let (quic_cfg, cert_resolver) = build_quic_server_config(&config)?;
         Ok(Self {
             config,
             quic_server_cfg: Arc::new(quic_cfg),
             cert_resolver,
             sockets: None,
-            stream_center_tx,
+            center,
             obs_hub: ObservabilityHub::noop(),
             auth: noop_auth_middleware(),
         })
@@ -102,9 +99,8 @@ impl MoqServer {
         };
 
         tracing::info!(
-            "MoqServer listening on UDP port={} (WebTransport path='{}', ephemeral_cert={}, sha256={:?})",
+            "MoqServer listening on UDP port={} (ephemeral_cert={}, sha256={:?})",
             sockets.port,
-            self.config.webtransport_path,
             self.cert_resolver.is_ephemeral(),
             self.cert_resolver.hashes_handle().current_sha256_hashes()
         );
@@ -250,6 +246,7 @@ impl MoqServer {
 
                         let moqt_cfg = MoqtEngineConfig {
                             setup_timeout: Duration::from_millis(self.config.setup_timeout_ms),
+                            max_auth_token_cache_size: 16 * 1024,
                             max_pending_video_groups: self.config.max_pending_video_groups,
                             ..Default::default()
                         };
@@ -264,7 +261,7 @@ impl MoqServer {
                             sockets.v6.clone(),
                             rx,
                             ep_tx.clone(),
-                            self.stream_center_tx.clone(),
+                            self.center.clone(),
                             self.auth.clone(),
                             self.obs_hub.clone(),
                         );

@@ -4,12 +4,7 @@ use axum::http::StatusCode;
 pub(crate) struct WebRtcSignalingObs;
 
 impl WebRtcSignalingObs {
-    pub(crate) fn on_offer_accepted(
-        endpoint: &'static str,
-        stream_key: &str,
-        session_id: &str,
-        etag: &str,
-    ) {
+    pub(crate) fn on_offer_accepted(endpoint: &'static str, stream_key: &str, session_id: &str) {
         observability::counter!(
             "yams.webrtc.signaling_requests_total",
             "endpoint" => endpoint,
@@ -23,16 +18,10 @@ impl WebRtcSignalingObs {
             domain = "webrtc",
             kind = "signaling.offer_accepted",
             endpoint = endpoint,
-            etag = %etag,
         );
     }
 
-    pub(crate) fn on_offer_rejected(
-        endpoint: &'static str,
-        stream_key: &str,
-        status: StatusCode,
-        reason: &str,
-    ) {
+    pub(crate) fn on_offer_rejected(endpoint: &'static str, stream_key: &str, status: StatusCode) {
         observability::counter!(
             "yams.webrtc.signaling_requests_total",
             "endpoint" => endpoint,
@@ -46,7 +35,6 @@ impl WebRtcSignalingObs {
             kind = "signaling.rejected",
             endpoint = endpoint,
             status = status.as_u16() as u64,
-            reason = %reason,
         );
     }
 
@@ -78,7 +66,6 @@ impl WebRtcSignalingObs {
         } else {
             observability::obs_event!(
                 warn,
-                node = %session_id,
                 domain = "webrtc",
                 kind = "signaling.patch_rejected",
                 patch_kind = patch_kind,

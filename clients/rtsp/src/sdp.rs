@@ -30,12 +30,20 @@ pub struct RtspTrackDescriptor {
     pub bandwidth_kbps: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RtspPresentationPlan {
     pub sdp: Sdp,
     pub sdp_text: String,
     pub aggregate_url: Url,
     pub tracks: Vec<RtspTrackDescriptor>,
+}
+
+impl std::fmt::Debug for RtspPresentationPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspPresentationPlan")
+            .field("track_count", &self.tracks.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Outbound media tracks announced by an RTSP publisher (`ANNOUNCE` + `SETUP;mode=record` + `RECORD`).
@@ -61,7 +69,7 @@ pub fn parse_describe_presentation(
     sdp_text: &str,
     base_url: &Url,
 ) -> RtspClientResult<RtspPresentationPlan> {
-    let sdp: Sdp = sdp_text.parse()?;
+    let sdp: Sdp = sdp_text.parse().map_err(|_| RtspClientError::InvalidSdp)?;
     let session_control = extract_session_control(&sdp);
     let aggregate_url = resolve_rtsp_control_url(base_url, session_control.as_ref())?;
 
@@ -78,8 +86,7 @@ pub fn parse_describe_presentation(
         };
         if rtpmap.encoding_name.parse::<RtpCodec>().is_err() {
             tracing::debug!(
-                "skipping unsupported RTSP SDP track encoding '{}' (pt={})",
-                rtpmap.encoding_name,
+                "skipping unsupported RTSP SDP track (pt={})",
                 rtpmap.payload_type
             );
             continue;
@@ -229,11 +236,9 @@ mod tests {
         header::RtspHeader,
         request::RtspRequest,
     };
-    use rtsp_server::engine::{RtspServerEngine, build_describe_sdp};
-    use stream_center::{
-        events::StreamDescription,
-        stream_source::{PublishProtocol, StreamIdentifier},
-    };
+    use rtsp_server::engine::{RtspDirection, RtspServerEngine, build_describe_sdp};
+    use stream_center::{events::StreamDescription, stream_source::PublishProtocol};
+    use stream_types::StreamIdentifier;
     use tokio_util::bytes::Bytes;
     use wire_codec::WireDecode;
 
@@ -271,13 +276,12 @@ mod tests {
     fn audio_source(config: AudioConfig) -> StreamDescription {
         StreamDescription {
             snapshot: Default::default(),
+            selected_layer: None,
             publish_protocol: PublishProtocol::RTSP,
             publisher_endpoint: Default::default(),
+            publisher_attributes: Default::default(),
             track_ids: Default::default(),
-            stream_id: StreamIdentifier {
-                app: "live".into(),
-                stream_name: "audio".into(),
-            },
+            stream_id: StreamIdentifier::new("live".into(), "audio".into()).unwrap(),
             video_config: None,
             has_video: false,
             audio_config: Some(config),
@@ -313,7 +317,9 @@ mod tests {
 
             let now = Instant::now();
             let mut server = RtspServerEngine::new(ClockAnchor::new(now, SystemTime::now()));
-            server.set_sdp(sdp);
+            server
+                .set_presentation(sdp, url.clone(), RtspDirection::Play)
+                .unwrap();
             let setup = RtspRequest::builder()
                 .method(RtspMethod::Setup)
                 .uri(b.setup_url.clone())
@@ -326,10 +332,10 @@ mod tests {
                 .build()
                 .unwrap();
             let plan = server.prepare_setup(&setup).unwrap();
-            server
-                .commit_setup(now, plan, 42, "audio".into(), Some((60000, 60001)), 1.0)
-                .unwrap();
-            server.mark_playing();
+            plan.stage(now, 42, "audio".into(), Some((60000, 60001)), 1.0)
+                .unwrap()
+                .commit();
+            server.mark_playing(false);
             let mut ingest = RtpIngestTrackEngine::from_sdp(
                 SDPMediaType::Audio,
                 &a.rtpmap,

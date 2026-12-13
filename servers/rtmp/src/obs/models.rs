@@ -21,8 +21,6 @@ pub struct RtmpChunkSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RtmpConnectSnapshot {
     pub app: String,
-    pub tc_url: String,
-    pub flash_version: String,
     pub object_encoding: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub four_cc_list: Vec<String>,

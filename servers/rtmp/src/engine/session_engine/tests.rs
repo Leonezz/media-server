@@ -6,9 +6,9 @@ use flv_formats::tag::flv_tag_header::{FLVTagHeader, FLVTagType};
 use rtmp_formats::{
     chunk::{ChunkMessageCommonHeader, reader::Reader, writer::Writer},
     commands::{
-        ConnectCommandRequest, CreateStreamCommandRequest, DeleteStreamCommand, PauseCommand,
-        PlayCommand, PublishCommand, ReceiveVideoCommand, RtmpC2SCommands, RtmpS2CCommands,
-        SeekCommand,
+        ConnectCommandRequest, ConnectCommandRequestObject, CreateStreamCommandRequest,
+        DeleteStreamCommand, PauseCommand, PlayCommand, PublishCommand, ReceiveVideoCommand,
+        RtmpC2SCommands, RtmpS2CCommands, SeekCommand,
     },
     handshake::{C0S0Packet, C1S1Packet, Version, consts::RTMP_HANDSHAKE_SIZE},
     protocol_control::{ProtocolControlMessage, SetChunkSize},
@@ -122,9 +122,7 @@ fn test_media_header(timestamp: u32) -> ChunkMessageCommonHeader {
 fn enhanced_aac_uses_asc_across_ordinary_and_aggregate_tags_and_resets_on_republish() {
     let now = Instant::now();
     let mut engine = RtmpSessionEngine::new(test_config(), now);
-    let reply = RtmpPublishReply::PublishCommand {
-        publishing_type: "live".into(),
-    };
+    let reply = RtmpPublishReply::PublishCommand;
     engine.accept_publish(now, &reply).unwrap();
     let audio = |body| RtmpUserMessageBody::Audio {
         payload: Bytes::from_static(body),
@@ -361,17 +359,13 @@ fn sans_io_publish_pipeline_and_aggregate_over_4_3_seconds_no_panic() {
         .unwrap();
     let reply = match ev2 {
         RtmpEngineEvent::PublishRequested {
-            app,
-            stream_name,
-            stream_context,
+            intent,
+            credential,
             reply,
         } => {
-            assert_eq!(app, "live");
-            assert_eq!(stream_name, "cam1");
-            assert_eq!(
-                stream_context.get("token").map(String::as_str),
-                Some("secret123")
-            );
+            assert_eq!(intent.stream.app(), "live");
+            assert_eq!(intent.stream.stream_name(), "cam1");
+            assert_eq!(credential, AuthCredential::QueryToken("secret123".into()));
             reply
         }
         other => panic!("expected PublishRequested, got {other:?}"),
@@ -425,10 +419,10 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
     assert!(matches!(
         engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap(),
         Some(RtmpEngineEvent::PlayRequested {
-            stream_name,
+            intent,
             reset: true,
             ..
-        }) if stream_name == "room42"
+        }) if intent.stream.stream_name() == "room42"
     ));
 
     engine.accept_play(t0).unwrap();
@@ -492,12 +486,181 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
     assert!(engine.push_egress_frame(t0, &video_frame).unwrap());
 }
 
+fn fc_unpublish(target: Option<&str>) -> RtmpC2SCommands {
+    RtmpC2SCommands::Call(rtmp_formats::commands::CallCommandRequest {
+        procedure_name: "FCUnpublish".to_owned(),
+        transaction_id: 6.0,
+        command_object: None,
+        optional_arguments: target.map(|name| {
+            tokio_util::either::Either::Left(amf_formats::string(
+                name.to_owned(),
+                amf_formats::Version::Amf0,
+            ))
+        }),
+    })
+}
+
+#[test]
+fn connect_and_target_credentials_are_scoped_and_never_projected() {
+    use stream_types::{ReplayPolicy, TrackSelection};
+
+    let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+    let header = test_media_header(0);
+    let mut connect = sample_connect_request(
+        "l%69ve?token=PRIVATE-connect",
+        "rtmp://host/live?token=PRIVATE-ignored",
+    );
+    connect.command_object.flash_version = "PRIVATE-flash".into();
+    connect.command_object.four_cc_list = Some(vec![
+        "PRIVATE-codec".into(),
+        "av01".into(),
+        "hev1".into(),
+        "Opus".into(),
+        "opus".into(),
+    ]);
+    engine
+        .handle_c2s_command(RtmpC2SCommands::Connect(connect), &header)
+        .unwrap();
+    let connected = engine.events.pop_front().unwrap();
+    assert!(!format!("{connected:?}").contains("PRIVATE"));
+    let RtmpEngineEvent::Connected(info) = connected else {
+        panic!()
+    };
+    assert_eq!(info.app, "live");
+    assert_eq!(info.four_cc_list, ["av01", "hev1", "Opus"]);
+
+    for raw in [
+        "cam?token=",
+        "cam?token=PRIVATE&token=other",
+        "cam?tracks=audio&layer=high",
+        "bad%2Fname",
+        "cam?token=PRIVATE%zz",
+    ] {
+        let command = RtmpC2SCommands::Play(PlayCommand::new(raw, -2, -1, false));
+        let err = engine.handle_c2s_command(command, &header).unwrap_err();
+        assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+        assert!(engine.events.is_empty());
+    }
+    let command = RtmpC2SCommands::Play(PlayCommand::new(
+        "cam%252B?token=PRIVATE-target&tracks=video&replayGops=0&layer=Auto",
+        -2,
+        -1,
+        false,
+    ));
+    engine.handle_c2s_command(command, &header).unwrap();
+    let play = engine.events.pop_front().unwrap();
+    assert!(!format!("{play:?}").contains("PRIVATE"));
+    let RtmpEngineEvent::PlayRequested {
+        intent, credential, ..
+    } = play
+    else {
+        panic!()
+    };
+    assert_eq!(
+        credential,
+        AuthCredential::QueryToken("PRIVATE-target".into())
+    );
+    assert_eq!(intent.stream.stream_name(), "cam%2B");
+    assert_eq!(intent.options.tracks(), TrackSelection::VideoOnly);
+    assert_eq!(intent.options.replay(), ReplayPolicy::LiveOnly);
+    assert_eq!(intent.options.preferred_layer(), Some("Auto"));
+    engine.accept_play(Instant::now()).unwrap();
+    let command = RtmpC2SCommands::Publish(PublishCommand::new("other", "live"));
+    engine.handle_c2s_command(command, &header).unwrap();
+    let Some(RtmpEngineEvent::PublishRequested { credential, .. }) = engine.events.pop_front()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        credential,
+        AuthCredential::QueryToken("PRIVATE-connect".into())
+    );
+}
+
+#[test]
+fn tc_url_is_never_a_credential_source() {
+    let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+    let header = test_media_header(0);
+    let connect = sample_connect_request("live", "rtmp://host/live?token=PRIVATE");
+    engine
+        .handle_c2s_command(RtmpC2SCommands::Connect(connect), &header)
+        .unwrap();
+    assert_eq!(engine.connection_credential, AuthCredential::None);
+    for app in [
+        "live?tracks=audio",
+        "live?token=",
+        "live?token=a&token=b",
+        "a/b",
+    ] {
+        let mut other = RtmpSessionEngine::new(test_config(), Instant::now());
+        let connect = sample_connect_request(app, "rtmp://host/live?token=PRIVATE");
+        assert!(
+            other
+                .handle_c2s_command(RtmpC2SCommands::Connect(connect), &header)
+                .is_err()
+        );
+        assert!(other.events.is_empty());
+    }
+}
+
+#[test]
+fn fc_unpublish_must_match_the_current_authorization_after_same_name_republish() {
+    let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
+    let header = test_media_header(0);
+    engine
+        .handle_c2s_command(
+            RtmpC2SCommands::Connect(sample_connect_request(
+                "live?token=connection",
+                "rtmp://host/live",
+            )),
+            &header,
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::Connected(_))
+    ));
+    for target in ["one?token=first", "one?token=second"] {
+        let publish = RtmpC2SCommands::Publish(PublishCommand::new(target, "live"));
+        engine.handle_c2s_command(publish, &header).unwrap();
+        let Some(RtmpEngineEvent::PublishRequested { reply, .. }) = engine.events.pop_front()
+        else {
+            panic!("expected a new publication");
+        };
+        engine.accept_publish(Instant::now(), &reply).unwrap();
+    }
+
+    for stale in [
+        Some("one?token=first"),
+        Some("one?token=second&token=us"),
+        Some("one"),
+        None,
+    ] {
+        engine
+            .handle_c2s_command(fc_unpublish(stale), &header)
+            .unwrap();
+        assert!(engine.is_publishing());
+        assert!(engine.events.is_empty());
+    }
+    engine
+        .handle_c2s_command(fc_unpublish(Some("one?token=second")), &header)
+        .unwrap();
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::UnpublishRequested)
+    ));
+    assert!(!engine.is_publishing());
+}
+
 #[test]
 fn repeated_publish_is_idempotent_only_for_the_active_target() {
     let mut engine = RtmpSessionEngine::new(test_config(), Instant::now());
     engine
         .handle_c2s_command(
-            RtmpC2SCommands::Connect(sample_connect_request("live?region=eu", "rtmp://host/live")),
+            RtmpC2SCommands::Connect(sample_connect_request(
+                "live?token=connection",
+                "rtmp://host/live",
+            )),
             &test_media_header(0),
         )
         .unwrap();
@@ -519,21 +682,52 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
     assert!(engine.is_publishing());
     assert!(engine.events.is_empty());
 
+    // Confirmation is idempotent only within the same authorization scope.
+    engine
+        .handle_c2s_command(publish("one?token=second"), &test_media_header(0))
+        .unwrap();
+    let Some(RtmpEngineEvent::PublishRequested {
+        credential, reply, ..
+    }) = engine.events.pop_front()
+    else {
+        panic!("changed credentials must be authorized");
+    };
+    assert_eq!(credential, AuthCredential::QueryToken("second".into()));
+    engine.accept_publish(Instant::now(), &reply).unwrap();
+
     engine
         .handle_c2s_command(publish("two"), &test_media_header(0))
         .unwrap();
     assert_eq!(engine.phase(), &RtmpEnginePhase::PendingPublish);
     let Some(RtmpEngineEvent::PublishRequested {
-        stream_name,
-        stream_context,
-        ..
+        intent, credential, ..
     }) = engine.events.pop_front()
     else {
         panic!("the host must authorize a different target");
     };
-    assert_eq!(stream_name, "two");
-    assert_eq!(stream_context.get("region").map(String::as_str), Some("eu"));
-    assert!(!stream_context.contains_key("token"));
+    assert_eq!(intent.stream.stream_name(), "two");
+    assert_eq!(credential, AuthCredential::QueryToken("connection".into()));
+
+    engine
+        .accept_publish(
+            Instant::now(),
+            &RtmpPublishReply::Call {
+                transaction_id: 5.0,
+            },
+        )
+        .unwrap();
+    engine
+        .handle_c2s_command(fc_unpublish(Some("one")), &test_media_header(0))
+        .unwrap();
+    assert!(engine.is_publishing());
+    assert!(engine.events.is_empty());
+    engine
+        .handle_c2s_command(fc_unpublish(Some("two")), &test_media_header(0))
+        .unwrap();
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::UnpublishRequested)
+    ));
 }
 
 #[test]

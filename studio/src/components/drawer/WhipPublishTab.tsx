@@ -11,6 +11,7 @@ import {
 import { ringSeriesStore } from '@/core/ring-series';
 import { createSyntheticTestSource, type SyntheticTestSourceHandle } from '@/core/test-source';
 import { cn } from '@/lib/utils';
+import { mediaUrl } from '@/core/media/media-request';
 import {
   parseWhipPreset,
   useBrowserPublishStore,
@@ -127,7 +128,6 @@ export function WhipPublishTab({
         stream,
         stateLabel: '推流中',
         sessionId: whipHandle.sessionId,
-        etag: whipHandle.etag,
         previewStream: rawStream,
         setMaxBitrateFn: whipHandle.setMaxBitrateKbps,
         stopFn: async () => {
@@ -200,7 +200,7 @@ export function WhipPublishTab({
                 : '点击「开始推流」采集设备并推送至 YAMS'}
             </div>
             <div className="text-[11px] text-sky-400 mono-num">
-              POST {httpBaseUrl}/webrtc/v1/whip/{app}/{stream}
+              POST {mediaUrl('whip', { httpBaseUrl, app, stream })}
             </div>
           </div>
         )}

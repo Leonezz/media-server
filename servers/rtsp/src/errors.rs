@@ -7,12 +7,14 @@ pub enum RtspServerError {
     IoError(#[from] std::io::Error),
     #[error("rtsp message error: {0}")]
     RtspMessageError(#[from] rtsp_formats::errors::RtspMessageError),
-    #[error("parse stream properities failed: {0}")]
-    ParseStreamProperitiesFailed(
-        #[from] server_utils::stream_properities::errors::StreamPropertiesError,
-    ),
+    #[error(transparent)]
+    Parameters(#[from] server_utils::params::ParamError),
+    #[error(transparent)]
+    Authorization(#[from] server_utils::auth::AuthError),
     #[error("stream center error: {0}")]
     StreamCenterError(#[from] stream_center::errors::StreamCenterError),
+    #[error("media publication failed: {0}")]
+    Publish(#[from] stream_center::events::PublishError),
     #[error("sdp error: {0}")]
     SdpError(#[from] sdp_formats::errors::SDPError),
     #[error("rtp session error: {0}")]

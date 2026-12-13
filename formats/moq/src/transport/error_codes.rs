@@ -118,6 +118,7 @@ pub enum RequestErrorCode {
     ExpiredAuthToken,
     TooFarBehind,
     InvalidJoiningRequestId,
+    UnknownAuthTokenAlias,
     Extension(u64),
 }
 
@@ -136,6 +137,7 @@ impl RequestErrorCode {
             Self::ExpiredAuthToken => 0x12,
             Self::TooFarBehind => 0x13,
             Self::InvalidJoiningRequestId => 0x14,
+            Self::UnknownAuthTokenAlias => 0x17,
             Self::Extension(c) => c,
         }
     }
@@ -154,6 +156,7 @@ impl RequestErrorCode {
             0x12 => Self::ExpiredAuthToken,
             0x13 => Self::TooFarBehind,
             0x14 => Self::InvalidJoiningRequestId,
+            0x17 => Self::UnknownAuthTokenAlias,
             c => Self::Extension(c),
         }
     }

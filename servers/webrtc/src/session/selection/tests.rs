@@ -1,15 +1,15 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+use stream_types::StreamIdentifier;
 
 use server_utils::contracts::webrtc::{
     IceMode, WebRtcPatchPayload, WebRtcSelectLayerResponse, WebRtcSignalingError,
 };
 use stream_center::{
-    events::{PublishResponse, StreamCenterEvent},
+    control::StreamControl,
+    events::{Publication, PublishRequest, SubscribeRequest},
     gop::MediaFrame,
-    stream_source::StreamIdentifier,
+    stream_center::StreamCenterHandle,
+    test_support::{StreamCenterEvent, channel, override_center},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -18,6 +18,7 @@ use tokio::{
 use tokio_util::bytes::Bytes;
 
 use super::{LayerSelections, MAX_WAITING};
+use crate::session::tests::spawn_center;
 use crate::{
     cert::ServerCertificate,
     ice::{IceAgent, IceAgentConfig, IceRole},
@@ -29,33 +30,30 @@ use crate::{
 struct WhepFixture {
     session: WebRtcSession,
     commands: mpsc::Sender<SessionCommand>,
-    publisher: PublishResponse,
+    publisher: Publication,
+    center: StreamCenterHandle,
     _center: tokio_util::task::AbortOnDropHandle<()>,
 }
 
-async fn whep_fixture(want_video: bool) -> WhepFixture {
+async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
     use crate::negotiate::{
         WhepClientAnswerParams, WhepOfferParams, generate_whep_offer,
         negotiate_whep_server_offer_as_client,
     };
-    use stream_center::{
-        stream_center::StreamCenter,
-        stream_source::{PlayProtocol, PublishProtocol},
-    };
+    use stream_center::stream_source::{PlayProtocol, PublishProtocol};
 
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "viewer".into(),
-    };
-    let mut center = StreamCenter::new();
-    let tx = center.get_event_sender();
-    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        center.run().await.unwrap()
-    }));
-    let publisher = StreamCenter::publish(&tx, PublishProtocol::RTMP, &id, &HashMap::new())
+    let id = StreamIdentifier::new("live".into(), "viewer".into()).unwrap();
+    let (tx, task) = spawn_center();
+    let publisher = tx
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
         .await
         .unwrap();
-    let sub = StreamCenter::subscribe(&tx, PlayProtocol::WebRTC, &id, &HashMap::new())
+    let sub = tx
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
         .await
         .unwrap();
     let now = Instant::now();
@@ -96,9 +94,8 @@ async fn whep_fixture(want_video: bool) -> WhepFixture {
         8000,
     );
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
-    let mut session = WebRtcSession::new(
+    let session = WebRtcSession::new(
         "viewer".into(),
-        id,
         ice,
         cert.dtls_cert,
         offer,
@@ -107,24 +104,37 @@ async fn whep_fixture(want_video: bool) -> WhepFixture {
             v6: None,
             port: 8000,
         },
-        tx,
         mpsc::unbounded_channel().0,
         cmd_rx,
         StreamHandle::Subscribe(Box::new(sub)),
         obs,
     )
     .unwrap();
-    session
-        .engine
-        .handle_patch(now, None, WebRtcPatchPayload::AnswerSdp(answer.local_sdp))
-        .unwrap();
+    (
+        WhepFixture {
+            session,
+            commands: cmd_tx,
+            publisher,
+            center: tx,
+            _center: task,
+        },
+        answer.local_sdp,
+    )
+}
 
-    WhepFixture {
-        session,
-        commands: cmd_tx,
-        publisher,
-        _center: task,
-    }
+async fn whep_fixture(want_video: bool) -> WhepFixture {
+    let (mut fixture, answer) = pending_offer(want_video).await;
+    let accepted = fixture
+        .session
+        .engine
+        .prepare_answer(None, &answer)
+        .unwrap();
+    fixture
+        .session
+        .engine
+        .commit_answer(Instant::now(), accepted)
+        .unwrap();
+    fixture
 }
 
 #[tokio::test]
@@ -133,11 +143,10 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
         FrameType,
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
     };
-    use stream_center::stream_center::StreamCenter;
 
     let WhepFixture {
         mut session,
-        publisher,
+        mut publisher,
         _center,
         ..
     } = whep_fixture(false).await;
@@ -145,12 +154,9 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
         unreachable!()
     };
     // The source still offers video, but this viewer will reject that track.
-    assert!(sub.has_video);
-    let (control, requests) = mpsc::channel(8);
-    sub.control_sender = control;
-    for n in 0..400 {
+    assert!(sub.has_video());
+    for n in 0..450 {
         publisher
-            .frame_sender
             .send(MediaFrame::Audio {
                 frame_info: AudioFrameInfo::new(
                     AudioCodecCommon::OPUS,
@@ -165,14 +171,34 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
             .await
             .unwrap();
     }
-    StreamCenter::unpublish(&session.stream_center_tx, &session.stream_id)
-        .await
-        .unwrap();
-    let first = sub.media_receiver.recv().await.unwrap();
-    assert_eq!(sub.media_receiver.len(), 399);
+    time::timeout(Duration::from_secs(1), async {
+        while sub.len() < 400 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("waiting for audio backlog");
+    let pending = sub.len();
+    let first = sub.recv().await.unwrap().unwrap();
+    session.handle_whep_egress_batch(first).unwrap();
+    let StreamHandle::Subscribe(sub) = &session.stream_handle else {
+        unreachable!()
+    };
+    assert_eq!(
+        sub.len(),
+        pending - 16,
+        "audio backlog was fast-forwarded as video"
+    );
 
-    session.handle_whep_egress_batch(first);
-    assert!(requests.is_empty(), "audio backlog requested video");
+    // A targeted request is a FIFO barrier. A spurious backlog PLI would be first.
+    sub.try_control(StreamControl::RequestLayerKeyFrame {
+        layer_id: "barrier".into(),
+    })
+    .unwrap();
+    assert!(matches!(
+        time::timeout(Duration::from_secs(1), publisher.recv_control()).await.unwrap(),
+        Some(StreamControl::RequestLayerKeyFrame { layer_id }) if layer_id == "barrier"
+    ));
     for layer in [None, Some("high".into())] {
         let (responder, mut response) = oneshot::channel();
         LayerSelections::default().enqueue(&session, layer, responder);
@@ -181,6 +207,20 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
             Err(WebRtcSignalingError::BadRequest(_))
         ));
     }
+}
+
+fn intercept_control(
+    session: &mut WebRtcSession,
+) -> (
+    StreamCenterHandle,
+    mpsc::UnboundedReceiver<StreamCenterEvent>,
+) {
+    let StreamHandle::Subscribe(sub) = &mut session.stream_handle else {
+        unreachable!()
+    };
+    let (proxy, events) = channel();
+    override_center(sub, &proxy);
+    (proxy, events)
 }
 
 fn select_layer(
@@ -198,15 +238,97 @@ fn select_layer(
 }
 
 #[tokio::test]
+async fn pending_answer_allows_trickle_cancellation_and_close() {
+    time::timeout(Duration::from_secs(2), async {
+        let (
+            WhepFixture {
+                mut session,
+                commands,
+                publisher: _publisher,
+                center,
+                _center,
+            },
+            answer,
+        ) = pending_offer(false).await;
+        let (_proxy, mut events) = intercept_control(&mut session);
+        let (notify, mut notifications) = mpsc::unbounded_channel();
+        session.notify_tx = notify;
+        let run = tokio::spawn(session.run());
+        let submit = || {
+            let (responder, reply) = oneshot::channel();
+            commands
+                .try_send(SessionCommand::Patch {
+                    if_match: None,
+                    payload: WebRtcPatchPayload::AnswerSdp(answer.clone()),
+                    responder,
+                })
+                .unwrap();
+            reply
+        };
+        let first = submit();
+        let Some(StreamCenterEvent::Validate {
+            audio: true,
+            video: false,
+            mut result_sender,
+            ..
+        }) = events.recv().await
+        else {
+            panic!("wrong validation request")
+        };
+        assert_patch_responds(&commands).await;
+        assert!(matches!(
+            select_layer(&commands, "high").await.unwrap(),
+            Err(WebRtcSignalingError::Conflict(_))
+        ));
+        assert!(
+            events.is_empty(),
+            "selection reached the source during PATCH"
+        );
+        assert!(matches!(
+            submit().await.unwrap(),
+            Err(WebRtcSignalingError::Conflict(_))
+        ));
+        drop(first);
+        result_sender.closed().await;
+
+        // Cancellation released the check and left the offer uncommitted.
+        let second = submit();
+        let Some(StreamCenterEvent::Validate { result_sender, .. }) = events.recv().await else {
+            panic!("missing second validation request")
+        };
+        commands.try_send(SessionCommand::Close).unwrap();
+        let cleanup = events.recv().await.unwrap();
+        assert!(matches!(cleanup, StreamCenterEvent::Unsubscribe { .. }));
+        assert!(
+            notifications.is_empty(),
+            "Closed preceded unsubscribe confirmation"
+        );
+        stream_center::test_support::forward(&center, cleanup).unwrap();
+        run.await.unwrap();
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(crate::session::SessionNotify::Closed { .. })
+        ));
+        assert!(result_sender.is_closed());
+        assert!(matches!(
+            second.await.unwrap(),
+            Err(WebRtcSignalingError::NotFound(_))
+        ));
+    })
+    .await
+    .expect("pending answer blocked the session");
+}
+
+#[tokio::test]
 async fn stalled_selection_does_not_block_patch_or_close() {
     let WhepFixture {
         mut session,
         commands,
         publisher: _publisher,
+        center,
         _center,
     } = whep_fixture(true).await;
-    let (tx, mut selections) = mpsc::unbounded_channel();
-    session.stream_center_tx = tx;
+    let (_proxy, mut selections) = intercept_control(&mut session);
     let run = tokio::spawn(session.run());
     let first = select_layer(&commands, "high");
     let Some(StreamCenterEvent::SelectLayer { result_sender, .. }) =
@@ -220,6 +342,11 @@ async fn stalled_selection_does_not_block_patch_or_close() {
     assert_patch_responds(&commands).await;
     assert!(selections.is_empty());
     commands.try_send(SessionCommand::Close).unwrap();
+    let cleanup = time::timeout(Duration::from_secs(1), selections.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    stream_center::test_support::forward(&center, cleanup).unwrap();
     time::timeout(Duration::from_secs(1), run)
         .await
         .expect("close blocked")
@@ -241,10 +368,10 @@ async fn selections_are_ordered_and_skip_cancelled_waiters() {
         mut session,
         commands,
         publisher: _publisher,
+        center,
         _center,
     } = whep_fixture(true).await;
-    let (tx, mut selections) = mpsc::unbounded_channel();
-    session.stream_center_tx = tx;
+    let (_proxy, mut selections) = intercept_control(&mut session);
     let run = tokio::spawn(session.run());
     let first = select_layer(&commands, "high");
     drop(select_layer(&commands, "cancelled"));
@@ -295,6 +422,7 @@ async fn selections_are_ordered_and_skip_cancelled_waiters() {
         Err(WebRtcSignalingError::BadRequest(_))
     ));
     commands.try_send(SessionCommand::Close).unwrap();
+    stream_center::test_support::forward(&center, selections.recv().await.unwrap()).unwrap();
     run.await.unwrap();
 }
 
@@ -306,8 +434,7 @@ async fn stalled_selection_bounds_work_until_the_late_reply_arrives() {
         _center,
         ..
     } = whep_fixture(true).await;
-    let (tx, mut events) = mpsc::unbounded_channel();
-    session.stream_center_tx = tx;
+    let (_proxy, mut events) = intercept_control(&mut session);
     let mut selections = LayerSelections::default();
     let request = |selections: &mut LayerSelections, session: &WebRtcSession| {
         let (responder, reply) = oneshot::channel();

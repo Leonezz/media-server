@@ -37,13 +37,22 @@ impl fmt::Display for HttpMethod {
 }
 
 /// Parsed HTTP/HTTPS connection target and origin-form request path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpEndpoint {
     pub is_tls: bool,
     pub host: String,
     pub port: u16,
     pub host_header: String,
     pub path_and_query: String,
+}
+
+impl fmt::Debug for HttpEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpEndpoint")
+            .field("is_tls", &self.is_tls)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpEndpoint {
@@ -98,12 +107,21 @@ impl HttpEndpoint {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpRequest {
     pub method: HttpMethod,
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpRequest {
@@ -138,12 +156,40 @@ impl HttpRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Keep every response field, including obs-text. Silently dropping one
+/// non-ASCII Location would turn an ambiguous target into an accepted one.
+/// Raw capture is independent of this text projection.
+pub(super) fn response_header_value(name: &str, raw: &[u8]) -> ClientUtilsResult<String> {
+    if !raw.is_ascii()
+        && ["Content-Length", "Transfer-Encoding", "Connection"]
+            .iter()
+            .any(|field| name.eq_ignore_ascii_case(field))
+    {
+        return Err(ClientUtilsError::HttpProtocol(
+            "non-ASCII HTTP framing field".into(),
+        ));
+    }
+    let value = raw.trim_ascii();
+    Ok(match std::str::from_utf8(value) {
+        Ok(text) => text.to_owned(),
+        Err(_) => value.iter().copied().map(char::from).collect(),
+    })
+}
+
+#[derive(Clone)]
 pub struct HttpResponseHead {
     pub version: String,
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for HttpResponseHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponseHead")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpResponseHead {
@@ -161,6 +207,16 @@ impl HttpResponseHead {
             .map(|(_, v)| v.as_str())
     }
 
+    /// A response must not offer competing redirect or resource targets.
+    pub fn location(&self) -> ClientUtilsResult<Option<&str>> {
+        let mut values = self.header_values("Location");
+        let location = values.next();
+        if values.next().is_some() {
+            return Err(ClientUtilsError::HttpProtocol("ambiguous Location".into()));
+        }
+        Ok(location)
+    }
+
     pub fn is_redirect(&self) -> bool {
         matches!(self.status, 301 | 302 | 303 | 307 | 308)
     }
@@ -169,6 +225,22 @@ impl HttpResponseHead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_omits_raw_targets_headers_and_payloads() {
+        let url = Url::parse("https://test.example/path?token=marker").unwrap();
+        let endpoint = HttpEndpoint::from_url(&url).unwrap();
+        let request = HttpRequest::new(HttpMethod::Post, url.as_str())
+            .with_header("Authorization", "Bearer marker")
+            .with_body("marker");
+        let response = HttpResponseHead {
+            version: "HTTP/1.1".into(),
+            status: 401,
+            reason: "marker".into(),
+            headers: vec![("Location".into(), url.to_string())],
+        };
+        assert!(!format!("{endpoint:?} {request:?} {response:?}").contains("marker"));
+    }
 
     #[test]
     fn test_ipv6_endpoint_strips_brackets_for_dial_and_tls_keeps_host_header() {

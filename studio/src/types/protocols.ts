@@ -88,13 +88,11 @@ export interface WebRtcSignalingSnapshot {
   video_rtx_pt?: number;
   video_rtx_ssrc?: number;
   video_msid?: string;
-  video_fmtp?: string;
   audio_mid?: string;
   audio_codec?: string;
   audio_pt?: number;
   audio_ssrc?: number;
   audio_msid?: string;
-  audio_fmtp?: string;
   candidate_ips: string[];
 }
 
@@ -120,7 +118,6 @@ export interface IceLiteSnapshot {
   role?: 'controlling' | 'controlled' | string;
   state?: 'new' | 'checking' | 'connected' | 'completed' | 'disconnected' | 'failed' | string;
   local_ufrag: string;
-  remote_ufrag: string;
   peer_addr?: string;
   selected_transport?: 'udp' | 'tcp' | 'turn_relay' | string;
   selected_pair_types?: string;
@@ -208,8 +205,6 @@ export interface LocalWhipStatsSnapshot {
   audioBitrateKbps: number;
   audioPacketsSent: number;
   negotiatedTwcc: boolean;
-  offerSdp?: string;
-  answerSdp?: string;
 }
 
 export interface WebRtcSessionSnapshot {
@@ -266,7 +261,6 @@ export type RtspTrackDirectionSnapshot =
     };
 
 export interface RtspTrackSnapshot {
-  control_uri: string;
   media_type: string;
   codec: string;
   payload_type: number;
@@ -300,8 +294,6 @@ export interface RtmpChunkSnapshot {
 
 export interface RtmpConnectSnapshot {
   app: string;
-  tc_url: string;
-  flash_version: string;
   object_encoding: string;
   four_cc_list?: string[];
 }

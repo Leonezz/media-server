@@ -6,6 +6,7 @@ import type {
   ServerProtocolsInfo,
   StreamSnapshot,
 } from '@/types/observability';
+import { moqTransportUrl, streamPath } from './media/media-request';
 
 export interface ServerTarget {
   id: string;
@@ -58,7 +59,7 @@ export function resolveEndpoints(
     rtspPort: target.rtspPortOverride || info?.rtsp.port || 8554,
     webrtcUdpPort: info?.webrtc_udp.port || 8000,
     moqPort,
-    moqWebTransportUrl: `https://${host}:${moqPort}${moqPath}`,
+    moqWebTransportUrl: moqTransportUrl(parsedHost, moqPort, moqPath)?.href ?? '服务端 MoQ 地址无效',
     moqCertHashes: info?.moq?.cert_sha256_hashes ?? [],
     rtmpEnabled: info ? info.rtmp.enabled : true,
     rtspEnabled: info ? info.rtsp.enabled : true,
@@ -68,9 +69,9 @@ export function resolveEndpoints(
 }
 
 async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, { signal });
+  const res = await fetch(url, { signal, redirect: 'error', referrerPolicy: 'no-referrer' });
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    throw new Error(`HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
@@ -103,7 +104,7 @@ export class YamsApiClient {
   ): Promise<NodeReport<StreamSnapshot>> {
     const q = includeClosed ? '?include_closed=true' : '';
     return getJson<NodeReport<StreamSnapshot>>(
-      `${this.baseUrl}/rest/v1/streams/${encodeURIComponent(app)}/${encodeURIComponent(stream)}${q}`,
+      `${this.baseUrl}/rest/v1/streams/${streamPath(app, stream)}${q}`,
       signal,
     );
   }

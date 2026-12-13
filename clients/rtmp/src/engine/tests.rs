@@ -6,6 +6,40 @@ use tokio_util::bytes::Bytes;
 use super::*;
 
 #[test]
+fn peer_command_errors_never_echo_request_fields() {
+    use crate::errors::RtmpClientError;
+    use rtmp_formats::commands::{OnStatusCommand, RtmpS2CCommands};
+
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/cam?token=PRIVATE").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::WaitingPlayStart { stream_id: 1 };
+    let status = OnStatusCommand {
+        command_name: "onStatus".into(),
+        transaction_id: 0,
+        info_object: [
+            ("level", "error"),
+            ("code", "NetStream.Play.Failed?token=PRIVATE"),
+            ("description", "rtmp://host/live/cam?token=PRIVATE"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), amf_formats::string(v, amf_formats::Version::Amf0)))
+        .collect(),
+    };
+    let error = engine
+        .handle_s2c_command(now, RtmpS2CCommands::OnStatus(status), &mut NoopTap)
+        .unwrap_err();
+    assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+    assert!(
+        matches!(error, RtmpClientError::CommandRejected { code, .. } if code == "NetStream.Failed")
+    );
+}
+
+#[test]
 fn pull_keeps_enhanced_aac_format_across_tags() {
     let now = Instant::now();
     let mut engine = RtmpClientEngine::new(

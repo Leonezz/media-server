@@ -54,7 +54,7 @@ export function RtspSessionInspector({ report }: { report: NodeReport<RtspSessio
       ) : (
         s.tracks.map((tr, i) => (
           <div
-            key={`${tr.control_uri}-${i}`}
+            key={`${tr.media_type}-${i}`}
             className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2.5"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 mono-num">
@@ -71,7 +71,7 @@ export function RtspSessionInspector({ report }: { report: NodeReport<RtspSessio
             {tr.media.direction === 'record' ? (
               <>
                 <div className="text-[11px] text-zinc-400 mono-num">
-                  control: {tr.control_uri} · 带内配置更新: {tr.media.inband_config_updates}
+                  带内配置更新: {tr.media.inband_config_updates}
                 </div>
                 {tr.media.rtp && <RtpInboundTrackPanel track={tr.media.rtp} />}
               </>

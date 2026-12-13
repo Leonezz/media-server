@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+stream-types = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
@@ -33,7 +34,9 @@ utils = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
 futures = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
 
 [lints.clippy]
 uninlined_format_args = "allow"

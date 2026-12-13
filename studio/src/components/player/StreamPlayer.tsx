@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, Volume2, VolumeX } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { resolveEndpoints } from '@/core/api-client';
 import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { PlayerViewport } from './PlayerViewport';
-import type { PlayProto, ViewportSnapshot } from './player-registry';
+import type { ViewportSnapshot } from './player-registry';
+import type { PlayProto } from '@/core/media/media-request';
 
 export function StreamPlayer({
   app,
@@ -43,15 +44,11 @@ export function StreamPlayer({
   const [collapsed, setCollapsed] = useState(false);
   const [showHud, setShowHud] = useState(true);
   const [muted, setMuted] = useState(true);
-  const [whepNonce, setWhepNonce] = useState(0);
-  const [moqNonce, setMoqNonce] = useState(0);
-  const [flvNonce, setFlvNonce] = useState(0);
   const [statusMap, setStatusMap] = useState<Record<PlayProto, ViewportSnapshot | null>>({
     whep: null,
     moq: null,
     httpflv: null,
   });
-  const lastHandledNonceRef = useRef(0);
 
   const activeTarget = useMemo(
     () => targets.find((t) => t.id === activeTargetId) ?? targets[0],
@@ -62,24 +59,17 @@ export function StreamPlayer({
     [activeTarget, serverInfo],
   );
 
+  const request = activePlayerRequest?.httpBaseUrl === endpoints.httpBaseUrl &&
+    activePlayerRequest.app === app && activePlayerRequest.stream === stream
+    ? activePlayerRequest
+    : null;
+  const playbackProps = (protocol: PlayProto) => request?.protocol === protocol
+    ? { playback: request.options, autoStartNonce: request.nonce }
+    : { autoStartNonce: 0 };
+
   useEffect(() => {
-    if (
-      activePlayerRequest &&
-      activePlayerRequest.app === app &&
-      activePlayerRequest.stream === stream &&
-      activePlayerRequest.nonce !== lastHandledNonceRef.current
-    ) {
-      lastHandledNonceRef.current = activePlayerRequest.nonce;
-      setCollapsed(false);
-      if (activePlayerRequest.protocol === 'httpflv') {
-        setFlvNonce(activePlayerRequest.nonce);
-      } else if (activePlayerRequest.protocol === 'moq') {
-        setMoqNonce(activePlayerRequest.nonce);
-      } else {
-        setWhepNonce(activePlayerRequest.nonce);
-      }
-    }
-  }, [activePlayerRequest, app, stream]);
+    if (request) setCollapsed(false);
+  }, [request]);
 
   const handleViewportState = useCallback((proto: PlayProto, s: ViewportSnapshot) => {
     setStatusMap((prev) => ({ ...prev, [proto]: s }));
@@ -191,11 +181,10 @@ export function StreamPlayer({
               app={app}
               stream={stream}
               protocol="whep"
-              backtrackGopCnt={1}
               preferredVideoCodec={activeVideoCodec}
               showHud={showHud}
               muted={muted}
-              autoStartNonce={whepNonce}
+              {...playbackProps('whep')}
               onStateChange={handleViewportState}
             />
             <PlayerViewport
@@ -203,10 +192,9 @@ export function StreamPlayer({
               app={app}
               stream={stream}
               protocol="moq"
-              backtrackGopCnt={1}
               showHud={showHud}
               muted={whepPlaying ? true : muted}
-              autoStartNonce={moqNonce}
+              {...playbackProps('moq')}
               onStateChange={handleViewportState}
             />
             <PlayerViewport
@@ -214,12 +202,11 @@ export function StreamPlayer({
               app={app}
               stream={stream}
               protocol="httpflv"
-              backtrackGopCnt={activePlayerRequest?.backtrackGopCnt ?? 1}
-              forceFlvVideoOnly={Boolean(activePlayerRequest?.videoOnly)}
-              unsupportedHint={flvUnsupportedHint}
+              unsupportedHint={request?.protocol === 'httpflv' && request.options.tracks === 'audio'
+                ? undefined : flvUnsupportedHint}
               showHud={showHud}
               muted={whepPlaying || moqPlaying ? true : muted}
-              autoStartNonce={flvNonce}
+              {...playbackProps('httpflv')}
               onStateChange={handleViewportState}
             />
           </div>

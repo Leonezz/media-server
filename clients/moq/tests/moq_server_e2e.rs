@@ -10,8 +10,8 @@
 //!    `SUBSCRIBE`s) + unreliable `OBJECT_DATAGRAM` audio delivery (`subgroup_id == None`) +
 //!    subscriber `ClientControl::RequestKeyFrame` (`REQUEST_UPDATE` `NewGroupRequest`).
 //! 3. Standalone historical GOP range `MoqClient::fetch` (`FETCH` -> `FETCH_OK` -> `FETCH_HEADER`)
-//!    and MOQT `AuthToken` Bearer authentication (`RequestErrorCode::Unauthorized` rejection
-//!    without token for both `PUBLISH` and `FETCH`, success with `ClientAuth::Bearer`).
+//!    and MOQT `AuthToken` authentication (`RequestErrorCode::Unauthorized` rejection
+//!    without token for both `PUBLISH` and `FETCH`, success with `AuthToken::UseValue`).
 
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -21,7 +21,6 @@ use std::{
 };
 
 use client_utils::{
-    auth::ClientAuth,
     sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
     tap::{
         MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
@@ -68,18 +67,21 @@ use moq_client::{
 };
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
-    transport::error_codes::RequestErrorCode,
+    transport::{error_codes::RequestErrorCode, params::AuthToken},
 };
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use server_utils::auth::{
-    AuthCredential, AuthDecision, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
+    AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
 };
 use stream_center::{
-    events::StreamCenterEvent, gop::MediaFrame, stream_center::StreamCenter,
-    stream_source::StreamIdentifier,
+    events::SubscribeRequest,
+    gop::MediaFrame,
+    stream_center::{StreamCenter, StreamCenterHandle},
+    stream_source::PlayProtocol,
 };
+use stream_types::{PlaybackOptions, StreamIdentifier};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::mpsc,
     time::{Instant, interval, timeout},
 };
 use tokio_util::bytes::Bytes;
@@ -88,13 +90,13 @@ use wire_codec::WireDecode;
 struct TestMoqEnv {
     port: u16,
     cert_hashes: Vec<String>,
-    sc_tx: mpsc::UnboundedSender<StreamCenterEvent>,
+    center: StreamCenterHandle,
 }
 
 impl TestMoqEnv {
     async fn start(auth: Option<SharedAuthMiddleware>) -> Self {
         let mut stream_center = StreamCenter::new();
-        let sc_tx = stream_center.get_event_sender();
+        let center = stream_center.handle();
         tokio::spawn(async move {
             let _ = stream_center.run().await;
         });
@@ -106,7 +108,7 @@ impl TestMoqEnv {
                 port: 0,
                 ..Default::default()
             },
-            sc_tx.clone(),
+            center.clone(),
         )
         .unwrap();
         if let Some(auth_mw) = auth {
@@ -121,7 +123,7 @@ impl TestMoqEnv {
         Self {
             port,
             cert_hashes,
-            sc_tx,
+            center,
         }
     }
 
@@ -135,18 +137,9 @@ impl TestMoqEnv {
 
     async fn wait_stream_ready(&self, app: &str, stream: &str) {
         let deadline = Instant::now() + Duration::from_secs(4);
+        let id = StreamIdentifier::new(app.to_owned(), stream.to_owned()).unwrap();
         loop {
-            let (tx, rx) = oneshot::channel();
-            self.sc_tx
-                .send(StreamCenterEvent::Describe {
-                    stream_id: StreamIdentifier {
-                        app: app.to_owned(),
-                        stream_name: stream.to_owned(),
-                    },
-                    result_sender: tx,
-                })
-                .unwrap();
-            if let Ok(Ok(desc)) = rx.await
+            if let Ok(desc) = self.center.describe(&id).await
                 && (desc.video_config.is_some() || desc.audio_config.is_some())
             {
                 return;
@@ -689,28 +682,30 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
 }
 
 #[derive(Debug)]
-struct StaticMoqBearerAuth {
-    expected_token: String,
+struct StaticMoqAuth {
+    expected_token: &'static [u8],
 }
 
-impl AuthMiddleware for StaticMoqBearerAuth {
-    fn authenticate<'a>(&'a self, request: &'a AuthRequest) -> AuthFuture<'a> {
+impl AuthMiddleware for StaticMoqAuth {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
-            match &request.credential {
-                AuthCredential::Bearer(tok) if tok == &self.expected_token => AuthDecision::Allow,
-                _ => AuthDecision::unauthorized("missing or invalid MOQT bearer token"),
+            match request.credential {
+                AuthCredential::Moq {
+                    token_type: 37,
+                    value,
+                } if value == self.expected_token => Ok(server_utils::auth::Grant::default()),
+                _ => Err(AuthError::unauthorized("missing or invalid MOQT token")),
             }
         })
     }
 }
 
 #[tokio::test]
-async fn test_moq_standalone_fetch_and_bearer_token_auth() {
-    let auth_mw: SharedAuthMiddleware = Arc::new(StaticMoqBearerAuth {
-        expected_token: "moq-secret-2026".to_owned(),
+async fn test_moq_standalone_fetch_and_binary_token_auth() {
+    let auth_mw: SharedAuthMiddleware = Arc::new(StaticMoqAuth {
+        expected_token: b"\xffmoq-secret-2026",
     });
     let env = TestMoqEnv::start(Some(auth_mw)).await;
-    let _ = &env.sc_tx;
 
     let raw_url = env.raw_quic_url("live", "auth_fetch_stream");
     let wt_url = env.webtransport_url("live", "auth_fetch_stream");
@@ -750,12 +745,14 @@ async fn test_moq_standalone_fetch_and_bearer_token_auth() {
         "expected Unauthorized on unauthenticated publish, got {unauth_pub_err:?}"
     );
 
-    // 2. Authenticated publish with `ClientAuth::Bearer` succeeds and caches 2 GOPs
+    // 2. Publish a finite set of keyframes so the requested range cannot age out.
     let mut auth_cfg =
         MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
-    auth_cfg.auth = Some(ClientAuth::Bearer {
-        token: "moq-secret-2026".to_owned(),
+    auth_cfg.auth = Some(AuthToken::UseValue {
+        token_type: 37,
+        token_value: Bytes::from_static(b"\xffmoq-secret-2026"),
     });
+    assert!(!format!("{auth_cfg:?}").contains("moq-secret-2026"));
     let auth_pub = MoqClient::new(auth_cfg.clone());
     let (pub_tx, pub_rx) = mpsc::channel(32);
     let (pub_ctrl_tx, pub_ctrl_rx) = mpsc::channel(4);
@@ -772,30 +769,36 @@ async fn test_moq_standalone_fetch_and_bearer_token_auth() {
         .await
         .unwrap();
     pub_tx.send(acfg_frame).await.unwrap();
+    env.wait_stream_ready("live", "auth_fetch_stream").await;
+
+    // Config can arrive before the mix queue releases any coded video. The source
+    // caches frames before forwarding them, so this is a barrier for GOP replay.
+    let mut probe = env
+        .center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::MoQ,
+            StreamIdentifier::new("live".into(), "auth_fetch_stream".into()).unwrap(),
+            PlaybackOptions::default(),
+        ))
+        .await
+        .unwrap();
     pub_tx.send(make_vf(0)).await.unwrap();
     pub_tx.send(make_af(0, 1)).await.unwrap();
     pub_tx.send(make_vf(40)).await.unwrap();
     pub_tx.send(make_af(20, 2)).await.unwrap();
     pub_tx.send(make_vf(80)).await.unwrap();
     pub_tx.send(make_af(40, 3)).await.unwrap();
-    env.wait_stream_ready("live", "auth_fetch_stream").await;
-
-    // Keep live frames ticking at 20ms while standalone FETCH sessions attach so StreamCenter flushes GOP cache
-    let pump_tx = pub_tx.clone();
-    let pump_handle = tokio::spawn(async move {
-        let mut ts = 120u64;
-        let mut tick = interval(Duration::from_millis(20));
-        loop {
-            tick.tick().await;
-            if pump_tx.send(make_vf(ts)).await.is_err() {
-                break;
+    timeout(Duration::from_secs(4), async {
+        while let Some(frame) = probe.recv().await.unwrap() {
+            if frame.is_video_key_frame() {
+                return;
             }
-            if pump_tx.send(make_af(ts, (ts & 0xFF) as u8)).await.is_err() {
-                break;
-            }
-            ts += 40;
         }
-    });
+        panic!("publication ended before the first keyframe");
+    })
+    .await
+    .expect("StreamCenter did not cache a video GOP");
+    probe.close().await.unwrap();
 
     // 3. Unauthenticated standalone FETCH over WebTransport must be rejected with `Unauthorized`
     let unauth_fetch_client = MoqClient::new(
@@ -871,7 +874,6 @@ async fn test_moq_standalone_fetch_and_bearer_token_auth() {
         "expected standalone FETCH batch to include depackaged H.264 Video frames"
     );
 
-    pump_handle.abort();
     let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
     drop(pub_tx);
     timeout(Duration::from_secs(3), push_task)

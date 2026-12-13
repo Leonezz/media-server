@@ -2,11 +2,10 @@ use std::{collections::BTreeMap, net::SocketAddr, sync::atomic::Ordering, time::
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
-use rtmp_formats::commands::ConnectCommandRequestObject;
-use stream_center::gop::MediaFrame;
+use stream_center::{events::SubscriptionId, gop::MediaFrame};
 use uuid::Uuid;
 
-use crate::engine::RtmpEngineStats;
+use crate::engine::{RtmpEngineStats, session_engine::RtmpConnectInfo};
 
 use super::{
     models::{RtmpChunkSnapshot, RtmpConnectSnapshot, RtmpHandshakeSnapshot, RtmpModeRole},
@@ -117,14 +116,12 @@ impl RtmpSessionObs {
         }
     }
 
-    pub fn on_connected(&self, info: &ConnectCommandRequestObject) {
+    pub fn on_connected(&self, info: &RtmpConnectInfo) {
         if let Some(ref obs) = self.guard {
             obs.connect.set(RtmpConnectSnapshot {
                 app: info.app.clone(),
-                tc_url: info.tc_url.clone(),
-                flash_version: info.flash_version.clone(),
                 object_encoding: format!("{:?}", info.object_encoding),
-                four_cc_list: info.four_cc_list.clone().unwrap_or_default(),
+                four_cc_list: info.four_cc_list.clone(),
             });
         }
         observability::obs_event!(
@@ -133,7 +130,6 @@ impl RtmpSessionObs {
             domain = "rtmp",
             kind = "rtmp.connected",
             app = %info.app,
-            tc_url = %info.tc_url,
         );
     }
 
@@ -152,7 +148,7 @@ impl RtmpSessionObs {
         );
     }
 
-    pub fn on_play_started(&self, stream_key: &str, subscribe_id: Uuid) {
+    pub fn on_play_started(&self, stream_key: &str, subscribe_id: SubscriptionId) {
         if let Some(ref obs) = self.guard {
             obs.mode_role.set(RtmpModeRole::Play {
                 stream_id: stream_key.to_owned(),

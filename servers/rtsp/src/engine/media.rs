@@ -45,7 +45,7 @@ pub(super) struct RtspTrackState {
 
 impl RtspTrackState {
     pub(super) fn new(
-        plan: &RtspSetupPlan,
+        plan: &RtspSetupPlan<'_>,
         server_transport: &TransportHeader,
         anchor: ClockAnchor,
         local_ssrc: u32,
@@ -91,7 +91,6 @@ impl RtspTrackState {
         )
         .with_codec(plan.rtpmap.payload_type, plan.rtpmap.encoding_name.clone());
         let track_obs = Arc::new(RtspTrackObs::new(
-            plan.control_uri.clone(),
             format!("{:?}", plan.media_sdp.media_line.media_type),
             plan.rtpmap.encoding_name.clone(),
             plan.rtpmap.payload_type,
@@ -127,7 +126,11 @@ impl RtspTrackState {
         &self.track_obs
     }
 
-    fn is_record(&self) -> bool {
+    pub(super) fn control_uri(&self) -> &str {
+        &self.control_uri
+    }
+
+    pub(super) fn is_record(&self) -> bool {
         matches!(self.pipeline, TrackCodecPipeline::Record(_))
     }
 
@@ -151,6 +154,10 @@ impl RtspTrackState {
 }
 
 impl RtspServerEngine {
+    pub(crate) fn has_track(&self, kind: SDPMediaType) -> bool {
+        self.tracks.iter().any(|track| track.media_type == kind)
+    }
+
     pub fn sync_all_obs(&mut self, now: Instant) {
         for track in &mut self.tracks {
             track.sync_obs(now, true);
@@ -262,19 +269,11 @@ impl RtspServerEngine {
         if self.mode != RtspEngineMode::Playing {
             return Ok(());
         }
-        let has_video_track = self
-            .tracks
-            .iter()
-            .any(|t| !t.is_record() && matches!(t.media_type, SDPMediaType::Video));
-        if has_video_track
-            && !self.first_video_keyframe_sent
-            && !frame.is_sequence_header()
-            && !frame.is_video_key_frame()
-        {
-            return Ok(());
-        }
-        if !self.first_video_keyframe_sent && frame.is_video_key_frame() {
-            self.first_video_keyframe_sent = true;
+        if self.waiting_for_video_keyframe && !frame.is_sequence_header() {
+            if !frame.is_video_key_frame() {
+                return Ok(());
+            }
+            self.waiting_for_video_keyframe = false;
         }
 
         let is_video = frame.is_video();
@@ -380,7 +379,7 @@ impl RtspServerEngine {
                 Err(err) => {
                     tracing::debug!(
                         "ignoring malformed RTCP packet on RTSP track {}: {}",
-                        track.control_uri,
+                        track_index,
                         err
                     );
                 }
@@ -388,13 +387,17 @@ impl RtspServerEngine {
             return Ok(());
         }
 
+        // SETUP has reserved the track, but RECORD authorizes media delivery.
+        if self.mode != RtspEngineMode::Recording {
+            return Ok(());
+        }
         // Dedicated RTP channel
         let pkt = match track.rtp_engine.on_inbound_rtp_bytes(now, data) {
             Ok(p) => p,
             Err(err) => {
                 tracing::debug!(
                     "ignoring malformed RTP packet on RTSP track {}: {}",
-                    track.control_uri,
+                    track_index,
                     err
                 );
                 return Ok(());

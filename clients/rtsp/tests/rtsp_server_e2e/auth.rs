@@ -12,7 +12,7 @@ use rtsp_client::{
     errors::RtspClientError,
 };
 use server_utils::auth::{
-    AuthCredential, AuthDecision, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
+    AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
 };
 
 use super::TestRtspEnv;
@@ -21,13 +21,13 @@ use super::TestRtspEnv;
 struct DigestChallengeAuthMiddleware;
 
 impl AuthMiddleware for DigestChallengeAuthMiddleware {
-    fn authenticate<'a>(&'a self, request: &'a AuthRequest) -> AuthFuture<'a> {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
             let challenge = Some(
                 r#"Digest realm="yams-rtsp", nonce="nonce-e2e-74", algorithm=SHA-256, qop="auth""#
                     .to_owned(),
             );
-            match &request.credential {
+            match request.credential {
                 AuthCredential::RawAuthorization(hdr)
                     if hdr.starts_with("Digest ")
                         && hdr.contains(r#"username="alice""#)
@@ -35,12 +35,12 @@ impl AuthMiddleware for DigestChallengeAuthMiddleware {
                         && hdr.contains(r#"nonce="nonce-e2e-74""#)
                         && hdr.contains("algorithm=SHA-256") =>
                 {
-                    AuthDecision::Allow
+                    Ok(server_utils::auth::Grant::default())
                 }
-                _ => AuthDecision::Unauthorized {
+                _ => Err(AuthError::Unauthorized {
                     reason: "digest required".to_owned(),
                     challenge,
-                },
+                }),
             }
         })
     }

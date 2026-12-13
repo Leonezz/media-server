@@ -1,5 +1,7 @@
 //! RTMP / RTMPS URL parsing into `(host, port, is_tls, tc_url, app, stream_target)`.
 
+use std::fmt;
+
 use url::Url;
 
 use crate::errors::{RtmpClientError, RtmpClientResult};
@@ -7,12 +9,12 @@ use crate::errors::{RtmpClientError, RtmpClientResult};
 pub const DEFAULT_RTMP_PORT: u16 = 1935;
 pub const DEFAULT_RTMPS_PORT: u16 = 443;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RtmpTargetUrl {
     pub is_tls: bool,
     pub host: String,
     pub port: u16,
-    /// Full NetConnection `tcUrl` (e.g. `rtmp://example.com:1935/live` or with connection query).
+    /// Full NetConnection `tcUrl` without credentials.
     pub tc_url: String,
     /// NetConnection `app` name (e.g. `live`).
     pub app: String,
@@ -20,15 +22,51 @@ pub struct RtmpTargetUrl {
     pub stream_target: String,
 }
 
+// The app and stream target can independently carry credentials.
+impl fmt::Debug for RtmpTargetUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtmpTargetUrl")
+            .field("is_tls", &self.is_tls)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A peer-suggested connection address, returned only to the reconnect caller.
+#[derive(Clone)]
+pub struct ReconnectTarget(Url);
+
+impl ReconnectTarget {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let mut url = Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "rtmp" | "rtmps")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(Self(url))
+    }
+
+    pub fn as_url(&self) -> &Url {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ReconnectTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReconnectTarget { .. }")
+    }
+}
+
 impl RtmpTargetUrl {
     /// Parse a standard `rtmp://host[:port]/app/stream[?query]` or `rtmps://...` URL.
-    ///
-    /// For multi-segment paths (`/a/b/stream`), the last non-empty path segment is treated as the
-    /// `stream` name and leading segments form `app` (`a/b`), matching FFmpeg/librtmp conventions.
-    /// Callers with custom layouts can override fields or use [`Self::with_explicit`].
     pub fn parse(raw: &str) -> RtmpClientResult<Self> {
         let parsed =
-            Url::parse(raw).map_err(|e| RtmpClientError::InvalidUrl(format!("{raw}: {e}")))?;
+            Url::parse(raw).map_err(|_| RtmpClientError::InvalidUrl("invalid URL syntax"))?;
         Self::from_url(&parsed)
     }
 
@@ -36,15 +74,16 @@ impl RtmpTargetUrl {
         let is_tls = match url.scheme() {
             "rtmp" => false,
             "rtmps" => true,
-            other => {
-                return Err(RtmpClientError::InvalidUrl(format!(
-                    "unsupported scheme '{other}' (expected rtmp or rtmps)"
-                )));
-            }
+            _ => return Err(RtmpClientError::InvalidUrl("expected rtmp or rtmps")),
         };
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+            return Err(RtmpClientError::InvalidUrl(
+                "userinfo and fragments are not supported",
+            ));
+        }
         let host = url
             .host_str()
-            .ok_or_else(|| RtmpClientError::InvalidUrl("URL missing host".to_owned()))?
+            .ok_or(RtmpClientError::InvalidUrl("URL missing host"))?
             .to_owned();
         let default_port = if is_tls {
             DEFAULT_RTMPS_PORT
@@ -53,24 +92,15 @@ impl RtmpTargetUrl {
         };
         let port = url.port().unwrap_or(default_port);
 
-        let segments: Vec<&str> = url
-            .path()
-            .trim_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        if segments.len() < 2 {
-            return Err(RtmpClientError::InvalidUrl(format!(
-                "RTMP URL path '{}' must contain at least /<app>/<stream>",
-                url.path()
-            )));
+        let mut segments = url
+            .path_segments()
+            .ok_or(RtmpClientError::InvalidUrl("missing path"))?;
+        let app = segments.next().unwrap_or_default().to_owned();
+        let mut stream_target = segments.next().unwrap_or_default().to_owned();
+        if app.is_empty() || stream_target.is_empty() || segments.next().is_some() {
+            return Err(RtmpClientError::InvalidUrl("expected /<app>/<stream>"));
         }
-
-        let app = segments[..segments.len() - 1].join("/");
-        let mut stream_target = segments[segments.len() - 1].to_owned();
-        if let Some(q) = url.query()
-            && !q.is_empty()
-        {
+        if let Some(q) = url.query() {
             stream_target.push('?');
             stream_target.push_str(q);
         }
@@ -117,7 +147,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_rtmp_and_rtmps_urls_with_queries_and_multi_segment_apps() {
+    fn parses_targets_without_copying_query_into_tc_url_or_diagnostics() {
         let t1 = RtmpTargetUrl::parse("rtmp://127.0.0.1:19350/live/camera_01?token=abc").unwrap();
         assert!(!t1.is_tls);
         assert_eq!(t1.host, "127.0.0.1");
@@ -126,11 +156,19 @@ mod tests {
         assert_eq!(t1.tc_url, "rtmp://127.0.0.1:19350/live");
         assert_eq!(t1.stream_target, "camera_01?token=abc");
 
-        let t2 = RtmpTargetUrl::parse("rtmps://ingest.example.com/org/room1/stream_hd").unwrap();
+        assert!(!format!("{t1:?}").contains("abc"));
+        let err = RtmpTargetUrl::parse("rtmp://host/live?token=PRIVATE").unwrap_err();
+        assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+        assert!(RtmpTargetUrl::parse("rtmp://host/live/extra/stream").is_err());
+        let reconnect = ReconnectTarget::parse("rtmp://host/live?token=PRIVATE").unwrap();
+        assert_eq!(reconnect.as_url().as_str(), "rtmp://host/live");
+        assert!(!format!("{reconnect:?}").contains("rtmp://"));
+
+        let t2 = RtmpTargetUrl::parse("rtmps://ingest.example.com/org/stream_hd").unwrap();
         assert!(t2.is_tls);
         assert_eq!(t2.port, 443);
-        assert_eq!(t2.app, "org/room1");
-        assert_eq!(t2.tc_url, "rtmps://ingest.example.com/org/room1");
+        assert_eq!(t2.app, "org");
+        assert_eq!(t2.tc_url, "rtmps://ingest.example.com/org");
         assert_eq!(t2.stream_target, "stream_hd");
     }
 }

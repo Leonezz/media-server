@@ -13,8 +13,12 @@ crate-type = ["lib"]
 tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing"]
 
 [dependencies]
+base64 = { workspace = true }
+stream-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 url = { workspace = true }
+percent-encoding = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, optional = true }

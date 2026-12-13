@@ -9,7 +9,7 @@ use codec_common::{
 };
 use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
 use rtp_session::clock::ClockAnchor;
-use server_utils::contracts::webrtc::{IceMode, WebRtcPatchPayload};
+use server_utils::contracts::webrtc::IceMode;
 use stream_center::gop::MediaFrame;
 use stun_formats::{
     attributes::{
@@ -393,10 +393,7 @@ fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
             obs,
         )
         .unwrap();
-        assert!(
-            peer.handle_patch(now, None, WebRtcPatchPayload::AnswerSdp("invalid".into()))
-                .is_err()
-        );
+        assert!(peer.prepare_answer(None, "invalid").is_err());
         assert!(peer.negotiated.remote_ufrag.is_empty());
         for ssrc in [audio, video, rtx] {
             assert!(
@@ -404,8 +401,9 @@ fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
                 "offer was registered before answer"
             );
         }
-        peer.handle_patch(now, None, WebRtcPatchPayload::AnswerSdp(answer.local_sdp))
-            .unwrap();
+        let accepted = peer.prepare_answer(None, &answer.local_sdp).unwrap();
+        assert!(peer.negotiated.remote_ufrag.is_empty());
+        peer.commit_answer(now, accepted).unwrap();
         assert_eq!(peer.mux_engine.has_track(video), want_video);
         assert_eq!(peer.mux_engine.has_track(rtx), want_video);
         assert_eq!(peer.mux_engine.has_track(audio), !want_video);

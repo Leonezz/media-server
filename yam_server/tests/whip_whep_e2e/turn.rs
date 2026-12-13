@@ -14,7 +14,7 @@ pub(super) async fn relay_only() {
     use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
     use observability::ObservabilityHub;
     use server_utils::{
-        auth::{AuthCredential, AuthDecision, AuthMiddleware},
+        auth::{AuthMiddleware, StunAuthError, StunCredential},
         contracts::webrtc::{IceMode, IceServerConfig},
     };
     use turn_server::server::TurnServer;
@@ -26,20 +26,13 @@ pub(super) async fn relay_only() {
     struct TurnLongTermAuth;
 
     impl AuthMiddleware for TurnLongTermAuth {
-        fn authenticate<'a>(
-            &'a self,
-            _request: &'a server_utils::auth::AuthRequest,
-        ) -> server_utils::auth::AuthFuture<'a> {
-            Box::pin(async { AuthDecision::unauthorized("turn long-term credentials required") })
-        }
-
         fn authenticate_stun<'a>(
             &'a self,
-            request: &'a server_utils::auth::AuthRequest,
+            request: &'a server_utils::auth::StunAuthRequest,
         ) -> server_utils::auth::StunAuthFuture<'a> {
             Box::pin(async move {
                 match &request.credential {
-                    AuthCredential::Stun {
+                    StunCredential {
                         username: Some(u), ..
                     } if u == "alice" => Ok(Some(
                         server_utils::auth::StunSecret::long_term_from_password(
@@ -49,11 +42,7 @@ pub(super) async fn relay_only() {
                             "secret",
                         ),
                     )),
-                    _ => Err(AuthDecision::stun_challenge(
-                        "missing credentials",
-                        "yams.local",
-                        "nonce-e2e",
-                    )),
+                    _ => Err(StunAuthError::challenge("yams.local", "nonce-e2e")),
                 }
             })
         }

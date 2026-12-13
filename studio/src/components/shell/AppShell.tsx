@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Button, Popover, PopoverContent, PopoverTrigger } from '@/components/ui/primitives';
 import { resolveEndpoints } from '@/core/api-client';
+import { validHttpBase } from '@/core/media/media-request';
 import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { CommandPalette } from './CommandPalette';
@@ -55,7 +56,7 @@ export function AppShell() {
 
   const handleAddServer = () => {
     const trimmed = newUrl.trim();
-    if (!trimmed) return;
+    if (!validHttpBase(trimmed)) return;
     upsertTarget({
       id: `srv-${Date.now()}`,
       name: newName.trim() || trimmed.replace(/^https?:\/\//, ''),
@@ -209,10 +210,13 @@ export function AppShell() {
                       placeholder="http://127.0.0.1:8000"
                       className="flex-1 h-7 px-2 rounded bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
                     />
-                    <Button size="xs" variant="primary" onClick={handleAddServer}>
+                    <Button size="xs" variant="primary" disabled={!validHttpBase(newUrl)} onClick={handleAddServer}>
                       切换
                     </Button>
                   </div>
+                  {newUrl && !validHttpBase(newUrl) && (
+                    <p className="text-xs text-amber-300">请输入不含凭据、查询参数或片段的 HTTP(S) 地址</p>
+                  )}
                 </div>
               </div>
             </PopoverContent>

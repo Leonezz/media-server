@@ -9,7 +9,12 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+test-support = []
+
 [dependencies]
+stream-types = { workspace = true }
+futures = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
