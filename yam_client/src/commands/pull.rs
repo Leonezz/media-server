@@ -1,13 +1,14 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{GlobalOpts, OutputFormat, PullArgs},
+    cli::{FileOutputFormat, GlobalOpts, OutputFormat, PullArgs},
     commands::spawn_ctrl_c_cancel,
     errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_fanout_pump,
         sinks::{
             flv::spawn_flv_file_sink,
+            mp4::{detect_output_format, spawn_fmp4_sink, spawn_mp4_file_sink},
             stats::{evaluate_assertions, spawn_stats_sink},
         },
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
@@ -47,7 +48,13 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         "stats"
     })];
     if let Some(path) = &args.output {
-        sinks.push(spawn_flv_file_sink(path.clone(), args.flv_mode));
+        let target = path.to_string_lossy();
+        let sink = match detect_output_format(&target, args.out_format)? {
+            FileOutputFormat::Flv => spawn_flv_file_sink(path.clone(), args.flv_mode),
+            FileOutputFormat::Mp4 => spawn_mp4_file_sink(path.clone()),
+            FileOutputFormat::Fmp4 => spawn_fmp4_sink(target.into_owned()),
+        };
+        sinks.push(sink);
     }
 
     let timeout_guard = args.timeout.map(|t| {
@@ -69,6 +76,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
 pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
     let format = global.format;
     let assertions = args.assertions.clone();
+    let writes_to_stdout = args.output.as_deref() == Some(std::path::Path::new("-"));
     let report = execute(global, args).await?;
     let stats = report.sinks[0].stats.as_ref();
 
@@ -84,11 +92,16 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
                 "assertions_passed": assertion_res.is_ok(),
                 "assertion_failures": assertion_res.as_ref().err(),
             });
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            let json = serde_json::to_string_pretty(&out)?;
+            if writes_to_stdout {
+                eprintln!("{json}");
+            } else {
+                println!("{json}");
+            }
         }
         OutputFormat::Text => {
             if let Some(s) = stats {
-                println!(
+                let summary = format!(
                     "pull complete: source={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
                     report.source.kind,
                     s.ttff_ms,
@@ -101,14 +114,25 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
                     s.bytes_total,
                     report.elapsed_ms,
                 );
+                if writes_to_stdout {
+                    eprintln!("{summary}");
+                } else {
+                    println!("{summary}");
+                }
             }
-            if let Some(flv_sink) = report.sinks.get(1) {
-                println!(
-                    "flv capture: file={} frames={} bytes={}",
-                    flv_sink.target.as_deref().unwrap_or("-"),
-                    flv_sink.frames_consumed,
-                    flv_sink.bytes_sent,
+            if let Some(capture_sink) = report.sinks.get(1) {
+                let capture_line = format!(
+                    "{} capture: target={} frames={} bytes={}",
+                    capture_sink.kind,
+                    capture_sink.target.as_deref().unwrap_or("-"),
+                    capture_sink.frames_consumed,
+                    capture_sink.bytes_sent,
                 );
+                if writes_to_stdout {
+                    eprintln!("{capture_line}");
+                } else {
+                    println!("{capture_line}");
+                }
             }
         }
     }

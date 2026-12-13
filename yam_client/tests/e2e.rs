@@ -227,6 +227,7 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
                 source: pull_url,
                 protocol: None,
                 output: Some(flv_out.clone()),
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -330,6 +331,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             input: push_src_url,
             outputs: vec![rtsp_relay_url.clone(), flv_out.display().to_string()],
             in_format: None,
+            out_format: None,
             in_protocol: None,
             out_protocol: None,
             loop_input: false,
@@ -359,6 +361,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
                 source: rtsp_relay_url,
                 protocol: None,
                 output: None,
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -739,6 +742,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             input: mp4_path.display().to_string(),
             outputs: vec![flv_out.display().to_string()],
             in_format: None,
+            out_format: None,
             in_protocol: None,
             out_protocol: None,
             loop_input: false,
@@ -803,6 +807,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                 source: pull_url,
                 protocol: None,
                 output: None,
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -1170,6 +1175,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             input: fmp4_path.display().to_string(),
             outputs: vec![flv_out.display().to_string()],
             in_format: None,
+            out_format: None,
             in_protocol: None,
             out_protocol: None,
             loop_input: false,
@@ -1238,6 +1244,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                 source: pull_url,
                 protocol: None,
                 output: None,
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -1280,5 +1287,161 @@ async fn e2e_fmp4_input_push_and_pipe() {
     assert_eq!(push_rep.source.kind, "mp4");
     assert!(push_rep.frames_forwarded >= 20);
 
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe_mp4 = dir.path().join("pipe_out.mp4");
+    let pipe_m4s = dir.path().join("pipe_out.m4s");
+
+    // 1. Offline pipe from synthetic -> simultaneous standard MP4 + fragmented MP4 outputs.
+    let pipe_rep = commands::pipe::execute(
+        GlobalOpts::default(),
+        PipeArgs {
+            input: "synthetic".into(),
+            outputs: vec![
+                pipe_mp4.display().to_string(),
+                pipe_m4s.display().to_string(),
+            ],
+            in_format: None,
+            out_format: None,
+            in_protocol: None,
+            out_protocol: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            duration: Some(Duration::from_millis(1500)),
+            max_frames: None,
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pipe_rep.sinks.len(), 2);
+    assert_eq!(pipe_rep.sinks[0].kind, "mp4-file");
+    assert_eq!(pipe_rep.sinks[1].kind, "fmp4-file");
+
+    for (path, expect_fragmented) in [(&pipe_mp4, false), (&pipe_m4s, true)] {
+        let file = std::fs::File::open(path).unwrap();
+        let mut demux = mp4_adapter::demux::Mp4Demuxer::open(
+            file,
+            mp4_adapter::demux::Mp4DemuxConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(demux.file_info().is_fragmented, expect_fragmented);
+        let mut video = 0usize;
+        let mut audio = 0usize;
+        while let Some(frame) = demux.next_frame().unwrap() {
+            match frame {
+                media_core::MediaFrame::Video { .. } => video += 1,
+                media_core::MediaFrame::Audio { .. } => audio += 1,
+                _ => {}
+            }
+        }
+        assert!(video > 5, "expected video samples in {}", path.display());
+        assert!(audio > 5, "expected audio samples in {}", path.display());
+    }
+
+    // 2. Live push + pull recording directly to `.mp4`.
+    let srv = TestServer::start().await;
+    let push_url = format!("rtmp://127.0.0.1:{}/live/e2e_pull_mp4", srv.rtmp_port);
+    let push_handle = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: push_url,
+            protocol: None,
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_pull_mp4").await;
+
+    let pull_mp4 = dir.path().join("live_pull.mp4");
+    let pull_url = format!(
+        "http://127.0.0.1:{}/live_stream/v1/live/e2e_pull_mp4.flv?flv=enhanced",
+        srv.http_port
+    );
+    let pull_rep = timeout(
+        Duration::from_secs(8),
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: pull_url,
+                protocol: None,
+                output: Some(pull_mp4.clone()),
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: false,
+                duration: Some(Duration::from_millis(1200)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(3000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(pull_rep.sinks[1].kind, "mp4-file");
+    assert!(pull_rep.sinks[1].bytes_sent > 100);
+
+    let file = std::fs::File::open(&pull_mp4).unwrap();
+    let mut demux =
+        mp4_adapter::demux::Mp4Demuxer::open(file, mp4_adapter::demux::Mp4DemuxConfig::default())
+            .unwrap();
+    assert!(!demux.file_info().is_fragmented);
+    assert!(demux.file_info().total_video_samples >= 5);
+    assert!(demux.file_info().total_audio_samples >= 5);
+    let mut v_cnt = 0usize;
+    while let Some(frame) = demux.next_frame().unwrap() {
+        if matches!(frame, media_core::MediaFrame::Video { .. }) {
+            v_cnt += 1;
+        }
+    }
+    assert!(v_cnt >= 5);
+
+    let _ = push_handle.await;
     srv.shutdown().await;
 }

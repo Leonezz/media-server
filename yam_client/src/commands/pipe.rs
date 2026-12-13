@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{FileInputFormat, GlobalOpts, OutputFormat, PipeArgs},
+    cli::{FileInputFormat, FileOutputFormat, GlobalOpts, OutputFormat, PipeArgs},
     commands::spawn_ctrl_c_cancel,
     errors::ClientResult,
     pipeline::{
         PipelineReport, run_fanout_pump,
         sinks::{
             flv::spawn_flv_file_sink,
+            mp4::{detect_output_format, spawn_fmp4_sink, spawn_mp4_file_sink},
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
             stats::spawn_stats_sink,
         },
@@ -112,7 +113,12 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                 cancel.clone(),
             ));
         } else {
-            sinks.push(spawn_flv_file_sink(PathBuf::from(output), args.flv_mode));
+            let sink = match detect_output_format(output, args.out_format)? {
+                FileOutputFormat::Flv => spawn_flv_file_sink(PathBuf::from(output), args.flv_mode),
+                FileOutputFormat::Mp4 => spawn_mp4_file_sink(PathBuf::from(output)),
+                FileOutputFormat::Fmp4 => spawn_fmp4_sink(output.clone()),
+            };
+            sinks.push(sink);
         }
     }
 
@@ -123,27 +129,43 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
 
 pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
     let format = global.format;
+    let writes_to_stdout = args.outputs.iter().any(|o| o == "-");
     let report = execute(global, args).await?;
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let json = serde_json::to_string_pretty(&report)?;
+            if writes_to_stdout {
+                eprintln!("{json}");
+            } else {
+                println!("{json}");
+            }
         }
         OutputFormat::Text => {
-            println!(
+            let summary = format!(
                 "pipe complete: source={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
                 report.source.kind,
                 report.sinks.len(),
                 report.frames_forwarded,
                 report.elapsed_ms,
             );
+            if writes_to_stdout {
+                eprintln!("{summary}");
+            } else {
+                println!("{summary}");
+            }
             for (idx, sink) in report.sinks.iter().enumerate() {
-                println!(
+                let sink_line = format!(
                     "  sink[{idx}]: kind={} target={} frames={} bytes={}",
                     sink.kind,
                     sink.target.as_deref().unwrap_or("-"),
                     sink.frames_consumed,
                     sink.bytes_sent,
                 );
+                if writes_to_stdout {
+                    eprintln!("{sink_line}");
+                } else {
+                    println!("{sink_line}");
+                }
             }
         }
     }

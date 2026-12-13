@@ -131,6 +131,13 @@ pub enum FileInputFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FileOutputFormat {
+    Flv,
+    Mp4,
+    Fmp4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PaceMode {
     Realtime,
     Asap,
@@ -379,11 +386,15 @@ pub struct PullArgs {
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
-    /// Optional FLV output file path
-    #[arg(short, long, value_name = "FILE.FLV")]
+    /// Optional output file path (`.flv`, `.mp4`, `.m4s`, or `-` for stdout fMP4)
+    #[arg(short, long, value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
 
-    /// FLV muxing mode when writing `-o/--output`
+    /// Override output container format when writing `-o/--output` (default: auto-detect, `-`=fmp4)
+    #[arg(long, value_enum)]
+    pub out_format: Option<FileOutputFormat>,
+
+    /// FLV muxing mode when writing FLV `-o/--output`
     #[arg(long, value_enum, default_value_t = FlvOutputMode::Enhanced)]
     pub flv_mode: FlvOutputMode,
 
@@ -461,13 +472,17 @@ pub struct PipeArgs {
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 
-    /// Output destination (`file.flv`, `stats`, `discard`, or live push URL; repeatable)
+    /// Output destination (`file.flv`, `file.mp4`, `file.m4s`, `-` for stdout fMP4, `stats`, `discard`, or live push URL; repeatable)
     #[arg(short, long = "output", required = true, value_name = "OUTPUT")]
     pub outputs: Vec<String>,
 
     /// Override container format for local file or stdin (`-`) input (default: auto-detect, stdin=flv)
     #[arg(long, value_enum)]
     pub in_format: Option<FileInputFormat>,
+
+    /// Override container format for local file or stdout (`-`) outputs (default: auto-detect, `-`=fmp4)
+    #[arg(long, value_enum)]
+    pub out_format: Option<FileOutputFormat>,
 
     /// Override input URL protocol detection
     #[arg(long, value_enum)]
@@ -810,6 +825,10 @@ mod tests {
             "h264",
             "--min-video-frames",
             "30",
+            "-o",
+            "/tmp/out.mp4",
+            "--out-format",
+            "mp4",
         ])
         .unwrap();
         let Command::Pull(q) = pull.command else {
@@ -819,6 +838,7 @@ mod tests {
         assert_eq!(q.switch_layer_after[0].rid, "h");
         assert_eq!(q.switch_layer_after[0].after, Duration::from_millis(1500));
         assert_eq!(q.assertions.min_video_frames, Some(30));
+        assert_eq!(q.out_format, Some(FileOutputFormat::Mp4));
 
         let pipe = ClientCli::try_parse_from([
             "yam_client",
@@ -828,13 +848,16 @@ mod tests {
             "-o",
             "rtmp://127.0.0.1:1935/live/cam",
             "-o",
-            "/tmp/out.flv",
+            "-",
+            "--out-format",
+            "fmp4",
         ])
         .unwrap();
         let Command::Pipe(pi) = pipe.command else {
             panic!();
         };
         assert_eq!(pi.outputs.len(), 2);
+        assert_eq!(pi.out_format, Some(FileOutputFormat::Fmp4));
 
         let matrix = ClientCli::try_parse_from([
             "yam_client",

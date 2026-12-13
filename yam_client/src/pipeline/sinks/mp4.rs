@@ -1,0 +1,257 @@
+use std::{
+    fs::File,
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use media_core::MediaFrame;
+use mp4_adapter::{
+    errors::Mp4AdapterError,
+    mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4MuxStats, Mp4Muxer},
+};
+use tokio::sync::mpsc;
+
+use crate::{
+    cli::FileOutputFormat,
+    errors::{ClientError, ClientResult},
+    pipeline::{MediaSinkHandle, SinkReport},
+};
+
+/// Resolve the output container format from `target` (`"-"` or file path) and optional explicit `--out-format`.
+pub fn detect_output_format(
+    target: &str,
+    explicit: Option<FileOutputFormat>,
+) -> ClientResult<FileOutputFormat> {
+    if target == "-" {
+        return match explicit {
+            None | Some(FileOutputFormat::Fmp4) => Ok(FileOutputFormat::Fmp4),
+            Some(FileOutputFormat::Mp4) => Err(ClientError::InvalidArgument(
+                "stdout output '-' cannot write standard seekable MP4; use '--out-format fmp4'"
+                    .to_owned(),
+            )),
+            Some(FileOutputFormat::Flv) => Err(ClientError::InvalidArgument(
+                "stdout output '-' only supports streaming 'fmp4'".to_owned(),
+            )),
+        };
+    }
+
+    if let Some(fmt) = explicit {
+        return Ok(fmt);
+    }
+
+    if let Some(ext) = Path::new(target).extension().and_then(|e| e.to_str()) {
+        return match ext.to_ascii_lowercase().as_str() {
+            "m4s" | "fmp4" | "cmfv" | "cmfa" => Ok(FileOutputFormat::Fmp4),
+            "mp4" | "m4v" | "m4a" | "mov" => Ok(FileOutputFormat::Mp4),
+            _ => Ok(FileOutputFormat::Flv),
+        };
+    }
+
+    Ok(FileOutputFormat::Flv)
+}
+
+/// Spawn a standard seekable MP4 file sink (`ftyp` + `mdat` + `moov`).
+pub fn spawn_mp4_file_sink(path: PathBuf) -> MediaSinkHandle {
+    let (tx, mut rx) = mpsc::channel::<MediaFrame>(128);
+    let task = tokio::spawn(async move {
+        let join = tokio::task::spawn_blocking(move || -> ClientResult<SinkReport> {
+            let started = Instant::now();
+            let file = File::create(&path)?;
+            let writer = BufWriter::new(file);
+            let mut muxer = Mp4Muxer::new(writer);
+            let mut frames_consumed = 0u64;
+
+            while let Some(frame) = rx.blocking_recv() {
+                if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
+                    frames_consumed += 1;
+                }
+                muxer.write_frame(&frame)?;
+            }
+
+            let stats = match muxer.finish() {
+                Ok(stats) => stats,
+                Err(Mp4AdapterError::NoSupportedTracks) if frames_consumed == 0 => {
+                    Mp4MuxStats::default()
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            Ok(SinkReport {
+                kind: "mp4-file".into(),
+                target: Some(path.display().to_string()),
+                frames_consumed,
+                bytes_sent: stats.bytes_written,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                stats: None,
+                detail: None,
+            })
+        });
+
+        match join.await {
+            Ok(res) => res,
+            Err(err) => Err(ClientError::Encoder(format!(
+                "mp4 sink task panicked: {err}"
+            ))),
+        }
+    });
+
+    MediaSinkHandle { tx, task }
+}
+
+/// Spawn a non-seekable streaming fMP4 sink targeting either a file or stdout (`"-"`).
+pub fn spawn_fmp4_sink(target: String) -> MediaSinkHandle {
+    let (tx, mut rx) = mpsc::channel::<MediaFrame>(128);
+    let task = tokio::spawn(async move {
+        let join = tokio::task::spawn_blocking(move || -> ClientResult<SinkReport> {
+            let started = Instant::now();
+            let is_stdout = target == "-";
+            let kind = if is_stdout {
+                "fmp4-stdout"
+            } else {
+                "fmp4-file"
+            };
+            let writer: Box<dyn Write> = if is_stdout {
+                Box::new(BufWriter::new(io::stdout().lock()))
+            } else {
+                Box::new(BufWriter::new(File::create(&target)?))
+            };
+
+            let mut muxer = Fmp4Muxer::new(writer, Fmp4MuxConfig::default());
+            let mut frames_consumed = 0u64;
+
+            while let Some(frame) = rx.blocking_recv() {
+                if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
+                    frames_consumed += 1;
+                }
+                muxer.write_frame(&frame)?;
+            }
+
+            let stats = match muxer.finish() {
+                Ok(stats) => stats,
+                Err(Mp4AdapterError::NoSupportedTracks) if frames_consumed == 0 => {
+                    Mp4MuxStats::default()
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            Ok(SinkReport {
+                kind: kind.into(),
+                target: Some(target),
+                frames_consumed,
+                bytes_sent: stats.bytes_written,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                stats: None,
+                detail: Some(serde_json::json!({
+                    "fragments_written": stats.fragments_written
+                })),
+            })
+        });
+
+        match join.await {
+            Ok(res) => res,
+            Err(err) => Err(ClientError::Encoder(format!(
+                "fmp4 sink task panicked: {err}"
+            ))),
+        }
+    });
+
+    MediaSinkHandle { tx, task }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_util::sync::CancellationToken;
+
+    use crate::{
+        cli::{PaceMode, SyntheticArgs},
+        pipeline::{
+            sinks::stats::spawn_stats_sink,
+            sources::{
+                mp4::{Mp4SourceConfig, spawn_mp4_source},
+                synthetic::spawn_synthetic_source,
+            },
+        },
+    };
+
+    use super::*;
+
+    #[test]
+    fn detects_output_container_formats() {
+        assert_eq!(
+            detect_output_format("/tmp/out.flv", None).unwrap(),
+            FileOutputFormat::Flv
+        );
+        assert_eq!(
+            detect_output_format("/tmp/out.mp4", None).unwrap(),
+            FileOutputFormat::Mp4
+        );
+        assert_eq!(
+            detect_output_format("/tmp/out.m4s", None).unwrap(),
+            FileOutputFormat::Fmp4
+        );
+        assert_eq!(
+            detect_output_format("/tmp/out.bin", Some(FileOutputFormat::Fmp4)).unwrap(),
+            FileOutputFormat::Fmp4
+        );
+        assert_eq!(
+            detect_output_format("-", None).unwrap(),
+            FileOutputFormat::Fmp4
+        );
+        assert!(detect_output_format("-", Some(FileOutputFormat::Mp4)).is_err());
+        assert!(detect_output_format("-", Some(FileOutputFormat::Flv)).is_err());
+    }
+
+    #[tokio::test]
+    async fn mp4_and_fmp4_sinks_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4_path = dir.path().join("capture.mp4");
+        let fmp4_path = dir.path().join("capture.m4s");
+
+        let cancel = CancellationToken::new();
+        let src = spawn_synthetic_source(SyntheticArgs::default(), cancel.clone()).unwrap();
+        let mp4_sink = spawn_mp4_file_sink(mp4_path.clone());
+        let fmp4_sink = spawn_fmp4_sink(fmp4_path.display().to_string());
+
+        let report = crate::pipeline::run_fanout_pump(
+            src,
+            vec![mp4_sink, fmp4_sink],
+            Some(std::time::Duration::from_millis(450)),
+            None,
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.sinks[0].kind, "mp4-file");
+        assert!(report.sinks[0].frames_consumed > 0);
+        assert!(report.sinks[0].bytes_sent > 0);
+        assert_eq!(report.sinks[1].kind, "fmp4-file");
+        assert!(report.sinks[1].frames_consumed > 0);
+        assert!(report.sinks[1].bytes_sent > 0);
+
+        for file_path in [mp4_path, fmp4_path] {
+            let cancel_read = CancellationToken::new();
+            let src_read = spawn_mp4_source(
+                Mp4SourceConfig {
+                    input: file_path.display().to_string(),
+                    loop_input: false,
+                    pace: PaceMode::Asap,
+                    video_track_id: None,
+                    audio_track_id: None,
+                },
+                cancel_read.clone(),
+            )
+            .unwrap();
+            let stats = spawn_stats_sink("stats");
+            let read_rep =
+                crate::pipeline::run_fanout_pump(src_read, vec![stats], None, None, cancel_read)
+                    .await
+                    .unwrap();
+            let snap = read_rep.sinks[0].stats.as_ref().unwrap();
+            assert_eq!(snap.video_codec.as_deref(), Some("H264"));
+            assert_eq!(snap.audio_codec.as_deref(), Some("OPUS"));
+            assert!(snap.video_frames > 0);
+            assert!(snap.audio_frames > 0);
+        }
+    }
+}
