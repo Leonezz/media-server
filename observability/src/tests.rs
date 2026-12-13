@@ -320,11 +320,17 @@ fn subscriber_catches_up_and_advances_over_filtered_records() {
                 .unwrap();
             let first = rx.recv().await.unwrap();
             crate::obs_event!(hub.events(), Info, "test", "excluded");
+            assert!(!first.cursor.ends_with(".0"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), rx.recv())
+                    .await
+                    .is_err()
+            );
+            crate::obs_event!(hub.events(), Info, "test", "included");
             let second = rx.recv().await.unwrap();
             assert_ne!(first.cursor, second.cursor);
-            assert!(second.events.is_empty());
-            crate::obs_event!(hub.events(), Info, "test", "included");
-            assert_eq!(rx.recv().await.unwrap().events[0].seq, 2);
+            assert!(!second.cursor.ends_with(".2"));
+            assert_eq!(second.events[0].seq, 2);
         });
 }
 
@@ -362,4 +368,24 @@ fn test_prometheus_exposition() {
 fn test_snapshot_json_schema_generation() {
     let schema = crate::snapshot_json_schema::<DummySnapshot>();
     assert!(schema.is_object());
+}
+
+#[cfg(feature = "enabled")]
+#[test]
+fn instance_history_and_snapshots_share_local_sequence_numbers() {
+    let hub = ObservabilityHub::with_defaults();
+    let guard = hub.register_simple("one", DummySessionNode::default());
+    let instance = hub.get_node(None, "one", false).unwrap().meta.instance_id;
+    for _ in 0..2 {
+        crate::obs_event!(hub.events(), Info, "test", "unrelated");
+        crate::obs_event!(guard.events(), Info, "test", "visible");
+    }
+    let page = hub.read_events(&EventQuery {
+        instance_id: Some(instance.clone()),
+        ..Default::default()
+    });
+    let report = hub.get_instance(&instance).unwrap();
+    for events in [page.events, report.recent_events] {
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+    }
 }

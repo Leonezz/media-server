@@ -108,3 +108,33 @@ test('MoQ discovery rejects missing endpoints and malformed pins, and preserves 
   assert.deepEqual(active.hashes, pins);
   assert.deepEqual(resolveMoqEndpoint(host, { ...info, cert_sha256_hashes: [] }).hashes, []);
 });
+
+import { moqDiscovery, resolveEndpoints, YamsApiClient } from '../src/core/api-client.ts';
+
+test('discovery never assumes published protocols and uses the configured transport host', () => {
+  const server = { ...target, hostOverride: 'edge.example' };
+  const missing = resolveEndpoints(server, null);
+  assert.deepEqual([missing.rtmpPort, missing.rtspPort, missing.webrtcUdpPort], [0, 0, 0]);
+  assert.equal(missing.rtmpEnabled || missing.rtspEnabled || missing.webrtcEnabled, false);
+  const resolved = resolveEndpoints(server, {
+    http: { enabled: true, port: 8080 }, rtmp: { enabled: false, port: 1935 },
+    rtsp: { enabled: true, port: 0 }, webrtc_udp: { enabled: false, port: 0 },
+    moq: { enabled: true, port: 4433, webtransport_path: '/moq', cert_sha256_hashes: [] },
+  });
+  assert.equal(resolved.moqWebTransportUrl, 'https://edge.example:4433/moq');
+  assert.equal(resolved.rtmpEnabled || resolved.rtspEnabled, false);
+});
+
+test('scoped overview is optional and MoQ credentials stay on the active discovery target', async (t) => {
+  const server = { ...target, hostOverride: 'edge.example' };
+  const discovery = moqDiscovery(target.httpBaseUrl, server, 'scoped');
+  assert.equal(discovery.host, 'edge.example');
+  assert.throws(() => moqDiscovery('https://different.example', server, 'private'));
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.ok(url.startsWith(target.httpBaseUrl + 'rest/v1/'));
+    assert.equal(init.headers.Authorization, 'Bearer scoped');
+    return new Response('{}', { status: url.endsWith('overview') ? 403 : 200 });
+  });
+  await discovery.api.fetchServerInfo();
+  assert.equal(await new YamsApiClient(target.httpBaseUrl, 'scoped').fetchOverview(), null);
+});

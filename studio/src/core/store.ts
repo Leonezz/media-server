@@ -71,6 +71,7 @@ export interface StudioState {
   events: EventRecord[];
   eventCursor: string | null;
   generation: number;
+  discoveryRevision: number;
   accessDenied: boolean;
   eventGap: boolean;
   managementToken: string;
@@ -93,7 +94,7 @@ export interface StudioState {
   setServerInfo: (info: ServerProtocolsInfo | null, reachable: boolean, err?: string | null) => void;
   setSseStatus: (status: SseStatus) => void;
   ingestSnapshotBatch: (payload: {
-    overview: OverviewReport;
+    overview: OverviewReport | null;
     streams: NodeReport<StreamSnapshot>[];
     sessions: NodeReport[];
   }) => void;
@@ -132,6 +133,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   events: [],
   eventCursor: null,
   generation: 0,
+  discoveryRevision: 0,
   accessDenied: false,
   eventGap: false,
   managementToken: '',
@@ -198,7 +200,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const next = applyPage(state, generation, expected, page);
       if (next === state) return state;
       if (page.status === 'reset') {
-        return { ...next, streams: [], sessions: [], overview: null, selectedNodeKey: null, eventGap: false };
+        return { ...next, serverInfo: null, discoveryRevision: state.discoveryRevision + 1, streams: [], sessions: [], overview: null, selectedNodeKey: null, eventGap: false };
       }
       return { ...next, eventGap: state.eventGap || page.status === 'gap' };
     }),

@@ -19,6 +19,9 @@ pub struct EventRecord {
     #[serde(with = "sequence")]
     #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub seq: u64,
+    #[serde(skip)]
+    #[cfg(feature = "enabled")]
+    pub(crate) instance_seq: u64,
     pub timestamp_unix_ms: u64,
     pub last_seen_unix_ms: u64,
     pub level: EventLevel,
@@ -132,6 +135,9 @@ mod imp {
     #[derive(Debug, Default)]
     struct Log {
         next: u64,
+        // Only live, registered instances have counters. Retained events
+        // carry their local number after the registration has been sealed.
+        instance_sequences: HashMap<String, u64>,
         ring: VecDeque<(Arc<EventRecord>, usize)>,
         bytes: usize,
         stats: EventStats,
@@ -208,8 +214,11 @@ mod imp {
             {
                 log.stats.observed += 1;
                 store.commit(&mut log, record);
+                log.instance_sequences.remove(&instance.id);
                 drop(log);
                 tracing::event!(target: super::EVENT_TARGET,tracing::Level::INFO,domain,kind);
+            } else {
+                log.instance_sequences.remove(&instance.id);
             }
         }
 
@@ -268,6 +277,7 @@ mod imp {
             Some(EventRecord {
                 runtime_id: store.runtime_id.clone(),
                 seq: 0,
+                instance_seq: 0,
                 timestamp_unix_ms: unix,
                 last_seen_unix_ms: unix,
                 level,
@@ -353,6 +363,11 @@ mod imp {
             }
             log.bytes += size;
             log.next = rec.seq;
+            if let Some(id) = &rec.instance_id {
+                let seq = log.instance_sequences.entry(id.clone()).or_default();
+                *seq += 1;
+                rec.instance_seq = *seq;
+            }
             log.ring.push_back((Arc::new(rec), size));
             self.changed.send_replace(log.next);
         }
@@ -424,6 +439,14 @@ mod imp {
             self.commit(log, rec);
             if can_group
                 && log.next != seq
+                && log.windows.len() == MAX_GROUPS
+                && let Some(index) = log.windows.iter().position(|(_, r)| r.occurrences == 0)
+            {
+                // A one-off diagnostic must not displace an accumulated summary.
+                log.windows.remove(index);
+            }
+            if can_group
+                && log.next != seq
                 && log.windows.len() < MAX_GROUPS
                 && let Some((r, _)) = log.ring.back()
             {
@@ -450,22 +473,26 @@ mod imp {
             };
             self.flush_due(&mut log, now_ms());
             let mut status = PageStatus::Ok;
-            let after = q
-                .cursor
-                .as_deref()
-                .and_then(|s| s.strip_prefix(&prefix))
-                .and_then(|v| v.parse::<u64>().ok());
-            if q.cursor.is_some() && after.is_none_or(|v| v > log.next) {
-                status = PageStatus::Reset;
-            } else if let Some(n) = after
-                && log
-                    .ring
-                    .front()
-                    .is_some_and(|(r, _)| r.seq.saturating_sub(1) > n)
-            {
-                log.stats.gaps += 1;
-                status = PageStatus::Gap;
-            }
+            // Only the bounded ring and its immediate predecessor are valid
+            // resume positions. Expose a scoped opaque ID, never the offset.
+            let token = |position: u64| self.salt.hash_one((scope, position));
+            let after = q.cursor.as_deref().and_then(|cursor| {
+                let Some(id) = cursor
+                    .strip_prefix(&prefix)
+                    .filter(|s| s.len() == 16)
+                    .and_then(|s| u64::from_str_radix(s, 16).ok())
+                else {
+                    status = PageStatus::Reset;
+                    return None;
+                };
+                let start = log.next - log.ring.len() as u64;
+                let position = (start..=log.next).rev().find(|&n| token(n) == id);
+                if position.is_none() {
+                    log.stats.gaps += 1;
+                    status = PageStatus::Gap;
+                }
+                position
+            });
             let matches = |r: &EventRecord| {
                 q.min_level.is_none_or(|v| r.level >= v)
                     && q.domain.as_ref().is_none_or(|v| v == &r.domain)
@@ -510,8 +537,17 @@ mod imp {
             drop(log);
             EventPage {
                 status,
-                events: records.into_iter().map(|r| r.as_ref().clone()).collect(),
-                cursor: format!("{prefix}{scanned}"),
+                events: records
+                    .into_iter()
+                    .map(|r| {
+                        let mut record = r.as_ref().clone();
+                        if q.instance_id.is_some() {
+                            record.seq = record.instance_seq;
+                        }
+                        record
+                    })
+                    .collect(),
+                cursor: format!("{prefix}{:016x}", token(scanned)),
                 has_more,
             }
         }
@@ -538,20 +574,31 @@ mod imp {
             loop {
                 self.changed.borrow_and_update();
                 let page = self.store.read(&self.query);
-                if self.initial || self.query.cursor.as_deref() != Some(&page.cursor) {
+                self.query.cursor = Some(page.cursor.clone());
+                if self.initial || page.status != PageStatus::Ok || !page.events.is_empty() {
                     self.initial = false;
-                    self.query.cursor = Some(page.cursor.clone());
                     return Some(page);
                 }
-                if tokio::time::timeout(
-                    Duration::from_millis(self.store.config.coalesce_window_ms.clamp(50, 1000)),
-                    self.changed.changed(),
-                )
-                .await
-                .is_ok_and(|r| r.is_err())
-                {
-                    return None;
-                }
+                // Advance the private scan position on unrelated writes. Only
+                // arm a timer when a real aggregation window needs flushing.
+                let due = self
+                    .store
+                    .inner
+                    .lock()
+                    .ok()?
+                    .windows
+                    .front()
+                    .map(|(at, _)| *at);
+                let changed = if let Some(due) = due {
+                    let wait = Duration::from_millis(due.saturating_sub(now_ms()));
+                    match tokio::time::timeout(wait, self.changed.changed()).await {
+                        Ok(result) => result,
+                        Err(_) => continue,
+                    }
+                } else {
+                    self.changed.changed().await
+                };
+                changed.ok()?;
             }
         }
     }

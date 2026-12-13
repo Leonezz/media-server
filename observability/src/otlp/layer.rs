@@ -255,8 +255,8 @@ impl OtlpRuntime {
         })
     }
 
-    pub async fn shutdown(self) {
-        if let Some((provider, _)) = self.0 {
+    pub async fn shutdown(mut self) {
+        if let Some((provider, _)) = self.0.take() {
             let result = tokio::task::spawn_blocking(move || {
                 provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
             })
@@ -264,6 +264,23 @@ impl OtlpRuntime {
             if !matches!(result, Ok(Ok(()))) {
                 crate::counter!("yams_trace_shutdown_failures_total").increment(1);
                 tracing::warn!("OTLP shutdown did not complete cleanly");
+            }
+        }
+    }
+}
+
+impl Drop for OtlpRuntime {
+    fn drop(&mut self) {
+        if let Some((provider, _)) = self.0.take() {
+            // SDK shutdown is synchronous, including the provider's Drop.
+            // Cancellation can drop this object on a Tokio worker or outside a runtime.
+            if let Err(error) = std::thread::Builder::new()
+                .name("yams-otlp-shutdown".into())
+                .spawn(move || {
+                    let _ = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
+                })
+            {
+                tracing::warn!(%error, "could not start OTLP shutdown worker");
             }
         }
     }

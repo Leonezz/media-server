@@ -201,6 +201,23 @@ fn collector_rejection_and_partial_success_are_accounted_without_poisoning_subse
 }
 
 #[test]
+fn dropping_runtime_releases_the_caller_before_collectors_finish() {
+    let (released, wait) = std::sync::mpsc::channel();
+    let (config, worker) = collector(1, move |_, stream| {
+        wait.recv_timeout(Duration::from_secs(2))
+            .expect("caller blocked in provider drop");
+        reply(stream, "200 OK", &[]);
+    });
+    runtime().block_on(async {
+        let telemetry = OtlpRuntime::start(config).await.unwrap();
+        with_layer(&telemetry, emit);
+        drop(telemetry);
+        released.send(()).unwrap();
+    });
+    assert_eq!(worker.join().unwrap().len(), 1);
+}
+
+#[test]
 fn unresponsive_collector_is_bounded_by_http_timeout() {
     let (config, worker) = collector(1, |_, stream| {
         thread::sleep(Duration::from_millis(500));

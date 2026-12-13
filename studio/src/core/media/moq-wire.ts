@@ -4,7 +4,8 @@
  * byte-for-byte aligned with YAMS `formats/moq`.
  */
 
-import { YamsApiClient } from '../api-client';
+import { moqDiscovery } from '../api-client';
+import { useStudioStore } from '../store';
 import { resolveMoqEndpoint, validHttpBase } from './media-request';
 
 export const MSG_SUBSCRIBE = 0x03;
@@ -524,8 +525,9 @@ export async function connectMoqSession(
 
   if (!validHttpBase(httpBaseUrl)) throw new Error('HTTP 服务地址无效');
   const signal = AbortSignal.timeout(12000);
-  const api = new YamsApiClient(httpBaseUrl);
-  const host = new URL(httpBaseUrl).hostname;
+  const { targets, activeTargetId, managementToken } = useStudioStore.getState();
+  const target = targets.find((entry) => entry.id === activeTargetId) ?? targets[0];
+  const { api, host } = moqDiscovery(httpBaseUrl, target, managementToken);
   for (let attempt = 0; ; attempt++) {
     const info = await api.fetchServerInfo(signal);
     const endpoint = resolveMoqEndpoint(host, info.moq);

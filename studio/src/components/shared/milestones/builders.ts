@@ -31,6 +31,11 @@ export interface FirstFrameTiming {
   atUnixMs?: number;
 }
 
+function eventOrder(a: EventRecord, b: EventRecord) {
+  return a.timestamp_unix_ms - b.timestamp_unix_ms ||
+    (a.runtime_id === b.runtime_id ? a.seq.length - b.seq.length || a.seq.localeCompare(b.seq) : 0);
+}
+
 export function findFirstEvent(
   events: EventRecord[],
   predicate: (e: EventRecord) => boolean,
@@ -38,7 +43,7 @@ export function findFirstEvent(
   let best: EventRecord | undefined;
   for (const ev of events) {
     if (!predicate(ev)) continue;
-    if (!best || ev.timestamp_unix_ms < best.timestamp_unix_ms) {
+    if (!best || eventOrder(ev, best) < 0) {
       best = ev;
     }
   }
@@ -68,7 +73,7 @@ export function mergeEntityEvents(
       instance.startsWith(ev.runtime_id + '.');
     if (direct || linked || signaling) bySeq.set(ev.runtime_id + '.' + ev.seq, ev);
   }
-  return Array.from(bySeq.values()).sort((a, b) => a.timestamp_unix_ms - b.timestamp_unix_ms);
+  return Array.from(bySeq.values()).sort(eventOrder);
 }
 
 export function buildMilestoneSteps(params: {

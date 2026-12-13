@@ -1,4 +1,4 @@
-import { readEventPages } from './event-feed';
+import { readEventPages } from './event-feed.ts';
 import type {
   CpuProfileReport,
   EventPage,
@@ -7,7 +7,7 @@ import type {
   ServerProtocolsInfo,
   StreamSnapshot,
 } from '@/types/observability';
-import { resolveMoqEndpoint, streamPath } from './media/media-request';
+import { resolveMoqEndpoint, streamPath } from './media/media-request.ts';
 
 export interface ServerTarget {
   id: string;
@@ -38,32 +38,40 @@ export function resolveEndpoints(
   target: ServerTarget,
   info: ServerProtocolsInfo | null,
 ): ResolvedEndpoints {
-  let parsedHost = '127.0.0.1';
-  let parsedHttpPort = 8000;
+  let parsedHost = '';
+  let parsedHttpPort = 0;
   try {
     const u = new URL(target.httpBaseUrl);
-    parsedHost = u.hostname || '127.0.0.1';
+    parsedHost = u.hostname;
     parsedHttpPort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
   } catch {
-    // fallback defaults
+    // Invalid targets have no discoverable ports.
   }
 
   const host = target.hostOverride?.trim() || parsedHost;
-  const moq = resolveMoqEndpoint(parsedHost, info?.moq);
+  const moq = resolveMoqEndpoint(host, info?.moq);
+  const port = (endpoint?: { enabled: boolean; port: number }, override?: number) => {
+    if (endpoint?.enabled === false) return 0;
+    const value = override ?? (endpoint?.enabled ? endpoint.port : 0);
+    return Number.isInteger(value) && value > 0 && value <= 65535 ? value : 0;
+  };
+  const rtmpPort = port(info?.rtmp, target.rtmpPortOverride);
+  const rtspPort = port(info?.rtsp, target.rtspPortOverride);
+  const webrtcUdpPort = port(info?.webrtc_udp);
 
   return {
     host,
     httpBaseUrl: target.httpBaseUrl.replace(/\/+$/, ''),
     httpPort: info?.http.port || parsedHttpPort,
-    rtmpPort: target.rtmpPortOverride || info?.rtmp.port || 1935,
-    rtspPort: target.rtspPortOverride || info?.rtsp.port || 8554,
-    webrtcUdpPort: info?.webrtc_udp.port || 8000,
+    rtmpPort,
+    rtspPort,
+    webrtcUdpPort,
     moqPort: moq?.port ?? 0,
     moqWebTransportUrl: moq?.url.href ?? 'MoQ 服务不可用',
     moqCertHashes: moq?.hashes ?? [],
-    rtmpEnabled: info ? info.rtmp.enabled : true,
-    rtspEnabled: info ? info.rtsp.enabled : true,
-    webrtcEnabled: info ? info.webrtc_udp.enabled : true,
+    rtmpEnabled: rtmpPort !== 0,
+    rtspEnabled: rtspPort !== 0,
+    webrtcEnabled: webrtcUdpPort !== 0,
     moqEnabled: moq !== null,
   };
 }
@@ -101,8 +109,14 @@ export class YamsApiClient {
     return this.getJson<ServerProtocolsInfo>(`${this.baseUrl}/rest/v1/server-info`, signal);
   }
 
-  fetchOverview(signal?: AbortSignal): Promise<OverviewReport> {
-    return this.getJson<OverviewReport>(`${this.baseUrl}/rest/v1/overview`, signal);
+  async fetchOverview(signal?: AbortSignal): Promise<OverviewReport | null> {
+    try {
+      return await this.getJson<OverviewReport>(`${this.baseUrl}/rest/v1/overview`, signal);
+    } catch (error) {
+      // Scoped tokens may enumerate their own nodes without global metrics.
+      if (error instanceof AccessError && error.status === 403) return null;
+      throw error;
+    }
   }
 
   fetchStreams(includeClosed = false, signal?: AbortSignal): Promise<NodeReport<StreamSnapshot>[]> {
@@ -168,4 +182,14 @@ export class YamsApiClient {
     return `${this.baseUrl}/debug/pprof/profile?seconds=${seconds}&hz=${hz}&format=${format}`;
   }
 
+}
+
+/** Bind management credentials to the exact active base path, never the WebTransport host. */
+export function moqDiscovery(httpBaseUrl: string, target: ServerTarget, token: string) {
+  const base = httpBaseUrl.replace(/\/+$/, '');
+  if (base !== target.httpBaseUrl.replace(/\/+$/, '')) throw new Error('服务器目标已变更');
+  return {
+    api: new YamsApiClient(base, token),
+    host: target.hostOverride?.trim() || new URL(base).hostname,
+  };
 }

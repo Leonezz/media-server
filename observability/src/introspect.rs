@@ -306,7 +306,12 @@ mod imp {
                             .map(|(r, _)| Selection::Closed(r.clone()))
                     })?
             };
-            Some(self.inspect(selected, true))
+            let mut report = self.inspect(selected, true);
+            // Match the event IDs returned by an instance-scoped journal.
+            for event in &mut report.recent_events {
+                event.seq = event.instance_seq;
+            }
+            Some(report)
         }
         fn archive(&self, entry: &ActiveEntry, reason: String, report: Option<Arc<NodeReport>>) {
             let mut report = report

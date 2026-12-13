@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import type {
   HttpFlvSessionSnapshot,
+  MoqSessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
   RtspSessionSnapshot,
@@ -169,16 +170,44 @@ export function useTelemetryCoordinator(): void {
   const generation = useStudioStore((s) => s.generation);
   const applyEventPage = useStudioStore((s) => s.applyEventPage);
 
-  // 1. Initial discovery + adaptive snapshot polling (600ms when focused on a stream, 1000ms otherwise)
+  const discoveryRevision = useStudioStore((s) => s.discoveryRevision);
+
+  // Discovery may be unavailable during startup or restricted by the policy.
+  // Refresh rotating endpoints independently of snapshot and event delivery.
+  useEffect(() => {
+    if (accessDenied) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const current = () => !controller.signal.aborted &&
+      generation === useStudioStore.getState().generation &&
+      discoveryRevision === useStudioStore.getState().discoveryRevision;
+    const refresh = async () => {
+      let delay = 15000;
+      try {
+        const info = await client.fetchServerInfo(AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+        if (current()) setServerInfo(info, true);
+      } catch (error) {
+        if (!current()) return;
+        if (error instanceof AccessError && error.status === 401) {
+          useStudioStore.getState().revokeAccess(generation, 401);
+          return;
+        }
+        setServerInfo(null, useStudioStore.getState().serverReachable);
+        if (!(error instanceof AccessError)) delay = 2000;
+      }
+      if (current()) timer = window.setTimeout(refresh, delay);
+    };
+    void refresh();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [client, generation, discoveryRevision, accessDenied, setServerInfo]);
+
+  // Adaptive snapshot polling (600ms when focused on a stream, 1000ms otherwise)
   useEffect(() => {
     if (accessDenied) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const current = () => !signal.aborted && generation === useStudioStore.getState().generation;
-    void client.fetchServerInfo(signal).then((info) => {
-      if (current()) setServerInfo(info, true, null);
-    }).catch(() => { /* discovery can be unavailable while polling still works */ });
-
+    const current = () => !signal.aborted && generation === useStudioStore.getState().generation &&
+      discoveryRevision === useStudioStore.getState().discoveryRevision;
     const intervalMs = focusedStreamKey ? 600 : 1000;
     let polling = false;
     const pollOnce = async () => {
@@ -213,6 +242,8 @@ export function useTelemetryCoordinator(): void {
             if (sess.meta.kind === 'webrtc_session') {
               const w = sess.snapshot as WebRtcSessionSnapshot;
               if (w.media.mode === 'whep_play') totalOutKbps += w.media.tx_bitrate_kbps;
+            } else if (sess.meta.kind === 'moq_session') {
+              totalOutKbps += (sess.snapshot as MoqSessionSnapshot).tx_bitrate_kbps ?? 0;
             } else if (sess.meta.kind === 'httpflv_session') {
               totalOutKbps += (sess.snapshot as HttpFlvSessionSnapshot).tx_bitrate_kbps;
             } else if (sess.meta.kind === 'rtmp_session') {
@@ -231,11 +262,11 @@ export function useTelemetryCoordinator(): void {
           out_kbps: totalOutKbps,
           active_streams: activeStreamsCount,
           active_sessions: activeSessionsCount,
-          cpu_total_pct: overview.cpu?.total_cpu_pct ?? null,
-          cpu_user_pct: overview.cpu?.user_cpu_pct ?? null,
-          cpu_sys_pct: overview.cpu?.system_cpu_pct ?? null,
-          cpu_norm_pct: overview.cpu?.normalized_cpu_pct ?? null,
-          rss_mb: overview.cpu ? overview.cpu.rss_bytes / (1024 * 1024) : null,
+          cpu_total_pct: overview?.cpu?.total_cpu_pct ?? null,
+          cpu_user_pct: overview?.cpu?.user_cpu_pct ?? null,
+          cpu_sys_pct: overview?.cpu?.system_cpu_pct ?? null,
+          cpu_norm_pct: overview?.cpu?.normalized_cpu_pct ?? null,
+          rss_mb: overview?.cpu ? overview.cpu.rss_bytes / (1024 * 1024) : null,
         });
         ringSeriesStore.notifyTick();
         ingestSnapshotBatch({ overview, streams: streams.filter((s) => s.snapshot), sessions: sessions.filter((s) => s.snapshot) });
@@ -255,7 +286,7 @@ export function useTelemetryCoordinator(): void {
     void pollOnce();
     const timer = window.setInterval(() => void pollOnce(), intervalMs);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [client, generation, accessDenied, focusedStreamKey, ingestSnapshotBatch, setServerInfo]);
+  }, [client, generation, discoveryRevision, accessDenied, focusedStreamKey, ingestSnapshotBatch, setServerInfo]);
 
   // One stream owns bootstrap and resume. Commit the cursor only with a complete batch.
   useEffect(() => {
