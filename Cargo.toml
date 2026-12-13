@@ -178,6 +178,7 @@ webrtc-proto = { path = "proto/webrtc" }
 
 client-utils = { path = "clients/utils" }
 httpflv-client = { path = "clients/httpflv" }
+httpfmp4-client = { path = "clients/httpfmp4" }
 moq-client = { path = "clients/moq" }
 rtmp-client = { path = "clients/rtmp" }
 rtsp-client = { path = "clients/rtsp" }
