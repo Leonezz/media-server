@@ -30,6 +30,11 @@ const TCP_READ_SCRATCH_LEN: usize = 16 * 1024;
 const UDP_READ_SCRATCH_LEN: usize = 65536;
 const EGRESS_BATCH_CAP: usize = 1;
 
+// Use the same monotonic clock for the Sans-I/O engine and its Tokio timers.
+fn engine_now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 #[derive(Debug)]
 enum ActiveRtspRole {
     Idle,
@@ -118,17 +123,17 @@ where
         let mut setup_deadline = None;
         loop {
             self.engine
-                .handle_timeout(Instant::now(), uniform_random_f64(0.5, 1.5))?;
+                .handle_timeout(engine_now(), uniform_random_f64(0.5, 1.5))?;
             let resume_input = self.drain_engine().await?;
             if self.engine.can_resume_egress() {
-                self.engine.resume_egress(Instant::now())?;
+                self.engine.resume_egress(engine_now())?;
             }
 
             let has_tcp_outbound = self.engine.has_pending_outbound();
             let can_pull_play = self.engine.is_playing()
                 && !self.engine.has_pending_sample()
                 && self.engine.can_buffer_batch();
-            let now = tokio::time::Instant::now().into_std();
+            let now = engine_now();
             if has_tcp_outbound {
                 write_deadline.get_or_insert(now + std::time::Duration::from_secs(10));
             } else {
@@ -147,7 +152,7 @@ where
                 setup_deadline = None;
             } else {
                 setup_deadline.get_or_insert_with(|| {
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(60)
+                    tokio::time::Instant::now() + crate::engine::SESSION_TIMEOUT
                 });
             }
 
@@ -176,15 +181,15 @@ where
                         ).into());
                     }
                     write_deadline=None;
-                    self.engine.on_outbound_written(Instant::now(),n);
+                    self.engine.on_outbound_written(engine_now(),n);
                 }
                 result=self.udp_tracks.send(self.engine.next_udp())=>{
-                    if let Some(packet)=self.engine.pop_outbound_udp(){self.engine.finish_udp(Instant::now(),packet,result);}
+                    if let Some(packet)=self.engine.pop_outbound_udp(){self.engine.finish_udp(engine_now(),packet,result);}
                 }
                 res = self.udp_tracks.receive(udp_scratch) => {
                     let (track_index, is_rtcp, len) = res?;
                     if let Some(event) = self.engine.handle_udp_datagram(
-                        Instant::now(), track_index, is_rtcp, &udp_scratch[..len],
+                        engine_now(), track_index, is_rtcp, &udp_scratch[..len],
                     )? {
                         self.handle_engine_event(event).await?;
                     }
@@ -195,7 +200,7 @@ where
                         break;
                     }
                     RolePollOutcome::PlayBatch(_) => {
-                        let now = Instant::now();
+                        let now = engine_now();
                         for frame in egress_batch.drain(..) {
                             self.engine.push_egress_frame(now, frame)?;
                         }
@@ -203,7 +208,7 @@ where
                     RolePollOutcome::PublisherControl(
                         StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. },
                     ) => {
-                        self.engine.request_publisher_keyframe(Instant::now(), uniform_random_f64(0.5, 1.5))?;
+                        self.engine.request_publisher_keyframe(engine_now(), uniform_random_f64(0.5, 1.5))?;
                     }
                     RolePollOutcome::PublicationEnded => break,
                 },
@@ -218,7 +223,7 @@ where
 
     async fn drain_engine(&mut self) -> RtspServerResult<bool> {
         for _ in 0..16 {
-            let Some(event) = self.engine.step(Instant::now())? else {
+            let Some(event) = self.engine.step(engine_now())? else {
                 return Ok(self.engine.needs_step());
             };
             self.handle_engine_event(event).await?;
@@ -276,7 +281,7 @@ where
         while self.engine.has_pending_udp() {
             let result = self.udp_tracks.send(self.engine.next_udp()).await;
             if let Some(packet) = self.engine.pop_outbound_udp() {
-                self.engine.finish_udp(Instant::now(), packet, result);
+                self.engine.finish_udp(engine_now(), packet, result);
             }
         }
         self.flush_tcp().await
@@ -288,7 +293,7 @@ where
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
-            self.engine.on_outbound_written(Instant::now(), n);
+            self.engine.on_outbound_written(engine_now(), n);
         }
         self.writer.flush().await
     }

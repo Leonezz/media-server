@@ -34,6 +34,8 @@ use media::RtspTrackState;
 use setup::InterleavedChannels;
 pub use setup::{RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp};
 
+pub(crate) const SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtspEngineMode {
     Idle,
@@ -110,10 +112,10 @@ pub struct RtspServerEngine {
     events: VecDeque<RtspEngineEvent>,
     presentation: Option<Presentation>,
     session_id: Option<String>,
-    timeout_ms: u64,
+    idle_deadline: Option<Instant>,
     mode: RtspEngineMode,
     waiting_for_video_keyframe: bool,
-    awaiting_control_response: bool,
+    pending_request_at: Option<Instant>,
     tracks: Vec<RtspTrackState>,
     interleaved_channels: InterleavedChannels,
 }
@@ -149,10 +151,10 @@ impl RtspServerEngine {
             events: VecDeque::new(),
             presentation: None,
             session_id: None,
-            timeout_ms: 60_000,
+            idle_deadline: None,
             mode: RtspEngineMode::Idle,
             waiting_for_video_keyframe: false,
-            awaiting_control_response: false,
+            pending_request_at: None,
             tracks: Vec::new(),
             interleaved_channels: InterleavedChannels::default(),
         }
@@ -211,12 +213,25 @@ impl RtspServerEngine {
         self.mode = RtspEngineMode::Playing;
     }
 
+    // Only accepted peer traffic extends an established session. Setup has
+    // a separate absolute deadline and the grant can always expire sooner.
+    fn peer_activity(&mut self, now: Instant) {
+        if matches!(
+            self.mode,
+            RtspEngineMode::Playing | RtspEngineMode::Recording
+        ) && self.idle_deadline.is_none_or(|due| now < due)
+        {
+            self.idle_deadline = Some(now + SESSION_TIMEOUT);
+        }
+    }
+
     /// Tear down all active RTP/RTCP tracks and reset session state.
     pub fn reset_presentation(&mut self) {
         self.pending_samples.clear();
         self.tracks.clear();
         self.interleaved_channels = InterleavedChannels::default();
         self.session_id = None;
+        self.idle_deadline = None;
         self.presentation = None;
         self.udp_out.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -270,7 +285,7 @@ impl RtspServerEngine {
             if let Some(ev) = self.events.pop_front() {
                 return Ok(Some(ev));
             }
-            if self.awaiting_control_response {
+            if self.pending_request_at.is_some() {
                 return Ok(None);
             }
             let Some(msg) = self.codec.decode(&mut self.in_buf)? else {
@@ -312,6 +327,7 @@ impl RtspServerEngine {
                                 .header(RtspHeader::Public, RTSP_METHODS.join(","))?
                                 .build()?;
                             self.encode_response_for_request(&request, resp)?;
+                            self.peer_activity(now);
                         }
                         RtspMethod::Pause
                         | RtspMethod::GetParameter
@@ -322,6 +338,7 @@ impl RtspServerEngine {
                                 &request,
                                 rtsp_server_simple_response(RtspStatus::OK),
                             )?;
+                            self.peer_activity(now);
                         }
                         RtspMethod::Record if self.mode != RtspEngineMode::PublishSetup => {
                             self.encode_response_for_request(
@@ -335,7 +352,7 @@ impl RtspServerEngine {
                         | RtspMethod::Setup
                         | RtspMethod::Play
                         | RtspMethod::TearDown => {
-                            self.awaiting_control_response = true;
+                            self.pending_request_at = Some(now);
                             return Ok(Some(RtspEngineEvent::ControlRequest(request)));
                         }
                     }
@@ -352,8 +369,13 @@ impl RtspServerEngine {
         request: &RtspRequest,
         response: RtspResponse,
     ) -> RtspServerResult<()> {
-        self.awaiting_control_response = false;
-        self.encode_response_for_request(request, response)
+        let received_at = self.pending_request_at.take();
+        let accepted = response.status() == RtspStatus::OK;
+        self.encode_response_for_request(request, response)?;
+        if accepted && let Some(now) = received_at {
+            self.peer_activity(now);
+        }
+        Ok(())
     }
 
     fn validate_request_session(&self, request: &RtspRequest) -> bool {

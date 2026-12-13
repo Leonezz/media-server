@@ -1,8 +1,5 @@
 //! Control requests that need authentication, StreamCenter or socket access.
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use std::{io, time::Duration};
 
 use chrono::TimeDelta;
 use iana_formats::media_types::{MIME_APPLICATION_SDP, mime_matches};
@@ -297,7 +294,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             None => None,
         };
         let staged = plan.stage(
-            Instant::now(),
+            super::engine_now(),
             random_u32(),
             Uuid::now_v7().to_string(),
             pair.as_ref().map(UdpPair::ports),

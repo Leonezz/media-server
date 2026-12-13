@@ -188,6 +188,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
         .send_response(&request, rtsp_server_simple_response(RtspStatus::OK))
         .unwrap();
     assert_eq!(engine.mode(), RtspEngineMode::Recording);
+    assert_eq!(engine.idle_deadline, Some(t0 + SESSION_TIMEOUT));
     let _ = take_all_outbound_messages(&mut engine);
 
     // 5. Feed an interleaved VP8 RTP keyframe (320x240) on channel 0
@@ -214,6 +215,10 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
         panic!("expected IngressMediaFrames");
     };
     assert_eq!(frames.len(), 2);
+    assert_eq!(
+        engine.idle_deadline,
+        Some(t0 + Duration::from_millis(33) + SESSION_TIMEOUT)
+    );
     assert!(matches!(frames[0], MediaFrame::VideoConfig { .. }));
     assert!(matches!(frames[1], MediaFrame::Video { .. }));
 
@@ -342,8 +347,45 @@ a=control:control=video\r\n"
         .unwrap()
         .commit();
     assert_eq!(commit.server_transport.server_port, Some((60000, 60001)));
+    engine.feed_inbound(
+        b"PLAY rtsp://127.0.0.1:8554/live/play RTSP/1.0\r\nCSeq: 3\r\nSession: play-sess\r\n\r\n",
+    );
+    let Some(RtspEngineEvent::ControlRequest(request)) = engine.step(t0).unwrap() else {
+        panic!("missing PLAY");
+    };
     engine.mark_playing(true);
     engine
+        .send_response(&request, rtsp_server_simple_response(RtspStatus::OK))
+        .unwrap();
+    take_all_outbound_messages(&mut engine);
+    assert_eq!(engine.idle_deadline, Some(t0 + SESSION_TIMEOUT));
+    engine
+}
+
+#[test]
+fn only_valid_peer_rtcp_renews_udp_playback() {
+    use rtp_formats::rtcp::feedback::{RtcpFeedbackPacket, RtcpPliPacket};
+    let now = Instant::now();
+    let mut engine = udp_player(now);
+    let pli = RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(RtcpPliPacket::new(1, 2)))
+        .encode_to_bytes()
+        .unwrap();
+    let late = now + Duration::from_secs(59);
+    engine.handle_timeout(late, 1.0).unwrap();
+    engine
+        .handle_udp_datagram(late, 0, true, b"invalid")
+        .unwrap();
+    engine.handle_udp_datagram(late, 5, true, &pli).unwrap();
+    assert_eq!(engine.poll_timeout(), Some(now + SESSION_TIMEOUT));
+    engine.handle_udp_datagram(late, 0, true, &pli).unwrap();
+    assert_eq!(engine.poll_timeout(), Some(late + SESSION_TIMEOUT));
+    engine.handle_timeout(now + SESSION_TIMEOUT, 1.0).unwrap();
+    let due = late + SESSION_TIMEOUT;
+    engine.handle_udp_datagram(due, 0, true, &pli).unwrap();
+    assert!(matches!(engine.handle_timeout(due, 1.0),
+        Err(crate::errors::RtspServerError::IoError(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    engine.reset_presentation();
+    assert!(engine.poll_timeout().is_none());
 }
 
 #[test]
@@ -487,9 +529,10 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
             .any(|p| matches!(p, RtcpPacket::SenderReport(_)))
     );
     let now = t0 + Duration::from_millis(2500);
-    assert!(
-        engine.poll_timeout().is_none(),
-        "in-flight report must not fire twice"
+    assert_eq!(
+        engine.poll_timeout(),
+        Some(t0 + SESSION_TIMEOUT),
+        "sending media and reports must not postpone peer inactivity"
     );
     engine.finish_udp(now, rtcp_dgram, Err(std::io::ErrorKind::TimedOut.into()));
     assert_eq!(

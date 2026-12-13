@@ -251,7 +251,7 @@ impl<'a> RtspSetupPlan<'a> {
             initial_rtcp_jitter,
         )?;
         let sid = self.engine.session_id.as_deref().unwrap_or(&new_session_id);
-        let timeout_secs = self.engine.timeout_ms / 1000;
+        let timeout_secs = super::SESSION_TIMEOUT.as_secs();
         let response = RtspResponse::builder(RtspStatus::OK)
             .header(RtspHeader::Transport, format!("{}", server_transport))?
             .header(RtspHeader::Session, format!("{};timeout={}", sid, timeout_secs))?

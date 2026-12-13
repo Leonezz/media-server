@@ -14,6 +14,7 @@ use webrtc_signaling::{
 };
 
 use observability::ObservabilityHub;
+use server_utils::tcp::TcpAcceptor;
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     net::{TcpListener, UdpSocket},
@@ -200,6 +201,8 @@ impl WebRtcServer {
         let udp_port = udp_sockets.port;
         tracing::info!(udp_port, ?tcp_port, ?active_candidate_ips, "WebRTC ready");
         let mut tcp_tasks = JoinSet::new();
+        let mut tcp_v4 = tcp_v4.map(TcpAcceptor::new);
+        let mut tcp_v6 = tcp_v6.map(TcpAcceptor::new);
         let (notify_tx, mut notify_rx) = mpsc::channel::<SessionNotify>(1024);
         let (tcp_ev_tx, mut tcp_ev_rx) = mpsc::channel::<TcpMuxEvent>(1024);
 
@@ -280,8 +283,8 @@ impl WebRtcServer {
                 }
                 accepted = async {
                     tokio::select! {
-                        v4 = accept_tcp_opt(tcp_v4.as_ref()) => v4,
-                        v6 = accept_tcp_opt(tcp_v6.as_ref()) => v6,
+                        v4 = accept_tcp_opt(tcp_v4.as_mut()) => v4,
+                        v6 = accept_tcp_opt(tcp_v6.as_mut()) => v6,
                     }
                 }, if tcp_tasks.len()<1024 => {
                     match accepted {
@@ -289,8 +292,6 @@ impl WebRtcServer {
                             let conn_id = alloc_tcp_conn_id();
                             tcp_tasks.spawn(ice_tcp_connection(conn_id,stream,peer_addr,tcp_ev_tx.clone()));
                         }
-                        Err(err) if matches!(err.kind(), std::io::ErrorKind::Interrupted |
-                            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) => continue,
                         Err(err) => break Err(err.into()),
                     }
                 }

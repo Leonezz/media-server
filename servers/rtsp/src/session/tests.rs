@@ -1030,6 +1030,73 @@ async fn missing_source_at_play_invalidates_setup() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn idle_recording_releases_publication_after_last_valid_keepalive() {
+    let center = spawn_stream_center();
+    let mut client = spawn_rtsp_session(center.clone());
+    let announce = control(RtspMethod::Announce, "source")
+        .body(rtsp_formats::header::ContentType::Sdp, TEST_SDP.to_owned())
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, announce).await.status(),
+        RtspStatus::OK
+    );
+    let setup = control(RtspMethod::Setup, "source/streamid=0")
+        .header(RtspHeader::Transport, RECORD_TRANSPORT)
+        .unwrap()
+        .build()
+        .unwrap();
+    let reply = send_and_recv_response(&mut client, setup).await;
+    assert!(
+        reply
+            .headers()
+            .get_unique(RtspHeader::Session)
+            .unwrap()
+            .contains("timeout=60")
+    );
+    let sid = session_id(&reply);
+    let session_request = |method, sid: &str| {
+        control(method, "source")
+            .header(RtspHeader::Session, sid)
+            .unwrap()
+            .build()
+            .unwrap()
+    };
+    let record = session_request(RtspMethod::Record, &sid);
+    assert_eq!(
+        send_and_recv_response(&mut client, record).await.status(),
+        RtspStatus::OK
+    );
+    tokio::time::advance(Duration::from_secs(45)).await;
+    let keepalive = session_request(RtspMethod::GetParameter, &sid);
+    assert_eq!(
+        send_and_recv_response(&mut client, keepalive)
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let invalid = session_request(RtspMethod::GetParameter, "other");
+    assert_eq!(
+        send_and_recv_response(&mut client, invalid).await.status(),
+        RtspStatus::SessionNotFound
+    );
+    assert!(center.describe(&test_id()).await.is_ok());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(msg) = client.next().await {
+            assert!(matches!(msg.unwrap(), RtspMessage::Interleaved(_)));
+        }
+    })
+    .await
+    .expect("an idle publisher must release its connection");
+    assert!(matches!(
+        center.describe(&test_id()).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn setup_deadline_and_truncated_input_are_distinct() {
     for partial in [false, true] {
         let (server, mut client) = tokio::io::duplex(1024);

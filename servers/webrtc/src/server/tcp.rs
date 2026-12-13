@@ -2,9 +2,10 @@
 use std::{future::pending, net::SocketAddr, time::Duration};
 
 use futures::{SinkExt, StreamExt};
+use server_utils::tcp::TcpAcceptor;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::mpsc,
     time,
 };
@@ -23,7 +24,7 @@ pub(super) enum TcpMuxEvent {
 }
 
 pub(super) async fn accept_tcp_opt(
-    listener: Option<&TcpListener>,
+    listener: Option<&mut TcpAcceptor>,
 ) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
         Some(l) => l.accept().await,
@@ -37,7 +38,6 @@ pub(super) async fn ice_tcp_connection(
     peer_addr: SocketAddr,
     mux_tx: mpsc::Sender<TcpMuxEvent>,
 ) {
-    let _ = stream.set_nodelay(true);
     drive_connection(conn_id, stream, peer_addr, mux_tx, TCP_WRITE_TIMEOUT).await;
 }
 

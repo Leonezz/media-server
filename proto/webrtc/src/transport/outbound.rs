@@ -95,6 +95,28 @@ impl WriteQueue {
         self.pending.is_empty()
     }
 
+    /// Drain only the selected physical route at EOF. Stale ICE checks must
+    /// not hold the session open until their individual retry deadlines.
+    pub async fn finish(
+        &mut self,
+        route: Option<(TransportId, SocketAddr)>,
+    ) -> Result<(), WriteError> {
+        self.selected = route.map(|(id, _)| id);
+        self.pending
+            .retain(|write| match (&write.destination, route) {
+                (Destination::Tcp(id, _), Some((TransportId::Tcp(selected), _))) => *id == selected,
+                (
+                    Destination::Udp(_, dst),
+                    Some((TransportId::UdpV4 | TransportId::UdpV6, peer)),
+                ) => *dst == peer,
+                _ => false,
+            });
+        while !self.pending.is_empty() {
+            self.flush_one().await?;
+        }
+        Ok(())
+    }
+
     /// A connectivity check may race a socket closing or refer to a previous
     /// ICE generation. Discard its retries, failing only for the selected path.
     pub fn reconcile_tcp(
@@ -258,6 +280,28 @@ impl WriteQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn finishing_drains_only_the_selected_tcp_writer() {
+        let (probe, _held) = mpsc::channel(1);
+        let (active, mut rx) = mpsc::channel(1);
+        let mut queue = WriteQueue::default();
+        for (id, sender) in [(1, &probe), (2, &active)] {
+            sender.try_send(Bytes::new()).unwrap();
+            queue
+                .send_tcp(id, sender, Bytes::from_static(b"tail"), false)
+                .unwrap();
+        }
+        rx.recv().await.unwrap();
+        let start = time::Instant::now();
+        queue
+            .finish(Some((TransportId::Tcp(2), "127.0.0.1:80".parse().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"tail"));
+        assert!(queue.is_empty());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn blocked_control_retains_order_and_deadline_across_select_retries() {

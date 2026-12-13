@@ -174,10 +174,9 @@ impl RtspServerEngine {
         }
     }
 
-    /// Return the earliest monotonic deadline across all tracks' periodic RTCP timers
-    /// and any `Record` track's RTP sequence-gap watchdog.
+    /// Return the earliest peer inactivity, periodic RTCP or RTP gap deadline.
     pub fn poll_timeout(&self) -> Option<Instant> {
-        let mut earliest: Option<Instant> = None;
+        let mut earliest = self.idle_deadline;
         let mut consider = |deadline: Instant| {
             earliest = Some(match earliest {
                 Some(cur) => cur.min(deadline),
@@ -198,12 +197,17 @@ impl RtspServerEngine {
         earliest
     }
 
-    /// Advance all periodic RTCP `SR`/`RR` timers and `Record` gap watchdogs due at `now`.
+    /// Expire an idle session before running periodic reports and gap watchdogs.
     pub fn handle_timeout(
         &mut self,
         now: Instant,
         rtcp_jitter_factor: f64,
     ) -> RtspServerResult<()> {
+        if self.idle_deadline.is_some_and(|due| now >= due) {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "RTSP session idle").into(),
+            );
+        }
         let mut flushed_frames = Vec::new();
 
         for idx in 0..self.tracks.len() {
@@ -426,6 +430,7 @@ impl RtspServerEngine {
                         }
                     }
                     track.sync_obs(now, true);
+                    self.peer_activity(now);
                     for pkt in retransmit {
                         let raw = pkt.encode_to_bytes()?;
                         self.enqueue_track_packet(
@@ -482,6 +487,7 @@ impl RtspServerEngine {
             }
         }
         track.sync_obs(now, false);
+        self.peer_activity(now);
         Ok(())
     }
 }

@@ -164,18 +164,32 @@ impl Transport {
             .map_err(write_error)
     }
 
-    pub(super) async fn finish(&mut self, selected: Option<TransportId>) -> WebRtcClientResult<()> {
+    pub(super) async fn finish(
+        &mut self,
+        route: Option<(TransportId, SocketAddr)>,
+    ) -> WebRtcClientResult<()> {
         self.tcp.stop_reading();
-        while !self.outbound.is_empty() {
-            let result = self.outbound.flush_one().await;
-            self.check_write(result, selected)?;
-        }
-        self.tcp.finish(selected).await.map_err(write_error)
+        self.outbound.finish(route).await.map_err(write_error)?;
+        self.tcp
+            .finish(route.map(|(id, _)| id))
+            .await
+            .map_err(write_error)
     }
 }
 
-pub(super) fn selected_path<T: WireTap>(engine: &WebRtcClientEngine<T>) -> Option<TransportId> {
+fn selected_path<T: WireTap>(engine: &WebRtcClientEngine<T>) -> Option<TransportId> {
     engine.ice().selected_pair().map(|pair| pair.transport_id)
+}
+
+pub(super) fn selected_route<T: WireTap>(
+    engine: &WebRtcClientEngine<T>,
+) -> Option<(TransportId, SocketAddr)> {
+    let pair = engine.ice().selected_pair()?;
+    match pair.transport_id {
+        // Queued datagrams have already been wrapped for the TURN server.
+        TransportId::TurnRelay(index) => engine.ice().turn_relay_endpoint(index),
+        id => Some((id, pair.peer_addr)),
+    }
 }
 
 fn write_error(error: WriteError) -> WebRtcClientError {
@@ -352,8 +366,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn publication_drain_skips_closed_candidates_and_flushes_remaining_writes() {
+    #[tokio::test(start_paused = true)]
+    async fn publication_drain_skips_closed_and_blocked_tcp_probes_when_udp_is_selected() {
         let mut transport = Transport::bind(&WebRtcClientConfig::default()).unwrap();
         let (old, closed) = mpsc::channel(1);
         let (live, mut rx) = mpsc::channel(1);
@@ -370,9 +384,17 @@ mod tests {
                 .unwrap();
         }
         drop(closed);
-        rx.recv().await.unwrap();
-        transport.finish(Some(TransportId::UdpV4)).await.unwrap();
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"tail"));
+        let start = tokio::time::Instant::now();
+        transport
+            .finish(Some((
+                TransportId::UdpV4,
+                "127.0.0.1:8000".parse().unwrap(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::new());
+        assert!(rx.try_recv().is_err());
         assert!(transport.outbound.is_empty());
     }
 

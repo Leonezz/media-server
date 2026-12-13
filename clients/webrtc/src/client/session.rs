@@ -30,7 +30,7 @@ use super::{
     WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
     control::{ControlQueue, Inbox, Request},
     signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource},
-    transport::{Transport, selected_path},
+    transport::{Transport, selected_route},
 };
 use crate::{
     engine::{WebRtcClientEngine, WebRtcClientEvent},
@@ -340,7 +340,7 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         MediaAction::RequestKeyFrame=>self.engine.request_keyframe(Instant::now())?,
                         MediaAction::Frame(frame)=>self.engine.push_media_frame(Instant::now(),*frame)?,
                         MediaAction::End if playback=>return Ok(()),
-                        MediaAction::End=>return client.config.session.until_cancelled(finish_publication(&mut self.controls,self.transport.finish(selected_path(&self.engine)))).await,
+                        MediaAction::End=>return client.config.session.until_cancelled(finish_publication(&mut self.controls,self.transport.finish(selected_route(&self.engine)))).await,
                     },
                     () = sleep_until_opt(deadline) => self.engine.handle_timeout(Instant::now())?,
                 }
