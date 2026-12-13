@@ -8,7 +8,7 @@ mod credential;
 mod policy;
 #[cfg(test)]
 mod tests;
-pub use admission::{AdmissionService, VerifiedConnection, authorize};
+pub use admission::{AdmissionService, VerifiedConnection, authorize, authorize_rtsp};
 pub use policy::{
     AccessPolicy, Approval, Decision, PolicyInput, PublicPlayback, RequireIdentity, Rules,
 };
@@ -241,9 +241,18 @@ impl Grant {
         }
     }
 }
+/// Borrowed only while checking the current request. The target may contain
+/// sensitive data and is never stored in RequestMeta or AuthorizedRequest.
+#[derive(Clone, Copy)]
+pub struct RtspRequestLine<'a> {
+    pub method: &'static str,
+    pub target: &'a str,
+}
+
 pub struct AuthRequest<'a> {
     pub meta: &'a RequestMeta,
     pub credential: &'a AuthCredential,
+    pub rtsp: Option<RtspRequestLine<'a>>,
 }
 #[derive(Debug, Clone)]
 pub struct AuthorizedRequest<T> {

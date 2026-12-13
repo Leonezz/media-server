@@ -421,10 +421,12 @@ async fn minimum_mailboxes_preserve_cleanup_fifo_and_other_publications() {
             center.process_event(event);
         }
         assert!(local_describe(&mut center, &fast).await.unwrap().is_ok());
-        assert!(matches!(
-            local_describe(&mut center, &slow).await.unwrap(),
-            Err(StreamCenterError::Busy | StreamCenterError::Closed)
-        ));
+        let result = local_describe(&mut center, &slow).await.unwrap();
+        if close {
+            assert!(matches!(result, Err(StreamCenterError::StreamNotFound(id)) if id == slow));
+        } else {
+            assert!(matches!(result, Err(StreamCenterError::Busy)));
+        }
         let describe = blocked.try_recv().unwrap();
         assert!(matches!(describe, SourceCommand::Describe { .. }));
         source.try_send(describe).unwrap();
@@ -462,6 +464,7 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
     let mut center = StreamCenter::new();
     let id = source_id("reused");
     let publisher = local_publish(&mut center, &id);
+    let sub = local_subscribe(&mut center, &id).await.unwrap().unwrap();
     let old = publisher.key().clone();
     let task = center.streams[&id].task_id;
     let released = publisher.lifetime();
@@ -470,6 +473,10 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
     let stop = center.event_receiver.try_recv().unwrap();
     center.process_event(stop);
     assert!(!released.is_active());
+    let validation = sub.begin_validate(false, true).unwrap();
+    let event = center.event_receiver.try_recv().unwrap();
+    center.process_event(event);
+    assert!(matches!(validation.await, Err(StreamCenterError::StreamNotFound(name)) if name == id));
     let (tx, rx) = oneshot::channel();
     center.process_publish_event(
         PublishRequest::new(PublishProtocol::RTMP, id.clone()),
@@ -483,8 +490,19 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
     let joined = center.sources.join_next_with_id().await.unwrap();
     center.finish_source(joined, false);
     close.await.unwrap();
+    let selection = sub.begin_select_layer(None).unwrap();
+    let event = center.event_receiver.try_recv().unwrap();
+    center.process_event(event);
+    assert!(matches!(selection.await, Err(StreamCenterError::StreamNotFound(name)) if name == id));
     let b = local_publish(&mut center, &id);
     assert_ne!(old.id, b.id());
+    let stale = sub.begin_validate(false, true).unwrap();
+    let event = center.event_receiver.try_recv().unwrap();
+    center.process_event(event);
+    assert!(matches!(
+        stale.await,
+        Err(StreamCenterError::PublicationChanged)
+    ));
     center.finish_source(Ok((task, Ok(()))), false);
     released.released().await.unwrap();
     assert_eq!(center.streams[&id].publication_id, b.id());
@@ -547,7 +565,10 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     assert!(sub.recv().await.unwrap().is_none());
     assert!(sub.try_recv().unwrap().is_none());
     let b = local_publish(&mut center, &id);
-    drop(publisher);
+    assert!(matches!(
+        publisher.close().await,
+        Err(StreamCenterError::SourceFailed)
+    ));
     drop(sub);
     assert!(center.event_receiver.is_empty());
     assert_eq!(center.streams[&id].publication_id, b.id());

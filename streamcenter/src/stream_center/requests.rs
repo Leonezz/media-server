@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
+use stream_types::StreamIdentifier;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::AbortHandle,
@@ -168,13 +169,14 @@ pub(super) fn acquire(pool: &Arc<Semaphore>) -> StreamCenterResult<OwnedSemaphor
 impl super::StreamSourceHandles {
     pub(super) fn reserve(
         &self,
+        id: &StreamIdentifier,
     ) -> StreamCenterResult<(mpsc::Permit<'_, SourceCommand>, OwnedSemaphorePermit)> {
         if self.closing {
-            return Err(StreamCenterError::Closed);
+            return Err(StreamCenterError::StreamNotFound(id.clone()));
         }
         let quota = acquire(&self.ordinary)?;
         let slot = self.signal_sender.try_reserve().map_err(|e| match e {
-            mpsc::error::TrySendError::Closed(_) => StreamCenterError::Closed,
+            mpsc::error::TrySendError::Closed(_) => StreamCenterError::StreamNotFound(id.clone()),
             mpsc::error::TrySendError::Full(_) => StreamCenterError::Busy,
         })?;
         Ok((slot, quota))

@@ -61,6 +61,7 @@ impl RtspRequestBuilder {
         Ok(RtspRequest {
             method: self.method,
             uri: self.target,
+            original_target: None,
             version: self.version,
             headers: self.headers,
             body,

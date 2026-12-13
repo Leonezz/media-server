@@ -236,15 +236,7 @@ where
                     tracing::debug!(%error, "rtsp keyframe request was not delivered");
                 }
             }
-            RtspEngineEvent::ControlRequest(request) => {
-                let timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-                tokio::time::timeout_at(
-                    self.expires_at.map_or(timeout, |d| d.min(timeout)),
-                    self.respond(request),
-                )
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RTSP control timed out"))??;
-            }
+            RtspEngineEvent::ControlRequest(request) => self.respond(request).await?,
         }
         Ok(())
     }

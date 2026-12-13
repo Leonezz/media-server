@@ -383,7 +383,13 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
             assert_eq!(sub.attributes.label(), Some("retained"));
             let deleted = bus.delete(delete(&response.session_id)).await.unwrap();
             assert!(deleted.deleted);
-            wait_for_subscribers(&tx, 0).await;
+            assert!(
+                tx.describe(&stream_id())
+                    .await
+                    .unwrap()
+                    .subscribers
+                    .is_empty()
+            );
         }
     })
     .await

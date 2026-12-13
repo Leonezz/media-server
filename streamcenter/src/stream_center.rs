@@ -246,7 +246,7 @@ impl StreamCenter {
             event.reject(StreamCenterError::PublicationChanged);
             return;
         }
-        let (slot, _slot) = match stream.reserve() {
+        let (slot, _slot) = match stream.reserve(id) {
             Ok(slot) => slot,
             Err(error) => {
                 event.reject(error);

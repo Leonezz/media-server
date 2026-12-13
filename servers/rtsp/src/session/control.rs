@@ -1,5 +1,8 @@
 //! Control requests that need authentication, StreamCenter or socket access.
-use std::time::Instant;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use chrono::TimeDelta;
 use iana_formats::media_types::{MIME_APPLICATION_SDP, mime_matches};
@@ -13,7 +16,7 @@ use sdp_formats::session::{SDPMediaType, Sdp};
 use server_utils::{
     auth::{
         AuthCredential, AuthError, AuthProtocol, AuthorizedRequest, DescribeIntent, Intent,
-        PlayIntent, PublishIntent, RequestMeta, authorize,
+        PlayIntent, PublishIntent, RequestMeta, RtspRequestLine, authorize_rtsp,
     },
     params::{self, ParamError},
 };
@@ -43,10 +46,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             session_id = %self.obs.session_id(),
             cseq = ?request.headers().cseq(),
         );
-        let res = self
-            .dispatch_control_request(&request)
-            .instrument(span)
-            .await;
+        let timeout = tokio::time::Instant::now() + Duration::from_secs(10);
+        let result = tokio::time::timeout_at(
+            self.expires_at.map_or(timeout, |d| d.min(timeout)),
+            self.dispatch_control_request(&request).instrument(span),
+        )
+        .await;
+        // A DESCRIBE deadline can interrupt an in-flight PLAY. Release the
+        // expired setup before queuing 403 so the session timer cannot drop it.
+        let res = if request.method() == RtspMethod::Play
+            && matches!(&self.role, ActiveRtspRole::Described { description, .. } if description.grant().is_expired())
+        {
+            self.cleanup_stream_role().await?;
+            Err(AuthError::forbidden("expired grant").into())
+        } else {
+            result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RTSP control timed out"))?
+        };
         let response = match res {
             Ok(resp) => resp,
             Err(RtspServerError::Authorization(AuthError::Unauthorized { challenge, .. })) => {
@@ -292,7 +307,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         }
         let stream = params::stream_from_url(request.uri()?)?;
         let described = description.payload();
-        if stream != described.stream || description.grant().is_expired() {
+        if description.grant().is_expired() {
+            return Err(AuthError::forbidden("expired grant").into());
+        }
+        if stream != described.stream {
             return Ok(rtsp_server_simple_response(
                 RtspStatus::MethodNotValidInThisState,
             ));
@@ -322,8 +340,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             )
             .await?;
         let (_, intent, grant) = play.into_parts();
-        if grant.subject != description.grant().subject {
-            return Err(AuthError::forbidden("RTSP subject changed").into());
+        // Authentication can suspend while the original DESCRIBE grant expires.
+        if description.grant().is_expired() || grant.subject != description.grant().subject {
+            return Err(AuthError::forbidden("invalid RTSP grant").into());
         }
         let video = intent.options.tracks().video();
         let mut request = SubscribeRequest::negotiated(
@@ -334,7 +353,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             video,
         )?;
         request.endpoint = self.endpoint();
-        request.attributes = grant.attributes;
+        request.attributes = grant.attributes.clone();
         let subscription = match self.center.subscribe(request).await {
             Ok(subscription) => subscription,
             Err(err) => {
@@ -345,14 +364,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 return Err(err.into());
             }
         };
-        self.expires_at = grant.expires_at;
-        if self
-            .expires_at
-            .is_some_and(|d| d <= tokio::time::Instant::now())
-        {
+        if grant.is_expired() || description.grant().is_expired() {
             subscription.close().await?;
             return Err(AuthError::forbidden("expired grant").into());
         }
+        self.expires_at = grant.expires_at;
         self.obs
             .on_stream_bound(&subscription.publication().stream_id);
         self.role = ActiveRtspRole::Playing(subscription);
@@ -360,17 +376,21 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         Ok(rtsp_server_simple_response(RtspStatus::OK))
     }
 
-    fn check_auth<T: Intent + Send + 'static>(
+    fn check_auth<'a, T: Intent + Send + 'a>(
         &self,
-        request: &RtspRequest,
+        request: &'a RtspRequest,
         intent: T,
-    ) -> impl Future<Output = RtspServerResult<AuthorizedRequest<T>>> + Send + 'static {
+    ) -> impl Future<Output = RtspServerResult<AuthorizedRequest<T>>> + Send + 'a {
         let auth = self.auth.clone();
         let meta = RequestMeta::new(
             AuthProtocol::Rtsp,
             Some(self.peer_addr),
             Some(self.obs.session_id().to_owned()),
         );
+        let line = RtspRequestLine {
+            method: (&request.method()).into(),
+            target: request.request_target(),
+        };
         let credential = request
             .headers()
             .get_unique(RtspHeader::Authorization)
@@ -380,7 +400,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             let credential = credential
                 .map_err(|_| ParamError::Invalid("authorization"))?
                 .unwrap_or_default();
-            Ok(authorize(&auth, meta, intent, &credential).await?)
+            Ok(authorize_rtsp(&auth, meta, intent, &credential, line).await?)
         }
     }
 }

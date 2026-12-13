@@ -3,7 +3,8 @@ use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
     AuthRequest, Authenticator, AuthorizedRequest, Decision, Grant, Identity, Intent,
     ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
-    RequestMeta, RequireIdentity, ResourceAction, ResourceIntent, Subject, policy::earliest,
+    RequestMeta, RequireIdentity, ResourceAction, ResourceIntent, RtspRequestLine, Subject,
+    policy::earliest,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
@@ -232,11 +233,16 @@ impl AdmissionService {
         &self,
         meta: &RequestMeta,
         credential: &AuthCredential,
+        rtsp: Option<RtspRequestLine<'_>>,
         close: bool,
     ) -> Result<Identity, AuthError> {
         let lane = if close { &self.close } else { &self.requests };
         let _lease = lane.try_acquire().map_err(|_| AuthError::Unavailable)?;
-        let request = AuthRequest { meta, credential };
+        let request = AuthRequest {
+            meta,
+            credential,
+            rtsp,
+        };
         let identity = tokio::time::timeout(
             Duration::from_secs(3),
             self.authenticator.authenticate(&request),
@@ -258,7 +264,7 @@ impl AdmissionService {
         if meta.protocol != AuthProtocol::Rtmp || meta.moq.is_some() {
             return Err(AuthError::forbidden("not an RTMP connection"));
         }
-        let identity = self.identify(&meta, credential, false).await?;
+        let identity = self.identify(&meta, credential, None, false).await?;
         Ok(VerifiedConnection {
             service: self.clone(),
             meta,
@@ -272,6 +278,31 @@ pub async fn authorize<T: Intent>(
     payload: T,
     credential: &AuthCredential,
 ) -> Result<AuthorizedRequest<T>, AuthError> {
+    authorize_request(auth, meta, payload, credential, None).await
+}
+
+pub async fn authorize_rtsp<T: Intent>(
+    auth: &AdmissionService,
+    meta: RequestMeta,
+    payload: T,
+    credential: &AuthCredential,
+    line: RtspRequestLine<'_>,
+) -> Result<AuthorizedRequest<T>, AuthError> {
+    authorize_request(auth, meta, payload, credential, Some(line)).await
+}
+
+async fn authorize_request<T: Intent>(
+    auth: &AdmissionService,
+    meta: RequestMeta,
+    payload: T,
+    credential: &AuthCredential,
+    rtsp: Option<RtspRequestLine<'_>>,
+) -> Result<AuthorizedRequest<T>, AuthError> {
+    if rtsp.is_some() != (meta.protocol == AuthProtocol::Rtsp) {
+        return Err(AuthError::forbidden(
+            "missing or unexpected RTSP request line",
+        ));
+    }
     let action = payload.action();
     if meta.protocol == AuthProtocol::Moq {
         let valid_target = match (action, meta.moq.as_ref()) {
@@ -326,7 +357,7 @@ pub async fn authorize<T: Intent>(
             ..
         })
     );
-    let identity = auth.identify(&meta, credential, close).await?;
+    let identity = auth.identify(&meta, credential, rtsp, close).await?;
     let grant = auth.evaluate(&meta, action, identity)?;
     Ok(AuthorizedRequest {
         meta,

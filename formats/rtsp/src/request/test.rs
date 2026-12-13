@@ -9,6 +9,19 @@ mod tests {
     };
 
     #[test]
+    fn digest_target_roundtrips_before_url_normalization_and_debug_is_redacted() {
+        let target = "RTSP://server.example.com/live/./camera?layer=PRIVATE_LAYER";
+        let text = format!(
+            "DESCRIBE {target} RTSP/1.0\r\nCSeq: 1\r\nAuthorization: Bearer PRIVATE_AUTH\r\n\r\n"
+        );
+        let parsed = RtspRequest::parse(&text).unwrap();
+        assert_eq!(parsed.request_target(), target);
+        assert_ne!(parsed.request_target(), parsed.uri().unwrap().as_str());
+        assert_eq!(parsed.to_string(), text);
+        assert!(!format!("{parsed:?}").contains("PRIVATE_"));
+    }
+
+    #[test]
     fn options() {
         let request = RtspRequest::builder(
             crate::consts::methods::RtspMethod::Options,
