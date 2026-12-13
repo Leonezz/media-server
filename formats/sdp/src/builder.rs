@@ -104,7 +104,9 @@ impl SdpBuilder {
         token("origin network type", &origin.net_type.to_string())?;
         token("origin address type", &origin.addr_type.to_string())?;
         token("origin address", &origin.unicast_address)?;
-        text("session name", &sdp.session_name)?;
+        if sdp.session_name != " " {
+            text("session name", &sdp.session_name)?;
+        }
         for value in sdp.email_address.iter().chain(&sdp.phone_number) {
             text("contact", value)?;
         }

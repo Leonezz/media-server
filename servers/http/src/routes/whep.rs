@@ -47,11 +47,11 @@ pub(crate) async fn serve(
             if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
                 WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "whep");
             }
-            let status = signaling_status(err);
+            let status = signaling_status(&err);
             WebRtcSignalingObs::on_offer_rejected(&ctx.observability, "whep", &stream_key, status);
-            status
+            err
         })?;
-    let (response, lease) = handoff.take_reply().map_err(signaling_status)?;
+    let (response, lease) = handoff.take_reply()?;
     let mut http = build_sdp_created_response(
         &response.session_id,
         &response.etag,
@@ -70,7 +70,7 @@ pub(crate) async fn serve(
     {
         http.headers_mut().append(header::LINK, val);
     }
-    handoff.claim().map_err(signaling_status)?;
+    handoff.claim()?;
     WebRtcSignalingObs::on_offer_accepted(
         &ctx.observability,
         "whep",
@@ -124,7 +124,6 @@ async fn dispatch_layer_selection(
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .select_layer(req)
-        .await
-        .map_err(signaling_status)?;
+        .await?;
     Ok(Json(response))
 }

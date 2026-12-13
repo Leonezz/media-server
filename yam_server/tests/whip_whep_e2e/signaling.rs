@@ -163,7 +163,10 @@ pub(super) async fn authorization() {
     let services = services::start_authorized(
         observability::ObservabilityHub::noop(),
         services::config(),
-        server_utils::auth::AdmissionService::authenticated(auth),
+        server_utils::auth::AdmissionService::new(
+            auth,
+            std::sync::Arc::new(server_utils::auth::RequireIdentity),
+        ),
         |http| {
             http.with_client_ice_servers(vec![IceServerConfig::stun("stun:stun.example.net:3478")])
         },

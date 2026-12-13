@@ -394,7 +394,16 @@ impl IceAgent {
             ufrag: new_remote_ufrag,
             pwd: new_remote_pwd,
         });
-        self.add_remote_candidates(now, new_candidates)
+        let mut poll = self.add_remote_candidates(now, new_candidates);
+        // Trickle may have built the checklist before the remote answer supplied credentials.
+        if self
+            .full
+            .as_ref()
+            .is_some_and(|full| full.next_ta_at.is_none() && full.checklist.has_pending_checks())
+        {
+            self.start_checks(now, &mut poll);
+        }
+        poll
     }
 
     /// Perform a responder-side zero-downtime ICE Restart (RFC 8445 §4.4 / RFC 9725 §4.2):

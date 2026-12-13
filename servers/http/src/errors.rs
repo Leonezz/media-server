@@ -17,6 +17,8 @@ pub enum HttpServerError {
     Request(StatusCode),
     #[error("authentication required")]
     Unauthorized(HeaderValue),
+    #[error("signaling outcome unknown")]
+    OutcomeUnknown,
 }
 
 pub type HttpServerResult<T> = Result<T, HttpServerError>;
@@ -67,7 +69,16 @@ impl From<HttpFlvSessionError> for HttpServerError {
     }
 }
 
-pub(crate) fn signaling_status(error: WebRtcSignalingError) -> StatusCode {
+impl From<WebRtcSignalingError> for HttpServerError {
+    fn from(error: WebRtcSignalingError) -> Self {
+        match error {
+            WebRtcSignalingError::OutcomeUnknown => Self::OutcomeUnknown,
+            other => Self::Request(signaling_status(&other)),
+        }
+    }
+}
+
+pub(crate) fn signaling_status(error: &WebRtcSignalingError) -> StatusCode {
     match error {
         WebRtcSignalingError::Forbidden => StatusCode::FORBIDDEN,
         WebRtcSignalingError::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -76,7 +87,7 @@ pub(crate) fn signaling_status(error: WebRtcSignalingError) -> StatusCode {
         WebRtcSignalingError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
         WebRtcSignalingError::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
         WebRtcSignalingError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        WebRtcSignalingError::OutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
+        WebRtcSignalingError::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
         WebRtcSignalingError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -89,6 +100,11 @@ impl IntoResponse for HttpServerError {
                 [(header::WWW_AUTHENTICATE, challenge)],
             )
                 .into_response(),
+            Self::OutcomeUnknown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"code": "outcome_unknown"})),
+            )
+                .into_response(),
             Self::Request(status) => status.into_response(),
             Self::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
@@ -98,6 +114,19 @@ impl IntoResponse for HttpServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unknown_mutation_outcome_has_a_distinct_retry_signal() {
+        let response = HttpServerError::from(WebRtcSignalingError::OutcomeUnknown).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "outcome_unknown"
+        );
+    }
 
     #[test]
     fn unavailable_center_is_not_reported_as_a_missing_stream() {

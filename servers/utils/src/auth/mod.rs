@@ -254,11 +254,21 @@ pub struct AuthRequest<'a> {
     pub credential: &'a AuthCredential,
     pub rtsp: Option<RtspRequestLine<'a>>,
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthorizedRequest<T> {
     meta: RequestMeta,
     payload: T,
     grant: Grant,
+    policy: Arc<dyn AccessPolicy>,
+}
+impl<T: fmt::Debug> fmt::Debug for AuthorizedRequest<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizedRequest")
+            .field("meta", &self.meta)
+            .field("payload", &self.payload)
+            .field("grant", &self.grant)
+            .finish_non_exhaustive()
+    }
 }
 impl<T> AuthorizedRequest<T> {
     pub fn meta(&self) -> &RequestMeta {

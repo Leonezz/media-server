@@ -200,8 +200,9 @@ pub(super) async fn server_offer_and_bearer_auth() {
         IceMode::Full,
         true,
         Vec::new(),
-        Some(server_utils::auth::AdmissionService::authenticated(
+        Some(server_utils::auth::AdmissionService::new(
             Arc::new(BearerTokenAuth),
+            std::sync::Arc::new(server_utils::auth::RequireIdentity),
         )),
     )
     .await;

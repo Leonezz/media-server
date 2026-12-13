@@ -319,3 +319,22 @@ pub fn build_client_local_candidates(
     }
     out
 }
+
+fn validate_bundle(
+    video: Option<&NegotiatedTrack<RtpVideoCodec>>,
+    audio: Option<&NegotiatedTrack<RtpAudioCodec>>,
+) -> crate::errors::WebRtcProtoResult<()> {
+    if let Some(video) = video {
+        let audio = audio.map(|track| track.payload_type);
+        if audio == Some(video.payload_type)
+            || video.rtx.is_some_and(|rtx| {
+                rtx.payload_type == video.payload_type || audio == Some(rtx.payload_type)
+            })
+        {
+            return Err(crate::errors::WebRtcProtoError::Negotiation(
+                "conflicting payload types in BUNDLE".into(),
+            ));
+        }
+    }
+    Ok(())
+}

@@ -182,6 +182,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         self.mtu
     }
 
+    /// Acknowledge an accepted transport write before recording sender statistics and RTX history.
+    pub fn record_sent_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        self.mux_engine.on_outgoing_rtp(packet, now);
+    }
+
     pub fn pop_transmit(&mut self) -> Option<ClientTransmit> {
         self.transport.pop_transmit()
     }
@@ -577,11 +582,12 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Ok(None);
         }
         let raw = pkt.encode_to_bytes()?;
-        if self.transport.send_rtp(now, &raw, self.mtu)?.is_none() {
+        if self
+            .transport
+            .send_media_packet(now, &raw, self.mtu, record_history.then_some(pkt))?
+            .is_none()
+        {
             return Ok(None);
-        }
-        if record_history {
-            self.mux_engine.on_outgoing_rtp(pkt, now);
         }
         let unit_id = if T::ENABLED {
             let id = self.tap_seq.next_unit_id();

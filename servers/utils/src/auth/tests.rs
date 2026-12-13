@@ -49,7 +49,7 @@ async fn invalid_scope_and_expired_grants_cannot_enter_the_service() {
             })
         }
     }
-    let expired = AdmissionService::authenticated(Arc::new(Expired));
+    let expired = AdmissionService::new(Arc::new(Expired), std::sync::Arc::new(RequireIdentity));
     let play = PlayIntent {
         stream: StreamIdentifier::new("live".into(), "test".into()).unwrap(),
         options: Default::default(),
@@ -144,7 +144,7 @@ async fn backend_timeout_releases_request_capacity() {
             Box::pin(std::future::pending())
         }
     }
-    let service = AdmissionService::authenticated(Arc::new(Slow));
+    let service = AdmissionService::new(Arc::new(Slow), std::sync::Arc::new(RequireIdentity));
     for _ in 0..2 {
         let before = Instant::now();
         let result = authorize(
@@ -218,4 +218,85 @@ async fn instance_policy_partitions_cursors_and_blocks_global_aggregates() {
             .unwrap(),
         Decision::Deny
     ));
+}
+
+#[tokio::test]
+async fn local_access_requires_a_verified_loopback_peer() {
+    let local = AdmissionService::local_development();
+    for (peer, allowed) in [
+        (None, false),
+        (Some("[::ffff:127.0.0.1]:99"), true),
+        (Some("192.0.2.2:99"), false),
+    ] {
+        let meta = RequestMeta::new(
+            AuthProtocol::Management,
+            peer.map(|p| p.parse().unwrap()),
+            None,
+        );
+        assert_eq!(
+            authorize(
+                &local,
+                meta,
+                ManagementAction::Overview,
+                &AuthCredential::None
+            )
+            .await
+            .is_ok(),
+            allowed
+        );
+    }
+}
+
+#[test]
+fn missing_all_of_branch_preserves_alternatives_and_backend_failures() {
+    #[derive(Debug)]
+    struct Outage;
+    impl AccessPolicy for Outage {
+        fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            Err(AuthError::Unavailable)
+        }
+    }
+    let input = PolicyInput {
+        meta: &RequestMeta::new(AuthProtocol::Management, None, None),
+        action: Action::Management(&ManagementAction::Overview),
+        subject: &Subject::Anonymous,
+    };
+    let miss = || Arc::new(PublicPlayback(vec![]));
+    let first = Rules::all_of(vec![miss(), Arc::new(super::admission::LocalDevelopment)]).unwrap();
+    let second = Rules::all_of(vec![Arc::new(super::admission::LocalDevelopment)]).unwrap();
+    let rules = Rules::any_of(vec![Arc::new(first), Arc::new(second)]).unwrap();
+    assert!(matches!(rules.evaluate(input), Ok(Decision::Allow(_))));
+    let failed = Rules::all_of(vec![miss(), Arc::new(Outage)]).unwrap();
+    assert!(matches!(
+        failed.evaluate(input),
+        Err(AuthError::Unavailable)
+    ));
+}
+
+#[tokio::test]
+async fn public_playback_allows_only_track_subsets_of_the_approved_stream() {
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "one".into()).unwrap(),
+        options: Default::default(),
+    };
+    let mut audio = play.clone();
+    audio.options = PlaybackOptions::new(
+        stream_types::TrackSelection::AudioOnly,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let meta = RequestMeta::new(AuthProtocol::Whep, None, None);
+    let full = AdmissionService::public_playback(vec![play.clone()]).unwrap();
+    assert!(
+        authorize(&full, meta.clone(), audio.clone(), &AuthCredential::None)
+            .await
+            .is_ok()
+    );
+    let narrow = AdmissionService::public_playback(vec![audio]).unwrap();
+    assert!(
+        authorize(&narrow, meta, play, &AuthCredential::None)
+            .await
+            .is_err()
+    );
 }

@@ -274,7 +274,11 @@ mod tests {
         let (options, mode) = parse_flv(option).unwrap();
         let request = authorize(
             &server_utils::auth::AdmissionService::local_development(),
-            RequestMeta::new(AuthProtocol::HttpFlv, None, None),
+            RequestMeta::new(
+                AuthProtocol::HttpFlv,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
             PlayIntent {
                 stream: id.clone(),
                 options,
@@ -299,7 +303,11 @@ mod tests {
         let center = StreamCenter::new();
         let request = authorize(
             &server_utils::auth::AdmissionService::local_development(),
-            RequestMeta::new(AuthProtocol::Whep, None, None),
+            RequestMeta::new(
+                AuthProtocol::Whep,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
             PlayIntent {
                 stream: StreamIdentifier::new("live".into(), "cam".into()).unwrap(),
                 options: Default::default(),

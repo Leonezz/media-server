@@ -46,6 +46,7 @@ pub(super) struct SessionRoutes {
     tag_routes: HashMap<u32, SessionEntry>,
     tcp_routes: HashMap<u64, SessionEntry>,
     sessions: HashMap<String, SessionEntry>,
+    closing: HashMap<String, server_utils::auth::Subject>,
 }
 
 impl SessionRoutes {
@@ -75,21 +76,27 @@ impl SessionRoutes {
     // for another subject must not confer ownership of an existing session.
     pub fn authorized_session(
         &self,
-        authorization: AuthorizedRequest<ResourceIntent>,
+        authorization: &AuthorizedRequest<ResourceIntent>,
         expected: ResourceAction,
     ) -> Result<String, WebRtcSignalingError> {
-        let (meta, intent, grant) = authorization.into_parts();
+        let (meta, intent, grant) = (
+            authorization.meta(),
+            authorization.payload(),
+            authorization.grant(),
+        );
         if meta.protocol != AuthProtocol::WebRtcResource
             || intent.action != expected
             || grant.is_expired()
             || self
                 .sessions
                 .get(&intent.session_id)
-                .is_some_and(|entry| !entry.owner.same_owner(&grant.subject))
+                .map(|entry| &entry.owner)
+                .or_else(|| self.closing.get(&intent.session_id))
+                .is_some_and(|owner| !owner.same_owner(&grant.subject))
         {
             return Err(WebRtcSignalingError::Forbidden);
         }
-        Ok(intent.session_id)
+        Ok(intent.session_id.clone())
     }
 
     pub fn tcp_closed(&mut self, conn_id: u64) {
@@ -122,6 +129,7 @@ impl SessionRoutes {
         let Some(entry) = self.remove(session_id) else {
             return false;
         };
+        self.closing.insert(session_id.to_owned(), entry.owner);
         // Even if the receiver is already closed or saturated, dropping the
         // final sender guarantees shutdown once it drains its bounded backlog.
         let _ = entry.cmd_tx.try_send(SessionCommand::Close);
@@ -129,6 +137,7 @@ impl SessionRoutes {
     }
 
     pub fn ended(&mut self, id: &str) {
+        self.closing.remove(id);
         self.remove(id);
     }
 

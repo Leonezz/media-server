@@ -41,7 +41,7 @@ fn narrow_instance(
     true
 }
 
-fn apply_obs_cors(headers: &mut HeaderMap) {
+pub(crate) fn apply_obs_cors(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -52,25 +52,25 @@ fn apply_obs_cors(headers: &mut HeaderMap) {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, Authorization"),
+        HeaderValue::from_static("Content-Type, Authorization, Last-Event-ID"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("WWW-Authenticate"),
     );
 }
 
-fn json_with_cors<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
-    let mut resp = (status, Json(body)).into_response();
-    apply_obs_cors(resp.headers_mut());
-    resp
+fn json_response<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
+    (status, Json(body)).into_response()
 }
 
-pub(crate) async fn cors_preflight() -> Response {
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    apply_obs_cors(resp.headers_mut());
-    resp
+pub(crate) async fn cors_preflight() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 #[cfg(test)]
 mod tests {
-
+    use super::narrow_instance;
     use observability::ObservabilityHub;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -118,6 +118,9 @@ mod tests {
         )
         .unwrap()
         .with_protocols_info(info)
+        .with_moq_cert_hashes_getter(std::sync::Arc::new(|| {
+            panic!("disabled MoQ must not disclose certificate hashes")
+        }))
         .with_observability(hub.clone());
 
         tokio::spawn(async move {
@@ -195,18 +198,18 @@ mod tests {
         assert!(sse_chunk.contains("\"stream\":\"live/cam1\""));
         assert!(!sse_chunk.contains("live/other"));
     }
-}
 
-#[test]
-fn management_filters_only_narrow_the_authorized_instance() {
-    let scope = server_utils::auth::AccessScope {
-        partition: 4,
-        instance_id: Some("one".into()),
-    };
-    let mut requested = None;
-    assert!(narrow_instance(&mut requested, &scope));
-    assert_eq!(requested.as_deref(), Some("one"));
-    assert!(narrow_instance(&mut requested, &scope));
-    requested = Some("two".into());
-    assert!(!narrow_instance(&mut requested, &scope));
+    #[test]
+    fn management_filters_only_narrow_the_authorized_instance() {
+        let scope = server_utils::auth::AccessScope {
+            partition: 4,
+            instance_id: Some("one".into()),
+        };
+        let mut requested = None;
+        assert!(narrow_instance(&mut requested, &scope));
+        assert_eq!(requested.as_deref(), Some("one"));
+        assert!(narrow_instance(&mut requested, &scope));
+        requested = Some("two".into());
+        assert!(!narrow_instance(&mut requested, &scope));
+    }
 }

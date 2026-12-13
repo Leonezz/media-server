@@ -87,6 +87,10 @@ impl LayerSelections {
         if self.active.is_some() {
             return;
         }
+        if session.cancel.is_cancelled() {
+            self.fail_all(WebRtcSignalingError::NotFound("session closed".into()));
+            return;
+        }
         while let Some(request) = self.waiting.pop_front() {
             if request.responder.is_closed() {
                 continue;
@@ -143,6 +147,10 @@ impl LayerSelections {
         session: &mut WebRtcSession,
         reply: Option<SelectionResult>,
     ) -> Result<(), ()> {
+        if session.cancel.is_cancelled() {
+            self.fail_all(WebRtcSignalingError::NotFound("session closed".into()));
+            return Ok(());
+        }
         let Some(reply) = reply else {
             // StreamCenter may still apply a timed-out change. Keep just its future
             // so we can reconcile a late reply without piling up more events.

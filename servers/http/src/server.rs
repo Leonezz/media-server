@@ -31,7 +31,7 @@ pub struct HttpServerContext {
 }
 
 /// Per-listener limits are shared by all clones of the router. Requests
-/// which allocate long responses hold the lease until their body is dropped.
+/// that stream live data hold the lease until their body is dropped.
 #[derive(Clone)]
 struct Capacity {
     opens: Arc<Semaphore>,
@@ -66,6 +66,14 @@ async fn limit_request(
         .extensions()
         .get::<MatchedPath>()
         .map_or("", |p| p.as_str());
+    let streaming = matches!(
+        route,
+        "/live_stream/v1/{app}/{stream}" | "/rest/v1/events/stream"
+    );
+    // Axum GET handlers otherwise run the full subscription/profile for HEAD.
+    if req.method() == Method::HEAD && (streaming || route == "/debug/pprof/profile") {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
     let lane = match (req.method(), route) {
         (&Method::GET, "/debug/pprof/profile") => capacity.profile,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => capacity.control,
@@ -83,7 +91,10 @@ async fn limit_request(
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let response = next.run(req).await;
-    if response.body().size_hint().exact() == Some(0) {
+    if !streaming
+        || !response.status().is_success()
+        || response.body().size_hint().exact() == Some(0)
+    {
         return Ok(response);
     }
     Ok(response.map(|body| {
@@ -94,8 +105,7 @@ async fn limit_request(
     }))
 }
 
-/// Preserve size hints and trailer frames across a capacity lease. In
-/// particular a buffered JSON or SDP response must retain its exact length.
+/// Only live responses hold a stream slot until EOF or body drop.
 struct LeasedBody {
     body: axum::body::Body,
     _lease: tokio::sync::OwnedSemaphorePermit,
@@ -344,7 +354,9 @@ async fn media_response(
     let flv = route.starts_with("/live_stream/");
     let media = flv || route.starts_with("/webrtc/");
     if !media && !route.starts_with("/debug/") {
-        return next.run(req).await;
+        let mut response = next.run(req).await;
+        routes::observability::apply_obs_cors(response.headers_mut());
+        return response;
     }
 
     let preflight = req.method() == Method::OPTIONS;
@@ -383,6 +395,8 @@ async fn media_response(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static("Location, ETag, Link, WWW-Authenticate"),
         );
+    } else {
+        routes::observability::apply_obs_cors(resp.headers_mut());
     }
     resp
 }
@@ -450,7 +464,26 @@ mod tests {
         .unwrap()
         .context;
         let limits = Capacity::new(1, 1);
-        let router = HttpServer::router_with_capacity(ctx, limits.clone());
+        let router = HttpServer::router_with_capacity(ctx, limits.clone()).layer(axum::Extension(
+            axum::extract::ConnectInfo("127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap()),
+        ));
+        let available = limits.queries.available_permits();
+        let buffered = router
+            .clone()
+            .oneshot(
+                Request::get("/rest/v1/server-info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(buffered.status().is_success());
+        assert_eq!(
+            limits.queries.available_permits(),
+            available,
+            "buffered response should release its request slot before body consumption"
+        );
+        drop(buffered);
         let send = |path: &str| {
             router
                 .clone()

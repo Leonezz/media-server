@@ -81,6 +81,32 @@ pub struct WebRtcPeerEngine {
     events: VecDeque<WebRtcPeerEvent>,
 }
 
+/// Reject unsupported format parameters before allocating a media resource.
+pub(crate) fn validate_media(session: &NegotiatedSession) -> WebRtcServerResult<()> {
+    use rtp_adapter::sdp::RtpTrackSpec;
+    let invalid =
+        |_| crate::errors::WebRtcServerError::Negotiation("invalid RTP format parameters".into());
+    if let Some(track) = &session.video {
+        RtpTrackSpec::negotiated(
+            track.codec,
+            track.payload_type,
+            track.clock_rate,
+            track.fmtp.as_deref(),
+        )
+        .map_err(invalid)?;
+    }
+    if let Some(track) = &session.audio {
+        RtpTrackSpec::negotiated(
+            track.codec,
+            track.payload_type,
+            track.clock_rate,
+            track.fmtp.as_deref(),
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
+}
+
 impl WebRtcPeerEngine {
     pub fn new(
         session_id: String,
@@ -97,6 +123,10 @@ impl WebRtcPeerEngine {
             _ => DtlsSession::new_server(cert.clone(), now)?,
         };
         let role = negotiated.role;
+        let mut transport = TransportEngine::new(ice, dtls, negotiated.remote_fingerprint.clone());
+        if role == SessionRole::WhepPlay && negotiated.remote_ufrag.is_empty() {
+            transport.await_answer();
+        }
 
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
 
@@ -113,7 +143,7 @@ impl WebRtcPeerEngine {
             session_id,
             role,
             clock_anchor,
-            transport: TransportEngine::new(ice, dtls, negotiated.remote_fingerprint.clone()),
+            transport,
             cert_for_reinit: cert,
             negotiated,
             bound_udp_peer: None,
@@ -154,11 +184,6 @@ impl WebRtcPeerEngine {
     }
 
     #[inline]
-    pub fn has_turn_servers(&self) -> bool {
-        self.transport.ice().has_turn_servers()
-    }
-
-    #[inline]
     pub fn is_turn_server(&self, addr: SocketAddr) -> bool {
         self.transport.ice().is_turn_server(addr)
     }
@@ -171,6 +196,11 @@ impl WebRtcPeerEngine {
     }
 
     #[inline]
+    /// Acknowledge an accepted transport write before recording sender statistics and RTX history.
+    pub fn record_sent_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        self.mux_engine.on_outgoing_rtp(packet, now);
+    }
+
     pub fn pop_transmit(&mut self) -> Option<PeerTransmit> {
         self.transport.pop_transmit()
     }
@@ -392,10 +422,12 @@ impl WebRtcPeerEngine {
             return Ok(());
         }
         let raw = pkt.encode_to_bytes()?;
-        if let Some(len) = self.transport.send_rtp(now, &raw, egress::WEBRTC_MTU)? {
-            if record_history {
-                self.mux_engine.on_outgoing_rtp(pkt, now);
-            }
+        if let Some(len) = self.transport.send_media_packet(
+            now,
+            &raw,
+            egress::WEBRTC_MTU,
+            record_history.then_some(pkt),
+        )? {
             self.obs.on_srtp_protect_rtp(len);
         }
         Ok(())

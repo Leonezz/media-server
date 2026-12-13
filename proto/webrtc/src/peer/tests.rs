@@ -199,7 +199,26 @@ fn a_late_answer_starts_dtls_on_the_selected_path_and_ice_restart_keeps_it() {
         DtlsSession::new_server(client_cert.dtls_cert.clone(), now).unwrap(),
         None,
     );
+    engine.await_answer();
     let peer = "127.0.0.1:3256".parse().unwrap();
+    let early = active(now)
+        .dtls
+        .handle_timeout(now)
+        .unwrap()
+        .outgoing_packets
+        .remove(0);
+    engine
+        .drive(
+            now,
+            TransportInput::Packet {
+                transport_id: TransportId::UdpV4,
+                src_addr: peer,
+                data: &early,
+            },
+            |event| assert!(!matches!(event, TransportEvent::DtlsReceived)),
+        )
+        .unwrap();
+    assert!(engine.pop_transmit().is_none());
     nominate(&mut engine, now, peer);
     assert!(engine.pop_transmit().is_none());
     engine

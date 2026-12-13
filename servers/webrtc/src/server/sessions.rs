@@ -27,8 +27,8 @@ pub(super) struct Sessions {
     pub(super) tasks: JoinSet<()>,
     active: HashMap<tokio::task::Id, (String, ResourceLifetime)>,
     cancel: HashMap<String, CancellationToken>,
-    deleting: HashMap<String, DeleteReply>,
-    pub(super) cleanup: FuturesUnordered<BoxFuture<'static, ()>>,
+    deleting: HashMap<String, Vec<DeleteReply>>,
+    pub(super) cleanup: FuturesUnordered<BoxFuture<'static, (String, bool)>>,
 }
 
 impl Sessions {
@@ -40,7 +40,7 @@ impl Sessions {
         factory: &'a SessionFactory<'_>,
         shutdown: &CancellationToken,
     ) {
-        let full = self.active.len() + pending_opens.len() >= MAX_SESSIONS;
+        let full = self.active.len() + self.cleanup.len() + pending_opens.len() >= MAX_SESSIONS;
         match command {
             Command::Publish(call) if full => {
                 let _ = call.responder.send(Err(WebRtcSignalingError::Unavailable));
@@ -67,25 +67,16 @@ impl Sessions {
                 if responder.is_closed() {
                     return;
                 }
-                let action = if matches!(
-                    req.payload,
-                    webrtc_signaling::WebRtcPatchPayload::TrickleIceSdpFrag(_)
-                ) && req.authorization.payload().action
-                    == ResourceAction::RestartIce
-                {
-                    ResourceAction::RestartIce
-                } else {
-                    ResourceAction::Patch
-                };
-                let session_id = match routes.authorized_session(req.authorization, action) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        let _ = responder.send(Err(err));
-                        return;
-                    }
-                };
+                let session_id =
+                    match routes.authorized_session(&req.authorization, ResourceAction::Patch) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            let _ = responder.send(Err(err));
+                            return;
+                        }
+                    };
                 routes.control(&session_id, responder, |responder| SessionCommand::Patch {
-                    restart_allowed: action == ResourceAction::RestartIce,
+                    authorization: Box::new(req.authorization),
                     if_match: req.if_match,
                     payload: req.payload,
                     responder,
@@ -102,7 +93,7 @@ impl Sessions {
                         (ResourceAction::SelectLayer, Some(id.as_str().to_owned()))
                     }
                 };
-                let session_id = match routes.authorized_session(req.authorization, action) {
+                let session_id = match routes.authorized_session(&req.authorization, action) {
                     Ok(id) => id,
                     Err(err) => {
                         let _ = responder.send(Err(err));
@@ -120,7 +111,7 @@ impl Sessions {
                 if call.responder.is_closed() {
                     return;
                 }
-                match routes.authorized_session(call.request.authorization, ResourceAction::Delete)
+                match routes.authorized_session(&call.request.authorization, ResourceAction::Delete)
                 {
                     Ok(id) => self.delete(routes, id, call.responder),
                     Err(error) => {
@@ -175,11 +166,13 @@ impl Sessions {
         if !reply.begin_mutation() {
             return;
         }
-        if routes.delete(&id)
-            && let Some(cancel) = self.cancel.remove(&id)
-        {
+        if let Some(waiters) = self.deleting.get_mut(&id) {
+            waiters.retain(|reply| !reply.is_closed());
+            waiters.push(reply);
+        } else if let Some(cancel) = self.cancel.remove(&id) {
             cancel.cancel();
-            self.deleting.insert(id, reply);
+            routes.delete(&id);
+            self.deleting.insert(id, vec![reply]);
         } else {
             let _ = reply.send(Ok(WebRtcDeleteSessionResponse { deleted: false }));
         }
@@ -197,16 +190,61 @@ impl Sessions {
             return;
         };
         self.cancel.remove(&id);
-        routes.ended(&id);
-        if let Some(reply) = self.deleting.remove(&id) {
+        if self.deleting.contains_key(&id) {
             self.cleanup.push(Box::pin(async move {
-                let result =
-                    match tokio::time::timeout_at(reply.deadline(), lifetime.released()).await {
-                        Ok(Ok(())) => Ok(WebRtcDeleteSessionResponse { deleted: true }),
-                        _ => Err(WebRtcSignalingError::OutcomeUnknown),
-                    };
-                let _ = reply.send(result);
+                let released = matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), lifetime.released())
+                        .await,
+                    Ok(Ok(()))
+                );
+                (id, released)
             }));
+        } else {
+            routes.ended(&id);
         }
+    }
+
+    pub(super) fn released(&mut self, routes: &mut SessionRoutes, (id, released): (String, bool)) {
+        routes.ended(&id);
+        if let Some(waiters) = self.deleting.remove(&id) {
+            for reply in waiters {
+                let result = if released {
+                    Ok(WebRtcDeleteSessionResponse { deleted: true })
+                } else {
+                    Err(WebRtcSignalingError::OutcomeUnknown)
+                };
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_deletes_wait_for_the_same_resource_release() {
+        let mut sessions = Sessions::default();
+        let mut routes = SessionRoutes::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        routes.register(
+            1,
+            "session".into(),
+            "ufrag".into(),
+            server_utils::auth::Subject::Internal("owner".into()),
+            tx,
+        );
+        let cancel = CancellationToken::new();
+        sessions.cancel.insert("session".into(), cancel.clone());
+        let (a, mut first) = webrtc_signaling::server::test_reply();
+        let (b, mut second) = webrtc_signaling::server::test_reply();
+        sessions.delete(&mut routes, "session".into(), a);
+        sessions.delete(&mut routes, "session".into(), b);
+        assert!(cancel.is_cancelled());
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        sessions.released(&mut routes, ("session".into(), true));
+        assert!(first.await.unwrap().unwrap().deleted);
+        assert!(second.await.unwrap().unwrap().deleted);
     }
 }

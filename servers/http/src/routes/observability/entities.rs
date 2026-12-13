@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::server::HttpServerContext;
 
-use super::json_with_cors;
+use super::json_response;
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct NodeFilterParams {
@@ -74,7 +74,7 @@ pub(crate) async fn list_streams(
         return StatusCode::FORBIDDEN.into_response();
     }
     let streams = params.page(&ctx, Some("stream"), None);
-    json_with_cors(StatusCode::OK, streams)
+    json_response(StatusCode::OK, streams)
 }
 
 /// `GET /rest/v1/streams/{app}/{stream}`
@@ -90,8 +90,8 @@ pub(crate) async fn get_stream(
     let include_closed = params.include_closed.unwrap_or(false);
     let key = format!("{app}/{stream}");
     match params.lookup(&ctx, Some("stream"), &key, include_closed) {
-        Some(report) => json_with_cors(StatusCode::OK, report),
-        None => json_with_cors(
+        Some(report) => json_response(StatusCode::OK, report),
+        None => json_response(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": "stream not found", "stream": key }),
         ),
@@ -108,7 +108,7 @@ pub(crate) async fn list_sessions(
         return StatusCode::FORBIDDEN.into_response();
     }
     let sessions = params.page(&ctx, params.kind.as_deref(), Some("stream"));
-    json_with_cors(StatusCode::OK, sessions)
+    json_response(StatusCode::OK, sessions)
 }
 
 /// `GET /rest/v1/sessions/{session_id}`
@@ -123,8 +123,8 @@ pub(crate) async fn get_session(
     }
     let include_closed = params.include_closed.unwrap_or(true);
     match params.lookup(&ctx, params.kind.as_deref(), &session_id, include_closed) {
-        Some(report) if report.meta.kind != "stream" => json_with_cors(StatusCode::OK, report),
-        _ => json_with_cors(
+        Some(report) if report.meta.kind != "stream" => json_response(StatusCode::OK, report),
+        _ => json_response(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": "session not found", "session_id": session_id }),
         ),

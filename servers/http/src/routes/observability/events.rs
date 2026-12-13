@@ -13,7 +13,7 @@ use futures::stream;
 use observability::EventQuery;
 use server_utils::auth::AccessScope;
 
-use super::{apply_obs_cors, json_with_cors};
+use super::json_response;
 use crate::server::HttpServerContext;
 
 pub(crate) async fn list_events(
@@ -25,7 +25,7 @@ pub(crate) async fn list_events(
         return StatusCode::FORBIDDEN.into_response();
     }
     query.access_scope = scope.partition;
-    json_with_cors(StatusCode::OK, ctx.observability.read_events(&query))
+    json_response(StatusCode::OK, ctx.observability.read_events(&query))
 }
 
 pub(crate) async fn stream_events(
@@ -59,7 +59,5 @@ pub(crate) async fn stream_events(
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     );
-    let mut resp = sse.into_response();
-    apply_obs_cors(resp.headers_mut());
-    resp
+    sse.into_response()
 }

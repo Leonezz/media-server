@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::server::HttpServerContext;
 
-use super::{apply_obs_cors, json_with_cors};
+use super::json_response;
 
 /// `GET /metrics`
 pub(crate) async fn serve_prometheus(State(ctx): State<HttpServerContext>) -> Response {
@@ -19,18 +19,13 @@ pub(crate) async fn serve_prometheus(State(ctx): State<HttpServerContext>) -> Re
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
             );
-            apply_obs_cors(resp.headers_mut());
             resp
         }
-        None => {
-            let mut resp = (
-                StatusCode::NOT_FOUND,
-                "prometheus exporter is not enabled in this build",
-            )
-                .into_response();
-            apply_obs_cors(resp.headers_mut());
-            resp
-        }
+        None => (
+            StatusCode::NOT_FOUND,
+            "prometheus exporter is not enabled in this build",
+        )
+            .into_response(),
     }
 }
 
@@ -44,10 +39,12 @@ struct ServerInfoResponse {
 /// `GET /rest/v1/server-info`
 pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> Response {
     let mut protocols = ctx.protocols_info.borrow().clone();
-    if let Some(getter) = &ctx.moq_cert_hashes_getter {
+    if !protocols.moq.enabled {
+        protocols.moq.cert_sha256_hashes.clear();
+    } else if let Some(getter) = &ctx.moq_cert_hashes_getter {
         protocols.moq.cert_sha256_hashes = getter();
     }
-    json_with_cors(
+    json_response(
         StatusCode::OK,
         ServerInfoResponse {
             protocols,
@@ -59,8 +56,8 @@ pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> R
 /// `GET /rest/v1/system/cpu`
 pub(crate) async fn serve_system_cpu(State(ctx): State<HttpServerContext>) -> Response {
     match ctx.observability.sample_cpu() {
-        Some(snap) => json_with_cors(StatusCode::OK, snap),
-        None => json_with_cors(
+        Some(snap) => json_response(StatusCode::OK, snap),
+        None => json_response(
             StatusCode::NOT_IMPLEMENTED,
             serde_json::json!({
                 "enabled": false,
@@ -104,7 +101,6 @@ pub(crate) async fn serve_cpu_profile(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("image/svg+xml; charset=utf-8"),
                 );
-                apply_obs_cors(resp.headers_mut());
                 resp
             }
             "folded" | "collapsed" => {
@@ -113,19 +109,18 @@ pub(crate) async fn serve_cpu_profile(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("text/plain; charset=utf-8"),
                 );
-                apply_obs_cors(resp.headers_mut());
                 resp
             }
             "firefox" | "fxprof" => match report.firefox_profile {
-                Some(fx_json) => json_with_cors(StatusCode::OK, fx_json),
-                None => json_with_cors(
+                Some(fx_json) => json_response(StatusCode::OK, fx_json),
+                None => json_response(
                     StatusCode::OK,
                     serde_json::json!({ "idle": true, "total_samples": 0 }),
                 ),
             },
-            _ => json_with_cors(StatusCode::OK, report),
+            _ => json_response(StatusCode::OK, report),
         },
-        Err(ObservabilityError::ProfilingDisabled) => json_with_cors(
+        Err(ObservabilityError::ProfilingDisabled) => json_response(
             StatusCode::NOT_IMPLEMENTED,
             serde_json::json!({
                 "enabled": false,
@@ -133,14 +128,14 @@ pub(crate) async fn serve_cpu_profile(
                 "hint": "RUSTFLAGS=\"-C force-frame-pointers=yes\" cargo run --bin yam_server --features cpu-profiling -- --config config/config.example.ini"
             }),
         ),
-        Err(ObservabilityError::ProfilingBusy) => json_with_cors(
+        Err(ObservabilityError::ProfilingBusy) => json_response(
             StatusCode::CONFLICT,
             serde_json::json!({
                 "busy": true,
                 "error": "another CPU profile capture is currently running"
             }),
         ),
-        Err(err) => json_with_cors(
+        Err(err) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": err.to_string() }),
         ),
@@ -149,5 +144,5 @@ pub(crate) async fn serve_cpu_profile(
 
 /// `GET /rest/v1/overview`
 pub(crate) async fn serve_overview(State(ctx): State<HttpServerContext>) -> Response {
-    json_with_cors(StatusCode::OK, ctx.observability.overview())
+    json_response(StatusCode::OK, ctx.observability.overview())
 }

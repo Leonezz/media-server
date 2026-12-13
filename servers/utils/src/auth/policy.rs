@@ -40,6 +40,21 @@ impl AccessPolicy for RequireIdentity {
 }
 #[derive(Debug)]
 pub struct PublicPlayback(pub Vec<PlayIntent>);
+impl PublicPlayback {
+    fn permits(
+        &self,
+        stream: &stream_types::StreamIdentifier,
+        options: &stream_types::PlaybackOptions,
+    ) -> bool {
+        self.0.iter().any(|allowed| {
+            &allowed.stream == stream
+                && allowed.options.replay() == options.replay()
+                && allowed.options.layer() == options.layer()
+                && (!options.tracks().audio() || allowed.options.tracks().audio())
+                && (!options.tracks().video() || allowed.options.tracks().video())
+        })
+    }
+}
 impl AccessPolicy for PublicPlayback {
     fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
         Ok(match input.action {
@@ -51,13 +66,10 @@ impl AccessPolicy for PublicPlayback {
             {
                 Decision::NotApplicable
             }
-            Action::Play(play) if self.0.contains(play) => Decision::Allow(Approval::default()),
-            Action::Describe(desc)
-                if self
-                    .0
-                    .iter()
-                    .any(|p| p.stream == desc.stream && p.options == desc.options) =>
-            {
+            Action::Play(play) if self.permits(&play.stream, &play.options) => {
+                Decision::Allow(Approval::default())
+            }
+            Action::Describe(desc) if self.permits(&desc.stream, &desc.options) => {
                 Decision::Allow(Approval::default())
             }
             _ => Decision::NotApplicable,
@@ -91,10 +103,11 @@ impl Rules {
 impl AccessPolicy for Rules {
     fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
         let mut result: Option<Approval> = None;
+        let mut missing = false;
         for rule in &self.rules {
             match rule.evaluate(input)? {
                 Decision::Deny => return Ok(Decision::Deny),
-                Decision::NotApplicable if self.all => return Ok(Decision::Deny),
+                Decision::NotApplicable if self.all => missing = true,
                 Decision::NotApplicable => {}
                 Decision::Allow(approval) => match &mut result {
                     None => result = Some(approval),
@@ -114,6 +127,9 @@ impl AccessPolicy for Rules {
                     Some(_) => {}
                 },
             }
+        }
+        if missing {
+            return Ok(Decision::NotApplicable);
         }
         Ok(result.map_or(Decision::NotApplicable, Decision::Allow))
     }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use bytes::Bytes;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 
 use crate::WebRtcSignalingError as Error;
@@ -32,8 +32,14 @@ impl ReplyBytes {
     }
 }
 
+enum Decision<T> {
+    Offered(Option<(T, ReplyBytes)>),
+    Claimed,
+    Revoked,
+}
+
 struct Offer<T> {
-    reply: Mutex<Option<(T, ReplyBytes)>>,
+    decision: Mutex<Decision<T>>,
     valid: Box<dyn Fn() -> bool + Send + Sync>,
     deadline: Instant,
 }
@@ -44,28 +50,29 @@ pub struct OpenHandoff<T> {
 }
 
 impl<T> OpenHandoff<T> {
-    fn live(&self) -> Result<Arc<Offer<T>>, Error> {
-        self.offer
-            .upgrade()
-            .filter(|offer| Instant::now() < offer.deadline && (offer.valid)())
-            .ok_or(Error::Unavailable)
-    }
-
     pub fn take_reply(&mut self) -> Result<(T, ReplyBytes), Error> {
-        self.live()?
-            .reply
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or(Error::Unavailable)
+        let offer = self.offer.upgrade().ok_or(Error::Unavailable)?;
+        let mut decision = offer.decision.lock().unwrap();
+        match &mut *decision {
+            Decision::Offered(reply) if (offer.valid)() && Instant::now() < offer.deadline => {
+                reply.take().ok_or(Error::Unavailable)
+            }
+            _ => Err(Error::Unavailable),
+        }
     }
 
     pub fn claim(self) -> Result<(), Error> {
-        let offer = self.live()?;
-        if offer.reply.lock().unwrap().is_some() {
+        let offer = self.offer.upgrade().ok_or(Error::Unavailable)?;
+        let mut decision = offer.decision.lock().unwrap();
+        if !matches!(*decision, Decision::Offered(None))
+            || !(offer.valid)()
+            || Instant::now() >= offer.deadline
+            || self.commit.send(()).is_err()
+        {
             return Err(Error::Unavailable);
         }
-        self.commit.send(()).map_err(|_| Error::Unavailable)
+        *decision = Decision::Claimed;
+        Ok(())
     }
 }
 
@@ -76,6 +83,7 @@ pub(crate) async fn deliver<T: Send>(
     bytes: Arc<Semaphore>,
     deadline: Instant,
     valid: impl Fn() -> bool + Send + Sync + 'static,
+    revoked: impl Future<Output = ()> + Send,
 ) -> bool {
     let Some(permit) = u32::try_from(size)
         .ok()
@@ -85,7 +93,10 @@ pub(crate) async fn deliver<T: Send>(
         return false;
     };
     let offer = Arc::new(Offer {
-        reply: Mutex::new(Some((reply, ReplyBytes { _permit: permit }))),
+        decision: Mutex::new(Decision::Offered(Some((
+            reply,
+            ReplyBytes { _permit: permit },
+        )))),
         valid: Box::new(valid),
         deadline,
     });
@@ -97,9 +108,20 @@ pub(crate) async fn deliver<T: Send>(
     if sender.send(Ok(handoff)).is_err() {
         return false;
     }
-    let claimed = matches!(timeout_at(deadline, ack).await, Ok(Ok(())));
-    drop(offer);
-    claimed
+    // The wake-up is only a notification. Claim and revocation compete
+    // for the same decision even when both futures are ready.
+    tokio::select! {
+        _ = ack => {}
+        _ = tokio::time::sleep_until(deadline) => {}
+        _ = revoked => {}
+    }
+    let mut decision = offer.decision.lock().unwrap();
+    if matches!(*decision, Decision::Claimed) {
+        true
+    } else {
+        *decision = Decision::Revoked;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -118,12 +140,35 @@ mod tests {
             bytes.clone(),
             Instant::now() + Duration::from_secs(1),
             || true,
+            std::future::pending(),
         ));
         tokio::task::yield_now().await;
         assert_eq!(bytes.available_permits(), 0);
         assert!(!task.await.unwrap());
         assert_eq!(bytes.available_permits(), 4);
         assert!(rx.await.unwrap().unwrap().take_reply().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_ends_an_unclaimed_offer_immediately() {
+        let (tx, rx) = oneshot::channel();
+        let (revoke, cancelled) = oneshot::channel();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let task = tokio::spawn(deliver(
+            "test",
+            4,
+            tx,
+            Arc::new(Semaphore::new(4)),
+            deadline,
+            || true,
+            async { cancelled.await.unwrap() },
+        ));
+        let mut handoff = rx.await.unwrap().unwrap();
+        let _reply = handoff.take_reply().unwrap();
+        revoke.send(()).unwrap();
+        assert!(!task.await.unwrap());
+        assert!(Instant::now() < deadline);
+        assert!(handoff.claim().is_err());
     }
 
     #[tokio::test]
@@ -138,6 +183,7 @@ mod tests {
                 bytes.clone(),
                 Instant::now() + Duration::from_secs(5),
                 || true,
+                std::future::pending(),
             ));
             let mut handoff = rx.await.unwrap().unwrap();
             let (text, permit) = handoff.take_reply().unwrap();

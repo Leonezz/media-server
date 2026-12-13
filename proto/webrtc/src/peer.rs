@@ -112,6 +112,9 @@ pub struct Transmit {
     pub transport_id: TransportId,
     pub dst: SocketAddr,
     pub is_media: bool,
+    /// Only the actual media datagram (never a TURN permission request)
+    /// carries the packet to be committed to SR/RTX history on acceptance.
+    pub history: Option<Box<rtp_formats::packet::RtpTrivialPacket>>,
     pub bytes: Bytes,
 }
 
@@ -200,6 +203,7 @@ pub struct TransportEngine {
     ice: IceAgent,
     dtls: DtlsSession,
     expected_fingerprint: Option<String>,
+    awaiting_answer: bool,
     srtp: Option<SrtpContextPair>,
     closed: bool,
     regather: bool,
@@ -213,6 +217,7 @@ impl TransportEngine {
             ice,
             dtls,
             expected_fingerprint,
+            awaiting_answer: false,
             srtp: None,
             closed: false,
             regather: false,
@@ -257,6 +262,12 @@ impl TransportEngine {
         self.received.pop_front()
     }
 
+    /// A server offer has no authenticated DTLS peer until its answer commits.
+    /// Ignore early datagrams and let the peer retransmit after negotiation.
+    pub fn await_answer(&mut self) {
+        self.awaiting_answer = true;
+    }
+
     /// WHEP server-offer mode learns the expected certificate and DTLS role
     /// only when the answer arrives. An ICE restart never replaces these.
     pub fn set_answer(
@@ -273,6 +284,7 @@ impl TransportEngine {
             self.dtls = dtls;
         }
         self.expected_fingerprint = expected_fingerprint;
+        self.awaiting_answer = false;
         Ok(())
     }
 
@@ -289,6 +301,9 @@ impl TransportEngine {
     }
 
     fn dtls_deadline(&self) -> Option<Instant> {
+        if self.awaiting_answer {
+            return None;
+        }
         self.ice.selected_pair()?;
         self.dtls.next_timeout()
     }
@@ -416,6 +431,7 @@ impl TransportEngine {
                 dst: tx.dst,
                 bytes: tx.bytes,
                 is_media: false,
+                history: None,
             }));
         let mut first_pair = false;
         for event in poll.events {
@@ -437,6 +453,9 @@ impl TransportEngine {
     ) -> WebRtcProtoResult<()> {
         // Pair selection itself starts the active side. Its packet timestamp can
         // precede the engine's clock anchor when the driver has queued input.
+        if self.awaiting_answer {
+            return Ok(());
+        }
         let initiate = first_pair && !self.dtls.is_server() && !self.dtls.is_connected();
         if !self.closed
             && (initiate || self.dtls_deadline().is_some_and(|deadline| now >= deadline))
@@ -455,6 +474,7 @@ impl TransportEngine {
         observe: &mut impl FnMut(TransportEvent<'_>),
     ) -> WebRtcProtoResult<()> {
         match demux_packet(data) {
+            DemuxKind::Dtls if self.awaiting_answer => return Ok(()),
             DemuxKind::Dtls => {
                 observe(TransportEvent::DtlsReceived);
                 let poll = self.dtls.handle_packet(now, data)?;
@@ -545,6 +565,26 @@ impl TransportEngine {
         }
     }
 
+    pub fn send_media_packet(
+        &mut self,
+        now: Instant,
+        raw: &[u8],
+        mtu: usize,
+        history: Option<&rtp_formats::packet::RtpTrivialPacket>,
+    ) -> WebRtcProtoResult<Option<usize>> {
+        let before = self.transmits.len();
+        let size = self.send_rtp(now, raw, mtu)?;
+        if self.transmits.len() == before {
+            return Ok(None);
+        }
+        if let Some(packet) = history
+            && let Some(last) = self.transmits.back_mut()
+        {
+            last.history = Some(Box::new(packet.clone()));
+        }
+        Ok(size)
+    }
+
     pub fn send_rtp(
         &mut self,
         now: Instant,
@@ -597,6 +637,7 @@ impl TransportEngine {
                         transport_id: base,
                         dst: server,
                         is_media,
+                        history: None,
                         bytes,
                     }));
             }
@@ -605,6 +646,7 @@ impl TransportEngine {
                 transport_id,
                 dst,
                 is_media,
+                history: None,
                 bytes,
             });
         }

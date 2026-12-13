@@ -216,6 +216,8 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
         let mut srtp_pkts = Vec::new();
         while let Some(tx) = srv_engine.pop_transmit() {
             if tx.is_media {
+                // The simulated network accepts each write before losing a fragment.
+                srv_engine.record_sent_rtp(tx.history.as_deref().unwrap(), now);
                 srtp_pkts.push(tx.bytes);
             }
         }

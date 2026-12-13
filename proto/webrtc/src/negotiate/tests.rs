@@ -835,3 +835,14 @@ fn bundled_only_offer_keeps_its_zero_port_track_without_enabling_unconfirmed_twc
     assert!(!answer.transport_cc);
     assert!(!answer.answer_sdp.contains(EXTMAP_URI_TRANSPORT_WIDE_CC));
 }
+
+#[test]
+fn bundle_rejects_audio_collisions_with_video_and_rtx() {
+    let (_, offer) = pending_offers();
+    let video = offer.video.unwrap();
+    let mut audio = offer.audio.unwrap();
+    for pt in [video.payload_type, video.rtx.unwrap().payload_type] {
+        audio.payload_type = pt;
+        assert!(super::validate_bundle(Some(&video), Some(&audio)).is_err());
+    }
+}

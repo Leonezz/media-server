@@ -807,7 +807,11 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                 let id = &reply.session_id;
                 let anonymous = authorize(
                     &server_utils::auth::AdmissionService::local_development(),
-                    RequestMeta::new(AuthProtocol::WebRtcResource, None, None),
+                    RequestMeta::new(
+                        AuthProtocol::WebRtcResource,
+                        Some("127.0.0.1:1234".parse().unwrap()),
+                        None,
+                    ),
                     ResourceIntent {
                         session_id: id.clone(),
                         action: ResourceAction::Delete,

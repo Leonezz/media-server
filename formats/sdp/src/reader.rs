@@ -79,7 +79,7 @@ impl SessionDescriptionReader {
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.len() < 3 {
+            if trimmed.len() < 3 && raw_line.trim_start().trim_end_matches('\r') != "s= " {
                 return Err(SDPError::InvalidPayload(format!(
                     "too short lines found in payload, {}",
                     text
@@ -264,7 +264,14 @@ impl SessionDescriptionReader {
 
     fn read_session_name_line<'a, C: TextCursor<'a>>(&mut self, c: &mut C) -> SDPResult<()> {
         let f = &Sdp::F;
+        let remaining = c.remaining_str().trim_start();
         let (_line, val) = Self::next_line_with_prefix(c, b"s=")?;
+        // Preserve the RFC 8866 single-space session name and its original span.
+        let val = if val.is_empty() && remaining.starts_with("s= ") {
+            &remaining[2..3]
+        } else {
+            val
+        };
         self.session_description.session_name = c.record_str(f.session_name, val).to_owned();
         self.transition_session_state(c, &[b"i=", b"u=", b"e=", b"p=", b"c=", b"b=", b"t="])
     }
@@ -693,6 +700,9 @@ impl SessionDescriptionReader {
         let mlf = &SDPMediaLine::F;
 
         let block_slice = Self::take_media_block_slice(c)?;
+        // Only an inspector needs the codec name. Build its media-local index
+        // lazily so fmtp and rtpmap may appear in either order.
+        let codecs = std::cell::OnceCell::new();
         let media = c.scope_str_indexed(f.media_description, media_idx, block_slice, |mc| {
             let (m_line, m_val) = Self::next_line_with_prefix(mc, b"m=")?;
             let media_line = mc.scope_str(mf.media_line, m_line, |mlc| {
@@ -778,15 +788,23 @@ impl SessionDescriptionReader {
                     }
                     b"a=" => {
                         let (_l, val) = Self::next_line_with_prefix(mc, b"a=")?;
-                        let existing_attrs = &media_desc.attributes;
                         let attr = mc.scope_str_indexed(mf.attributes, attr_idx, val, |ac| {
                             SDPAttribute::decode_text_with(ac, ext, &|pt| {
-                                existing_attrs.iter().find_map(|a| match a {
-                                    SDPAttribute::RtpMap(rm) if rm.payload_type == pt => {
-                                        Some(rm.encoding_name.clone())
+                                let by_pt = codecs.get_or_init(|| {
+                                    let mut names = std::collections::HashMap::new();
+                                    for line in block_slice.lines() {
+                                        if let Some(value) = line.trim().strip_prefix("a=rtpmap:")
+                                            && let Ok(map) =
+                                                value.parse::<crate::attributes::rtpmap::RtpMap>()
+                                        {
+                                            names
+                                                .entry(map.payload_type)
+                                                .or_insert(map.encoding_name);
+                                        }
                                     }
-                                    _ => None,
-                                })
+                                    names
+                                });
+                                by_pt.get(&pt).cloned()
                             })
                         })?;
                         media_desc.attributes.push(attr);

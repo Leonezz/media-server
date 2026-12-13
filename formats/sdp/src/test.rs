@@ -15,6 +15,42 @@ mod tests {
     };
 
     #[test]
+    fn blank_name_roundtrips_and_inspection_resolves_late_rtpmap() {
+        use crate::{attributes::extension::SdpExtensionInspector, builder::SdpBuilder};
+        use wire_codec::{InspectTextReader, TextInspectWith};
+        struct Inspector(std::cell::Cell<bool>);
+        impl SdpExtensionInspector for Inspector {
+            fn inspect_fmtp_params<'a>(
+                &self,
+                pt: u8,
+                name: Option<&str>,
+                _: &'a str,
+                _: &mut InspectTextReader<'a>,
+            ) {
+                assert_eq!((pt, name), (97, Some("H264")));
+                self.0.set(true);
+            }
+        }
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns= \r\nt=0 0\r\nm=video 5000 RTP/AVP 97\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n";
+        let mut parsed = Sdp::parse(sdp).unwrap();
+        assert_eq!(parsed.session_name, " ");
+        assert!(
+            SdpBuilder::new(
+                parsed.origin,
+                parsed.session_name,
+                parsed.time_information.remove(0)
+            )
+            .build()
+            .unwrap()
+            .to_string()
+            .contains("s= \r\n")
+        );
+        let inspector = Inspector(std::cell::Cell::new(false));
+        let _ = Sdp::inspect_text_with(sdp, &inspector);
+        assert!(inspector.0.get());
+    }
+
+    #[test]
     fn payload_selection_uses_m_line_order_and_matching_attributes() {
         let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\nm=video 5000 RTP/AVP 97 96\r\nc=IN IP4 127.0.0.1\r\na=rtpmap:96 VP8/90000\r\na=fmtp:98 packetization-mode=0\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n";
         let parsed = Sdp::parse(sdp).unwrap();
@@ -710,7 +746,7 @@ mod builder_tests {
                 .build()
                 .is_err()
         );
-        for name in ["", " ", "test\r\na=inactive"] {
+        for name in ["", "  ", "test\r\na=inactive"] {
             assert!(
                 SdpBuilder::new(origin(), name.into(), SDPTimeInformation::permanent())
                     .build()

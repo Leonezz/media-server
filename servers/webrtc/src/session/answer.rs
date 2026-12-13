@@ -20,6 +20,7 @@ pub(super) struct PendingAnswer {
     candidate: NegotiatedSession,
     validation: BoxFuture<'static, StreamCenterResult<()>>,
     deadline: time::Instant,
+    expires_at: Option<time::Instant>,
     responder: Responder,
 }
 
@@ -29,6 +30,7 @@ impl PendingAnswer {
         session: &WebRtcSession,
         if_match: Option<&str>,
         answer: &str,
+        expires_at: Option<time::Instant>,
         responder: Responder,
     ) {
         if responder.is_closed() {
@@ -64,6 +66,7 @@ impl PendingAnswer {
         };
         *slot = Some(Self {
             candidate,
+            expires_at,
             validation: Box::pin(validation),
             deadline: responder
                 .deadline()
@@ -80,7 +83,7 @@ impl PendingAnswer {
             biased;
             _ = answer.responder.closed() => Err(WebRtcSignalingError::NotFound("PATCH cancelled".into())),
             result = time::timeout_at(answer.deadline, &mut answer.validation) => {
-                result.map_err(|_| WebRtcSignalingError::Internal("answer validation timed out".into()))?
+                result.map_err(|_| WebRtcSignalingError::Unavailable)?
                     .map_err(signaling_error)
             }
         }
@@ -91,6 +94,19 @@ impl PendingAnswer {
         session: &mut WebRtcSession,
         result: Result<(), WebRtcSignalingError>,
     ) {
+        if session.cancel.is_cancelled() {
+            let _ = self
+                .responder
+                .send(Err(WebRtcSignalingError::NotFound("session closed".into())));
+            return;
+        }
+        if self
+            .expires_at
+            .is_some_and(|deadline| time::Instant::now() >= deadline)
+        {
+            let _ = self.responder.send(Err(WebRtcSignalingError::Forbidden));
+            return;
+        }
         if result.is_err() || self.responder.begin_mutation() {
             let tracks = (
                 self.candidate.audio.is_some(),

@@ -68,8 +68,18 @@ impl<T: Send> Responder<OpenHandoff<T>> {
         value: T,
         bytes: usize,
         valid: impl Fn() -> bool + Send + Sync + 'static,
+        revoked: impl Future<Output = ()> + Send,
     ) -> bool {
-        crate::handoff::deliver(value, bytes, self.tx, self.replies, self.deadline, valid).await
+        crate::handoff::deliver(
+            value,
+            bytes,
+            self.tx,
+            self.replies,
+            self.deadline,
+            valid,
+            revoked,
+        )
+        .await
     }
 }
 

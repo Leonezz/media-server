@@ -24,7 +24,7 @@ impl WebRtcPeerEngine {
         now: Instant,
         if_match: Option<&str>,
         body: &str,
-        restart_allowed: bool,
+        authorize_restart: impl FnOnce() -> Result<(), WebRtcSignalingError>,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
         let normalized_if_match = normalize_etag(if_match);
         let frag = TrickleIceSdpFrag::parse(body)
@@ -49,9 +49,7 @@ impl WebRtcPeerEngine {
         }
 
         if ufrag_changed && pwd_changed {
-            if !restart_allowed {
-                return Err(WebRtcSignalingError::Forbidden);
-            }
+            authorize_restart()?;
             match normalized_if_match {
                 None => {
                     return Err(WebRtcSignalingError::PreconditionRequired(
@@ -151,6 +149,9 @@ impl WebRtcPeerEngine {
         let mut accepted = self.negotiated.clone();
         apply_whep_answer(&mut accepted, answer_sdp)
             .map_err(|_| WebRtcSignalingError::BadRequest("invalid SDP answer".into()))?;
+        super::validate_media(&accepted).map_err(|_| {
+            WebRtcSignalingError::BadRequest("invalid RTP format parameters".into())
+        })?;
         Ok(accepted)
     }
 

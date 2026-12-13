@@ -83,11 +83,11 @@ pub(crate) async fn serve(
             if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
                 WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "whip");
             }
-            let status = signaling_status(err);
+            let status = signaling_status(&err);
             WebRtcSignalingObs::on_offer_rejected(&ctx.observability, "whip", &stream_key, status);
-            status
+            err
         })?;
-    let (response, lease) = handoff.take_reply().map_err(signaling_status)?;
+    let (response, lease) = handoff.take_reply()?;
     let http = build_sdp_created_response(
         &response.session_id,
         &response.etag,
@@ -98,7 +98,7 @@ pub(crate) async fn serve(
             &[]
         },
     )?;
-    handoff.claim().map_err(signaling_status)?;
+    handoff.claim()?;
     WebRtcSignalingObs::on_offer_accepted(
         &ctx.observability,
         "whip",
@@ -118,8 +118,7 @@ pub(crate) async fn delete_resource(
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .delete(WebRtcDeleteSessionRequest { authorization })
-        .await
-        .map_err(signaling_status)?;
+        .await?;
     WebRtcSignalingObs::on_deleted(&ctx.observability, &session_id, response.deleted);
     Ok(if response.deleted {
         StatusCode::OK
@@ -150,15 +149,6 @@ pub(crate) async fn patch_resource(
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into());
     };
     let session_id = authorization.payload().session_id.clone();
-    let authorization = if let WebRtcPatchPayload::TrickleIceSdpFrag(body) = &payload
-        && body
-            .lines()
-            .any(|line| line.trim().starts_with("a=ice-pwd:"))
-    {
-        ctx.auth.refine_restart(authorization)?
-    } else {
-        authorization
-    };
     let req = WebRtcPatchSessionRequest {
         authorization,
         if_match,
@@ -174,9 +164,9 @@ pub(crate) async fn patch_resource(
             if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
                 WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "patch");
             }
-            let status = signaling_status(err);
+            let status = signaling_status(&err);
             WebRtcSignalingObs::on_patched(&ctx.observability, &session_id, status, kind);
-            status
+            err
         })?;
     match reply {
         WebRtcPatchSessionResponse::NoContent => {
@@ -243,10 +233,6 @@ pub(super) fn build_sdp_created_response(
     headers.insert(header::LOCATION, loc);
     set_etag(headers, etag)?;
     apply_ice_server_link_headers(headers, ice_servers)?;
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),

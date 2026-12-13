@@ -67,8 +67,15 @@ impl IceAgent {
             .unwrap_or_default()
     }
 
+    pub fn turn_server_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.ice_servers
+            .iter()
+            .filter(|s| self.mode == IceMode::Full && s.config.is_turn())
+            .map(|s| s.addr)
+    }
+
     pub fn has_turn_servers(&self) -> bool {
-        self.mode == IceMode::Full && self.ice_servers.iter().any(|s| s.config.is_turn())
+        self.turn_server_addresses().next().is_some()
     }
 
     pub(super) fn turn_index(&self, addr: SocketAddr) -> Option<usize> {
@@ -327,7 +334,7 @@ impl IceAgent {
         poll
     }
 
-    fn start_checks(&mut self, now: Instant, poll: &mut IcePoll) {
+    pub(super) fn start_checks(&mut self, now: Instant, poll: &mut IcePoll) {
         if self.remote_creds.is_none() {
             return;
         }

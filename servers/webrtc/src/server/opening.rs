@@ -96,6 +96,7 @@ impl<'a> PendingOpens<'a> {
             let deadline = responder.deadline();
             let result = tokio::select! {
                 biased;
+                _ = shutdown.cancelled() => return (tag, None),
                 _ = responder.closed() => return (tag, None),
                 result = time::timeout_at(deadline,opening) => result,
             };
@@ -104,10 +105,27 @@ impl<'a> PendingOpens<'a> {
                     let lifetime = ready.session.lifetime();
                     let grant = ready.grant.clone();
                     let n = size(&reply);
+                    let stop = shutdown.clone();
+                    let resource = lifetime.clone();
+                    let expiry = grant.clone();
+                    let revoked = async move {
+                        tokio::select! {
+                            _ = stop.cancelled() => {}
+                            _ = resource.released() => {}
+                            _ = expiry.expired() => {}
+                        }
+                    };
                     let accepted = responder
-                        .offer(reply, n, move || {
-                            !shutdown.is_cancelled() && lifetime.is_active() && !grant.is_expired()
-                        })
+                        .offer(
+                            reply,
+                            n,
+                            move || {
+                                !shutdown.is_cancelled()
+                                    && lifetime.is_active()
+                                    && !grant.is_expired()
+                            },
+                            revoked,
+                        )
                         .await;
                     return (tag, accepted.then_some(ready));
                 }
@@ -119,14 +137,21 @@ impl<'a> PendingOpens<'a> {
         }));
     }
 
-    pub async fn next(&mut self) -> (u32, Box<ReadySession>) {
+    pub async fn settle(&mut self) -> Option<(u32, Box<ReadySession>)> {
         while let Some((tag, ready)) = self.pending.next().await {
             self.tags.remove(&tag);
             if let Some(session) = ready {
-                return (tag, session);
+                return Some((tag, session));
             }
         }
-        std::future::pending().await
+        None
+    }
+
+    pub async fn next(&mut self) -> (u32, Box<ReadySession>) {
+        match self.settle().await {
+            Some(ready) => ready,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -240,6 +265,7 @@ impl SessionFactory<'_> {
             whep_msid: WhepMsidConfig::default(),
         })?;
 
+        crate::engine::validate_media(&negotiated)?;
         let session_id = Uuid::new_v4().to_string();
         let track_ids = StreamTrackIds {
             complete: true,
@@ -316,7 +342,13 @@ impl SessionFactory<'_> {
         tag: u32,
     ) -> WebRtcServerResult<(Box<ReadySession>, WhepPlayResponse)> {
         let (meta, intent, grant) = req.authorization.into_parts();
-        if meta.protocol != AuthProtocol::Whep || grant.is_expired() {
+        // Completing a server offer requires an owner-authorized PATCH.
+        // Anonymous playback has no proof of ownership for a later request.
+        if meta.protocol != AuthProtocol::Whep
+            || grant.is_expired()
+            || (req.offer_sdp.is_none()
+                && matches!(grant.subject, server_utils::auth::Subject::Anonymous))
+        {
             return Err(WebRtcServerError::Forbidden);
         }
         let stream_id = intent.stream;
@@ -397,6 +429,7 @@ impl SessionFactory<'_> {
             })?,
         };
 
+        crate::engine::validate_media(&negotiated)?;
         // The source checks this condition against the selected layer before replay
         // and registration, so a rejected offer cannot trigger a keyframe request.
         if options.preferred_layer().is_some() && negotiated.video.is_none() {

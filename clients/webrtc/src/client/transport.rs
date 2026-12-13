@@ -54,7 +54,7 @@ impl Transport {
     }
 
     pub(super) fn can_queue_media(&self) -> bool {
-        self.outbound.is_empty()
+        self.outbound.can_queue_media()
     }
 
     pub(super) fn sockets(&self) -> Option<&BoundUdpSockets> {
@@ -85,7 +85,10 @@ impl Transport {
                 result?;
                 return self.check_tcp(selected_path(engine));
             }
-            result = self.outbound.flush_one() => return self.check_write(result, selected_path(engine)),
+            result = self.outbound.flush_one() => {
+                if let Some(packet) = self.outbound.take_sent_rtp() { engine.record_sent_rtp(&packet, Instant::now()); }
+                return self.check_write(result, selected_path(engine));
+            },
         };
         engine.handle_packet(Instant::now(), transport, peer, data)
     }
@@ -94,8 +97,11 @@ impl Transport {
         &mut self,
         engine: &mut WebRtcClientEngine<T>,
     ) -> WebRtcClientResult<()> {
+        self.outbound.select(selected_path(engine));
         while let Some(packet) = engine.pop_transmit() {
-            self.send(packet, selected_path(engine))?;
+            if let Some(sent) = self.send(packet, selected_path(engine))? {
+                engine.record_sent_rtp(&sent, Instant::now());
+            }
         }
         Ok(())
     }
@@ -104,11 +110,12 @@ impl Transport {
         &mut self,
         packet: ClientTransmit,
         selected: Option<TransportId>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<Option<Box<rtp_formats::packet::RtpTrivialPacket>>> {
         let ClientTransmit {
             transport_id,
             dst,
             is_media,
+            history,
             bytes,
         } = packet;
         match transport_id {
@@ -119,8 +126,9 @@ impl Transport {
                     .and_then(|u| u.sockets.socket_for(dst))
                 {
                     self.outbound
-                        .send_udp(sock, dst, bytes, is_media)
+                        .send_udp(sock, dst, bytes, is_media, history)
                         .map_err(write_error)?;
+                    return Ok(self.outbound.take_sent_rtp());
                 }
             }
             TransportId::Tcp(conn_id) => {
@@ -128,12 +136,15 @@ impl Transport {
                     .tcp
                     .sender(conn_id)
                     .ok_or(WriteError::Closed)
-                    .and_then(|sender| self.outbound.send_tcp(sender, bytes, is_media))
-                    .map(|_| ());
-                self.check_write(result, selected)?;
+                    .and_then(|sender| self.outbound.send_tcp(conn_id, sender, bytes, is_media));
+                match result {
+                    Ok(true) => return Ok(history),
+                    Ok(false) => tracing::debug!("TCP media packet dropped under backpressure"),
+                    Err(error) => self.check_write(Err(error), selected)?,
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn check_write(
@@ -321,13 +332,14 @@ mod tests {
             transport_id: TransportId::Tcp(7),
             dst: "127.0.0.1:8000".parse().unwrap(),
             is_media: false,
+            history: None,
             bytes: Bytes::from_static(b"check"),
         };
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(Bytes::new()).unwrap();
         transport
             .outbound
-            .send_tcp(&tx, check().bytes, false)
+            .send_tcp(7, &tx, check().bytes, false)
             .unwrap();
         drop(rx);
         assert!(!transport.outbound.is_empty());
@@ -349,7 +361,12 @@ mod tests {
             sender.try_send(Bytes::new()).unwrap();
             transport
                 .outbound
-                .send_tcp(sender, Bytes::from_static(b"tail"), false)
+                .send_tcp(
+                    if sender.same_channel(&old) { 1 } else { 2 },
+                    sender,
+                    Bytes::from_static(b"tail"),
+                    false,
+                )
                 .unwrap();
         }
         drop(closed);

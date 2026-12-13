@@ -147,11 +147,36 @@ async fn build_test_session(
     )
 }
 
+pub(super) fn patch_grant() -> Box<AuthorizedRequest<ResourceIntent>> {
+    use futures::FutureExt;
+    use server_utils::auth::{
+        AdmissionService, AuthCredential, AuthProtocol, RequestMeta, ResourceAction, authorize,
+    };
+    Box::new(
+        authorize(
+            &AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::WebRtcResource,
+                Some("127.0.0.1:9000".parse().unwrap()),
+                None,
+            ),
+            ResourceIntent {
+                session_id: "test-session".into(),
+                action: ResourceAction::Patch,
+            },
+            &AuthCredential::None,
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap(),
+    )
+}
+
 pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand>) {
     let (responder, result) = webrtc_signaling::server::test_reply();
     commands
         .try_send(SessionCommand::Patch {
-            restart_allowed: false,
+            authorization: patch_grant(),
             if_match: None,
             payload: WebRtcPatchPayload::TrickleIceSdpFrag(
                 "a=mid:0\r\na=end-of-candidates\r\n".into(),
@@ -395,4 +420,58 @@ async fn test_dtls_active_role_for_passive_offer() {
     assert!(!session.engine.is_closed());
     let (km, profile) = peer_keys.expect("peer exported SRTP keys");
     let _peer_srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
+}
+
+#[tokio::test]
+async fn delete_rejects_already_queued_controls_without_mutating_the_session() {
+    let (center, _task) = spawn_center();
+    let cert = ServerCertificate::generate().unwrap();
+    let (mut session, _, _, _, commands, _notify) =
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
+    let now = Instant::now();
+    let ordinary = "a=ice-ufrag:remoteUfrag\r\na=ice-pwd:remotePassword1234567890\r\na=mid:0\r\n";
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, None, ordinary, || panic!(
+                "unchanged credentials do not require restart"
+            )),
+        Ok(WebRtcPatchSessionResponse::NoContent)
+    ));
+    let restart = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\na=mid:0\r\n";
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, None, restart, || Err(WebRtcSignalingError::Forbidden)),
+        Err(WebRtcSignalingError::Forbidden)
+    ));
+    let (responder, result) = webrtc_signaling::server::test_reply();
+    commands
+        .try_send(SessionCommand::SelectLayer {
+            encoding_id: None,
+            responder,
+        })
+        .unwrap();
+    session.cancel.cancel();
+    session.run().await;
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(WebRtcSignalingError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn dedicated_turn_sockets_use_their_own_address_family() {
+    for ipv6 in [false, true] {
+        if ipv6 && UdpSocket::bind("[::1]:0").await.is_err() {
+            continue;
+        }
+        let a = bind_ephemeral_turn_udp(ipv6).unwrap();
+        let b = bind_ephemeral_turn_udp(ipv6).unwrap();
+        assert_eq!(a.local_addr().unwrap().is_ipv6(), ipv6);
+        assert_ne!(
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port()
+        );
+    }
 }

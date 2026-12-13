@@ -238,7 +238,11 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
-        resource.close().await;
+        // Dropping close still schedules the single bounded DELETE in Resource.
+        tokio::select! {
+            _ = self.config.session.cancellation.cancelled() => {}
+            _ = resource.close() => {}
+        }
         result
     }
 }
@@ -336,7 +340,7 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         MediaAction::RequestKeyFrame=>self.engine.request_keyframe(Instant::now())?,
                         MediaAction::Frame(frame)=>self.engine.push_media_frame(Instant::now(),*frame)?,
                         MediaAction::End if playback=>return Ok(()),
-                        MediaAction::End=>return finish_publication(&mut self.controls,self.transport.finish(selected_path(&self.engine))).await,
+                        MediaAction::End=>return client.config.session.until_cancelled(finish_publication(&mut self.controls,self.transport.finish(selected_path(&self.engine)))).await,
                     },
                     () = sleep_until_opt(deadline) => self.engine.handle_timeout(Instant::now())?,
                 }

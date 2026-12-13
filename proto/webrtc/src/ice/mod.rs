@@ -208,6 +208,35 @@ mod tests {
     }
 
     #[test]
+    fn answer_credentials_start_checks_for_early_trickled_candidates() {
+        let now = Instant::now();
+        let mut local = IceAgent::new(
+            now,
+            IceAgentConfig {
+                mode: IceMode::Full,
+                ..Default::default()
+            },
+        );
+        let mut remote = IceAgent::new(now, IceAgentConfig::default());
+        local.add_local_host_candidates(&["10.0.0.1".parse().unwrap()], 50000, None);
+        remote.add_local_host_candidates(&["10.0.0.2".parse().unwrap()], 50001, None);
+        let candidates: Vec<_> = remote.local_candidates().cloned().collect();
+        assert!(
+            local
+                .add_remote_candidates(now, &candidates)
+                .transmits
+                .is_empty()
+        );
+        let checks = local.complete_ice_restart(
+            now,
+            remote.local_ufrag().into(),
+            remote.local_pwd().into(),
+            &[],
+        );
+        assert!(!checks.transmits.is_empty());
+    }
+
+    #[test]
     fn test_full_to_full_sans_io_cascading_and_role_conflict_resolution() {
         let t0 = Instant::now();
         let addr_a: SocketAddr = "10.0.0.1:50000".parse().unwrap();

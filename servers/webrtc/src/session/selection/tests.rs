@@ -4,7 +4,6 @@ use stream_types::StreamIdentifier;
 use webrtc_signaling::{WebRtcPatchPayload, WebRtcSelectLayerResponse, WebRtcSignalingError};
 
 use stream_center::{
-    control::StreamControl,
     events::{Publication, PublishRequest, SubscribeRequest},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
@@ -198,15 +197,13 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
         "audio backlog was fast-forwarded as video"
     );
 
-    // A targeted request is a FIFO barrier. A spurious backlog PLI would be first.
-    sub.try_control(StreamControl::RequestLayerKeyFrame {
-        layer_id: "barrier".into(),
-    })
-    .unwrap();
-    assert!(matches!(
-        time::timeout(Duration::from_secs(1), publisher.recv_control()).await.unwrap(),
-        Some(StreamControl::RequestLayerKeyFrame { layer_id }) if layer_id == "barrier"
-    ));
+    // Audio-only subscriptions cannot request a named video layer.
+    // A spurious PLI from processing this backlog would be queued by now.
+    assert!(
+        time::timeout(Duration::from_millis(20), publisher.recv_control())
+            .await
+            .is_err()
+    );
     for layer in [None, Some("high".into())] {
         let (responder, mut response) = webrtc_signaling::server::test_reply();
         LayerSelections::default().enqueue(&session, layer, responder);
@@ -260,7 +257,7 @@ async fn pending_answer_allows_trickle_cancellation_and_close() {
             let (responder, reply) = webrtc_signaling::server::test_reply();
             commands
                 .try_send(SessionCommand::Patch {
-                    restart_allowed: false,
+                    authorization: crate::session::tests::patch_grant(),
                     if_match: None,
                     payload: WebRtcPatchPayload::AnswerSdp(answer.clone()),
                     responder,

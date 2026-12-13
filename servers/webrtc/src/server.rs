@@ -234,7 +234,7 @@ impl WebRtcServer {
             tokio::select! {
                 _ = shutdown.cancelled() => break Ok(()),
                 Some(result) = sessions.tasks.join_next_with_id() => sessions.ended(&mut routes,result),
-                Some(()) = sessions.cleanup.next() => {}
+                Some(done) = sessions.cleanup.next() => sessions.released(&mut routes, done),
                 Some(result) = tcp_tasks.join_next() => {
                     if let Err(err) = result {
                         tracing::warn!(%err, "ICE TCP task failed");
@@ -318,12 +318,19 @@ impl WebRtcServer {
         shutdown.cancel();
         // Release signaling first, then close all command senders so session cleanup runs.
         drop((dispatcher, tcp_v4, tcp_v6));
+        // Settle every offer before dropping its resources. An HTTP claim
+        // that already won still gets the normal session shutdown path.
+        while let Some((tag, ready)) = pending_opens.settle().await {
+            sessions.install(&mut routes, tag, ready, shutdown.clone());
+        }
         drop(pending_opens);
         tcp_tasks.shutdown().await;
         while let Some(result) = sessions.tasks.join_next_with_id().await {
             sessions.ended(&mut routes, result);
         }
-        while sessions.cleanup.next().await.is_some() {}
+        while let Some(done) = sessions.cleanup.next().await {
+            sessions.released(&mut routes, done);
+        }
         result
     }
 }

@@ -3,8 +3,7 @@ use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
     AuthRequest, Authenticator, AuthorizedRequest, Decision, Grant, Identity, Intent,
     ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
-    RequestMeta, RequireIdentity, ResourceAction, ResourceIntent, RtspRequestLine, Subject,
-    policy::earliest,
+    RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
@@ -33,7 +32,7 @@ impl Authenticator for LocalDevelopment {
             if request
                 .meta
                 .peer_addr
-                .is_some_and(|addr| !addr.ip().is_loopback())
+                .is_none_or(|addr| !addr.ip().to_canonical().is_loopback())
             {
                 return Err(AuthError::forbidden("loopback required"));
             }
@@ -74,9 +73,6 @@ impl AdmissionService {
             close: Arc::new(Semaphore::new(16)),
         }
     }
-    pub fn authenticated(authenticator: Arc<dyn Authenticator>) -> Self {
-        Self::new(authenticator, Arc::new(RequireIdentity))
-    }
     pub fn local_development() -> Self {
         Self {
             local_only: true,
@@ -84,7 +80,7 @@ impl AdmissionService {
         }
     }
     pub fn check_listener(&self, ip: std::net::IpAddr) -> std::io::Result<()> {
-        if self.local_only && !ip.is_loopback() {
+        if self.local_only && !ip.to_canonical().is_loopback() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "local development requires a loopback listener",
@@ -102,7 +98,7 @@ impl AdmissionService {
         ))
     }
     fn evaluate(
-        &self,
+        policy: &dyn AccessPolicy,
         meta: &RequestMeta,
         action: Action<'_>,
         identity: Identity,
@@ -114,7 +110,7 @@ impl AdmissionService {
         if expires_at.is_some_and(|t| t <= Instant::now()) {
             return Err(AuthError::unauthorized("expired identity"));
         }
-        let Decision::Allow(approval) = self.policy.evaluate(PolicyInput {
+        let Decision::Allow(approval) = policy.evaluate(PolicyInput {
             meta,
             action,
             subject: &subject,
@@ -165,7 +161,8 @@ impl AdmissionService {
         let discovery = super::DiscoverIce {
             stream: stream.clone(),
         };
-        self.evaluate(
+        Self::evaluate(
+            self.policy.as_ref(),
             &request.meta,
             discovery.action(),
             Identity {
@@ -174,29 +171,31 @@ impl AdmissionService {
             },
         )
     }
+}
 
-    pub fn refine_restart(
-        &self,
-        request: AuthorizedRequest<ResourceIntent>,
-    ) -> Result<AuthorizedRequest<ResourceIntent>, AuthError> {
-        let (meta, mut payload, parent) = request.into_parts();
-        if payload.action != ResourceAction::Patch {
+impl AuthorizedRequest<ResourceIntent> {
+    /// Only the session knows whether a parsed PATCH changes ICE generation.
+    /// Reuse its verified subject, policy and original expiry without credentials.
+    pub fn authorize_restart(&self) -> Result<(), AuthError> {
+        if self.payload.action != ResourceAction::Patch
+            || self.meta.protocol != AuthProtocol::WebRtcResource
+        {
             return Err(AuthError::forbidden("invalid parent action"));
         }
-        payload.action = ResourceAction::RestartIce;
-        let grant = self.evaluate(
-            &meta,
+        let payload = ResourceIntent {
+            session_id: self.payload.session_id.clone(),
+            action: ResourceAction::RestartIce,
+        };
+        AdmissionService::evaluate(
+            self.policy.as_ref(),
+            &self.meta,
             payload.action(),
             Identity {
-                subject: parent.subject,
-                expires_at: parent.expires_at,
+                subject: self.grant.subject.clone(),
+                expires_at: self.grant.expires_at,
             },
         )?;
-        Ok(AuthorizedRequest {
-            meta,
-            payload,
-            grant,
-        })
+        Ok(())
     }
 }
 
@@ -217,13 +216,17 @@ impl VerifiedConnection {
         let mut meta = self.meta.clone();
         meta.request_id = Uuid::now_v7();
         meta.received_at = Instant::now();
-        let grant = self
-            .service
-            .evaluate(&meta, payload.action(), self.identity.clone())?;
+        let grant = AdmissionService::evaluate(
+            self.service.policy.as_ref(),
+            &meta,
+            payload.action(),
+            self.identity.clone(),
+        )?;
         Ok(AuthorizedRequest {
             meta,
             payload,
             grant,
+            policy: self.service.policy.clone(),
         })
     }
 }
@@ -358,10 +361,11 @@ async fn authorize_request<T: Intent>(
         })
     );
     let identity = auth.identify(&meta, credential, rtsp, close).await?;
-    let grant = auth.evaluate(&meta, action, identity)?;
+    let grant = AdmissionService::evaluate(auth.policy.as_ref(), &meta, action, identity)?;
     Ok(AuthorizedRequest {
         meta,
         payload,
         grant,
+        policy: auth.policy.clone(),
     })
 }

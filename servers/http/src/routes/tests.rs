@@ -49,6 +49,7 @@ fn router(auth: AdmissionService, bus: WebRtcSignaling, center: &StreamCenter) -
 fn request(method: Method, uri: &str, body: Body) -> Request {
     Request::builder()
         .method(method)
+        .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
         .uri(uri)
         .body(body)
         .unwrap()
@@ -243,7 +244,8 @@ async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
                         has_simulcast: true,
                     },
                     3,
-                    || true
+                    || true,
+                    std::future::pending()
                 )
                 .await
         );
@@ -281,6 +283,7 @@ async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
             .method(Method::PATCH)
             .uri(layer)
             .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
             .body(Body::from(body))
             .unwrap()
     };
@@ -398,5 +401,55 @@ impl AccessPolicy for Policy {
             attributes: PublicAttributes::new("retained".into()).unwrap(),
             ..Default::default()
         }))
+    }
+}
+
+#[tokio::test]
+async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_effects() {
+    let policy = Arc::new(Policy::default());
+    let app = router(
+        AdmissionService::new(policy.clone(), policy),
+        channel().0,
+        &StreamCenter::new(),
+    );
+    for (method, path, status) in [
+        (
+            Method::GET,
+            "/rest/v1/server-info",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Method::OPTIONS,
+            "/rest/v1/events/stream",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            Method::HEAD,
+            "/rest/v1/events/stream",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::HEAD,
+            "/debug/pprof/profile",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(method, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                .to_str()
+                .unwrap()
+                .contains("Last-Event-ID")
+        );
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "WWW-Authenticate"
+        );
     }
 }

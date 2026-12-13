@@ -179,65 +179,35 @@ async fn probe_initial_whip_frames(
     let mut audio_codec: Option<RtpAudioCodec> = None;
     let mut discovered_rids: Vec<String> = Vec::new();
 
-    while let Ok(Some(frame)) = time::timeout_at(deadline, frame_rx.recv()).await {
-        let is_payload = record_probed_whip_frame(
-            &frame,
-            &mut video_codec,
-            &mut audio_codec,
-            &mut discovered_rids,
-        );
-        bytes = bytes.saturating_add(frame.retained_bytes());
-        if buffered.len() >= 256 || bytes > 8 * 1024 * 1024 || time::Instant::now() >= deadline {
-            return Err(WebRtcClientError::NoSupportedMediaTracks);
-        }
-        buffered.push(frame);
-        if is_payload || (video_codec.is_some() && audio_codec.is_some()) {
+    // Stop probing at the first limit once a track is usable. Do not drain
+    // an arbitrarily large backlog just to look for a companion track.
+    let mut companion_deadline = None;
+    while buffered.len() < 256 && bytes < 8 * 1024 * 1024 {
+        let until = companion_deadline.unwrap_or(deadline);
+        if time::Instant::now() >= until {
             break;
         }
-    }
-
-    // Drain any immediately queued frames in the channel (e.g. companion Simulcast layers or Opus config).
-    for _ in 0..frame_rx.len() {
-        let Ok(frame) = frame_rx.try_recv() else {
+        let Ok(Some(frame)) = time::timeout_at(until, frame_rx.recv()).await else {
             break;
         };
-        record_probed_whip_frame(
+        bytes = bytes.saturating_add(frame.retained_bytes());
+        if bytes > 8 * 1024 * 1024 {
+            break;
+        }
+        let payload = record_probed_whip_frame(
             &frame,
             &mut video_codec,
             &mut audio_codec,
             &mut discovered_rids,
         );
-        bytes = bytes.saturating_add(frame.retained_bytes());
-        if buffered.len() >= 256 || bytes > 8 * 1024 * 1024 || time::Instant::now() >= deadline {
-            return Err(WebRtcClientError::NoSupportedMediaTracks);
-        }
         buffered.push(frame);
-    }
-
-    // If only one media type has appeared so far (e.g. audio-only Opus stream or staggered A/V startup),
-    // wait up to 40ms for a companion track before negotiating an audio-only or video-only WHIP Offer.
-    if (video_codec.is_some()) ^ (audio_codec.is_some()) {
-        let deadline = deadline.min(time::Instant::now() + Duration::from_millis(40));
-        while video_codec.is_none() || audio_codec.is_none() {
-            match time::timeout_at(deadline, frame_rx.recv()).await {
-                Ok(Some(frame)) => {
-                    record_probed_whip_frame(
-                        &frame,
-                        &mut video_codec,
-                        &mut audio_codec,
-                        &mut discovered_rids,
-                    );
-                    bytes = bytes.saturating_add(frame.retained_bytes());
-                    if buffered.len() >= 256
-                        || bytes > 8 * 1024 * 1024
-                        || time::Instant::now() >= deadline
-                    {
-                        return Err(WebRtcClientError::NoSupportedMediaTracks);
-                    }
-                    buffered.push(frame);
-                }
-                _ => break,
-            }
+        if payload || (video_codec.is_some() && audio_codec.is_some()) {
+            companion_deadline.get_or_insert_with(|| {
+                deadline.min(time::Instant::now() + Duration::from_millis(40))
+            });
+        }
+        if video_codec.is_some() && audio_codec.is_some() && frame_rx.is_empty() {
+            break;
         }
     }
 
@@ -274,6 +244,33 @@ async fn probe_initial_whip_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn valid_single_track_stops_probing_before_the_backlog_is_drained() {
+        use codec_common::{
+            FrameType,
+            audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+        };
+        let (tx, mut rx) = mpsc::channel(300);
+        for i in 0..300 {
+            tx.try_send(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    i * 20_000_000,
+                ),
+                payload: tokio_util::bytes::Bytes::from_static(&[0xfc, 0xff, 0xfe]),
+            })
+            .unwrap();
+        }
+        let (spec, buffered) = probe_initial_whip_frames(&mut rx).await.unwrap();
+        assert_eq!(spec.audio_codec, Some(RtpAudioCodec::Opus));
+        assert_eq!(buffered.len(), 256);
+        assert_eq!(rx.len(), 44);
+    }
+
     #[tokio::test]
     async fn invalid_whip_probe_is_bounded_even_when_the_sender_is_ready() {
         let (tx, mut rx) = mpsc::channel(300);
