@@ -10,10 +10,10 @@ use std::{
 };
 
 use analyzer_app::{
-    AppCommand, AppEffect, AppEvent, FrontendCapabilities, ReferenceUsage, ScrollRequest,
-    SessionId, SessionState, StageDataKind, TaskId, WorkspaceEngine,
+    AppCommand, AppEffect, AppEvent, FrontendCapabilities, ReferenceSlot, ReferenceUsage,
+    ScrollRequest, SessionId, SessionState, StageDataKind, TaskId, WorkspaceEngine,
 };
-use analyzer_core::{AnalysisSession, FrameId, InputFormat};
+use analyzer_core::{AnalysisSession, FrameId, InputFormat, SourceId};
 use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, YuvHistogram};
 use analyzer_live::{LiveCaptureHandle, LiveProtocol, LiveStatus};
 use analyzer_runtime::{
@@ -37,9 +37,52 @@ struct DisplayFrame {
 }
 
 impl DisplayFrame {
+    fn new(result: RenderedPicture) -> Self {
+        Self {
+            key: result.key,
+            picture: result.picture,
+            image: result.bgra.map(render_image),
+            qp_overview: OnceCell::new(),
+        }
+    }
+
     fn images(self) -> impl Iterator<Item = Arc<RenderImage>> {
         self.image.into_iter().chain(self.qp_overview.into_inner())
     }
+}
+
+/// A slot is a presentation choice. Two slots can share one replay target.
+struct ReferencePair {
+    primary: DecodeKey,
+    source: SourceId,
+    revision: u64,
+    slot: ReferenceSlot,
+    target: FrameId,
+    frame: Option<DisplayFrame>,
+}
+
+impl ReferencePair {
+    fn current(&self, tab: &SessionState, channel: ChannelView) -> bool {
+        self.primary.mode == DecodeMode::Video(channel)
+            && matches_target(tab, self.primary)
+            && self.source == tab.session.source_id
+            && (self.revision == tab.session.revision
+                || tab.session.extends_revision(self.revision))
+    }
+
+    fn key(&self) -> DecodeKey {
+        DecodeKey {
+            frame_id: self.target,
+            ..self.primary
+        }
+    }
+}
+
+pub(crate) struct ReferenceView<'a> {
+    pub slot: ReferenceSlot,
+    pub target: FrameId,
+    pub state: Option<&'a DecodeState>,
+    pub image: Option<&'a Arc<RenderImage>>,
 }
 
 #[derive(Default)]
@@ -63,6 +106,8 @@ pub struct EngineStore {
     pub engine: WorkspaceEngine,
     initial_effects: Vec<AppEffect>,
     decode: DecodeQueue,
+    reference_decode: DecodeQueue,
+    reference: Option<ReferencePair>,
     caches: HashMap<SessionId, SessionCache>,
     thumbnail_job: Option<(SessionId, Arc<AtomicBool>)>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
@@ -77,6 +122,8 @@ impl EngineStore {
             engine,
             initial_effects,
             decode: DecodeQueue::default(),
+            reference_decode: DecodeQueue::default(),
+            reference: None,
             caches: HashMap::new(),
             thumbnail_job: None,
             live_handles: HashMap::new(),
@@ -130,6 +177,128 @@ impl EngineStore {
             .picture
             .reference_usage
             .as_deref()
+    }
+
+    /// No selected pair, or the selected target with a pending/decoded preview.
+    /// Repainting and moving the probe never schedule work.
+    pub(crate) fn active_reference(&self) -> Option<ReferenceView<'_>> {
+        let pair = self.reference.as_ref()?;
+        if !pair.current(self.active_tab(), self.active_channel_view())
+            || !matches!(self.active_decode_state(), Some(DecodeState::Ready(_)))
+        {
+            return None;
+        }
+        let frame = pair.frame.as_ref();
+        Some(ReferenceView {
+            slot: pair.slot,
+            target: pair.target,
+            state: frame.map(|f| &*f.picture.state),
+            image: frame.and_then(|f| f.image.as_ref()),
+        })
+    }
+
+    pub fn compare_reference(&mut self, slot: ReferenceSlot, cx: &mut Context<Self>) {
+        let Some(primary) = self.frame_for(self.active_tab()) else {
+            return;
+        };
+        if matches!(&*primary.picture.state, DecodeState::Ready(_)) {
+            self.request_reference(primary.key, slot, cx);
+        }
+    }
+
+    pub fn clear_reference(&mut self, cx: &mut Context<Self>) {
+        if let Some(pair) = self.reference.take() {
+            self.reference_decode.close(pair.primary.session_id);
+            for image in pair.frame.into_iter().flat_map(DisplayFrame::images) {
+                cx.drop_image(image, None);
+            }
+            cx.notify();
+        }
+    }
+
+    fn request_reference(
+        &mut self,
+        primary: DecodeKey,
+        slot: ReferenceSlot,
+        cx: &mut Context<Self>,
+    ) {
+        for image in self
+            .queue_reference(primary, slot)
+            .into_iter()
+            .flat_map(DisplayFrame::images)
+        {
+            cx.drop_image(image, None);
+        }
+        self.start_reference(cx);
+        cx.notify();
+    }
+
+    fn queue_reference(&mut self, primary: DecodeKey, slot: ReferenceSlot) -> Option<DisplayFrame> {
+        let tab = self.engine.active_tab();
+        let target = slot.target(tab.session.picture_references(primary.frame_id)?)?;
+        let DecodeMode::Video(channel) = primary.mode else {
+            return None;
+        };
+        if let Some(pair) = &mut self.reference
+            && pair.current(tab, channel)
+            && pair.target == target
+        {
+            pair.slot = slot;
+            return None;
+        }
+        let pair = ReferencePair {
+            primary,
+            source: tab.session.source_id,
+            revision: tab.session.revision,
+            slot,
+            target,
+            frame: None,
+        };
+        let old = self.reference.take().and_then(|pair| pair.frame);
+        self.reference_decode.enqueue(
+            pair.key(),
+            tab.session.clone(),
+            old.as_ref().map(|frame| frame.picture.clone()),
+        );
+        self.reference = Some(pair);
+        old
+    }
+
+    fn start_reference(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.reference_decode.next_reference_job() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move { job.run() })
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                if let Some(DecodeOutput::Video(result)) = store.reference_decode.finish(done)
+                    && store.publish_reference(result)
+                {
+                    cx.notify();
+                }
+                store.start_reference(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn publish_reference(&mut self, result: RenderedPicture) -> bool {
+        let channel = self.active_channel_view();
+        let Some(pair) = &mut self.reference else {
+            return false;
+        };
+        if pair.key() != result.key
+            || !pair.current(self.engine.active_tab(), channel)
+            || pair.frame.is_some()
+        {
+            return false;
+        }
+        // An auxiliary result must never acknowledge the primary decode or change selection.
+        pair.frame = Some(DisplayFrame::new(result));
+        true
     }
 
     pub fn active_render_image(&self) -> Option<Arc<RenderImage>> {
@@ -267,6 +436,9 @@ impl EngineStore {
                 .filter(|f| matches_target(tab, f.key))
                 .map(|f| f.picture.clone());
             self.decode.enqueue(key, tab.session.clone(), cached);
+            if let Some(pair) = &self.reference {
+                self.request_reference(key, pair.slot, cx);
+            }
             self.start_decodes(cx);
         }
         cx.notify();
@@ -286,6 +458,11 @@ impl EngineStore {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pair) = &self.reference
+            && !pair.current(self.active_tab(), self.active_channel_view())
+        {
+            self.clear_reference(cx);
+        }
         self.decode.retain(|key| {
             self.engine
                 .tab_by_id(key.session_id)
@@ -446,12 +623,7 @@ impl EngineStore {
             self.engine
                 .apply_event(AppEvent::FrameDecoded(result.summary()));
         }
-        let new_frame = DisplayFrame {
-            key,
-            picture: result.picture,
-            image: result.bgra.map(render_image),
-            qp_overview: OnceCell::new(),
-        };
+        let new_frame = DisplayFrame::new(result);
         for old in cache
             .frame
             .replace(new_frame)
@@ -812,7 +984,92 @@ impl Drop for EngineStore {
 mod tests {
     use super::*;
     use analyzer_app::PreparedSession;
-    use analyzer_core::{EntityAnchor, FrameKind, demo};
+    use analyzer_core::{
+        ByteSource, EntityAnchor, FrameKind, SessionBuilder, SessionOrigin, demo, ingest,
+    };
+
+    #[test]
+    fn paired_replay_shares_a_target_across_slices_but_rejects_late_damage() {
+        let bytes = include_bytes!("../../../decode/tests/open_gop.h265");
+        let source = ByteSource::from_bytes("live.h265", bytes.as_slice().into());
+        let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
+        let mut builder =
+            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
+        let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut store =
+            EngineStore::new(vec![("live".into(), None, PreparedSession::new(snapshot))]);
+        let frame_id = FrameId(4);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)));
+        let key = DecodeKey {
+            session_id: store.engine.active_tab,
+            frame_id,
+            decode_gen: store.active_tab().decode_gen,
+            mode: DecodeMode::Video(store.active_channel_view()),
+        };
+        store
+            .decode
+            .enqueue(key, store.active_tab().session.clone(), None);
+        let done = store.decode.next_job(key.session_id).unwrap().run();
+        let Some(DecodeOutput::Video(main)) = store.decode.finish(done) else {
+            panic!()
+        };
+        store.caches.entry(key.session_id).or_default().frame = Some(DisplayFrame::new(main));
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 0,
+        };
+        assert!(store.queue_reference(key, slot).is_none());
+        let done = store.reference_decode.next_reference_job().unwrap().run();
+        let second = ReferenceSlot { slice: 1, ..slot };
+        assert!(store.queue_reference(key, second).is_none());
+        let waiting = store.active_reference().unwrap();
+        assert_eq!(waiting.slot, second);
+        assert_eq!(waiting.target, FrameId(3));
+        assert!(waiting.state.is_none() && waiting.image.is_none());
+        store.engine.active_tab_mut().session =
+            Arc::new(builder.snapshot_appended(source.clone(), &mut draft));
+        let Some(DecodeOutput::Video(result)) = store.reference_decode.finish(done) else {
+            panic!()
+        };
+        assert!(store.publish_reference(result));
+        let ready = store.active_reference().unwrap();
+        assert_eq!(ready.target, FrameId(3));
+        assert!(matches!(ready.state, Some(DecodeState::Ready(_))));
+        assert!(ready.image.is_some());
+        assert!(store.reference_decode.next_reference_job().is_none());
+        assert_eq!(store.active_tab().selection.selected_frame, Some(frame_id));
+        assert_eq!(store.active_tab().pending_decode_frame, Some(frame_id));
+
+        // A channel change reuses planes, but late damage to the same IDR must
+        // invalidate even a result that was already waiting for delivery.
+        let channel = ChannelView::LumaY;
+        store.caches.get_mut(&key.session_id).unwrap().channel = channel;
+        let old = store.queue_reference(
+            DecodeKey {
+                mode: DecodeMode::Video(channel),
+                ..key
+            },
+            second,
+        );
+        assert!(store.active_reference().is_none());
+        let done = store.reference_decode.next_reference_job().unwrap().run();
+        draft.frames[3].is_corrupted = true;
+        builder.reset_diagnostics();
+        builder.snapshot_appended(source.clone(), &mut draft);
+        store.engine.active_tab_mut().session =
+            Arc::new(builder.snapshot_appended(source, &mut draft));
+        let Some(DecodeOutput::Video(stale)) = store.reference_decode.finish(done) else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(
+            &stale.picture.state,
+            &old.unwrap().picture.state
+        ));
+        assert!(!store.publish_reference(stale));
+    }
 
     #[test]
     fn audio_errors_are_bound_to_the_current_tab_frame_and_request() {

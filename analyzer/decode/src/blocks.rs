@@ -1,7 +1,7 @@
 //! Common probes over backend-specific maps. Reference scans read prediction
 //! cells directly and leave coefficient and filter details to the viewport.
 
-use analyzer_core::model::PredictionCell;
+use analyzer_core::model::{PictureGeometry, PredictionCell};
 
 use crate::{AvcBlockMap, BlockRect, HevcBlockMap, MotionVector};
 
@@ -41,6 +41,14 @@ pub enum VideoBlockMap {
 }
 
 impl VideoBlockMap {
+    /// Coded bounds and visible origin from the same reconstruction as the probes.
+    pub fn picture_geometry(&self) -> PictureGeometry {
+        match self {
+            Self::Avc(map) => map.picture_geometry(),
+            Self::Hevc(map) => map.picture_geometry(),
+        }
+    }
+
     /// Lightweight lookup in visible luma coordinates, on the same grid as `at`.
     pub fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
         match self {
@@ -117,5 +125,72 @@ impl VideoBlockMap {
         }
         assert_eq!(self.prediction_at(width, 0), None);
         assert_eq!(self.prediction_at(0, height), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use analyzer_core::{AnalysisSession, ByteSource, FrameKind, InputFormat};
+    use tokio_util::bytes::Bytes;
+
+    use super::*;
+    use crate::{HybridVideoDecoder, VideoDecoder};
+
+    #[test]
+    fn geometry_tracks_coded_edges_and_conformance_window_on_decoded_pictures() {
+        // Black 38×46 libx265 IDR, ctu=32:info=0:qp=24, hevc_metadata moves
+        // the crop to the left and top. The last CTU ends outside the 40×48 SPS.
+        const HEVC: &[u8] = &[
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x95, 0x98, 0x09,
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x52, 0x0c, 0x6a, 0xb9, 0x65,
+            0x66, 0xb9, 0x32, 0xbc, 0x05, 0xa0, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00,
+            0x03, 0x03, 0x21, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x71, 0xa1, 0x12, 0x00,
+            0x00, 0x01, 0x28, 0x01, 0xaf, 0x17, 0x80, 0xf9, 0xfd, 0xff, 0xfd, 0xe5, 0xe3, 0xe7,
+            0xd5, 0x6e, 0x7c, 0xc8, 0xa3, 0x59, 0x60,
+        ];
+        for (format, stream, (x, y, width, height), (coded_width, coded_height)) in [
+            (InputFormat::AnnexBHevc, HEVC, (2, 2, 38, 46), (40, 48)),
+            (
+                InputFormat::AnnexBH264,
+                include_bytes!("../tests/avc_cabac.h264"),
+                (0, 0, 62, 46),
+                (64, 48),
+            ),
+            (
+                InputFormat::AnnexBHevc,
+                include_bytes!("../tests/translation.h265"),
+                (0, 0, 64, 64),
+                (64, 64),
+            ),
+        ] {
+            let source = ByteSource::from_bytes("sample", Bytes::from_static(stream));
+            let session = AnalysisSession::from_source(source, format).unwrap();
+            let id = session
+                .frames
+                .iter()
+                .find(|f| f.kind == FrameKind::VideoKey)
+                .unwrap()
+                .id;
+            let state = HybridVideoDecoder::new().decode_frame(&session, id);
+            let frame = state.frame().unwrap();
+            let map = frame.blocks.as_ref().unwrap();
+            assert_eq!((frame.width, frame.height), (width, height));
+            assert_eq!(
+                map.picture_geometry(),
+                PictureGeometry {
+                    crop: BlockRect {
+                        x,
+                        y,
+                        width,
+                        height
+                    },
+                    coded_width,
+                    coded_height,
+                }
+            );
+            map.assert_prediction_grid(width, height);
+        }
     }
 }

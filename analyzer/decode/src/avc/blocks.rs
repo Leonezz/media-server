@@ -2,7 +2,7 @@
 //! Lookup maps visible coordinates back to the original cropped picture.
 
 use analyzer_core::model::{
-    AvcLuma, AvcSample, BlockRect, MotionVector, Prediction, PredictionCell,
+    AvcLuma, AvcSample, BlockRect, MotionVector, PictureGeometry, Prediction, PredictionCell,
 };
 use h264r_common::{params::Pps, tables::scan::chroma_qp};
 use h264r_decoder::{
@@ -200,6 +200,15 @@ impl AvcBlockMap {
             nz_chroma: [&mut state.nz_cb, &mut state.nz_cr]
                 .map(|plane| std::mem::take(plane).into_boxed_slice()),
         })
+    }
+
+    pub(crate) fn picture_geometry(&self) -> PictureGeometry {
+        // Capture requires full coverage of the progressive macroblock grid.
+        PictureGeometry {
+            crop: self.crop,
+            coded_width: self.stride as u32 * 16,
+            coded_height: (self.mbs.len() / self.stride) as u32 * 16,
+        }
     }
 
     // Return the macroblock and 4×4 indices too, for the full probe.

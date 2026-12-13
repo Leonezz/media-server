@@ -1,4 +1,5 @@
 mod blocks;
+mod paired;
 mod references;
 
 use analyzer_app::AppCommand;
@@ -212,7 +213,7 @@ fn render_video_stage(
         );
     }
     if let Some(graph) = &graph {
-        body = body.child(references::render_strip(services, tab, graph, usage));
+        body = body.child(references::render_strip(services, tab, graph, usage, cx));
     } else if let Some(reason) = tab.session.reference_error(frame_id) {
         let label = format!("References unavailable · {reason}");
         body = body.child(
@@ -426,7 +427,8 @@ fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
                 .child(render_image_frame(services, cx))
                 .into_any_element()
         }
-        Some(DecodeState::Ready(_)) => render_image_frame(services, cx).into_any_element(),
+        Some(DecodeState::Ready(frame)) => paired::render(services, frame, cx)
+            .unwrap_or_else(|| render_image_frame(services, cx).into_any_element()),
         None => div()
             .text_xs()
             .text_color(colors::text_muted())
@@ -455,6 +457,8 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
     let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth)));
+    let paired = store.active_reference().is_some();
+    let svc_release = services.clone();
     let vp = &services.viewport;
     let engine = services.engine.clone();
     let vp_layout = vp.clone();
@@ -518,7 +522,13 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
             }
         })
         .on_mouse_up(MouseButton::Left, move |ev, _w, cx| {
-            update_video(&vp_release, cx, |video| video.release(Some(ev.position)));
+            let previous = vp_release.read(cx).video.locked;
+            update_video(&vp_release, cx, |video| {
+                video.release_probe(Some(ev.position), paired)
+            });
+            if paired && previous != vp_release.read(cx).video.locked {
+                paired::follow_lock(&svc_release, cx);
+            }
         })
         .on_mouse_up_out(MouseButton::Left, move |_ev, _w, cx| {
             update_video(&vp_out, cx, |video| video.release(None));
@@ -561,6 +571,16 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                     );
                     if let Some((map, depth)) = blocks {
                         blocks::paint(window, bounds, &video, &image, &map, depth, overview);
+                        if paired
+                            && let Some((x, y)) = video.locked
+                            && let Some(cell) = map.prediction_at(x, y)
+                        {
+                            window.paint_quad(outline(
+                                image.block_bounds(cell.cell),
+                                colors::warn_amber(),
+                                BorderStyle::Solid,
+                            ));
+                        }
                     }
                     if let Some(center) = video.probe().and_then(|p| image.pixel_center(p))
                         && bounds.contains(&center)

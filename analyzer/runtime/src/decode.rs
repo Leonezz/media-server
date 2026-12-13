@@ -94,6 +94,7 @@ pub struct DecodeJob {
     request: Request,
     decoders: SessionDecoders,
     cancelled: Arc<AtomicBool>,
+    reference_only: bool,
 }
 
 pub struct Completion {
@@ -125,7 +126,7 @@ impl DecodeJob {
                     .map_err(|err| err.to_string());
                 return Some(DecodeOutput::Audio(AnalyzedAudio { key, analysis }));
             };
-            let picture = if let Some(mut picture) = cached {
+            let mut picture = if let Some(mut picture) = cached {
                 // Advance the validated prefix for the next channel change.
                 picture.revision = session.revision;
                 picture
@@ -137,36 +138,41 @@ impl DecodeJob {
                 if cancelled() {
                     return None;
                 }
-                // A best-effort preview can still have pixels. Only a verified map
-                // can distinguish an unused candidate from missing observations.
-                let reference_usage = if let DecodeState::Ready(frame) = &state
-                    && let Some(map) = &frame.blocks
-                    && let Some(picture) = session.picture_references(key.frame_id)
-                {
-                    ReferenceUsage::analyze(
-                        picture,
-                        frame.width,
-                        frame.height,
-                        |x, y| map.prediction_at(x, y),
-                        cancelled,
-                    )
-                    .map(Arc::new)
-                } else {
-                    None
-                };
-                if cancelled() {
-                    return None;
-                }
-                let histogram = state.frame().map(|frame| Arc::new(frame.yuv_histogram()));
                 DecodedPicture {
                     source: session.source_id,
                     revision: session.revision,
                     decoded_for: key,
                     state: Arc::new(state),
-                    histogram,
-                    reference_usage,
+                    histogram: None,
+                    reference_usage: None,
                 }
             };
+            // A paired preview needs the decoded map for its crop geometry, but
+            // only the primary inspector consumes the two full-picture scans.
+            if !self.reference_only
+                && picture.histogram.is_none()
+                && let Some(frame) = picture.state.frame()
+            {
+                // A best-effort preview can still have pixels. Only a verified map
+                // can distinguish an unused candidate from missing observations.
+                if matches!(&*picture.state, DecodeState::Ready(_))
+                    && let Some(map) = &frame.blocks
+                    && let Some(refs) = session.picture_references(key.frame_id)
+                {
+                    picture.reference_usage = ReferenceUsage::analyze(
+                        refs,
+                        frame.width,
+                        frame.height,
+                        |x, y| map.prediction_at(x, y),
+                        cancelled,
+                    )
+                    .map(Arc::new);
+                }
+                if cancelled() {
+                    return None;
+                }
+                picture.histogram = Some(Arc::new(frame.yuv_histogram()));
+            }
             if cancelled() {
                 return None;
             }
@@ -240,7 +246,19 @@ impl DecodeQueue {
             request,
             decoders: self.idle.remove(&id).unwrap_or_default(),
             cancelled,
+            reference_only: false,
         })
+    }
+
+    /// Auxiliary replay has one foreground target across all tabs. Wait for
+    /// even a cancelled job to return before starting its replacement.
+    pub fn next_reference_job(&mut self) -> Option<DecodeJob> {
+        if !self.running.is_empty() {
+            return None;
+        }
+        let mut job = self.next_job(self.pending.front()?.key.session_id)?;
+        job.reference_only = true;
+        Some(job)
     }
 
     /// Recheck cancellation here too: the user may have moved while a worker's
@@ -281,6 +299,7 @@ impl Drop for DecodeQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_app::{ReferenceRegion, ReferenceSlot, project_reference_point};
     use analyzer_core::{
         ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
     };
@@ -454,6 +473,82 @@ mod tests {
         queue.enqueue(key, Arc::new(session), None);
         let done = queue.next_job(key.session_id).unwrap().run();
         finish_video(&mut queue, done).picture
+    }
+
+    #[test]
+    fn paired_replay_preserves_the_primary_cursor_and_projects_only_selected_motion() {
+        let bytes = include_bytes!("../../decode/tests/translation.h265");
+        let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
+        let session =
+            Arc::new(AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap());
+        let mut primary = DecodeQueue::default();
+        let mut replay = DecodeQueue::default();
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 0,
+        };
+        for (current, target) in [(4, 3), (5, 4)] {
+            let key = DecodeKey {
+                session_id: SessionId(1),
+                frame_id: FrameId(current),
+                decode_gen: DecodeGen(u64::from(current)),
+                mode: DecodeMode::Video(ChannelView::Rgb),
+            };
+            primary.enqueue(key, session.clone(), None);
+            let done = primary.next_job(key.session_id).unwrap().run();
+            let picture = finish_video(&mut primary, done).picture;
+            let refs = session.picture_references(key.frame_id).unwrap();
+            let frame_id = slot.target(refs).unwrap();
+            assert_eq!(frame_id, FrameId(target));
+            replay.enqueue(DecodeKey { frame_id, ..key }, session.clone(), None);
+            let done = replay.next_reference_job().unwrap().run();
+            let other = finish_video(&mut replay, done).picture;
+            assert!(primary.idle.contains_key(&key.session_id));
+            assert!(other.histogram.is_none() && other.reference_usage.is_none());
+            let (DecodeState::Ready(a), DecodeState::Ready(b)) = (&*picture.state, &*other.state)
+            else {
+                panic!("expected verified previews for #{current} and #{target}");
+            };
+            let map = a.blocks.as_ref().unwrap();
+            let cell = map.prediction_at(32, 32).unwrap();
+            let point = slot.motion(cell).and_then(|mv| {
+                project_reference_point(
+                    (32, 32),
+                    mv,
+                    map.picture_geometry(),
+                    b.blocks.as_ref().unwrap().picture_geometry(),
+                )
+            });
+            if current == 4 {
+                let point = point.unwrap();
+                assert_eq!((point.x_quarters, point.y_quarters), (28 * 4, 30 * 4));
+                assert_eq!(point.region, ReferenceRegion::Visible);
+                assert_eq!(a.y_plane[32 * 64 + 32], b.y_plane[30 * 64 + 28]);
+            } else {
+                // #5 lists #4, but this cell uses L0[1] (#3).
+                assert_eq!(ReferenceSlot::preferred(refs, cell).unwrap().index, 1);
+                assert!(point.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn serial_replay_waits_for_cancelled_tab_and_rejects_late_delivery() {
+        let (session, key) = fixture();
+        let mut queue = DecodeQueue::default();
+        queue.enqueue(key, session.clone(), None);
+        let late = queue.next_reference_job().unwrap().run();
+        queue.close(key.session_id);
+        let other = DecodeKey {
+            session_id: SessionId(2),
+            ..key
+        };
+        queue.enqueue(other, session, None);
+        assert!(queue.next_reference_job().is_none());
+        assert!(queue.finish(late).is_none());
+        let done = queue.next_reference_job().unwrap().run();
+        assert_eq!(finish_video(&mut queue, done).key, other);
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! reference picture handles or decoder scratch buffers escape into this map.
 
 use analyzer_core::model::{
-    BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction, PredictionCell,
+    BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, PictureGeometry, Prediction,
+    PredictionCell,
 };
 use rusty_h265::{
     decoder::{CurrentPicture, RefLists},
@@ -146,7 +147,7 @@ struct Cell {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HevcBlockMap {
-    crop: BlockRect,
+    geometry: PictureGeometry,
     ctu_size: u32,
     ctu_stride: u32,
     cell_stride: u32,
@@ -213,11 +214,16 @@ impl HevcBlockMap {
             });
         }
         Ok(Self {
-            crop: BlockRect {
-                x: x as u32,
-                y: y as u32,
-                width: width as u32,
-                height: height as u32,
+            geometry: PictureGeometry {
+                crop: BlockRect {
+                    x: x as u32,
+                    y: y as u32,
+                    width: width as u32,
+                    height: height as u32,
+                },
+                // Edge CTUs can extend beyond the coded picture.
+                coded_width: cur.sps.width,
+                coded_height: cur.sps.height,
             },
             ctu_size: cur.sps.ctb_size,
             ctu_stride: st.ctb_w as u32,
@@ -227,25 +233,30 @@ impl HevcBlockMap {
         })
     }
 
+    pub(crate) fn picture_geometry(&self) -> PictureGeometry {
+        self.geometry
+    }
+
     pub fn width(&self) -> u32 {
-        self.crop.width
+        self.geometry.crop.width
     }
 
     pub fn height(&self) -> u32 {
-        self.crop.height
+        self.geometry.crop.height
     }
 
     fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, u32, &Cell)> {
         if x >= self.width() || y >= self.height() {
             return None;
         }
-        let x = x + self.crop.x;
-        let y = y + self.crop.y;
+        let crop = self.geometry.crop;
+        let x = x + crop.x;
+        let y = y + crop.y;
         let address = (y / self.ctu_size) * self.ctu_stride + x / self.ctu_size;
         let ctu = &self.ctus[address as usize];
         let cell = &self.cells[((y / 4) * self.cell_stride + x / 4) as usize];
         let prediction = PredictionCell {
-            cell: visible_square(self.crop, x, y, 4),
+            cell: visible_square(crop, x, y, 4),
             slice_index: usize::from(ctu.slice_index),
             mode: cell.mode,
             motion: motion_vectors(cell.ref_idx, cell.mv),
@@ -262,7 +273,8 @@ impl HevcBlockMap {
     pub fn at(&self, x: u32, y: u32) -> Option<HevcBlock> {
         let (prediction, address, cell) = self.lookup(x, y)?;
         let ctu = &self.ctus[address as usize];
-        let visible = |size| visible_square(self.crop, x + self.crop.x, y + self.crop.y, size);
+        let crop = self.geometry.crop;
+        let visible = |size| visible_square(crop, x + crop.x, y + crop.y, size);
         let cu_size = u32::from(cell.cu_size);
         Some(HevcBlock {
             ctu: visible(self.ctu_size),
@@ -335,11 +347,15 @@ mod tests {
             sao: [HevcSao::Off; 3],
         };
         HevcBlockMap {
-            crop: BlockRect {
-                x: 2,
-                y: 2,
-                width: 60,
-                height: 28,
+            geometry: PictureGeometry {
+                crop: BlockRect {
+                    x: 2,
+                    y: 2,
+                    width: 60,
+                    height: 28,
+                },
+                coded_width: 64,
+                coded_height: 32,
             },
             ctu_size: 32,
             ctu_stride: 2,

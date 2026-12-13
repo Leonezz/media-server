@@ -13,13 +13,22 @@ use crate::{
     source::ByteSource,
 };
 
-/// Half-open rectangle in visible luma samples, clipped to the conformance window.
+/// Half-open rectangle in luma samples. Block probes use visible coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockRect {
     pub x: u32,
     pub y: u32,
     pub width: u32,
     pub height: u32,
+}
+
+/// Reconstructed picture bounds in luma samples, excluding decoder padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureGeometry {
+    /// Visible window relative to the coded picture origin.
+    pub crop: BlockRect,
+    pub coded_width: u32,
+    pub coded_height: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

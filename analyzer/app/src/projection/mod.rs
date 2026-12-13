@@ -4,7 +4,10 @@ use std::ops::Range;
 mod reference_usage;
 mod stage;
 mod timeline;
-pub use reference_usage::{ReferenceCoverage, ReferenceUsage};
+pub use reference_usage::{
+    ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot, ReferenceUsage,
+    project_reference_point,
+};
 pub use stage::*;
 pub use timeline::*;
 

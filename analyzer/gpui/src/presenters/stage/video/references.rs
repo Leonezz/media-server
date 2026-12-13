@@ -1,15 +1,17 @@
 //! One hop in decoding order. The left lane is slot-accurate, including
 //! repeats and holes. The right lane lists each dependent picture once.
 
-use analyzer_app::{AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceUsage, SessionState};
+use analyzer_app::{
+    AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceSlot, ReferenceUsage, SessionState,
+};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, ParentElement, PathBuilder,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, PathBuilder,
     StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, point,
     prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     tooltip::Tooltip,
 };
@@ -63,12 +65,13 @@ struct SlotReadout {
 fn slot_readout(
     tab: &SessionState,
     usage: Option<&ReferenceUsage>,
-    slice: usize,
-    list: usize,
-    index: usize,
+    slot: ReferenceSlot,
     id: FrameId,
+    paired: bool,
 ) -> SlotReadout {
-    let mut hint = format!("L{list}[{index}] · {}", location(tab, id));
+    let ReferenceSlot { slice, list, index } = slot;
+    let action = if paired { "Compare with" } else { "Open" };
+    let mut hint = format!("L{list}[{index}] · {action} {}", location(tab, id));
     let Some(coverage) = usage.and_then(|u| u.slot(slice, list, index)) else {
         hint.push_str("\nCandidate · No verified coverage for this slice.");
         return SlotReadout {
@@ -103,7 +106,7 @@ fn slot_readout(
 }
 
 fn location(tab: &SessionState, id: FrameId) -> String {
-    let mut text = format!("Open frame #{}", id.0);
+    let mut text = format!("frame #{}", id.0);
     if let Some(picture) = tab.session.picture_references(id) {
         text.push_str(&format!(" · POC {}", picture.poc));
     }
@@ -174,7 +177,14 @@ pub(super) fn render_strip(
     tab: &SessionState,
     graph: &ReferenceGraph<'_>,
     usage: Option<&ReferenceUsage>,
+    cx: &App,
 ) -> AnyElement {
+    let pairing = services
+        .engine
+        .read(cx)
+        .active_reference()
+        .map(|pair| pair.slot);
+    let slice_index = pairing.map(|s| s.slice).or(graph.slice_index);
     let viewport = services.viewport.clone();
     let view = initial_view(tab, graph);
     let tooltip = detail(graph);
@@ -195,7 +205,9 @@ pub(super) fn render_strip(
                 .child(graph.picture.to_string())
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
         );
-    if let (Some(i), Some(slice)) = (graph.slice_index, graph.slice()) {
+    if let Some(i) = slice_index
+        && let Some(slice) = graph.picture.slices.get(i)
+    {
         strip = strip.child(div().flex_none().whitespace_nowrap().child(format!(
             "· Slice {}/{} · {:?}{}",
             i + 1,
@@ -218,55 +230,103 @@ pub(super) fn render_strip(
             );
             for (index, id) in slots.iter().enumerate() {
                 strip = if let Some(id) = id {
-                    let readout = slot_readout(tab, usage, i, list, index, *id);
-                    strip.child(jump(
-                        services,
-                        Button::new((
-                            if list == 0 {
-                                "reference-l0"
-                            } else {
-                                "reference-l1"
-                            },
-                            index,
-                        ))
-                        .xsmall()
-                        .outline()
-                        .flex_none()
-                        .label(readout.label)
-                        .tooltip(readout.hint),
-                        EntityAnchor::Frame(*id),
+                    let slot = ReferenceSlot {
+                        slice: i,
+                        list,
+                        index,
+                    };
+                    let readout = slot_readout(tab, usage, slot, *id, pairing.is_some());
+                    let button = Button::new((
+                        if list == 0 {
+                            "reference-l0"
+                        } else {
+                            "reference-l1"
+                        },
+                        index,
                     ))
+                    .xsmall()
+                    .flex_none();
+                    if let Some(active) = pairing {
+                        let engine = services.engine.clone();
+                        let button = button
+                            .label(format!("[{index}] {}", readout.label))
+                            .tooltip(readout.hint)
+                            .selected(slot == active)
+                            .on_click(move |_, _, cx| {
+                                engine.update(cx, |store, cx| store.compare_reference(slot, cx));
+                            });
+                        strip.child(if slot == active {
+                            button.primary()
+                        } else {
+                            button.outline()
+                        })
+                    } else {
+                        strip.child(jump(
+                            services,
+                            button.outline().label(readout.label).tooltip(readout.hint),
+                            EntityAnchor::Frame(*id),
+                        ))
+                    }
                 } else {
                     strip.child(missing(graph, format!("L{list}[{index}]"), true))
                 };
             }
         }
     }
-    div()
+    let row = div()
         .w_full()
         .flex_none()
         .flex()
         .items_center()
         .gap_2()
         .text_xs()
-        .child(strip)
-        .child(
-            Button::new("reference-graph")
-                .label("Reference graph")
-                .xsmall()
-                .outline()
-                .flex_none()
-                .tooltip(
-                    "Inspect slice coverage and the frames listing this picture as a candidate",
-                )
-                .on_click(move |_, _, cx| {
-                    viewport.update(cx, |vp, cx| {
-                        vp.video.reference_graph = Some(view);
-                        cx.notify();
-                    })
-                }),
-        )
-        .into_any_element()
+        .child(strip);
+    let engine = services.engine.clone();
+    if pairing.is_some() {
+        return row
+            .child(
+                Button::new("close-reference-pair")
+                    .label("Close pair")
+                    .xsmall()
+                    .outline()
+                    .flex_none()
+                    .on_click(move |_, _, cx| {
+                        engine.update(cx, |store, cx| store.clear_reference(cx));
+                    }),
+            )
+            .into_any_element();
+    }
+    row.when_some(
+        super::paired::initial_slot(services, graph, cx),
+        |row, slot| {
+            row.child(
+                Button::new("pair-reference")
+                    .label("Pair reference")
+                    .xsmall()
+                    .outline()
+                    .flex_none()
+                    .tooltip("Keep this picture open and compare one L0 or L1 reference beside it")
+                    .on_click(move |_, _, cx| {
+                        engine.update(cx, |store, cx| store.compare_reference(slot, cx));
+                    }),
+            )
+        },
+    )
+    .child(
+        Button::new("reference-graph")
+            .label("Reference graph")
+            .xsmall()
+            .outline()
+            .flex_none()
+            .tooltip("Inspect slice coverage and the frames listing this picture as a candidate")
+            .on_click(move |_, _, cx| {
+                viewport.update(cx, |vp, cx| {
+                    vp.video.reference_graph = Some(view);
+                    cx.notify();
+                })
+            }),
+    )
+    .into_any_element()
 }
 
 // Arrows point to the reference. Separate the endpoints on the center
@@ -440,7 +500,17 @@ pub(super) fn render_graph(
                 left.push(missing(graph, slot, false));
                 continue;
             };
-            let readout = slot_readout(tab, usage, slice_index, list, index, id);
+            let readout = slot_readout(
+                tab,
+                usage,
+                ReferenceSlot {
+                    slice: slice_index,
+                    list,
+                    index,
+                },
+                id,
+                false,
+            );
             confirmed.push(readout.used);
             let btn = Button::new(("graph-slot", i))
                 .label(format!("{slot}   {}", readout.label))
@@ -465,7 +535,7 @@ pub(super) fn render_graph(
                 .w_full()
                 .h(px(ROW))
                 .tooltip(format!(
-                    "{} · Jump to the first slice listing #{}",
+                    "Open {} · Jump to the first slice listing #{}",
                     location(tab, id),
                     graph.frame.0
                 ));
@@ -620,10 +690,17 @@ mod tests {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
         let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
-        let slot = slot_readout(&tab, None, 1, 0, 2, FrameId(3));
+        let addr = ReferenceSlot {
+            slice: 1,
+            list: 0,
+            index: 2,
+        };
+        let slot = slot_readout(&tab, None, addr, FrameId(3), false);
         assert!(!slot.used);
         assert_eq!(slot.label, "#3 · Unknown");
-        assert!(slot.hint.contains("L0[2]"));
+        assert!(slot.hint.contains("L0[2] · Open frame #3"));
+        let paired = slot_readout(&tab, None, addr, FrameId(3), true);
+        assert!(paired.hint.contains("L0[2] · Compare with frame #3"));
     }
 
     #[test]
