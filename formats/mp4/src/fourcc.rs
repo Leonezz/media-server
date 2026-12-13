@@ -25,6 +25,7 @@ impl FourCC {
 
     // Top-level & container boxes
     pub const FTYP: Self = Self(*b"ftyp");
+    pub const STYP: Self = Self(*b"styp");
     pub const MOOV: Self = Self(*b"moov");
     pub const MDAT: Self = Self(*b"mdat");
     pub const FREE: Self = Self(*b"free");
@@ -44,7 +45,19 @@ impl FourCC {
     pub const DINF: Self = Self(*b"dinf");
     pub const STBL: Self = Self(*b"stbl");
     pub const MVEX: Self = Self(*b"mvex");
+    pub const MEHD: Self = Self(*b"mehd");
+    pub const TREX: Self = Self(*b"trex");
     pub const MOOF: Self = Self(*b"moof");
+    pub const MFHD: Self = Self(*b"mfhd");
+    pub const TRAF: Self = Self(*b"traf");
+    pub const TFHD: Self = Self(*b"tfhd");
+    pub const TFDT: Self = Self(*b"tfdt");
+    pub const TRUN: Self = Self(*b"trun");
+    pub const SIDX: Self = Self(*b"sidx");
+    pub const MFRA: Self = Self(*b"mfra");
+    pub const TFRA: Self = Self(*b"tfra");
+    pub const MFRO: Self = Self(*b"mfro");
+    pub const EMSG: Self = Self(*b"emsg");
 
     // Sample table boxes
     pub const STSD: Self = Self(*b"stsd");
@@ -92,6 +105,10 @@ impl FourCC {
     pub const ISO6: Self = Self(*b"iso6");
     pub const MP41: Self = Self(*b"mp41");
     pub const MP42: Self = Self(*b"mp42");
+    pub const CMFC: Self = Self(*b"cmfc");
+    pub const DASH: Self = Self(*b"dash");
+    pub const MSDH: Self = Self(*b"msdh");
+    pub const MSIX: Self = Self(*b"msix");
     pub const QT: Self = Self(*b"qt  ");
 }
 

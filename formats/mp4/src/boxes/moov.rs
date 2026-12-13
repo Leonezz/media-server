@@ -6,8 +6,9 @@ use wire_codec::{
 
 use crate::{
     boxes::{
-        EditListBox, HandlerBox, HandlerType, MediaHeaderBox, MovieHeaderBox, SampleDescriptionBox,
-        SampleSizeBox, SampleToChunkBox, SyncSampleBox, TimeToSampleBox, TrackHeaderBox,
+        EditListBox, HandlerBox, HandlerType, MediaHeaderBox, MovieExtendsBox, MovieHeaderBox,
+        SampleDescriptionBox, SampleSizeBox, SampleToChunkBox, SyncSampleBox, TimeToSampleBox,
+        TrackHeaderBox,
         sample_table::{ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox},
     },
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -458,14 +459,20 @@ impl WireEncode for TrackBox {
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
-#[wire_transient(mvex)]
 #[wire_transient(unknown_box)]
 pub struct MovieBox {
     pub mvhd: MovieHeaderBox,
     pub tracks: Vec<TrackBox>,
+    /// Strongly-typed `mvex` (`MovieExtendsBox`) when present (fragmented MP4 / CMAF).
+    pub mvex: Option<MovieExtendsBox>,
+}
+
+impl MovieBox {
     /// True when `mvex` (`MovieExtendsBox`) is present, indicating fragmented MP4.
-    #[wire(skip)]
-    pub has_mvex: bool,
+    #[inline]
+    pub fn has_mvex(&self) -> bool {
+        self.mvex.is_some()
+    }
 }
 
 impl WireInspect for MovieBox {
@@ -476,7 +483,7 @@ impl WireInspect for MovieBox {
         let f = &Self::F;
         let mut mvhd = None;
         let mut tracks = Vec::new();
-        let mut has_mvex = false;
+        let mut mvex = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
             if t == FourCC::MVHD && mvhd.is_none() {
@@ -488,9 +495,10 @@ impl WireInspect for MovieBox {
                 let parsed = sub.scope_indexed(f.tracks, idx, TrackBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 tracks.push(parsed);
-            } else if t == FourCC::MVEX {
-                has_mvex = true;
-                sub.advance(f.mvex, sub.remaining())?;
+            } else if t == FourCC::MVEX && mvex.is_none() {
+                let parsed = sub.scope(f.mvex, MovieExtendsBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                mvex = Some(parsed);
             } else {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
@@ -500,11 +508,7 @@ impl WireInspect for MovieBox {
             parent: FourCC::MOOV,
             child: FourCC::MVHD,
         })?;
-        Ok(Self {
-            mvhd,
-            tracks,
-            has_mvex,
-        })
+        Ok(Self { mvhd, tracks, mvex })
     }
 }
 
@@ -524,6 +528,9 @@ impl WireEncode for MovieBox {
         writer.write_slice(&encode_box(FourCC::MVHD, &self.mvhd)?);
         for track in &self.tracks {
             writer.write_slice(&encode_box(FourCC::TRAK, track)?);
+        }
+        if let Some(mvex) = &self.mvex {
+            writer.write_slice(&encode_box(FourCC::MVEX, mvex)?);
         }
         Ok(())
     }

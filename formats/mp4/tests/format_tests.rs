@@ -6,10 +6,13 @@ use mp4_formats::{
         AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, ChunkOffsetBox,
         CompactSampleSizeBox, CompositionOffsetBox, CttsEntries, CttsEntryV0, CttsEntryV1, EditBox,
         EditListBox, EditListEntry, FileTypeBox, HandlerBox, HandlerType, HevcSampleEntryKind,
-        MediaBox, MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox,
-        PixelAspectRatioBox, SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode,
-        SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox, TimeToSampleBox,
-        TrackBox, TrackHeaderBox, VisualSampleEntryHeader,
+        MediaBox, MediaHeaderBox, MediaInformationBox, MovieBox, MovieExtendsBox,
+        MovieExtendsHeaderBox, MovieFragmentBox, MovieFragmentHeaderBox, MovieHeaderBox,
+        PixelAspectRatioBox, SampleDescriptionBox, SampleEntry, SampleFlags, SampleSizeBox,
+        SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox,
+        TfhdFlags, TimeToSampleBox, TrackBox, TrackExtendsBox, TrackFragmentBox,
+        TrackFragmentDecodeTimeBox, TrackFragmentHeaderBox, TrackHeaderBox, TrackRunBox, TrunFlags,
+        TrunSample, VisualSampleEntryHeader,
     },
     descriptors::{
         DecoderConfigDescriptor, DescriptorTag, EsDescriptor, EsdsBox, ObjectTypeIndication,
@@ -426,7 +429,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
                 },
             },
         }],
-        has_mvex: false,
+        mvex: None,
     };
 
     let moov_box = encode_box(FourCC::MOOV, &moov).unwrap();
@@ -446,7 +449,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
         HandlerType::Video
     );
     assert_eq!(parsed_moov.tracks[0].tkhd.width_px(), 1280);
-    assert!(!parsed_moov.has_mvex);
+    assert!(!parsed_moov.has_mvex());
 }
 
 #[test]
@@ -687,7 +690,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
                 },
             },
         ],
-        has_mvex: false,
+        mvex: None,
     };
 
     let moov_bytes = moov.encode_to_bytes().unwrap();
@@ -789,5 +792,164 @@ fn inspect_partial_tree_recovery_and_invalid_diagnostics() {
             .nodes
             .iter()
             .any(|n| n.name() == "entry_count" && n.value == SyntaxValue::UInt(1))
+    );
+}
+
+#[test]
+fn fragment_sample_flags_mvex_and_moof_roundtrip_and_inspect() {
+    // 1. SampleFlags bitfield roundtrip & WireInspect
+    let key = SampleFlags::keyframe();
+    assert!(key.is_sync());
+    assert_eq!(SampleFlags::from_raw(key.to_raw()), key);
+
+    let non_sync = SampleFlags {
+        is_leading: 1,
+        sample_depends_on: 1,
+        sample_is_depended_on: 2,
+        sample_has_redundancy: 1,
+        sample_padding_value: 3,
+        sample_is_non_sync_sample: true,
+        sample_degradation_priority: 0x1234,
+    };
+    let raw_non_sync = non_sync.to_raw();
+    assert_eq!(SampleFlags::from_raw(raw_non_sync), non_sync);
+    assert!(!non_sync.is_sync());
+    let flags_rep = SampleFlags::inspect_bytes(non_sync.encode_to_bytes().unwrap());
+    assert!(flags_rep.is_ok());
+    assert_eq!(flags_rep.parsed.unwrap(), non_sync);
+    assert!(
+        flags_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "sample_is_non_sync_sample" && n.value == SyntaxValue::Bool(true))
+    );
+
+    // 2. mvex (mehd + trex) inside moov
+    let mvex = MovieExtendsBox {
+        mehd: Some(MovieExtendsHeaderBox {
+            full_header: FullBoxHeader::new(1, 0),
+            fragment_duration: 180_000,
+        }),
+        trexs: vec![TrackExtendsBox {
+            full_header: FullBoxHeader::new(0, 0),
+            track_id: 1,
+            default_sample_description_index: 1,
+            default_sample_duration: 3000,
+            default_sample_size: 512,
+            default_sample_flags: SampleFlags::non_sync(),
+        }],
+    };
+    let mvex_wire = mvex.encode_to_bytes().unwrap();
+    assert_eq!(MovieExtendsBox::decode_exact(mvex_wire).unwrap(), mvex);
+    assert_eq!(
+        mvex.trex_for_track(1).unwrap().default_sample_duration,
+        3000
+    );
+
+    // 3. moof -> mfhd + traf(tfhd + tfdt + trun v0 & v1)
+    let tfhd = TrackFragmentHeaderBox {
+        full_header: FullBoxHeader::new(
+            0,
+            TfhdFlags::DEFAULT_BASE_IS_MOOF
+                | TfhdFlags::SAMPLE_DESCRIPTION_INDEX_PRESENT
+                | TfhdFlags::DEFAULT_SAMPLE_DURATION_PRESENT
+                | TfhdFlags::DEFAULT_SAMPLE_SIZE_PRESENT
+                | TfhdFlags::DEFAULT_SAMPLE_FLAGS_PRESENT,
+        ),
+        track_id: 1,
+        base_data_offset: None,
+        sample_description_index: Some(1),
+        default_sample_duration: Some(3000),
+        default_sample_size: Some(128),
+        default_sample_flags: Some(SampleFlags::non_sync()),
+    };
+    assert!(tfhd.default_base_is_moof());
+    assert!(!tfhd.duration_is_empty());
+
+    let tfdt = TrackFragmentDecodeTimeBox {
+        full_header: FullBoxHeader::new(1, 0),
+        base_media_decode_time: 0x0001_0000_0000u64,
+    };
+
+    let trun_v1 = TrackRunBox {
+        full_header: FullBoxHeader::new(
+            1,
+            TrunFlags::DATA_OFFSET_PRESENT
+                | TrunFlags::FIRST_SAMPLE_FLAGS_PRESENT
+                | TrunFlags::SAMPLE_DURATION_PRESENT
+                | TrunFlags::SAMPLE_SIZE_PRESENT
+                | TrunFlags::SAMPLE_FLAGS_PRESENT
+                | TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT,
+        ),
+        sample_count: 2,
+        data_offset: Some(256),
+        first_sample_flags: Some(SampleFlags::keyframe()),
+        samples: vec![
+            TrunSample {
+                duration: Some(3000),
+                size: Some(400),
+                flags: Some(SampleFlags::keyframe()),
+                composition_time_offset: Some(1500),
+            },
+            TrunSample {
+                duration: Some(3000),
+                size: Some(200),
+                flags: Some(SampleFlags::non_sync()),
+                composition_time_offset: Some(-1500),
+            },
+        ],
+    };
+
+    // Also verify zero-per-sample-field trun uses only count * 0 bytes
+    let trun_empty_samples = TrackRunBox {
+        full_header: FullBoxHeader::new(0, TrunFlags::DATA_OFFSET_PRESENT),
+        sample_count: 3,
+        data_offset: Some(512),
+        first_sample_flags: None,
+        samples: Vec::new(),
+    };
+    let decoded_empty =
+        TrackRunBox::decode_exact(trun_empty_samples.encode_to_bytes().unwrap()).unwrap();
+    assert_eq!(decoded_empty.samples.len(), 3);
+    assert_eq!(decoded_empty.sample_count, 3);
+
+    let moof = MovieFragmentBox {
+        mfhd: MovieFragmentHeaderBox {
+            full_header: FullBoxHeader::new(0, 0),
+            sequence_number: 7,
+        },
+        trafs: vec![TrackFragmentBox {
+            tfhd,
+            tfdt: Some(tfdt),
+            truns: vec![trun_v1],
+        }],
+    };
+    let moof_bytes = moof.encode_to_bytes().unwrap();
+    let moof_rep = MovieFragmentBox::inspect_bytes(moof_bytes.clone());
+    assert!(moof_rep.is_ok());
+    assert!(moof_rep.tree.diagnostics.is_empty());
+    assert_eq!(moof_rep.parsed.unwrap(), moof);
+    assert!(
+        moof_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "sequence_number" && n.value == SyntaxValue::UInt(7))
+    );
+    assert!(
+        moof_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "base_media_decode_time"
+                && n.value == SyntaxValue::UInt(0x0001_0000_0000))
+    );
+    assert!(
+        moof_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "composition_time_offset" && n.value == SyntaxValue::Int(-1500))
     );
 }

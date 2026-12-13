@@ -715,7 +715,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                     },
                 },
             ],
-            has_mvex: false,
+            mvex: None,
         },
     )
     .unwrap();

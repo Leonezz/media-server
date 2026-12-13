@@ -256,7 +256,7 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
                 ..Default::default()
             },
             tracks: vec![v_track, a_track],
-            has_mvex: false,
+            mvex: None,
         },
     )
     .unwrap();
@@ -451,7 +451,7 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                         },
                     },
                 ],
-                has_mvex: false,
+                mvex: None,
             },
         )
         .unwrap()

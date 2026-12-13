@@ -148,7 +148,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         };
 
         if video_pair.is_none() && audio_pair.is_none() {
-            if moov.has_mvex {
+            if moov.has_mvex() {
                 return Err(Mp4AdapterError::FragmentedMp4Unsupported);
             }
             return Err(Mp4AdapterError::NoSupportedTracks);
@@ -208,7 +208,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
 
         let total_v_samples = video_track.as_ref().map_or(0, |t| t.8.len());
         let total_a_samples = audio_track.as_ref().map_or(0, |t| t.5.len());
-        if moov.has_mvex && total_v_samples == 0 && total_a_samples == 0 {
+        if moov.has_mvex() && total_v_samples == 0 && total_a_samples == 0 {
             return Err(Mp4AdapterError::FragmentedMp4Unsupported);
         }
 
