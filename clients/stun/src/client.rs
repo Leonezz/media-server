@@ -179,7 +179,10 @@ impl<T: WireTap> StunClient<T> {
             tcp_socket.bind(self.local_addr)?;
         }
         let connect_t0 = Instant::now();
-        let stream = tcp_socket.connect(server_addr).await?;
+        let deadline = tokio::time::Instant::now() + self.tx_config.reliable_timeout;
+        let stream = tokio::time::timeout_at(deadline, tcp_socket.connect(server_addr))
+            .await
+            .map_err(|_| StunClientError::Timeout)??;
         let _ = stream.set_nodelay(true);
         if T::ENABLED {
             let local_addr = stream.local_addr()?;
@@ -200,7 +203,9 @@ impl<T: WireTap> StunClient<T> {
         let mut pool = StunTransactionPool::new(self.tx_config);
         let t_send = Instant::now();
         let initial = pool.start_request(t_send, tx_id, server_addr, raw, true, ());
-        framed.send(request).await?;
+        tokio::time::timeout_at(deadline, framed.send(request))
+            .await
+            .map_err(|_| StunClientError::Timeout)??;
         self.emit_handshake_tap(
             t_send,
             TapHandshakeEvent::StunTransaction {
@@ -212,10 +217,6 @@ impl<T: WireTap> StunClient<T> {
                 raw: initial.bytes,
             },
         );
-
-        let deadline = pool
-            .next_timeout()
-            .unwrap_or_else(|| Instant::now() + self.tx_config.reliable_timeout);
 
         loop {
             tokio::select! {

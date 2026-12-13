@@ -291,6 +291,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_attributes_survive_stream_framing_with_nonzero_padding() {
+        use crate::attributes::rfc8489::Username;
+        let mut msg = Message::request(StunMethod::BINDING, TransactionId::new([0; 12]))
+            .attr(&Username("abc".into()))
+            .unwrap()
+            .finish(crate::builder::Signing::fingerprint().with_integrity_key(b"key"))
+            .unwrap();
+        msg.attributes[0].wire_padding[0] = 0x20;
+        let mut raw = msg.encode().unwrap();
+        let mi = raw.len() - 32;
+        let mut prefix = raw[..mi].to_vec();
+        prefix[2..4].copy_from_slice(&((mi + 24 - MessageHeader::LEN) as u16).to_be_bytes());
+        raw[mi + 4..mi + 24].copy_from_slice(&utils::crypto::hmac::sha1_hmac(b"key", &prefix));
+        let crc = utils::crypto::crc::crc32(&raw[..mi + 24]) ^ FINGERPRINT_XOR_MASK;
+        raw[mi + 28..].copy_from_slice(&crc.to_be_bytes());
+        let decoded = MessageFramed
+            .decode(&mut BytesMut::from(&raw[..]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.encode().unwrap(), raw);
+        assert!(decoded.check_integrity(b"key") && decoded.check_fingerprint());
+    }
+
+    #[test]
     fn inconsistent_length_is_rejected_before_writing() {
         let mut msg = Message::request(StunMethod::BINDING, TransactionId::new([0; 12]))
             .finish(crate::builder::Signing::default())
@@ -298,6 +322,7 @@ mod tests {
         msg.attributes.push(RawAttribute {
             attr_type: 1,
             value: vec![0; 65532],
+            wire_padding: [0; 3],
         });
         let mut buf = BytesMut::from(&b"prefix"[..]);
         assert!(matches!(

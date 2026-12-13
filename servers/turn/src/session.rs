@@ -66,6 +66,10 @@ impl Session {
         self
     }
 
+    pub(crate) fn has_allocations(&self) -> bool {
+        self.engine.has_allocations()
+    }
+
     pub async fn run(mut self) -> TurnSessionResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -138,33 +142,52 @@ impl Session {
         &mut self,
         message: &StunMessage,
     ) -> TurnSessionResult<Option<StunMessage>> {
+        use stun_formats::header::MessageClass;
         let method = message.message_method();
-        let res = match method {
-            StunMethod::BINDING => {
-                return match self
-                    .authenticate_turn_request(message, StunAction::Bind)
-                    .await?
-                {
-                    TurnAuthVerdict::Authorized { signing_key, .. } => Ok(Some(
-                        self.engine
-                            .build_binding_response(message, signing_key.as_deref())?,
-                    )),
-                    TurnAuthVerdict::Reject(reply) => Ok(Some(reply)),
-                    TurnAuthVerdict::SilentDrop => Ok(None),
-                };
+        match (message.message_class(), method) {
+            (MessageClass::Indication, methods::SEND) => {
+                // Indications never produce a response, even on malformed input.
+                let _ = self.process_send(message).await;
+                return Ok(None);
             }
-            methods::ALLOCATE => self.process_allocate(message).await,
-            methods::CREATE_PERMISSION => self.process_create_permission(message).await,
-            methods::CHANNEL_BIND => self.process_channel_binding(message).await,
-            methods::REFRESH => self.process_refresh(message).await,
-            methods::SEND => self.process_send(message).await,
-            _ => Ok(None),
+            (MessageClass::Request, methods::SEND) => return Ok(None),
+            (MessageClass::Request, methods::ALLOCATE) => {
+                return self.process_allocate(message).await;
+            }
+            (MessageClass::Request, _) => {}
+            _ => return Ok(None),
+        }
+        let action = match method {
+            StunMethod::BINDING => StunAction::Bind,
+            methods::CREATE_PERMISSION | methods::CHANNEL_BIND | methods::REFRESH => {
+                StunAction::Manage
+            }
+            _ => return Ok(None),
         };
-        match res {
-            Err(err) => {
-                let response = err.into_error_response(message, Signing::fingerprint())?;
-                Ok(Some(response))
+        let key = match self.authenticate_turn_request(message, action).await? {
+            TurnAuthVerdict::Authorized { signing_key, .. } => signing_key,
+            TurnAuthVerdict::Reject(reply) => return Ok(Some(reply)),
+            TurnAuthVerdict::SilentDrop => return Ok(None),
+        };
+        let result = match method {
+            StunMethod::BINDING => self
+                .engine
+                .build_binding_response(message, key.as_deref())
+                .map(Some),
+            methods::CREATE_PERMISSION => {
+                self.process_create_permission(message, key.clone()).await
             }
+            methods::CHANNEL_BIND => self.process_channel_binding(message, key.clone()).await,
+            methods::REFRESH => self.process_refresh(message, key.clone()).await,
+            _ => unreachable!(),
+        };
+        match result {
+            Err(err) => err
+                .into_error_response(
+                    message,
+                    Signing::fingerprint().with_optional_integrity_key(key.as_deref()),
+                )
+                .map(Some),
             ok => ok,
         }
     }
@@ -211,15 +234,8 @@ impl Session {
     async fn process_refresh(
         &mut self,
         message: &StunMessage,
+        signing_key: Option<Vec<u8>>,
     ) -> TurnSessionResult<Option<StunMessage>> {
-        let signing_key = match self
-            .authenticate_turn_request(message, StunAction::Manage)
-            .await?
-        {
-            TurnAuthVerdict::Authorized { signing_key, .. } => signing_key,
-            TurnAuthVerdict::Reject(err_msg) => return Ok(Some(err_msg)),
-            TurnAuthVerdict::SilentDrop => return Ok(None),
-        };
         let plan = self.engine.prepare_refresh(message)?;
         let mut granted = Duration::ZERO;
         for family in plan.target_families {
@@ -252,15 +268,8 @@ impl Session {
     async fn process_channel_binding(
         &mut self,
         message: &StunMessage,
+        signing_key: Option<Vec<u8>>,
     ) -> TurnSessionResult<Option<StunMessage>> {
-        let signing_key = match self
-            .authenticate_turn_request(message, StunAction::Manage)
-            .await?
-        {
-            TurnAuthVerdict::Authorized { signing_key, .. } => signing_key,
-            TurnAuthVerdict::Reject(err_msg) => return Ok(Some(err_msg)),
-            TurnAuthVerdict::SilentDrop => return Ok(None),
-        };
         let plan = self.engine.prepare_channel_bind(message)?;
         let Some(tx) = self.allocations.get(&plan.family) else {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(plan.family));
@@ -284,15 +293,8 @@ impl Session {
     async fn process_create_permission(
         &mut self,
         message: &StunMessage,
+        signing_key: Option<Vec<u8>>,
     ) -> TurnSessionResult<Option<StunMessage>> {
-        let signing_key = match self
-            .authenticate_turn_request(message, StunAction::Manage)
-            .await?
-        {
-            TurnAuthVerdict::Authorized { signing_key, .. } => signing_key,
-            TurnAuthVerdict::Reject(err_msg) => return Ok(Some(err_msg)),
-            TurnAuthVerdict::SilentDrop => return Ok(None),
-        };
         let plan = self.engine.prepare_create_permission(message)?;
         let Some(tx) = self.allocations.get(&plan.family) else {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(plan.family));

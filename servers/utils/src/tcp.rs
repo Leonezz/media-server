@@ -25,6 +25,10 @@ where
             Some(result) = tasks.join_next() => observe_session_exit(result),
             accept = listener.accept(), if tasks.len()<1024 => match accept {
                 Ok((socket, addr)) => {
+                    if let Err(error) = socket.set_nodelay(true) {
+                        tracing::warn!(%error, "failed to disable Nagle on accepted TCP stream");
+                        continue;
+                    }
                     tasks.spawn(session(socket, addr, shutdown.child_token()));
                 }
                 Err(err) if matches!(err.kind(),
@@ -32,6 +36,13 @@ where
                     io::ErrorKind::ConnectionReset |
                     io::ErrorKind::Interrupted
                 ) => continue,
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                    tracing::warn!(%err, "TCP accept paused for descriptor exhaustion");
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break Ok(()),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                    }
+                }
                 Err(err) => break Err(err),
             }
         }

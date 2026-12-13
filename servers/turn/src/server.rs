@@ -124,8 +124,13 @@ impl TurnServer {
                         continue;
                     }
                     if request.message_method()!=turn_formats::methods::ALLOCATE{continue;}
-                    let _=in_tx.try_send(msg);
+                    let Message::Stun(request) = msg else { unreachable!() };
                     let task=tasks.spawn(async move{
+                        // A challenge or rejected UDP request owns no state. Release
+                        // its route as soon as the transaction has replied.
+                        let Ok(Some(reply))=session.process_message(&request).await else{return};
+                        let Ok(bytes)=reply.encode() else{return};
+                        if socket.send_to(&bytes,peer).await.is_err() || !session.has_allocations() {return;}
                         let writer=async {
                             while let Some(message)=out_rx.recv().await{
                                 if let Ok(bytes)=message.encode(){

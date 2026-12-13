@@ -296,10 +296,11 @@ impl<T: WireTap> TurnClientSession<T> {
                             },
                         );
                     }
+                    // UDP delivery is lossy. A stalled consumer must not block
+                    // refreshes, channel renewal, or explicit deallocation.
                     let _ = self
                         .inbound_tx
-                        .send(RelayedPeerDatagram { peer_addr, payload })
-                        .await;
+                        .try_send(RelayedPeerDatagram { peer_addr, payload });
                 }
                 TurnClientEvent::ChannelBound {
                     channel_number,
@@ -417,12 +418,34 @@ mod tests {
 
         let tap = MemoryTap::new();
         let cfg = TurnClientConfig::new(server_addr, "bob", "pass");
-        let (handle, mut rx, session) =
+        let (handle, mut rx, mut session) =
             TurnClientSession::allocate_with_tap("127.0.0.1:0".parse().unwrap(), cfg, tap.clone())
                 .await
                 .unwrap();
         assert_eq!(handle.relayed_addr(), relay_addr);
 
+        let capacity = session.inbound_tx.max_capacity();
+        let flood = TurnClientPoll {
+            events: vec![
+                TurnClientEvent::PeerData {
+                    peer_addr,
+                    data: vec![]
+                };
+                capacity + 1
+            ],
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            session.dispatch_poll(Instant::now(), server_addr, flood),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rx.len(), capacity);
+        for _ in 0..capacity {
+            rx.try_recv().unwrap();
+        }
         let runner = tokio::spawn(session.run());
         handle
             .send_to_peer(peer_addr, Bytes::from_static(b"ping-to-peer"))

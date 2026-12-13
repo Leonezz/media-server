@@ -68,6 +68,10 @@ pub struct RawAttribute {
     #[wire(hex)]
     pub attr_type: u16,
     pub value: Vec<u8>,
+    // Padding is covered by MESSAGE-INTEGRITY and FINGERPRINT. Preserve all
+    // received octets across framing, even when the sender did not zero them.
+    #[wire(skip)]
+    pub(crate) wire_padding: [u8; 3],
 }
 
 impl RawAttribute {
@@ -78,6 +82,7 @@ impl RawAttribute {
         Ok(Self {
             attr_type: A::ATTR_TYPE,
             value: attr.encode_value(tx_id)?,
+            wire_padding: [0; 3],
         })
     }
 
@@ -130,10 +135,15 @@ impl WireInspect for RawAttribute {
         let len = c.u16_be(f.length)? as usize;
         let value = c.bytes(f.value, len)?.to_vec();
         let pad = padded_len(len) - len;
+        let mut wire_padding = [0; 3];
         if pad > 0 {
-            c.advance(f.padding, pad)?;
+            wire_padding[..pad].copy_from_slice(&c.bytes(f.padding, pad)?);
         }
-        Ok(Self { attr_type, value })
+        Ok(Self {
+            attr_type,
+            value,
+            wire_padding,
+        })
     }
 }
 
@@ -160,11 +170,10 @@ impl WireEncode for RawAttribute {
                 self.value.len()
             ))
         })?;
-        let start = writer.len();
         writer.write_u16_be(self.attr_type);
         writer.write_u16_be(len);
         writer.write_slice(&self.value);
-        writer.pad_since(start, STUN_ATTRIBUTE_PADDING);
+        writer.write_slice(&self.wire_padding[..padded_len(self.value.len()) - self.value.len()]);
         Ok(())
     }
 }

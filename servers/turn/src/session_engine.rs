@@ -249,7 +249,10 @@ impl TurnServerSessionEngine {
                                 .attr(&ErrorCode::new(
                                     turn_formats::error_codes::WRONG_CREDENTIALS,
                                 ))?
-                                .finish(Signing::fingerprint())?;
+                                .finish(
+                                    Signing::fingerprint()
+                                        .with_optional_integrity_key(v.signing_key.as_deref()),
+                                )?;
                             return Ok(TurnAuthVerdict::Reject(err_msg));
                         }
 

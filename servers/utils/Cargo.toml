@@ -10,9 +10,10 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
-tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing"]
+tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing", "dep:libc"]
 
 [dependencies]
+libc = { workspace = true, optional = true }
 base64 = { workspace = true }
 stream-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

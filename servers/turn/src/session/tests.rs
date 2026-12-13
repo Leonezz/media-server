@@ -377,3 +377,35 @@ async fn authenticated_retransmit_reuses_one_signed_reply_and_one_reservation() 
         Ok(AllocateDecision::Prepare(_))
     ));
 }
+
+#[tokio::test]
+async fn invalid_classes_are_silent_and_authenticated_errors_are_signed() {
+    let mut s = session(9999, &Reservations::default());
+    let id = TransactionId::new_random();
+    let send = StunMessage::request(methods::SEND, id)
+        .finish(Signing::default())
+        .unwrap();
+    let indication = StunMessage::indication(StunMethod::BINDING, id)
+        .finish(Signing::default())
+        .unwrap();
+    let response = StunMessage::error_response(&send)
+        .finish(Signing::default())
+        .unwrap();
+    for ignored in [send, indication, response] {
+        assert!(s.process_message(&ignored).await.unwrap().is_none());
+    }
+    for method in [
+        methods::CHANNEL_BIND,
+        methods::CREATE_PERMISSION,
+        methods::REFRESH,
+    ] {
+        let request = StunMessage::request(method, id)
+            .attr(&stun_formats::attributes::rfc8489::Username("alice".into()))
+            .unwrap()
+            .finish(Signing::fingerprint().with_integrity_key(b"test-key"))
+            .unwrap();
+        let reply = s.process_message(&request).await.unwrap().unwrap();
+        assert_eq!(reply.message_class(), MessageClass::ErrorResponse);
+        assert!(reply.check_integrity(b"test-key"));
+    }
+}
